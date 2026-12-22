@@ -1827,6 +1827,26 @@ class VenvTextTest(Base):
                         os.unlink(path)
                         checkout.remove(self.root, GID)
 
+    IMPORTS = ("import sys; sys.path.insert(0, %r)\n", "import\tsys; sys.path.append(%r)\n",
+               "import sys; a = '/x'; sys.path[:0] = [%r]\n")
+
+    def test_an_import_line_whose_quoted_path_leads_into_the_source_is_red(self):
+        """Block 4 of review 9: `site` runs the line, so its path is one the copy would read."""
+        for line in self.IMPORTS:
+            for where in (os.path.join(self.repo, "src"), os.path.join(self.linked, "src")):
+                with self.subTest(line=line, where=where):
+                    text(os.path.join(self.site, "x.pth"), "# a comment\n" + line % where)
+                    try:
+                        self.refused(1, "x.pth", links=lambda tree: [".venv"])
+                    finally:
+                        checkout.remove(self.root, GID)
+
+    def test_an_import_line_that_leads_elsewhere_or_has_no_path_is_taken(self):
+        lines = [line % self.elsewhere for line in self.IMPORTS]
+        text(os.path.join(self.site, "x.pth"), "".join(lines) + "import os\nimport sys; a = 'src'\n"
+             "# import sys; sys.path.insert(0, %r)\n" % self.repo)
+        self.assertIn(".venv", self.copied().venvs)
+
     def test_the_same_four_that_lead_elsewhere_are_taken(self):
         for name, body in self.FOUR.items():
             text(os.path.join(self.site, name), body(self.elsewhere))
@@ -1901,7 +1921,18 @@ class HeldTest(OutsideBase):
         self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
         made.remove()
         self.assertEqual(self.refs(), "")
+        self.assertEqual([names for _, _, names in os.walk(self.cache) if names], [])
         self.hold()
+
+    def test_a_sweep_with_no_ref_to_take_runs_no_git(self):
+        """J5: with the key off no checkout is made, and the sweep reads no source."""
+        text(os.path.join(self.root, GID, "f"), "")
+        with mock.patch.object(checkout, "_git", mock.Mock(side_effect=AssertionError("git"))):
+            self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID])
+            shutil.rmtree(self.cache)
+            live = mock.Mock(side_effect=AssertionError("the queue was read"))
+            self.assertEqual(checkout.sweep(self.root, live, self.lines.append), [])
+        self.assertEqual(self.lines, [])
 
     def test_gc_in_the_source_after_the_branch_went(self):
         made = self.make()
@@ -1941,6 +1972,186 @@ class HeldTest(OutsideBase):
         p = subprocess.run(["git", "for-each-ref", "--format=%(refname)"], cwd=made.tree,
                            env=env, stdout=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(p.stdout.split(), ["refs/heads/main"])
+
+    # -- block 2 of review 9: the ref outlives its folder, and a later sweep takes it
+
+    def locked(self, *where):
+        """A lock that another git holds in the source."""
+        return text(os.path.join(self.repo, ".git", *where), "")
+
+    def swept_clean(self, gone=()):
+        self.lines.clear()
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), list(gone))
+        self.assertEqual((self.refs(), self.lines), ("", []))
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [])
+        self.assertEqual(self.lines, [])
+
+    def test_a_ref_that_the_removal_could_not_take_goes_at_the_next_sweep(self):
+        made = self.make()
+        self.git(self.repo, "pack-refs", "--all")
+        lock = self.locked("packed-refs.lock")
+        self.assertTrue(made.remove())
+        self.assertEqual(len(self.lines), 1, self.lines)
+        self.assertIn(self.REF, self.lines[0])
+        self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
+        self.assertFalse(os.path.lexists(made.path))
+        os.unlink(lock)
+        self.swept_clean()
+
+    def test_a_ref_that_the_sweep_could_not_take_goes_at_the_next_one(self):
+        self.make()                         # never removed: its process was killed
+        lock = self.locked("refs", "agentik", "gate", GID + ".lock")
+        for gone in ([GID], []):            # the folder goes at the first, the ref at neither
+            self.lines.clear()
+            self.assertEqual(checkout.sweep(self.root, set, self.lines.append), gone)
+            self.assertEqual(len(self.lines), 1, self.lines)
+            self.assertIn(self.REF, self.lines[0])
+            self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
+        os.unlink(lock)
+        self.swept_clean()
+
+    def test_a_ref_whose_alternates_a_recipe_emptied_goes(self):
+        made = self.make()
+        os.truncate(os.path.join(made.repo, "objects", "info", "alternates"), 0)
+        self.swept_clean([GID])
+
+    def test_a_ref_in_a_source_whose_objects_are_a_link_goes(self):
+        store = os.path.join(self.tmp, "store")
+        os.rename(os.path.join(self.repo, ".git", "objects"), store)
+        os.symlink(store, os.path.join(self.repo, ".git", "objects"))
+        self.make()
+        self.swept_clean([GID])
+
+    def test_a_ref_goes_though_its_folder_and_the_root_went(self):
+        for gone in (os.path.join(self.root, GID), self.root):
+            self.make()
+            shutil.rmtree(gone)
+            self.assertNotEqual(self.refs(), "")
+            self.swept_clean()
+
+    def test_a_ref_of_a_process_that_is_gone_goes_and_a_live_ones_stays(self):
+        with mock.patch.object(checkout, "_runs", lambda pid: False):
+            made = self.make(gid=None)
+            shutil.rmtree(made.path)
+            self.swept_clean()
+        made = self.make(gid=None)
+        shutil.rmtree(made.path)
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [])
+        self.assertIn("pid-%d " % os.getpid(), self.refs())
+
+    def test_a_source_that_went_is_one_line_once(self):
+        self.make()
+        os.rename(self.repo, self.repo + "-moved")
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID])
+        self.assertEqual(len(self.lines), 1, self.lines)
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [])
+        self.assertEqual(len(self.lines), 1, self.lines)
+
+    def test_no_git_runs_in_a_folder_above_a_source_that_is_no_repository(self):
+        """Note 4 of review 9: git looks for a repository above, and this one has the ref."""
+        inner = os.path.join(self.repo, "inner")
+        self.git(self.tmp, "clone", "-q", "--bare", self.repo, inner)
+        self.make(source=inner)
+        self.git(self.repo, "update-ref", self.REF, self.sha)
+        shutil.rmtree(inner)
+        os.mkdir(inner)
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID])
+        self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
+        self.assertEqual(len(self.lines), 1, self.lines)
+
+    def test_a_name_used_again_after_its_ref_stayed_is_made(self):
+        made = self.make()
+        lock = self.locked("refs", "agentik", "gate", GID + ".lock")
+        made.remove()
+        os.unlink(lock)
+        self.assertNotEqual(self.refs(), "")
+        self.make(sha=self.main).remove()
+        self.assertEqual(self.refs(), "")
+
+    # -- J2: whose job is over
+
+    def test_a_ref_of_a_job_that_runs_or_waits_stays(self):
+        """Its folder is gone, and its id is in the queue, read after the records are listed."""
+        shutil.rmtree(self.make().path)
+        self.assertEqual(checkout.sweep(self.root, lambda: {GID}, self.lines.append), [])
+        self.assertEqual((self.refs(), self.lines), ("%s %s" % (self.REF, self.sha), []))
+        self.swept_clean()
+
+    def test_a_job_that_starts_while_it_sweeps_keeps_its_ref(self):
+        later = "20261218-101113-8"
+        shutil.rmtree(self.make().path)
+
+        def live():
+            self.make(gid=later)
+            return set()
+
+        self.assertEqual(checkout.sweep(self.root, live, self.lines.append), [])
+        self.assertEqual(self.refs(), "refs/agentik/gate/%s %s" % (later, self.sha))
+        self.assertTrue(os.path.isdir(os.path.join(self.root, later)))
+
+    def test_a_sweep_takes_no_ref_of_another_state_root(self):
+        """Two state roots share the source: each sweeps what it made, whatever the names."""
+        other, theirs = os.path.join(self.tmp, "state2"), "20261218-101113-8"
+        os.mkdir(other)
+        shutil.rmtree(self.make().path)
+        held = checkout.make(self.repo, self.sha, self.main, other, theirs,
+                             note=self.lines.append)
+        want = "refs/agentik/gate/%s %s" % (theirs, self.sha)
+        self.swept_with(want)
+        shutil.rmtree(held.path)
+        self.swept_with(want)
+        checkout.sweep(checkout.root_for(other, self.env), set, self.lines.append)
+        self.assertEqual((self.refs(), self.lines), ("", []))
+
+    def swept_with(self, want):
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [])
+        self.assertEqual((self.refs(), self.lines), (want, []))
+
+    # -- block 3: a making removes a ref only where it wrote it
+
+    def test_a_making_that_could_not_write_the_ref_leaves_it(self):
+        other = os.path.join(self.tmp, "state2")
+        os.mkdir(other)
+        first = self.make()
+        with self.assertRaises(checkout.CheckoutError) as got:
+            checkout.make(self.repo, self.sha, self.main, other, GID, note=self.lines.append)
+        self.assertEqual(got.exception.code, 1, got.exception.note)
+        self.assertIn(self.REF, got.exception.note)
+        there = checkout.root_for(other, self.env)
+        self.assertEqual(os.listdir(there), [])
+        self.assertEqual(checkout.sweep(there, set, self.lines.append), [])
+        self.assertEqual((self.refs(), self.lines), ("%s %s" % (self.REF, self.sha), []))
+        self.assertTrue(os.path.isdir(first.tree))
+        first.remove()
+        self.assertEqual(self.refs(), "")
+
+    def test_a_ref_that_another_wrote_a_moment_before_stays(self):
+        """It is there only once this making has looked for it."""
+        real = checkout._git
+
+        def git(cwd, *args, **kw):
+            if "update-ref" in args and self.REF in args and not self.refs():
+                self.git(self.repo, "update-ref", self.REF, self.sha)
+            return real(cwd, *args, **kw)
+
+        with mock.patch.object(checkout, "_git", git):
+            self.refused(1, self.REF)
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [])
+        self.assertEqual((self.refs(), self.lines), ("%s %s" % (self.REF, self.sha), []))
+
+    def test_a_cut_as_the_ref_is_written_leaves_none(self):
+        real = checkout._git
+
+        def git(cwd, *args, **kw):
+            got = real(cwd, *args, **kw)
+            if "update-ref" in args and "-d" not in args and self.REF in args:
+                raise land.Red("cut", land.CUT)
+            return got
+
+        with mock.patch.object(checkout, "_git", git), self.assertRaises(land.Red):
+            self.make()
+        self.assertEqual((self.refs(), os.listdir(self.root), self.lines), ("", [], []))
+
 
 if __name__ == "__main__":
     unittest.main()
