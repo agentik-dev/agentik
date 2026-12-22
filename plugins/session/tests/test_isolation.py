@@ -20,11 +20,15 @@ def test_conftest_clears_every_sitting_variable():
     assert not set(INHERITED) & set(os.environ)
 
 
-def test_a_suite_run_inside_an_orchestrator_sitting_passes():
+def test_a_suite_run_inside_an_orchestrator_sitting_passes(tmp_path):
+    # Keep nested pytest from cleaning up other runs in the shared temporary root.
+    base = tmp_path / "p"
     # the tests that read a role, a cap or the gate from the environment (review r2 F2)
     r = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "--basetemp", str(base),
          "tests/test_hook_meter.py", "tests/test_hooks.py", "tests/test_models.py",
          "-k", "not a_suite_run_inside"],
         cwd=ROOT, env={**os.environ, **SITTING}, capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stdout[-2000:]
+    assert base.is_dir() and any(base.iterdir())

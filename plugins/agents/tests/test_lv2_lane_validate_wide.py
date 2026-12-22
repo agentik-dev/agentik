@@ -46,9 +46,11 @@ exec(CHECK_CMDS)        # the tests' scenarios and the fake (below) hold the one
 # and `wait` and a foreground run exit with that rc (fanout.py, cli.py).
 FAKE2 = patched(T1.FAKE, (
     (r'''def refuse(code, **kw):
+    from apilane import messages
     sys.stderr.write(messages.say(code, **kw) + "\n")''', CHECK_CMDS + r'''
 
 def refuse(code, **kw):
+    from apilane import messages
     if code == "check.unproved":
         kw.setdefault("failed", "network")
     sys.stderr.write(messages.say(code, **kw) + "\n")'''),
@@ -114,7 +116,8 @@ def refuse(code, **kw):
         sys.exit(0)
     count = os.path.join(STATE, "waits-%s" % jid)'''),
     (r'''        print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": 4242}))''',
-     r'''        if SCEN.get("leave"):     # a process of the job, named by its id, that no stop ends
+     r'''        import subprocess
+        if SCEN.get("leave"):     # a process of the job, named by its id, that no stop ends
             p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", job["id"]],
                                  start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             open(os.path.join(STATE, "sleepers"), "a").write("%d\n" % p.pid)

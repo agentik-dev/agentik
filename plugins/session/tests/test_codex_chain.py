@@ -259,7 +259,15 @@ def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
     assert any("the chain stopped (quit" in l for l in said), said
 
 
-def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box):
+def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box, monkeypatch):
+    box["env"]["CLAUDE_PROJECT_DIR"] = str(box["tmp"] / "other")
+    spawn = Fx.spawn
+
+    def checked(self, argv, env):
+        assert "CLAUDE_PROJECT_DIR" not in env
+        return spawn(self, argv, env)
+
+    monkeypatch.setattr(Fx, "spawn", checked)
     rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
     starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
     assert starts[0][:-1] == starts[1][:-1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts

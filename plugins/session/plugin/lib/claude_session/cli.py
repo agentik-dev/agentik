@@ -2768,7 +2768,7 @@ def _lines_open(root, sid, env) -> str | None:
     """Packet lr3-standing A4: the count of this checkout's box, as the hook says it, or None."""
     from . import lines
     try:
-        t = lines.own_checkout(lines.here(env))
+        t = lines.own_checkout(lines.here(env, host="claude"))
         return lines.count_line(lines.open_here(root, t, sid)) if t else None
     except (OSError, ValueError):
         return None
@@ -2831,9 +2831,9 @@ def _line_wait(root, env) -> int:
 
 def cmd_line(args) -> int:
     """`agentik session line send|list|inbox|show|close|wait` (packet in3-line): a pointer under the
-    state root, never a file of a checkout. This checkout is `CLAUDE_PROJECT_DIR`'s, else
-    the shell's. `send --text` (packet in5t-line-text) reads neither: a text line names no
-    sender, so it is sent the same from any folder. A refusal is exit 2 with its reason."""
+    state root, never a file of a checkout. Codex uses the shell's working directory.
+    Claude prefers its project directory. `send --text` (packet in5t-line-text) reads neither:
+    a text line names no sender and works from any folder. A refusal is exit 2 with its reason."""
     from . import lines
     env = os.environ
     root = resolver.state_dir(env)

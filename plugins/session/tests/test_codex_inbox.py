@@ -215,3 +215,158 @@ def test_startup_and_sender_advice(repos, capsys):
     assert "agentik session line inbox" in prompt and "--after" in prompt and "unsent" in prompt
     rc, out, err = verb(capsys, "send", str(b), "--text", "private words")
     assert rc == 0 and "registered" in err and "line inbox" in err
+
+
+@pytest.fixture
+def mixed(repos, tmp_path, monkeypatch):
+    a, b = repos
+    c = (tmp_path / "gamma").resolve()
+    subprocess.run(["git", "init", "-q", str(c)], check=True)
+    _codex_thread(b, tmp_path, monkeypatch)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(c))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "outer-session")
+    return a, b, c, send(a, b), send(a, c)
+
+
+def test_checkout_exchange(mixed, capsys, monkeypatch):
+    a, b, c, request, other = mixed
+    sub = b / "sub"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    monkeypatch.setenv("AGENTIK_HOST", "codex")
+
+    def call(*args):
+        rc, out, err = verb(capsys, *args)
+        assert rc == 0, err
+        return out.strip()
+
+    def sent():
+        return {row["id"]: row["state"] for row in lines.listing(state(), str(a))["sent"]}
+
+    inbox = call("inbox")
+    assert request in inbox and other not in inbox
+    assert [row["id"] for row in json.loads(call("list", "--json"))["to"]] == [request]
+    assert sent() == {request: "waiting", other: "waiting"}
+    assert json.loads(call("show", other))["state"] == "waiting"
+    assert verb(capsys, "close", other, "--as", "done")[0] == 2
+    assert json.loads(call("show", request))["state"] == "opened"
+    assert sent() == {request: "opened", other: "waiting"}
+    reply = call("close", request, "--as", "done")
+    (sub / "request.md").write_text("reverse")
+    reverse = call("send", str(a), "--file", "request.md")
+    monkeypatch.chdir(a)
+    monkeypatch.setenv("CODEX_THREAD_ID", "sender")
+    rows = {row["id"]: row for row in json.loads(call("list", "--json"))["to"]}
+    assert set(rows) == {reply, reverse}
+    assert rows[reply]["closes"] == request and rows[reverse]["closes"] is None
+    assert {row["from"] for row in rows.values()} == {str(b)}
+    assert json.loads(call("show", reverse))["state"] == "opened"
+    assert any(row["id"] == reverse and row["state"] == "opened"
+               for row in lines.listing(state(), str(b))["sent"])
+    assert lines.show(state(), other)["state"] == "waiting"
+
+
+@pytest.mark.parametrize("marker,value", [("AGENTIK_HOST", "codex"),
+                                          ("AGENTIK_CODEX_CHAIN", "test-chain"),
+                                          ("CODEX_THREAD_ID", SID)])
+def test_checkout_host_selection(mixed, capsys, tmp_path, monkeypatch, marker, value):
+    a, b, c, request, other = mixed
+    monkeypatch.delenv("CODEX_THREAD_ID")
+    # An ordinary Claude session still uses its project after a directory change.
+    assert other in read(capsys)[1]
+    monkeypatch.setenv(marker, value)
+    assert request in read(capsys)[1]
+    monkeypatch.chdir(tmp_path)
+    rc, _, err = verb(capsys, "inbox")
+    assert rc == 2 and "in no checkout" in err
+    assert verb(capsys, "close", other, "--as", "done")[0] == 2
+    assert lines.show(state(), other)["state"] == "waiting"
+
+
+def test_checkout_prompt_without_thread_env(mixed, monkeypatch):
+    from claude_session import codex_hooks
+    a, b, c, request, other = mixed
+    monkeypatch.delenv("CODEX_THREAD_ID")
+    monkeypatch.chdir(a)
+    event = "UserPromptSubmit"
+    payload = {"session_id": SID, "hook_event_name": event, "prompt": "go", "cwd": str(b)}
+    out = codex_hooks.handle(event, payload, os.environ)
+    assert request in out["hookSpecificOutput"]["additionalContext"]
+    assert lines.show(state(), request)["state"] == "taken"
+    assert lines.show(state(), other)["state"] == "waiting"
+    assert lines.taker({"_agentik_host": "codex", "session_id": SID}, os.environ) is None
+
+
+def test_checkout_status_and_footer(mixed, capsys, monkeypatch):
+    a, b, c, request, other = mixed
+    lines.send_text(state(), str(c), "extra")
+    assert cli.main(["status", "--host", "codex"]) == 0
+    assert "1 requests open here" in capsys.readouterr().out
+    monkeypatch.delenv("CODEX_THREAD_ID")
+    cli.main(["status", "--host", "codex"])
+    output = capsys.readouterr()
+    assert "1 requests open here" in output.out + output.err
+    monkeypatch.chdir(a)
+
+    def footer(folder):
+        return codex_statusline.text({"thread": {"id": SID, "workspace": {"cwd": str(folder)}}})
+    assert "inbox 1" in footer(b) and "inbox 2" in footer(c)
+    assert lines.show(state(), request)["state"] == lines.show(state(), other)["state"] == "waiting"
+
+
+def test_checkout_forget(mixed):
+    from claude_session import standing
+    from test_lr3_standing import rec_file
+    a, b, c, request, other = mixed
+    for folder in (b, c):
+        path = rec_file(folder)
+        path.parent.mkdir()
+        path.write_text("invalid")
+    standing.forget(state(), {"session_id": SID, "cwd": str(b)}, os.environ)
+    assert not rec_file(b).exists() and rec_file(c).exists()
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", None])
+def test_checkout_status_dispatch(mixed, host, capsys):
+    a, b, c, request, other = mixed
+    send(a, c)
+    sid = os.environ["CLAUDE_CODE_SESSION_ID"]
+    folder = state() / "sessions" / sid
+    folder.mkdir(parents=True)
+    (folder / "meter.json").write_text(json.dumps({
+        "session_id": sid, "turns": 3, "context": 9000, "pct_context": 4.5, "pct_turns": 2.0,
+        "ceilings": {"context": 200000, "turns": 150}, "at": time.time()}))
+    flags = ["--host", host] if host else []
+    assert cli.main(["status", *flags]) == 0
+    count = 2 if host == "claude" else 1
+    assert f"lines: {count} requests open here" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("host", ["claude", None, "codex"])
+def test_checkout_hook_dispatch(mixed, host, monkeypatch, capsys):
+    import io
+    from test_lr3_standing import rec_file
+    a, b, c, request, other = mixed
+    flags = ["--host", host] if host else []
+    codex = host == "codex"
+    sid = SID if codex else os.environ["CLAUDE_CODE_SESSION_ID"]
+    if codex:
+        monkeypatch.delenv("CODEX_THREAD_ID")
+
+    def hook(event):
+        payload = {"session_id": sid, "hook_event_name": event, "prompt": "go", "cwd": str(b)}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        assert cli.main(["hook", *flags, event]) == 0
+        return capsys.readouterr().out
+
+    selected, excluded = (request, other) if codex else (other, request)
+    assert selected in hook("UserPromptSubmit")
+    assert lines.show(state(), selected)["state"] == "taken"
+    assert lines.show(state(), excluded)["state"] == "waiting"
+    if not codex:
+        for folder in (b, c):
+            path = rec_file(folder, sid)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("invalid")
+        hook("SessionEnd")
+        assert rec_file(b, sid).exists() and not rec_file(c, sid).exists()

@@ -21,6 +21,12 @@ job starts: do not run the commands below; use a subscription-billed helper inst
 
 ## The job
 
+The user can pin an Opus version for review, analyze, implement and design by setting
+`opus_model` under `api` in `~/.config/agentik/agents/config.yaml`. The default is
+`claude-opus-5-6`. Run `agentik agents api models --json` to list supported IDs offline.
+This command cannot verify account access. Leave model IDs out of jobs. Explicit Fable
+requests still take priority, and explore and mend use Sonnet.
+
 The job's keys, each with a note, for any type:
 
 ```
