@@ -1944,13 +1944,36 @@ def _queued_ids(root) -> set:
             if n.endswith(".json") and ID.match(n[:-5])}
 
 
+def _makes_checkouts(root) -> bool:
+    """Whether a queued job checks a checkout: its command names a commit (`commit_check`), or
+    main of its repository holds `gate.checkout: commit`. A key that cannot be read, or that is
+    refused, is not on: the job that needs it says so itself."""
+    from . import land
+    seen = set()
+    for e in entries(root):
+        if commit_check(e.get("command")):
+            return True
+        repo = e.get("repo")
+        if not isinstance(repo, str) or repo in seen:
+            continue
+        seen.add(repo)
+        try:
+            if land.commit_form(repo, land.main_commit(repo)):
+                return True
+        except Exception:                               # noqa: BLE001 - see above
+            continue
+    return False
+
+
 def _sweep_checkouts(root, fx: Fx) -> None:
     """Remove what a kill left of this state root's checkouts, by the runner's own environment.
-    The queue is read once the folders are listed, so an entry queued meanwhile keeps its own."""
+    The queue is read once the folders are listed, so an entry queued meanwhile keeps its own.
+    Where the cache folder cannot be entered, one line says so while checkouts are made
+    (`_makes_checkouts`, read in that case alone), and none while they are not."""
     try:
         from agentik_runner import checkout
         checkout.sweep(checkout.root_for(str(root), fx.env), lambda: _queued_ids(root),
-                       lambda text: fx.log(f"gate: {text}"))
+                       lambda text: fx.log(f"gate: {text}"), lambda: _makes_checkouts(root))
     except Exception as err:                            # noqa: BLE001 - the queue runs
         fx.log(f"gate: checkout: not swept: {err}")
 

@@ -523,13 +523,26 @@ def _runs(pid):
     return True
 
 
-def sweep(root, live, note=None):
+def _seen(path):
+    """Whether anything is at `path`, a link that leads nowhere too; None where a folder on the
+    way refuses the look, so that it is not known."""
+    try:
+        os.lstat(path)
+    except PermissionError:
+        return None
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def sweep(root, live, note=None, made=None):
     """The names removed from `root`: each gate id `live()` does not hold, and each `pid-<n>`
     whose process is gone. `live` gives the ids queued or running, and is called once the
     folders are listed, so a job that starts meanwhile keeps its own. Before them goes, by the
     same rule, each ref that this state root has a record of, whether or not its folder is there
-    (P4-8). Where neither the root nor its records can be seen no checkout was made, so nothing
-    is opened, asked or said, whatever is in the place of the cache's folders."""
+    (P4-8). Where neither the root nor its records are there no checkout was made, so nothing
+    is opened, asked or said, whatever is in the place of the cache's folders. Where a folder
+    refuses the look, `made()` says whether checkouts are made here: only then is it one line."""
     def names(opened):
         fd = opened(root)
         try:
@@ -537,7 +550,9 @@ def sweep(root, live, note=None):
         finally:
             os.close(fd)
 
-    there, kept = os.path.lexists(root), os.path.lexists(root + ".refs")
+    there, kept = _seen(root), _seen(root + ".refs")
+    if there is None and made is not None and made():
+        there = True            # it may be: the way to it is opened below, and says what refuses
     if not there and not kept:
         return []
     why = _bad_root(root) if there else ""
