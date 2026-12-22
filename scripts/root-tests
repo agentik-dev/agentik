@@ -250,7 +250,7 @@ def judge(listed, empty, parts):
     return said
 
 
-def run(folder, most, first_files):
+def run(folder, most):
     began, live, done = time.monotonic(), [], []
 
     def stop(signum, _frame):
@@ -277,7 +277,7 @@ def run(folder, most, first_files):
         return ["discover -s %s: the listing ended with exit %d" % (TESTS, first.proc.returncode)]
     if not listed:
         return ["discover -s %s: finds no test" % TESTS]
-    queue = files(first_files) if most > 1 else [""]
+    queue = files(SLOW) if most > 1 else [""]
     while queue or live:
         while queue and len(live) < most:
             live.append(Part(folder, 1 + len(done) + len(live), queue.pop(0), most == 1))
@@ -300,9 +300,9 @@ def run(folder, most, first_files):
 def main(argv):
     if argv[:1] == ["--worker"]:
         return worker(*argv[1:])
-    first = SLOW
+    global SLOW
     if argv[:1] == ["--first"]:
-        first = argv[1:]
+        first = SLOW = argv[1:]
         for name in sorted(set(first) - set(files(()))):
             say("root-tests: --first: no file of %s/ is %s" % (TESTS, name))
     elif argv:
@@ -311,7 +311,7 @@ def main(argv):
         return 2
     folder = tempfile.mkdtemp(prefix="root-tests-")
     try:
-        said = run(folder, jobs(os.environ, os.cpu_count()), first)
+        said = run(folder, jobs(os.environ, os.cpu_count()))
     finally:
         shutil.rmtree(folder, True)
     for line in said:
