@@ -80,8 +80,11 @@ class MakefileTest(unittest.TestCase):
 
     def test_check_runs_root_lints_after_the_root_tests(self):
         check = self.recipe("check")
-        tests = check.index("$(PY) -m unittest discover -s tests")
+        tests = check.index("$(PY) scripts/root-tests")
         self.assertEqual(check[tests + 1], "$(MAKE) --no-print-directory root-lints")
+
+    def test_test_runs_the_root_tests_as_check_does(self):
+        self.assertEqual(self.recipe("test"), ["$(PY) scripts/root-tests"])
 
     def test_root_lints_holds_the_gate_list_then_the_scan(self):
         self.assertEqual(self.recipe("root-lints"),
