@@ -19,7 +19,10 @@ heartbeat through `agentik_core.spools`, which never imports this module.
   first records name bound to it, is the same text on every machine, and `repositories`
   resolves it to this machine's path. A row's `product_id` is set by a trigger from its records
   name's binding, null where the name is held. A gate job's `target_repo_id` is the repository
-  it ran in (`gate_target`), null where this machine cannot tell.
+  it ran in (`gate_target`), null where this machine cannot tell. A gate job whose result holds
+  what its check covered (`COVERAGE`) has a `head_tree`, whatever its `base_tree` is: a null
+  `base_tree` beside one means that every component was selected, and a null `head_tree` that
+  the coverage is not known.
 - `export_snapshot` writes one product's records as `agentik.snapshot/2`, this module's own: an
   object with `schema`, `product_id`, `work_items` (the open ones), `findings` (the parked S3
   ones) and `closed_findings`, each a list of rows by id, keys sorted, so an unchanged store
@@ -57,6 +60,10 @@ GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FI
                      "GIT_NAMESPACE")
 RUN_NAME_KEY = "records_repo"           # a schema 1 run's name, in its `counts`
 GATE_ISSUE = "gate: unreadable result.json"
+COVERAGE_ISSUE = "gate: what the check covered is not kept"
+# What a check covered, by the keys of the session's result and by the columns: the tree its
+# selection was counted from, its commit's tree, why it was selected so, the components completed.
+COVERAGE = ("base_tree", "head_tree", "selection_reason", "completed_components")
 MIN_SQLITE = (3, 54, 0)
 BUSY_TIMEOUT_MS = 1500
 S4_DAYS = 30
@@ -374,6 +381,7 @@ _V3 = tuple("ALTER TABLE work_items ADD COLUMN " + c for c in _V3_ITEM) + (
     "ALTER TABLE work_items ADD COLUMN product_id TEXT",
     "ALTER TABLE findings ADD COLUMN product_id TEXT",
     "ALTER TABLE gate_jobs ADD COLUMN target_repo_id INTEGER REFERENCES repositories(id)",
+    *("ALTER TABLE gate_jobs ADD COLUMN %s TEXT" % c for c in COVERAGE),
     "CREATE INDEX work_items_product ON work_items(product_id, status)",
     "CREATE INDEX findings_product ON findings(product_id, status)",
     "CREATE INDEX gate_jobs_target ON gate_jobs(target_repo_id, label)",
@@ -1100,6 +1108,7 @@ def _when(t):
 
 EXIT_MIN, EXIT_MAX = -2 ** 63, 2 ** 63 - 1   # an exit code SQLite's INTEGER holds
 SECONDS_SPAN = TIME_MAX - TIME_MIN          # the most a gate's `seconds` can be, either sign
+_TREE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")     # a git tree's id, as `land.coverage` has it
 
 
 def _refused(field: str, value, why: str) -> ValueError:
@@ -1114,11 +1123,43 @@ def _refused(field: str, value, why: str) -> ValueError:
     return ValueError("%s of type %s is %s: %s" % (field, type(value).__name__, why, shown))
 
 
+def _coverage(result: dict) -> tuple:
+    """(the row's four values of `COVERAGE`, why a result that holds any of them gives none).
+    Four nulls where it holds none, and, with the reason, where it lacks one or one is of no
+    form (the test of the session's `land.coverage`) or is what the store does not hold: text
+    that `_check_text` refuses, or over `MAX_RESULT_BYTES` in all as stored."""
+    none = (None,) * len(COVERAGE)
+    lacks = [k for k in COVERAGE if k not in result]
+    if len(lacks) == len(COVERAGE):
+        return none, ""
+    if lacks:
+        return none, "it lacks " + ", ".join(lacks)
+    base, head, reason, done = (result[k] for k in COVERAGE)
+
+    def tree(x):
+        return isinstance(x, str) and _TREE.fullmatch(x) is not None
+
+    for name, whole in zip(COVERAGE, (
+            base is None or tree(base), tree(head), isinstance(reason, str),
+            isinstance(done, list) and all(isinstance(n, str) for n in done))):
+        if not whole:
+            return none, name + " is of the wrong form"
+    try:
+        for text in [reason] + done:
+            _check_text("text", text)
+    except InvalidEncoding:
+        return none, "its text holds a NUL or is not UTF-8"
+    row = (base, head, reason, json.dumps(done))
+    if sum(len(v.encode("utf-8")) for v in row if v) > MAX_RESULT_BYTES:
+        return none, "over %d bytes" % MAX_RESULT_BYTES
+    return row, ""
+
+
 def _gate_row(result: dict, path: str) -> tuple:
     """One `gate_jobs` row from a result's keys, before any write. `exit` is an integer of
     signed 64 bits (state `exit`, or `cut`) or `null`/absent (state `lost`), and any other
     value raises `ValueError`; a numeric `seconds` is finite and within `SECONDS_SPAN` or
-    raises `ValueError`, and a non-number is NULL."""
+    raises `ValueError`, and a non-number is NULL. The four of `COVERAGE` are last."""
     gid = result.get("id")
     if not isinstance(gid, str) or not gid:
         raise ValueError("a gate result without a string id")
@@ -1144,21 +1185,26 @@ def _gate_row(result: dict, path: str) -> tuple:
     return (gid, text("repo"), text("head"), text("label"),
             json.dumps(command) if isinstance(command, list) else None, state, rc,
             _when(result.get("started")), _when(result.get("ended")), seconds, text("log"),
-            path, 1 if result.get("land_on_green") is True else 0, caller)
+            path, 1 if result.get("land_on_green") is True else 0, caller) + _coverage(result)[0]
 
 
 def _upsert_gate(conn, row: tuple) -> None:
     conn.execute(
         "INSERT INTO gate_jobs (job_id, repo_path, head_sha, label, command, state, exit_code, "
-        "started_at, ended_at, seconds, log_path, result_json, land_on_green, caller) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (job_id) DO UPDATE SET "
+        "started_at, ended_at, seconds, log_path, result_json, land_on_green, caller, "
+        "base_tree, head_tree, selection_reason, completed_components) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (job_id) DO UPDATE SET "
         "repo_path = excluded.repo_path, head_sha = excluded.head_sha, label = excluded.label, "
         "command = excluded.command, state = excluded.state, exit_code = excluded.exit_code, "
         "started_at = excluded.started_at, ended_at = excluded.ended_at, "
         "seconds = excluded.seconds, log_path = excluded.log_path, "
         "result_json = excluded.result_json, land_on_green = excluded.land_on_green, "
-        "caller = excluded.caller, target_repo_id = CASE WHEN gate_jobs.repo_path IS "
-        "excluded.repo_path THEN gate_jobs.target_repo_id END", row)
+        "caller = excluded.caller, base_tree = excluded.base_tree, "
+        "head_tree = excluded.head_tree, selection_reason = excluded.selection_reason, "
+        "completed_components = excluded.completed_components, "
+        "target_repo_id = CASE WHEN gate_jobs.repo_path IS excluded.repo_path "
+        "THEN gate_jobs.target_repo_id END", row)
 
 
 def record_gate_result(conn, result: dict, path) -> None:
@@ -1167,14 +1213,21 @@ def record_gate_result(conn, result: dict, path) -> None:
     stands (hq ADR 138: both forms). The row is converted first, so a result `_gate_row`
     refuses (no string `id`, an `exit` or `seconds` the store cannot hold) raises
     `ValueError` and writes neither the file nor the row. The row's repository is read with git
-    after the file stands and before the lock."""
+    after the file stands and before the lock. A result whose `COVERAGE` is not kept is one
+    `import_issues` line, in a run of its own, and its row's other values are written."""
     path = os.fspath(path)
     row = _gate_row(result, path)
     _write_atomic(path, (json.dumps(result, indent=1) + "\n").encode("utf-8"), 0o600)
     targets = {row[1]: gate_target(row[1])}
     with _immediate(conn):
+        now = time.time()
         _upsert_gate(conn, row)
-        _set_targets(conn, targets, time.time())
+        _set_targets(conn, targets, now)
+        why = _coverage(result)[1]
+        if why:
+            run_id = _run_start(conn, "", now, kind="results")
+            _coverage_issue(conn, run_id, row[0], path, why)
+            _run_end(conn, run_id, now, {"gate_jobs": 1})
 
 
 def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
@@ -1189,6 +1242,10 @@ def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
 def _issue(conn, run_id: int, kind: str, path: str, detail: str = "") -> None:
     conn.execute("INSERT INTO import_issues (run_id, kind, path, detail) VALUES (?, ?, ?, ?)",
                  (run_id, kind, path, detail or None))
+
+
+def _coverage_issue(conn, run_id: int, job_id: str, path: str, why: str) -> None:
+    _issue(conn, run_id, COVERAGE_ISSUE, path, "%s: %s" % (job_id[:80], why))
 
 
 def _run_end(conn, run_id: int, now: float, counts: dict) -> None:
@@ -1211,18 +1268,20 @@ class _BadResult(Exception):
         self.err = err
 
 
-def _import_one(conn, p: str) -> None:
+def _import_one(conn, p: str) -> tuple:
     """Read (at most `MAX_RESULT_BYTES`), convert and upsert one result file under its own
     SAVEPOINT, so a file that fails at any byte/value step leaves the run's other rows
-    standing. Errors in `READ_ERRORS` (`RecursionError` from `_check_json_depth` and
-    `ValueError` from `_read_bounded` or `_when` among them) and the store's refusal of the
-    row's values raise `_BadResult`; a programming error or an error of the store itself
-    propagates."""
+    standing. It gives the job's id, and why its `COVERAGE` is not kept, else "": the caller
+    writes that issue line, since this writes `gate_jobs` alone. Errors in `READ_ERRORS`
+    (`RecursionError` from `_check_json_depth` and `ValueError` from `_read_bounded` or `_when`
+    among them) and the store's refusal of the row's values raise `_BadResult`; a programming
+    error or an error of the store itself propagates."""
     try:
         text = _read_bounded(p).decode("utf-8")
         _check_json_depth(text)
         data = json.loads(text)
-        row = _gate_row(data if isinstance(data, dict) else {}, p)
+        data = data if isinstance(data, dict) else {}
+        row = _gate_row(data, p)
     except READ_ERRORS as err:
         raise _BadResult(err) from None
     conn.execute("SAVEPOINT gate_result")
@@ -1235,6 +1294,7 @@ def _import_one(conn, p: str) -> None:
             raise _BadResult(err) from None
         raise
     conn.execute("RELEASE gate_result")
+    return row[0], _coverage(data)[1]
 
 
 def import_results(conn, gate_root, *, now: float | None = None) -> int:
@@ -1245,8 +1305,9 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
     run and rolls it back. An `exit` converts only as an integer of signed 64 bits, or as
     `null`/absent for state `lost`; a numeric `seconds` only where finite and within
     `SECONDS_SPAN`; any other `exit`, or such a `seconds`, is the file's issue line and
-    writes no row, and an earlier row of that job stands. A second run adds no row, and
-    writes its own issue line for each file it refuses."""
+    writes no row, and an earlier row of that job stands. A file whose `COVERAGE` is partial or
+    of a wrong form is one issue line too, and its row is written without it.
+    A second run adds no row, and writes its own issue line for each file it refuses."""
     gate_root = os.fspath(gate_root)
     now = time.time() if now is None else now
     n = 0
@@ -1257,11 +1318,13 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
             if not os.path.isfile(p):
                 continue
             try:
-                _import_one(conn, p)
+                job_id, uncovered = _import_one(conn, p)
             except _BadResult as bad:
                 _issue(conn, run_id, "gate: unreadable result.json", p,
                        ("%s: %s" % (type(bad.err).__name__, bad.err))[:200])
                 continue
+            if uncovered:
+                _coverage_issue(conn, run_id, job_id, p, uncovered)
             n += 1
         _run_end(conn, run_id, now, {"gate_jobs": n})
     # The jobs' repositories, with git and no lock, then one short write: a run cut between the
@@ -1740,7 +1803,9 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
     the store's id of the item the snapshot's id names there, or null where neither of its
     lists has it. `records_repo`, the product repository's own name, is bound to `identity`
     where the snapshot uses it (`_bind_name`: `RecordsNameTaken`); any other name with no
-    record gets one held `unknown`. No `import_runs` row is written.
+    record gets one held `unknown`. An item or a tombstone whose `done_date` is no day of the
+    calendar is restored without one, `closed_at` as the file has it, and is one `import_issues`
+    line (W38); no other `import_runs` row is written.
 
     A file that names its product (version 2) is that product's alone: `records_repo` is its
     `product_id`, and each of its names is bound to `identity`. Where the store knows the
@@ -1756,8 +1821,17 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
     item the store holds closed with no closure of its own in the window is compared with the
     store's stamps in place of its own, so it differs by its status alone. That is read here,
     inside the transaction, like every other read the import writes, counts or compares from."""
-    tombstones = snapshot.get("closed_tombstones", [])
-    lists = (snapshot["work_items"], snapshot["findings"], tombstones)
+    odd = []
+
+    def dated(rows: list) -> list:
+        bad = [r["done_date"] is not None and _done_day(r["done_date"])[0] != r["done_date"]
+               for r in rows]
+        odd.extend(r for r, b in zip(rows, bad) if b)
+        return [dict(r, done_date=None) if b else r for r, b in zip(rows, bad)]
+
+    work_items = dated(snapshot["work_items"])
+    tombstones = dated(snapshot.get("closed_tombstones", []))
+    lists = (work_items, snapshot["findings"], tombstones)
     counts = dict.fromkeys((
         "work_items_added", "work_items_added_closed", "work_items_closed", "work_items_left",
         "work_items_differ", "findings_added", "findings_left", "findings_differ"), 0)
@@ -1792,7 +1866,7 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                     (name, RESTORED, iso(now), name)).rowcount:
                 names_held.append(name)
         new = []
-        for row in snapshot["work_items"]:
+        for row in work_items:
             held = _held_row(conn, "work_items", "key", row)
             if held is None:
                 new.append(dict(row, owed=json.dumps(row["owed"])))
@@ -1817,7 +1891,7 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                 left("work_items", "work_item", "key", held, row)
         _add_rows(conn, "work_items", new)
         written.update(r["records_repo"] for r in new)
-        items = {r["id"]: r for r in snapshot["work_items"] + tombstones}
+        items = {r["id"]: r for r in work_items + tombstones}
         new = []
         for row in snapshot["findings"]:
             held = _held_row(conn, "findings", "ext_id", row)
@@ -1847,12 +1921,18 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
         _add_rows(conn, "findings", new)
         counts["findings_added"] = len(new) - counts.get("findings_added_closed", 0)
         written.update(r["records_repo"] for r in new)
+        if odd:
+            run_id = _run_start(conn, "", now, kind="results")
+            for r in odd:
+                _issue(conn, run_id, "snapshot: a done date that is no day of the calendar",
+                       "%s/%s" % (r["records_repo"], r["key"]), r["done_date"][:40])
+            _run_end(conn, run_id, now, {"issues": len(odd)})
     return {"counts": counts, "names_held": names_held, "names_written": sorted(written),
             "differ": differ}
 
 
 ROW_TITLE = re.compile(r"^# Row (\S+?):?\s+(.*)$")
-DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+DATE = re.compile(r"\b([0-9]{4}-[0-9]{2}-[0-9]{2})\b")
 NICE_HEADER = ["id", "level", "area", "finding", "evidence", "from"]
 
 
@@ -1905,21 +1985,40 @@ def _item_table(lines: list) -> dict | None:
     return out
 
 
+def _is_day(text: str) -> bool:
+    """Whether a text of a date's shape is a day of the calendar (W24)."""
+    try:
+        time.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def _done_day(text: str) -> tuple:
+    """(the day, the date that is none) of a closure's text, by its first date: a later one is
+    never taken in its place (W38)."""
+    d = DATE.search(text)
+    if d is None:
+        return None, None
+    return (d.group(1), None) if _is_day(d.group(1)) else (None, d.group(1))
+
+
 def _status(done: str) -> tuple:
-    """(status, done date) from the `done` cell alone: empty is open."""
+    """(status, done date, the date there that is no day) from the `done` cell alone: empty is
+    open."""
     plain = done.replace("`", "").strip()
     if not plain:
-        return "open", None
-    d = DATE.search(plain)
+        return "open", None, None
     low = plain.lower()
     kind = "withdrawn" if low.startswith("withdrawn") else (
         "dropped" if low.startswith("dropped") else "closed")
-    return kind, d.group(1) if d else None
+    return (kind,) + _done_day(plain)
 
 
 def _parse_row(text: str, key: str) -> tuple:
     """(record, None) or (None, why). `done_raw` is the text of a `done` cell that closes the
-    row: one that reads as open, of backticks alone too, gives none (`_put_item`)."""
+    row: one that reads as open, of backticks alone too, gives none (`_put_item`).
+    `no_day` is the cell's date where it is no day of the calendar: no column's."""
     lines = text.splitlines()
     first = next((ln for ln in lines if ln.strip()), "")
     m = ROW_TITLE.match(first)
@@ -1933,7 +2032,7 @@ def _parse_row(text: str, key: str) -> tuple:
     if "done" not in cells:
         return None, "row: no done cell"
     level_raw = cells.get("level", "").replace("`", "").strip()
-    status, done_date = _status(cells["done"])
+    status, done_date, no_day = _status(cells["done"])
     owed, sec = [], None
     for ln in lines:
         if ln.startswith("## "):
@@ -1947,7 +2046,8 @@ def _parse_row(text: str, key: str) -> tuple:
             "level_raw": level_raw or None, "origin": cells.get("from"),
             "base": cells.get("base"), "branch": cells.get("branch"),
             "shape": cells.get("shape"), "ruling": cells.get("ruling"), "status": status,
-            "done_date": done_date, "done_raw": None if status == "open" else cells["done"],
+            "done_date": done_date, "no_day": no_day,
+            "done_raw": None if status == "open" else cells["done"],
             "owed": json.dumps(owed), "target_repo": cells.get("repo"),
             "depends_on": next((cells[c] for c in ("depends on", "depends_on", "depends")
                                 if c in cells), None),
@@ -2009,7 +2109,7 @@ NEAR_WHERE_FILE = re.compile(r"history/rows/[^/,;]+/row\.md", re.I)
 CELL_LINK = re.compile(r"\[([^\]]*)\](?:\(([^)]*)\)|\[[^\]]*\])")
 DONE_LINE = re.compile(r"^(?:- )?(?:[0-9]+[a-z]?\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)[:,]\s+(.*)$")
 DONE_WORD = re.compile(r"(?:^|,\s+)(done|dropped|withdrawn)\b\s*")
-DONE_SHA = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+([0-9a-f]{7,40})\b")
+DONE_SHA = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})\s+([0-9a-f]{7,40})\b")
 # W8, W27: a number of a `from` cell, whole with its one letter: no day, no part of a decimal.
 _A_DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}\b"
 _REF_NUMBER = r"(?!" + _A_DAY + r")[0-9]+[a-z]?\b(?!\.[0-9])"
@@ -2028,8 +2128,14 @@ def done_lines(text: str) -> dict:
     `(status, done date, sha, reason)`; a later line of one key wins. `done <date> <sha>`
     closes with that sha, whatever word comes later (W28); else the last word the `done` cell is
     read by does (`dropped`, `withdrawn`, else closed), the text after it the reason."""
-    out = {}
-    for ln in text.splitlines():
+    return _done_table(text)[0]
+
+
+def _done_table(text: str) -> tuple:
+    """(`done_lines`' closures, each line whose closure's date is no day of the calendar as
+    `(line, key, that date)`, W38). Such a line closes with no date."""
+    out, odd = {}, []
+    for i, ln in enumerate(text.splitlines(), 1):
         m = DONE_LINE.match(ln.strip())
         if not m:
             continue
@@ -2041,13 +2147,14 @@ def done_lines(text: str) -> dict:
         word, after = words[-1].group(1), rest[words[-1].end():].strip()
         shas = [DONE_SHA.match(rest[w.end():]) for w in words if w.group(1) == "done"]
         sha = next((m for m in reversed(shas) if m), None)
-        date = DATE.search(after)
+        day, no_day = _done_day(sha.group(1) if sha else after)
+        if no_day:
+            odd.append((i, m.group(1), no_day))
         if sha:
-            out[m.group(1)] = ("closed", sha.group(1), sha.group(2), None)
+            out[m.group(1)] = ("closed", day, sha.group(2), None)
         else:
-            out[m.group(1)] = ("closed" if word == "done" else word,
-                               date.group(1) if date else None, None, after or None)
-    return out
+            out[m.group(1)] = ("closed" if word == "done" else word, day, None, after or None)
+    return out, odd
 
 
 def read_handoff(text: str) -> list:
@@ -2279,15 +2386,6 @@ def _import_order(conn, run_id: int, repo: str, root: str, folders: dict, closes
             "parent_number": live[0] if len(live) == 1 and not ranged else None})
 
 
-def _is_day(text: str) -> bool:
-    """Whether a text of a date's shape is a day of the calendar (W24)."""
-    try:
-        time.strptime(text, "%Y-%m-%d")
-    except ValueError:
-        return False
-    return True
-
-
 def _import_nice(conn, run_id: int, repo: str, root: str, now: float, seen: set) -> int:
     """Park each wish-list row, its id put in `seen`; how many the store lacked."""
     rel = "NICE_TO_HAVE.md"
@@ -2373,10 +2471,13 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
     with _immediate(conn):
         repo_id = _bind_name(conn, repo, identity, claim, now)
         run_id = _run_start(conn, root, now, records_repo=repo, repo_id=repo_id)
-        closes = {}
+        closes, odd = {}, []
         done_path = os.path.join(root, DONE_FILE)
         if os.path.isfile(done_path):
-            closes = done_lines(_read(done_path).decode("utf-8", "replace"))
+            closes, odd = _done_table(_read(done_path).decode("utf-8", "replace"))
+        for line, key, no_day in odd:
+            _issue(conn, run_id, "handoff-done: a done date that is no day of the calendar",
+                   "%s:%d" % (DONE_FILE, line), "%s: %s" % (key, no_day))
         order, left = [], []
         handoff_path = os.path.join(root, HANDOFF_FILE)
         if os.path.isfile(handoff_path):
@@ -2403,6 +2504,9 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
             if rec is None:
                 _issue(conn, run_id, why, rel)
                 continue
+            if rec["no_day"]:
+                _issue(conn, run_id, "row: a done date that is no day of the calendar", rel,
+                       "%s: %s" % (key, rec["no_day"]))
             folders[key] = (_closed_by(rec, closes.get(key)), rel, _sha256(data))
         _check_handoff(order, folders)
         for key, (rec, rel, digest) in folders.items():
