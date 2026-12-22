@@ -16,7 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from claude_session import cli, doctor, hooks, instructionguard, instructions, resolver, shellreader
+from claude_session import (cli, doctor, gatelists, hooks, instructionguard, instructions,
+                            resolver, shellreader)
 from test_doctor import machine  # noqa: F401  (the fixture)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -332,6 +333,7 @@ def test_5_an_exception_opens_with_one_line_and_past_the_gate_denies(box, monkey
     def boom(*a, **k):
         raise RuntimeError("inside the gate")
     monkeypatch.setattr(instructionguard, "gated", boom)
+    monkeypatch.setattr(gatelists, "gated", boom)     # a file tool's call reads it there (s2)
     pay = (_payload("Edit", box.repo / "CLAUDE.md") if tool == "Edit"
            else _bash("echo x >> CLAUDE.md", box.repo))
     d, reason = _decision(hooks.pre_tool_use(pay, box.env))
