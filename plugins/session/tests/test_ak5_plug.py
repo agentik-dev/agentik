@@ -16,6 +16,9 @@ import pytest
 from claude_session import cli, doctor, gate, hooks, install, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
+# A child's PYTHONPATH: the plugin's lib, then its vendored bundle (make build-plugins). Read by
+# test_ss2_quiet_errors and test_ss4_quiet_values, not here.
+LIB_PATH = str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor")
 S = ROOT / "plugin" / "bin" / "agentik-session"
 SHIPPED = str(ROOT / "plugin" / "lib" / "claude_session" / "profiles.yaml")
 SID = "ak5-sess-0000-1111"
