@@ -1514,12 +1514,12 @@ def target_of(db, gid):
 
 
 def slow_git(monkeypatch, tmp_path, delay) -> Path:
-    """A `git` first on PATH that takes `delay` s for the call that names a repository, and
-    writes a line for each such call."""
+    """A `git` first on PATH that takes `delay` s for the store's call that names a repository
+    (`state_db.repo_identity`, not the queue's own), and writes a line for each such call."""
     folder, calls = tmp_path / "slow-git", tmp_path / "git-calls"
     folder.mkdir()
     git = folder / "git"
-    git.write_text("#!/bin/sh\ncase \"$*\" in *--git-common-dir*) echo call >> '%s'; sleep %s;; "
+    git.write_text("#!/bin/sh\ncase \"$*\" in --no-optional-locks*--git-common-dir) echo call >> '%s'; sleep %s;; "
                    "esac\nexec '%s' \"$@\"\n" % (calls, delay, shutil.which("git")))
     git.chmod(0o755)
     monkeypatch.setenv("PATH", "%s:%s" % (folder, os.environ["PATH"]))
@@ -1552,9 +1552,9 @@ def test_a_waiter_at_work_prints_the_failed_store_write_with_a_slow_git(
     with contextlib.ExitStack() as after:
         held = late_writer(monkeypatch, db, after)
         rc, out, err, gid, _ = finished_under_a_waiter(m_, tmp_path)
-    assert len(held) == 1 and calls.read_text() == "call\n"
     assert (rc, out) == (0, gate.wait_line(m_.result(gid)) + "\n")
     assert err.count("\n") == 1 and err.startswith(f"gate {gid}: state.db not written: "), err
+    assert len(held) == 1 and calls.read_text() == "call\n"
 
 
 @pytest.mark.parametrize("delay", ["1.5", "3"])
