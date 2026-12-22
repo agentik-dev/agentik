@@ -700,6 +700,194 @@ class TestResultValues(Base):
 
 # ---- R5: leases, asks, review artifacts -------------------------------------------------------
 
+# ---- What a check covered (row s2-work-cutover, brief 7: V1 to V6) ----------------------------
+
+COVERAGE = ("base_tree", "head_tree", "selection_reason", "completed_components")
+WHOLE = {"base_tree": "b" * 40, "head_tree": "c" * 40, "selection_reason": "over main's newest",
+         "completed_components": ["commons", "session"]}
+STORED = ("b" * 40, "c" * 40, "over main's newest", '["commons", "session"]')
+NONE = (None,) * 4
+UNKEPT = "gate: what the check covered is not kept"
+
+
+def lacking(*keys):
+    return {k: v for k, v in WHOLE.items() if k not in keys}
+
+
+class TestCoverage(Base):
+    """Each result is stored both ways: by the import of its file, and by the gate's own write."""
+
+    WRONG = {
+        "no base": lacking("base_tree"), "no head": lacking("head_tree"),
+        "no reason": lacking("selection_reason"), "no list": lacking("completed_components"),
+        "one alone": {"head_tree": "c" * 40}, "a null base alone": {"base_tree": None},
+        "four nulls": dict.fromkeys(COVERAGE),
+        "a head of null": dict(WHOLE, head_tree=None),
+        "a head of 39": dict(WHOLE, head_tree="c" * 39),
+        "a head of capitals": dict(WHOLE, head_tree="C" * 40),
+        "a head and a line end": dict(WHOLE, head_tree="c" * 40 + "\n"),
+        "an empty base": dict(WHOLE, base_tree=""), "a base of a name": dict(WHOLE, base_tree="main"),
+        "a base of false": dict(WHOLE, base_tree=False),
+        "a reason of null": dict(WHOLE, selection_reason=None),
+        "a reason of a list": dict(WHOLE, selection_reason=["x"]),
+        "a list of null": dict(WHOLE, completed_components=None),
+        "a list of one text": dict(WHOLE, completed_components="commons"),
+        "a list with a number": dict(WHOLE, completed_components=["commons", 1]),
+        "a list of lists": dict(WHOLE, completed_components=[["commons"]]),
+        "a reason no UTF-8 holds": dict(WHOLE, selection_reason="x\ud800"),
+        "a name no UTF-8 holds": dict(WHOLE, completed_components=["commons", "x\udc80"]),
+        "a name with a NUL": dict(WHOLE, completed_components=["com\0mons"]),
+    }
+
+    def stores(self, more, gid=None):
+        """(how, the store, the result's path) for a result that holds `more` too."""
+        gid = gid or result()["id"]
+        doc = dict(result(gid), **more)
+        n = len(self.conns)
+        for how in ("import", "record"):
+            c = state_db.open(str(self.tmp / ("%d-%s.db" % (n, how))))
+            self.conns.append(c)
+            path = self.tmp / ("%d-%s" % (n, how)) / gid / "result.json"
+            path.parent.mkdir(parents=True)
+            if how == "import":
+                path.write_text(json.dumps(doc))
+                self.assertEqual(state_db.import_results(c, str(path.parents[1]), now=NOW), 1)
+            else:
+                state_db.record_gate_result(c, doc, str(path))
+                self.assertEqual(json.loads(path.read_text()), doc)
+            yield how, c, path
+
+    def four(self, c):
+        return c.execute("SELECT %s FROM gate_jobs" % ", ".join(COVERAGE)).fetchone()
+
+    def issues(self, c):
+        return c.execute("SELECT kind, path, detail FROM import_issues ORDER BY id").fetchall()
+
+    def test_v2_the_four_of_a_whole_record(self):
+        cases = {"whole": (WHOLE, STORED),
+                 "64 digits": (dict(WHOLE, base_tree="b" * 64, head_tree="c" * 64),
+                               ("b" * 64, "c" * 64) + STORED[2:]),
+                 "nothing completed": (dict(WHOLE, completed_components=[]), STORED[:3] + ("[]",)),
+                 "every component selected": (dict(WHOLE, base_tree=None), (None,) + STORED[1:])}
+        for name, (more, want) in cases.items():
+            for how, c, _path in self.stores(more):
+                with self.subTest(name, how=how):
+                    self.assertEqual(self.four(c), want)
+                    self.assertEqual(self.issues(c), [])
+                    self.assertIsNotNone(c.execute("SELECT head_tree FROM gate_jobs").fetchone()[0])
+
+    def test_v2_a_result_from_before_them_is_four_nulls_and_no_issue(self):
+        for how, c, _path in self.stores({}):
+            with self.subTest(how=how):
+                self.assertEqual(self.four(c), NONE)
+                self.assertEqual(self.issues(c), [])
+                self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0],
+                                 1 if how == "import" else 0)
+
+    def test_v3_a_partial_or_wrong_record_is_four_nulls_and_one_issue(self):
+        others = "SELECT job_id, repo_path, head_sha, label, command, state, exit_code, " \
+                 "started_at, ended_at, seconds, log_path, caller FROM gate_jobs"
+        want = ("20251213-100000-4242", "/made/up/repo", "a" * 40, "made-up-row",
+                '["make", "check"]', "exit", 0, iso(NOW), iso(NOW + 61.5), 61.5, "/made/up/log",
+                "made-up-session")
+        for name, more in self.WRONG.items():
+            for how, c, path in self.stores(more):
+                with self.subTest(name, how=how):
+                    self.assertEqual(self.four(c), NONE)
+                    self.assertEqual(c.execute(others).fetchall(), [want])
+                    issues = self.issues(c)
+                    self.assertEqual([i[:2] for i in issues], [(UNKEPT, str(path))])
+                    self.assertTrue(issues[0][2].startswith("20251213-100000-4242: "), issues)
+                    self.assertLessEqual(len(issues[0][2]), 200)
+                    self.assertEqual(c.execute("SELECT kind, counts FROM import_runs").fetchall(),
+                                     [("results", '{"gate_jobs": 1}')])
+
+    def test_v5_the_file_is_the_record(self):
+        c = self.open()
+        root = self.tmp / "gate"
+        for gid, more in (("j1", WHOLE), ("j2", dict(WHOLE, base_tree=None)), ("j3", {})):
+            (root / gid).mkdir(parents=True)
+            (root / gid / "result.json").write_text(json.dumps(dict(result(gid), **more)))
+
+        def read(gid, more=None):
+            if more is not None:
+                (root / gid / "result.json").write_text(json.dumps(dict(result(gid), **more)))
+            self.assertEqual(state_db.import_results(c, str(root), now=NOW), 3)
+            return c.execute("SELECT * FROM gate_jobs ORDER BY job_id").fetchall(), c.execute(
+                "SELECT %s FROM gate_jobs WHERE job_id = ?" % ", ".join(COVERAGE),
+                (gid,)).fetchone()
+        first, four = read("j1")
+        self.assertEqual(four, STORED)
+        self.assertEqual(read("j2"), (first, (None,) + STORED[1:]))
+        self.assertEqual(read("j1", {})[1], NONE)                   # it lost its four
+        self.assertEqual(self.issues(c), [])
+        self.assertEqual(read("j2", lacking("head_tree"))[1], NONE)
+        self.assertEqual(len(self.issues(c)), 1)
+        self.assertEqual(read("j3", WHOLE)[1], STORED)              # one takes them later
+
+    def test_v5_the_gates_own_write_over_a_row_that_holds_them(self):
+        c = self.open()
+        path = str(self.tmp / "result.json")
+        for more, want in ((WHOLE, STORED), ({}, NONE), (WHOLE, STORED),
+                           (lacking("base_tree"), NONE)):
+            state_db.record_gate_result(c, dict(result(), **more), path)
+            self.assertEqual(self.four(c), want)
+
+    def test_v6_ten_thousand_names_are_kept_by_their_bytes(self):
+        """The stored text of the four is `MAX_RESULT_BYTES` at most; no count of names is."""
+        names = ["c"] * 10000
+        self.assertEqual(state_db.MAX_RESULT_BYTES, 65536)
+        for how, c, _path in self.stores(dict(WHOLE, completed_components=names)):
+            if how == "import":
+                self.assertEqual(json.loads(self.four(c)[3]), names)
+                self.assertEqual(self.issues(c), [])
+        c = self.open()
+        room = 65536 - 80 - len(json.dumps(["", "c"]))
+        path = self.tmp / "gate" / "j1" / "result.json"
+        path.parent.mkdir(parents=True)
+        for more, kept in (({"completed_components": names}, True),
+                           ({"completed_components": ["c%05d" % i for i in range(10000)]}, False),
+                           ({"completed_components": ["x" * room, "c"], "selection_reason": ""},
+                            True),
+                           ({"completed_components": ["x" * room, "c"], "selection_reason": "r"},
+                            False),
+                           ({"selection_reason": "\u00e9" * 32768}, False)):
+            state_db.record_gate_result(c, dict(result("j1"), **dict(WHOLE, **more)), str(path))
+            self.assertEqual(self.four(c) != NONE, kept, str(more)[:60])
+        self.assertEqual([i[0] for i in self.issues(c)], [UNKEPT] * 3)
+        # A file over the bound is refused whole, and the row it had stands, as before.
+        path.write_text(json.dumps(dict(result("j1"), **dict(
+            WHOLE, completed_components=["c%05d" % i for i in range(10000)]))))
+        self.assertEqual(state_db.import_results(c, str(path.parents[1]), now=NOW), 0)
+        self.assertEqual(self.issues(c)[-1][:2], ("gate: unreadable result.json", str(path)))
+
+    def test_v6_a_list_nested_past_the_bound_is_the_files_own_issue(self):
+        c = self.open()
+        path = self.tmp / "gate" / BAD / "result.json"
+        path.parent.mkdir(parents=True)
+        deep = "[" * 300 + "]" * 300
+        doc = json.dumps(dict(result(BAD), **dict(WHOLE, completed_components="__deep__")))
+        path.write_text(doc.replace('"__deep__"', deep))
+        self.assertEqual(state_db.import_results(c, str(path.parents[1]), now=NOW), 0)
+        self.assertEqual([i[0] for i in self.issues(c)], ["gate: unreadable result.json"])
+
+    def test_one_files_step_needs_the_jobs_table_alone(self):
+        """A reader gives `_import_one` a table in memory made by the store's own statement."""
+        made = self.open().execute("SELECT sql FROM sqlite_master WHERE name = 'gate_jobs'")
+        mem = sqlite3.connect(":memory:", isolation_level=None)
+        self.conns.append(mem)
+        mem.execute(made.fetchone()[0])
+        for more, want in ((WHOLE, STORED), (lacking("head_tree"), NONE)):
+            path = self.tmp / "result.json"
+            path.write_text(json.dumps(dict(result(), **more)))
+            state_db._import_one(mem, str(path))
+            self.assertEqual(self.four(mem), want)
+        row = state_db._gate_row(dict(result(), **WHOLE), "/made/up/result.json")
+        self.assertEqual((type(row), row[:3], row[11], row[13:]),
+                         (tuple, ("20251213-100000-4242", "/made/up/repo", "a" * 40),
+                          "/made/up/result.json", ("made-up-session",) + STORED))
+
+
 class TestLeases(Base):
     def test_r5_one_holder_keyed_by_realpath(self):
         c = self.open()

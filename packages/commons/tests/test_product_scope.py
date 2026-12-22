@@ -679,6 +679,21 @@ class TestP5Migration(ScopeBase):
                               and r[1].startswith("gate_jobs")},
                              {"gate_jobs_target", "gate_jobs_repo", "gate_jobs_label"})
 
+    def test_what_a_check_covered_has_its_columns_in_both(self):
+        version_2(self.db, self.fill)
+        c = self.open()
+        new = state_db.open(str(self.tmp / "new.db"))
+        self.addCleanup(new.close)
+        four = ["base_tree", "head_tree", "selection_reason", "completed_components"]
+        for conn in (c, new):
+            info = [r for r in conn.execute("PRAGMA table_info(gate_jobs)") if r[1] in four]
+            self.assertEqual([(r[1], r[2], r[3], r[4]) for r in info],
+                             [(name, "TEXT", 0, None) for name in four])
+        made = "SELECT sql FROM sqlite_master WHERE name = 'gate_jobs'"
+        self.assertEqual(c.execute(made).fetchall(), new.execute(made).fetchall())
+        self.assertEqual(set(c.execute("SELECT %s FROM gate_jobs" % ", ".join(four))),
+                         {(None,) * 4})
+
     def test_git_is_never_asked_under_the_lock(self):
         version_2(self.db, self.fill)
         real, seen = state_db.repo_identity, []

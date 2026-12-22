@@ -440,6 +440,24 @@ class TestR3Restore(VerbBase):
         self.assertEqual(doc["counts"]["work_items_closed"], 1)
         self.assertEqual(doc["counts"]["work_items_added_closed"], 0)
 
+    def test_a_done_date_that_is_no_day_is_not_stored(self):
+        bad = {"done_date": "2025-02-30"}
+        self.restore(snap([item(1, "a"), item(2, "b")]))
+        doc = snap([item(5, "o", **bad), item(6, "p")],
+                   tombs=[tomb(1, "a", **bad), tomb(3, "c", **bad), tomb(4, "d")])
+        for run in (1, 2):
+            got = self.restore(doc)
+            self.assertEqual(got["counts"]["work_items_differ"], 0)
+            rows = {r["key"]: (r["status"], r["closed_at"], r["done_date"]) for r in self.table("work_items")}
+            at = state_db.iso(NOW - 2 * DAY)
+            self.assertEqual(rows, {"a": ("closed", at, None), "b": ("open", None, None),
+                                    "c": ("closed", at, None), "d": ("closed", at, at[:10]),
+                                    "o": ("open", None, None), "p": ("open", None, None)})
+            issues = [(r["kind"], r["path"], r["detail"]) for r in self.table("import_issues")]
+            kind = "snapshot: a done date that is no day of the calendar"
+            self.assertEqual(issues, [(kind, "proj/" + key, "2025-02-30") for key in "oac"] * run)
+            self.assertEqual([r["kind"] for r in self.table("import_runs")], ["results"] * run)
+
     def test_a_closed_item_is_never_reopened(self):
         """@adr-17.22"""
         self.restore(snap([item(1, "a"), item(2, "b")]))

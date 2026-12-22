@@ -499,6 +499,112 @@ class TestX6DoneLines(Fixture):
             self.assertIn("history/rows/%s/row.md" % key, doc["not_in_a_snapshot"])
 
 
+class TestW38DoneDates(Fixture):
+    """A `done` cell or a done line with an impossible date closes its item with no day."""
+
+    BAD = TestX1Dates.BAD
+    CELL = "row: a done date that is no day of the calendar"
+    LINE = "handoff-done: a done date that is no day of the calendar"
+
+    def closed(self, key):
+        it = self.items()[key]
+        return tuple(it[c] for c in ("status", "done_date", "closed_at", "landed_sha",
+                                     "close_reason"))
+
+    def test_a_done_cell(self):
+        for i, day in enumerate(self.BAD):
+            self.row("cell%d" % i, done="%s 1111111" % day)
+        self.row("dropped", done="dropped 2025-02-30, no use")
+        self.row("later", done="2025-02-30, read again 2025-11-05")
+        self.row("sound", done="2025-11-05, not 2025-02-30")
+        self.row("wordy", done="with the row before it")
+        self.checked()
+        at = state_db.iso(NOW)
+        for i in range(len(self.BAD)):
+            self.assertEqual(self.closed("cell%d" % i), ("closed", None, at, None, None))
+        self.assertEqual(self.items()["cell0"]["done_raw"], "2025-02-30 1111111")
+        self.assertEqual(self.closed("dropped"), ("dropped", None, at, None, None))
+        self.assertEqual(self.closed("later"), ("closed", None, at, None, None))
+        self.assertEqual(self.closed("sound"), ("closed", "2025-11-05", "2025-11-05", None, None))
+        self.assertEqual(self.closed("wordy"), ("closed", None, at, None, None))
+        want = [("history/rows/cell%d/row.md" % i, self.CELL, "cell%d: %s" % (i, day))
+                for i, day in enumerate(self.BAD)]
+        want += [("history/rows/%s/row.md" % key, self.CELL, key + ": 2025-02-30")
+                 for key in ("dropped", "later")]
+        self.assertEqual(self.told("no day"), want)
+        before = self.items()
+        self.checked(now=NOW + DAY)
+        self.assertEqual(self.items(), before)
+        self.assertEqual(self.told("no day"), want)
+
+    def test_a_done_line(self):
+        self.row("shaline")
+        self.row("wordline")
+        self.row("own", done="2025-11-05 2222222")
+        self.row("kept")
+        self.checked()                                      # `kept` and 5 are open in the store
+        (self.root / "history" / "rows" / "kept" / "row.md").unlink()
+        (self.root / "history" / "rows" / "kept").rmdir()
+        self.write_handoff(without(5))
+        self.done("shaline: x, done 2025-02-30 abcdef1", "- 41 wordline, dropped 2025-13-45 big",
+                  "kept: x, done 2025-11-31 abcdef2", "handoff-5: x, done 0000-00-00",
+                  "own: x, done 2025-02-30 abcdef3", "ghost2: x, done 2025-11-05 abcdef4",
+                  "prose: some words of 2025-02-30")
+        self.checked()
+        at = state_db.iso(NOW)
+        self.assertEqual(self.closed("shaline"), ("closed", None, at, "abcdef1", None))
+        self.assertEqual(self.closed("wordline"), ("dropped", None, at, None, "2025-13-45 big"))
+        self.assertEqual(self.closed("kept"), ("closed", None, at, "abcdef2", None))
+        self.assertEqual(self.closed("handoff-5"), ("closed", None, at, None, "0000-00-00"))
+        self.assertEqual(self.closed("own"), ("closed", "2025-11-05", "2025-11-05", "abcdef3",
+                                              None))
+        first_line = len(first.DONE_LINES.splitlines()) + 1
+        want = [("history/handoff-done.md:%d" % (first_line + i), self.LINE, "%s: %s" % pair)
+                for i, pair in enumerate((("shaline", "2025-02-30"), ("wordline", "2025-13-45"),
+                                          ("kept", "2025-11-31"), ("handoff-5", "0000-00-00"),
+                                          ("own", "2025-02-30")))]
+        self.assertEqual(self.told("no day"), want)
+        before = self.items()
+        self.checked(now=NOW + DAY)
+        self.assertEqual(self.items(), before)
+        self.assertEqual(self.told("no day"), want)
+
+    def test_the_second_reader_reads_the_same_days(self):
+        days = self.BAD + ("2025-11-05", "2024-02-29", "2025-02-29", "2025-11-051", "x2025-11-05",
+                           "\u0662\u0660\u0662\u0665-\u0661\u0661-\u0660\u0665 2025-11-06",
+                           "`2025-11-05`", "2025-02-30 2025-11-05", "2025-11-05 2025-02-30")
+        lines = []
+        for i, day in enumerate(days):
+            self.row("cell%d" % i, done=day)
+            self.row("line%d" % i)
+            self.row("sha%d" % i)
+            lines += ["line%d: x, done %s" % (i, day), "sha%d: x, done %s abcdef1" % (i, day)]
+        self.done(*lines)
+        self.checked()
+        it = self.items()
+        read = {s.id: s.closed for s in source_ids.read(str(self.root)) if s.kind == "row"}
+        for i, day in enumerate(days):
+            for kind in ("cell", "line", "sha"):
+                with self.subTest(day, kind=kind):
+                    key = "%s%d" % (kind, i)
+                    self.assertNotEqual(it[key]["status"], "open")
+                    self.assertEqual(read[key], it[key]["done_date"] or "")
+        self.assertEqual([it["cell%d" % i]["done_date"] for i in range(len(self.BAD), len(days))],
+                         ["2025-11-05", "2024-02-29", None, None, None, "2025-11-06", "2025-11-05",
+                          None, "2025-11-05"])
+
+    def test_a_replay_holds_them_in_the_snapshot(self):
+        """No day is no day of over 90 days ago: the closure is the import's own moment."""
+        self.row("cell", done="2025-02-30 1111111")
+        self.row("line")
+        self.done("line: x, done 2025-02-30 abcdef1")
+        rc, out, _err = self.work("import-rows", str(self.root), "--replay", "--json")
+        doc = json.loads(out)
+        self.assertEqual(rc, 0, doc)
+        for key in ("cell", "line"):
+            self.assertNotIn("history/rows/%s/row.md" % key, doc["not_in_a_snapshot"])
+
+
 class TestX7Markdown(Fixture):
     def test_x7_a_pipe_inside_backticks(self):
         rows = [(3, "a \\| b pipe", "S2", "tool", "`history/rows/alpha/row.md`", "open"),
