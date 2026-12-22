@@ -259,11 +259,11 @@ def test_c3_an_entry_queued_while_it_sweeps_keeps_its_folder(box, monkeypatch):
     path.unlink()
     real, swept = checkout.sweep, []
 
-    def sweep(root, live, note=None):
+    def sweep(root, live, note=None, made=None):
         def late():
             path.write_text(json.dumps(entry))
             return live()
-        swept.append(real(root, late, note))
+        swept.append(real(root, late, note, made))
         return swept[-1]
 
     monkeypatch.setattr(checkout, "sweep", sweep)
