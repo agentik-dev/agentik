@@ -363,6 +363,22 @@ class TestP2GateJobs(ScopeBase):
         self.assertEqual((got["worktree"], got["gate"]["id"], got["gate"]["against_tip"],
                           got["gate"]["candidates"]), (None, None, "unknown", ["j1"]))
 
+    def test_the_candidates_of_one_product_name_no_job_of_another(self):
+        tops = {}
+        for name in ("alpha", "beta"):      # one key, and a target neither registers
+            tops[name] = self.product(name, {"shared": row("shared", "w", repo="nowhere")})
+            self.ok(self.work("import-rows", str(tops[name])))
+        self.job("beta-job", tops["beta"], self.head(tops["beta"]), label="shared")
+
+        def told():
+            return {r["records_repo"]: (r["gate"]["against_tip"], r["gate"]["candidates"])
+                    for r in self.ok(self.work("list"))["rows"]}
+
+        self.assertEqual(told(), {"alpha": ("unknown", []), "beta": ("unknown", ["beta-job"])})
+        self.job("alpha-job", tops["alpha"], self.head(tops["alpha"]), label="shared")
+        self.assertEqual(told(), {"alpha": ("unknown", ["alpha-job"]),
+                                  "beta": ("unknown", ["beta-job"])})
+
     def test_a_bound_records_name_is_a_target(self):
         tool = self.product("tool", {})
         self.ok(self.work("import-rows", str(tool)))
