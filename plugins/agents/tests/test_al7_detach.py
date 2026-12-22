@@ -122,6 +122,9 @@ if os.environ.get("AL6_RECORDS_WRITE"):   # al6's Lane on the bubblewrap wall: i
         return real_wrap(argv, read=read, write=list(write) + [os.environ["AL6_RECORDS_WRITE"]],
                          net=net, home=home)
     wall.wrap = wrap
+if hook == "repin":
+    with open(roots.config, "w") as fh:
+        fh.write("api:\n  enabled: true\n  opus_model: claude-opus-5-5\n")
 if hook.startswith("lock:"):
     here = os.path.join(roots.state, "fanouts", hook[5:])
     for _i in range(200):   # once the parent has named this child in child.json
@@ -370,6 +373,31 @@ class FormsTest(Det):
 
 
 class DetachTest(Det):
+    def test_pinned_opus_in_detached_run(self):
+        model = "claude-opus-5-5"
+        self.write_config("api:\n  enabled: true\n  opus_model: %s\n" % model)
+        path = self.mkjob("pin", 1, (("p1", "review"),))
+        rc, out, err = self.detach(path, "--yes")
+        self.assertEqual((rc, out), (0, "pin\n"), err)
+        self.assertIn(model, err)
+        self.started("pin", labels=["p1"])
+        try:
+            with open(os.path.join(self.roots.state, "live", SESSION, "pin.json")) as fh:
+                self.assertEqual(json.load(fh)["shards"][0]["model"], model)
+        finally:
+            self.let_go()
+        self.assertEqual(self.ended("pin")["shards"][0]["model"], model)
+        argv = self.record("p1.json")["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], model)
+        self.assertEqual(self.kinds("pin"), ["reserve", "shard", "settle"])
+
+    def test_model_change_before_detached_child_refused(self):
+        path = self.mkjob("repin", 1, (("p2", "review", "cost"),))
+        rc, out, err = self.detach(path, "--yes", hook="repin")
+        self.assertEqual((rc, out), (2, ""), err)
+        self.assertIn("api.opus_model", err)
+        self.assertEqual((self.kinds("repin"), self.starts()), ([], []))
+
     def test_detach(self):
         from apilane import stubapi
         log = self.log

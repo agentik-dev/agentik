@@ -123,7 +123,7 @@ def with_session(argv, resume=None):
     return argv
 
 
-def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True):
+def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True, lane=None):
     """The child's argv: `claude` first, `--bare` second, the type's flags, then the dirs."""
     t = _types.TYPES.get(getattr(shard, "type", None))
     if t is None:
@@ -147,7 +147,7 @@ def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True):
     if restricted:
         argv.append("--restricted")
     fable = getattr(shard, "fable", False) is True      # al16 T3
-    argv += ["--model", _types.model(t.name, fable), "--effort", _types.effort(t.name, fable)]
+    argv += ["--model", _types.model(t.name, fable, lane=lane), "--effort", _types.effort(t.name, fable)]
     if t.schema is not None:
         argv += ["--json-schema", t.schema]
     argv += ["--append-system-prompt", _types.ROLES[t.name], "--print"]

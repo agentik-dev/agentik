@@ -625,7 +625,8 @@ def cli_run(world, n, *flags, child=False, kinds=None):
                           stdin=io.StringIO(json.dumps(obj)), stdout=out, stderr=stderr)
             return rc, out.getvalue(), "".join(errs)
         folder = _runs.make(world.roots, "w1")[0]
-        _runs.write(world.roots, "w1", "child.json", {"pid": os.getpid(), "pid_started": "s"})
+        _runs.write(world.roots, "w1", "child.json",
+                    {"pid": os.getpid(), "pid_started": "s", "opus_model": T.OPUS})
         log = os.path.join(folder, "log.txt")
         with open(log, "w") as out:
             rc = CLI.main(argv, roots=world.roots, parts=world.parts,
