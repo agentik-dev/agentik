@@ -250,12 +250,14 @@ class TestX2SecondImport(Fixture):
         """On unchanged files: it closes an open item, and its sha and reason reach a closed one."""
         self.checked()
         self.done("child4: the item, done 2025-11-02 abcdef8",
+                  "child2: the item, done",         # with no sha and no reason to tell it by
                   "nosha: the item with no sha, done 2025-10-04 abcdef9",
                   "dropme: the dropped item, dropped 2025-10-02 a better word")
         self.checked(NOW + DAY)
         it = self.items()
         self.assertEqual((it["child4"]["status"], it["child4"]["landed_sha"]),
                          ("closed", "abcdef8"))
+        self.assertEqual(it["child2"]["status"], "closed")
         self.assertEqual(it["nosha"]["landed_sha"], "abcdef9")
         self.assertEqual(it["dropme"]["close_reason"], "2025-10-02 a better word")
 
@@ -298,7 +300,8 @@ class TestX3WayBack(Fixture):
 
 class TestX4Lines(Fixture):
     NEAR = ("` history/rows/child1/row.md`", " history /rows/ child1/row.md",
-            "`history/rows/child1/row.md", "History/Rows/child1/row.md", "history/rows/child1/ROW.md",
+            "`history/rows/child1/row.md", "History/Rows/child1/row.md",
+            "history/rows/child1/ROW.md",
             "./history/rows/child1/row.md", "history/rows/child1/row.md/",
             "history/rows/child1/", "history/rows/child1", "`history/rows/child1`",
             "``history/rows/child1/row.md``",
