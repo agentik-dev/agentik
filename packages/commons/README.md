@@ -53,7 +53,7 @@ Bootstrap installation and the multi-host control plane (`./setup`, `status`, `d
 
 ## Tests
 
-Python stdlib `unittest`, no venv: `make test` runs `python3 -m unittest discover -s tests`.
+Python stdlib `unittest`, no venv: `make test` runs the tests that `python3 -m unittest discover -s tests` finds, each file in a process of its own, at most four at once (`AGENTIK_CPUS` sets the count), by the repository's `scripts/root-tests`. In a copy of this folder alone it runs that plain command, and says so.
 
 ## Design of record
 

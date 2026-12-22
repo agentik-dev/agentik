@@ -19,13 +19,27 @@ PREFIX ?= $(HOME)/.local
 PYTHON ?= python3
 FLOOR ?= /usr/bin/python3
 FRONT_DOOR_MAX_LINES := 120
+# The repository's runner of a folder's tests; empty where this folder stands alone (a copy or a
+# checkout of it with no repository around it).
+ROOT_TESTS := $(wildcard $(abspath $(REPO)/../..)/scripts/root-tests)
+# The files that take the longest, slowest first; the runner starts them first. A name that is gone
+# costs time and nothing else.
+SLOW_TESTS := test_settle.py test_records_cut.py test_door_probe.py test_lc1_line_corpus.py \
+	test_i1_fix_search_target.py
 
 .PHONY: check test lint hygiene recordlint marketplace-check voice voice-check surface-check local-marketplace install help
 
 check: test lint hygiene recordlint marketplace-check voice-check surface-check
 
+# Each file in a process of its own, at most 4 at once (AGENTIK_CPUS), red unless each test that
+# the plain command finds ran once; the plain command itself where there is no such runner.
 test:
+ifneq ($(ROOT_TESTS),)
+	$(PYTHON) $(ROOT_TESTS) --first $(SLOW_TESTS)
+else
+	@echo 'commons: no scripts/root-tests above this folder: its tests run in one process'
 	$(PYTHON) -m unittest discover -s tests
+endif
 
 lint:
 	sh -n bin/agentik
@@ -87,7 +101,7 @@ install:
 
 help:
 	@echo 'make check              test, lint, hygiene, recordlint, marketplace-check and voice-check'
-	@echo 'make test               the stdlib unittest suite'
+	@echo 'make test               the stdlib unittest suite, each file in a process of its own'
 	@echo 'make lint               sh -n on the front door and sync, the feature runner parsed, the front door line bound, the README top'
 	@echo 'make hygiene            the hygiene scan of this repo'
 	@echo 'make recordlint         HANDOFF.md and NICE_TO_HAVE.md against their tables'
