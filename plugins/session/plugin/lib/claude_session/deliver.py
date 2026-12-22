@@ -237,7 +237,7 @@ def hold(repo, root, env):
         return "unattended run %s, row %s" % (st.get("run"), running.get("row"))
     key = gate.repo_key(repo)
     for e in gate.entries(root):
-        if gate.entry_key(e) == key:
+        if gate.entry_key(e) == key and not gate.is_closed(root, e):
             return "gate job %s on %s" % (e.get("id"), gate.key_name(e))
     return None
 

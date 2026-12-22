@@ -213,8 +213,8 @@ def test_file_bytes_unchanged_against_base(tmp_path, name):
 @pytest.mark.parametrize("name", ["told", "flake"])
 def test_the_row_comes_after_the_line_and_the_queue(tmp_path, monkeypatch, name):
     """S3: a store held for its whole timeout delays no waiter: at the upsert the result
-    stands, the entry is out of the queue and the caller's line is written; on the flake's road,
-    which sends no line, the first two."""
+    stands and the caller's line is not written yet, so the entry stands too, for the next runner
+    (s2-gate-import-drift R10, R24); on the flake's road, which sends no line, it is out."""
     w = World(tmp_path)
     make_store(w)
     real, seen, pruned = state_db.upsert_gate_result, [], []
@@ -230,7 +230,7 @@ def test_the_row_comes_after_the_line_and_the_queue(tmp_path, monkeypatch, name)
         prune(root, now))[1])
     w.plan["a"] = (100, 1)
     gid = serve(w, "a", *((STOP, HIGH) if name == "flake" else ()))
-    assert seen[0] == (gid, True, False, False, False)
+    assert seen[0] == (gid, True, name == "told", False, False)
     assert len(seen) == (2 if name == "flake" else 1)
 
 

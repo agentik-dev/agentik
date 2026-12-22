@@ -1200,13 +1200,12 @@ def test_a_runner_dead_in_its_store_write_loses_no_line(m_, monkeypatch, by, cha
     raw = entry.read_bytes()
     dies_at(monkeypatch, state_db, "upsert_gate_result", w)
     assert w.result(gid)["exit"] == 0 and (box_of(w, chain), w.posts, rows(db)) == ([], [], [])
-    if by == "step":                                    # as a death before the entry went leaves it
+    if by == "step":                                    # as the death of another runner leaves it
         gate._write_private(entry, raw.decode())
         (gate.gate_dir(w.root) / "runner.json").unlink()
     told = telling(w, monkeypatch, db, gid)
-    stands = by == "step" or chain is not None
     work(w)
-    assert told == [("inbox", True, stands), ("post", True, stands)]
+    assert told == [("inbox", True, True), ("post", True, True)]
     assert box_of(w, chain) == [gid] and len(w.posts) == 1 and len(w.spawned) == 1
     assert gate.entries(w.root) == [] and w.result(gid)["exit"] == 0
 

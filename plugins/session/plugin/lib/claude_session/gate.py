@@ -289,10 +289,12 @@ def _hand(root, gid: str):
     raise OSError(f"the drop mark of {gid} kept moving")
 
 
-def _sweep_drops(root) -> set:
+def _sweep_drops(root, tell=None) -> set:
     """Build 2, S7: the ids a drop has in hand, each mark whose flock is held; a mark whose
     flock is free is a dead drop's and goes, its entry then queued as it was, or, where the
-    drop wrote its result, dropped by the step as any entry beside its result is."""
+    drop wrote its result, dropped by the step as any entry beside its result is. Before the
+    mark goes its id is handed to `tell` (`_sweep_told`), since the mark may be all that still
+    names a job whose drop died before it told anyone (s2-gate-import-drift R24)."""
     held = set()
     try:
         names = os.listdir(_queue(root))
@@ -311,6 +313,8 @@ def _sweep_drops(root) -> set:
         except OSError:
             held.add(gid)
         else:
+            if tell is not None:
+                tell(gid)
             _unlink(_queue(root) / name)
         finally:
             os.close(fd)
@@ -1321,7 +1325,7 @@ def is_reclaim(e: dict) -> bool:
 
 def reclaim_open(root) -> dict | None:
     """hw10 R1: the reclaim entry queued or running, else None."""
-    return next((e for e in entries(root) if is_reclaim(e)), None)
+    return next((e for e in entries(root) if is_reclaim(e) and not is_closed(root, e)), None)
 
 
 def reclaim_enqueue(root, env, now) -> tuple[dict, str]:
@@ -1437,6 +1441,15 @@ def entries(root, strict: bool = False) -> list[dict]:
         if e is not None and e.get("id") == stem:
             out.append(e)
     return sorted(out, key=lambda e: _counter(e["id"]))
+
+
+def is_closed(root, e: dict) -> bool:
+    """Whether `e`, an entry of no chain, stands beside its own result, as it does until the
+    store's row is written (`_finish`): it waits for nothing and holds nothing, so a reader
+    takes it as gone (s2-gate-import-drift R24). The result is one that `status` shows."""
+    r = None if e.get("chain") else _load(result_path(root, e["id"]))
+    return r is not None and r.get("id") == e["id"] and type(r.get("exit")) is int \
+        and 0 <= r["exit"] <= 255
 
 
 def runner_info(root, strict: bool = False) -> dict | None:
@@ -1973,12 +1986,14 @@ def _sweep_checkouts(root, fx: Fx) -> None:
 
 def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
             note: str | None = None, flake: bool | None = None, pgid=None) -> dict:
-    """Write result.json last, atomically, so that a held store delays no waiter; drop the entry,
-    a chain's once its line is written; then the store's row (`_store_row`); tell the inbox and
-    ntfy, which a store that fails delays by its own timeout at most (s2-gate-import-drift R10);
-    then the checkout that the job left, once its group `pgid` is gone (`_drop_checkout`). hw5 F3:
-    a red whose stop line was found (`flake` not None) keeps `RED_KEYS`; a flake's rerun is
-    queued before its result is written, which names it, and no line is sent for it."""
+    """Write result.json last, atomically, so that a held store delays no waiter; then the
+    store's row (`_store_row`); drop the entry, a chain's once its line is written; tell the
+    inbox and ntfy, which a store that fails delays by its own timeout at most
+    (s2-gate-import-drift R10). A runner that dies at the store has told nobody, and the entry
+    is where the next one finds a job that no runner's file names (`_step`, R24). Then the
+    checkout that the job left, once its group `pgid` is gone (`_drop_checkout`). hw5 F3: a red
+    whose stop line was found (`flake` not None) keeps `RED_KEYS`; a flake's rerun is queued
+    before its result is written, which names it, and no line is sent for it."""
     gid = e["id"]
     d = entry_dir(root, gid)
     _mkdir(d)
@@ -2020,8 +2035,6 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
     def take():
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
-    if "chain" not in result:                         # a chain's goes after its line (`_tell`)
-        take()
     _store_row(root, fx, result)
     _tell(root, fx, cfg, result, take)
     _drop_checkout(root, fx, e, pgid)
@@ -2372,13 +2385,29 @@ def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
 
 def _tell_untold(root, fx: Fx, cfg: dict, gid: str) -> None:
     """s2-gate-import-drift R22: a result with no `STORE_ENDED` mark is a runner's that died
-    before it told anyone (R10's order): write the store's row, then send the line and the post;
-    the caller takes the entry out after. One with its mark is told no second time, nor one a
-    live `gate drop` has in hand, which tells it itself; that is read before the mark, since the
-    drop lets go only after it. A flake has its row alone: its rerun's line is the one, or
-    `_not_rerun` sent it."""
+    before it told anyone (R10's order), and is told now (`_tell_ended`); the caller takes the
+    entry out after. One a live `gate drop` has in hand is left to it, which tells it itself;
+    that is read before the job's mark, since the drop lets go only after it. Where that drop
+    then dies, the sweep of its own mark tells the job (`_sweep_told`)."""
+    if gid not in _sweep_told(root, fx, cfg):
+        _tell_ended(root, fx, cfg, gid)
+
+
+def _sweep_told(root, fx: Fx, cfg: dict) -> set:
+    """`_sweep_drops`, each dead drop's job told where the drop had not (R24). A rerun taken
+    out is left to `_not_rerun`, which sent the first's line or sends it at the entry."""
+    def tell(gid):
+        if (_load(result_path(root, gid)) or {}).get("flake") != NOT_RERUN:
+            _tell_ended(root, fx, cfg, gid)
+    return _sweep_drops(root, tell)
+
+
+def _tell_ended(root, fx: Fx, cfg: dict, gid: str) -> None:
+    """Of a result with no `STORE_ENDED` mark, whose writer is dead: the store's row, then the
+    line and the post. One with its mark is told no second time. A flake has its row alone: its
+    rerun's line is the one, or `_not_rerun` sent it."""
     result = _load(result_path(root, gid))
-    if result is None or result.get("id") != gid or gid in _sweep_drops(root) \
+    if result is None or result.get("id") != gid \
             or (entry_dir(root, gid) / STORE_ENDED).exists():
         return
     _store_row(root, fx, result)
@@ -2680,7 +2709,7 @@ def _step(root, fx: Fx, cfg: dict, s: _Set) -> bool:
     if _reap(root, fx, cfg, s):
         return True
     running = [c.e for c in s.running]
-    busy = {x["id"] for x in running} | _sweep_drops(root)     # build 2, S7: in a drop's hand
+    busy = {x["id"] for x in running} | _sweep_told(root, fx, cfg)   # S7: in a drop's hand
     es = [e for e in entries(root) if e["id"] not in busy]
     for e in es:
         if result_path(root, e["id"]).exists():       # a runner died after its result
@@ -3353,7 +3382,9 @@ def drop(root, gid: str, fx: Fx | None = None, alive=_alive) -> tuple[int, str]:
         e, r = _load(path), _load(result_path(root, gid))
         if r is not None or e is None:                      # it ended in between
             r = r or _load(result_path(root, gid))
-            _unlink(drop_path(root, gid))
+            if r is None or (entry_dir(root, gid) / STORE_ENDED).exists():
+                _unlink(drop_path(root, gid))
+            # else a drop this one waited on died before it told: the sweep tells it (R24)
             return (0, wait_line(resolved(root, r))) if r is not None \
                 else (2, f"gate drop: no gate {gid} under {gate_dir(root)}")
         cfg = _config(fx.env, fx.log)
@@ -3437,6 +3468,8 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
     live = r if r and alive(r.get("pid")) else None
     run = [gid for gid, _ in _pairs(r)] if live else []
     es = entries(root, strict)
+    if not strict:                                      # strict counts keep it, as main's rule
+        es = [e for e in es if not is_closed(root, e)]
     names = _result_names(root, strict)
     held = _load(gate_dir(root) / HOLDS) or {}
     byid = {e["id"]: e for e in es}
