@@ -1239,6 +1239,23 @@ def test_the_line_and_the_post_go_out_once(m_, monkeypatch, chain):
     assert gate.entries(w.root) == [] and len(w.posts) == 2
 
 
+def test_a_recovery_leaves_a_live_drop_its_own_line(m_, monkeypatch):
+    """G3: a result with no mark whose `gate drop` is still at its store write is the drop's to
+    tell; once the drop is dead it is the recovery's."""
+    w = m_
+    w.ntfy()
+    told = telling(w, monkeypatch, make_store(w), gid := queue(w))
+    gate._mkdir(gate.entry_dir(w.root, gid))
+    gate._write_private(gate.result_path(w.root, gid), json.dumps(
+        {"id": gid, "repo": str(w.repo), "exit": 130, "ended": w.t, "caller": "s1"}))
+    for held, want in ((True, []), (False, ["inbox", "post"])):
+        gate._write_private(gate.gate_dir(w.root) / "runner.json", json.dumps(
+            {"pid": 1, "since": w.t, "running": [{"id": gid, "pgid": None}]}))
+        with gate._hand(w.root, gid) if held else contextlib.nullcontext():
+            gate._recover(w.root, w.fx(), gate._config(w.fx().env, w.logs.append))
+        assert [x[0] for x in told] == want
+
+
 def test_a_flakes_line_still_waits_for_its_reruns(m_, monkeypatch):
     """A flake's result whose runner died in the store write has its row, and no line of its
     own: the rerun's is the one."""

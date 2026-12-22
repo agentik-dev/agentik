@@ -2057,22 +2057,11 @@ def _store_row(root, fx: Fx, result: dict) -> None:
     nothing is made or said. The store never changes a job: whatever it raises is one line of
     the job's log, and `gate import-results` mends the row. An older store is not moved here,
     since the move may hold the runner for 30 s of git (`state_db.MIGRATE_BUDGET`). Its end,
-    whatever it was, is the job's `STORE_ENDED` file, which `_store_ended` waits for."""
+    failed or not, is the job's `STORE_ENDED` file, which `_store_ended` waits for; a runner
+    that dies here leaves none, and the next one tells the job (`_tell_untold`)."""
     gid = result["id"]
     try:
-        path = store_path(fx.env)
-        version = store_version(path)
-        if version is None:
-            return
-        from agentik_core import state_db
-        if version != state_db.SCHEMA_VERSION:
-            raise state_db.Unavailable(f"schema version {version}, not {state_db.SCHEMA_VERSION}"
-                                       if version else "the file holds no schema")
-        conn = state_db.open(path)
-        try:
-            state_db.upsert_gate_result(conn, result, result_path(root, gid))
-        finally:
-            conn.close()
+        _upsert_row(root, fx, result)
     except Exception as err:                            # noqa: BLE001 - R2: no job is changed
         why = " ".join(str(err).split()) or type(err).__name__
         try:
@@ -2081,11 +2070,26 @@ def _store_row(root, fx: Fx, result: dict) -> None:
                           .encode("utf-8", "replace"))
         except OSError:
             pass
+    try:                                                # never in a `finally`: R22
+        (entry_dir(root, gid) / STORE_ENDED).touch(mode=0o600)
+    except OSError:                                     # a waiter then waits its bound
+        pass
+
+
+def _upsert_row(root, fx: Fx, result: dict) -> None:
+    path = store_path(fx.env)
+    version = store_version(path)
+    if version is None:
+        return
+    from agentik_core import state_db
+    if version != state_db.SCHEMA_VERSION:
+        raise state_db.Unavailable(f"schema version {version}, not {state_db.SCHEMA_VERSION}"
+                                   if version else "the file holds no schema")
+    conn = state_db.open(path)
+    try:
+        state_db.upsert_gate_result(conn, result, result_path(root, result["id"]))
     finally:
-        try:
-            (entry_dir(root, gid) / STORE_ENDED).touch(mode=0o600)
-        except OSError:                                 # a waiter then waits its bound
-            pass
+        conn.close()
 
 
 def import_results(root, env) -> int:
@@ -2348,9 +2352,9 @@ def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
     if "chain" in result:
         # Brief 2, R2: a chain's line is written while its entry is still queued, so a
         # `wait_chain` that reads no open job then reads the line, and never answers 2 in
-        # between. A runner that dies here leaves the entry beside its result, which the
-        # next one only drops (`_recover`, `_step`): the line is not written twice. One that
-        # dies after the result and before the line leaves no line, as before this order.
+        # between. A runner that dies here leaves the entry beside its result and its mark,
+        # which the next one only drops (`_recover`, `_step`): the line is not written twice.
+        # One that died before the mark told nothing, and the next one does (`_tell_untold`).
         try:
             inbox_write(root, caller, result)
         except OSError as err:
@@ -2364,6 +2368,22 @@ def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
     err = notify(result, cfg, fx.post)
     if err:
         fx.log(err)
+
+
+def _tell_untold(root, fx: Fx, cfg: dict, gid: str) -> None:
+    """s2-gate-import-drift R22: a result with no `STORE_ENDED` mark is a runner's that died
+    before it told anyone (R10's order): write the store's row, then send the line and the post;
+    the caller takes the entry out after. One with its mark is told no second time, nor one a
+    live `gate drop` has in hand, which tells it itself; that is read before the mark, since the
+    drop lets go only after it. A flake has its row alone: its rerun's line is the one, or
+    `_not_rerun` sent it."""
+    result = _load(result_path(root, gid))
+    if result is None or result.get("id") != gid or gid in _sweep_drops(root) \
+            or (entry_dir(root, gid) / STORE_ENDED).exists():
+        return
+    _store_row(root, fx, result)
+    if result.get("flake") not in (FLAKE, NOT_RERUN):
+        _tell(root, fx, cfg, result, lambda: None)
 
 
 def _left(root, e: dict, now) -> dict | None:
@@ -2617,8 +2637,9 @@ def _reap(root, fx: Fx, cfg: dict, s: _Set) -> bool:
 
 def _recover(root, fx: Fx, cfg: dict) -> None:
     """A runner.json while this runner holds the flock is a dead runner's: for each entry
-    it names, kill the group, when it names one, write 125 unless a result is there, and
-    remove the checkout the job left; drop the file."""
+    it names, kill the group, when it names one, write 125 unless a result is there, which is
+    told where it was not (`_tell_untold`), and remove the checkout the job left; drop the
+    file."""
     path = gate_dir(root) / "runner.json"
     r = runner_info(root)
     if r is None:
@@ -2629,6 +2650,7 @@ def _recover(root, fx: Fx, cfg: dict) -> None:
         e = _load(_queue(root) / f"{gid}.json") or {"id": gid}
         e["id"] = gid
         if result_path(root, gid).exists():
+            _tell_untold(root, fx, cfg, gid)
             _unlink(_queue(root) / f"{gid}.json")
             _drop_checkout(root, fx, e, pgid)
         else:
@@ -2665,6 +2687,7 @@ def _step(root, fx: Fx, cfg: dict, s: _Set) -> bool:
             if (_load(result_path(root, e["id"])) or {}).get("flake") == NOT_RERUN:
                 _not_rerun(root, fx, cfg, e)          # hw5b D1: a take-out cut short
             else:
+                _tell_untold(root, fx, cfg, e["id"])
                 _unlink(_queue(root) / f"{e['id']}.json")
             return True
     _sweep_marks(root)
