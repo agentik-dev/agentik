@@ -23,7 +23,8 @@ from test_gate import ENV, World
 STOP = b"--- a test\npanic: test timed out after 10m0s\n"
 LOW, HIGH = (0.5, 0.5, 0.5), (20.0, 9.0, 9.0)
 COLUMNS = ("job_id, repo_path, head_sha, label, command, state, exit_code, started_at, ended_at, "
-           "seconds, log_path, result_json, land_on_green, caller")
+           "seconds, log_path, result_json, land_on_green, caller, base_tree, head_tree, "
+           "selection_reason, completed_components")
 
 
 def store_path(w) -> Path:
@@ -149,7 +150,7 @@ def test_finished_job_has_row_equal_to_file(tmp_path):
     path = str(gate.result_path(w.root, gid))
     assert rows(db) == [(gid, r["repo"], r["head"], r.get("label"), json.dumps(r["command"]),
                          "exit", 0, state_db.iso(r["started"]), state_db.iso(r["ended"]),
-                         r["seconds"], r["log"], path, 0, "s1")]
+                         r["seconds"], r["log"], path, 0, "s1", None, None, None, None)]
     assert rows(db) == [state_db._gate_row(r, path)]
     assert "state.db" not in log_of(w, gid)
 
@@ -416,7 +417,7 @@ def test_store_unavailable_job_unchanged(tmp_path, monkeypatch, name):
             after.callback(db.parent.chmod, 0o700)
         else:
             monkeypatch.setattr(state_db, "upsert_gate_result", raises(KeyError("made up")))
-    why = {"unavailable": "too old an SQLite", "too_new": "above 2", "empty": "no schema"}
+    why = {"unavailable": "too old an SQLite", "too_new": "above 3", "empty": "no schema"}
     _w, _gid, db = same_as_without(tmp_path, spoil, why.get(name, ""), code=3)
     if name == "empty":                                     # no schema is made in it either
         assert db.read_bytes() == b""
@@ -441,10 +442,10 @@ def test_row_refused_job_unchanged(tmp_path):
 
 
 def test_a_version_1_store_is_left_to_the_verbs(tmp_path):
-    """The move to schema 2 may spend 30 s of git, which would hold every other job's end."""
+    """The move to schema 3 may spend 30 s of git, which would hold every other job's end."""
     def spoil(db, after):
         with contextlib.closing(sqlite3.connect(str(db))) as c:
-            c.execute("DELETE FROM schema_version WHERE version = 2")
+            c.execute("DELETE FROM schema_version WHERE version > 1")
             c.commit()
     _w, _gid, db = same_as_without(tmp_path, spoil, "schema version 1")
     with contextlib.closing(state_db.open(str(db), readonly=True)) as c:
@@ -589,7 +590,7 @@ def test_import_the_store_refuses_exits_2(machine_, capsys, monkeypatch, name):
             c.execute("BEGIN IMMEDIATE")
         rc, out, err = verb(capsys)
     assert (rc, out) == (2, "") and err.count("\n") == 1
-    assert ("above 2" if name == "too_new" else "locked") in err
+    assert ("above 3" if name == "too_new" else "locked") in err
 
 
 # ---- R4: a hook never opens the store --------------------------------------------------------

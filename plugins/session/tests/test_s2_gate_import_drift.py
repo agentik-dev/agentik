@@ -25,7 +25,7 @@ from claude_session import cli, commit, deliver, doctor, gate, land, resolver
 
 from test_doctor import machine  # noqa: F401 - the fixture
 from test_gate import ENV, World
-from test_s2_gate_dualwrite import HIGH, STOP, make_store, rows, serve, store_path, tree
+from test_s2_gate_dualwrite import COLUMNS, HIGH, STOP, make_store, rows, serve, store_path, tree
 
 DRIFT = re.compile(r"^gate: (\d+) finished jobs? (is|are) not in the store \(state\.db\); "
                    r"agentik session gate import-results$")
@@ -98,9 +98,8 @@ def test_status_counts_what_the_store_lacks_and_is_the_base_at_zero(m_):
     assert run("gate", "status") == base                     # after the verb: the base's bytes
     forget(db)
     with contextlib.closing(sqlite3.connect(str(db))) as c:  # one row back: the count is 1
-        c.execute("INSERT INTO gate_jobs VALUES (%s)" % ",".join("?" * 14),
-                  state_db._gate_row(w.result(sorted(os.listdir(gate.gate_dir(w.root)))[0]),
-                                     "x"))
+        row = state_db._gate_row(w.result(sorted(os.listdir(gate.gate_dir(w.root)))[0]), "x")
+        c.execute("INSERT INTO gate_jobs (%s) VALUES (%s)" % (COLUMNS, ",".join("?" * 18)), row)
         c.commit()
     assert DRIFT.match(run("gate", "status")[1].splitlines()[-1]).group(1) == "1"
 
@@ -947,7 +946,8 @@ def test_a_job_that_ends_during_the_check_has_its_row(m_, monkeypatch):
 
     def ends(conn, p):
         with contextlib.closing(sqlite3.connect(str(db))) as c:
-            c.execute("INSERT INTO gate_jobs VALUES (%s)" % ",".join("?" * len(saved)), saved)
+            c.execute("INSERT INTO gate_jobs (%s) VALUES (%s)"
+                      % (COLUMNS, ",".join("?" * len(saved))), saved)
             c.commit()
         return real(conn, p)
     monkeypatch.setattr(state_db, "_import_one", ends)

@@ -1201,7 +1201,7 @@ class Bare(Base):
 
 class TestReadonlyBare(Bare):
     def test_s10_a_store_with_no_side_files_is_read(self):
-        for version in (1, 2):
+        for version in (1, 3):
             with self.subTest(version=version):
                 if self.db.exists():
                     self.db.unlink()
@@ -1235,7 +1235,7 @@ class TestReadonlyBare(Bare):
         link.symlink_to(self.db)
         c = state_db.open(str(link), readonly=True)
         self.conns.append(c)
-        self.assertEqual(state_db.schema_version(c), 2)
+        self.assertEqual(state_db.schema_version(c), 3)
 
     def test_s10_the_second_open_never_makes_a_store(self):
         self.open().close()
@@ -1248,7 +1248,7 @@ class TestReadonlyBare(Bare):
 
     def newer(self):
         c = self.open()
-        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (3, 'x', 'y')")
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (4, 'x', 'y')")
         c.close()
 
     def test_s10_a_newer_store_with_no_side_files_is_too_new(self):
@@ -1432,7 +1432,7 @@ class TestReadonlyBare(Bare):
                 with mock.patch.object(state_db.sqlite3, "connect", connect):
                     if fails == 1:
                         c = self.open(readonly=True)
-                        self.assertEqual(state_db.schema_version(c), 2)
+                        self.assertEqual(state_db.schema_version(c), 3)
                     else:
                         with self.assertRaises(state_db.Unavailable):
                             self.open(readonly=True)
@@ -1459,12 +1459,17 @@ class TestReadersOfABareStore(Bare):
         super().setUp()
         self.repo = self.tmp / "demo"
         self.repo.mkdir()
+        self.product = self.tmp / "made-up-product"      # its records name is bound before a row
+        self.product.mkdir()
         self.kept = c = self.open()              # open through the first read: the side files stay
+        with state_db._immediate(c):
+            state_db._bind_name(c, str(self.repo), state_db.repo_identity(str(self.product)),
+                                False, NOW)
         c.execute("INSERT INTO work_items (records_repo, key, title, level, status, imported_at)"
                   " VALUES (?, 'lantern-row', 'a made-up row about lanterns', 'S2', 'open', ?)",
                   (str(self.repo), iso(NOW)))
         state_db.park_finding(c, records_repo=str(self.repo), ext_id="n1", level="S3", now=NOW,
-                              identity=state_db.Identity("/made-up/records", "folder"),
+                              identity=state_db.repo_identity(str(self.product)),
                               finding="a made-up finding about lanterns")
         search_cli.index_store(c)
 
@@ -1491,10 +1496,8 @@ class TestReadersOfABareStore(Bare):
         self.assertIn("finding about lanterns", self.both(work_cli.run_findings, ["list"], now=NOW))
 
     def test_s10_state_export(self):
-        product = self.tmp / "made-up-product"
-        product.mkdir()
-        self.both(work_cli.run_state, ["export", str(product)], now=NOW)
-        self.assertIn("lantern-row", (product / "state" / "snapshot-open.json").read_text())
+        self.both(work_cli.run_state, ["export", str(self.product)], now=NOW)
+        self.assertIn("lantern-row", (self.product / "state" / "snapshot-open.json").read_text())
 
     def test_s10_search(self):
         self.assertIn("lantern-row", self.both(search_cli.run_search,
