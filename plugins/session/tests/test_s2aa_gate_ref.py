@@ -59,7 +59,7 @@ READ = ("git rev-list --objects refs/heads/main..HEAD > %s/objects",
         "git show HEAD:new.txt > %s/shown")
 
 
-# ---- the objects ---------------------------------------------------------------------------------
+# ---- the objects --------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("last, code", [("true", 0), ("exit 3", 2)], ids=["green", "red"])
 def test_a_gc_in_the_middle_of_a_check_takes_nothing_of_it(lands, last, code):
@@ -84,7 +84,7 @@ def test_a_gc_in_the_middle_of_a_check_takes_nothing_of_it(lands, last, code):
     assert not there(lands, sha)
 
 
-# ---- the ref's end -------------------------------------------------------------------------------
+# ---- the ref's end ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("last, code", [("true", 0), ("exit 3", 2), (KILL, 137)],
                          ids=["green", "red", "SIGKILL"])
@@ -135,7 +135,7 @@ def test_a_landings_ref_stands_while_it_runs_and_is_gone_after(lands, by, last):
     assert (lands.main() == main) is (last != "true")
 
 
-# ---- who reads it --------------------------------------------------------------------------------
+# ---- who reads it -------------------------------------------------------------------------------
 
 def test_neither_scan_nor_the_remote_reads_a_ref(real, pub):  # noqa: F811
     """A ref of another job holds a commit whose tree and message are refused. The landing's two
@@ -172,7 +172,7 @@ def test_neither_scan_nor_the_remote_reads_a_ref(real, pub):  # noqa: F811
                           stderr=subprocess.DEVNULL).returncode != 0
 
 
-# ---- the first run in the checkout's form, by hand -----------------------------------------------
+# ---- the first run in the checkout's form, by hand ----------------------------------------------
 
 @pytest.mark.parametrize("key", [None, OFF], ids=["no file", "no key"])
 def test_the_three_words_by_hand_run_one_check_in_a_checkout(box, key):  # noqa: F811

@@ -217,7 +217,7 @@ def test_the_tree_is_green_where_no_case_touched_it(real):
     same(real, 0)
 
 
-# ---- review 1, F4: untracked and empty folders ----------------------------------------------------
+# ---- review 1, F4: untracked and empty folders --------------------------------------------------
 
 def test_r1f4_untracked_and_empty_folders_a(box):  # noqa: F811
     step(box, {"plugins/alpha/one.md": "one\n"})
@@ -244,7 +244,7 @@ def test_r1f4_untracked_and_empty_folders_b(real):
     assert "is not current" in same(real, 1).said
 
 
-# ---- review 5, F1, and review 6, F1: links in the index alone -------------------------------------
+# ---- review 5, F1, and review 6, F1: links in the index alone -----------------------------------
 
 def test_r5f1_index_only_link_a(box):  # noqa: F811
     at = "plugins/alpha/" + LEDGER
@@ -287,7 +287,7 @@ def test_r6f1_glob_reached_link_b(real, shape):
     assert at in same(real, 2).said
 
 
-# ---- review 7 ------------------------------------------------------------------------------------
+# ---- review 7 -----------------------------------------------------------------------------------
 
 def test_r7f1_link_to_dot_git(real):
     """`.git` is a file in every linked worktree, the checkout too, and a folder in a clone:
@@ -326,7 +326,7 @@ def test_r7f2_top_venv_a(box):  # noqa: F811
     split(box, 1, 0)
 
 
-# ---- review 8 ------------------------------------------------------------------------------------
+# ---- review 8 -----------------------------------------------------------------------------------
 
 def test_r8f1_folded_link(real):
     step(real, links={"plugins/alpha/agents.md": "../../README.md"}, listed=True)
@@ -335,7 +335,7 @@ def test_r8f1_folded_link(real):
     assert "'plugins/alpha/AGENTS.md'" in said and "'plugins/alpha/agents.md'" in said
 
 
-# ---- review 9: an input file that the user's excludes file alone hides ---------------------------
+# ---- review 9: an input file that the user's excludes file alone hides --------------------------
 
 def test_r9f1_components_a(box):  # noqa: F811
     text = "alpha\tplugins/alpha\tx\n"
@@ -378,7 +378,7 @@ def test_r9f3_allow_b(real):
     assert "notes.md" in same(real, 1).said
 
 
-# ---- reviews 10 and 11: what a range reads -------------------------------------------------------
+# ---- reviews 10 and 11: what a range reads ------------------------------------------------------
 
 NO_BINARY = ("if git log -p main..HEAD -- notes | grep -aq '^Binary files\\|^+.*%s'; "
              "then exit 1; fi")
@@ -464,7 +464,7 @@ def test_r11f1_scanner_diff_b(real, case):
     assert "notes/x.bin  person" in same(real, 1).said
 
 
-# ---- probe N5: an ignored .gitattributes that unsets, or sets, an attribute of a list ------------
+# ---- probe N5: an ignored .gitattributes that unsets, or sets, an attribute of a list -----------
 
 ALPHA = "plugins/alpha/"
 # the commit's files (`.gitignore` is added to the tree's), the worktree's own file, and the
@@ -536,7 +536,7 @@ def test_n5_d2a_b(real):
     same(real, 0)
 
 
-# ---- the row's "Why": the repository's own files, a mark, and the user's attributes --------------
+# ---- the row's "Why": the repository's own files, a mark, and the user's attributes -------------
 
 def set_attribute(at):
     return "[ \"$(git check-attr text -- Makefile)\" = 'Makefile: text: set' ] || exit %d" % at
@@ -586,7 +586,7 @@ def test_global_attributes(box, by):  # noqa: F811
     split(box, 0, 1)
 
 
-# ---- mr4-gate, N1 to N3: what check-affected selects, and whether it runs it ----------------------
+# ---- mr4-gate, N1 to N3: what check-affected selects, and whether it runs it --------------------
 
 AFFECTED = "%s -B %s/scripts/check-affected" % (PY, TOP)
 
@@ -657,7 +657,7 @@ def test_mr4_n1_n2_n3_marked(box):  # noqa: F811
     assert (was.said.split(), now.said.split()) == (["commons"], ["commons", "runner"])
 
 
-# ---- the refuter's F15: an intent-to-add entry, and the repository's own configuration -----------
+# ---- the refuter's F15: an intent-to-add entry, and the repository's own configuration ----------
 
 def test_r2n1_intent_to_add_a(box):  # noqa: F811
     write(box.tree, {"plugins/alpha/CLAUDE.md": "in no commit\n"})
