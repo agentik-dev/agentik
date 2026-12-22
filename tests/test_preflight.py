@@ -4,15 +4,22 @@ component, the path and the fix (hq session 2026-12-13-9, job 7764)."""
 
 import os
 import re
+import resource
 import stat
 import subprocess
 import sys
-import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # its siblings, run by name
 from test_affected import SCRIPT  # noqa: E402
 from test_import import AFFECTED, ENV, IMPORT, PY, Base, commit, git, make_repo  # noqa: E402
+
+
+def _processor_seconds():
+    """This process's and its ended children's: the wall's clock also counts the other
+    processes of the run (scripts/root-tests) and the machine's load."""
+    return sum(sum(resource.getrusage(who)[:2])
+               for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
 
 
 def _exe(path, body="exit 0"):
@@ -603,9 +610,9 @@ class FunctionTest(Base):
     def test_twelve_components_resolve_in_under_a_second(self):
         rows = [l.split("\t")[:2] for l in (AFFECTED.parent.parent / "components.tsv")
                 .read_text().splitlines() if l[:1].isalpha()]
-        t = time.monotonic()
+        began = _processor_seconds()
         SCRIPT.preflight(self.root, rows, path=str(self.bin), pyenv=str(self.pyenv), environ={})
-        self.assertLess(time.monotonic() - t, 1.0)
+        self.assertLess(_processor_seconds() - began, 1.0)
 
 
 class RunTest(Base):
