@@ -200,12 +200,13 @@ class ProcessesTest(Tree):
         self.files(test_a=ONE % "print('a', __import__('sys').path[:2])",
                    test_b=ONE % "print('b', __import__('sys').argv)", test_c=ONE % "self.fail('c')")
         env = dict(self.env(1), PYTHONUNBUFFERED="1")
-        plain, ours = (subprocess.run(argv, cwd=str(self.top), env=env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True).stdout
-                       for argv in ([sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-                                    [sys.executable, str(RUNNER)]))
-        plain, ours = (re.sub(r"in [\d.]+s", "in", re.sub(r"\['[^]]*unittest[^]]*\]", "ARGV", t))
-                       for t in (plain, ours))
+        said = []
+        for argv in (["-m", "unittest", "discover", "-s", "tests"], [str(RUNNER)]):
+            out = subprocess.run([sys.executable] + argv, cwd=str(self.top), env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            text = re.sub(r"\['[^]]*unittest[^]]*\]", "ARGV", out.stdout)
+            said.append(re.sub(r"in [\d.]+s", "in", text))
+        plain, ours = said
         self.assertIn("FAILED (failures=1)", plain)
         self.assertEqual(ours[:len(plain)], plain)
 

@@ -1,0 +1,315 @@
+#!/usr/bin/python3
+"""root-tests: the root's own tests, each file of tests/ in a process of its own.
+
+Usage: root-tests        from the repository's top, no argument
+
+What runs is what `python3 -m unittest discover -s tests` finds, and the run proves it: a first
+process lists that command's test ids, each file's process runs the same command with its own
+file's name as the pattern and records each id it runs, and the run is red unless the ids that
+ran are the listed ones, each once. It is also red where a file does not import or holds no
+test, a process ends early, by a signal or with a code other than 0, an id is listed twice, or
+nothing is listed.
+
+At most AGENTIK_CPUS files run at once, the gate's grant, never more than 4 and never fewer
+than 1; with it unset or not a whole number, 4, or the cores where there are fewer: a run by
+hand then takes no more than the component suites that `make check` runs next (decisions' 8,
+spec's one for each core). With 1, one process runs every file in discover's order, its output
+straight through.
+
+A file's whole output is printed when the file ends, under a line naming it, so no two mix. The
+last lines name each failing test and each reason the run is red, one line each. The temporary
+folder of the run holds every test's own, and goes with it. INT, TERM or HUP ends every process
+below this one, removes that folder and ends this one by the same signal. The processes stay in
+the caller's process group, so the gate's memory sample and its kill reach them.
+
+Exits: 0 when every listed test ran once and passed, 1 otherwise, 2 on an argument.
+"""
+import collections
+import fnmatch
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+TESTS, PATTERN, MOST = "tests", "test*.py", 4
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# The files that take the longest, slowest first, so that none starts last; the others follow by
+# size. A name that is wrong or gone costs time and nothing else.
+SLOW = ("test_root_hygiene.py", "test_root_index_inputs.py", "test_root_attributes.py",
+        "test_root_gates.py", "test_root_link_reach.py", "test_affected.py", "test_root_links.py")
+
+
+def jobs(environ, cores):
+    try:
+        return min(MOST, max(1, int(environ.get("AGENTIK_CPUS", ""))))
+    except ValueError:
+        return min(MOST, max(1, cores or 1))
+
+
+# In a file's process.
+
+def ids(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from ids(test)
+        else:
+            yield test.id()
+
+
+def worker(record, file):
+    """Runs or lists as `python3 -m unittest discover -s tests` would, writing to record."""
+    sys.path[0] = os.getcwd()   # what -m puts there, in place of scripts/
+    out = open(record, "a", buffering=1)
+
+    def note(*row):
+        out.write(json.dumps(row) + "\n")
+
+    if file == "--list":
+        class Loader(unittest.TestLoader):
+            def loadTestsFromModule(self, module, *args, **kwargs):
+                suite = super().loadTestsFromModule(module, *args, **kwargs)
+                name = module.__name__.rsplit(".", 1)[-1] + ".py"   # a package is no test file
+                if fnmatch.fnmatch(name, PATTERN) and not suite.countTestCases():
+                    note("empty", module.__name__)
+                return suite
+
+        for each in ids(Loader().discover(TESTS)):
+            note("listed", each)
+        note("end")
+        return
+
+    class Result(unittest.TextTestResult):
+        def startTest(self, test):
+            note("start", test.id())
+            super().startTest(test)
+
+        def stopTest(self, test):
+            super().stopTest(test)
+            note("stop", test.id())
+
+        def stopTestRun(self):
+            super().stopTestRun()
+            for kind, rows in (("ERROR", self.errors), ("FAIL", self.failures)):
+                for test, _ in rows:
+                    note("bad", "%s: %s" % (kind, test.id()))
+            for test in self.unexpectedSuccesses:
+                note("bad", "UNEXPECTED SUCCESS: %s" % test.id())
+            note("skipped", len(self.skipped))
+            note("end")
+
+    class Runner(unittest.TextTestRunner):
+        resultclass = Result
+
+    sys.argv = ["python3 -m unittest", "discover", "-s", TESTS] + (["-p", file] if file else [])
+    unittest.main(module=None, testRunner=Runner)
+
+
+# In the run's own process.
+
+class Part(object):
+    """One process: the file it runs ("" for every file), and what it recorded."""
+
+    def __init__(self, folder, n, file, through=False):
+        self.file, self.began, self.took = file, time.monotonic(), 0.0
+        self.record = os.path.join(folder, "%d.record" % n)
+        self.out = None if through else open(os.path.join(folder, "%d.out" % n), "w+b")
+        self.proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--worker", self.record, file],
+            env=dict(os.environ, TMPDIR=folder), stdin=None if through else subprocess.DEVNULL,
+            stdout=self.out, stderr=self.out and subprocess.STDOUT)
+
+    def ended(self):
+        if self.proc.poll() is None:
+            return False
+        self.took = time.monotonic() - self.began
+        return True
+
+    def rows(self, kind):
+        try:
+            with open(self.record) as fh:
+                lines = [json.loads(line) for line in fh if line.endswith("\n")]
+        except OSError:
+            return []
+        return [row[1] if row[1:] else True for row in lines if row[0] == kind]
+
+    def running(self):
+        """The test that had started and not ended when the process last wrote."""
+        return ([""] + self.rows("start"))[-1] if len(self.rows("start")) > len(
+            self.rows("stop")) else ""
+
+    def text(self):
+        if self.out is None:
+            return b""
+        self.out.seek(0)
+        return self.out.read()
+
+    def why(self):
+        """Why this process alone makes the run red, a line each."""
+        code, name, at = self.proc.returncode, self.file or "the one process", self.running()
+        at = ", in %s" % at if at else ""
+        said = []
+        if code < 0:
+            said.append("%s: killed by %s%s" % (name, signal.Signals(-code).name, at))
+        elif not self.rows("end"):
+            said.append("%s: ended with exit %d before its tests did%s" % (name, code, at))
+        for each in self.rows("start"):
+            if each.startswith("unittest.loader._FailedTest."):
+                said.append("%s: does not import" % each.rsplit(".", 1)[1])
+        said += [each for each in self.rows("bad") if "unittest.loader._FailedTest" not in each]
+        if not said and code:
+            said.append("%s: exit %d with no failing test" % (name, code))
+        return said
+
+
+def below(pid):
+    """Every live process under pid, by the process table; ps itself is not one."""
+    ps = subprocess.Popen(["/bin/ps", "-axo", "pid=,ppid=,stat="], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL)
+    kids = collections.defaultdict(list)
+    for line in ps.communicate()[0].split(b"\n"):
+        row = line.split()
+        if len(row) == 3 and int(row[0]) != ps.pid and not row[2].startswith(b"Z"):
+            kids[int(row[1])].append(int(row[0]))
+    found, todo = [], [pid]
+    while todo:
+        new = kids.pop(todo.pop(), [])
+        found, todo = found + new, todo + new
+    return found
+
+
+def end_all(pids):
+    """Stops pids and every process below this one, until a look finds no new one, then kills
+    them: one that is stopped can start no other between the look and the kill."""
+    held, new = [], pids
+    while new:
+        for pid in new:
+            _signal(pid, signal.SIGSTOP)
+        held += new
+        new = [pid for pid in below(os.getpid()) if pid not in held]
+    for pid in held:
+        _signal(pid, signal.SIGKILL)
+    for pid in pids:
+        try:
+            os.waitpid(pid, 0)   # Popen.wait would wait on the lock of a wait this one broke
+        except ChildProcessError:
+            pass
+
+
+def _signal(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass   # ended, or another user's
+
+
+def say(line, raw=b""):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+    if raw:
+        sys.stdout.buffer.write(raw if raw.endswith(b"\n") else raw + b"\n")
+        sys.stdout.buffer.flush()
+
+
+def files():
+    """The names of the files discover loads, in tests/ and each package below it, the slow ones
+    first. One name in two folders is one entry: discover takes both by that pattern."""
+    size = collections.Counter()
+    for folder, below_it, names in os.walk(TESTS):
+        if folder != TESTS and "__init__.py" not in names:
+            below_it[:] = []
+            continue
+        for name in names:
+            if fnmatch.fnmatch(name, PATTERN) and name[:-3].isidentifier():
+                size[name] += os.path.getsize(os.path.join(folder, name))
+    return sorted(size, key=lambda f: (SLOW.index(f) if f in SLOW else len(SLOW), -size[f], f))
+
+
+def judge(listed, empty, parts):
+    """The reasons the run is red: each part's own, the files with no test, then the ids that
+    ran against the listed."""
+    said = [line for part in parts for line in part.why()]
+    said += ["%s: holds no test" % name for name in empty]
+    ran = collections.Counter(each for part in parts for each in part.rows("stop"))
+    want = collections.Counter(listed)
+    said += ["%s: listed %d times by discover" % (i, n) for i, n in want.items() if n > 1]
+    said += ["%s: ran %d times" % (i, n) for i, n in ran.items() if n > 1]
+    lost = [i for i in want if i not in ran]
+    if lost:
+        said.append("%d listed tests did not run to their end: %s%s" % (
+            len(lost), ", ".join(lost[:5]), ", ..." if lost[5:] else ""))
+    said += ["%s: ran and discover does not list it" % i for i in ran if i not in want]
+    return said
+
+
+def run(folder, most):
+    began, live, done = time.monotonic(), [], []
+
+    def stop(signum, _frame):
+        for each in STOPS:
+            signal.signal(each, signal.SIG_IGN)
+        end_all([part.proc.pid for part in live])
+        for part in live:
+            say("root-tests: %s: stopped by %s%s" % (
+                part.file or "the one process", signal.Signals(signum).name,
+                ", in " + part.running() if part.running() else ""), part.text())
+        shutil.rmtree(folder, True)
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for each in STOPS:
+        signal.signal(each, stop)
+    first = Part(folder, 0, "--list")
+    live.append(first)
+    first.proc.wait()
+    live.remove(first)
+    listed = first.rows("listed")
+    if first.proc.returncode or not first.rows("end"):
+        say("root-tests: discover -s %s:" % TESTS, first.text())
+        return ["discover -s %s: the listing ended with exit %d" % (TESTS, first.proc.returncode)]
+    if not listed:
+        return ["discover -s %s: finds no test" % TESTS]
+    queue = files() if most > 1 else [""]
+    while queue or live:
+        while queue and len(live) < most:
+            live.append(Part(folder, 1 + len(done) + len(live), queue.pop(0), most == 1))
+        time.sleep(0.02)
+        for part in [p for p in live if p.ended()]:
+            live.remove(part)
+            done.append(part)
+            if part.file:
+                say("root-tests: %s: %d tests in %.1f s, exit %d" % (
+                    part.file, len(part.rows("stop")), part.took, part.proc.returncode),
+                    part.text())
+    said = judge(listed, first.rows("empty"), done)
+    skipped = sum(sum(part.rows("skipped")) for part in done)
+    say("root-tests: %d of discover's %d tests ran, %d skipped, in %.1f s, processes at once: %d"
+        % (sum(len(part.rows("stop")) for part in done), len(listed), skipped,
+           time.monotonic() - began, most))
+    return said
+
+
+def main(argv):
+    if argv[:1] == ["--worker"]:
+        return worker(*argv[1:])
+    if argv:
+        sys.stderr.write("root-tests: takes no argument; AGENTIK_CPUS sets the processes\n")
+        return 2
+    folder = tempfile.mkdtemp(prefix="root-tests-")
+    try:
+        said = run(folder, jobs(os.environ, os.cpu_count()))
+    finally:
+        shutil.rmtree(folder, True)
+    for line in said:
+        say("root-tests: RED: " + line.replace("\n", " "))
+    if not said:
+        say("root-tests: OK")
+    return 1 if said else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
