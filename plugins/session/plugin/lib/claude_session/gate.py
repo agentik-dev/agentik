@@ -1953,10 +1953,10 @@ def _sweep_checkouts(root, fx: Fx) -> None:
 
 def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
             note: str | None = None, flake: bool | None = None, pgid=None) -> dict:
-    """Write result.json last, atomically, so that a held store delays no waiter; then the
-    store's row (`_store_row`); drop the entry; tell the inbox and ntfy, whose line comes after
-    the store's by the store's own timeout at most (s2-gate-import-drift R10); then the checkout
-    that the job left, once its group `pgid` is gone (`_drop_checkout`). hw5 F3:
+    """Write result.json last, atomically, so that a held store delays no waiter; drop the entry,
+    a chain's once its line is written; then the store's row (`_store_row`); tell the inbox and
+    ntfy, which a store that fails delays by its own timeout at most (s2-gate-import-drift R10);
+    then the checkout that the job left, once its group `pgid` is gone (`_drop_checkout`). hw5 F3:
     a red whose stop line was found (`flake` not None) keeps `RED_KEYS`; a flake's rerun is
     queued before its result is written, which names it, and no line is sent for it."""
     gid = e["id"]
@@ -1997,9 +1997,13 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
         _drop_checkout(root, fx, e, pgid)
         _prune(root, ended)
         return result
+    def take():
+        _unlink(_queue(root) / f"{gid}.json")
+        _unlink(cancel_path(root, gid))
+    if "chain" not in result:                         # a chain's goes after its line (`_tell`)
+        take()
     _store_row(root, fx, result)
-    _tell(root, fx, cfg, result, lambda: (_unlink(_queue(root) / f"{gid}.json"),
-                                          _unlink(cancel_path(root, gid))))
+    _tell(root, fx, cfg, result, take)
     _drop_checkout(root, fx, e, pgid)
     _prune(root, ended)
     return result

@@ -731,6 +731,23 @@ def test_the_inbox_and_the_post_come_once_after_the_store(m_, monkeypatch, how, 
     assert gate.entries(w.root) == [] and w.result(gid)["exit"] == 0
 
 
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+def test_the_entry_leaves_before_the_store_write_but_a_chains_after_its_line(m_, monkeypatch, chain):
+    """A `gate status` read during a held store write shows a finished job as done, as before
+    R10; a chain's entry stays until its line is written, so `gate wait --chain` never answers
+    that the chain has neither."""
+    seen, real = [], gate._store_row
+
+    def row(root, fx, result):
+        seen.append([e["id"] for e in gate.entries(root)])
+        return real(root, fx, result)
+    monkeypatch.setattr(gate, "_store_row", row)
+    gid = queue(m_, chain)
+    work(m_)
+    assert seen == [[gid] if chain else []]
+    assert gate.entries(m_.root) == []
+
+
 # ---- build 3, R11: each place that prints a job's result line ---------------------------------
 
 PLACES = {}
