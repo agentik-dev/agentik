@@ -87,7 +87,8 @@ class ProofTest(Tree):
         self.assertIn("No module named 'no_such_module'", self.run_it().stdout)
 
     def test_a_process_that_is_killed(self):
-        self.files(test_a=ONE % "import os; os.kill(os.getpid(), 9)")
+        # the folder it leaves goes with the run's own (run_it)
+        self.files(test_a=ONE % "import os, tempfile; tempfile.mkdtemp(); os.kill(os.getpid(), 9)")
         for n, name in ((1, "the one process"), (2, "test_a.py")):
             self.red("%s: killed by SIGKILL, in test_a.T.test_one" % name,
                      "1 listed tests did not run to their end: test_a.T.test_one", cpus=(n,))
@@ -248,9 +249,9 @@ class OutputTest(Tree):
             self.assertIn("AssertionError: %s is red" % x, block)
 
     def test_an_error_an_unexpected_success_and_a_class_that_does_not_set_up(self):
-        self.files(test_a=ONE % "raise ValueError('no')",
-                   test_b=(ONE % "pass").replace("    def", "    @unittest.expectedFailure\n    def"),
-                   test_c=ONE % "pass" + "    @classmethod\n    def setUpClass(cls):\n        1 / 0\n")
+        expected = (ONE % "pass").replace("    def", "    @unittest.expectedFailure\n    def")
+        broken = ONE % "pass" + "    @classmethod\n    def setUpClass(cls):\n        1 / 0\n"
+        self.files(test_a=ONE % "raise ValueError('no')", test_b=expected, test_c=broken)
         out = self.run_it(1)
         self.assertEqual(out.returncode, 1)
         self.assertEqual(self.reasons(out), [
@@ -305,7 +306,11 @@ class StopTest(Tree):
                     time.sleep(0.01)
                 pids = [int(pid) for p in want for pid in p.read_text().split()]
                 proc.send_signal(sig)
-                said = proc.communicate(timeout=WAIT)[0]
+                try:
+                    said = proc.communicate(timeout=WAIT)[0]
+                except subprocess.TimeoutExpired:   # gone, below, ends what is left
+                    proc.kill()
+                    said = "no end within %d s" % WAIT
                 self.assertEqual([pid for pid in pids if not self.gone(pid)], [])
                 self.assertEqual(proc.returncode, -sig, said)
                 for x in up:
