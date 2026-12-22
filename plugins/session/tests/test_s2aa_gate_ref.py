@@ -1,0 +1,197 @@
+"""Row s2aa-gate-checkout, packet 4, at the session's level: the ref by which a job holds the commit
+it checks in the source (`refs/agentik/gate/<job>`), and the first run of the checkout's form.
+
+The ref keeps the commit's objects through a `git gc --prune=now` in the source in the middle of a
+check, whatever became of the branch; it is gone after every end of the job, a SIGKILL among them
+once the runner has swept; and no scan and nothing sent to the remote reads it. While main holds no
+`gate.checkout`, the queue gives today's form; the job of the other form is then queued by hand.
+
+Every repository, remote, queue, home and cache is made up, under the test's temp folder, as in
+`test_s2aa_check_job.py`."""
+import os
+import subprocess
+import time
+
+import pytest
+
+from agentik_runner import checkout
+from claude_session import gate, land
+from test_nw5_check_proof import git, run
+from test_s2aa_check_job import (  # noqa: F401  (box, on: the fixtures)
+    FORM_KEYS, OFF, ON, box, on, words)
+from test_s2aa_landing_checkout import (  # noqa: F401  (lands: the fixture)
+    KILL, lands, newest, second, step_hook, steps, wall)
+from test_s2aa_runner_publish import fx
+from test_s2aa_split_cases import PY, TERM, TOP, real, step, write  # noqa: F401
+from test_sq4_tree_proof import bare_main, pub, publish_  # noqa: F401  (pub: the fixture)
+
+HELD = "refs/agentik/gate/"
+
+
+def source(box, *args):
+    """A line of sh, in the job's recipe: git in the source, as its user runs it."""
+    return "git -C %s %s" % (box.path, " ".join(args))
+
+
+def looks(box, name="refs"):
+    """A line of sh that writes which commits the source's gate refs hold."""
+    return source(box, "for-each-ref", "'--format=%(refname) %(objectname)'", HELD,
+                  ">> %s/%s" % (box.out, name))
+
+
+def held(box):
+    return git(box.path, "for-each-ref", "--format=%(refname) %(objectname)", HELD)
+
+
+def queued(box, command, env=None):
+    return gate.enqueue(box.root, os.path.realpath(box.tree), command, env or dict(os.environ), [],
+                        600, "", None, time.time())["id"]
+
+
+def there(box, sha):
+    return subprocess.run(["git", "cat-file", "-e", sha], cwd=box.path,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+GONE = ("worktree remove --force %s", "branch -q -D work", "reflog expire --expire=now --all",
+        "gc -q --prune=now")
+READ = ("git rev-list --objects refs/heads/main..HEAD > %s/objects",
+        "git show HEAD:new.txt > %s/shown")
+
+
+# ---- the objects ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("last, code", [("true", 0), ("exit 3", 2)], ids=["green", "red"])
+def test_a_gc_in_the_middle_of_a_check_takes_nothing_of_it(lands, last, code):
+    """The branch, its worktree and its reflog go, and the source is packed and pruned; the check
+    reads the commit after it and ends as it would have. A second gc, the job over, takes the
+    commit: the ref alone held it."""
+    sha, main = lands.sha, lands.main()
+    step_hook(lands, "check", "set -e", looks(lands),
+              *[source(lands, ln % lands.tree if "%s" in ln else ln) for ln in GONE],
+              looks(lands, "after"), *[ln % lands.out for ln in READ], "set +e", last)
+    gid = queued(lands, words(lands))
+    gate.serve(lands.root, fx())
+    ref = "%s%s %s" % (HELD, gid, sha)
+    assert lands.said("refs") == lands.said("after") == [ref], lands.log(gid)
+    assert (lands.out / "shown").read_text() == "new\n" and lands.said("objects")[0] == sha
+    rec = lands.record(gid)
+    assert (lands.result(gid)["exit"], rec["exit"], rec["clean"]) == (code, code, True)
+    assert (rec["head"], rec["main"], set(rec)) == (sha, main, FORM_KEYS)
+    assert held(lands) == "" and lands.folders() == []
+    assert there(lands, sha)
+    git(lands.path, "gc", "-q", "--prune=now")
+    assert not there(lands, sha)
+
+
+# ---- the ref's end -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("last, code", [("true", 0), ("exit 3", 2), (KILL, 137)],
+                         ids=["green", "red", "SIGKILL"])
+def test_a_checks_ref_stands_while_it_runs_and_is_gone_after(lands, last, code):
+    step_hook(lands, "check", looks(lands), last)
+    gid = queued(lands, words(lands))
+    gate.serve(lands.root, fx())
+    assert lands.result(gid)["exit"] == code, lands.log(gid)
+    assert lands.said("refs") == ["%s%s %s" % (HELD, gid, lands.sha)]
+    assert held(lands) == "" and lands.folders() == []
+
+
+def test_a_cut_checks_ref_is_gone(lands):
+    command = words(lands)[len(gate.self_argv()) + 1:]
+    gid = wall(lands, *command)
+    assert lands.result(gid)["cut"] == gate.CUT_WALL, lands.log(gid)
+    assert (lands.out / "started").exists() and held(lands) == ""
+
+
+def test_a_killed_jobs_ref_goes_with_the_next_runners_sweep(lands, monkeypatch):
+    """The runner that saw the job killed took nothing away; the next one sweeps at its start."""
+    step_hook(lands, "check", KILL)
+    gid = queued(lands, words(lands))
+    with monkeypatch.context() as m:
+        m.setattr(checkout, "remove", lambda *a: False)
+        gate.serve(lands.root, fx())
+    assert lands.result(gid)["exit"] == 137 and gate.entries(lands.root) == []
+    assert held(lands) == "%s%s %s" % (HELD, gid, lands.sha) and lands.folders() == [gid]
+    gate.serve(lands.root, fx())
+    assert held(lands) == "" and lands.folders() == []
+
+
+@pytest.mark.parametrize("last", ["true", "exit 3", KILL], ids=["green", "red", "SIGKILL"])
+@pytest.mark.parametrize("by", ["a landing", "a batch-merge"])
+def test_a_landings_ref_stands_while_it_runs_and_is_gone_after(lands, by, last):
+    main = lands.main()
+    batch = second(lands) if by == "a batch-merge" else None
+    step_hook(lands, "check", looks(lands), last)
+    if batch:
+        run("gate", "train", *batch)
+    else:
+        lands.land()
+    gid = newest(lands)
+    checked = [x[3] for x in steps(lands) if x[0] == "check"]
+    assert lands.said("refs") == ["%s%s %s" % (HELD, gid, checked[0])], lands.log(gid)
+    assert (checked[0] == lands.sha) is (batch is None)
+    assert held(lands) == "" and lands.folders() == []
+    assert (lands.main() == main) is (last != "true")
+
+
+# ---- who reads it --------------------------------------------------------------------------------
+
+def test_neither_scan_nor_the_remote_reads_a_ref(real, pub):  # noqa: F811
+    """A ref of another job holds a commit whose tree and message are refused. The landing's two
+    scans are the root's own, and what main's head is sent as brings nothing of it."""
+    box = real
+    note = {"notes.md": "a %s note\n" % TERM}
+    refused = step(box, note)
+    git(box.path, "update-ref", HELD + "20261219-101112-7", refused)
+    git(box.tree, "reset", "-q", "--hard", "HEAD^")
+    (box.out / "scan").write_text("exec %s -B %s/scripts/root-hygiene --require-private \"$@\"\n"
+                                  % (PY, TOP))
+    text = (box.tree / "Makefile").read_text().split("hygiene:\n")[0]
+    write(box.tree, {"Makefile": text + "hygiene:\n\t@sh {0}\nhygiene-range:\n"
+                     "\t@sh {0} --range \"$(RANGE)\"\n".format(box.out / "scan")})
+    git(box.tree, "commit", "-qm", "work: the root's scans", "--", "Makefile")
+    box.key(ON)
+    box.join_main()
+    make = ["make", "hygiene-range", "RANGE=main..%s" % refused]
+    red = subprocess.run(make, cwd=box.tree, env=land.bare_env(), stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    assert red.returncode == 2 and "notes.md  person" in red.stdout       # read, it is refused
+    box.hook("git for-each-ref '--format=%%(refname)' > %s/own" % box.out, looks(box))
+    rc, out, err = box.land()
+    assert (rc, out) == (0, "land scratch: ok %s, main readied\n" % box.sha), err
+    mine = "%s%s %s" % (HELD, newest(box), box.sha)
+    other = "%s20261219-101112-7 %s" % (HELD, refused)
+    assert sorted(box.said("refs")) == sorted([mine, other])
+    assert box.said("own") == ["refs/heads/main"] and held(box) == other
+    rc, out, err = publish_(box)
+    assert (rc, out) == (0, "publish scratch: ok %s, pushed to origin\n" % box.main()), err
+    assert bare_main(box) == box.main() and held(box) == other
+    assert git(box.bare, "for-each-ref", "refs/agentik/") == ""
+    assert subprocess.run(["git", "cat-file", "-e", refused], cwd=box.bare,
+                          stderr=subprocess.DEVNULL).returncode != 0
+
+
+# ---- the first run in the checkout's form, by hand -----------------------------------------------
+
+@pytest.mark.parametrize("key", [None, OFF], ids=["no file", "no key"])
+def test_the_three_words_by_hand_run_one_check_in_a_checkout(box, key):  # noqa: F811
+    """main holds no key, so `gate run --check` queues today's form. The job of the other form is a
+    command of `gate run`, by the branch's own launcher, and its record is of form 1."""
+    if key:
+        box.key(key)
+    main, tree = box.main(), os.path.realpath(box.tree)
+    assert box.record(box.check())["worktree"] == tree and box.said("pwd") == [tree]
+    box.hook(looks(box))
+    rc, out, err = run("gate", "run", tree, "--label", "s2aa", "--", *words(box))
+    assert rc == 0, err
+    gid = out.split()[1]
+    assert box.result(gid)["exit"] == 0, box.log(gid)
+    assert box.said("revs") == [box.sha, main] and box.count() == 2
+    assert box.said("pwd")[0].endswith("/%s/tree" % gid)
+    assert box.said("refs") == ["%s%s %s" % (HELD, gid, box.sha)]
+    rec = box.record(gid)
+    assert set(rec) == FORM_KEYS and rec["checkout"] == {"form": 1, "venvs": {}}
+    assert (rec["worktree"], rec["head"], rec["main"]) == (tree, box.sha, main)
+    assert (rec["exit"], rec["cut"], rec["clean"]) == (0, None, True)
+    assert box.folders() == [] and held(box) == ""
