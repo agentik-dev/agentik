@@ -36,9 +36,16 @@ import contextlib, os, shutil, signal, subprocess, sys, tempfile, time
 names, pythons, suite = sys.argv[1:3], sys.argv[3:5], sys.argv[5:]
 env = {k: v for k, v in os.environ.items() if k != "SIDE_BY_SIDE"}
 stops, runs = [], []
-for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-    if signal.getsignal(number) != signal.SIG_IGN:
-        signal.signal(number, lambda got, frame: stops.append(got))
+caught = [number for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+          if signal.getsignal(number) != signal.SIG_IGN]
+for number in caught:
+    signal.signal(number, lambda got, frame: stops.append(got))
+
+
+def as_given():  # in a pass, before its Python starts: a stop that came meanwhile ends it
+    for number in caught:
+        signal.signal(number, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def wait(seconds, heed_stops=False):
@@ -51,6 +58,7 @@ def wait(seconds, heed_stops=False):
 
 top = tempfile.mkdtemp(prefix="passes-")
 held = open(os.path.join(top, "held"), "a+b")
+mask = signal.pthread_sigmask(signal.SIG_BLOCK, caught)
 try:
     for name, python, log in zip(names, pythons, (sys.stdout.buffer, held)):
         log.write("test: {}\n{}\n".format(name, " ".join([python] + suite)).encode())
@@ -58,7 +66,10 @@ try:
         runs.append(subprocess.Popen(
             [python] + suite, env=dict(env, TMPDIR=tempfile.mkdtemp(dir=top)),
             stdout=None if len(runs) == 0 else held,
-            stderr=None if len(runs) == 0 else subprocess.STDOUT))
+            stderr=None if len(runs) == 0 else subprocess.STDOUT, preexec_fn=as_given))
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    for run in runs if stops else []:  # a stop from before a pass was there did not reach it
+        run.send_signal(stops[0])
     wait(float("inf"), heed_stops=True)
     if stops and stops[0] == signal.SIGINT:
         wait(2)
