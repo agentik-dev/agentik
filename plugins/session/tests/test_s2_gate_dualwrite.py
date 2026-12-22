@@ -230,7 +230,7 @@ def test_the_row_comes_after_the_line_and_the_queue(tmp_path, monkeypatch, name)
         prune(root, now))[1])
     w.plan["a"] = (100, 1)
     gid = serve(w, "a", *((STOP, HIGH) if name == "flake" else ()))
-    assert seen[0] == (gid, True, False, name == "told", False)
+    assert seen[0] == (gid, True, False, False, False)
     assert len(seen) == (2 if name == "flake" else 1)
 
 
