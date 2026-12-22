@@ -19,6 +19,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import test_statedb_schema2_store as s2  # noqa: E402  (its temp-folder fixture)
+from test_product_scope import version_2  # noqa: E402  (a store by version 2's statements)
 
 try:
     from agentik_core import source_ids
@@ -172,8 +173,7 @@ class TestI2FailsClosed(Fixture):
         error = self.refused("history/rows/no-done/row.md", "no done cell")
         self.assertEqual([(d["kind"], d["id"]) for d in error["dropped"]], [("row", "no-done")])
         self.assertEqual(error["without_source"], [])
-        kept = self.content()       # the verb's open makes a store; no record is in it
-        self.assertEqual({t for t, rows in kept.items() if rows}, {"schema_version"})
+        self.assertIsNone(self.content())       # and no store is made
 
     def test_i2_a_nice_line_of_five_cells(self):
         self.nice(list(FINDINGS.values()) + [FIVE])
@@ -221,6 +221,62 @@ class TestI2FailsClosed(Fixture):
         self.row("beta", row_md("beta", done_line=False))   # the store still holds beta
         self.refused("history/rows/beta/row.md")
         self.assertEqual(self.content(), before)
+
+    def test_i2_a_refused_import_makes_no_store_and_moves_none(self):
+        """Whatever refuses it, a refused import opens the store to read it alone."""
+        def moved():        # the records name is another folder's
+            other = self.tmp / "other" / "proj"
+            other.parent.mkdir(exist_ok=True)
+            self.root.rename(other)
+            self.root = other
+
+        breaks = {
+            "source_mismatch": lambda: self.row("beta", row_md("beta", done_line=False)),
+            "handoff_invalid": lambda: self.order(list(ORDER.values()) + [
+                ORDER[5].replace("a loose", "another")])}
+        real = state_db.open
+
+        def only_read(path, *args, **kw):
+            self.assertTrue(kw.get("readonly") or Path(path).resolve() != self.db,
+                            "the store was opened for writing")
+            return real(path, *args, **kw)
+
+        def version_1():
+            self.schema1([["open"]])
+
+        def version_2_store():
+            version_2(self.db, lambda c: c.execute(
+                "INSERT INTO work_items (records_repo, key, status, imported_at) "
+                "VALUES ('proj', 'k', 'open', '2025-12-01T00:00:00Z')"))
+
+        for name, break_it in breaks.items():
+            for store in (None, version_1, version_2_store, self.verb):
+                with self.subTest(name, store=getattr(store, "__name__", None)):
+                    self.setUp()
+                    self.db = self.tmp / "a folder" / "state.db"
+                    if store:
+                        self.db.parent.mkdir()
+                        if store == self.verb:
+                            self.assertEqual(self.verb()[0], 0)
+                        else:
+                            store()
+                    break_it()
+                    before = self.db.read_bytes() if store else None
+                    with mock.patch.object(state_db, "open", only_read):
+                        rc, doc = self.doc()
+                    self.assertEqual((rc, doc["ok"]), (2, False), doc)
+                    self.assertEqual(self.db.exists(), bool(store))
+                    self.assertEqual(self.db.parent.exists(), bool(store))
+                    if store:
+                        self.assertEqual(self.db.read_bytes(), before)
+        with self.subTest("records_repo_taken"):
+            self.setUp()
+            self.assertEqual(self.verb()[0], 0)
+            moved()
+            before = self.db.read_bytes()
+            with mock.patch.object(state_db, "open", only_read):
+                self.refused(code="records_repo_taken")
+            self.assertEqual(self.db.read_bytes(), before)
 
     def test_i2_an_imported_record_with_no_source_is_named(self):
         whole = state_db.read_handoff

@@ -140,7 +140,8 @@ class TestI1HarnessCliDispatch(unittest.TestCase):
             wdoc = json.loads(out.getvalue())
             self.assertEqual(wdoc["schema"], "agentik.rows/1")
             self.assertEqual(len(wdoc["rows"]), 1)
-            self.assertEqual(len(wdoc["rows"][0]), 22)
+            self.assertEqual(list(wdoc["rows"][0])[22:],
+                             ["records_repo", "lifecycle_status", "stage"])
 
             # 2. findings list --json & findings level
             out, err = io.StringIO(), io.StringIO()
@@ -205,6 +206,86 @@ class TestI1HarnessCliDispatch(unittest.TestCase):
             )
             self.assertEqual(rc, 2)
             self.assertEqual(err.getvalue(), "")
+
+    def run_verb(self, *argv, rc=0):
+        out, err = io.StringIO(), io.StringIO()
+        got = harness_cli.main(list(argv), out=out, err=err, env=self.env)
+        self.assertEqual(got, rc, out.getvalue() + err.getvalue())
+        return out.getvalue()
+
+    def cutover(self, imported=True):
+        """A records repository of one open row, one closed row and a build order; the store is
+        the one `AGENTIK_STATE_DB` names."""
+        tmp_s = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_s.cleanup)
+        self.tmp = Path(tmp_s.name).resolve()
+        (self.tmp / "home").mkdir()
+        self.db = self.tmp / "own" / "state.db"
+        self.env = dict(_clean_env(self.tmp / "home"), AGENTIK_STATE_DB=str(self.db))
+        self.hq = self.tmp / "demo-hq"
+        row = ("# Row %s: a made-up row\n\n| item | value |\n|---|---|\n| repo | hq |\n"
+               "| level | S2 |\n| from | %s |\n| done | %s |\n")
+        _init_git_repo(self.hq, {
+            "history/rows/r1/row.md": row % ("r1", "HANDOFF 1", ""),
+            "history/rows/r2/row.md": row % ("r2", "a plan", "2025-12-01 abcdef1"),
+            "history/rows/r1/build-1.md": "# Build 1\n\n| item | value |\n|---|---|\n"
+                                          "| stage | first build |\n| head | none |\n",
+            "HANDOFF.md": "# Open work\n\n## Build order\n\n"
+                          "| # | item | level | repo | where | state |\n|---|---|---|---|---|---|\n"
+                          "| 1 | the first | S1 | hq | `history/rows/r1/row.md` | open |\n"})
+        if imported:
+            self.assertTrue(json.loads(self.run_verb(
+                "work", "import-rows", str(self.hq), "--json"))["ok"])
+            self.assertTrue(self.db.is_file())
+
+    def test_work_order_dispatch(self):
+        self.cutover()
+        doc = json.loads(self.run_verb("work", "order", "--repo", "demo-hq", "--json"))
+        self.assertEqual([s["key"] for s in doc["steps"]], ["r1"])
+
+    def test_work_order_markdown_dispatch(self):
+        self.cutover()
+        text = self.run_verb("work", "order", "--markdown")
+        self.assertIn("| 1 | the first | S1 | hq | `history/rows/r1/row.md` | open |\n", text)
+
+    def test_state_backup_dispatch(self):
+        self.cutover()
+        dest = self.tmp / "backup.db"
+        self.assertTrue(json.loads(self.run_verb("state", "backup", str(dest), "--json"))["ok"])
+        self.assertEqual(dest.read_bytes()[:15], b"SQLite format 3")
+        inside = self.hq / "backup.db"
+        self.run_verb("state", "backup", str(inside), "--json", rc=2)
+        self.assertFalse(inside.exists())
+
+    def test_work_status_handbacks_dispatch(self):
+        self.cutover()
+        self.assertIn("r1  built", self.run_verb("work", "status", "--handbacks"))
+
+    def test_work_status_lines_dispatch(self):
+        self.cutover()
+        self.assertEqual(self.run_verb("work", "status", "--lines"), "")
+
+    def test_work_status_check_dispatch(self):
+        self.cutover()
+        text = self.run_verb("work", "status", "--check", rc=1)
+        self.assertIn("r1  stale: level S2 differs from HANDOFF 1's S1", text)
+
+    def test_work_status_closed_dispatch(self):
+        self.cutover()
+        doc = json.loads(self.run_verb("work", "status", "--closed", "--json"))
+        self.assertEqual([r["row"] for r in doc["closed"]], ["r2"])
+
+    def test_work_import_dry_run_dispatch(self):
+        self.cutover(imported=False)
+        doc = json.loads(self.run_verb("work", "import-rows", str(self.hq), "--dry-run", "--json"))
+        self.assertEqual((doc["ok"], doc["dry_run"], doc["sources"]["row"]), (True, True, 2))
+        self.assertFalse(self.db.parent.exists())
+
+    def test_work_import_replay_dispatch(self):
+        self.cutover(imported=False)
+        doc = json.loads(self.run_verb("work", "import-rows", str(self.hq), "--replay", "--json"))
+        self.assertEqual((doc["ok"], doc["replay"], len(doc["steps"])), (True, True, 4))
+        self.assertFalse(self.db.parent.exists())
 
     def test_state_import_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp_s:

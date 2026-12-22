@@ -7,6 +7,7 @@ repository it ran in and is compared with the tip. P3: `state backup` is the who
 git. P4: the two products together, and a restore on another machine. P5: a version 2 store.
 Every store, `HOME` and repository lives in a temporary folder. Python 3.9 floor.
 """
+import io
 import json
 import os
 import shutil
@@ -55,7 +56,7 @@ class ScopeBase(si.VerbBase):
         """A git repository of records: `rows` by key, and a wish list whose findings name it."""
         top = Path(at or self.tmp / name)
         top.mkdir(parents=True)
-        self.git(top, "init", "-q")
+        self.git(top, "init", "-q", "-b", "main")
         for key, text in rows.items():
             path = top / "history" / "rows" / key / "row.md"
             path.parent.mkdir(parents=True)
@@ -76,7 +77,7 @@ class ScopeBase(si.VerbBase):
         tops = []
         for name in ("alpha", "beta"):
             top = self.product(name, {
-                "shared": row("shared", "the %s work" % name, branch="shared"),
+                "shared": row("shared", "the %s work" % name, repo=name, branch="shared"),
                 "old": row("old", "the %s past" % name)}, nice=("n1", "n2"))
             self.ok(self.work("import-rows", str(top)))
             self.ok(self.work("close", "old", "--repo", name))
@@ -473,6 +474,53 @@ class TestP4AlphaAndBeta(ScopeBase):
         for name in (SNAP, "STATE.md", "DELTA-m4.md"):
             self.assertNotIn("beta", (alpha / name).read_text())
 
+    def test_the_derived_status_of_one_product_names_nothing_of_the_other(self):
+        alpha, beta = self.both()
+        trees = {top.name: self.tree(top, "shared") for top in (alpha, beta)}
+        for top, rc in ((alpha, 0), (beta, 1)):
+            name, tree = top.name, trees[top.name]
+            tip = self.commit(tree)
+            self.job("%s-tip" % name, tree, tip, label="shared", rc=rc, ended=NOW + 100 * rc)
+            (top / "history" / "rows" / "shared" / "build-1.md").write_text(
+                "# Build 1\n\n| item | value |\n|---|---|\n| stage | first build |\n"
+                "| head | `%s` |\n| gate | `%s-tip` running |\n" % (tip, name))
+        for top, rc in ((alpha, 0), (beta, 1)):
+            name, other = top.name, "beta" if top == alpha else "alpha"
+            doc = self.ok(self.work("status", "--closed", "--repo", name))
+            (got,) = doc["rows"]
+            self.assertEqual((got["row"], got["records_repo"], got["stage"], got["worktree"]),
+                             ("shared", name, "built", str(trees[name])))
+            self.assertEqual((got["gate"], got["tip"]),
+                             ({"id": name + "-tip", "exit": rc}, self.head(trees[name])))
+            self.assertEqual((doc["home"], [r["row"] for r in doc["closed"]], doc["skipped"]),
+                             (str(top), ["old"], []))
+            self.assertNotIn(other, json.dumps(doc))
+            for flags in ((), ("--handbacks",), ("--lines",), ("--check",)):
+                out, err = io.StringIO(), io.StringIO()
+                rc = work_cli.run_work(["status", "--repo", name] + list(flags), out=out, err=err,
+                                       env=self.env, now=NOW, cwd=str(self.tmp))
+                self.assertEqual((rc, err.getvalue()), (0, ""), out.getvalue())
+                self.assertNotIn(other, out.getvalue(), flags)
+        # one name, two products: a repo cell reaches the other only where it names it
+        self.assertEqual({r["records_repo"]: r["tip"] for r in self.ok(
+            self.work("status"))["rows"]}, {n: self.head(t) for n, t in trees.items()})
+
+    def test_an_import_of_one_product_that_fails_closed_leaves_the_other(self):
+        alpha, beta = self.both()
+        before = self.whole()
+        path = beta / "history" / "rows" / "shared" / "row.md"
+        path.write_text(path.read_text().replace("| done |  |\n", ""))
+        self.git(beta, "commit", "-q", "-a", "-m", "a row with no done cell")
+        text = json.dumps(self.refused(self.work("import-rows", str(beta)), "source_mismatch"))
+        self.assertIn("history/rows/shared/row.md", text)
+        self.assertNotIn("alpha", text)
+        self.assertEqual(self.whole(), before)
+        # Alpha's own is read against Alpha's records: Beta's are no `store_only` of it
+        got = self.ok(self.work("import-rows", str(alpha)))
+        self.assertEqual((got["warnings"], got["sources"]),
+                         ([], {"row": 2, "handoff": 0, "nice": 2}))
+        self.assertNotIn("beta", json.dumps(got))
+
     def test_a_restore_on_another_machine_gives_the_records_back(self):
         alpha, _beta = self.both()
         self.ok(self.state("export", str(alpha)))
@@ -610,7 +658,10 @@ class TestP5Migration(ScopeBase):
             return sorted(c.execute("SELECT type, name, sql FROM sqlite_master").fetchall(),
                           key=str)
         self.assertEqual(shape(self.db), shape(new))
-        self.assertIn("gate_jobs_target", [r[1] for r in shape(new)])
+        for path in (self.db, new):
+            self.assertEqual({r[1] for r in shape(path) if r[0] == "index"
+                              and r[1].startswith("gate_jobs")},
+                             {"gate_jobs_target", "gate_jobs_repo", "gate_jobs_label"})
 
     def test_git_is_never_asked_under_the_lock(self):
         version_2(self.db, self.fill)

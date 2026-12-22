@@ -209,9 +209,6 @@ class Tree:
         self.row("r-false", done="2025-12-10 abcdef1", statements="pear/7.8")
         self.row("r-dropped", done="dropped, no need", statements="pear/8.8")
         self.row("r-withdrawn", done="withdrawn: a reason", statements="pear/6.6")
-        torn = self.hq / "history" / "rows" / "r-torn" / "row.md"
-        torn.parent.mkdir()
-        torn.write_bytes(b"# Row r-torn: a \xff row\n")
         put(self.hq / "HANDOFF.md", "# Orchard: open work\n\n" + state_db.BUILD_MARKER
             + "\n\n## Build order\n\n| # | item | level | repo | where | state |\n"
             "|---|---|---|---|---|---|\n"
@@ -257,6 +254,12 @@ class Tree:
     def load(self):
         code, out, err = self.new("import-rows", str(self.hq), "--json")
         assert code == 0, out + err
+        # A row torn after the import, since the import refuses the records that hold one.
+        torn = self.hq / "history" / "rows" / "r-torn" / "row.md"
+        torn.parent.mkdir()
+        torn.write_bytes(b"# Row r-torn: a \xff row\n")
+        git(self.hq, "add", ".")
+        git(self.hq, "commit", "-q", "-m", "a torn row")
 
 
 ONE = {}
@@ -581,6 +584,37 @@ class TestS5OneQuery(Shared):
         self.assertIn("gate_jobs_label", plan)
         self.assertIn("gate_jobs_repo", plan)
         self.assertNotIn("SCAN gate_jobs", plan)
+
+    def test_one_query_for_all_items_whose_target_does_not_resolve(self):
+        self.fill()
+        conn = state_db.open(str(self.tree.db))
+        try:
+            conn.execute("UPDATE work_items SET target_repo = 'nowhere-' || key "
+                         "WHERE key IN ('k-1', 'k-2', 'k-3', 'k-4')")
+            conn.execute("INSERT INTO gate_jobs (job_id, label, state, exit_code, started_at) "
+                         "VALUES ('of-none', 'k-3', 'exit', 1, '2025-12-03T00:00:00Z')")
+            conn.execute("UPDATE gate_jobs SET label = 'k-900' WHERE label = 'k-4'")
+        finally:
+            conn.close()
+        doc, said, _ = self.spied("list", "--json")
+        self.assertEqual(len(said), 3, said)                # pear, plum, and the four at once
+        gates = {r["row"]: r["gate"] for r in doc["rows"]}
+        self.assertIsNone(gates["k-4"])
+        for key, first, count in (("k-1", "j-02801", 8), ("k-2", "j-02802", 8),
+                                  ("k-3", "of-none", 9)):
+            gate = gates[key]
+            self.assertEqual((gate["against_tip"], gate["id"], gate["exit"]),
+                             ("unknown", None, None))
+            self.assertEqual((gate["candidates"][0], len(gate["candidates"])), (first, count))
+        conn = sqlite3.connect(str(self.tree.db))
+        try:
+            for sql in said:
+                plan = " ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql))
+                self.assertIn("gate_jobs_label", plan)
+                self.assertNotIn("SCAN gate_jobs", plan)
+                self.assertNotIn("SCAN g", plan.replace("SCAN gate", ""))
+        finally:
+            conn.close()
 
     def test_git_is_asked_for_open_items_alone(self):
         self.fill()
