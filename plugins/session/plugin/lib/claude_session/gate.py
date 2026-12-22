@@ -877,14 +877,21 @@ def _label(text, most: int = LABEL_MOST) -> str:
 def open_line(root, name: str, now, alive=_alive) -> str | None:
     """design/31 item 11: `gate: 2 jobs of this chain are open: <id> <label> running 31 min,
     est 54; <id> <label> queued`, or None with none open."""
-    es = open_jobs(root, name)
+    return _open_text(root, open_jobs(root, name), now, alive)
+
+
+def _open_text(root, es: list[dict], now, alive=_alive) -> str | None:
+    """`open_line` of the entries `es`. A chain's entry stands until its line is written, so
+    one whose result stands is open still, and says that it ended (s2-gate-import-drift R18)."""
     if not es:
         return None
     running = set(_running_ids(root, alive))
     parts = []
     for e in es[:OPEN_NAMED]:
         head = " ".join(x for x in (e["id"], _label(e.get("label"))) if x)
-        if e["id"] in running:
+        if result_path(root, e["id"]).exists():
+            parts.append(f"{head} ended, its line to come")
+        elif e["id"] in running:
             at = _started_at(root, e["id"])
             mins = "?" if at is None else str(max(0, round((now - at) / 60)))
             got = key_estimates(root, e.get("command")).get(entry_key(e))
@@ -906,8 +913,10 @@ def gate_words(n: int) -> str:
 
 def chain_status_lines(root, name: str, now, alive=_alive) -> list[str]:
     """`gate status --chain`: the chain's open jobs, then its results of the last 24 hours,
-    newest first, each `taken` or `waiting`."""
-    out = [open_line(root, name, now, alive) or f"gate: no job of chain {name} is open"]
+    newest first, each `taken` or `waiting`. The entries are read before the results, so a job
+    stands once (s2-gate-import-drift R18); one whose line is not written yet is `waiting`."""
+    es = open_jobs(root, name)
+    coming, listed, out = {e["id"] for e in es}, set(), []
     box = chain_inbox(root, name)
     for n in _result_names(root):
         r = _load(result_path(root, n))
@@ -916,8 +925,11 @@ def chain_status_lines(root, name: str, now, alive=_alive) -> list[str]:
         ended = r.get("ended")
         if not isinstance(ended, (int, float)) or ended < now - OLD_LINE:
             continue
-        out.append(wait_line(r) + ("; waiting" if (box / f"{n}.json").exists() else "; taken"))
-    return out
+        listed.add(n)
+        out.append(wait_line(r) + ("; waiting" if n in coming or (box / f"{n}.json").exists()
+                                   else "; taken"))
+    return [_open_text(root, [e for e in es if e["id"] not in listed], now, alive)
+            or f"gate: no job of chain {name} is open", *out]
 
 
 def _a_text(v) -> bool:
@@ -948,14 +960,10 @@ def chain_status(root, name: str, now, alive=_alive) -> dict:
     code and the time it ended. Reads only. Review 2, F1: a job is built only from fields of
     the expected type (`_a_text`, `_an_exit`, `_an_end_time`); one with a field of another
     type is skipped as a cut-short result is, so no value of a record reaches the printer
-    that is no strict JSON."""
+    that is no strict JSON. A job is `ended` alone once its result stands, the runner's file
+    and the queue read before the results (s2-gate-import-drift R18)."""
     running = set(_running_ids(root, alive))
-    jobs = []
-    for e in open_jobs(root, name):
-        gid, repo, label = e.get("id"), e.get("repo"), e.get("label")
-        if _a_text(gid) and _a_text(repo) and _a_text(label):
-            jobs.append({"id": gid, "repo": repo, "label": label,
-                         "state": "running" if gid in running else "queued"})
+    es, jobs, ended_ids = open_jobs(root, name), [], set()
     for n in _result_names(root):
         r = _load(result_path(root, n))
         if r is None or r.get("chain") != name:
@@ -965,9 +973,16 @@ def chain_status(root, name: str, now, alive=_alive) -> dict:
         if not (_a_text(gid) and _a_text(repo) and _a_text(label) and _an_exit(code)
                 and _an_end_time(ended)) or ended < now - OLD_LINE:
             continue
+        ended_ids.add(n)
         jobs.append({"id": gid, "repo": repo, "label": label,
                      "state": "ended", "exit": code, "ended": ended})
-    return {"chain": name, "jobs": jobs}
+    still = []
+    for e in es:
+        gid, repo, label = e.get("id"), e.get("repo"), e.get("label")
+        if gid not in ended_ids and _a_text(gid) and _a_text(repo) and _a_text(label):
+            still.append({"id": gid, "repo": repo, "label": label,
+                          "state": "running" if gid in running else "queued"})
+    return {"chain": name, "jobs": still + jobs}
 
 
 def withheld(name, value=None) -> bool:
@@ -1464,10 +1479,11 @@ def _running_ids(root, alive=_alive, strict: bool = False) -> list[str]:
 
 def position(root, gid: str, alive=_alive, now=None) -> int:
     """The place among the entries not running in the pick's order (1 is next, hw5 F1); 0
-    when not queued."""
+    when not queued, as an entry whose result stands is not (`status`'s rule)."""
     run = _running_ids(root, alive)
     now = time.time() if now is None else now
-    ids = [e["id"] for e in pick_order([e for e in entries(root) if e["id"] not in run], now)]
+    ids = [e["id"] for e in pick_order([e for e in entries(root) if e["id"] not in run
+                                        and not result_path(root, e["id"]).exists()], now)]
     return ids.index(gid) + 1 if gid in ids else 0
 
 
@@ -3362,6 +3378,14 @@ def _wait_text(why) -> str | None:
     return f"{kind} {why[1]}"
 
 
+def _ended_entry(gid: str, res: dict, grants: dict) -> dict:
+    """What a finished job that the runner still works on holds against the queue, its entry
+    gone: its folder, key, command and `rerun_of`, from its result, and whether it was light,
+    which its grant in the runner's file tells (no result says it). Its locks are in neither."""
+    return {**{k: res[k] for k in ("repo", "key", "command", "rerun_of") if k in res},
+            "id": gid, "light": grants.get(gid) == machine.LIGHT_CLASS}
+
+
 def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = None,
            strict: bool = False, largest=None) -> dict:
     """{running, queued, done, runner}: the entries running, a list; the rest in order, each
@@ -3379,19 +3403,28 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
     and since when, from the runner's holds.json. B6: with `strict`, a gate that cannot be
     read raises GateError and never reads as empty. Fix 1, F1 and F4: `largest`, the reader's
     own call of a folder to its volume's largest consumer, names it after a disk hold, once a
-    folder."""
+    folder. s2-gate-import-drift R18: each job is in one list. The runner's file is read first,
+    then the queue, then the results, each once, and a job whose result stands is `done` alone,
+    among the last five while the runner or the queue still names it; until the runner's file
+    lets it go it holds the queue as it did (`them`)."""
     fx = fx or Fx()
     r = runner_info(root, strict)
     live = r if r and alive(r.get("pid")) else None
     run = [gid for gid, _ in _pairs(r)] if live else []
     es = entries(root, strict)
     names = _result_names(root, strict)
-    held = _load(gate_dir(root) / HOLDS) or {}
     byid = {e["id"]: e for e in es}
-    running = []
+    open_ = {n: _load(result_path(root, n)) for n in names if n in byid or n in run}
+    ended = {n: res for n, res in open_.items() if res is not None}
+    held = _load(gate_dir(root) / HOLDS) or {}
+    running, starts = [], []
     for gid in run:
+        if gid in ended:
+            starts.append(ended[gid].get("started"))
+            continue
         e = byid.get(gid, {})
         at = _started_at(root, gid)
+        starts.append(at)
         running.append({"id": gid, "repo": e.get("repo"), "label": e.get("label") or "",
                         "since": at, "seconds": (now - at) if at else None,
                         "caller": e.get("caller"), "queued": e.get("queued")})
@@ -3406,13 +3439,18 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
         if r not in seen:
             seen[r] = repo_path(r) == want
         return seen[r]
-    waiting = pick_order([e for e in es if e["id"] not in run], now)     # hw5 F1
+    waiting = pick_order([e for e in es if e["id"] not in run and e["id"] not in ended],
+                         now)                                            # hw5 F1
     queued, memo, last, cfg, big = [], {}, None, None, {}
-    them = [byid.get(g, {"id": g}) for g in run]
+    named = r.get("running") if live and isinstance(r.get("running"), list) else []
+    grants = {x["id"]: x.get("grant") for x in named
+              if isinstance(x, dict) and isinstance(x.get("id"), str)}
+    them = [byid.get(g) or (_ended_entry(g, ended[g], grants) if g in ended else {"id": g})
+            for g in run]
     for i, (e, why) in enumerate(_holds(waiting, them), 1):
-        if why is None and running:
+        if why is None and them:
             if last is None:
-                last = max((x["since"] for x in running if x["since"]), default=0)
+                last = max((at for at in starts if _number(at) and at), default=0)
                 cfg = _config(fx.env)
             why = _bar(cfg, fx, e, them, last, now, memo)
         wait = _wait_text(why)
@@ -3442,8 +3480,14 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
             tree["branch"] = _branch(want)
             tree["key"] = repo_key(want) if tree["branch"] else None
         return branch == tree["branch"] and res.get("key") == tree["key"]
+    to_come = set(ended) if want is None else set()         # R18: these keep a place of the five
     for n in names:
-        res = _load(result_path(root, n))
+        if want is None and n not in to_come and len(done) + len(to_come) >= DONE_SHOWN:
+            if not to_come:
+                break
+            continue
+        to_come.discard(n)
+        res = open_[n] if n in open_ else _load(result_path(root, n))
         if res is None:
             continue
         item = {**{k: res.get(k) for k in DONE_KEYS}, "head": _clean_head(res.get("head")),
@@ -3451,8 +3495,6 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
         item.update({k: res[k] for k in HOLD_KEYS if _number(res.get(k))})     # sq1 I2
         if want is None:
             done.append(item)
-            if len(done) == DONE_SHOWN:
-                break
             continue
         ended = res.get("ended")
         if isinstance(ended, (int, float)) and now - ended > KEEP:      # `_prune`'s rule

@@ -1002,12 +1002,12 @@ def in_the_store_write(w, monkeypatch, store="none"):
         assert not runner[0].is_alive() and not fault, fault
 
 
-def add(w, name=None, chain=None, first="b", **kw):
+def add(w, name=None, chain=None, first="b", wall=60, **kw):
     """A job of the folder `name`, or of the world's own."""
     repo = w.repo if name is None else w.repo.parent / name
     repo.mkdir(exist_ok=True)
     env = {**ENV, "CLAUDE_SESSION_CHAIN": chain} if chain else ENV
-    return gate.enqueue(w.root, str(repo), [first, "x"], env, [], 5400, "a label", "s1", w.t,
+    return gate.enqueue(w.root, str(repo), [first, "x"], env, [], wall, "a label", "s1", w.t,
                         **kw)["id"]
 
 
@@ -1144,22 +1144,20 @@ def test_what_waits_on_the_finished_job_still_says_so(m_, monkeypatch, store, ch
     assert w.result(same)["exit"] == w.result(other)["exit"] == 0
 
 
-def test_a_finished_job_is_counted_as_it_ran(m_, monkeypatch):
-    """E2: a light job takes none of `max_running`, a rerun runs alone, and the settle counts
-    from the job's start, though its folder's time is its result's."""
+def test_the_settle_counts_from_the_finished_jobs_start(m_, monkeypatch):
+    """E2: its folder's time is its result's, so the start is read from the result."""
     w = m_
-    w.plan = {"a": (90, 0)}
-    first = queue(w)
-    other = add(w, "other", rerun=True)
+    w.plan = {"a": (40, 0)}
+    first, other = queue(w), add(w, "other")
     with in_the_store_write(w, monkeypatch):
-        assert w.now() - w.result(first)["started"] >= gate.START_SETTLE
-        assert queued(gate.status(w.root, w.now()), other)["wait"] is None
-        assert queued(gate.status(w.root, w.result(first)["started"] + 50), other)["wait"] \
-            == "settle 10 s"
+        ran = w.now() - w.result(first)["started"]
+        assert 40 <= ran < gate.START_SETTLE
+        assert queued(gate.status(w.root, w.now()), other)["wait"] == f"settle {60 - ran:g} s"
 
 
 @pytest.mark.parametrize("what", ["light", "rerun_of"])
 def test_a_finished_light_job_and_a_rerun_hold_as_they_did(m_, monkeypatch, what):
+    """E2: a light job takes none of `max_running`, and nothing starts beside a rerun."""
     w = m_
     user(w, "gate:\n  max_running: 1\n")
     first = add(w, first="a", light=what == "light")
