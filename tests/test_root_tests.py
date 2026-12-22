@@ -1,10 +1,12 @@
 """Tests of scripts/root-tests, each on a small made-up tests/ in a temporary folder: what makes
-a run red, how many processes it uses, and what a stop leaves."""
+a run red, how many processes it uses, which files start first, and what a stop leaves; then how
+commons' `make test` reaches it."""
 
 import importlib.machinery
 import importlib.util
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,7 +15,8 @@ import time
 import unittest
 from pathlib import Path
 
-RUNNER = Path(__file__).resolve().parents[1] / "scripts" / "root-tests"
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER = ROOT / "scripts" / "root-tests"
 WAIT = 30   # seconds a made-up test waits for another process before it fails
 
 ONE = """import unittest
@@ -218,6 +221,97 @@ class ProcessesTest(Tree):
             self.assertEqual(self.run_it(n).returncode, 0)
             pids = {p.read_text() for p in (self.top / "marks").iterdir()}
             self.assertEqual(len(pids), want)
+
+
+class FirstTest(Tree):
+    """--first: the files that start first, in place of the root's own list."""
+
+    def test_the_named_files_come_first_in_their_order(self):
+        module = runner()
+        module.TESTS = str(self.top / "tests")
+        self.files(test_a="#" * 9, test_b="#" * 8, test_c="#", test_d="#" * 2)
+        for first, want in (((), "abdc"), (("test_c.py", "test_b.py"), "cbad"),
+                            (("test_gone.py", "test_d.py"), "dabc")):
+            self.assertEqual(module.files(first), ["test_%s.py" % x for x in want], first)
+
+    def test_a_named_file_starts_before_larger_ones(self):
+        # a and b fill both processes until c has started, so they fail where c is queued last
+        wait = ONE % """import os, time
+        end = time.monotonic() + %d
+        while not os.path.exists("marks/c"):
+            self.assertLess(time.monotonic(), end, "test_c.py never started")
+            time.sleep(0.01)""" % WAIT
+        self.files(test_a=wait, test_b=wait, test_c=ONE % "open('marks/c', 'w').close()")
+        out = self.run_it(2, "--first", "test_c.py")
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn("root-tests: 3 of discover's 3 tests ran", out.stdout)
+
+    def test_a_name_that_is_gone_is_said_and_is_no_red(self):
+        self.files(test_a=ONE % "pass", test_b=ONE % "pass")
+        for n in (1, 2):
+            with self.subTest(processes=n):
+                out = self.run_it(n, "--first", "test_gone.py", "test_b.py")
+                self.assertEqual(out.returncode, 0, out.stdout)
+                self.assertIn("root-tests: 2 of discover's 2 tests ran", out.stdout)
+                self.assertEqual([line for line in out.stdout.splitlines() if "gone" in line],
+                                 ["root-tests: --first: no file of tests/ is test_gone.py"])
+
+    def test_no_name_is_no_file_first(self):
+        self.files(test_a=ONE % "pass")
+        self.assertEqual(self.run_it(2, "--first").returncode, 0)
+
+
+class CommonsTest(Tree):
+    """packages/commons' `make test`: this runner where the repository holds it, else, for a copy
+    of the folder alone, the plain command, and it says so."""
+
+    ALONE = "commons: no scripts/root-tests above this folder: its tests run in one process"
+
+    def make(self, top, cpus, *args):
+        env = {k: v for k, v in self.env(cpus).items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+        return subprocess.run(["make", "-C", str(top / "packages" / "commons"), *args, "test",
+                               "PYTHON=" + sys.executable], env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def commons(self, with_runner, **files):
+        home = self.top / "packages" / "commons"
+        (home / "tests").mkdir(parents=True)
+        shutil.copy(str(ROOT / "packages" / "commons" / "Makefile"), str(home))
+        if with_runner:
+            (self.top / "scripts").mkdir()
+            shutil.copy(str(RUNNER), str(self.top / "scripts"))
+        for name, text in files.items():
+            (home / "tests" / (name + ".py")).write_text(text)
+
+    def test_in_the_repository_it_is_this_runner(self):
+        out = self.make(ROOT, 2, "-n")
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn("%s %s --first test_" % (sys.executable, RUNNER), out.stdout)
+        self.assertNotIn("discover", out.stdout)
+
+    def test_each_file_has_a_process_and_a_red_is_a_red(self):
+        self.commons(True, test_a=ONE % "pass", test_b=ONE % "self.fail('b')")
+        for cpus in (1, 2):
+            with self.subTest(processes=cpus):
+                out = self.make(self.top, cpus)
+                self.assertNotEqual(out.returncode, 0, out.stdout)
+                self.assertEqual(self.reasons(out), ["FAIL: test_b.T.test_one"])
+                self.assertIn("2 of discover's 2 tests ran", out.stdout)
+                self.assertIn("processes at once: %d\n" % cpus, out.stdout)
+        (self.top / "packages" / "commons" / "tests" / "test_b.py").unlink()
+        self.assertEqual(self.make(self.top, 2).returncode, 0)
+        self.assertEqual(os.listdir(str(self.temp)), [])
+
+    def test_a_folder_that_stands_alone_runs_the_plain_command_and_says_so(self):
+        self.commons(False, test_a=ONE % "pass")
+        out = self.make(self.top, 2)
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn(self.ALONE, out.stdout.splitlines())
+        self.assertIn("-m unittest discover -s tests\n", out.stdout)
+        self.assertIn("Ran 1 test", out.stdout)
+        self.assertNotIn("root-tests: ", out.stdout)
+        (self.top / "packages" / "commons" / "tests" / "test_a.py").write_text(ONE % "1 / 0")
+        self.assertNotEqual(self.make(self.top, 2).returncode, 0)
 
 
 class OutputTest(Tree):
