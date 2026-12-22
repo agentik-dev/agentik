@@ -561,12 +561,15 @@ WAITER = """
 import functools, pathlib, sys, time
 from claude_session import cli, gate
 seen, took = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-wait = functools.partial(gate.wait, poll=0.01)
+def sleep(s):                        # it read no result: the job may start now
+    seen.touch()
+    time.sleep(s)
+wait = functools.partial(gate.wait, poll=0.01, sleep=sleep)
 def waited(*a, **kw):
     got = wait(*a, **kw)
     waited.at = time.monotonic()
     return got
-gate.wait, gate.spawn_serve = waited, lambda root, popen=None: seen.touch()
+gate.wait, gate.spawn_serve = waited, lambda root, popen=None: False
 rc = cli.main(sys.argv[3:])
 sys.stdout.flush()
 took.write_text(str(time.monotonic() - waited.at))
