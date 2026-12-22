@@ -72,6 +72,20 @@ class StampBelowTheTop(unittest.TestCase):
         self.assertEqual((p.returncode, self.manifest()), (2, "0.4.1"))
         self.assertIn("0.4.0 is not above 0.4.0 at main", p.stderr)
 
+    def test_an_empty_base_is_main_and_never_the_branch(self):
+        # main and the branch differ, so a base read as HEAD takes 0.3.5 and then gives 0.3.1
+        self.manifest("0.4.0")
+        self.commit("main")
+        self.git("checkout", "-q", "-b", "row")
+        self.manifest("0.3.0")
+        self.commit("row")
+        p = self.stamp("STAMP_BASE=", "STAMP_VERSION=0.3.5")
+        self.assertEqual((p.returncode, p.stdout, self.manifest()), (2, "", "0.3.0"), p.stderr)
+        self.assertIn("0.3.5 is not above 0.4.0 at main", p.stderr)
+        p = self.stamp("STAMP_BASE=")
+        self.assertEqual((p.returncode, p.stdout, self.manifest()),
+                         (0, "stamp: plugin 0.4.1\n", "0.4.1"), p.stderr)
+
     def old_layout_base(self, name, version):
         """A first commit with the manifest at the top (the old repo's layout), then the import
         that moves it below; returns the first commit's sha."""
