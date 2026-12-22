@@ -10,6 +10,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -17,10 +19,10 @@ from pathlib import Path
 import pytest
 
 from agentik_core import state_db
-from claude_session import cli, doctor, gate, resolver
+from claude_session import cli, commit, deliver, doctor, gate, land, resolver
 
 from test_doctor import machine  # noqa: F401 - the fixture
-from test_gate import World
+from test_gate import ENV, World
 from test_s2_gate_dualwrite import make_store, rows, serve, store_path, tree
 
 DRIFT = re.compile(r"^gate: (\d+) finished jobs? (is|are) not in the store \(state\.db\); "
@@ -449,7 +451,8 @@ def test_a_file_the_import_cannot_take_is_named_and_never_passed(m_, name):
 
 
 def test_a_link_and_no_file_at_a_results_place(m_, tmp_path):
-    """The import follows a link, so the check compares through it; what is no file is named."""
+    """The import follows a link, so the check compares through it; what is no file is no
+    finished job, to it as to the import (R12)."""
     db, (gid, other) = imported(m_)
     p = gate.result_path(m_.root, gid)
     os.rename(p, tmp_path / "moved.json")
@@ -459,8 +462,7 @@ def test_a_link_and_no_file_at_a_results_place(m_, tmp_path):
     assert CONFLICT.match(run(*CHECK)[1].rstrip("\n")).group(2) == f"{gid} (exit)"
     os.unlink(p)
     os.mkfifo(p)
-    rc, out, _ = run(*CHECK)
-    assert rc == 1 and REFUSED.match(out.rstrip("\n")).group(2).startswith(f"{gid} (")
+    assert run(*CHECK) == (0, "not imported 0\n", "")
 
 
 def test_a_folders_name_makes_no_second_line(m_):
@@ -548,3 +550,392 @@ def test_three_thousand_imported_jobs_are_checked_in_time(m_, monkeypatch):
     assert took < 10, took
     set_row(db, "made-up-2998", exit_code=1)                 # each file was read, the last too
     assert CONFLICT.match(run(*CHECK)[1].rstrip("\n")).groups() == ("1", "made-up-2998 (exit)")
+
+
+# ---- build 3, R10: a waiter at work while the runner ends -------------------------------------
+
+REAL_TIME = time.time                # the fixture's clock stands; a mark's wait reads this one
+WAITER = """
+import functools, pathlib, sys, time
+from claude_session import cli, gate
+seen, took = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+wait = functools.partial(gate.wait, poll=0.01)
+def waited(*a, **kw):
+    got = wait(*a, **kw)
+    waited.at = time.monotonic()
+    return got
+gate.wait, gate.spawn_serve = waited, lambda root, popen=None: seen.touch()
+rc = cli.main(sys.argv[3:])
+sys.stdout.flush()
+took.write_text(str(time.monotonic() - waited.at))
+sys.exit(rc)
+"""
+
+
+def queue(w, chain=None):
+    env = {**ENV, "CLAUDE_SESSION_CHAIN": chain} if chain else ENV
+    return gate.enqueue(w.root, str(w.repo), ["a", "x"], env, [], 5400, "a label", "s1", w.t)["id"]
+
+
+def work(w):
+    """The runner, in this process, to the queue's end."""
+    gate.serve(w.root, w.fx(idle=0, loads=lambda: (0.5, 0.5, 0.5), load=lambda: 0.0,
+                            cores=lambda: 4, dirty=lambda repo: 0, head=lambda repo: "a" * 40,
+                            tree=lambda repo: "b" * 40))
+
+
+def spoil(db, how, after):
+    """The store as `how` names it, until `after` closes."""
+    if how == "too_new":
+        with contextlib.closing(sqlite3.connect(str(db), isolation_level=None)) as c:
+            c.execute("INSERT INTO schema_version VALUES (99, 'x', 'x')")
+    elif how == "writer":
+        c = sqlite3.connect(str(db), isolation_level=None)
+        after.callback(c.close)
+        c.execute("BEGIN IMMEDIATE")
+    elif how == "exclusive":
+        after.callback(holder(db).close)
+
+
+def slow_store(monkeypatch, seconds=0.3):
+    """The store write starts late, so that a waiter reads the result first whatever the load."""
+    real = gate.store_version
+
+    def late(path):
+        time.sleep(seconds)
+        return real(path)
+    monkeypatch.setattr(gate, "store_version", late)
+
+
+def finished_under_a_waiter(w, tmp_path, *more):
+    """A real `gate wait` process that waits before the job starts: its exit, stdout and stderr,
+    the job's id, and the seconds from the result it read to its end."""
+    gid = queue(w)
+    seen, took = tmp_path / "seen", tmp_path / "took"
+    child = subprocess.Popen([sys.executable, "-c", WAITER, str(seen), str(took), "gate", "wait",
+                              gid, *more], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True)
+    try:
+        until = time.monotonic() + 30
+        while not seen.exists() and child.poll() is None and time.monotonic() < until:
+            time.sleep(0.01)
+        assert seen.exists(), child.communicate(timeout=5)
+        work(w)
+        out, err = child.communicate(timeout=30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    return child.returncode, out, err, gid, float(took.read_text())
+
+
+@pytest.mark.parametrize("how", ["writer", "exclusive", "too_new"])
+def test_a_waiter_at_work_prints_the_failed_store_write(m_, monkeypatch, tmp_path, how):
+    """C1: the process waits while the runner ends."""
+    db = make_store(m_)
+    slow_store(monkeypatch)
+    with contextlib.ExitStack() as after:
+        spoil(db, how, after)
+        rc, out, err, gid, _ = finished_under_a_waiter(m_, tmp_path)
+    assert (rc, out) == (0, gate.wait_line(m_.result(gid)) + "\n")
+    assert err.count("\n") == 1 and err.startswith(f"gate {gid}: state.db not written: "), err
+
+
+@pytest.mark.parametrize("store", ["good", "none"])
+def test_a_waiter_at_work_is_not_held_by_a_store_that_answers(m_, tmp_path, store):
+    if store == "good":
+        make_store(m_)
+    rc, out, err, gid, took = finished_under_a_waiter(m_, tmp_path)
+    assert (rc, out, err) == (0, gate.wait_line(m_.result(gid)) + "\n", "")
+    print(f"C1: {store} store, {took:.3f} s from the result to the waiter's end")
+    assert took < 1.0, took                      # 0.2 s on a quiet machine; the bound is 2.5 s
+
+
+class Killed(BaseException):
+    pass
+
+
+def unmarked(w, monkeypatch, age=0.0):
+    """A finished job whose runner died before its store write ended, `age` seconds ago."""
+    with monkeypatch.context() as m:
+        def dies(*a):
+            raise Killed
+        m.setattr(gate, "_store_row", dies)
+        gid = queue(w)
+        with pytest.raises(Killed):
+            work(w)
+    (gate.gate_dir(w.root) / "runner.json").unlink()
+    at = REAL_TIME() - age
+    os.utime(gate.result_path(w.root, gid), (at, at))
+    monkeypatch.setattr(time, "time", REAL_TIME)
+    return gid
+
+
+def timed(*argv):
+    t0 = time.monotonic()
+    got = run(*argv)
+    return got, time.monotonic() - t0
+
+
+def test_a_dead_runner_costs_a_waiter_the_bound_once(m_, monkeypatch):
+    monkeypatch.setattr(state_db, "BUSY_TIMEOUT_MS", 100)            # the bound: 1.1 s
+    gid = unmarked(m_, monkeypatch)
+    want = (0, gate.wait_line(m_.result(gid)) + "\n", "")
+    got, took = timed("gate", "wait", gid)
+    assert got == want and 0.8 < took < 3, took
+    got, took = timed("gate", "wait", gid)
+    assert got == want and took < 0.5, took
+
+
+@pytest.mark.parametrize("age", [2.6, 3600.0, -3600.0])
+def test_a_job_from_before_the_mark_is_not_waited_for(m_, monkeypatch, age):
+    """The bound is the store's busy timeout and one second, 2.5 s; a result as far in the
+    future, the clock set back, is not waited for either."""
+    assert state_db.BUSY_TIMEOUT_MS == 1500
+    gid = unmarked(m_, monkeypatch, age)
+
+    def no(s):
+        raise AssertionError(f"slept {s}")
+    monkeypatch.setattr(time, "sleep", no)
+    assert run("gate", "wait", gid) == (0, gate.wait_line(m_.result(gid)) + "\n", "")
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+@pytest.mark.parametrize("how", ["good", "none", "writer", "exclusive", "too_new", "raises"])
+def test_the_inbox_and_the_post_come_once_after_the_store(m_, monkeypatch, how, chain):
+    """C2: at the inbox line and at the post the row stands, or the log's line does."""
+    w = m_
+    w.ntfy()
+    monkeypatch.setattr(state_db, "BUSY_TIMEOUT_MS", 40)
+    db = make_store(w) if how != "none" else None
+    if how == "raises":
+        def refuse(*a, **k):
+            raise KeyError("made up")
+        monkeypatch.setattr(state_db, "upsert_gate_result", refuse)
+    gid = queue(w, chain)
+    log, told = gate.entry_dir(w.root, gid) / "log", []
+
+    def state(what):
+        told.append((what, "state.db not written" in log.read_text(),
+                     how == "good" and gid in [r[0] for r in rows(db)]))
+    write, post = gate.inbox_write, w.post
+    monkeypatch.setattr(gate, "inbox_write", lambda *a, **k: (state("inbox"), write(*a, **k))[1])
+    monkeypatch.setattr(w, "post", lambda *a, **k: (state("post"), post(*a, **k))[1])
+    with contextlib.ExitStack() as after:
+        spoil(db, how, after)
+        work(w)
+    failed = how not in ("good", "none")
+    assert told == [("inbox", failed, how == "good"), ("post", failed, how == "good")]
+    box = gate.chain_inbox(w.root, chain) if chain else gate._inbox(w.root, "s1")
+    assert [p.name for p in box.glob("*.json")] == [f"{gid}.json"] and len(w.posts) == 1
+    assert gate.entries(w.root) == [] and w.result(gid)["exit"] == 0
+
+
+# ---- build 3, R11: each place that prints a job's result line ---------------------------------
+
+PLACES = {}
+
+
+def place(f):
+    PLACES[f.__name__] = f
+    return f
+
+
+@pytest.fixture
+def told(m_, monkeypatch):
+    """A finished job of a chain whose store write failed, and what stands in for a wait."""
+    make_store(m_)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
+    with monkeypatch.context() as m:
+        def refuse(*a, **k):
+            raise KeyError("made up")
+        m.setattr(state_db, "upsert_gate_result", refuse)
+        gid = queue(m_, "a-chain")
+        work(m_)
+    result = m_.result(gid)
+    assert gate.store_failed_line(result) == f"gate {gid}: state.db not written: 'made up'"
+    monkeypatch.setattr(gate, "wait", lambda root, gid, **kw: (0, result))
+    return m_, result
+
+
+def call(f, *a):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        f(*a)
+    return out.getvalue(), err.getvalue()
+
+
+@place
+def wait(w, r, m):
+    return run("gate", "wait", r["id"])[1:], "out", None
+
+
+@place
+def wait_json(w, r, m):
+    return run("gate", "wait", r["id"], "--json")[1:], None, json.dumps(r, indent=2) + "\n"
+
+
+@place
+def run_wait(w, r, m):
+    return run("gate", "run", str(w.repo), "--wait", "--", "b")[1:], "out", None
+
+
+@place
+def run_within(w, r, m):
+    return run("gate", "run", str(w.repo), "--within", "5", "--", "b")[1:], "out", None
+
+
+@place
+def run_no_queue(w, r, m):
+    return run("gate", "run", str(w.repo), "--no-queue", "--", "b")[1:], "out", None
+
+
+@place
+def run_no_queue_json(w, r, m):
+    return (run("gate", "run", str(w.repo), "--no-queue", "--json", "--", "b")[1:], None,
+            json.dumps({"busy": False, **r}) + "\n")
+
+
+@place
+def run_check_kept(w, r, m):
+    m.setattr(land, "kept_for_run", lambda root, repo: (r["id"], None))
+    return call(cli._gate_kept, w.root, str(w.repo)), "out", None
+
+
+@place
+def drop_of_a_finished_job(w, r, m):
+    return run("gate", "drop", r["id"])[1:], "out", gate.wait_line(r) + "\n"
+
+
+@place
+def status_chain(w, r, m):
+    return run("gate", "status", "--chain", "a-chain")[1:], "out", None
+
+
+@place
+def gate_land(w, r, m):
+    return run("gate", "land", str(w.repo), "b", "abc", "msg")[1:], "err", None
+
+
+@place
+def gate_train(w, r, m):
+    return run("gate", "train", str(w.repo), "b", "a1", "m1", "c", "a2", "m2")[1:], "err", None
+
+
+@place
+def commit_check(w, r, m):
+    m.setattr(commit, "_gate_job", lambda *a: (0, r))
+    return call(commit._gate_check, str(w.repo), ["x"], {}, None, 60), "err", ""
+
+
+@place
+def commit_queued(w, r, m):
+    m.setattr(commit, "_gate_job", lambda *a: (0, r))
+    m.setattr(commit, "_require_kept", lambda env: None)
+    m.setattr(commit, "precheck", lambda cwd, paths, dry_run: str(w.repo))
+    return (call(commit._queued, str(w.repo), ["x"], "make check", "msg", {}, None, 60, False),
+            "err", "commit repo: red gate exit 1\n")
+
+
+@place
+def deliver_install(w, r, m):
+    return (call(deliver._make_install, str(w.repo), w.root, dict(os.environ), "a-name"),
+            "err", "")
+
+
+@pytest.mark.parametrize("name", list(PLACES))
+def test_each_result_line_has_the_failed_store_write_on_stderr(told, monkeypatch, name):
+    """C3: one line, on stderr, beside the job's line; stdout is what it was."""
+    w, r = told
+    (out, err), side, stdout = PLACES[name](w, r, monkeypatch)
+    line, failed = gate.wait_line(r), gate.store_failed_line(r)
+    assert err.splitlines().count(failed) == 1, err
+    assert "state.db" not in out
+    assert stdout is None or out == stdout
+    if side is not None:
+        assert line in {"out": out, "err": err}[side]
+
+
+def test_a_drop_whose_own_store_write_fails_says_so(m_, monkeypatch):
+    """C3: `gate drop` of a queued job writes the row itself."""
+    make_store(m_)
+
+    def refuse(*a, **k):
+        raise KeyError("made up")
+    monkeypatch.setattr(state_db, "upsert_gate_result", refuse)
+    gid = queue(m_)
+    rc, out, err = run("gate", "drop", gid)
+    assert (rc, out) == (0, gate.wait_line(m_.result(gid)) + "\n")
+    assert err == f"gate {gid}: state.db not written: 'made up'\n"
+    assert run("gate", "drop", "20270101-000000-99")[0] == 2
+
+
+def test_a_line_of_another_job_or_of_the_command_is_not_the_jobs(told):
+    """C5 (M3): the mark holds the job's id."""
+    w, r = told
+    log = Path(r["log"])
+    log.write_text("state.db not written: made up\ngate 20270101-000000-99: state.db not written: "
+                   "another\n")
+    assert run("gate", "wait", r["id"])[2] == ""
+    with open(log, "a") as fh:
+        fh.write(f"gate {r['id']}: state.db not written: its own\nstate.db not written: later\n")
+    assert run("gate", "wait", r["id"])[2] == f"gate {r['id']}: state.db not written: its own\n"
+
+
+# ---- build 3, R12: "finished" is the import's test --------------------------------------------
+
+@pytest.mark.parametrize("what,n", [("link", 1), ("dangling", 0), ("folder", 0)])
+def test_the_count_doctor_the_check_and_the_import_agree(m_, tmp_path, what, n):
+    """C4: a result.json that is no plain file, beside a job whose row stands."""
+    db, (gid, other) = imported(m_)
+    with contextlib.closing(sqlite3.connect(str(db))) as c:
+        c.execute("DELETE FROM gate_jobs WHERE job_id = ?", (gid,))
+        c.commit()
+    p = gate.result_path(m_.root, gid)
+    os.rename(p, tmp_path / "moved.json")
+    if what == "folder":
+        p.mkdir()
+    else:
+        p.symlink_to(tmp_path / ("moved.json" if what == "link" else "gone.json"))
+    last = run("gate", "status")[1].splitlines()[-1]
+    row = doctor._check_gate_store(os.environ)
+    rc, out, err = run(*CHECK)
+    if n:
+        assert DRIFT.match(last).group(1) == "1" and "1 finished job is" in str(row)
+        assert (rc, out, err) == (1, last + "\n", "")
+    else:
+        assert "state.db" not in last and row is None
+        assert (rc, out, err) == (0, "not imported 0\n", "")
+    assert run("gate", "import-results")[:2] == (0, f"imported {1 + n}\n")
+    assert len(rows(db)) == 1 + n
+    assert run(*CHECK) == (0, "not imported 0\n", "")
+    assert doctor._check_gate_store(os.environ) is None
+
+
+# ---- build 3, R13: the mutants that lived ------------------------------------------------------
+
+def test_a_job_that_ends_during_the_check_has_its_row(m_, monkeypatch):
+    """M2: the rows are read after the files."""
+    db, (gid,) = imported(m_, 1)
+    saved = rows(db)[0]
+    forget(db)
+    real = state_db._import_one
+
+    def ends(conn, p):
+        with contextlib.closing(sqlite3.connect(str(db))) as c:
+            c.execute("INSERT INTO gate_jobs VALUES (%s)" % ",".join("?" * len(saved)), saved)
+            c.commit()
+        return real(conn, p)
+    monkeypatch.setattr(state_db, "_import_one", ends)
+    assert run(*CHECK) == (0, "not imported 0\n", "")
+
+
+def test_doctors_row_for_a_store_it_cannot_read_is_a_note(m_):
+    """M8: a `note`; the count is a `warn`."""
+    serve(m_)
+    db = make_store(m_)
+    row = doctor._check_gate_store(os.environ)
+    assert (row.ok, row.warn, row.note) == (True, True, False)
+    spoil(db, "too_new", None)
+    row = doctor._check_gate_store(os.environ)
+    assert (row.ok, row.warn, row.note) == (True, False, True) and row.remedy is None
