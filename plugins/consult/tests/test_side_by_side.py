@@ -257,6 +257,22 @@ class SideBySide(unittest.TestCase):
                 self.until(lambda: self.gone(p.pid), "a process outlived the stop")
                 self.assertEqual(os.listdir(self.spool), [])
 
+    def test_a_stop_between_a_runs_fork_and_its_python_ends_that_run(self):
+        # Such a stop can not be timed from outside, so each fork of the rule's driver, which alone
+        # is started with -I, sends itself one.
+        hook = ("import os, signal; os.register_at_fork("
+                "after_in_child=lambda: os.kill(os.getpid(), signal.SIGTERM))")
+        self.write(self.python["live"],
+                   '#!/bin/sh\nif [ "$1" = -I ]; then code="%s\n$3"; shift 3; '
+                   'exec "%s" -I -c "$code" "$@"; fi\nMADE_UP_RUN=live exec "%s" "$@"\n'
+                   % (hook, sys.executable, sys.executable))
+        rc, log = self.run_rule()
+        self.assertEqual(os.listdir(self.place), [], "a run began after the stop\n" + log)
+        self.assertEqual(rc, 2, log)
+        for run in ("live", "held"):
+            self.assertIn(self.python[run] + ": the suite is red, exit -15\n", log)
+        self.assertEqual(os.listdir(self.spool), [])
+
     def test_an_interrupt_from_before_the_runs_were_there_reaches_both(self):
         # A full pipe as its stdout holds the rule at its first line, with neither run there yet.
         # An interrupt not handed on lets both go on for 2 s, long enough to begin.
