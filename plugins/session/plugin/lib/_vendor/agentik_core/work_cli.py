@@ -781,6 +781,8 @@ def _build_work_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--replay", action="store_true", default=False)
     p_imp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    # `--repo-dir` is still taken, so that no caller's line breaks, and finds no target by itself:
+    # a repo cell resolves by the product's registry or a records name (`stage.Targets`).
     for sub_name in ("list", "status"):
         p_ls = subs.add_parser(sub_name, add_help=False)
         p_ls.add_argument("--all", action="store_true", default=False)

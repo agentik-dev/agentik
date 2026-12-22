@@ -549,7 +549,10 @@ class TestP3Verb(Base):
         rc, out, err = self.run_work(["import-rows", str(one), "--json"])
         self.assertEqual(rc, 2, out + err)
         self.assertIn('"records_repo_taken"', out)
-        self.assertEqual(self.names()["one"][1], "unknown")
+        self.assertEqual(json.loads(out)["error"]["held"], "unknown")
+        # and the refused import moved nothing: the store is at version 1 still
+        self.assertEqual(self.raw().execute("SELECT max(version) FROM schema_version")
+                         .fetchone()[0], 1)
         rc, out, err = self.run_work(["import-rows", str(one), "--records-repo", "one", "--json"])
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.names()["one"], (ident(one), None, None))
