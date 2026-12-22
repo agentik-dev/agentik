@@ -1962,7 +1962,7 @@ def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float,
     A closure the store made (status not open, no `done` cell stored) is kept while the
     file's `done` cell stays empty; a row its own file closed reopens when the cell empties."""
     old = conn.execute("SELECT id, source_sha256, status, done_raw, closed_at, done_date, "
-                       "landed_sha, close_reason FROM work_items "
+                       "landed_sha, close_reason, handoff_level FROM work_items "
                        "WHERE records_repo = ? AND key = ?", (repo, rec["key"])).fetchone()
     line_news = old is not None and (
         (old[2] == "open" and rec["status"] != "open")
@@ -1976,7 +1976,8 @@ def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float,
         status, closed, done_date = old[2], old[4], old[5]
     sha = rec["landed_sha"] or (old[6] if old else None)
     reason = rec["close_reason"] or (old[7] if old else None)
-    vals = (rec["title"], rec["level"], rec["level_raw"], rec["origin"], rec["base"],
+    level = old[8] if old and old[8] in _LEVELS else rec["level"]   # the build order's (W25)
+    vals = (rec["title"], level, rec["level_raw"], rec["origin"], rec["base"],
             rec["branch"], rec["shape"], status, done_date, rec["done_raw"],
             rec["ruling"], rec["owed"], rel, digest, iso(now), closed, rec["target_repo"],
             rec["depends_on"], rec["statements"], sha, reason, has_row_file)
@@ -2002,19 +2003,31 @@ HANDOFF_HEADER = ["#", "item", "level", "repo", "where", "state"]
 BUILD_MARKER = "<!-- " + "decision" + "s: build order -->"
 ORDER_HEADING = re.compile(r"(?i)^(build order|open work|next work|next\b)")
 EXACT_WHERE = re.compile(r"^(`?)history/rows/([^/`\s]+)/row\.md\1$")
+# W26: what is `history/rows/<key>` or its `row.md` once its marks are set aside (`_near_where`).
+NEAR_WHERE = re.compile(r"history/rows/[^/\s]+", re.I)
+NEAR_WHERE_FILE = re.compile(r"history/rows/[^/,;]+/row\.md", re.I)
+CELL_LINK = re.compile(r"\[([^\]]*)\](?:\(([^)]*)\)|\[[^\]]*\])")
 DONE_LINE = re.compile(r"^(?:- )?(?:[0-9]+[a-z]?\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)[:,]\s+(.*)$")
 DONE_WORD = re.compile(r"(?:^|,\s+)(done|dropped|withdrawn)\b\s*")
 DONE_SHA = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+([0-9a-f]{7,40})\b")
-PARENT_REF = re.compile(r"\b(?:HANDOFF(?:\s+row)?|rows?)\s+([0-9]+)[a-z]?"
-                        r"((?:\s*(?:,|and)\s*[0-9]+[a-z]?\b)*)", re.I)
+# W8, W27: a number of a `from` cell, whole with its one letter: no day, no part of a decimal.
+_A_DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}\b"
+_REF_NUMBER = r"(?!" + _A_DAY + r")[0-9]+[a-z]?\b(?!\.[0-9])"
+PARENT_REF = re.compile(r"\b(?:HANDOFF(?:\s+row)?|rows?)\s+(" + _REF_NUMBER
+                        + r"(?:(?:\s*,\s*and\s*|\s*,\s*|\s*and\s*)" + _REF_NUMBER
+                        + r")*)", re.I)
+REF_RANGE = re.compile(r"\s*(?:\bto\b|\bthrough\b|[-/\u2013\u2014])\s*(?!" + _A_DAY + r")[0-9]",
+                       re.I)
+ROW_NUMBER = re.compile(r"[1-9][0-9]{0,17}")        # one that the store's 64 bits hold
+RETIRED = "now "        # the reason of a `handoff-<n>` whose number the file gave to a folder
 HandoffRow = namedtuple("HandoffRow", "line number cells folder")
 
 
 def done_lines(text: str) -> dict:
     """W14: each key a `handoff-done.md` line opens (alone or after a number) to its closure,
     `(status, done date, sha, reason)`; a later line of one key wins. `done <date> <sha>`
-    closes with that sha; else the word the `done` cell is read by (`dropped`, `withdrawn`,
-    else closed), the text after it the reason."""
+    closes with that sha, whatever word comes later (W28); else the last word the `done` cell is
+    read by does (`dropped`, `withdrawn`, else closed), the text after it the reason."""
     out = {}
     for ln in text.splitlines():
         m = DONE_LINE.match(ln.strip())
@@ -2026,7 +2039,8 @@ def done_lines(text: str) -> dict:
             out[m.group(1)] = ("closed", None, None, rest or None)
             continue
         word, after = words[-1].group(1), rest[words[-1].end():].strip()
-        sha = DONE_SHA.match(after) if word == "done" else None
+        shas = [DONE_SHA.match(rest[w.end():]) for w in words if w.group(1) == "done"]
+        sha = next((m for m in reversed(shas) if m), None)
         date = DATE.search(after)
         if sha:
             out[m.group(1)] = ("closed", sha.group(1), sha.group(2), None)
@@ -2040,9 +2054,15 @@ def read_handoff(text: str) -> list:
     """The build order's rows, in file order, from the table under the first `##` after the
     marker comment (else the first `##` whose title opens as a build order does): each a
     `HandoffRow` with its line, number, five cells whole (`item` to `state`) and the folder
-    an exact `where` cell names, else None. A row that is not six cells or whose number is not
-    digits is left out (`recordlint` names it)."""
-    lines = text.splitlines()
+    an exact `where` cell names, else None."""
+    return _order_table(text)[0]
+
+
+def _order_table(text: str) -> tuple:
+    """(`read_handoff`'s rows, each line of a table there that gives none as `(line, kind,
+    detail)`, W26). A table ends at a blank line, and the first alone is the build order's: under
+    a header that differs, and in a second table, no row is taken."""
+    lines = text.split("\n")
     marker = next((i for i, ln in enumerate(lines) if ln.strip() == BUILD_MARKER), None)
     start = None
     for i, ln in enumerate(lines):
@@ -2051,29 +2071,62 @@ def read_handoff(text: str) -> list:
             start = i
             break
     if start is None:
-        return []
-    rows, header = [], False
+        return [], []
+    rows, left, header, tables, at = [], [], False, 0, None      # `at`: the line in its table
     for i in range(start + 1, len(lines)):
         ln = lines[i]
         if ln.startswith("#"):
             break
-        if not ln.lstrip().startswith("|"):
+        piped = ln.lstrip().startswith("|")
+        if not ln.strip() or (at is None and not piped):
+            at = None
             continue
+        at = 0 if at is None else at + 1
         cells = split_cells(ln)
-        if [c.lower() for c in cells] == HANDOFF_HEADER:
-            header = True
+        if at == 0:
+            tables += 1
+            header = tables == 1 and [c.lower() for c in cells] == HANDOFF_HEADER
+            why = None if header else (
+                "handoff: a second table under the build order" if tables > 1 else
+                "handoff: the table's header differs from the six columns")
+        elif at == 1 and all(re.fullmatch(r":?-+:?", c) for c in cells):
+            why = None
+        elif not header:
+            why = "handoff: a line of a table that is not the build order's"
+        elif not piped:
+            why = "handoff: a line in the table with no pipe first"
+        elif len(cells) != 6:
+            why = "handoff: a row without six cells"
+        elif not ROW_NUMBER.fullmatch(cells[0]):
+            why = "handoff: the number is not digits alone, or opens with a zero"
+        else:
+            m = EXACT_WHERE.match(cells[4])
+            rows.append(HandoffRow(i + 1, int(cells[0]), tuple(cells[1:]),
+                                   m.group(2) if m else None))
             continue
-        if not header or _is_rule(cells) or len(cells) != 6 or not re.fullmatch(r"[0-9]+",
-                                                                              cells[0]):
-            continue
-        m = EXACT_WHERE.match(cells[4])
-        rows.append(HandoffRow(i + 1, int(cells[0]), tuple(cells[1:]), m.group(2) if m else None))
-    return rows
+        if why:
+            left.append((i + 1, why, "%d cells, the first %.40s" % (len(cells), cells[0])))
+    return rows, left
+
+
+def _near_where(cell: str) -> bool:
+    """W26: whether a `where` cell is a row's folder or its `row.md` once blanks, backticks, link
+    marks, `./`, a closing slash or dot and letter case are set aside."""
+    cell = re.sub("[\u200b\ufeff]", "", cell.replace("`", "")).strip()
+    link = CELL_LINK.fullmatch(cell)
+    for text in (cell,) + (link.groups() if link else ()):
+        text = re.sub(r"\s+[\"'].*$", "", text or "")          # a link's title
+        text = re.sub(r"\s*/\s*", "/", re.sub(r"[<>()\[\]]", "", text).strip())
+        text = re.sub(r"/(?:\.?/)+", "/", re.sub(r"^(?:\./+)+", "", text)).rstrip("/. ")
+        if NEAR_WHERE.fullmatch(text) or NEAR_WHERE_FILE.fullmatch(re.sub(r"\s+", "", text)):
+            return True
+    return False
 
 
 def _check_handoff(rows: list, folders: dict) -> None:
-    """W9 and section 1's refusals, before anything is written: two rows with one number; an
-    exact `where` to a folder that is absent, not open, or claimed by two rows."""
+    """W9, W26 and section 1's refusals, before anything is written: two rows with one number; a
+    `where` near the exact form; an exact one to a folder that is absent, not open, or claimed by
+    two rows."""
     numbers, claims = {}, {}
     for r in rows:
         first = numbers.setdefault(r.number, r.line)
@@ -2081,6 +2134,11 @@ def _check_handoff(rows: list, folders: dict) -> None:
             raise HandoffRefused("%s:%d: two open rows with number %d (the first at line %d); "
                                  "nothing written" % (HANDOFF_FILE, r.line, r.number, first))
         if r.folder is None:
+            if _near_where(r.cells[3]):
+                raise HandoffRefused("%s:%d: the where cell %.80r is near history/rows/<key>/"
+                                     "row.md and is not that text; write it exactly to join the "
+                                     "row's folder; nothing written"
+                                     % (HANDOFF_FILE, r.line, r.cells[3]))
             continue
         where = "%s:%d: the where cell names history/rows/%s/row.md, which " % (
             HANDOFF_FILE, r.line, r.folder)
@@ -2121,10 +2179,57 @@ def _closed_by(rec: dict, line) -> dict:
     return rec
 
 
+def _parent_numbers(origin: str) -> tuple:
+    """(the numbers a `from` cell names, W8; the text of a range among them, else None, W27)."""
+    nums, ranged = set(), None
+    for m in PARENT_REF.finditer(origin):
+        nums.update(int(x) for x in re.findall(r"[0-9]+", m.group(1)))
+        if ranged is None and REF_RANGE.match(origin, m.end()):
+            ranged = origin[m.start():m.end() + 12]
+    return nums, ranged
+
+
+def _close_stored(conn, repo: str, closes: dict, read: set, now: float) -> None:
+    """W25: a done line closes the stored item of its key too where this run `read` none, a
+    `handoff-<n>` that left the file among them; a closed one takes the line's sha and reason."""
+    for key, status in conn.execute("SELECT key, status FROM work_items WHERE records_repo = ?",
+                                    (repo,)).fetchall():
+        if key in read or key not in closes:
+            continue
+        closed, date, sha, reason = closes[key]
+        want = {c: v for c, v in (("landed_sha", sha), ("close_reason", reason)) if v is not None}
+        if status == "open":
+            want.update(status=closed, done_date=date, closed_at=date or iso(now))
+        if want:
+            _set_cells(conn, repo, key, want)
+
+
+def _settle_numbers(conn, run_id: int, repo: str, rows: list, now: float) -> None:
+    """W25: an open item that left the file keeps its number until another row takes it. A
+    `handoff-<n>` whose number is a folder's now is withdrawn; any other loses the number."""
+    by_number = {r.number: r for r in rows}
+    for key, number in conn.execute(
+            "SELECT key, number FROM work_items WHERE records_repo = ? AND status = 'open' AND "
+            "position IS NULL AND number IS NOT NULL ORDER BY key", (repo,)).fetchall():
+        r = by_number.get(number)
+        if r is None:
+            continue
+        if r.folder and key == "handoff-%d" % number:
+            _set_cells(conn, repo, key, {"status": "withdrawn", "closed_at": iso(now),
+                                         "close_reason": RETIRED + r.folder})
+        else:
+            _set_cells(conn, repo, key, {"number": None})
+            _issue(conn, run_id, "handoff: an item that left the file, its number another row's",
+                   "%s:%d" % (HANDOFF_FILE, r.line), "%s: %d is %s's" % (
+                       key, number, r.folder or "handoff-%d" % number))
+
+
 def _import_order(conn, run_id: int, repo: str, root: str, folders: dict, closes: dict,
                   rows: list, now: float) -> None:
-    """The join (section 1, W7), the positions and the parents (W8), after `_check_handoff`."""
-    keys, open_numbers = [], set()
+    """The join (section 1, W7), the positions and the parents (W8), after `_check_handoff`. What
+    the store holds counts beside the file (W25): with no row read, no number, position or parent
+    changes, and the numbers a parent can have are those of the store's open items."""
+    keys = []
     for pos, r in enumerate(rows, 1):
         item, level, target, where, state = r.cells
         lv = level if re.fullmatch(r"S[1-4]", level) else None
@@ -2138,39 +2243,49 @@ def _import_order(conn, run_id: int, repo: str, root: str, folders: dict, closes
                 "target_repo": target, "depends_on": None, "statements": None,
                 "landed_sha": None, "close_reason": None}, closes.get(key))
             line = "|".join((str(r.number),) + r.cells).encode("utf-8")
+            conn.execute("UPDATE work_items SET status = 'open', closed_at = NULL, close_reason = "
+                         "NULL WHERE records_repo = ? AND key = ? AND status = 'withdrawn' AND "
+                         "substr(close_reason, 1, ?) = ?", (repo, key, len(RETIRED), RETIRED))
             _put_item(conn, repo, rec, HANDOFF_FILE, _sha256(line), now, has_row_file=0)
-            status = rec["status"]
         else:
             key, folder = r.folder, folders[r.folder][0]
             if folder["level_raw"] != level:
                 _issue(conn, run_id, "handoff: the folder's level differs from the row's", at,
                        "%s: the folder's %s, the row's %s" % (key, folder["level_raw"], level))
             lv = lv or folder["level"]
-            status = folder["status"]
         keys.append(key)
-        if status == "open":
-            open_numbers.add(r.number)
         _set_cells(conn, repo, key, {
             "number": r.number, "position": pos, "level": lv, "handoff_item": item,
             "handoff_level": level, "handoff_repo": target, "where_ref": where,
-            "state_note": state})
-    if rows:
-        conn.execute("UPDATE work_items SET position = NULL WHERE records_repo = ? AND "
-                     "position IS NOT NULL AND key NOT IN (%s)" % ", ".join("?" * len(keys)),
-                     (repo,) + tuple(keys))
-    named = {r.folder for r in rows if r.folder}
-    for key, (rec, rel, _digest) in folders.items():
-        if key in named:
-            continue
-        nums = []
-        for m in PARENT_REF.finditer(rec["origin"] or ""):
-            nums.append(int(m.group(1)))
-            nums += [int(x) for x in re.findall(r"[0-9]+", m.group(2))]
-        live = sorted({n for n in nums if n in open_numbers})
-        if len(live) > 1 and rec["status"] == "open":
-            _issue(conn, run_id, "handoff: the from cell names two or more open numbers", rel,
-                   "%s: %s" % (key, ", ".join(map(str, live))))
-        _set_cells(conn, repo, key, {"parent_number": live[0] if len(live) == 1 else None})
+            "state_note": state, "parent_number": None})
+    _close_stored(conn, repo, closes, set(folders) | set(keys), now)
+    if not rows:
+        return
+    conn.execute("UPDATE work_items SET position = NULL WHERE records_repo = ? AND "
+                 "position IS NOT NULL AND key NOT IN (%s)" % ", ".join("?" * len(keys)),
+                 (repo,) + tuple(keys))
+    _settle_numbers(conn, run_id, repo, rows, now)
+    open_items = dict(conn.execute("SELECT key, number FROM work_items WHERE records_repo = ? AND "
+                                "status = 'open'", (repo,)))
+    for key in sorted(set(folders) - set(keys)):
+        rec, rel, _digest = folders[key]
+        nums, ranged = _parent_numbers(rec["origin"] or "")
+        live = sorted(nums & {n for k, n in open_items.items() if k != key})
+        if (ranged or len(live) > 1) and key in open_items:
+            _issue(conn, run_id, "handoff: the from cell names a range of numbers" if ranged else
+                   "handoff: the from cell names two or more open numbers", rel,
+                   "%s: %s" % (key, ranged or ", ".join(map(str, live))))
+        _set_cells(conn, repo, key, {
+            "parent_number": live[0] if len(live) == 1 and not ranged else None})
+
+
+def _is_day(text: str) -> bool:
+    """Whether a text of a date's shape is a day of the calendar (W24)."""
+    try:
+        time.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
 
 
 def _import_nice(conn, run_id: int, repo: str, root: str, now: float, seen: set) -> int:
@@ -2215,9 +2330,14 @@ def _import_nice(conn, run_id: int, repo: str, root: str, now: float, seen: set)
         seen.add(fid)
         new = conn.execute("SELECT 1 FROM findings WHERE records_repo = ? AND ext_id = ?",
                            (repo, fid)).fetchone() is None
-        dated = DATE.search(origin)
+        days = DATE.findall(origin)
+        odd = [d for d in days if not _is_day(d)]
+        if odd:
+            _issue(conn, run_id, "nice: a date that is no day of the calendar", where,
+                   "%s: %s" % (fid, ", ".join(odd)))
+        dated = next((d for d in days if d not in odd), None)
         _park(conn, repo, fid, level, finding, now, area, section, evidence, origin, rel, i,
-              digest, dated=True, parked=dated.group(1) + "T00:00:00Z" if dated else None)
+              digest, dated=True, parked=dated + "T00:00:00Z" if dated else None)
         added += new
     return added
 
@@ -2257,10 +2377,13 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
         done_path = os.path.join(root, DONE_FILE)
         if os.path.isfile(done_path):
             closes = done_lines(_read(done_path).decode("utf-8", "replace"))
-        order = []
+        order, left = [], []
         handoff_path = os.path.join(root, HANDOFF_FILE)
         if os.path.isfile(handoff_path):
-            order = read_handoff(_read(handoff_path).decode("utf-8", "replace"))
+            text = _read(handoff_path).decode("utf-8", "replace")
+            order, left = read_handoff(text), _order_table(text)[1]
+        for line, why, detail in left:
+            _issue(conn, run_id, why, "%s:%d" % (HANDOFF_FILE, line), detail)
         folders = {}
         rows = os.path.join(root, "history", "rows")
         for key in sorted(os.listdir(rows)) if os.path.isdir(rows) else []:

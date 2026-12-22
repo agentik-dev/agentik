@@ -242,17 +242,17 @@ def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] =
 
 
 def _dirty_historical_paths(root: str, env: Optional[Dict[str, str]] = None) -> List[str]:
-    """Return any staged, unstaged, or untracked paths under history/ or NICE_TO_HAVE.md."""
+    """Return any staged, unstaged, or untracked paths of what an import reads: history/,
+    HANDOFF.md and NICE_TO_HAVE.md."""
     real_root = repo_config.disk_case(os.path.realpath(root))
     rc, top_out, _ = _git_run(real_root, ["rev-parse", "--show-toplevel"], env=env)
     if rc != 0 or not top_out.strip():
         return []
     top = repo_config.disk_case(os.path.realpath(top_out.strip()))
     rel_prefix = os.path.relpath(real_root, top).replace(os.sep, "/")
-    if rel_prefix == ".":
-        targets = ["history", "NICE_TO_HAVE.md"]
-    else:
-        targets = [rel_prefix + "/history", rel_prefix + "/NICE_TO_HAVE.md"]
+    targets = ["history", "HANDOFF.md", "NICE_TO_HAVE.md"]
+    if rel_prefix != ".":
+        targets = [rel_prefix + "/" + name for name in targets]
     rc2, out, _ = _git_run(
         top,
         ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--"] + targets,
@@ -564,6 +564,22 @@ def _open_store(db_path: str, *, readonly: bool = False, create_parent: bool = F
     return conn
 
 
+def _open_order_store(db_path: str) -> sqlite3.Connection:
+    """The store at `db_path`, to read what schema 3 brought: the build order and the products a
+    stage is derived by. One below it has neither, which is no empty answer (W30, W36)."""
+    conn = _open_store(db_path, readonly=True)
+    try:
+        version = state_db.schema_version(conn)
+    except BaseException:
+        conn.close()
+        raise
+    if version < 3:
+        conn.close()
+        raise state_db.SchemaOld("%s is at schema version %d, below 3; the next import moves it"
+                                 % (db_path, version))
+    return conn
+
+
 def _has_surrogate(argv: Sequence[str]) -> bool:
     return any(isinstance(a, str) and bool(_SURROGATE_BAD.search(a)) for a in argv)
 
@@ -621,13 +637,9 @@ _ORDER_HEAD = ("# %s: open work\n\nThe build order, one row per item, in order; 
 
 
 def _md_cell(text: Optional[str]) -> str:
-    """A cell as the table takes it: each `|` outside backticks escaped."""
-    out, tick = [], False
-    for ch in text or "":
-        if ch == "`":
-            tick = not tick
-        out.append("\\|" if ch == "|" and not tick else ch)
-    return "".join(out)
+    """A cell as the table takes it: each `|` escaped, one inside backticks too, since the old
+    reader and `recordlint` split there (W29)."""
+    return (text or "").replace("|", "\\|")
 
 
 def _order_state(cell: str, names: Sequence[str]) -> Dict[str, Any]:
@@ -657,7 +669,7 @@ def _work_order(t: term.Term, json_mode: bool, db_path: str, ns: argparse.Namesp
     and the marker, and imports again to the same items)."""
     label = "work order"
     try:
-        conn = _open_store(db_path, readonly=True)
+        conn = _open_order_store(db_path)
     except state_db.StateError as exc:
         return _unavailable(t, WORK_ORDER_SCHEMA, label, exc, json_mode)
     try:
@@ -966,7 +978,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             return _emit_error(
                 t, WORK_IMPORT_SCHEMA, "work import-rows", "dirty_history",
                 "refused: dirty staged, unstaged, or untracked historical paths: %s" % shown,
-                fix="git -C %s status -- history NICE_TO_HAVE.md" % shlex.quote(os.path.realpath(root)),
+                fix="git -C %s status -- history HANDOFF.md NICE_TO_HAVE.md" % shlex.quote(os.path.realpath(root)),
                 json_mode=json_mode,
                 exit_code=2,
                 extra={"paths": dirty_hist},
@@ -1050,7 +1062,8 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             return _emit_error(t, ROWS_SCHEMA, "work status", "usage", why,
                                json_mode=json_mode, exit_code=2)
         try:
-            conn = _open_store(db_path, readonly=True)
+            conn = (_open_order_store(db_path) if ns.subcommand == "status" else
+                    _open_store(db_path, readonly=True))
         except state_db.StateError as exc:
             return _unavailable(t, ROWS_SCHEMA, "work " + ns.subcommand, exc, json_mode)
         try:
