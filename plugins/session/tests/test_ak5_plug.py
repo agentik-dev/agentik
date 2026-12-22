@@ -16,8 +16,6 @@ import pytest
 from claude_session import cli, doctor, gate, hooks, install, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
-# A child's PYTHONPATH: the plugin's lib, then its vendored bundle (make build-plugins).
-LIB_PATH = str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor")
 S = ROOT / "plugin" / "bin" / "agentik-session"
 SHIPPED = str(ROOT / "plugin" / "lib" / "claude_session" / "profiles.yaml")
 SID = "ak5-sess-0000-1111"
@@ -287,38 +285,45 @@ SECRET_READS = (("describe", "--json"), ("describe", "config", "--json"),
 
 
 VERBS = tuple(" ".join(a) for a in SECRET_READS)
-# Every read in one process: what a launcher's start for each would print, one after another.
+RUNNER = ROOT / "plugin" / "lib" / "agentik-session"      # what the launcher starts Python on
+# Every read in one process, each through the runner on the process's own streams. What ends a
+# read is shown as Python shows it at the end of a real start: the text or object that a
+# SystemExit carries, or any other error's whole traceback with its chain. A traceback quotes
+# source lines of the product and none of a test's, so a secret in one is a leak.
 END = "-- the end of one read --"
 _DRIVER = r"""
-import io, sys
-from contextlib import redirect_stderr, redirect_stdout
-from claude_session import cli
-END = "-- the end of one read --"
-for argv in sys.argv[1:]:
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        try:
-            cli.main(argv.split())
-        except SystemExit:
-            pass
-        except BaseException as e:
-            print(repr(e), file=sys.stderr)
-    sys.stdout.write(out.getvalue() + "\n" + err.getvalue() + "\n" + END + "\n")
+import runpy, sys
+end, runner, *reads = sys.argv[1:]
+for read in reads:
+    sys.argv[:] = [runner, *read.split()]
+    try:
+        runpy.run_path(runner, run_name="__main__")
+    except SystemExit as e:
+        if not isinstance(e.code, (int, type(None))):
+            print(e.code, file=sys.stderr)
+    except BaseException:
+        sys.excepthook(*sys.exc_info())
+    print("\n" + end, flush=True)
 """
 
 
 def driven(box, **extra):
     """What SECRET_READS print on both streams, each run by `_DRIVER` in one process."""
     home, cwd = box
-    p = subprocess.run([sys.executable, "-c", _DRIVER, *VERBS], cwd=str(cwd),
-                       env=_env(home, PYTHONPATH=LIB_PATH, **extra),
+    env = _env(home, **extra)
+    cache = os.path.join(env["XDG_CACHE_HOME"], "agentik", "pycache")       # the launcher's own
+    p = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=" + cache, "-c", _DRIVER,
+                        END, str(RUNNER), *VERBS], cwd=str(cwd), env=env,
                        capture_output=True, timeout=120)
     out, err = p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
     assert p.returncode == 0 and out.count(END) == len(VERBS), (p.returncode, out, err)
     return out, err
 
 
-LAUNCHED = "block"          # the one form whose reads go through the real launcher as well
+# The forms whose reads go through the real launcher as well: a file that parses, and one that
+# does not. Each `bad-` form reaches 11 of the 12 lines of error handling that they reach
+# together and no file that parses does; no other runs more of the product's lines than `bad-line`.
+LAUNCHED = ("block", "bad-line")
 
 
 @pytest.mark.parametrize("form", sorted(SECRET_FILES))
@@ -327,7 +332,7 @@ def test_a_secret_is_in_no_output(box, form):
     u = user_file(home, SECRET_FILES[form])
     for extra in ({}, {"CLAUDE_CODE_SESSION_ID": SID}):
         said = [(VERBS, *driven(box, **extra))]
-        if form == LAUNCHED:
+        if form in LAUNCHED:
             said += [(argv, *sh(box, *argv, **extra)[1:]) for argv in SECRET_READS]
         for argv, out, err in said:
             for part in (SECRET, "s3cr3t"):
