@@ -22,7 +22,7 @@ from agentik_runner import checkout
 from claude_session import gate, land
 from test_nw5_check_proof import git, run
 from test_s2aa_check_job import (  # noqa: F401  (box, on: the fixtures)
-    BAD, FORM_KEYS, GOOD, OFF, ON, box, entry_at, on, one_word, other_owner,
+    BAD, CONFIG, FORM_KEYS, GOOD, OFF, ON, box, entry_at, on, one_word, other_owner,
     words)
 from test_s2aa_landing_checkout import (  # noqa: F401  (lands: the fixture)
     KILL, lands, newest, second, step_hook, steps, wall)
@@ -247,7 +247,9 @@ def test_what_a_kill_left_behind_a_folder_that_cannot_be_entered_is_said(lands, 
 @pytest.fixture
 def slow(box, monkeypatch):  # noqa: F811
     """`slow()` puts a git that never answers first on PATH and gives the test that it did not
-    have to: after 12 s every such git ends, so that a read with no limit is a red and no hang."""
+    have to: after 12 s every such git ends, so that a read with no limit is a red and no hang.
+    With `verb`, the calls of that verb alone never answer, and `box.tmp / "asked"` says one was
+    made; every other call is the real git's."""
     end, over, late = box.tmp / "end", threading.Event(), []
 
     def release():
@@ -255,14 +257,16 @@ def slow(box, monkeypatch):  # noqa: F811
             late.append(1)
         end.touch()
 
-    def put():
+    def put(verb=None, wait=0.5):
         fake = box.tmp / "slow"
         fake.mkdir()
-        (fake / "git").write_text("#!/bin/sh\nwhile [ ! -e '%s' ]; do sleep 0.1; done\nexit 1\n"
-                                  % end)
+        others = "case \" $* \" in *' %s '*) : > '%s';; *) exec '%s' \"$@\";; esac\n" % (
+            verb, box.tmp / "asked", shutil.which("git")) if verb else ""
+        (fake / "git").write_text("#!/bin/sh\n%swhile [ ! -e '%s' ]; do sleep 0.1; done\nexit 1\n"
+                                  % (others, end))
         (fake / "git").chmod(0o755)
         monkeypatch.setenv("PATH", "%s:%s" % (fake, os.environ["PATH"]))
-        monkeypatch.setattr(gate, "GIT_WAIT", 0.5)
+        monkeypatch.setattr(gate, "GIT_WAIT", wait)
         thread.start()
         return late
     thread = threading.Thread(target=release, daemon=True)
@@ -272,11 +276,15 @@ def slow(box, monkeypatch):  # noqa: F811
         thread.join()
 
 
-def other(box, name):
-    """One more repository, of one commit, its key off."""
+def other(box, name, files=()):
+    """One more repository, of one commit: `files`, (path, text) each, and else its key off."""
     top = box.tmp / name
     top.mkdir()
     git(top, "init", "-q", "-b", "main")
+    for path, text in files:
+        (top / path).parent.mkdir(parents=True, exist_ok=True)
+        (top / path).write_text(text)
+        git(top, "add", "-f", path)
     git(top, "commit", "-q", "--allow-empty", "-m", "x")
     return str(top)
 
@@ -301,6 +309,20 @@ def test_a_git_that_never_answers_ends_no_start(box, cache, slow, key):  # noqa:
     assert (late, logs, box.result(gid)["exit"]) == ([], [], 0)
 
 
+@pytest.mark.parametrize("cache", ["unreadable"], indirect=True)
+@pytest.mark.parametrize("verb", ["for-each-ref", "cat-file"])
+def test_each_read_of_the_repository_itself_is_in_that_limit(box, cache, slow, verb):  # noqa: F811
+    """The read of the user's safe directories answers, and the one of main, or of its file, does
+    not (review 13, note 2)."""
+    box.key(ON)
+    [gid] = waits(box, os.path.realpath(box.tree))
+    late, logs, begin = slow(verb, 3), [], time.monotonic()
+    assert gate._makes_checkouts(box.root) is False
+    assert late == [] and time.monotonic() - begin < 9 and (box.tmp / "asked").exists()
+    gate.serve(box.root, fx(logs))
+    assert (late, logs, box.result(gid)["exit"]) == ([], [], 0)
+
+
 def test_the_limit_is_one_for_all_the_queued_repositories(box, slow):  # noqa: F811
     waits(box, *(other(box, "r%d" % n) for n in range(4)))
     late, begin = slow(), time.monotonic()
@@ -311,6 +333,7 @@ def test_the_limit_is_one_for_all_the_queued_repositories(box, slow):  # noqa: F
 
 
 def test_that_read_is_two_git_processes_a_repository_at_most(box, monkeypatch):  # noqa: F811
+    """And one more for them all, which reads the user's safe directories."""
     box.key(OFF)
     fake, count = box.tmp / "counted", box.tmp / "count"
     fake.mkdir()
@@ -324,7 +347,7 @@ def test_that_read_is_two_git_processes_a_repository_at_most(box, monkeypatch): 
             waits(box, repo, repo)
             count.write_text("")
             assert gate._makes_checkouts(box.root) is False
-            assert 0 < len(count.read_text().split()) <= 2 * n
+            assert 0 < len(count.read_text().split()) <= 2 * n + 1
 
 
 @pytest.mark.parametrize("cache", ["absent", "a link", "a file"], indirect=True)
@@ -348,6 +371,43 @@ def test_that_read_says_what_the_jobs_own_read_says(box):  # noqa: F811
     assert gate._makes_checkouts(box.root) is True
     git(box.path, "update-ref", "-d", "refs/heads/main")
     assert gate._makes_checkouts(box.root) is False
+
+
+def test_that_read_finds_the_file_among_others(box):  # noqa: F811
+    """Whatever is beside it in its folder, before it and after it (review 13, note 3)."""
+    top = Path(CONFIG).parent
+    beside = [(str(top / name), "x\n") for name in ("a.yaml", "config", "config.yaml.old",
+                                                    "config.yam/x", "z/config.yaml")]
+    waits(box, other(box, "off", beside + [(CONFIG, OFF)]), other(box, "none", beside))
+    assert gate._makes_checkouts(box.root) is False
+    waits(box, other(box, "on", beside + [(CONFIG, ON)]))
+    assert gate._makes_checkouts(box.root) is True
+
+
+@pytest.mark.parametrize("cache", ["unreadable"], indirect=True)
+@pytest.mark.parametrize("name, broken", [
+    ("refs/heads/refs/heads/main", False), ("refs/tags/refs/heads/main", False),
+    ("refs/refs/heads/main", False), ("refs/remotes/refs/heads/main", False),
+    ("refs/tags/refs/heads/main", True)], ids=["branch", "tag", "ref", "remote", "broken main"])
+def test_that_read_takes_main_by_its_full_name_alone(box, cache, name, broken):  # noqa: F811
+    """Where a repository has no `refs/heads/main`, or one that holds no sha, git reads that name
+    as another ref whose name ends in it. The key there is not main's (review 13, block 1)."""
+    repo = other(box, "r", [(CONFIG, ON)])
+    [gid] = waits(box, repo)
+    assert gate._makes_checkouts(box.root) is True
+    git(repo, "checkout", "-q", "-b", "trunk")
+    git(repo, "update-ref", "-d", "refs/heads/main")
+    git(repo, "update-ref", name, "HEAD")
+    if broken:
+        Path(repo, ".git", "refs", "heads", "main").write_text("garbage\n")
+        with pytest.raises(checkout.CheckoutError):
+            land.main_commit(repo)
+    else:
+        assert land.main_commit(repo) is None
+    assert gate._makes_checkouts(box.root) is False
+    logs = []
+    gate.serve(box.root, fx(logs))
+    assert (logs, box.result(gid)["exit"]) == ([], 0)
 
 
 def test_that_read_takes_the_users_safe_directories(on, monkeypatch):  # noqa: F811
