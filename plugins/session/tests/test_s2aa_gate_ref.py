@@ -242,7 +242,7 @@ def test_what_a_kill_left_behind_a_folder_that_cannot_be_entered_is_said(lands, 
     assert (logs, held(lands), lands.folders()) == ([], "", [])
 
 
-# ---- the read of the key at a start whose look at the cache is refused (block 1 of review 12) -----
+# ---- the read of the key at a start whose look at the cache is refused (review 12, block 1) -----
 
 @pytest.fixture
 def slow(box, monkeypatch):  # noqa: F811
@@ -351,11 +351,12 @@ def test_that_read_says_what_the_jobs_own_read_says(box):  # noqa: F811
 
 
 def test_that_read_takes_the_users_safe_directories(on, monkeypatch):  # noqa: F811
-    """Another user's repository is read where the user allows it, as `land.main_commit` reads it."""
+    """Another user's repository is read where the user allows it, and is else not on."""
     waits(on, os.path.realpath(on.tree))
     other_owner(on, monkeypatch)
     assert gate._makes_checkouts(on.root) is False
-    other_owner(on, monkeypatch, os.path.realpath(on.tree))
+    with open(os.environ["GIT_CONFIG_GLOBAL"], "a") as fh:
+        fh.write("[safe]\n\tdirectory = %s\n" % os.path.realpath(on.tree))
     assert gate._makes_checkouts(on.root) is True
 
 

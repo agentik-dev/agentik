@@ -384,16 +384,16 @@ CONFIG = ".claude/agentik/config.yaml"
 FORM = 1                    # the record's `checkout.form`
 
 
-def _safe_directories():
+def _safe_directories(wait=None):
     """The user's `safe.directory` values, in git's order, an empty one (it ends what is before it)
     among them, as the pairs of git's command scope. They are read outside every repository, from
     the two scopes git itself takes them from; [] where git gives none or cannot say, and then a
-    repository of another owner is refused."""
+    repository of another owner is refused. Past `wait` seconds, `subprocess.TimeoutExpired`."""
     import subprocess
     p = subprocess.run(("git",) + _runner.GIT_SAFE + ("config", "-z", "--show-scope", "--get-all",
                                                       "safe.directory"),
                        cwd=os.sep, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                       stderr=subprocess.DEVNULL, env=bare_env())
+                       stderr=subprocess.DEVNULL, env=bare_env(), timeout=wait)
     words = os.fsdecode(p.stdout).split("\0")[:-1] if p.returncode == 0 else []
     values = [v for scope, v in zip(words[::2], words[1::2]) if scope in ("system", "global")]
     out = {}
@@ -449,7 +449,6 @@ def commit_form(repo, main):
     other keys are not judged: they are no concern of the gate."""
     if main is None:
         return False
-    from agentik_core import repo_config
     from agentik_runner.checkout import CheckoutError
 
     def bad(why):
@@ -467,6 +466,16 @@ def commit_form(repo, main):
         code, data, _ = _config_read(repo, "cat-file", "blob", sha)
         if code != 0:
             raise bad("the file cannot be read")
+    except OSError as err:
+        raise bad(str(err))
+    return _key_in(data, bad)
+
+
+def _key_in(data, bad):
+    """`commit_form`'s reading of `data`, the bytes of `CONFIG`; `bad(why)` is the error of a value
+    or a text that is refused."""
+    from agentik_core import repo_config
+    try:
         doc = repo_config.load(data.decode("utf-8"), CONFIG, allow_flow=True,
                                allow_block_list_mappings=True)[0]
     except UnicodeDecodeError:
@@ -483,6 +492,65 @@ def commit_form(repo, main):
     if section["checkout"] != "commit":
         raise bad("%r is not `commit`, the one value it takes" % (section["checkout"],))
     return True
+
+
+def key_reader(wait):
+    """A test of a repository for a caller that may not be held up, the runner's start: whether its
+    main holds the key, as `main_commit` and `commit_form` read it, and False for whatever they
+    refuse. All its reads together end within `wait` seconds, and each repository after that is
+    False unread. One git process reads the user's safe directories, once, and one each
+    repository."""
+    import subprocess
+    import time
+    from agentik_runner import checkout
+    until, safe = time.monotonic() + wait, []
+    folder, name = CONFIG.rsplit("/", 1)
+
+    def left():
+        rest = until - time.monotonic()
+        if rest <= 0:
+            raise ValueError("no time is left")
+        return rest
+
+    def key_on(repo):
+        if not safe:
+            safe.append(_safe_directories(left()))
+        # `-C` and no `cwd`: a folder that does not answer holds git, which has a limit, and not
+        # the start of the process, which has none.
+        p = subprocess.run(("git", "-C", repo) + _runner.GIT_SAFE + ("cat-file", "--batch"),
+                           input=os.fsencode("%s:%s\n%s:%s\n" % (MAIN, folder, MAIN, CONFIG)),
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=left(),
+                           env=checkout.environment(os.environ, safe[0], ()))
+        tree, rest = _batched(p.stdout, b"tree")
+        blob, _ = _batched(rest, b"blob")
+        # The folder's rows, `<mode> <name>\0<id>`, say whether the entry is a regular file.
+        rows, sha = tree[1], blob[0]
+        while rows:
+            row, _, rows = rows.partition(b"\0")
+            mode, _, entry = row.partition(b" ")
+            if entry == os.fsencode(name):
+                return mode.startswith(b"100") and rows[:len(sha)] == sha \
+                    and _key_in(blob[1], ValueError)
+            rows = rows[len(sha):]
+        return False
+
+    def test(repo):
+        try:
+            return key_on(repo)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+
+    return test
+
+
+def _batched(out, kind):
+    """The first object of what `git cat-file --batch` wrote, which is of `kind`: ((its id as raw
+    bytes, its bytes), what follows it). `ValueError` for any other answer."""
+    head, _, rest = out.partition(b"\n")
+    sha, found, size = head.split(b" ")
+    if found != kind or len(rest) <= int(size):
+        raise ValueError("no such object")
+    return (bytes.fromhex(sha.decode("ascii")), rest[:int(size)]), rest[int(size) + 1:]
 
 
 def common_dir(tree):

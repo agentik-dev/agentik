@@ -542,25 +542,32 @@ def sweep(root, live, note=None, made=None):
     same rule, each ref that this state root has a record of, whether or not its folder is there
     (P4-8). Where neither the root nor its records are there no checkout was made, so nothing
     is opened, asked or said, whatever is in the place of the cache's folders. Where a folder
-    refuses the look, `made()` says whether checkouts are made here: only then is it one line."""
+    refuses the look at either, that look says nothing, and `made()` says whether checkouts are
+    made here: only then is the place opened, and what is met there now is the answer, one line
+    for a refusal and none where nothing is."""
     def names(opened):
-        fd = opened(root)
+        try:
+            fd = opened(root)
+        except FileNotFoundError:
+            return []
         try:
             return sorted(os.listdir(fd))
         finally:
             os.close(fd)
 
     there, kept = _seen(root), _seen(root + ".refs")
-    if there is None and made is not None and made():
-        there = True            # it may be: the way to it is opened below, and says what refuses
-    if not there and not kept:
+    if not there and None in (there, kept) and (made is None or not made()):
+        there, kept = False, bool(kept)
+    if there is False and kept is False:
         return []
-    why = _bad_root(root) if there else ""
+    why = _bad_root(root) if there is not False else ""
+    if why and _seen(root) is False:
+        there, why = False, ""  # the folder that refused was opened since, and nothing is there
     if not why:
         try:
-            folders = names(_open_below) if there else []
-            refs = names(_records) if kept else []
-            if not there and not refs:
+            folders = names(_open_below) if there is not False else []
+            refs = names(_records) if kept is not False else []
+            if there is False and not refs:
                 return []
             ids = set(live())
         except land.Red:

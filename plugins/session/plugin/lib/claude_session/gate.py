@@ -1947,9 +1947,10 @@ def _queued_ids(root) -> set:
 def _makes_checkouts(root) -> bool:
     """Whether a queued job checks a checkout: its command names a commit (`commit_check`), or
     main of its repository holds `gate.checkout: commit`. A key that cannot be read, or that is
-    refused, is not on: the job that needs it says so itself."""
+    refused, is not on: the job that needs it says so itself. Nor is one that all the reads of
+    this start, one after another, do not reach within `GIT_WAIT`: no job starts before."""
     from . import land
-    seen = set()
+    seen, key_on = set(), land.key_reader(GIT_WAIT)
     for e in entries(root):
         if commit_check(e.get("command")):
             return True
@@ -1958,7 +1959,7 @@ def _makes_checkouts(root) -> bool:
             continue
         seen.add(repo)
         try:
-            if land.commit_form(repo, land.main_commit(repo)):
+            if key_on(repo):
                 return True
         except Exception:                               # noqa: BLE001 - see above
             continue
