@@ -870,6 +870,18 @@ class ShapesTest(unittest.TestCase):
             "0.0.0.0", "255.255.255.0", "224.0.0.251", "jdk 21." + "0.5.1", "8.8.8.8",
             "1.2.3." + "4.5", "v1." + "20.30.40", "300.1.2.3"])
 
+    # Each RFC 1918 block has a row of its own, and no other row reads it, so each test here goes
+    # red when that row alone is gone: a line of two blocks hides the loss of one.
+    def test_s3_the_192_168_block_alone_is_a_lan_hit(self):
+        self.assert_each_hits("lan", ["nas at 192." + "168.1.9 here", "192." + "168.0.0/16"])
+
+    def test_s3_the_10_block_alone_is_a_lan_hit(self):
+        self.assert_each_hits("lan", ["host 10." + "0.0.7 here", "10." + "20.30.40"])
+
+    def test_s3_the_172_16_block_is_a_lan_hit_from_end_to_end(self):
+        self.assert_each_hits("lan", ["172." + "16.0.1", "172." + "19.1.2", "172." + "20.1.2",
+                                      "172." + "29.1.2", "172." + "30.1.2", "172." + "31.0.1"])
+
     def test_s4_a_private_networks_host_name_is_a_lan_hit(self):
         self.assert_each_hits("lan", ["nas-box.l" + "an", "printer.inter" + "nal",
                                       "router.home.ar" + "pa", "mybox.tail1234.ts.n" + "et"])
