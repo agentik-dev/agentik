@@ -305,13 +305,13 @@ class LaneKeysTest(Home):
     def test_keys(self):
         from apilane import config
         self.assertEqual(tuple(config.lane(self.roots)),
-                         (False, 20.0, 50.0, None, None, None, (), None, 600, 4096))    # al17 B3: the month; the defaults $20, $50; al21 R9: the check's caps
+                         (False, 20.0, 50.0, None, None, None, (), None, 600, 4096, "claude-opus-5-6"))    # al17 B3: the month; the defaults $20, $50; al21 R9: the check's caps
         self.config("api:\n  enabled: true\n  max_fanout_usd: 3\n  max_day_usd: 20.5\n"
                     "  console_limit_usd: 25\n  proxy: proxy-host:3128\n  ca_file: /etc/ca.pem\n"
                     "local:\n  subagent: x\n")
         lane = config.lane(self.roots)
         self.assertEqual(tuple(lane), (True, 3.0, 20.5, 25.0, "proxy-host:3128", "/etc/ca.pem",
-                                       (), None, 600, 4096))
+                                       (), None, 600, 4096, "claude-opus-5-6"))
         self.assertEqual(lane.console_limit_usd, 25)
         for text, line in (("api:\n  enabled: true\n  max_shard: 3\n", 3),
                            ("api:\n  max_fanout_usd: 0\n", 2),

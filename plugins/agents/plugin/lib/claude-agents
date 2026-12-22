@@ -89,7 +89,10 @@ CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]
 # The table moved here from the cost tool, whole (packet a-s17, ruling 4).
 # claude-fable-5-2 is the page's $8/$40 (Pricing page, platform.claude.com/docs/en/about-claude/
 # pricing, as of 2026-11-10; hq's review 2026-11-10, finding 3).
+# Opus 5.6 standard pricing verified 2026-12-21 at platform.claude.com/docs/en/about-claude/pricing.
+# Per million tokens, cache writes cost $5 for five minutes or $8 for one hour. Hits cost $0.20.
 PRICES = {
+    "claude-opus-5-6": (4.00, 20.00),
     "claude-fable-5-2": (8.00, 40.00),
     "claude-fable-5-1": (10.00, 50.00),
     "claude-opus-5-5": (4.00, 20.00),
@@ -114,6 +117,7 @@ PRICES = {
 # Fable 5.1; Pricing page, as of 2026-10-14. 0.025x on Fable 5.2, its $0.20; Pricing page,
 # platform.claude.com/docs/en/about-claude/pricing, as of 2026-11-10.)
 CACHE_READ_RATES = {
+    "claude-opus-5-6": 0.20,
     "claude-opus-5-5": 0.20,
     "claude-sonnet-5-5": 0.10,
     "claude-fable-5-2": 0.20,

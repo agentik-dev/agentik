@@ -32,7 +32,8 @@ SCRIPT = os.path.join(REPO, "scripts", "lane-validate")
 PROMPT_BITS = ("Read them by their exact paths", "Your working folder is", "give back the word")
 
 FAKE = r'''
-import json, os, signal, subprocess, sys, tempfile, time
+# Most invocations only print capabilities or a plan.
+import json, os, sys
 SCEN = json.load(open(os.environ["FAKE_LANE"]))
 STATE = os.environ["FAKE_STATE"]
 FLOORS = {"explore": 5.0, "review": 10.0, "implement": 10.0, "mend": 3.0}
@@ -40,10 +41,10 @@ TYPES = SCEN.get("types", ["explore", "review", "implement", "mend"])
 VERBS = SCEN.get("verbs", ["wait", "stop", "diff"])
 argv = sys.argv[1:]
 sys.path.insert(0, os.environ["FAKE_LIB"])
-from apilane import messages
 
 
 def refuse(code, **kw):
+    from apilane import messages
     sys.stderr.write(messages.say(code, **kw) + "\n")
     sys.exit(2)
 
@@ -74,6 +75,7 @@ def say(text, rc):
 
 
 def git(repo, *a):
+    import subprocess
     return subprocess.run(["git", "-C", repo] + list(a), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           check=True).stdout.decode().strip()
 
@@ -111,6 +113,7 @@ def write_for(job, shard):
         return {"commit": "none"}
     repo, jid = job["repo"], job["id"]
     base = git(repo, "rev-parse", "main")
+    import tempfile
     tree = tempfile.mkdtemp(prefix="fake-tree-")
     os.rmdir(tree)
     git(repo, "worktree", "add", "-q", tree, "-b", jid, "main")
@@ -261,6 +264,7 @@ if a[:1] == ["fanout"] and len(a) >= 2:
         print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": 4242}))
         sys.exit(0)
     if ends(job["id"], "hang"):
+        import signal, time
         with open(os.path.join(STATE, "hang.pid"), "w") as fh:
             fh.write(str(os.getpid()))
 
