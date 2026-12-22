@@ -448,7 +448,8 @@ class TestR3Restore(VerbBase):
         for run in (1, 2):
             got = self.restore(doc)
             self.assertEqual(got["counts"]["work_items_differ"], 0)
-            rows = {r["key"]: (r["status"], r["closed_at"], r["done_date"]) for r in self.table("work_items")}
+            rows = {r["key"]: (r["status"], r["closed_at"], r["done_date"])
+                    for r in self.table("work_items")}
             at = state_db.iso(NOW - 2 * DAY)
             self.assertEqual(rows, {"a": ("closed", at, None), "b": ("open", None, None),
                                     "c": ("closed", at, None), "d": ("closed", at, at[:10]),

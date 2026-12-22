@@ -12,6 +12,7 @@ stores, each step's result compared with the source files. Python 3.9 floor, sta
 from __future__ import annotations
 
 import contextlib
+import datetime
 import os
 import re
 import sqlite3
@@ -31,7 +32,7 @@ _A_DAY = re.compile(r"\W*[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DONE_CELL = re.compile(r"^\s*\|\s*`?done`?\s*\|(.*)$", re.I | re.M)
 _DONE_WORDS = re.compile(r"\b(?:done|dropped|withdrawn)\b")
 _DONE_SHA = re.compile(r"[,:]\s+done\s+([0-9]{4}-[0-9]{2}-[0-9]{2})\s+[0-9a-f]{7,40}\b")
-_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_DAY = re.compile(r"\b([0-9]{4})-([0-9]{2})-([0-9]{2})\b")
 
 # The import's own words for what is a warning (`state_db._import_order`): the record is
 # imported, and one of its cells is settled another way.
@@ -108,6 +109,16 @@ def _named(path: str) -> bool:
     return True
 
 
+def _closing_day(text: str, at: int = 0) -> str:
+    """The first date of `text` from `at` on, "" where there is none or it is no day of the
+    calendar: a later date is not read in its place (W38)."""
+    m = _DAY.search(text, at)
+    try:
+        return datetime.date(*map(int, m.groups())).isoformat() if m else ""
+    except ValueError:
+        return ""
+
+
 def _closed_lines(text: str) -> dict:
     """Each key a line of `handoff-done.md` opens, alone or after a number, to its day or ""."""
     out = {}
@@ -120,8 +131,8 @@ def _closed_lines(text: str) -> dict:
         if len(words) > 1 and words[0][-1] in ":,":
             shas = _DONE_SHA.findall(ln)        # its day is the closure's, whatever word follows
             ends = [m.end() for m in _DONE_WORDS.finditer(ln)]
-            day = _DAY.search(ln, ends[-1]) if ends else None
-            out[words[0][:-1]] = shas[-1] if shas else day.group() if day else ""
+            out[words[0][:-1]] = _closing_day(shas[-1]) if shas else (
+                _closing_day(ln, ends[-1]) if ends else "")
     return out
 
 
@@ -153,8 +164,7 @@ def read(root: str) -> list:
             continue
         m = _DONE_CELL.search(_text(root, rel) or "")
         cell = m.group(1).strip(" \t\r|`") if m else ""
-        day = _DAY.search(cell)
-        closed = (day.group() if day else "") if cell else closes.get(key)
+        closed = _closing_day(cell) if cell else closes.get(key)
         out.append(Source("row", key, rel, None, closed, None))
     for kind, rel in (("handoff", HANDOFF), ("nice", NICE)):
         text = _text(root, rel)
