@@ -73,11 +73,9 @@ def forget(root, payload: dict, env) -> None:
     from . import harness
     try:
         sid = payload.get("session_id")
-        pd = env.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")
-        if payload.get("agent_id") or not isinstance(sid, str) or not _SID.match(sid) \
-                or not isinstance(pd, str) or not os.path.isabs(pd):
+        if payload.get("agent_id") or not isinstance(sid, str) or not _SID.match(sid):
             return
-        t = lines.top(pd)
+        t = lines.hook_checkout(payload, env)
         p = None if t is None else _file(root, t, sid)
         if p is None or os.path.islink(p.parent):
             return

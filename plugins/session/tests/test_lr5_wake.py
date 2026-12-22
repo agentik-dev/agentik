@@ -1070,3 +1070,13 @@ def test_a5_doctor_names_a_waiter_that_is_not_there(tmp_path, event, how):
     c = checked(tmp_path, change)
     assert c.ok is False and c.detail.startswith(f"hooks not registered: {event}'s line-wait;")
     assert c.remedy == f"claude plugin update {doctor.PLUGIN_ID}"
+
+
+def test_checkout_wait_after_cd_with_inherited_thread(on, monkeypatch):
+    alpha, beta = on
+    monkeypatch.chdir(beta)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(alpha))
+    monkeypatch.setenv("CODEX_THREAD_ID", "outer-thread")
+    text(alpha)
+    assert wait(beta) == waiter.WAKE
+    assert not lock_file(beta).exists()

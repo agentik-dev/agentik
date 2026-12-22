@@ -151,7 +151,7 @@ def prompt(start: str) -> str:
 def child_env(env, name: str, gen: int = 1) -> dict:
     out = {k: v for k, v in launch.scrub(env).items()
            if not (k.startswith("CODEX_") and k not in KEEP)}
-    for k in (launch.DEPTH_VAR, "RELAY_ROW", hooks.CHAIN_VAR):
+    for k in (launch.DEPTH_VAR, "RELAY_ROW", hooks.CHAIN_VAR, "CLAUDE_PROJECT_DIR"):
         out.pop(k, None)
     out.pop("AGENTIK_HANDOFF", None)
     out.update(AGENTIK_HOST="codex", AGENTIK_CHAIN=name, AGENTIK_CHAIN_GEN=str(gen))

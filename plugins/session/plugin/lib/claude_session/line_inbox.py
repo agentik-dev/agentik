@@ -123,7 +123,9 @@ def summary(env, cwd, sid, *, compact=False):
     """An unavailable inbox never makes a meter or a footer fail."""
     try:
         checkout = lines.own_checkout(cwd)
-        if not checkout or lines.taker({"cwd": checkout, "session_id": sid}, env) != checkout:
+        # Explicit Codex status and the footer can run without any thread environment.
+        payload = {"cwd": checkout, "session_id": sid, "_agentik_host": "codex"}
+        if not checkout or lines.taker(payload, env) != checkout:
             return None
         root = resolver.state_dir(env)
         rows = snapshot(root, checkout, sid)
