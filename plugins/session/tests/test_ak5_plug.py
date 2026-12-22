@@ -289,16 +289,18 @@ RUNNER = ROOT / "plugin" / "lib" / "agentik-session"      # what the launcher st
 # Every read in one process, each through the runner on the process's own streams. What ends a
 # read is shown as Python shows it at the end of a real start: the text or object that a
 # SystemExit carries, or any other error's whole traceback with its chain. A traceback quotes
-# source lines of the product and none of a test's, so a secret in one is a leak. Each read
-# imports the plugin's own modules anew, so what one read keeps in them hides nothing of the next.
+# source lines of the product and none of a test's, so a secret in one is a leak. With
+# `anew`, each read imports the plugin's own modules again, so what one read keeps in them hides
+# nothing of the next; the broken-shape test shares one process instead, since it would import them
+# over a thousand times and a leak shown once a process is already red in the secret's forms.
 END = "-- the end of one read --"
 _DRIVER = r"""
 import os, runpy, sys
-end, runner, *reads = sys.argv[1:]
+end, runner, anew, *reads = sys.argv[1:]
 lib = os.path.join(os.path.dirname(os.path.realpath(runner)), "")
 for read in reads:
     ours = {name.split(".")[0] for name, m in sys.modules.items()
-            if (getattr(m, "__file__", None) or "").startswith(lib)}
+            if anew and (getattr(m, "__file__", None) or "").startswith(lib)}
     for name in [name for name in sys.modules if name.split(".")[0] in ours]:
         del sys.modules[name]
     sys.argv[:] = [runner, *read.split()]
@@ -313,14 +315,14 @@ for read in reads:
 """
 
 
-def driven(box, **extra):
+def driven(box, anew=False, **extra):
     """What SECRET_READS print on both streams, each run by `_DRIVER` in one process."""
     home, cwd = box
     assert RUNNER.read_bytes()          # with no runner each read is a traceback, and holds nothing
     env = _env(home, **extra)
     cache = os.path.join(env["XDG_CACHE_HOME"], "agentik", "pycache")       # the launcher's own
     p = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=" + cache, "-c", _DRIVER,
-                        END, str(RUNNER), *VERBS], cwd=str(cwd), env=env,
+                        END, str(RUNNER), "anew" if anew else "", *VERBS], cwd=str(cwd), env=env,
                        capture_output=True, timeout=120)
     out, err = p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
     assert p.returncode == 0 and out.count(END) == len(VERBS), (p.returncode, out, err)
@@ -338,7 +340,7 @@ def test_a_secret_is_in_no_output(box, form):
     home, _ = box
     u = user_file(home, SECRET_FILES[form])
     for extra in ({}, {"CLAUDE_CODE_SESSION_ID": SID}):
-        said = [(VERBS, *driven(box, **extra))]
+        said = [(VERBS, *driven(box, anew=True, **extra))]
         if form in LAUNCHED:
             said += [(argv, *sh(box, *argv, **extra)[1:]) for argv in SECRET_READS]
         for argv, out, err in said:
