@@ -25,7 +25,7 @@ from claude_session import cli, commit, deliver, doctor, gate, land, resolver
 
 from test_doctor import machine  # noqa: F401 - the fixture
 from test_gate import ENV, World
-from test_s2_gate_dualwrite import make_store, rows, serve, store_path, tree
+from test_s2_gate_dualwrite import HIGH, STOP, make_store, rows, serve, store_path, tree
 
 DRIFT = re.compile(r"^gate: (\d+) finished jobs? (is|are) not in the store \(state\.db\); "
                    r"agentik session gate import-results$")
@@ -1146,3 +1146,140 @@ def test_a_chains_finished_job_stands_once_and_its_line_is_not_taken(m_, monkeyp
     assert run("gate", "status", "--chain", "a-chain")[1].splitlines()[1].endswith("; waiting")
     gate.inbox_take(w.root, "s1", chain="a-chain")
     assert run("gate", "status", "--chain", "a-chain")[1].splitlines()[1].endswith("; taken")
+
+
+# ---- build 6, R22: a runner that dies in its store write loses no line ------------------------
+
+def box_of(w, chain):
+    box = gate.chain_inbox(w.root, chain) if chain else gate._inbox(w.root, "s1")
+    return sorted(p.name[:-5] for p in box.glob("*.json"))
+
+
+def dies_at(monkeypatch, owner, name, w, **over):
+    """The runner killed as it calls `owner.name`."""
+    def dies(*a, **k):
+        raise Killed
+    with monkeypatch.context() as m:
+        m.setattr(owner, name, dies)
+        with pytest.raises(Killed):
+            serve_all(w, **over)
+    assert (gate.gate_dir(w.root) / "runner.json").exists()
+
+
+def serve_all(w, **over):
+    kw = dict(idle=0, loads=lambda: (0.5, 0.5, 0.5), load=lambda: 0.0, cores=lambda: 4,
+              dirty=lambda repo: 0, head=lambda repo: "a" * 40, tree=lambda repo: "b" * 40)
+    gate.serve(w.root, w.fx(**{**kw, **over}))
+
+
+def telling(w, monkeypatch, db, gid) -> list:
+    """At each inbox line and each post: which, whether the row stands, whether the entry does."""
+    told, write, post = [], gate.inbox_write, w.post
+
+    def note(what):
+        told.append((what, gid in [r[0] for r in rows(db)],
+                     (gate._queue(w.root) / f"{gid}.json").exists()))
+    monkeypatch.setattr(gate, "inbox_write", lambda *a, **k: (note("inbox"), write(*a, **k))[1])
+    monkeypatch.setattr(w, "post", lambda *a, **k: (note("post"), post(*a, **k))[1])
+    return told
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+@pytest.mark.parametrize("by", ["recover", "step"])
+def test_a_runner_dead_in_its_store_write_loses_no_line(m_, monkeypatch, by, chain):
+    """G1, G2: the next runner writes the row, then sends the line and the post, then takes the
+    entry out: `_recover` for a job the dead runner's file names, `_step` for an entry whose
+    result stands and no file names."""
+    w = m_
+    w.ntfy()
+    db = make_store(w)
+    gid = queue(w, chain)
+    entry = gate._queue(w.root) / f"{gid}.json"
+    raw = entry.read_bytes()
+    dies_at(monkeypatch, state_db, "upsert_gate_result", w)
+    assert w.result(gid)["exit"] == 0 and (box_of(w, chain), w.posts, rows(db)) == ([], [], [])
+    if by == "step":                                    # as a death before the entry went leaves it
+        gate._write_private(entry, raw.decode())
+        (gate.gate_dir(w.root) / "runner.json").unlink()
+    told = telling(w, monkeypatch, db, gid)
+    stands = by == "step" or chain is not None
+    work(w)
+    assert told == [("inbox", True, stands), ("post", True, stands)]
+    assert box_of(w, chain) == [gid] and len(w.posts) == 1 and len(w.spawned) == 1
+    assert gate.entries(w.root) == [] and w.result(gid)["exit"] == 0
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+def test_the_line_and_the_post_go_out_once(m_, monkeypatch, chain):
+    """G3: two runners that recover at once tell a job once; a runner that died after it told a
+    job is recovered with no second line, though the first was taken."""
+    w = m_
+    w.ntfy()
+    db = make_store(w)
+    gid = queue(w, chain)
+    dies_at(monkeypatch, state_db, "upsert_gate_result", w)
+    told = telling(w, monkeypatch, db, gid)
+    with monkeypatch.context() as m, in_the_store_write(w, m, "good"):
+        work(w)                                         # the second, while the first recovers
+        assert told == []
+    assert [x[0] for x in told] == ["inbox", "post"]
+    work(w)
+    assert [x[0] for x in told] == ["inbox", "post"] and gate.entries(w.root) == []
+
+    del told[:]
+    gid = queue(w, chain)
+    entry = gate._queue(w.root) / f"{gid}.json"
+    raw = entry.read_bytes()
+    dies_at(monkeypatch, gate, "_drop_checkout", w)     # its line and its post are out
+    gate._write_private(entry, raw.decode())            # and its entry not yet taken out
+    assert [x[0] for x in told] == ["inbox", "post"]
+    assert len(gate.inbox_take(w.root, "s1", limit=9, chain=chain)) == 2
+    work(w)
+    assert [x[0] for x in told] == ["inbox", "post"] and box_of(w, chain) == []
+    assert gate.entries(w.root) == [] and len(w.posts) == 2
+
+
+def test_a_flakes_line_still_waits_for_its_reruns(m_, monkeypatch):
+    """A flake's result whose runner died in the store write has its row, and no line of its
+    own: the rerun's is the one."""
+    w = m_
+    w.ntfy()
+    db = make_store(w)
+
+    def popen(argv, **kw):
+        kw["stdout"].write(STOP)
+        w.plan["a"] = (100, 0 if w.spawned else 1)
+        return w.popen(argv, **kw)
+    gid = gate.enqueue(w.root, str(w.repo), ["a", "x"], ENV, [], 5400, "a label", "s1", w.t,
+                       rerun=True)["id"]
+    dies_at(monkeypatch, state_db, "upsert_gate_result", w, popen=popen, loads=lambda: HIGH)
+    again = w.result(gid)["rerun"]
+    serve_all(w, popen=popen)
+    assert w.result(again)["exit"] == 0
+    assert sorted(r[0] for r in rows(db)) == sorted([gid, again])
+    assert box_of(w, None) == [again] and len(w.posts) == 1
+
+
+def test_a_chains_wait_reads_the_line_of_a_runner_that_died(m_, monkeypatch):
+    """G4: the waiter meets the entry beside its result; its first sleep lets the next runner
+    work."""
+    w = m_
+    for k, v in (("CLAUDE_SESSION_CHAIN", "a-chain"), ("CLAUDE_CODE_SESSION_ID", "s1")):
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("CLAUDE_SESSION_HELPER", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+    make_store(w)
+    gid = queue(w, "a-chain")
+    dies_at(monkeypatch, state_db, "upsert_gate_result", w)
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        assert len(slept) < 3
+        work(w)
+    monkeypatch.setattr(time, "sleep", sleep)
+    rc, out, err = run("gate", "wait", "--chain", "--timeout", "30")
+    assert (rc, err) == (0, "") and out.startswith("gate: 1 line of chain a-chain waiting"), err
+    assert len(slept) == 1
+    (line,) = gate.inbox_take(w.root, "s1", chain="a-chain")
+    assert gid in line and "exit 0" in line
