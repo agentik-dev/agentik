@@ -54,6 +54,8 @@ tests/test_hygiene.py: renamed
 # row mr3e-converge R9: the doc gate's source names the old relay packet stems in its GRANDFATHERED
 # comment, the lint's own word, as every component that held this copy already allows
 scripts/doclint: renamed  # the doc gate's source, copied by the sync
+# the doc gate's test quotes an old packet's command after a backtick, in its whole-suite fixture
+tests/test_doclint.py: renamed
 
 # the guide's alias paragraph lists the old names; the guide names the five tools
 GUIDE.md: renamed,sibling
