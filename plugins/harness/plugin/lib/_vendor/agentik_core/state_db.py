@@ -15,9 +15,15 @@ heartbeat through `agentik_core.spools`, which never imports this module.
 - Schema 2 binds each records name to one repository (`records_names`, `repositories`):
   `import_hq` and `park_finding` bind a name on its first write and refuse it from another
   repository (`RecordsNameTaken`); five triggers keep a binding from changing.
-- `export_snapshot` writes the format `agentik.snapshot/1`, this module's own: an object with
-  `schema`, `work_items` (the open ones) and `findings` (the parked S3 ones), each a list of
-  the table's rows by id, keys sorted, so an unchanged store gives the same bytes.
+- Schema 3 gives each repository that holds records a product (item 1.1): `product_id`, the
+  first records name bound to it, is the same text on every machine, and `repositories`
+  resolves it to this machine's path. A row's `product_id` is set by a trigger from its records
+  name's binding, null where the name is held. A gate job's `target_repo_id` is the repository
+  it ran in (`gate_target`), null where this machine cannot tell.
+- `export_snapshot` writes one product's records as `agentik.snapshot/2`, this module's own: an
+  object with `schema`, `product_id`, `work_items` (the open ones), `findings` (the parked S3
+  ones) and `closed_findings`, each a list of rows by id, keys sorted, so an unchanged store
+  gives the same bytes. `backup` alone writes the records of every product.
 - `import_snapshot` restores such a file, with the `closed_tombstones` that `agentik state
   export` adds to it: what the store lacks is added, and nothing is reopened or refreshed.
 
@@ -134,6 +140,32 @@ class HandoffRefused(StateError):
     """`HANDOFF.md` cannot be joined to the row folders; `reason` names its line."""
 
     code = "handoff_refused"
+
+
+class ProductUnresolved(StateError):
+    """A repository or a name that no product of the store answers to."""
+
+    code = "product_unresolved"
+
+
+class ProductMismatch(StateError):
+    """A snapshot of one product, given for the repository of another."""
+
+    code = "product_mismatch"
+
+
+class SchemaOld(StateError):
+    """The store's schema has no products: a read-only open does not move it."""
+
+    code = "schema_old"
+
+
+class BackupRefused(StateError):
+    """A backup's destination that cannot be written; `code` says which rule."""
+
+    def __init__(self, code: str, reason: str):
+        super().__init__(reason)
+        self.code = code
 
 
 class RecordsNameEmpty(StateError):
@@ -334,11 +366,28 @@ _V3 = tuple("ALTER TABLE work_items ADD COLUMN " + c for c in _V3_ITEM) + (
     "DROP TABLE findings",
     "ALTER TABLE findings_v3 RENAME TO findings",
     _V1[4],
+    # Item 1.1: the product each row belongs to, and the repository each gate job ran in.
+    "ALTER TABLE repositories ADD COLUMN product_id TEXT",
+    "CREATE UNIQUE INDEX repositories_product ON repositories(product_id)",
+    "ALTER TABLE work_items ADD COLUMN product_id TEXT",
+    "ALTER TABLE findings ADD COLUMN product_id TEXT",
+    "ALTER TABLE gate_jobs ADD COLUMN target_repo_id INTEGER REFERENCES repositories(id)",
+    "CREATE INDEX work_items_product ON work_items(product_id, status)",
+    "CREATE INDEX findings_product ON findings(product_id, status)",
+    "CREATE INDEX gate_jobs_target ON gate_jobs(target_repo_id, label)",
 )
+# A new row takes its product from its records name's binding, whoever writes it and whatever
+# product it was given, so that no writer can file a row under another product.
+_V3_TRIGGERS = tuple("""CREATE TRIGGER %s_product AFTER INSERT ON %s
+  BEGIN UPDATE %s SET product_id = (SELECT r.product_id FROM records_names n
+          JOIN repositories r ON r.id = n.repo_id WHERE n.name = NEW.records_repo)
+        WHERE id = NEW.id; END""" % (t, t, t) for t in ("work_items", "findings"))
+_NO_PRODUCT = "product: a row of no product"
+_NO_TARGET = "gate: a job of no known repository"
 _MIGRATIONS = {1: _V1, 2: _V2, 3: _V3}
 _NOTES = {1: "version 1: hq ADR 138's tables",
           2: "version 2: each records name bound to one repository",
-          3: "version 3: the build order: numbers, positions, parents, HANDOFF's cells"}
+          3: "version 3: the build order's cells; each row's product, each gate job's repository"}
 
 
 def iso(t: float) -> str:
@@ -447,14 +496,16 @@ def schema_version(conn) -> int:
 
 
 def _migrate(conn) -> None:
-    """Make the schema where it is absent; move a version 1 store to 2 in two phases.
+    """Make the schema where it is absent; move a version 1 store to 2, and one of 1 or 2 to 3,
+    in two phases.
 
-    Phase A, with no lock, resolves each distinct import root to a repository with git
-    (`_resolve_roots`). Phase B, one `BEGIN IMMEDIATE`, reads the version again (2: nothing to
+    Phase A, with no lock, resolves with git each distinct import root of a version 1 store
+    (`_resolve_roots`), then the repository of each gate job (`resolve_targets`); a job whose
+    path the lock shows first has none, and an issue line. Phase B, one `BEGIN IMMEDIATE`, reads the version again (2: nothing to
     do), reads every run and row from the tables, and where a root the lock shows is not in
     phase A's map rolls back, resolves it, and locks again, `MIGRATE_LOCKS` locks at most, the
-    last lock's missing roots `unreadable`. The DDL, the back-fill and version row 2 are one
-    transaction: a failure leaves version 1 whole."""
+    last lock's missing roots `unreadable`. The DDL, the back-fill and the version rows are one
+    transaction: a failure leaves the old version whole."""
     with _immediate(conn):
         v = _version(conn)
         if v > SCHEMA_VERSION:
@@ -465,13 +516,12 @@ def _migrate(conn) -> None:
             for n in (1, 2):
                 conn.execute("INSERT INTO schema_version (version, applied_at, note) "
                              "VALUES (?, ?, ?)", (n, iso(time.time()), _NOTES[n]))
-            _to_v3(conn)
+            _to_v3(conn, {})
             return
-        if v == 2:
-            _to_v3(conn)
-        if v >= 2:
+        if v >= SCHEMA_VERSION:
             return
-        roots = _distinct_roots(conn)
+        roots = _distinct_roots(conn) if v == 1 else []
+        jobs = _job_paths(conn)
     deadline = time.monotonic() + MIGRATE_BUDGET
     resolved = {}
     if roots:
@@ -479,6 +529,7 @@ def _migrate(conn) -> None:
                          "(at most %d s, once)\n" % (len(roots), int(MIGRATE_BUDGET)))
         sys.stderr.flush()
         resolved.update(_resolve_roots(roots, deadline))
+    targets = resolve_targets(jobs, deadline)
     for lock in range(1, MIGRATE_LOCKS + 1):
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -493,7 +544,7 @@ def _migrate(conn) -> None:
                     resolved[r] = "unreadable"
                 _to_v2(conn, resolved)
             if done and v < SCHEMA_VERSION:
-                _to_v3(conn)
+                _to_v3(conn, targets)
         except BaseException:
             conn.execute("ROLLBACK")
             raise
@@ -651,13 +702,44 @@ def _to_v2(conn, resolved: dict) -> None:
                  (2, applied, _NOTES[2]))
 
 
-def _to_v3(conn) -> None:
-    """Schema 3 inside the caller's transaction: every row kept (the findings table is made
-    again so that `parked_at` may be null)."""
+def _to_v3(conn, targets: dict) -> None:
+    """Schema 3 inside the caller's transaction, SQL alone: every row kept (the findings table
+    is made again so that `parked_at` may be null), each given its product or one
+    `import_issues` line, as is each gate job whose repository `targets` does not tell."""
+    now = time.time()
     for stmt in _V3:
         conn.execute(stmt)
+    names = {}
+    for rid, identity, name in conn.execute(
+            "SELECT r.id, r.identity, n.name FROM records_names n JOIN repositories r "
+            "ON r.id = n.repo_id ORDER BY n.bound_at, n.name").fetchall():
+        names.setdefault((rid, identity), []).append(name)
+    for (rid, identity), held in names.items():
+        folder = os.path.basename(_top_of(identity))    # what a plain import names it
+        conn.execute("UPDATE repositories SET product_id = ? WHERE id = ?",
+                     (folder if folder in held else held[0], rid))
+        for name in held:
+            _own_rows(conn, name)
+    for stmt in _V3_TRIGGERS:
+        conn.execute(stmt)
+    _set_targets(conn, targets, now)
+    lost = [(_NO_PRODUCT, "%s/%s" % (name, key), "the records name is " + held) for
+            name, key, held in conn.execute(
+                "SELECT t.records_repo, t.key, coalesce('held: ' || n.held, 'not known') FROM ("
+                "SELECT records_repo, key, 1 AS k, id FROM work_items WHERE product_id IS NULL "
+                "UNION ALL SELECT records_repo, ext_id, 2, id FROM findings "
+                "WHERE product_id IS NULL) t LEFT JOIN records_names n ON n.name = t.records_repo "
+                "ORDER BY t.k, t.id").fetchall()]
+    lost += [(_NO_TARGET, job, "") for (job,) in conn.execute(
+        "SELECT job_id FROM gate_jobs WHERE target_repo_id IS NULL ORDER BY rowid")]
+    if lost:
+        # a run of kind `results`: it read no records folder, so it names none
+        run_id = _run_start(conn, "", now, kind="results")
+        for kind, path, detail in lost:
+            _issue(conn, run_id, kind, path, detail)
+        _run_end(conn, run_id, now, {"moved_to_schema": 3, "issues": len(lost)})
     conn.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
-                 (3, iso(time.time()), _NOTES[3]))
+                 (3, iso(now), _NOTES[3]))
 
 
 def _name_seconds(conn) -> dict:
@@ -796,11 +878,15 @@ def _bind_name(conn, name: str, identity: Identity, claim: bool, now: float) -> 
     bound, held, detail = conn.execute(
         "SELECT repo_id, held, held_detail FROM records_names WHERE name = ?",
         (name,)).fetchone()
+    if bound == rid or (bound is None and claim):
+        conn.execute("UPDATE repositories SET product_id = ? WHERE id = ? AND product_id IS NULL",
+                     (name, rid))
     if bound == rid:
         return rid
     if bound is None and claim:
         conn.execute("UPDATE records_names SET repo_id = ?, held = NULL, held_detail = NULL "
                      "WHERE name = ? AND repo_id IS NULL", (rid, name))
+        _own_rows(conn, name)
         return rid
     other = None if bound is None else conn.execute(
         "SELECT identity FROM repositories WHERE id = ?", (bound,)).fetchone()[0]
@@ -842,6 +928,103 @@ def _write_atomic(path: str, data: bytes, mode: int) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+# ---- Item 1.1: the product of a row, and the repository of a gate job ------------------------
+
+def _own_rows(conn, name: str) -> None:
+    """Give the rows under a records name the product of the repository it is bound to."""
+    for table in ("work_items", "findings"):
+        conn.execute("UPDATE %s SET product_id = (SELECT r.product_id FROM records_names n JOIN "
+                     "repositories r ON r.id = n.repo_id WHERE n.name = ?) WHERE records_repo = ?"
+                     % table, (name, name))
+
+
+def _top_of(identity: str) -> str:
+    """The folder a repository's identity stands for: a `.git` folder's parent, else itself."""
+    return os.path.dirname(identity) if os.path.basename(identity) == ".git" else identity
+
+
+def _known_product(conn, identity: Identity) -> str | None:
+    got = conn.execute("SELECT product_id FROM repositories WHERE identity = ?",
+                       (identity.identity,)).fetchone()
+    return got[0] if got else None
+
+
+def product_of(conn, identity: Identity) -> str:
+    """The product whose records the repository `identity` holds, read from the store inside the
+    caller's transaction. `ProductUnresolved` where the store knows none for it, and
+    `SchemaOld` where the store has no products: neither is ever read as every product."""
+    version = _version(conn)
+    if version < 3:
+        raise SchemaOld("the store is at schema version %d, which tells no row's product; "
+                        "`agentik work import-rows` moves it to %d" % (version, SCHEMA_VERSION))
+    got = _known_product(conn, identity)
+    if got is None:
+        raise ProductUnresolved("no product of the store has its records in the repository at "
+                                "%s; import them first" % _top_of(identity.identity))
+    return got
+
+
+def default_name(conn, root: str, identity: Identity) -> str:
+    """The records name an import of `root` takes where none is given: its folder's name, but
+    the product's where the store has no record of that name, and `root` is the top of a
+    repository whose product it knows (a clone in a folder of another name)."""
+    folder = os.path.basename(root)
+    if not os.path.lexists(os.path.join(root, ".git")) or conn.execute(
+            "SELECT 1 FROM records_names WHERE name = ?", (folder,)).fetchone():
+        return folder
+    return _known_product(conn, identity) or folder
+
+
+def gate_target(path) -> Identity | None:
+    """The repository a gate job's `repo_path` lies in, or None where this machine cannot tell:
+    the path's own, asked of git, or for a worktree that is gone from `<top>/.claude/worktrees/`
+    the one at `<top>`. One git call at most; never under a lock."""
+    if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+        return None
+    if not os.path.isdir(path):
+        folder = os.path.dirname(path.rstrip(os.sep))
+        top = os.path.dirname(os.path.dirname(folder))
+        if os.path.relpath(folder, top) != os.path.join(".claude", "worktrees") \
+                or not os.path.lexists(os.path.join(top, ".git")):
+            return None
+        path = top
+    try:
+        return repo_identity(path)
+    except (RepoUnreadable, InvalidEncoding):
+        return None
+
+
+def _job_paths(conn) -> list:
+    """The paths of the gate jobs whose repository is not known, each once."""
+    where = "" if _version(conn) < 3 else " AND target_repo_id IS NULL"
+    return [r[0] for r in conn.execute("SELECT DISTINCT repo_path FROM gate_jobs WHERE "
+                                       "typeof(repo_path) = 'text'%s ORDER BY 1" % where)]
+
+
+def resolve_targets(paths, deadline: float) -> dict:
+    """Each path to its `gate_target`, while `deadline` (monotonic) has not come; the rest are
+    left out."""
+    out = {}
+    for path in paths:
+        if time.monotonic() >= deadline:
+            break
+        out[path] = gate_target(path)
+    return out
+
+
+def _set_targets(conn, targets: dict, now: float) -> None:
+    """Under the caller's lock: the repository of each job at a path of `targets`."""
+    for path, ident in targets.items():
+        if ident is None:
+            continue
+        conn.execute("INSERT INTO repositories (identity, kind, first_seen_at) SELECT ?, ?, ? "
+                     "WHERE NOT EXISTS (SELECT 1 FROM repositories WHERE identity = ?)",
+                     (ident.identity, ident.kind, iso(now), ident.identity))
+        conn.execute("UPDATE gate_jobs SET target_repo_id = (SELECT id FROM repositories "
+                     "WHERE identity = ?) WHERE repo_path = ? AND target_repo_id IS NULL",
+                     (ident.identity, path))
 
 
 # ---- R3: findings ---------------------------------------------------------------------------
@@ -972,7 +1155,8 @@ def _upsert_gate(conn, row: tuple) -> None:
         "started_at = excluded.started_at, ended_at = excluded.ended_at, "
         "seconds = excluded.seconds, log_path = excluded.log_path, "
         "result_json = excluded.result_json, land_on_green = excluded.land_on_green, "
-        "caller = excluded.caller", row)
+        "caller = excluded.caller, target_repo_id = CASE WHEN gate_jobs.repo_path IS "
+        "excluded.repo_path THEN gate_jobs.target_repo_id END", row)
 
 
 def record_gate_result(conn, result: dict, path) -> None:
@@ -980,12 +1164,15 @@ def record_gate_result(conn, result: dict, path) -> None:
     writes it, then upsert its `gate_jobs` row; a database failure raises after the file
     stands (hq ADR 138: both forms). The row is converted first, so a result `_gate_row`
     refuses (no string `id`, an `exit` or `seconds` the store cannot hold) raises
-    `ValueError` and writes neither the file nor the row."""
+    `ValueError` and writes neither the file nor the row. The row's repository is read with git
+    after the file stands and before the lock."""
     path = os.fspath(path)
     row = _gate_row(result, path)
     _write_atomic(path, (json.dumps(result, indent=1) + "\n").encode("utf-8"), 0o600)
+    targets = {row[1]: gate_target(row[1])}
     with _immediate(conn):
         _upsert_gate(conn, row)
+        _set_targets(conn, targets, time.time())
 
 
 def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
@@ -1075,6 +1262,12 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
                 continue
             n += 1
         _run_end(conn, run_id, now, {"gate_jobs": n})
+    # The jobs' repositories, with git and no lock, then one short write: a run cut between the
+    # two leaves them unknown, and the next run reads them.
+    targets = resolve_targets(_job_paths(conn), time.monotonic() + MIGRATE_BUDGET)
+    if any(targets.values()):
+        with _immediate(conn):
+            _set_targets(conn, targets, now)
     return n
 
 
@@ -1217,33 +1410,101 @@ def due_artifacts(conn, now: float) -> list:
 
 # ---- R6: the snapshot in git, and the records importer -----------------------------------------
 
-def _rows(conn, sql: str) -> list:
-    cur = conn.execute(sql)
-    names = [d[0] for d in cur.description]
-    return [dict(zip(names, r)) for r in cur.fetchall()]
+def product_rows(conn, product_id: str) -> tuple:
+    """One product's open work items, parked S3 findings and closed findings, each a list of
+    rows by id with no `product_id` (the snapshot names it once). A finding's item that is
+    another product's is null."""
+    if not isinstance(product_id, str) or not product_id:
+        raise ProductUnresolved("no product named: `agentik state backup` alone reads every "
+                                "product's records")
+
+    def rows(sql: str) -> list:
+        cur = conn.execute(sql, (product_id,))
+        names = [d[0] for d in cur.description]
+        out = [dict(zip(names, r)) for r in cur.fetchall()]
+        for row in out:
+            del row["product_id"]
+        return out
+
+    items = rows("SELECT * FROM work_items WHERE product_id = ? AND status = 'open' ORDER BY id")
+    findings = rows("SELECT * FROM findings WHERE product_id = ? AND status = 'parked' "
+                    "AND level = 'S3' ORDER BY id")
+    closed = rows("SELECT * FROM findings WHERE product_id = ? AND status IN ('promoted', "
+                  "'closed', 'expired') ORDER BY id")
+    own = {r[0] for r in conn.execute("SELECT id FROM work_items WHERE product_id = ?",
+                                      (product_id,))}
+    for row in findings + closed:
+        if row["work_item_id"] not in own:
+            row["work_item_id"] = None
+    return items, findings, closed
 
 
-def export_snapshot(conn, product_repo) -> str:
-    """Write the open work items and the parked S3 findings to
-    `<product_repo>/state/snapshot-open.json` (format `agentik.snapshot/1`) by an atomic
-    replace; its path. The `state` folder is made inside an existing product repo alone."""
+def export_snapshot(conn, product_repo, *, product_id: str | None = None) -> str:
+    """Write one product's open work items, parked S3 findings and closed findings to
+    `<product_repo>/state/snapshot-open.json` (format `agentik.snapshot/2`) by an atomic
+    replace; its path. The product is `product_id`, else the one whose records `product_repo`
+    holds (`product_of`). The `state` folder is made inside an existing product repo alone."""
     product_repo = os.fspath(product_repo)
     if not os.path.isdir(product_repo):
         raise FileNotFoundError(product_repo)
-    items = _rows(conn, "SELECT * FROM work_items WHERE status = 'open' ORDER BY id")
+    if product_id is None:
+        product_id = product_of(conn, repo_identity(product_repo))
+    items, findings, closed = product_rows(conn, product_id)
     for it in items:
         it["owed"] = json.loads(it["owed"]) if it.get("owed") else []
-    findings = _rows(conn, "SELECT * FROM findings WHERE status = 'parked' AND level = 'S3' "
-                           "ORDER BY id")
-    closed = _rows(conn, "SELECT * FROM findings WHERE status IN ('promoted', 'closed', "
-                         "'expired') ORDER BY id")
-    body = {"schema": SNAPSHOT_SCHEMA, "work_items": items, "findings": findings,
-            "closed_findings": closed}
+    body = {"schema": SNAPSHOT_SCHEMA, "product_id": product_id, "work_items": items,
+            "findings": findings, "closed_findings": closed}
     path = os.path.join(product_repo, SNAPSHOT_FILE)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     data = json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
     _write_atomic(path, data.encode("utf-8"), 0o644)
     return path
+
+
+def backup(conn, dest) -> int:
+    """Write the whole store, every product's records, to the new file `dest` (0600) by
+    SQLite's own backup, checked before it takes its name; its bytes. `BackupRefused`, nothing
+    written, where `dest` stands, has no folder, or lies in a git repository: a dump of every
+    product is never one commit from being published."""
+    dest = os.path.abspath(os.fspath(dest))
+    if os.path.lexists(dest):
+        raise BackupRefused("backup_target_invalid", "%s stands already: a backup replaces "
+                                                     "nothing" % dest)
+    folder = os.path.realpath(os.path.dirname(dest))
+    if not os.path.isdir(folder):
+        raise BackupRefused("backup_target_invalid", "%s is no folder" % folder)
+    try:
+        kind = repo_identity(folder).kind
+    except (RepoUnreadable, InvalidEncoding) as err:
+        raise BackupRefused("backup_in_git", "whether %s is in a git repository cannot be told: "
+                                             "%s" % (folder, err.reason)) from None
+    if kind == "git":
+        raise BackupRefused("backup_in_git", "%s is in a git repository, and a backup holds "
+                                             "every product's records" % folder)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".state-backup-", suffix=".tmp")   # 0600
+    os.close(fd)
+    try:
+        copy = sqlite3.connect(tmp, isolation_level=None)
+        try:
+            conn.backup(copy)
+            copy.execute("PRAGMA journal_mode = DELETE")     # one file, with no `-wal` beside it
+            found = copy.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            copy.close()
+        if found != "ok":
+            raise BackupRefused("backup_damaged", "the copy does not pass SQLite's check: %s"
+                                % str(found).splitlines()[0])
+        size = os.stat(tmp).st_size
+        try:
+            os.link(tmp, dest)          # never over a file made meanwhile
+        except FileExistsError:
+            raise BackupRefused("backup_target_invalid", "%s stands already: a backup replaces "
+                                                         "nothing" % dest) from None
+        return size
+    finally:
+        for left in (tmp, tmp + "-journal", tmp + "-wal", tmp + "-shm"):
+            with contextlib.suppress(OSError):
+                os.unlink(left)
 
 
 # What `_read_snapshot` takes in each column of an exported row: (its kind, whether it may be
@@ -1281,7 +1542,7 @@ _SNAP_ITEM_2 = dict(_SNAP_ITEM, number=("int", True), position=("int", True),
 _SNAP_FINDING_2 = dict(_SNAP_FINDING, parked_at=("text", True))
 _SNAP_CLOSED_FINDING = dict(_SNAP_FINDING_2, level=(_LEVELS, True),
                             status=(_FINDING_CLOSED, False))
-_SNAP_TOP_2 = _SNAP_TOP + ("closed_findings",)
+_SNAP_TOP_2 = _SNAP_TOP + ("closed_findings", "product_id")
 _SNAP_FORMS = {SNAPSHOT_SCHEMA_1: (_SNAP_TOP, _SNAP_ITEM, _SNAP_FINDING, _SNAP_TOMBSTONE),
                SNAPSHOT_SCHEMA: (_SNAP_TOP_2, _SNAP_ITEM_2, _SNAP_FINDING_2, _SNAP_TOMBSTONE)}
 
@@ -1401,6 +1662,10 @@ def _read_snapshot(data: bytes) -> dict:
     if not set(doc) <= set(top):
         raise SnapshotInvalid("the file: an unknown key at its top, not one of %s"
                               % ", ".join(top))
+    if "product_id" in top:
+        if "product_id" not in doc:
+            raise SnapshotInvalid("product_id: absent")
+        _snap_value("product_id", doc["product_id"], "name", False)
     item_ids, item_keys = {}, {}        # one space for the open items and the closed ones
     found_ids, found_keys = {}, {}      # and one for the parked findings and the closed ones
     for name, columns, key, ids, keys in (
@@ -1475,6 +1740,10 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
     where the snapshot uses it (`_bind_name`: `RecordsNameTaken`); any other name with no
     record gets one held `unknown`. No `import_runs` row is written.
 
+    A file that names its product (version 2) is that product's alone: `records_repo` is its
+    `product_id`, and each of its names is bound to `identity`. Where the store knows the
+    repository as another product it is `ProductMismatch`, nothing written.
+
     The result: `counts`, `names_held` (the names this call gave a held record),
     `names_written` (those with a row added or closed) and `differ`, the (`work_item` or
     `finding`, records name, key) of each row left as it was that differs: one whose
@@ -1498,9 +1767,21 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
             counts[table + "_differ"] += 1
             differ.append((kind, row["records_repo"], row[key]))
 
+    product = snapshot.get("product_id")
+    if product is not None and records_repo != product:
+        raise ProductMismatch("the snapshot is of the product %s, not of %s"
+                              % (product, records_repo))
+    names = {r["records_repo"] for rows in lists for r in rows}
     with _immediate(conn):
-        for name in sorted({r["records_repo"] for rows in lists for r in rows}):
-            if name == records_repo:
+        if product is not None:
+            known = _known_product(conn, identity)
+            if known not in (None, product):
+                raise ProductMismatch("the snapshot is of the product %s, and the store knows "
+                                      "this repository as %s" % (product, known))
+            _bind_name(conn, product, identity, claim, now)     # first: it names the product
+            names.update(r["records_repo"] for r in snapshot.get("closed_findings", []))
+        for name in sorted(names):
+            if name == records_repo or product is not None:
                 _bind_name(conn, name, identity, claim, now)
             elif conn.execute(
                     "INSERT INTO records_names (name, held, held_detail, bound_at) "
@@ -1943,8 +2224,8 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
     """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
     parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
     or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
-    a second run over unchanged files adds nothing. `records_repo` defaults to the root's
-    folder name; one given is kept under that key in the run's stored counts, written in the
+    a second run over unchanged files adds nothing. `records_repo` defaults to
+    `default_name`; one given is kept under that key in the run's stored counts, written in the
     transaction that writes the run.
 
     `identity` is the root's repository, `repo_identity(root)` read before the lock where none
@@ -1960,6 +2241,7 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
                                "--records-repo" % root)
     if identity is None:
         identity = repo_identity(root)
+    repo = records_repo or default_name(conn, root, identity)
     counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
     with _immediate(conn):
         repo_id = _bind_name(conn, repo, identity, claim, now)

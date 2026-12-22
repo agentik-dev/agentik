@@ -488,12 +488,6 @@ def _commit_staged_writes(staged: Sequence[Tuple[str, str]]) -> None:
                 os.unlink(keep_path)
 
 
-def _query_rows(conn, sql: str) -> List[Dict[str, Any]]:
-    cur = conn.execute(sql)
-    names = [d[0] for d in cur.description]
-    return [dict(zip(names, row)) for row in cur.fetchall()]
-
-
 def _derive_default_items(
     open_items: Sequence[Dict[str, Any]],
     parked_s3: Sequence[Dict[str, Any]],
@@ -611,7 +605,9 @@ def distill_milestone(
     """Atomically distill `STATE.md`, `DELTA-m<M>.md`, and `state/snapshot-open.json`.
 
     Validates all inputs, checks every destination path and intermediate directory for symbolic
-    links, reads the store in one read transaction (the caller's where one is open), renders
+    links, reads the records of the one product `product_repo` holds (`state_db.product_of`;
+    `ProductUnresolved` where the store knows none for it) in one read transaction (the
+    caller's where one is open), renders
     `state/snapshot-open.json` as `agentik state export` does (`work_cli.snapshot_to_write`;
     `state_db.SnapshotTooLarge` past its bound), stages all three `O_CREAT|O_EXCL|O_NOFOLLOW` temp
     files, and commits them via `os.replace`: any refusal or error before the commit leaves zero
@@ -637,14 +633,12 @@ def distill_milestone(
     _refuse_symlink_dir(snapshot_dir, must_exist=False)
     _refuse_symlink_file(snapshot_path)
 
+    identity = state_db.repo_identity(repo_path)
     with state_db._one_moment(conn):
-        open_items = _query_rows(
-            conn, "SELECT * FROM work_items WHERE status = 'open' ORDER BY id"
-        )
-        parked_s3 = _query_rows(
-            conn, "SELECT * FROM findings WHERE status = 'parked' AND level = 'S3' ORDER BY id"
-        )
-        snapshot_bytes, _body, unread = work_cli.snapshot_to_write(conn, dest_dir, time.time())
+        product_id = state_db.product_of(conn, identity)
+        open_items, parked_s3, _closed = state_db.product_rows(conn, product_id)
+        snapshot_bytes, _body, unread = work_cli.snapshot_to_write(
+            conn, dest_dir, time.time(), identity=identity)
 
     if items is None:
         bullets = _derive_default_items(open_items, parked_s3, milestone_id)
