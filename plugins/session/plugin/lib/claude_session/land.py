@@ -415,20 +415,29 @@ def _config_read(repo, *args, safe=True):
     return p.returncode, p.stdout, os.fsdecode(p.stderr).strip().partition("\n")[0]
 
 
+_MAIN_LISTING = ("for-each-ref", "--format=%(objectname) %(refname)", MAIN)
+
+
+def _main_held(out):
+    """The id that `refs/heads/main` holds by what `_MAIN_LISTING` wrote, or None. A listing takes
+    the full name alone, where git reads the name, given for a commit, as another ref that ends in
+    it when there is no such branch. The pattern also takes the branches below it, `main/<x>`."""
+    for ln in out.decode("utf-8", "surrogateescape").splitlines():
+        if ln.endswith(" " + MAIN):
+            return ln.split()[0]
+    return None
+
+
 def main_commit(repo):
     """The commit of `refs/heads/main`, or None where the repository has no such branch, which git
     must say: a listing that exits 0, warns of nothing and names no such ref (P2-12). Raises
     `CheckoutError`, code 2, for every other answer."""
     from agentik_runner.checkout import CheckoutError
     try:
-        code, out, err = _config_read(repo, "for-each-ref", "--format=%(objectname) %(refname)",
-                                      MAIN)
-        # The pattern also takes the branches below the name, `main/<x>`.
-        held = [ln.split()[0] for ln in out.decode("utf-8", "surrogateescape").splitlines()
-                if ln.endswith(" " + MAIN)]
+        code, out, err = _config_read(repo, *_MAIN_LISTING)
+        held = _main_held(out)
         if code == 0 and held:
-            code, out, err = _config_read(repo, "rev-parse", "-q", "--verify",
-                                          held[0] + "^{commit}")
+            code, out, err = _config_read(repo, "rev-parse", "-q", "--verify", held + "^{commit}")
             if code == 0 and out.strip():
                 return out.decode("ascii").strip()
         elif code == 0 and not err:
@@ -498,8 +507,8 @@ def key_reader(wait):
     """A test of a repository for a caller that may not be held up, the runner's start: whether its
     main holds the key, as `main_commit` and `commit_form` read it, and False for whatever they
     refuse. All its reads together end within `wait` seconds, and each repository after that is
-    False unread. One git process reads the user's safe directories, once, and one each
-    repository."""
+    False unread. One git process reads the user's safe directories, once, and two each
+    repository: main's commit by its full name, then the key's file at that commit."""
     import subprocess
     import time
     from agentik_runner import checkout
@@ -512,15 +521,23 @@ def key_reader(wait):
             raise ValueError("no time is left")
         return rest
 
+    def git(repo, *args, given=""):
+        # `-C` and no `cwd`: a folder that does not answer holds git, which has a limit, and not
+        # the start of the process, which has none.
+        return subprocess.run(("git", "-C", repo) + _runner.GIT_SAFE + args,
+                              input=given.encode("ascii"), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=left(),
+                              env=checkout.environment(os.environ, safe[0], ()))
+
     def key_on(repo):
         if not safe:
             safe.append(_safe_directories(left()))
-        # `-C` and no `cwd`: a folder that does not answer holds git, which has a limit, and not
-        # the start of the process, which has none.
-        p = subprocess.run(("git", "-C", repo) + _runner.GIT_SAFE + ("cat-file", "--batch"),
-                           input=os.fsencode("%s:%s\n%s:%s\n" % (MAIN, folder, MAIN, CONFIG)),
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=left(),
-                           env=checkout.environment(os.environ, safe[0], ()))
+        p = git(repo, *_MAIN_LISTING)
+        held = _main_held(p.stdout)
+        if p.returncode != 0 or not held:
+            return False
+        at = held + "^{commit}:"
+        p = git(repo, "cat-file", "--batch", given="%s%s\n%s%s\n" % (at, folder, at, CONFIG))
         tree, rest = _batched(p.stdout, b"tree")
         blob, _ = _batched(rest, b"blob")
         # The folder's rows, `<mode> <name>\0<id>`, say whether the entry is a regular file.
