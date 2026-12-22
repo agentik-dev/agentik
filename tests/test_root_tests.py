@@ -365,7 +365,8 @@ class OutputTest(Tree):
 
 
 class StopTest(Tree):
-    """A stop by signal ends every process below the run, those a test started too."""
+    """A stop by signal, or an error of the runner's own, ends every process below the run, those
+    a test started too."""
 
     START = ONE % """import os, subprocess, time
         p = subprocess.Popen(["/bin/sh", "-c", "sleep 300 & echo $! >marks/%(x)s.sleep; wait"],
@@ -374,16 +375,35 @@ class StopTest(Tree):
         os.rename("marks/%(x)s.pids", "marks/%(x)s.ready")
         p.wait()"""
 
-    def gone(self, pid):
-        end = time.monotonic() + WAIT
-        while time.monotonic() < end:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return True
+    def left(self, pids):
+        """Those of pids that do not end within WAIT; they are ended here."""
+        end, left = time.monotonic() + WAIT, list(pids)
+        while left and time.monotonic() < end:
             time.sleep(0.01)
-        os.kill(pid, signal.SIGKILL)
-        return False
+            left = [pid for pid in left if self.signal(pid, 0)]
+        return [pid for pid in left if self.signal(pid, signal.SIGKILL)]
+
+    def signal(self, pid, sig):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def begin(self, cpus, up):
+        """The run, and the processes of the files `up` once each has all of its own."""
+        marks = self.top / "marks"
+        proc = subprocess.Popen([sys.executable, str(RUNNER)], cwd=str(self.top),
+                                env=self.env(cpus), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        want = [marks / (x + end) for x in up for end in (".ready", ".sleep")]
+        end = time.monotonic() + WAIT
+        while not all(p.exists() and p.read_text().strip() for p in want):
+            if time.monotonic() > end or proc.poll() is not None:
+                proc.kill()
+                self.fail("the tests never started: %s" % proc.communicate()[0])
+            time.sleep(0.01)
+        return proc, [int(pid) for p in want for pid in p.read_text().split()]
 
     def test_nothing_is_left(self):
         marks = self.top / "marks"
@@ -394,28 +414,79 @@ class StopTest(Tree):
             with self.subTest(processes=n, signal=sig):
                 for mark in marks.iterdir():
                     mark.unlink()
-                proc = subprocess.Popen([sys.executable, str(RUNNER)], cwd=str(self.top),
-                                        env=self.env(n), stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                want = [marks / (x + end) for x in up for end in (".ready", ".sleep")]
-                end = time.monotonic() + WAIT
-                while not all(p.exists() and p.read_text().strip() for p in want):
-                    if time.monotonic() > end or proc.poll() is not None:
-                        proc.kill()
-                        self.fail("the tests never started: %s" % proc.communicate()[0])
-                    time.sleep(0.01)
-                pids = [int(pid) for p in want for pid in p.read_text().split()]
+                proc, pids = self.begin(n, up)
                 proc.send_signal(sig)
                 try:
                     said = proc.communicate(timeout=WAIT)[0]
-                except subprocess.TimeoutExpired:   # gone, below, ends what is left
+                except subprocess.TimeoutExpired:   # left, below, ends the rest
                     proc.kill()
                     said = "no end within %d s" % WAIT
-                self.assertEqual([pid for pid in pids if not self.gone(pid)], [])
+                self.assertEqual(self.left(pids), [])
                 self.assertEqual(proc.returncode, -sig, said)
                 for x in up:
                     self.assertIn("stopped by %s, in test_%s.T.test_one" % (sig.name, x), said)
                 self.assertEqual(os.listdir(str(self.temp)), [])
+
+    # Ends when marks/go is there, having done what is in it.
+    LAST = ONE % """import glob, os, time
+        end = time.monotonic() + %d
+        while not os.path.exists("marks/go") and time.monotonic() < end:
+            time.sleep(0.01)
+        exec(open("marks/go").read())""" % WAIT
+
+    def test_nothing_is_left_by_an_error_of_the_runner(self):
+        """One file ends while two run on, and the runner fails on what it then does."""
+        marks = self.top / "marks"
+        self.files(test_a=self.START % {"x": "a", "own": False},
+                   test_b=self.START % {"x": "b", "own": True}, test_c=self.LAST)
+        spoil = ("for name in glob.glob(os.environ['TMPDIR'] + '/*.record'):\n"
+                 "    open(name, 'a').write('no JSON\\n')\n")
+        for error, go in (("its output is closed", ""), ("a record it cannot read", spoil)):
+            with self.subTest(error):
+                for mark in marks.iterdir():
+                    mark.unlink()
+                proc, pids = self.begin(3, "ab")
+                if not go:
+                    proc.stdout.close()
+                (marks / "new").write_text(go)
+                os.rename(str(marks / "new"), str(marks / "go"))
+                try:
+                    proc.wait(WAIT)
+                except subprocess.TimeoutExpired:   # left, below, ends the rest
+                    proc.kill()
+                self.assertEqual(self.left(pids), [])
+                self.assertGreater(proc.wait(), 0)
+                if go:
+                    self.assertIn("JSONDecodeError", proc.communicate()[0])
+                self.assertEqual(os.listdir(str(self.temp)), [])
+
+    def test_the_processes_end_before_the_folder_goes(self):
+        module, seen = runner(), []
+
+        def fails(folder, *_):
+            seen.append(folder)
+            raise OSError("the run's own")
+
+        module.run = fails
+        module.end_all = lambda pids: seen.append((list(pids), os.path.isdir(seen[0])))
+        with self.assertRaisesRegex(OSError, "the run's own"):
+            module.main([])
+        self.assertEqual(seen[1:], [([], True)])
+        self.assertFalse(os.path.exists(seen[0]))
+
+    def test_a_process_table_that_cannot_be_read_leaves_no_file_running(self):
+        module = runner()
+        proc = subprocess.Popen(["/bin/sleep", "300"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+
+        def fails(_pid):
+            raise OSError("no process left for ps")
+
+        module.below = fails
+        with self.assertRaisesRegex(OSError, "for ps"):
+            module.end_all([proc.pid])
+        self.assertEqual(proc.wait(WAIT), -signal.SIGKILL)
 
 
 if __name__ == "__main__":
