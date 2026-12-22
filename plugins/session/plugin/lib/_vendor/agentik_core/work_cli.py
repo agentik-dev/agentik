@@ -987,7 +987,10 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             try:
                 told = source_ids.replay(
                     real_root, now_ts, records_repo=ns.records_repo or os.path.basename(real_root),
-                    identity=identity, claim=bool(ns.records_repo))
+                    identity=identity, claim=bool(ns.records_repo),
+                    snapshot_to_write=snapshot_to_write,
+                    in_window=lambda closed_at, done_date: _in_window(
+                        closed_at, done_date, now_ts))
             except source_ids.SourceMismatch as exc:
                 return _refuse_mismatch(t, json_mode, exc)
             except state_db.StateError as exc:

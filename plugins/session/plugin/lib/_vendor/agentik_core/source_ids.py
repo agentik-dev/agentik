@@ -286,16 +286,14 @@ def _compare_records(step: str, sources: list, expected: list, items: list, find
         raise SourceMismatch(dropped, extra, warnings, step)
 
 
-def replay(root: str, now: float, *, records_repo: str, identity, claim: bool = False) -> dict:
+def replay(root: str, now: float, *, records_repo: str, identity, snapshot_to_write, in_window,
+           claim: bool = False) -> dict:
     """Import `root` into an empty store, export it, restore the snapshot into a second empty
     store and import `root` there again, all in a temporary folder. Each step's result is
     compared with the source files, so a record one step drops is not hidden by the next.
-    `SourceMismatch` names the step."""
-    from . import work_cli                          # it imports this module
-
-    def in_window(closed_at, done_date):
-        return work_cli._in_window(closed_at, done_date, now)
-
+    `SourceMismatch` names the step. `snapshot_to_write` and `in_window(closed_at, done_date)`
+    are `work_cli`'s export and its closure window at `now`, handed in, since it imports this
+    module."""
     def run(conn, step):
         check = Check(root)
         try:
@@ -308,7 +306,7 @@ def replay(root: str, now: float, *, records_repo: str, identity, claim: bool = 
     with tempfile.TemporaryDirectory(prefix="agentik-work-replay-") as folder:
         with contextlib.closing(state_db.open(os.path.join(folder, "first.db"))) as conn:
             check, counts = run(conn, STEPS[0])
-            data = work_cli.snapshot_to_write(conn, folder, now, identity=identity)[0]
+            data = snapshot_to_write(conn, folder, now, identity=identity)[0]
         snapshot = state_db._read_snapshot(data)
         expected, rest = _expected(check.sources, in_window)
         _compare_records(STEPS[1], check.sources, expected,
