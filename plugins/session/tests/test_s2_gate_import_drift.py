@@ -9,9 +9,11 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -19,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from agentik_core import state_db
+from agentik_term import term
 from claude_session import cli, commit, deliver, doctor, gate, land, resolver
 
 from test_doctor import machine  # noqa: F401 - the fixture
@@ -956,3 +959,247 @@ def test_doctors_row_for_a_store_it_cannot_read_is_a_note(m_):
     spoil(db, "too_new", None)
     row = doctor._check_gate_store(os.environ)
     assert (row.ok, row.warn, row.note) == (True, False, True) and row.remedy is None
+
+
+# ---- build 4, R18: a finished job stands once while the runner writes the store's row ---------
+
+@contextlib.contextmanager
+def in_the_store_write(w, monkeypatch, store="none"):
+    """The runner, a thread of this process, held by an event at the start of its first store
+    write: the job's result stands and the runner's file still names it. `store`: none, or one a
+    writer holds whole."""
+    inside, go, runner, fault = threading.Event(), threading.Event(), [], []
+    real = gate.store_version
+
+    def at_the_store(path):
+        if threading.current_thread() in runner and not inside.is_set():
+            inside.set()
+            assert go.wait(60)
+        return real(path)
+
+    def serve_():
+        try:
+            gate.serve(w.root, w.fx(idle=0, pid=os.getpid(), loads=lambda: (0.5, 0.5, 0.5),
+                                    load=lambda: 0.0, cores=lambda: 4, dirty=lambda repo: 0,
+                                    head=lambda repo: "a" * 40, tree=lambda repo: "b" * 40))
+        except BaseException as err:                    # noqa: BLE001 - told below
+            fault.append(err)
+            inside.set()
+    monkeypatch.setattr(gate, "store_version", at_the_store)
+    monkeypatch.setattr(state_db, "BUSY_TIMEOUT_MS", 40)
+    monkeypatch.setattr(gate, "DRIFT_LIMIT", 0.2)
+    with contextlib.ExitStack() as after:
+        if store == "held":
+            after.callback(holder(make_store(w)).close)
+        runner.append(threading.Thread(target=serve_, daemon=True))
+        runner[0].start()
+        try:
+            assert inside.wait(60) and not fault, fault
+            yield
+        finally:
+            go.set()
+            runner[0].join(60)
+        assert not runner[0].is_alive() and not fault, fault
+
+
+def add(w, name=None, chain=None, first="b", **kw):
+    """A job of the folder `name`, or of the world's own."""
+    repo = w.repo if name is None else w.repo.parent / name
+    repo.mkdir(exist_ok=True)
+    env = {**ENV, "CLAUDE_SESSION_CHAIN": chain} if chain else ENV
+    return gate.enqueue(w.root, str(repo), [first, "x"], env, [], 5400, "a label", "s1", w.t,
+                        **kw)["id"]
+
+
+def lists(st, gid) -> list:
+    return [k for k in ("running", "queued", "done") for x in st[k] if x["id"] == gid]
+
+
+def queued(st, gid) -> dict:
+    (x,) = [x for x in st["queued"] if x["id"] == gid]
+    return x
+
+
+def user(w, text):
+    p = w.home / ".claude" / "agentik" / "profiles.yaml"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+def table(w, st) -> list:
+    t = term.Term(plain=False, force_color=False, tier=term.ColorNone)
+    t.out.tty = True
+    t.out.mode = term.Mode(surface=term.SURFACE_SCREEN, color=False, tier=term.ColorNone)
+    return [term.visible(ln) for ln in gate.render_status(st, root=w.root, term_inst=t)]
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+@pytest.mark.parametrize("store", ["none", "held"])
+def test_a_finished_job_is_under_done_alone_in_each_form(m_, monkeypatch, store, chain):
+    """E1."""
+    w = m_
+    gid = queue(w, chain)
+    with in_the_store_write(w, monkeypatch, store):
+        assert w.result(gid)["exit"] == 0 and gid in gate._running_ids(w.root)
+        for more in ([], ["--repo", str(w.repo)]):
+            rc, out, err = run("gate", "status", *more)
+            (line,) = [x for x in out.splitlines() if gid in x]
+            assert rc == 0 and "running" not in line and "queued" not in line, out + err
+            rc, out, err = run("gate", "status", "--json", *more)
+            assert (rc, lists(json.loads(out), gid)) == (0, ["done"]), out + err
+        (line,) = [x for x in table(w, gate.status(w.root, w.now())) if gid in x]
+        assert "green" in line and "running" not in line
+    assert lists(gate.status(w.root, w.now()), gid) == ["done"]
+
+
+@pytest.mark.parametrize("repo", [False, True])
+def test_a_job_is_in_one_list_whenever_status_reads(m_, monkeypatch, repo):
+    """E1's order: the job moves, by any number of its steps, just before any one read of a
+    status, and it stands in one list each time."""
+    w = m_
+    real = {n: getattr(gate, n) for n in ("_load", "_listdir")}
+    gid = "20270115-080000-1"
+    entry = {"id": gid, "repo": str(w.repo), "command": ["a", "x"], "key": "k", "queued": w.t}
+    result = {**entry, "exit": 0, "started": w.t, "ended": w.t, "seconds": 0.0}
+
+    def names(*ids):
+        gate._write_private(gate.gate_dir(w.root) / "runner.json", json.dumps(
+            {"pid": os.getpid(), "since": w.t, "running": [{"id": g, "pgid": 1} for g in ids]}))
+    path = gate._queue(w.root) / f"{gid}.json"
+    steps = [lambda: (names(), gate._write_private(path, json.dumps(entry))),
+             lambda: names(gid),
+             lambda: gate._mkdir(gate.entry_dir(w.root, gid)),
+             lambda: gate._write_private(gate.result_path(w.root, gid), json.dumps(result)),
+             lambda: gate._unlink(path),
+             lambda: names()]
+    gate._mkdir(gate._queue(w.root))
+
+    def read(first, last, at):
+        """The lists of the job, which moves from step `first` to `last` before read `at`;
+        and whether the status made that read."""
+        shutil.rmtree(gate.entry_dir(w.root, gid), ignore_errors=True)
+        for step in steps[:first + 1]:
+            step()
+        count = [0]
+
+        def then(name):
+            def f(*a, **k):
+                if count[0] == at:
+                    for step in steps[first + 1:last + 1]:
+                        step()
+                count[0] += 1
+                return real[name](*a, **k)
+            return f
+        with monkeypatch.context() as m:
+            for name in real:
+                m.setattr(gate, name, then(name))
+            st = gate.status(w.root, w.now(), fx=w.fx(), repo=str(w.repo) if repo else None)
+        return lists(st, gid), count[0] > at
+    seen = set()
+    for first in range(len(steps)):
+        for last in range(first, len(steps)):
+            at, made = 0, True
+            while made:
+                got, made = read(first, last, at)
+                assert len(got) == 1, (first, last, at, got)
+                seen.add(got[0])
+                at += 1
+            assert at > 4
+    assert seen == {"running", "queued", "done"}
+
+
+def test_a_long_job_that_just_ended_is_shown_among_the_last_five(m_, monkeypatch):
+    """E1: five younger results stand, so the count of `done` alone would leave the job out."""
+    w = m_
+    gid = queue(w)
+    young = [f"20270115-080000-{n}" for n in range(11, 17)]
+    for g in young:
+        gate._mkdir(gate.entry_dir(w.root, g))
+        gate._write_private(gate.result_path(w.root, g), json.dumps(
+            {"id": g, "repo": str(w.repo), "exit": 0, "ended": w.t, "seconds": 1.0}))
+    with in_the_store_write(w, monkeypatch):
+        st = gate.status(w.root, w.now())
+        assert lists(st, gid) == ["done"]
+        assert [x["id"] for x in st["done"]] == [*young[:1:-1], gid]
+    assert [x["id"] for x in gate.status(w.root, w.now())["done"]] == young[:0:-1]
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+@pytest.mark.parametrize("store", ["none", "held"])
+def test_what_waits_on_the_finished_job_still_says_so(m_, monkeypatch, store, chain):
+    """E2: the runner starts nothing until its store write ends."""
+    w = m_
+    user(w, "gate:\n  max_running: 1\n")
+    gid = queue(w, chain)
+    same, other = add(w), add(w, "other")
+    with in_the_store_write(w, monkeypatch, store):
+        st = gate.status(w.root, w.now())
+        assert lists(st, gid) == ["done"]
+        assert (queued(st, same)["wait"], queued(st, same)["position"]) == ("key repo", 1)
+        assert (queued(st, other)["wait"], queued(st, other)["position"]) \
+            == ("running 1 of 1", 2)
+        assert queued(gate.status(w.root, w.now(), repo=str(w.repo)), same)["wait"] == "key repo"
+        out = run("gate", "status")[1]
+        assert "waits on key repo" in out and "waits on running 1 of 1" in out
+    assert w.result(same)["exit"] == w.result(other)["exit"] == 0
+
+
+def test_a_finished_job_is_counted_as_it_ran(m_, monkeypatch):
+    """E2: a light job takes none of `max_running`, a rerun runs alone, and the settle counts
+    from the job's start, though its folder's time is its result's."""
+    w = m_
+    w.plan = {"a": (90, 0)}
+    first = queue(w)
+    other = add(w, "other", rerun=True)
+    with in_the_store_write(w, monkeypatch):
+        assert w.now() - w.result(first)["started"] >= gate.START_SETTLE
+        assert queued(gate.status(w.root, w.now()), other)["wait"] is None
+        assert queued(gate.status(w.root, w.result(first)["started"] + 50), other)["wait"] \
+            == "settle 10 s"
+
+
+@pytest.mark.parametrize("what", ["light", "rerun_of"])
+def test_a_finished_light_job_and_a_rerun_hold_as_they_did(m_, monkeypatch, what):
+    w = m_
+    user(w, "gate:\n  max_running: 1\n")
+    first = add(w, first="a", light=what == "light")
+    if what == "rerun_of":
+        p = gate._queue(w.root) / f"{first}.json"
+        p.write_text(json.dumps({**json.loads(p.read_text()), what: "20270115-070000-9"}))
+    other = add(w, "other")
+    with in_the_store_write(w, monkeypatch):
+        st = gate.status(w.root, w.result(first)["started"] + 90)
+        assert lists(st, first) == ["done"]
+        assert queued(st, other)["wait"] == (None if what == "light" else f"rerun {first}")
+
+
+def test_an_entry_beside_its_result_is_no_queued_job(m_):
+    """E1 and E3: what a dead runner left, which the next one only drops, is done, and it takes
+    no place in the queue."""
+    w = m_
+    left, next_ = add(w), add(w)
+    gate._mkdir(gate.entry_dir(w.root, left))
+    gate._write_private(gate.result_path(w.root, left), json.dumps(
+        {"id": left, "repo": str(w.repo), "exit": 0, "ended": w.t, "seconds": 1.0}))
+    st = gate.status(w.root, w.now())
+    assert (lists(st, left), lists(st, next_)) == (["done"], ["queued"])
+    assert (queued(st, next_)["position"], queued(st, next_)["wait"]) == (1, None)
+    assert (gate.position(w.root, left), gate.position(w.root, next_)) == (0, 1)
+
+
+@pytest.mark.parametrize("store", ["none", "held"])
+def test_a_chains_finished_job_stands_once_and_its_line_is_not_taken(m_, monkeypatch, store):
+    """E3: `gate status --chain`, both forms, and the session start's line of open jobs."""
+    w = m_
+    gid = queue(w, "a-chain")
+    with in_the_store_write(w, monkeypatch, store):
+        jobs = json.loads(run("gate", "status", "--chain", "a-chain", "--json")[1])["jobs"]
+        assert [(j["id"], j["state"]) for j in jobs] == [(gid, "ended")]
+        out = run("gate", "status", "--chain", "a-chain")[1].splitlines()
+        assert out[0] == "gate: no job of chain a-chain is open"
+        assert [x.endswith("; waiting") for x in out if gid in x] == [True]
+        assert gate.open_line(w.root, "a-chain", w.now()) == (
+            f"gate: 1 job of this chain is open: {gid} a label ended, its line to come")
+    assert run("gate", "status", "--chain", "a-chain")[1].splitlines()[1].endswith("; waiting")
+    gate.inbox_take(w.root, "s1", chain="a-chain")
+    assert run("gate", "status", "--chain", "a-chain")[1].splitlines()[1].endswith("; taken")
