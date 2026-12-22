@@ -1,6 +1,7 @@
 """Tests of depends.tsv: the table of which component depends on which, held to components.tsv and
 to what the components' files and bundles.tsv read of commons."""
 
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,8 @@ COMMONS = "packages/commons"
 # folder of commons, `"commons", "lib"`
 NAMED = (r"""packages["']?[[:space:]]*[,/][[:space:]]*["']?commons([^[:alnum:]_-]|$)"""
          r"""|["']commons["'][[:space:]]*[,/][[:space:]]*["'](bin|lib|scripts)["']""")
+# the same from a component beside commons: `../commons`, or `"..", "commons"`
+BESIDE = r"""\.\.["']?[[:space:]]*[,/][[:space:]]*["']?commons([^[:alnum:]_-]|$)"""
 RECORDS = ("history", "design", "decisions", "preferences")  # a component's folders of records
 
 
@@ -26,17 +29,34 @@ def is_text(path, prefix):
     return path.endswith(".md") or path[len(prefix) + 1:].split("/")[0] in RECORDS
 
 
+def commons_links(root, prefix):
+    """A component's tracked links whose target is commons' folder or a path in it."""
+    found = []
+    for entry in importlock.git(root, "ls-files", "-s", "-z", "--", prefix)[1].split("\0"):
+        if entry.startswith("120000 "):
+            meta, path = entry.split("\t", 1)
+            target = importlock.git(root, "cat-file", "blob", meta.split()[1])[1]
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            if "/%s/" % COMMONS in "/%s/" % target:
+                found.append(path)
+    return found
+
+
 def commons_reads(root):
-    """What reads commons, as {component: [the file that names its folder, or the bundle row]}."""
+    """What reads commons, as {component: [the file that names its folder, the link that leads
+    into it, or the bundle row]}."""
     found = {}
     for name, prefix, _folder in importlock.components(root):
         if prefix == COMMONS:
             continue
-        code, out = importlock.git(root, "grep", "-l", "-z", "-E", "-e", NAMED, "--", prefix,
+        beside = posixpath.dirname(prefix) == posixpath.dirname(COMMONS)
+        named = NAMED + "|" + BESIDE if beside else NAMED
+        code, out = importlock.git(root, "grep", "-l", "-z", "-E", "-e", named, "--", prefix,
                                    check=False)
         if code not in (0, 1):
             raise RuntimeError("git grep under %s: exit %d" % (prefix, code))
-        reads = [p for p in out.split("\0") if p and not is_text(p, prefix)]
+        reads = [p for p in out.split("\0") + commons_links(root, prefix)
+                 if p and not is_text(p, prefix)]
         reads += ["bundles.tsv: " + row[1] for row in importlock.rows(root / "bundles.tsv")
                   if row[0] == name and (row[2] + "/").startswith(COMMONS + "/")]
         if reads:
@@ -73,13 +93,17 @@ class RealTableTest(unittest.TestCase):
         self.assertEqual(table["site"], ("commons", "respeak"))
 
     def test_what_reads_commons_leads_to_it(self):
-        """A component whose tracked files name commons' folder, or that bundles.tsv gives a source
-        in commons, leads to commons in depends.tsv, by its own row or through another's.
+        """A component whose tracked files name commons' folder, by `packages/commons` or by
+        `../commons` from beside it, whose tracked links lead into it, or that bundles.tsv gives a
+        source in it, leads to commons in depends.tsv, by its own row or through another's.
 
         It reads text and runs nothing, so it cannot see: a path found at run time (the site's
         Makefile takes commons' prefix from components.tsv by the component's name), built from
         variables or over several lines, given by an environment variable or found by a search
-        upward; a module imported from a sys.path the caller set; a test that reads the whole
+        upward; another spelling of the folder, in a file or in bundles.tsv (another case, a doubled
+        slash, a `.` or a step back inside the path, one call for each name, commons' name alone
+        after a variable); a link to a folder above commons, or to a link of another component that
+        leads there; a module imported from a sys.path the caller set; a test that reads the whole
         repository; what an installed `agentik` runs; an untracked file; and a component's records
         and .md files, which it leaves out. A run of the component's tests in a tree with no
         packages/ folder shows such a read where a test reaches it. It holds only edges to
