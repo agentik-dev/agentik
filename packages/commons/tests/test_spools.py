@@ -130,14 +130,15 @@ class TestHeartbeat(Base):
         folder = self.tmp / "folder.json"
         folder.mkdir()
         self.assertIsNone(spools.read_heartbeat(str(folder)))
-        sock_path = str(self.tmp / "s.json")
-        if len(sock_path) < 100:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                s.bind(sock_path)
-                self.assertIsNone(spools.read_heartbeat(sock_path))
-            finally:
-                s.close()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(str(self.tmp))   # bound by its bare name: a socket's path has a limit, TMPDIR none
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind("s.json")
+            self.assertTrue(stat.S_ISSOCK(os.lstat(str(self.tmp / "s.json")).st_mode))
+            self.assertIsNone(spools.read_heartbeat(str(self.tmp / "s.json")))
+        finally:
+            s.close()
 
     def test_r7_a_thousand_writes(self):
         """Each read between writes parses; no temp file is left; the median is printed."""
