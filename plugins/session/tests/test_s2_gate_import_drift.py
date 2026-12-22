@@ -1102,7 +1102,7 @@ def test_a_light_job_still_waits_on_the_finished_landing_of_its_repository(m_, m
 
 @pytest.mark.parametrize("body", ["{", "[]", '{"id": "20270115-000000-9", "key": "k"}'])
 def test_a_result_of_another_job_or_cut_short_names_no_repository(m_, body):
-    """F2: such a result is not the job's, by the rule `status` lists it by."""
+    """F2: such a result is not the job's."""
     w = m_
     gid, next_ = add(w), add(w)
     gate._mkdir(gate.entry_dir(w.root, gid))

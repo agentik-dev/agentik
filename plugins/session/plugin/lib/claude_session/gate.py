@@ -1510,8 +1510,12 @@ def busy_slot(root, key: str, priority: bool, now: float, alive=_alive) -> dict 
 
 
 def _started_at(root, gid: str):
-    """When an entry started: its directory's mtime, made at the start and touched again
-    only by its result; a directory not there yet reads the runner's file."""
+    """When an entry started: its result's `started`, where one stands; else its directory's
+    mtime, made at the start and touched again only by its result; a directory not there yet
+    reads the runner's file."""
+    res = _load(result_path(root, gid)) or {}
+    if res.get("id") == gid and _number(res.get("started")):
+        return res["started"]
     for path in (entry_dir(root, gid), gate_dir(root) / "runner.json"):
         try:
             return path.stat().st_mtime
@@ -3378,6 +3382,15 @@ def _wait_text(why) -> str | None:
     return f"{kind} {why[1]}"
 
 
+def _ended_entry(root, gid: str) -> dict:
+    """The entry of a running job that the queue holds no more, as its result tells it: its
+    folder, key and command, so that what waits on its repository says so while the runner
+    writes the store's row (s2-gate-import-drift R19). Its locks and `top` are in no result."""
+    res = _load(result_path(root, gid)) or {}
+    kept = ("repo", "key", "command") if res.get("id") == gid else ()
+    return {"id": gid, **{k: res[k] for k in kept if k in res}}
+
+
 def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = None,
            strict: bool = False, largest=None) -> dict:
     """{running, queued, done, runner}: the entries running, a list; the rest in order, each
@@ -3424,7 +3437,7 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
         return seen[r]
     waiting = pick_order([e for e in es if e["id"] not in run], now)     # hw5 F1
     queued, memo, last, cfg, big = [], {}, None, None, {}
-    them = [byid.get(g, {"id": g}) for g in run]
+    them = [byid.get(g) or _ended_entry(root, g) for g in run]
     for i, (e, why) in enumerate(_holds(waiting, them), 1):
         if why is None and running:
             if last is None:
