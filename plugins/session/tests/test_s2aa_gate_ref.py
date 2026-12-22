@@ -1,5 +1,6 @@
 """Row s2aa-gate-checkout, packet 4, at the session's level: the ref by which a job holds the commit
-it checks in the source (`refs/agentik/gate/<job>`), and the first run of the checkout's form.
+it checks in the source (`refs/agentik/gate/<job>/<state>`), and the first run of the checkout's
+form.
 
 The ref keeps the commit's objects through a `git gc --prune=now` in the source in the middle of a
 check, whatever became of the branch; it is gone after every end of the job, a SIGKILL among them
@@ -11,6 +12,7 @@ Every repository, remote, queue, home and cache is made up, under the test's tem
 import os
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -18,7 +20,7 @@ from agentik_runner import checkout
 from claude_session import gate, land
 from test_nw5_check_proof import git, run
 from test_s2aa_check_job import (  # noqa: F401  (box, on: the fixtures)
-    FORM_KEYS, OFF, ON, box, on, words)
+    FORM_KEYS, OFF, ON, box, on, one_word, words)
 from test_s2aa_landing_checkout import (  # noqa: F401  (lands: the fixture)
     KILL, lands, newest, second, step_hook, steps, wall)
 from test_s2aa_runner_publish import fx
@@ -41,6 +43,11 @@ def looks(box, name="refs"):
 
 def held(box):
     return git(box.path, "for-each-ref", "--format=%(refname) %(objectname)", HELD)
+
+
+def ref(box, gid, sha):
+    """The line of `looks` and `held` of job `gid`'s ref: its name ends in the state root's key."""
+    return "%s%s/%s %s" % (HELD, gid, os.path.basename(checkout.root_for(str(box.root))), sha)
 
 
 def queued(box, command, env=None):
@@ -72,8 +79,7 @@ def test_a_gc_in_the_middle_of_a_check_takes_nothing_of_it(lands, last, code):
               looks(lands, "after"), *[ln % lands.out for ln in READ], "set +e", last)
     gid = queued(lands, words(lands))
     gate.serve(lands.root, fx())
-    ref = "%s%s %s" % (HELD, gid, sha)
-    assert lands.said("refs") == lands.said("after") == [ref], lands.log(gid)
+    assert lands.said("refs") == lands.said("after") == [ref(lands, gid, sha)], lands.log(gid)
     assert (lands.out / "shown").read_text() == "new\n" and lands.said("objects")[0] == sha
     rec = lands.record(gid)
     assert (lands.result(gid)["exit"], rec["exit"], rec["clean"]) == (code, code, True)
@@ -93,7 +99,7 @@ def test_a_checks_ref_stands_while_it_runs_and_is_gone_after(lands, last, code):
     gid = queued(lands, words(lands))
     gate.serve(lands.root, fx())
     assert lands.result(gid)["exit"] == code, lands.log(gid)
-    assert lands.said("refs") == ["%s%s %s" % (HELD, gid, lands.sha)]
+    assert lands.said("refs") == [ref(lands, gid, lands.sha)]
     assert held(lands) == "" and lands.folders() == []
 
 
@@ -112,7 +118,7 @@ def test_a_killed_jobs_ref_goes_with_the_next_runners_sweep(lands, monkeypatch):
         m.setattr(checkout, "remove", lambda *a: False)
         gate.serve(lands.root, fx())
     assert lands.result(gid)["exit"] == 137 and gate.entries(lands.root) == []
-    assert held(lands) == "%s%s %s" % (HELD, gid, lands.sha) and lands.folders() == [gid]
+    assert held(lands) == ref(lands, gid, lands.sha) and lands.folders() == [gid]
     gate.serve(lands.root, fx())
     assert held(lands) == "" and lands.folders() == []
 
@@ -129,10 +135,62 @@ def test_a_landings_ref_stands_while_it_runs_and_is_gone_after(lands, by, last):
         lands.land()
     gid = newest(lands)
     checked = [x[3] for x in steps(lands) if x[0] == "check"]
-    assert lands.said("refs") == ["%s%s %s" % (HELD, gid, checked[0])], lands.log(gid)
+    assert lands.said("refs") == [ref(lands, gid, checked[0])], lands.log(gid)
     assert (checked[0] == lands.sha) is (batch is None)
     assert held(lands) == "" and lands.folders() == []
     assert (lands.main() == main) is (last != "true")
+
+
+# ---- the runner's start, whatever the cache folder is --------------------------------------------
+
+@pytest.fixture
+def cache(box, request):  # noqa: F811
+    """`<cache>/agentik` as the test's `what`, what was there moved away."""
+    agentik = Path(os.environ["XDG_CACHE_HOME"], "agentik")
+    assert box.tmp in agentik.parents
+    agentik.parent.mkdir(exist_ok=True)
+    real = box.tmp / "real"
+    real.mkdir()
+    if agentik.exists():
+        agentik.rename(box.tmp / "moved")
+    if request.param == "a link":
+        agentik.symlink_to(real)
+    elif request.param == "a file":
+        agentik.write_text("")
+    elif request.param == "unreadable":
+        agentik.mkdir(mode=0)
+    yield request.param
+    if request.param == "unreadable":
+        agentik.chmod(0o700)
+    assert {p.name for p in real.iterdir()} <= {"pycache"}       # the job's own python writes it
+
+
+CACHES = pytest.mark.parametrize("cache", ["absent", "a link", "a file", "unreadable"],
+                                 indirect=True)
+
+
+def starts(box, command):
+    """Two starts of a runner, one job each: [(its exit, the runner's lines, its log)]."""
+    out = []
+    for _ in range(2):
+        logs, gid = [], queued(box, command)
+        gate.serve(box.root, fx(logs))
+        out.append((box.result(gid)["exit"], logs, box.log(gid)))
+    return out
+
+
+@CACHES
+def test_with_the_key_off_a_runners_start_says_nothing(box, cache):  # noqa: F811
+    assert [x[:2] for x in starts(box, one_word(box))] == [(0, [])] * 2
+    assert held(box) == ""
+
+
+@CACHES
+def test_with_the_key_on_a_cache_that_is_refused_is_one_line_of_its_job(on, cache):  # noqa: F811
+    for code, _, log in starts(on, words(on)):
+        red = [ln for ln in log.splitlines() if "red checkout" in ln]
+        assert (code != 0, len(red)) == ((False, 0) if cache == "absent" else (True, 1)), log
+    assert held(on) == ""
 
 
 # ---- who reads it -------------------------------------------------------------------------------
@@ -160,7 +218,7 @@ def test_neither_scan_nor_the_remote_reads_a_ref(real, pub):  # noqa: F811
     box.hook("git for-each-ref '--format=%%(refname)' > %s/own" % box.out, looks(box))
     rc, out, err = box.land()
     assert (rc, out) == (0, "land scratch: ok %s, main readied\n" % box.sha), err
-    mine = "%s%s %s" % (HELD, newest(box), box.sha)
+    mine = ref(box, newest(box), box.sha)
     other = "%s20261219-101112-7 %s" % (HELD, refused)
     assert sorted(box.said("refs")) == sorted([mine, other])
     assert box.said("own") == ["refs/heads/main"] and held(box) == other
@@ -189,7 +247,7 @@ def test_the_three_words_by_hand_run_one_check_in_a_checkout(box, key):  # noqa:
     assert box.result(gid)["exit"] == 0, box.log(gid)
     assert box.said("revs") == [box.sha, main] and box.count() == 2
     assert box.said("pwd")[0].endswith("/%s/tree" % gid)
-    assert box.said("refs") == ["%s%s %s" % (HELD, gid, box.sha)]
+    assert box.said("refs") == [ref(box, gid, box.sha)]
     rec = box.record(gid)
     assert set(rec) == FORM_KEYS and rec["checkout"] == {"form": 1, "venvs": {}}
     assert (rec["worktree"], rec["head"], rec["main"]) == (tree, box.sha, main)
