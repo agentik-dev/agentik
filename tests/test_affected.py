@@ -228,10 +228,8 @@ class TableFaultTest(Graph):
                 self.assertIn("components.tsv", out.stderr)
 
 
-class BundleInputsTest(unittest.TestCase):
-    """Row mr3-build: each input of the session and relay bundles selects both checks, by this
-    repository's own tables. The runner package through depends.tsv (session and relay depend on
-    runner); scripts/build-plugins and bundles.tsv as root paths off the inert list."""
+class RealTables(unittest.TestCase):
+    """What a changed path selects by this repository's own tables."""
 
     ROOT = Path(__file__).resolve().parents[1]
 
@@ -243,6 +241,39 @@ class BundleInputsTest(unittest.TestCase):
         finally:
             SCRIPT.changed_paths = keep
         return {name: why for name, _prefix, why, chosen in result if chosen}
+
+
+class CommonsReadersTest(RealTables):
+    """A change of commons selects the components that read its folder and no other. One that
+    holds only copies of commons' files is selected by the change of a copy, which `make
+    sync-check`, run in every check of the root, asks for where commons' file moved."""
+
+    def test_a_change_of_commons_library_selects_the_components_that_read_commons(self):
+        for path in ("settle.py", "new/module.py"):
+            got = self.selected("packages/commons/lib/agentik_core/" + path)
+            self.assertEqual(sorted(got), ["commons", "harness", "relay", "runner", "session",
+                                           "site"], path)
+            self.assertEqual(got["commons"], "changed")
+
+    def test_a_changed_copy_selects_the_component_that_holds_it(self):
+        holders = []
+        for name, prefix, _folder in SCRIPT.components(self.ROOT):
+            pins = self.ROOT / prefix / "scripts" / "vendored.sha256"
+            if not pins.is_file():
+                continue
+            holders.append(name)
+            copies = [line.split(None, 1)[1] for line in pins.read_text().splitlines()]
+            self.assertTrue(copies, name)
+            for copy in copies:
+                self.assertEqual(self.selected(prefix + "/" + copy).get(name), "changed", copy)
+        self.assertEqual(holders, ["runner", "session", "relay", "decisions", "spec", "agents",
+                                   "consult", "observer", "harness", "respeak"])
+
+
+class BundleInputsTest(RealTables):
+    """Row mr3-build: each input of the session and relay bundles selects both checks, by this
+    repository's own tables. The runner package through depends.tsv (session and relay depend on
+    runner); scripts/build-plugins and bundles.tsv as root paths off the inert list."""
 
     def test_a_change_under_the_runner_package_selects_session_and_relay(self):
         got = self.selected("packages/agentik_runner/agentik_runner/launch.py")
