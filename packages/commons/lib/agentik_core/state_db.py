@@ -1596,6 +1596,8 @@ _SNAP_FINDING = {
 _SNAP_TOMBSTONE = {
     "id": ("int", False), "records_repo": ("name", False), "key": ("key", False),
     "status": (_CLOSED, False), "closed_at": ("text", True), "done_date": ("text", True)}
+# A version 2 tombstone of a retired `handoff-<n>` alone has one key more (`retired_mark`).
+_SNAP_RETIRED = dict(_SNAP_TOMBSTONE, where_ref=("text", False))
 _SNAP_OWED = {"done": ("bool", False), "text": ("text", False)}
 _SNAP_TOP = ("schema", "work_items", "findings", "closed_tombstones")
 # `agentik.snapshot/2` (W10, W13): schema 3's columns, a finding with no date, and
@@ -1744,7 +1746,14 @@ def _read_snapshot(data: bytes) -> dict:
             raise SnapshotInvalid("%s: not a list" % name)
         for i, row in enumerate(doc[name]):
             place = "%s[%d]" % (name, i)
-            _snap_object(place, row, columns)
+            if columns is _SNAP_TOMBSTONE and "product_id" in top and isinstance(
+                    row, dict) and "where_ref" in row:
+                _snap_object(place, row, _SNAP_RETIRED)
+                if not retired_mark(row["key"], row["status"], row["where_ref"]):
+                    raise SnapshotInvalid("%s.where_ref: not the row.md of another row's folder, "
+                                          "of a withdrawn handoff item" % place)
+            else:
+                _snap_object(place, row, columns)
             first = keys.setdefault((row["records_repo"], row[key]), place)
             if first != place:
                 raise SnapshotInvalid("%s: the same records name and key as %s" % (place, first))
@@ -1879,9 +1888,10 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                 new.append(dict(row, imported_at=iso(now)))
                 counts["work_items_added_closed"] += 1
             elif held["status"] == "open":
-                conn.execute("UPDATE work_items SET status = ?, closed_at = ?, done_date = ? "
-                             "WHERE id = ?", (row["status"], row["closed_at"], row["done_date"],
-                                              held["id"]))
+                conn.execute("UPDATE work_items SET status = ?, closed_at = ?, done_date = ?, "
+                             "where_ref = coalesce(?, where_ref) WHERE id = ?",
+                             (row["status"], row["closed_at"], row["done_date"],
+                              row.get("where_ref"), held["id"]))
                 written.add(row["records_repo"])
                 counts["work_items_closed"] += 1
             else:
@@ -2106,7 +2116,7 @@ EXACT_WHERE = re.compile(r"^(`?)history/rows/([^/`\s]+)/row\.md\1$")
 # W26: what is `history/rows/<key>` or its `row.md` once its marks are set aside (`_near_where`).
 NEAR_WHERE = re.compile(r"history/rows/[^/\s]+", re.I)
 NEAR_WHERE_FILE = re.compile(r"history/rows/[^/,;]+/row\.md", re.I)
-CELL_LINK = re.compile(r"\[([^\]]*)\](?:\(([^)]*)\)|\[[^\]]*\])")
+CELL_LINK = re.compile(r"\[([^\]]*)\](?:\s*\(([^)]*)\)|\[[^\]]*\])")
 DONE_LINE = re.compile(r"^(?:- )?(?:[0-9]+[a-z]?\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)[:,]\s+(.*)$")
 DONE_WORD = re.compile(r"(?:^|,\s+)(done|dropped|withdrawn)\b\s*")
 DONE_SHA = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})\s+([0-9a-f]{7,40})\b")
@@ -2119,7 +2129,6 @@ PARENT_REF = re.compile(r"\b(?:HANDOFF(?:\s+row)?|rows?)\s+(" + _REF_NUMBER
 REF_RANGE = re.compile(r"\s*(?:\bto\b|\bthrough\b|[-/\u2013\u2014])\s*(?!" + _A_DAY + r")[0-9]",
                        re.I)
 ROW_NUMBER = re.compile(r"[1-9][0-9]{0,17}")        # one that the store's 64 bits hold
-RETIRED = "now "        # the reason of a `handoff-<n>` whose number the file gave to a folder
 HandoffRow = namedtuple("HandoffRow", "line number cells folder")
 
 
@@ -2216,18 +2225,26 @@ def _order_table(text: str) -> tuple:
     return rows, left
 
 
+def _near_text(text: str) -> bool:
+    """W26 for one text: a whole cell, or a link's text or target."""
+    text = re.sub(r"\s+[\"'].*$", "", text)                    # a link's title
+    text = re.sub(r"\s*/\s*", "/", re.sub(r"[<>()\[\]]", "", text).strip())
+    text = re.sub(r"/(?:\.?/)+", "/", re.sub(r"^(?:\./+)+", "", text)).rstrip("/. ")
+    return bool(NEAR_WHERE.fullmatch(text)
+                or NEAR_WHERE_FILE.fullmatch(re.sub(r"\s+", "", text)))
+
+
 def _near_where(cell: str) -> bool:
     """W26: whether a `where` cell is a row's folder or its `row.md` once blanks, backticks, link
-    marks, `./`, a closing slash or dot and letter case are set aside."""
+    marks, `./`, a closing slash or dot and letter case are set aside. A cell of links alone, those
+    marks around them, is near where each link's text or target is; with words, or with a link
+    to another file, it is a reference."""
     cell = re.sub("[\u200b\ufeff]", "", cell.replace("`", "")).strip()
-    link = CELL_LINK.fullmatch(cell)
-    for text in (cell,) + (link.groups() if link else ()):
-        text = re.sub(r"\s+[\"'].*$", "", text or "")          # a link's title
-        text = re.sub(r"\s*/\s*", "/", re.sub(r"[<>()\[\]]", "", text).strip())
-        text = re.sub(r"/(?:\.?/)+", "/", re.sub(r"^(?:\./+)+", "", text)).rstrip("/. ")
-        if NEAR_WHERE.fullmatch(text) or NEAR_WHERE_FILE.fullmatch(re.sub(r"\s+", "", text)):
-            return True
-    return False
+    if _near_text(cell):
+        return True
+    links, rest = CELL_LINK.findall(cell), CELL_LINK.sub(" ", cell).strip()
+    return bool(links) and all(_near_text(a) or _near_text(b) for a, b in links) and (
+        not re.sub(r"[\s./<>()\[\]]", "", rest) or _near_text(rest))
 
 
 def _check_handoff(rows: list, folders: dict) -> None:
@@ -2311,9 +2328,21 @@ def _close_stored(conn, repo: str, closes: dict, read: set, now: float) -> None:
             _set_cells(conn, repo, key, want)
 
 
+def retired_mark(key: str, status: str, where_ref) -> dict:
+    """`{"where_ref": <it>}` for a `handoff-<n>` the import itself withdrew as its number went to
+    a folder (W25), else `{}`. The mark is that folder's `row.md` in `where_ref`, which no done
+    line writes and no loose row has: an exact `where` cell joins the row to its folder. It opens
+    again once the file gives the number back to a loose row; a tombstone carries it (W45)."""
+    folder = EXACT_WHERE.fullmatch(where_ref or "")
+    retired = (status == "withdrawn" and folder is not None and folder.group(2) != key
+               and re.fullmatch(r"handoff-[0-9]+", key) is not None)
+    return {"where_ref": where_ref} if retired else {}
+
+
 def _settle_numbers(conn, run_id: int, repo: str, rows: list, now: float) -> None:
     """W25: an open item that left the file keeps its number until another row takes it. A
-    `handoff-<n>` whose number is a folder's now is withdrawn; any other loses the number."""
+    `handoff-<n>` whose number is a folder's now is withdrawn, that folder's `row.md` its
+    `where_ref` (`retired_mark`); any other loses the number."""
     by_number = {r.number: r for r in rows}
     for key, number in conn.execute(
             "SELECT key, number FROM work_items WHERE records_repo = ? AND status = 'open' AND "
@@ -2323,7 +2352,8 @@ def _settle_numbers(conn, run_id: int, repo: str, rows: list, now: float) -> Non
             continue
         if r.folder and key == "handoff-%d" % number:
             _set_cells(conn, repo, key, {"status": "withdrawn", "closed_at": iso(now),
-                                         "close_reason": RETIRED + r.folder})
+                                         "close_reason": "now " + r.folder,
+                                         "where_ref": "history/rows/%s/row.md" % r.folder})
         else:
             _set_cells(conn, repo, key, {"number": None})
             _issue(conn, run_id, "handoff: an item that left the file, its number another row's",
@@ -2350,9 +2380,11 @@ def _import_order(conn, run_id: int, repo: str, root: str, folders: dict, closes
                 "target_repo": target, "depends_on": None, "statements": None,
                 "landed_sha": None, "close_reason": None}, closes.get(key))
             line = "|".join((str(r.number),) + r.cells).encode("utf-8")
-            conn.execute("UPDATE work_items SET status = 'open', closed_at = NULL, close_reason = "
-                         "NULL WHERE records_repo = ? AND key = ? AND status = 'withdrawn' AND "
-                         "substr(close_reason, 1, ?) = ?", (repo, key, len(RETIRED), RETIRED))
+            held = conn.execute("SELECT status, where_ref FROM work_items WHERE records_repo = ? "
+                                "AND key = ?", (repo, key)).fetchone()
+            if held and retired_mark(key, *held):
+                _set_cells(conn, repo, key, {"status": "open", "closed_at": None,
+                                             "close_reason": None})
             _put_item(conn, repo, rec, HANDOFF_FILE, _sha256(line), now, has_row_file=0)
         else:
             key, folder = r.folder, folders[r.folder][0]
