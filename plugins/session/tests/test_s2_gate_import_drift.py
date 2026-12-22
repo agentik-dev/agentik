@@ -737,20 +737,22 @@ def test_the_inbox_and_the_post_come_once_after_the_store(m_, monkeypatch, how, 
 
 
 @pytest.mark.parametrize("chain", [None, "a-chain"])
-def test_the_entry_leaves_before_the_store_write_but_a_chains_after_its_line(m_, monkeypatch, chain):
-    """A `gate status` read during a held store write shows a finished job as done, as before
-    R10; a chain's entry stays until its line is written, so `gate wait --chain` never answers
+def test_the_entry_leaves_after_the_store_write_and_a_chains_after_its_line(m_, monkeypatch, chain):
+    """Build 7, H3: until the store's row is written a runner that dies has told nobody, and the
+    entry beside its result is where the next one finds that. It then leaves before the line, as
+    before R10; a chain's stays until its line is written, so `gate wait --chain` never answers
     that the chain has neither."""
-    seen, real = [], gate._store_row
+    w = m_
+    seen, real, write = [], gate._store_row, gate.inbox_write
 
-    def row(root, fx, result):
-        seen.append([e["id"] for e in gate.entries(root)])
-        return real(root, fx, result)
-    monkeypatch.setattr(gate, "_store_row", row)
-    gid = queue(m_, chain)
-    work(m_)
-    assert seen == [[gid] if chain else []]
-    assert gate.entries(m_.root) == []
+    def note(what):
+        seen.append((what, [e["id"] for e in gate.entries(w.root)]))
+    monkeypatch.setattr(gate, "_store_row", lambda *a: (note("row"), real(*a))[1])
+    monkeypatch.setattr(gate, "inbox_write", lambda *a: (note("line"), write(*a))[1])
+    gid = queue(w, chain)
+    work(w)
+    assert seen == [("row", [gid]), ("line", [gid] if chain else [])]
+    assert gate.entries(w.root) == []
 
 
 # ---- build 3, R11: each place that prints a job's result line ---------------------------------
@@ -1300,3 +1302,201 @@ def test_a_chains_wait_reads_the_line_of_a_runner_that_died(m_, monkeypatch):
     assert len(slept) == 1
     (line,) = gate.inbox_take(w.root, "s1", chain="a-chain")
     assert gid in line and "exit 0" in line
+
+
+# ---- build 7, R24: a dead drop's job, and one closed without a start, lose no line ------------
+
+def dropped(w, monkeypatch, gid, at_the_store):
+    """`gate drop` of `gid`, `at_the_store()` run inside its store write."""
+    real = state_db.upsert_gate_result
+
+    def upsert(*a, **k):
+        m.undo()                                        # the runner's own write is the real one
+        at_the_store()
+        return real(*a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(state_db, "upsert_gate_result", upsert)
+        return gate.drop(w.root, gid, w.fx(), alive=lambda pid: False)
+
+
+def killed():
+    raise Killed
+
+
+def named(w, gid):
+    """The file of a dead runner that had `gid` in hand."""
+    gate._write_private(gate.gate_dir(w.root) / "runner.json", json.dumps(
+        {"pid": 999999, "since": w.t, "running": [{"id": gid, "pgid": None}]}))
+
+
+def once(w, told, db, gid, chain):
+    """One row, one line, one post, now and after two more runners; nothing of the job is left."""
+    for _ in range(3):
+        assert [x[:2] for x in told] == [("inbox", True), ("post", True)]
+        assert (box_of(w, chain), len(w.posts), [r[0] for r in rows(db)]) == ([gid], 1, [gid])
+        assert os.listdir(gate._queue(w.root)) in ([], ["queue.lock"])
+        work(w)
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+def test_a_drop_dead_in_its_store_write_loses_no_line(m_, monkeypatch, chain):
+    """H1: the next runner tells it at the dead drop's mark, which stands until it is told."""
+    w = m_
+    w.ntfy()
+    db = make_store(w)
+    gid = queue(w, chain)
+    with pytest.raises(Killed):
+        dropped(w, monkeypatch, gid, killed)
+    assert w.result(gid)["exit"] == 130 and (box_of(w, chain), w.posts, rows(db)) == ([], [], [])
+    told, marks, write = telling(w, monkeypatch, db, gid), [], gate.inbox_write
+    monkeypatch.setattr(gate, "inbox_write", lambda *a, **k: (
+        marks.append(gate.drop_path(w.root, gid).exists()), write(*a, **k))[1])
+    work(w)
+    assert marks == [True]
+    once(w, told, db, gid, chain)
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+@pytest.mark.parametrize("again", ["", "a runner", "a drop"])
+def test_a_drop_that_dies_after_a_recovery_loses_no_line(m_, monkeypatch, again, chain):
+    """H2: the recovery leaves the job to the live drop and takes its entry out, so once the drop
+    is dead its mark alone names the job: a runner that dies as it tells it, or a second drop
+    that waited on the first, leaves the mark."""
+    w = m_
+    w.ntfy()
+    db = make_store(w)
+    gid = queue(w, chain)
+    named(w, gid)
+    told = telling(w, monkeypatch, db, gid)
+
+    def recovered():
+        work(w)
+        assert told == [] and gate.entries(w.root) == []
+        raise Killed
+    with pytest.raises(Killed):
+        dropped(w, monkeypatch, gid, recovered)
+    if again == "a runner":
+        dies_at(monkeypatch, state_db, "upsert_gate_result", w)
+        (gate.gate_dir(w.root) / "runner.json").unlink()
+    elif again == "a drop":                             # it read no result before it waited
+        entry = gate._queue(w.root) / f"{gid}.json"
+        real, seen = gate._load, []
+
+        def load(path, *a, **k):
+            if path == gate.result_path(w.root, gid) and not seen:
+                seen.append(path)
+                return None
+            return real(path, *a, **k)
+        entry.write_text("{}")
+        with monkeypatch.context() as m:
+            m.setattr(gate, "_load", load)
+            assert gate.drop(w.root, gid, w.fx())[0] == 0 and seen
+        entry.unlink()
+    assert told == [] and gate.drop_path(w.root, gid).exists()
+    work(w)
+    once(w, told, db, gid, chain)
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+@pytest.mark.parametrize("how", ["cancel", "lock"])
+def test_a_job_closed_without_a_start_loses_no_line(m_, monkeypatch, tmp_path, how, chain):
+    """H3: no runner's file names a job that never started; its entry does, beside its result."""
+    w = m_
+    w.ntfy()
+    db = make_store(w)
+    lock = tmp_path / "held.lock"
+    lock.write_text("")
+    env = {**ENV, "CLAUDE_SESSION_CHAIN": chain} if chain else ENV
+    gid = gate.enqueue(w.root, str(w.repo), ["a", "x"], env, [str(lock)] if how == "lock" else [],
+                       1, "a label", "s1", w.t)["id"]
+    if how == "cancel":
+        gate.cancel(w.root, gid)
+    dies_at(monkeypatch, state_db, "upsert_gate_result", w)
+    assert w.result(gid)["exit"] == {"cancel": 130, "lock": 126}[how] and w.spawned == []
+    assert (box_of(w, chain), w.posts, rows(db)) == ([], [], [])
+    told = telling(w, monkeypatch, db, gid)
+    work(w)
+    once(w, told, db, gid, chain)
+    assert w.spawned == []
+
+
+@pytest.mark.parametrize("chain", [None, "a-chain"])
+@pytest.mark.parametrize("by", ["recover", "step"])
+def test_a_live_drop_tells_its_job_once_beside_a_runner(m_, monkeypatch, by, chain):
+    """H4: a runner that recovers, or looks for work, while the drop is at its store write."""
+    w = m_
+    w.ntfy()
+    db = make_store(w)
+    gid = queue(w, chain)
+    told = telling(w, monkeypatch, db, gid)
+
+    def beside():
+        if by == "recover":
+            named(w, gid)
+            work(w)
+        else:
+            assert not gate._step(w.root, w.fx(), {}, gate._Set(w.t))
+            assert [e["id"] for e in gate.entries(w.root)] == [gid]
+        assert told == []
+    assert dropped(w, monkeypatch, gid, beside)[0] == 0
+    once(w, told, db, gid, chain)
+
+
+def test_ten_jobs_have_one_row_one_line_and_one_post_each(m_, monkeypatch):
+    w = m_
+    w.ntfy()
+    db = make_store(w)
+    gids = [add(w, f"r{n}") for n in range(10)]
+    gate.cancel(w.root, gids[3])
+    assert gate.drop(w.root, gids[7], w.fx())[0] == 0
+    for _ in range(3):
+        work(w)
+        assert box_of(w, None) == sorted(r[0] for r in rows(db)) == sorted(gids)
+        assert len(w.posts) == 10 and len(w.spawned) == 8
+        assert gate.entries(w.root) == []
+
+
+def amend(w, gid, **more):
+    p = gate._queue(w.root) / f"{gid}.json"
+    p.write_text(json.dumps({**json.loads(p.read_text()), **more}))
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_a_finished_jobs_entry_holds_nothing(m_, monkeypatch, tmp_path, started):
+    """H5: the entry stands for as long as the store's write takes, and every read is as if it
+    had left at its result: its lock, its repository where it never started, its place."""
+    w = m_
+    lock = str(tmp_path / "a.lock")
+    gid, same, other = add(w), add(w), add(w, "other")
+    amend(w, gid, locks=[lock])
+    amend(w, other, locks=[lock])
+    if not started:
+        gate.cancel(w.root, gid)
+    with in_the_store_write(w, monkeypatch):
+        assert [e["id"] for e in gate.entries(w.root)] == [gid, same, other]
+        st = gate.status(w.root, w.now())
+        assert lists(st, gid) == ["done"]
+        assert [(x["id"], x["position"]) for x in st["queued"]] == [(same, 1), (other, 2)]
+        assert queued(st, same)["wait"] == ("key repo" if started else None)
+        assert "lock" not in (queued(st, other)["wait"] or "")
+        assert [gate.position(w.root, x) for x in (gid, same, other)] == [0, 1, 2]
+        assert gate.busy_slot(w.root, gate.entry_key({"repo": str(w.repo)}), False,
+                              w.now())["ahead"] == [same]
+        assert gate.chain_status_lines(w.root, "a-chain", w.now()) \
+            == ["gate: no job of chain a-chain is open"]
+        out = run("gate", "status")[1]
+        assert len([x for x in out.splitlines() if gid in x]) == 1 and lock not in out
+
+
+def test_a_finished_reclaim_and_a_finished_job_hold_no_other_verb(m_, monkeypatch):
+    """H5: `machine reclaim --queue` queues one, and `deliver` is not held by the ended job."""
+    w = m_
+    gid = add(w)
+    amend(w, gid, reclaim=True)
+    monkeypatch.setattr(deliver, "_processes", lambda env: ("", None))
+    held = [deliver.hold(str(w.repo), w.root, dict(os.environ))]
+    assert gid in held[0] and gate.reclaim_open(w.root)["id"] == gid
+    with in_the_store_write(w, monkeypatch):
+        assert [e["id"] for e in gate.entries(w.root)] == [gid]
+        assert gate.reclaim_open(w.root) is None
+        assert deliver.hold(str(w.repo), w.root, dict(os.environ)) is None
