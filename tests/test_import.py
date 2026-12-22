@@ -1,5 +1,6 @@
 """Tests of scripts/import and scripts/check-affected against tiny repos in a temporary folder."""
 
+import atexit
 import os
 import shutil
 import socket
@@ -72,31 +73,85 @@ def commit(path, files, message):
     return git(path, "rev-parse", "HEAD")
 
 
+def run_script(script, *args, cwd):
+    return subprocess.run([PY, str(script), *args], cwd=str(cwd), env=ENV,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+_TEMPLATES = {}   # the classes whose plant() built it: (its folder, plant's facts, its fault)
+
+
+def template(cls):
+    """(folder, facts) of cls's repositories, built by cls.plant once a process in a folder of
+    their own, which goes when the process ends. A build that failed is not kept and not tried
+    again: each test that needs it is an error with the first fault."""
+    key = tuple(c for c in cls.__mro__ if "plant" in vars(c))
+    if key not in _TEMPLATES:
+        folder = Path(tempfile.mkdtemp(prefix="agentik-template-")).resolve()
+        atexit.register(shutil.rmtree, str(folder), True)
+        try:
+            _TEMPLATES[key] = (folder, cls.plant(folder), None)
+        except Exception as fault:
+            shutil.rmtree(str(folder), True)
+            _TEMPLATES[key] = (None, None, "%s: %s" % (type(fault).__name__, fault))
+    folder, facts, fault = _TEMPLATES[key]
+    if fault is not None:
+        raise RuntimeError("the repositories of %s were not built: %s" % (key[0].__name__, fault))
+    return folder, facts
+
+
+def copy_template(folder, into):
+    """A whole copy of the template in the folder `into`, as if it had been built there."""
+    shutil.copytree(str(folder), str(into), symlinks=True, dirs_exist_ok=True)
+    for marker in into.glob("*/.git"):
+        git(marker.parent, "update-index", "-q", "--refresh")   # the copy's files are new inodes
+        fetched = marker / "FETCH_HEAD"   # the one file where git writes a source's full path
+        if fetched.exists():
+            fetched.write_text(fetched.read_text().replace(str(folder), str(into)))
+
+
 class Base(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.tmp = Path(self._tmp.name).resolve()
-        self.one = make_repo(self.tmp / "src-one", {
+    """Two source repositories and an empty monorepo that names them. plant() builds a class's
+    repositories, once a process; each test works on its own copy of them, under self.tmp."""
+
+    @classmethod
+    def plant(cls, tmp):
+        """Builds the class's repositories in tmp. What it returns becomes each test's
+        attributes: strings a copy shares (a commit's id), never a path, which setUp makes."""
+        make_repo(tmp / "src-one", {
             "a.txt": "one\n",
             "Makefile": "check:\n\t@echo one-check\n",
         })
-        self.two = make_repo(self.tmp / "src-two", {
+        make_repo(tmp / "src-two", {
             "b.txt": "two\n",
             "Makefile": "check:\n\t@exit 3\n",
         })
-        self.mono = make_repo(self.tmp / "mono", {
+        make_repo(tmp / "mono", {
             "README.md": "mono\n",
             "components.tsv": "# name\tprefix\tsource\none\tplugins/one\tsrc-one\n"
                               "two\tpackages/two\tsrc-two\n",
             "depends.tsv": "# name\tdepends on\none\ntwo\n",
         })
+        return {}
 
-    def tearDown(self):
-        self._tmp.cleanup()
+    @staticmethod
+    def plant_import(tmp):
+        """scripts/import, run in a template's mono: a build that needs it stops where it fails."""
+        out = run_script(IMPORT, "--sources", str(tmp), cwd=tmp / "mono")
+        if out.returncode != 0:
+            raise RuntimeError("scripts/import, exit %d: %s" % (out.returncode, out.stderr))
+
+    def setUp(self):
+        folder, facts = template(type(self))
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        copy_template(folder, self.tmp)
+        self.one, self.two, self.mono = (self.tmp / n for n in ("src-one", "src-two", "mono"))
+        vars(self).update(facts)
 
     def run_script(self, script, *args, cwd=None):
-        return subprocess.run([PY, str(script), *args], cwd=str(cwd or self.mono), env=ENV,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return run_script(script, *args, cwd=cwd or self.mono)
 
     def imp(self, *args):
         return self.run_script(IMPORT, "--sources", str(self.tmp), *args)

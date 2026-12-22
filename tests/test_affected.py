@@ -7,7 +7,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
-from test_import import AFFECTED, IMPORT, Base, commit, git, make_repo
+from test_import import AFFECTED, Base, commit, git, make_repo
 
 
 def _load(path):
@@ -26,21 +26,22 @@ PREFIX = {"a": "packages/a", "b": "plugins/b", "c": "plugins/c", "d": "plugins/d
 class Graph(Base):
     """Four components: c depends on b, b on a; d on nothing. Imported, then a branch `work`."""
 
-    def setUp(self):
-        super().setUp()
+    @classmethod
+    def plant(cls, tmp):
+        facts = super().plant(tmp)
         for n in NAMES:
-            make_repo(self.tmp / ("src-" + n), {
+            make_repo(tmp / ("src-" + n), {
                 "x.txt": n + "\n",
                 "Makefile": "check:\n\t@echo %s-check\n" % n,
             })
-        commit(self.mono, {
+        commit(tmp / "mono", {
             "components.tsv": "# name\tprefix\tsource\n"
                               + "".join("%s\t%s\tsrc-%s\n" % (n, PREFIX[n], n) for n in NAMES),
             "depends.tsv": "# name\tdepends on\na\nb\ta\nc\tb\nd\n",
         }, "four components")
-        out = self.run_script(IMPORT, "--sources", str(self.tmp))
-        self.assertEqual(out.returncode, 0, out.stderr)
-        git(self.mono, "checkout", "-q", "-b", "work")
+        cls.plant_import(tmp)
+        git(tmp / "mono", "checkout", "-q", "-b", "work")
+        return facts
 
     def edit(self, *names):
         commit(self.mono, {PREFIX[n] + "/x.txt": n + " edited\n" for n in names},

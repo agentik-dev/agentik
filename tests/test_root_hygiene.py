@@ -21,17 +21,20 @@ SIB = "frobnitz"   # a made-up private term of the sibling group
 
 
 class RootHygieneBase(Base):
+    @classmethod
+    def plant(cls, tmp):
+        facts = super().plant(tmp)
+        (tmp / "private.tsv").write_text("person\t%s\nsibling\t%s\n" % (TERM, SIB))
+        # an imported commit with a hit: scanned in its source, never again here
+        leak = commit(tmp / "src-one", {"leak.txt": "ask %s\n" % TERM}, "a source's own hit")
+        # a source that declares its records out: its root allow file comes in by the merge
+        commit(tmp / "src-two", {".hygiene-allow": "records: out\n"}, "two declares")
+        cls.plant_import(tmp)
+        return dict(facts, leak=leak, base=git(tmp / "mono", "rev-parse", "HEAD"))
+
     def setUp(self):
         super().setUp()
-        private = self.tmp / "private.tsv"
-        private.write_text("person\t%s\nsibling\t%s\n" % (TERM, SIB))
-        self.env = dict(ENV, AGENTIK_HYGIENE_PRIVATE=str(private))
-        # an imported commit with a hit: scanned in its source, never again here
-        self.leak = commit(self.one, {"leak.txt": "ask %s\n" % TERM}, "a source's own hit")
-        # a source that declares its records out: its root allow file comes in by the merge
-        commit(self.two, {".hygiene-allow": "records: out\n"}, "two declares")
-        self.assertEqual(self.imp().returncode, 0)
-        self.base = self.head()
+        self.env = dict(ENV, AGENTIK_HYGIENE_PRIVATE=str(self.tmp / "private.tsv"))
 
     def head(self):
         return git(self.mono, "rev-parse", "HEAD")
