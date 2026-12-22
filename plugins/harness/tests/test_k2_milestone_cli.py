@@ -165,6 +165,16 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         self.assertEqual(json.loads(out2)["milestone"], "4")
 
     def test_r5_milestone_distill_says_a_standing_snapshot_was_replaced_unread(self):
+        from agentik_core import state_db
+
+        conn = state_db.open(str(self.db_path))
+        try:        # the store knows the repository as a product's
+            state_db.park_finding(
+                conn, records_repo="demo-records",
+                identity=state_db.repo_identity(str(self.repo)), ext_id="F10", level="S3",
+                finding="Keep outputs atomic", now=1765620000.0)
+        finally:
+            conn.close()
         argv = ["milestone", "distill", "4", "--repo", str(self.repo), "--db", str(self.db_path)]
         snap = self.repo / "state" / "snapshot-open.json"
         snap.parent.mkdir()

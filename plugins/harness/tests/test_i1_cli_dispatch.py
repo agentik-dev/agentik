@@ -232,10 +232,11 @@ class TestI1HarnessCliDispatch(unittest.TestCase):
             rc, doc, err = run("work", "list", "--db", two)
             self.assertEqual([r["row"] for r in doc["rows"]], ["r1"])
 
-            # The flag reaches the verb: under another name the snapshot's own name is held.
+            # The flag reaches the verb: a product's snapshot is restored under no other name.
             rc, doc, err = run("state", "import", str(hq), "--records-repo=-other", "--db", three)
-            self.assertEqual(rc, 0, err)
-            self.assertEqual(doc["names_held"], ["demo-hq"])
+            self.assertEqual(rc, 2, err)
+            self.assertEqual(doc["error"]["code"], "product_mismatch")
+            self.assertIn("-other", doc["error"]["message"])
 
     def test_state_help_names_both_verbs(self):
         with tempfile.TemporaryDirectory() as tmp_s:
