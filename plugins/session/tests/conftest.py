@@ -11,6 +11,11 @@ pytest process, the collection child included, leaves a temp root behind.
 The suite is run from inside sittings, so what a sitting exports never reaches a test
 (round 2 F2): `INHERITED` is cleared at import and again for every test. A test that
 needs a role, a configuration, a helper mark, a depth or a turn cap sets its own.
+
+The commands tests start keep their bytecode in one folder for the whole pytest process
+(CACHE), so only the first start compiles the package; `forget_made_code` drops, before each
+test, what an earlier test's own code compiled to. A test that means a cold start, or asks
+where the cache goes, names an `XDG_CACHE_HOME` of its own.
 """
 import atexit
 import os
@@ -40,6 +45,12 @@ _ENV = pytest.MonkeyPatch()
 _ENV.setenv("PYTHONPATH", _LIB + os.pathsep + _VENDOR)
 _ENV.setenv("HOME", str(_SENTINEL))
 _ENV.setenv("XDG_STATE_HOME", str(_SENTINEL / ".local" / "state"))
+# The launcher's bytecode cache is `$XDG_CACHE_HOME/agentik/pycache`, else under HOME, which is
+# new for each test. This one folder serves the process, a worker its own, and an exported
+# XDG_CACHE_HOME, the live cache, is never used. Removed at exit, as the sentinel is.
+CACHE = Path(os.path.realpath(tempfile.mkdtemp(prefix="agentik-session-cache-")))
+atexit.register(shutil.rmtree, CACHE, ignore_errors=True)
+_ENV.setenv("XDG_CACHE_HOME", str(CACHE))
 # The configured model (ANTHROPIC_MODEL); the role the README's start steps export
 # (CLAUDE_SESSION_PROFILE) and the configuration `agentik session start` sets
 # (CLAUDE_SESSION_CONFIG); the helper mark, the depth and the turn cap a sitting's
@@ -99,11 +110,29 @@ def sentinel_state_root():
         _ENV.undo()
 
 
+_TEMP = {tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir())}
+
+
+def forget_made_code(*roots) -> None:
+    """Leave in CACHE only what the plugin under test and Python's own library compiled to.
+    Python takes a cached file by its source's path, size and whole second, so code a test
+    wrote could otherwise run for a later test's at the same path. All such code is under the
+    temporary folder or `roots`; the cache repeats a source's whole path below its prefix."""
+    prefix = CACHE / "agentik" / "pycache"
+    for at in _TEMP.union(*({str(r), os.path.realpath(r)} for r in roots)):
+        shutil.rmtree(prefix / at.lstrip("/"), ignore_errors=True)
+    for folder, ours in ((CACHE, "agentik"), (CACHE / "agentik", "pycache")):
+        for p in (folder.iterdir() if folder.is_dir() else ()):
+            if p.name != ours:
+                shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+
+
 @pytest.fixture(autouse=True)
 def temp_state_roots(tmp_path_factory, monkeypatch):
     """Per test: `HOME` and `XDG_STATE_HOME` at fresh temp roots, `config.STATE_DIR` on
     the same root. A test that needs a narrower root still sets its own."""
     from claude_session import config
+    forget_made_code(tmp_path_factory.getbasetemp())
     home = tmp_path_factory.mktemp("home")
     xdg = home / ".local" / "state"
     monkeypatch.setenv("HOME", str(home))

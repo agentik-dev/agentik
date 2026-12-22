@@ -43,7 +43,8 @@ def _run_made(top, python=sys.executable):
 
 def _make(top, word, when=WHEN):
     top.mkdir(exist_ok=True)
-    (top / "main.py").write_text("import made\nprint(made.WORD)\n")
+    (top / "main.py").write_text("import os, sys\nsys.path.insert(0, os.path.dirname("
+                                "os.path.abspath(__file__)))\nimport made\nprint(made.WORD)\n")
     (top / "made.py").write_text("WORD = %r\n" % word)
     os.utime(top / "made.py", (when, when))
 
@@ -99,7 +100,9 @@ def test_the_live_cache_is_neither_read_nor_written(tmp_path, named, ends):
     cache = live / ".cache" if named == "home" else tmp_path / "live-cache"
     live.mkdir()
     env = {k: v for k, v in os.environ.items() if k != "XDG_CACHE_HOME"}
-    env.update(HOME=str(live), AGENTIK_PYTHON=sys.executable)
+    # Apple's Python, as pytest itself, compiles into HOME's Library; the launcher's `-I` has a
+    # command compile all the same.
+    env.update(HOME=str(live), AGENTIK_PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE="1")
     if named == "xdg":
         env["XDG_CACHE_HOME"] = str(cache)
     assert _started(env).returncode == 0
@@ -110,7 +113,8 @@ def test_the_live_cache_is_neither_read_nor_written(tmp_path, named, ends):
         p.write_bytes(importlib.util.MAGIC_NUMBER + (1).to_bytes(4, "little") + bytes(8) + stop)
     assert "the live cache was read" in _started(env).stderr            # the control
     before = conftest._tree(live), conftest._tree(cache)
-    over = {k: env[k] for k in ("HOME", "AGENTIK_PYTHON", "XDG_CACHE_HOME") if k in env}
+    over = {k: env[k] for k in ("HOME", "AGENTIK_PYTHON", "PYTHONDONTWRITEBYTECODE",
+                             "XDG_CACHE_HOME") if k in env}
     if named == "home":
         over["XDG_CACHE_HOME"] = ""                                     # as unset, to the launcher
     p, tmp = _child(tmp_path, CHILD_STARTS, CHILD=ends, **over)

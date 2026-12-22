@@ -24,7 +24,8 @@ OLDER = "2.0.0-alpha.1"
 
 
 def _verb(plugin, home, *args):
-    return subprocess.run([str(plugin / "bin" / NAME), "install-cli", *args], env=_bare(home),
+    return subprocess.run([str(plugin / "bin" / NAME), "install-cli", *args],
+                          env=_bare(home, XDG_CACHE_HOME=os.environ["XDG_CACHE_HOME"]),
                           capture_output=True, text=True, timeout=60, cwd=home)
 
 
