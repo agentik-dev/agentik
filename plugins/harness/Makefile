@@ -7,7 +7,7 @@ FLOOR ?= /usr/bin/python3
 PREFIX ?= $(HOME)/.local
 DOCLINT_SHA = 26eaf2c84aadb822f8d63a0257b063afcc0ba6d9bbcf1d2d856abe4c6388341f
 
-.PHONY: check check-unlocked test acceptance trace lint doclint hygiene plugin-version-check descriptions decisions doctor install readme
+.PHONY: check check-unlocked test test-suites test-green test-report test-dev test-floor acceptance trace lint doclint hygiene plugin-version-check descriptions decisions doctor install readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 600 --load 4 -- $(MAKE) check-unlocked
@@ -18,9 +18,53 @@ check-unlocked: test acceptance lint doclint hygiene plugin-version-check descri
 	  echo "em-dash: found forbidden em-dash in tracked prose/code"; exit 2; \
 	fi
 
+# The suite under the dev interpreter and under the floor, side by side: two jobs of a make of
+# their own, which goes on where one is red. No shell holds them, so a signal to the group reaches
+# each suite and what its tests started, and a TERM to make alone is handed down to both. Each
+# command line is printed above its own run's output, and the floor's output, held in FLOOR_LOG, is
+# printed whole after the other's.
+# The verdict is the exit of the make that ran the suites, and nothing else. The DONE files, which
+# start out red and which a green suite makes green, only tell the one stderr line of a red run
+# which side to name. They and the log are files of the tree, as the acceptance report is: a second
+# `make test` in it at the same time can garble the log and that name, never the verdict.
+UNITTEST = -m unittest discover -s tests -t .
+FLOOR_LOG = dist/test-floor.log
+DEV_DONE = dist/test-dev.done
+FLOOR_DONE = dist/test-floor.done
+# Its own flags and two jobs, whatever the make above was given: MAKEFLAGS is emptied, since a job
+# server from above would turn the two jobs off with a warning. The recipe calls this by its name,
+# so `make -n` prints the line and runs no suite.
+OWN_MAKE = env MAKEFLAGS= $(MAKE) --no-print-directory -k PY='$(PY)' FLOOR='$(FLOOR)' UNITTEST='$(UNITTEST)'
+# Set by test-green, in the one make that then runs test-report.
+SUITES_GREEN =
+# A suite sees none of that make's flags and variables.
+SUITE_ENV = env -u MAKEFLAGS -u MFLAGS -u FLOOR -u UNITTEST PYTHONPATH=plugin/lib
 test:
-	PYTHONPATH=plugin/lib $(PY) -m unittest discover -s tests -t .
-	PYTHONPATH=plugin/lib $(FLOOR) -m unittest discover -s tests -t .
+	@mkdir -p dist && echo red > $(DEV_DONE) && echo red > $(FLOOR_DONE) && \
+	echo "PYTHONPATH=plugin/lib $(FLOOR) $(UNITTEST)" > $(FLOOR_LOG)
+	@echo "test: the floor's output is in $(FLOOR_LOG) until both runs end"
+	@echo "PYTHONPATH=plugin/lib $(PY) $(UNITTEST)"
+	@exec $(OWN_MAKE) test-green test-report
+
+# The two steps of `test`, which alone calls them, in a make whose -k goes on to the report where
+# the suites were red and then ends red itself: their exit is kept with no shell to hold them.
+test-suites:
+	@exec $(OWN_MAKE) -j2 test-dev test-floor
+test-green: test-suites
+	@:$(eval SUITES_GREEN = yes)
+test-report:
+	@cat $(FLOOR_LOG); [ -z "$(SUITES_GREEN)" ] || exit 0; red=; \
+	[ "$$(cat $(DEV_DONE))" = green ] || red=" $(PY)"; \
+	[ "$$(cat $(FLOOR_DONE))" = green ] || red="$$red$${red:+;} the floor, $(FLOOR)"; \
+	echo "test: red:$${red:- a suite of this run, and another run wrote in this tree meanwhile}" >&2
+
+# The two jobs of `test-suites`.
+test-dev:
+	@exec $(SUITE_ENV) $(PY) $(UNITTEST)
+	@echo green > $(DEV_DONE)
+test-floor:
+	@exec $(SUITE_ENV) $(FLOOR) $(UNITTEST) >> $(FLOOR_LOG) 2>&1
+	@echo green > $(FLOOR_DONE)
 
 # The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
 # scripts/gherkin-run under the dev interpreter and again under the floor, as test runs the suite;
