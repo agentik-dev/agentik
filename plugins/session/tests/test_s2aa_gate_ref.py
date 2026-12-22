@@ -10,7 +10,9 @@ once the runner has swept; and no scan and nothing sent to the remote reads it. 
 Every repository, remote, queue, home and cache is made up, under the test's temp folder, as in
 `test_s2aa_check_job.py`."""
 import os
+import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -20,7 +22,8 @@ from agentik_runner import checkout
 from claude_session import gate, land
 from test_nw5_check_proof import git, run
 from test_s2aa_check_job import (  # noqa: F401  (box, on: the fixtures)
-    FORM_KEYS, OFF, ON, box, on, one_word, words)
+    BAD, FORM_KEYS, GOOD, OFF, ON, box, entry_at, on, one_word, other_owner,
+    words)
 from test_s2aa_landing_checkout import (  # noqa: F401  (lands: the fixture)
     KILL, lands, newest, second, step_hook, steps, wall)
 from test_s2aa_runner_publish import fx
@@ -237,6 +240,123 @@ def test_what_a_kill_left_behind_a_folder_that_cannot_be_entered_is_said(lands, 
     logs = []
     gate.serve(lands.root, fx(logs))
     assert (logs, held(lands), lands.folders()) == ([], "", [])
+
+
+# ---- the read of the key at a start whose look at the cache is refused (block 1 of review 12) -----
+
+@pytest.fixture
+def slow(box, monkeypatch):  # noqa: F811
+    """`slow()` puts a git that never answers first on PATH and gives the test that it did not
+    have to: after 12 s every such git ends, so that a read with no limit is a red and no hang."""
+    end, over, late = box.tmp / "end", threading.Event(), []
+
+    def release():
+        if not over.wait(12):
+            late.append(1)
+        end.touch()
+
+    def put():
+        fake = box.tmp / "slow"
+        fake.mkdir()
+        (fake / "git").write_text("#!/bin/sh\nwhile [ ! -e '%s' ]; do sleep 0.1; done\nexit 1\n"
+                                  % end)
+        (fake / "git").chmod(0o755)
+        monkeypatch.setenv("PATH", "%s:%s" % (fake, os.environ["PATH"]))
+        monkeypatch.setattr(gate, "GIT_WAIT", 0.5)
+        thread.start()
+        return late
+    thread = threading.Thread(target=release, daemon=True)
+    yield put
+    over.set()
+    if thread.ident:
+        thread.join()
+
+
+def other(box, name):
+    """One more repository, of one commit, its key off."""
+    top = box.tmp / name
+    top.mkdir()
+    git(top, "init", "-q", "-b", "main")
+    git(top, "commit", "-q", "--allow-empty", "-m", "x")
+    return str(top)
+
+
+def waits(box, *repos):
+    """A job of any command in each of `repos`, in that order."""
+    return [gate.enqueue(box.root, repo, ["true"], dict(os.environ), [], 600, "", None,
+                         time.time())["id"] for repo in repos]
+
+
+def test_the_limit_of_that_read_is_ten_seconds_at_most():
+    assert 0 < gate.GIT_WAIT <= 10
+
+
+@pytest.mark.parametrize("cache", ["unreadable"], indirect=True)
+@pytest.mark.parametrize("key", [ON, OFF], ids=["on", "off"])
+def test_a_git_that_never_answers_ends_no_start(box, cache, slow, key):  # noqa: F811
+    box.key(key)
+    [gid] = waits(box, os.path.realpath(box.tree))
+    late, logs = slow(), []
+    gate.serve(box.root, fx(logs))
+    assert (late, logs, box.result(gid)["exit"]) == ([], [], 0)
+
+
+def test_the_limit_is_one_for_all_the_queued_repositories(box, slow):  # noqa: F811
+    waits(box, *(other(box, "r%d" % n) for n in range(4)))
+    late, begin = slow(), time.monotonic()
+    assert gate._makes_checkouts(box.root) is False
+    assert late == [] and time.monotonic() - begin < 3 * gate.GIT_WAIT
+    queued(box, words(box))                     # its command says it, whatever git does
+    assert gate._makes_checkouts(box.root) is True and late == []
+
+
+def test_that_read_is_two_git_processes_a_repository_at_most(box, monkeypatch):  # noqa: F811
+    box.key(OFF)
+    fake, count = box.tmp / "counted", box.tmp / "count"
+    fake.mkdir()
+    (fake / "git").write_text("#!/bin/sh\necho x >> '%s'\nexec '%s' \"$@\"\n"
+                              % (count, shutil.which("git")))
+    (fake / "git").chmod(0o755)
+    repos = [os.path.realpath(box.tree), other(box, "r1"), other(box, "r2")]
+    with monkeypatch.context() as m:
+        m.setenv("PATH", "%s:%s" % (fake, os.environ["PATH"]))
+        for n, repo in enumerate(repos, 1):
+            waits(box, repo, repo)
+            count.write_text("")
+            assert gate._makes_checkouts(box.root) is False
+            assert 0 < len(count.read_text().split()) <= 2 * n
+
+
+@pytest.mark.parametrize("cache", ["absent", "a link", "a file"], indirect=True)
+def test_the_key_is_not_read_where_the_look_is_not_refused(on, cache, monkeypatch):  # noqa: F811
+    asked = []
+    monkeypatch.setattr(gate, "_makes_checkouts", asked.append)
+    assert [x[:2] for x in starts(on, ["true"])] == [(0, [])] * 2 and asked == []
+
+
+def test_that_read_says_what_the_jobs_own_read_says(box):  # noqa: F811
+    """`land.commit_form` at main, a refusal being not on; and a repository with no main."""
+    waits(box, os.path.realpath(box.tree))
+    cases = {name: (("100644", data), want) for name, (data, want) in GOOD.items()}
+    cases.update((name, (what, False)) for name, what in BAD.items())
+    cases.update({"no entry": (None, False), "executable": (("100755", ON.encode()), True)})
+    for name, (what, want) in cases.items():
+        git(box.path, "update-ref", "refs/heads/main", entry_at(box, what))
+        assert gate._makes_checkouts(box.root) is want, name
+    git(box.path, "update-ref", "refs/heads/main", entry_at(box, ("100644", ON.encode())))
+    git(box.path, "update-ref", "refs/heads/main-x", "refs/heads/main")
+    assert gate._makes_checkouts(box.root) is True
+    git(box.path, "update-ref", "-d", "refs/heads/main")
+    assert gate._makes_checkouts(box.root) is False
+
+
+def test_that_read_takes_the_users_safe_directories(on, monkeypatch):  # noqa: F811
+    """Another user's repository is read where the user allows it, as `land.main_commit` reads it."""
+    waits(on, os.path.realpath(on.tree))
+    other_owner(on, monkeypatch)
+    assert gate._makes_checkouts(on.root) is False
+    other_owner(on, monkeypatch, os.path.realpath(on.tree))
+    assert gate._makes_checkouts(on.root) is True
 
 
 # ---- who reads it -------------------------------------------------------------------------------

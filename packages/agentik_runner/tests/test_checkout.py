@@ -2039,6 +2039,49 @@ class HeldTest(OutsideBase):
         shutil.rmtree(self.cache)
         self.assertEqual(checkout.sweep(self.root, set, self.lines.append, never), [])
 
+    def swept(self, changed):
+        """The sweep where checkouts are made, `changed` run once, after the first look at the
+        root: (the names it took, its lines)."""
+        real, todo = os.lstat, [changed]
+
+        def lstat(path, *args, **kw):
+            try:
+                return real(path, *args, **kw)
+            finally:
+                if path == self.root and todo:
+                    todo.pop()()
+        self.lines.clear()
+        with mock.patch.object(os, "lstat", lstat):
+            got = checkout.sweep(self.root, set, self.lines.append, lambda: True)
+        self.assertEqual(todo, [])
+        return got, self.lines
+
+    def test_a_folder_shut_after_the_first_look_is_one_line_where_a_record_is(self):
+        """Block 3 of review 12: the root is gone, and the look at its records is refused."""
+        self.make()
+        shutil.rmtree(self.root)
+        checkouts = os.path.dirname(self.root)
+        try:
+            got, lines = self.swept(lambda: os.chmod(checkouts, 0))
+        finally:
+            os.chmod(checkouts, 0o700)
+        self.assertEqual((got, len(lines)), ([], 1), lines)
+        self.assertIn("not swept", lines[0])
+        self.assertIn("Permission denied", lines[0])
+        self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
+        self.assertEqual(self.swept(lambda: None), ([], []))
+        self.assertEqual(self.refs(), "")
+
+    def test_a_folder_opened_after_the_first_look_is_silent_where_nothing_is(self):
+        """Block 3 of review 12: a look that was refused says nothing of what is there."""
+        checkouts = os.path.dirname(self.root)
+        os.makedirs(checkouts)
+        os.chmod(checkouts, 0)
+        try:
+            self.assertEqual(self.swept(lambda: os.chmod(checkouts, 0o700)), ([], []))
+        finally:
+            os.chmod(checkouts, 0o700)
+
     def test_gc_in_the_source_after_the_branch_went(self):
         made = self.make()
         self.git(self.repo, "branch", "-D", "work")
