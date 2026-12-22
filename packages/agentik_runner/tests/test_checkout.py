@@ -2059,6 +2059,14 @@ class HeldTest(OutsideBase):
         self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
         self.assertEqual(len(self.lines), 1, self.lines)
 
+    def test_a_sweep_that_finds_no_git_is_one_line_and_the_next_takes_the_ref(self):
+        self.make()
+        with mock.patch.dict(os.environ, PATH=self.home):
+            self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID])
+        self.assertEqual(len(self.lines), 1, self.lines)
+        self.assertNotEqual(self.refs(), "")
+        self.swept_clean()
+
     def test_a_name_used_again_after_its_ref_stayed_is_made(self):
         made = self.make()
         lock = self.locked("refs", "agentik", "gate", GID + ".lock")
