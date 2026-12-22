@@ -360,6 +360,8 @@ _V3_ITEM = ("number INTEGER", "position INTEGER", "parent_number INTEGER", "targ
             "handoff_repo TEXT")
 _V3 = tuple("ALTER TABLE work_items ADD COLUMN " + c for c in _V3_ITEM) + (
     "CREATE INDEX work_items_number ON work_items(records_repo, number)",
+    "CREATE INDEX gate_jobs_repo ON gate_jobs(repo_path)",
+    "CREATE INDEX gate_jobs_label ON gate_jobs(label)",
     _V1[3].replace("CREATE TABLE findings (", "CREATE TABLE findings_v3 (").replace(
         "parked_at     TEXT NOT NULL", "parked_at     TEXT"),
     "INSERT INTO findings_v3 SELECT * FROM findings",

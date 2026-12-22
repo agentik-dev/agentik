@@ -1,8 +1,9 @@
 """agentik_core.work_cli: `agentik work` (R1), `agentik findings` (R2), and `agentik state` (R3).
 
 Opens `state_db` with 1500 ms busy timeout (0 hook opens), refuses dirty historical paths
-(exit 2) before `import_hq`, emits 22-key `agentik.rows/1` JSON joined live with worktree
-dirty counts and latest `gate_jobs` status, enforces finding severity rules (S1/S2 reproducer,
+(exit 2) before `import_hq`, emits `agentik.rows/1` JSON (`list` and `show` the stored rows joined
+live with worktree dirt and the newest `gate_jobs` row, `status` the stage `stage.py` derives),
+answers a missing or unreadable store as unavailable and never as an empty list, enforces finding severity rules (S1/S2 reproducer,
 control-char refusal exit 2, 20% S3 milestone cap with floor 1 when planned > 0), and writes
 deterministic `state/snapshot-open.json` (`agentik.snapshot/2`), one product's records with its
 90-day closure tombstones, which `agentik state import` restores into the store. `agentik state
@@ -20,7 +21,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -31,11 +31,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from agentik_term import term
 
-from . import repo_config, search_cli, state_db
+from . import repo_config, search_cli, stage, state_db
 
 __all__ = [
     "ROWS_SCHEMA",
     "ROWS_22_KEYS",
+    "ROWS_KEYS",
     "BACKLOG_SCHEMA",
     "SNAPSHOT_SCHEMA",
     "TOMBSTONE_DAYS",
@@ -62,7 +63,6 @@ TOMBSTONE_DAYS = 90
 DIFFER_SHOWN = 20       # how many rows that differ `state import` names on the screen
 DAY = state_db.DAY
 GIT_TIMEOUT = 10
-BACKLOG_TIMEOUT = 30
 _GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 
 ROWS_22_KEYS = (
@@ -89,6 +89,9 @@ ROWS_22_KEYS = (
     "asks",
     "statements",
 )
+# The item's records name, its stored state and its derived stage. `state` holds the stage too,
+# as the old verb's key does, and is null, as `stage` is, where a verb derives none.
+ROWS_KEYS = ROWS_22_KEYS + ("records_repo", "lifecycle_status", "stage")
 
 # C0/C1 controls, DEL, U+2028/U+2029, zero-width/bidi controls, and UTF-16 surrogates
 _CONTROL_BAD = re.compile(
@@ -153,6 +156,16 @@ def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
     return exit_code
 
 
+def _unavailable(t: term.Term, schema: str, label: str, exc: state_db.StateError,
+                 json_mode: bool) -> int:
+    """A read's one answer for a store that is missing or cannot be read: exit 2, `ok` false and
+    the error's `state` `unavailable`, never an empty list."""
+    return _emit_error(t, schema, label, "store_unavailable",
+                       "the store is unavailable: %s" % exc.reason,
+                       fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+                       extra={"state": "unavailable"})
+
+
 def _store_busy(exc: BaseException) -> bool:
     """A lock another connection held past the busy timeout, told from other store errors."""
     if not isinstance(exc, sqlite3.OperationalError):
@@ -171,13 +184,13 @@ def _store_failure(ctx: Dict[str, Any], exc: BaseException) -> int:
             t, schema, label, "store_busy",
             "the store %s is busy: another connection held its write lock past %d ms (%s); "
             "nothing written, run it again" % (db_path, state_db.BUSY_TIMEOUT_MS, exc),
-            json_mode=json_mode, exit_code=3,
+            json_mode=json_mode, exit_code=3, extra={"state": "unavailable"},
         )
     if isinstance(exc, sqlite3.Error):
         return _emit_error(
             t, schema, label, "store_unavailable",
-            "the store %s cannot be used: %s" % (db_path, exc),
-            json_mode=json_mode, exit_code=2,
+            "the store %s is unavailable: it cannot be used: %s" % (db_path, exc),
+            json_mode=json_mode, exit_code=2, extra={"state": "unavailable"},
         )
     where = getattr(exc, "filename", None) or db_path
     return _emit_error(
@@ -411,257 +424,15 @@ def _refuse_taken(t: term.Term, json_mode: bool, conn: sqlite3.Connection, real_
     )
 
 
-def _blocks_repo(blocks: Sequence[Dict[str, Any]]) -> Optional[str]:
-    """The identity (`state_db.repo_identity`) of the repository a `git worktree list` told of:
-    its first block is the main checkout. git is asked where the `.git` there is no folder."""
-    if not blocks:
-        return None
-    top = blocks[0]["path"]
-    common = os.path.join(top, ".git")
-    if os.path.isdir(common) and not os.path.islink(common):
-        return common
-    try:
-        return state_db.repo_identity(top).identity
-    except state_db.StateError:
-        return None
-
-
-def _discover_worktrees(repo_dirs: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
-    """List live git worktrees across `repo_dirs` with their branch, HEAD sha, and dirty count."""
-    seen_paths = set()
-    trees: List[Dict[str, Any]] = []
-    for rdir in repo_dirs:
-        if not rdir or not os.path.isdir(rdir):
-            continue
-        rc, out, _ = _git_run(rdir, ["worktree", "list", "--porcelain"], env=env)
-        if rc != 0:
-            continue
-        cur: Dict[str, Any] = {}
-        blocks: List[Dict[str, Any]] = []
-        for ln in out.splitlines() + [""]:
-            if not ln.strip():
-                if cur.get("path"):
-                    blocks.append(cur)
-                cur = {}
-                continue
-            if ln.startswith("worktree "):
-                cur["path"] = repo_config.disk_case(os.path.realpath(ln[len("worktree "):].strip()))
-            elif ln.startswith("HEAD "):
-                cur["head"] = ln[len("HEAD "):].strip()
-            elif ln.startswith("branch "):
-                ref = ln[len("branch "):].strip()
-                cur["branch"] = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
-        repo = _blocks_repo(blocks)
-        for b in blocks:
-            b["repo"] = repo
-            wpath = b["path"]
-            if wpath in seen_paths or not os.path.isdir(wpath):
-                continue
-            seen_paths.add(wpath)
-            rc_s, st_out, _ = _git_run(
-                wpath,
-                ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
-                env=env,
-            )
-            dirty = len([e for e in st_out.split("\0") if e]) if rc_s == 0 else None
-            b["dirty"] = dirty
-            b["basename"] = os.path.basename(wpath)
-            trees.append(b)
-    return trees
-
-
-def _match_worktree(item: Dict[str, Any], worktrees: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    branch = (item.get("branch") or "").strip("`").strip()
-    key = item["key"]
-    for wt in worktrees:
-        if branch and wt.get("branch") == branch:
-            return wt
-    for wt in worktrees:
-        if wt.get("branch") == key or wt.get("basename") == key:
-            return wt
-    return None
-
-
-def _commits_past(wt_path: str, base: Optional[str], env: Optional[Dict[str, str]] = None) -> Optional[int]:
-    if not base:
-        return None
-    clean_base = base.strip("`").strip()
-    if not clean_base or " " in clean_base or clean_base.startswith("-"):
-        return None
-    rc, out, _ = _git_run(wt_path, ["rev-list", "--count", "%s..HEAD" % clean_base], env=env)
-    if rc != 0:
-        return None
-    try:
-        return int(out.strip())
-    except ValueError:
-        return None
-
-
-def _candidate_repo_dirs(conn: sqlite3.Connection, explicit_dirs: Optional[Sequence[str]],
-                         work_cwd: str) -> List[str]:
-    candidates: List[str] = []
-    seen = set()
-    raw_list: List[str] = list(explicit_dirs or []) + [work_cwd]
-    for sql in (
-        "SELECT DISTINCT repo_path FROM gate_jobs WHERE repo_path IS NOT NULL",
-        "SELECT DISTINCT checkout_path FROM checkout_leases WHERE checkout_path IS NOT NULL",
-    ):
-        for (p,) in conn.execute(sql).fetchall():
-            if isinstance(p, str) and p:
-                raw_list.append(p)
-    # An import root is read as bytes: one that is not text is no candidate (R12).
-    for (raw,) in conn.execute(
-        "SELECT DISTINCT CAST(source_root AS BLOB) FROM import_runs WHERE source_root IS NOT NULL"
-    ).fetchall():
-        root = _stored_root(raw)
-        if root:
-            raw_list.append(root)
-    for p in raw_list:
-        if not p:
-            continue
-        if p not in seen:
-            seen.add(p)
-            candidates.append(p)
-        parent = os.path.dirname(os.path.abspath(p))
-        if os.path.basename(os.path.dirname(parent)) == "worktrees":
-            repo_top = os.path.dirname(os.path.dirname(os.path.dirname(parent)))
-            if repo_top and repo_top not in seen:
-                seen.add(repo_top)
-                candidates.append(repo_top)
-    return candidates
-
-
-_TARGET_NAME = re.compile(r"^`?([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?)")
-CURRENT, STALE, UNKNOWN = "current", "stale", "unknown"
-
-
-class _Join:
-    """What the machine tells of a work item: the worktree, the tip and the gate job of the
-    repository its work is done in (P2). Every join is inside that one repository, named by the
-    registry and never by a folder's or a branch's bare name: an item whose repository does not
-    resolve has no worktree and no tip, and its jobs are candidates alone. Each repository's
-    jobs and branches are read once."""
-
-    def __init__(self, conn: sqlite3.Connection, env: Optional[Dict[str, str]] = None):
-        self.conn, self.env = conn, env
-        self.scoped = state_db.schema_version(conn) >= 3
-        self.worktrees: List[Dict[str, Any]] = []
-        self._repos: Dict[Tuple[Optional[str], str], Optional[str]] = {}
-        self._registry: Dict[str, Dict[str, Any]] = {}
-        self._jobs: Dict[Optional[str], List[Dict[str, Any]]] = {}
-        self._tips: Dict[str, Dict[str, str]] = {}
-
-    def repo(self, item: Dict[str, Any]) -> Optional[str]:
-        """The identity of the repository the item's work is done in, or None."""
-        product = item.get("product_id")
-        if not self.scoped or product is None:
-            return None
-        cell = (item.get("target_repo") or item.get("handoff_repo") or "").strip()
-        named = _TARGET_NAME.match(cell)
-        if cell and named is None:
-            return None
-        at = (product, named.group(1) if named else product)
-        if at not in self._repos:
-            self._repos[at] = self._resolve(*at)
-        return self._repos[at]
-
-    def _resolve(self, product: str, name: str) -> Optional[str]:
-        """The product itself, else a target its repository registers, else a records name
-        bound on this machine."""
-        own = self.conn.execute("SELECT identity FROM repositories WHERE product_id = ?",
-                                (product,)).fetchone()
-        if name == product or own is None:
-            return own[0] if own else None
-        if product not in self._registry:
-            from . import repo_cli
-            try:
-                self._registry[product] = repo_cli.discover_targets(state_db._top_of(own[0]))
-            except (OSError, UnicodeDecodeError, repo_config.RepoConfigError):
-                self._registry[product] = {}
-        stub = self._registry[product].get(name)
-        if stub is not None:
-            path = stub.get("checkout_path") or stub.get("common_dir")
-            found = state_db.gate_target(os.path.expanduser(path)) if path else None
-            return found.identity if found else None
-        bound = self.conn.execute(
-            "SELECT r.identity FROM records_names n JOIN repositories r ON r.id = n.repo_id "
-            "WHERE n.name = ?", (name,)).fetchone()
-        return bound[0] if bound else None
-
-    def _jobs_of(self, repo: Optional[str]) -> List[Dict[str, Any]]:
-        """The gate jobs of one repository, newest first; of None, those of no known one."""
-        if repo not in self._jobs:
-            where = "1" if not self.scoped else "target_repo_id IS NULL" if repo is None else \
-                "target_repo_id = (SELECT id FROM repositories WHERE identity = ?)"
-            self._jobs[repo] = [dict(zip(
-                ("id", "repo", "head", "label", "state", "exit", "started_at", "ended_at", "log"),
-                r)) for r in self.conn.execute(
-                "SELECT job_id, repo_path, head_sha, label, state, exit_code, started_at, "
-                "ended_at, log_path FROM gate_jobs WHERE " + where + " ORDER BY "
-                "max(coalesce(started_at, ''), coalesce(ended_at, '')) DESC, rowid DESC",
-                (repo,) if "?" in where else ())]
-        return self._jobs[repo]
-
-    def _tip(self, repo: str, item: Dict[str, Any]) -> Optional[str]:
-        """The tip of the item's branch where no worktree has it."""
-        if repo not in self._tips:
-            rc, out, _ = _git_run(repo, ["for-each-ref", "--format=%(objectname) %(refname)",
-                                         "refs/heads"], env=self.env)
-            self._tips[repo] = {ref[len("refs/heads/"):]: sha for sha, _s, ref in (
-                ln.partition(" ") for ln in out.splitlines())} if rc == 0 else {}
-        branch = (item.get("branch") or "").strip("`").strip()
-        return self._tips[repo].get(branch or item["key"])
-
-    def of(self, item: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str],
-                                                Optional[Dict[str, Any]]]:
-        """(the worktree, the tip, the gate job) of an item, each None where there is none."""
-        key, repo = item["key"], self.repo(item)
-        if repo is None:
-            # A job in another product's own repository is that product's and is not named.
-            named = [j["id"] for j in self._jobs_of(None) if j["label"] == key]
-            other = 0
-            if self.scoped:
-                for job, product in self.conn.execute(
-                        "SELECT g.job_id, r.product_id FROM gate_jobs g JOIN repositories r "
-                        "ON r.id = g.target_repo_id WHERE g.label = ? ORDER BY g.rowid DESC",
-                        (key,)).fetchall():
-                    if product in (None, item.get("product_id")):
-                        named.append(job)
-                    else:
-                        other += 1
-            return None, None, _unknown_gate(named) if named or other else None
-        wt = _match_worktree(item, [w for w in self.worktrees if w.get("repo") == repo])
-        tip = wt.get("head") if wt else self._tip(repo, item)
-        mine = [j for j in self._jobs_of(repo) if j["label"] == key or (
-            wt and j["repo"] and (j["repo"] == wt["path"] or repo_config.disk_case(
-                os.path.realpath(j["repo"])) == wt["path"]))]
-        for job in mine:
-            if tip and job["head"] == tip:
-                return wt, tip, dict(job, against_tip=CURRENT, candidates=[])
-        if mine and tip and all(j["head"] for j in mine):
-            return wt, tip, dict(mine[0], against_tip=STALE, candidates=[])
-        named = [j["id"] for j in mine or self._jobs_of(None) if mine or j["label"] == key]
-        return wt, tip, _unknown_gate(named) if named else None
-
-
-def _unknown_gate(candidates: Sequence[str]) -> Dict[str, Any]:
-    """The gate of an item whose job cannot be told: the jobs it may be, and no result."""
-    return dict(dict.fromkeys(("id", "repo", "head", "label", "state", "exit", "started_at",
-                               "ended_at", "log")),
-                against_tip=UNKNOWN, candidates=list(candidates))
-
-
-def _row_to_22_keys(join: _Join, item: Dict[str, Any],
-                    env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-    """Project one `work_items` record joined with live worktree + its `gate_jobs` row to 22-key `agentik.rows/1`.
-
-    `gate` holds `against_tip`: `current` (the job checked the tip), `stale` (it checked an
-    older commit) or `unknown`, with the `candidates` it may be and no result. A stale or
-    unknown check says nothing of the tip, so neither `head` nor `next` is read from it."""
-    wt, tip, gate = join.of(item)
-    wt_path = wt["path"] if wt else None
-    dirty = wt.get("dirty") if wt else None
-    past = _commits_past(wt_path, item.get("base"), env=env) if wt_path else None
+def _listed(item: Dict[str, Any], live: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """One `work_items` record as `work list` and `work show` print it: the stored cells, and
+    beside them what `stage.live` read of an open item's worktree and gate job. `gate` holds
+    `against_tip`: `current` (the job checked the tip), `stale` (it checked an older commit) or
+    `unknown`, with the `candidates` it may be and no result. A stale or unknown check says
+    nothing of the tip, so neither `head` nor `next` is read from it. The stage and what only
+    its derivation knows (`state`, `waits`, `stale`, `cut`, `asks`) are null."""
+    got = live or {}
+    tip, gate = got.get("tip"), got.get("gate")
 
     raw_owed = item.get("owed")
     owed_boxes: List[Any] = []
@@ -685,7 +456,7 @@ def _row_to_22_keys(join: _Join, item: Dict[str, Any],
     next_cmd = None
     if status != "open":
         next_text = status
-    elif gate and gate["against_tip"] == CURRENT and gate["exit"] not in (None, 0):
+    elif gate and gate["against_tip"] == stage.CURRENT and gate["exit"] not in (None, 0):
         next_text = "fix gate %s exit %s" % (gate["id"], gate["exit"])
     elif open_owed:
         next_text = open_owed[0]
@@ -697,15 +468,15 @@ def _row_to_22_keys(join: _Join, item: Dict[str, Any],
         "repo": item["records_repo"],
         "level": item.get("level") or item.get("level_raw") or "",
         "from": item.get("origin") or "",
-        "depends_on": [],
-        "waits": [],
-        "state": status,
-        "stale": [],
-        "branch": clean_branch or (wt.get("branch") if wt else None),
-        "worktree": wt_path,
+        "depends_on": stage.stored_names(item.get("depends_on")),
+        "waits": None,
+        "state": None,
+        "stale": None,
+        "branch": clean_branch or got.get("branch"),
+        "worktree": got.get("worktree"),
         "tip": tip,
-        "dirty": dirty,
-        "past": past,
+        "dirty": got.get("dirty"),
+        "past": got.get("past"),
         "record": item.get("source_path"),
         "head": tip,
         "gate": gate,
@@ -713,8 +484,11 @@ def _row_to_22_keys(join: _Join, item: Dict[str, Any],
         "owed": owed_count,
         "next": {"text": next_text, "command": next_cmd},
         "cut": None,
-        "asks": [],
-        "statements": [],
+        "asks": None,
+        "statements": stage.stored_statements(item.get("statements")),
+        "records_repo": item["records_repo"],
+        "lifecycle_status": status,
+        "stage": None,
     }
     return row_obj
 
@@ -735,6 +509,13 @@ def _named_scope(conn: sqlite3.Connection, name: str) -> Tuple[str, List[Any]]:
     if version < 3:
         return "records_repo = ?", [name]
     return "records_repo = ? AND product_id IS ?", [name, got[0]]
+
+
+def _with_live(conn: sqlite3.Connection, items: Sequence[Dict[str, Any]],
+               env: Dict[str, str]) -> List[Dict[str, Any]]:
+    """`items` as `_listed` prints them, joined live by `stage.live`."""
+    live = stage.live(conn, items, env=env)
+    return [_listed(item, live.get(item["id"])) for item in items]
 
 
 def _query_work_items(conn: sqlite3.Connection, *, status: Optional[str] = None,
@@ -761,6 +542,10 @@ def _query_work_items(conn: sqlite3.Connection, *, status: Optional[str] = None,
 
 
 def _open_store(db_path: str, *, readonly: bool = False, create_parent: bool = False) -> sqlite3.Connection:
+    """The store at `db_path`. A read of one that is not there is `Unavailable`, as a read of a
+    file that is no store: an empty answer is a healthy store's alone."""
+    if readonly and not os.path.lexists(db_path):
+        raise state_db.Unavailable("there is no store at %s" % db_path)
     if create_parent and not readonly:
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
@@ -871,18 +656,15 @@ def _work_order(t: term.Term, json_mode: bool, db_path: str, ns: argparse.Namesp
     order, by position, from the store alone (W12: the markdown carries the header paragraph
     and the marker, and imports again to the same items)."""
     label = "work order"
-    items: List[Dict[str, Any]] = []
-    if os.path.lexists(db_path):
-        try:
-            conn = _open_store(db_path, readonly=True)
-        except state_db.StateError as exc:
-            return _emit_error(t, WORK_ORDER_SCHEMA, label, "store_unavailable", exc.reason,
-                               fix="agentik work import-rows", json_mode=json_mode, exit_code=2)
-        try:
-            items = [it for it in _query_work_items(conn, records_repo=ns.repo)
-                     if it.get("position") is not None]
-        finally:
-            conn.close()
+    try:
+        conn = _open_store(db_path, readonly=True)
+    except state_db.StateError as exc:
+        return _unavailable(t, WORK_ORDER_SCHEMA, label, exc, json_mode)
+    try:
+        items = [it for it in _query_work_items(conn, records_repo=ns.repo)
+                 if it.get("position") is not None]
+    finally:
+        conn.close()
     repos = sorted({it["records_repo"] for it in items})
     if len(repos) > 1:
         return _emit_error(t, WORK_ORDER_SCHEMA, label, "usage",
@@ -924,6 +706,68 @@ def _work_order(t: term.Term, json_mode: bool, db_path: str, ns: argparse.Namesp
     return 0
 
 
+STATUS_FLAGS = ("handbacks", "lines", "check", "closed")
+
+
+def _status_usage(ns: argparse.Namespace, json_mode: bool) -> str:
+    """Why `work status`'s flags do not go together, or ""."""
+    alone = [flag for flag in ("handbacks", "lines", "check") if getattr(ns, flag)]
+    if ns.status is not None:
+        return ("work status derives the open items' stages and takes no --status; --closed adds "
+                "the closed ones, and work list --status prints the stored states")
+    if len(alone) > 1:
+        return "work status takes one of --handbacks, --lines and --check a call"
+    if json_mode and (ns.handbacks or ns.lines):
+        return "work status: --handbacks and --lines print text; leave out --json"
+    if ns.closed and alone:
+        return "work status: --closed goes with --json alone, not with --%s" % alone[0]
+    if ns.closed and not json_mode:
+        return "work status: --closed goes with --json"
+    return ""
+
+
+def _work_status(t: term.Term, json_mode: bool, conn: sqlite3.Connection,
+                 ns: argparse.Namespace, env: Dict[str, str]) -> int:
+    """`agentik work status`: every open item's stage, derived by `stage.read` from its records,
+    git and its gate job. Exit 1 where `--check` finds a row whose records contradict git."""
+    items = _query_work_items(conn, all_items=True, records_repo=ns.repo)
+    try:
+        readings = stage.read(conn, items, _newest_import_roots(conn), env=env,
+                              check=ns.check)
+    except stage.Unreadable as exc:
+        return _emit_error(t, ROWS_SCHEMA, "work status", "unreadable", str(exc),
+                           json_mode=json_mode, exit_code=2)
+    if json_mode:
+        doc: Dict[str, Any] = {"schema": ROWS_SCHEMA, "ok": True}
+        doc.update(stage.document(readings, env=env, check=ns.check, closed=ns.closed or ns.all))
+        doc["summary"] = {
+            "total": len(doc["rows"]),
+            "dirty": sum(1 for r in doc["rows"] if r["dirty"]),
+            "with_gate": sum(1 for r in doc["rows"] if r["gate"] is not None),
+        }
+        t.json(doc)
+        return 1 if ns.check and doc["stale"] else 0
+    red = False
+    if ns.check:
+        lines, red = stage.check_lines(readings)
+    elif ns.handbacks:
+        lines = stage.hand_back_lines(readings)
+    elif ns.lines:
+        lines = stage.landing_lines(readings, env=env)
+    elif not readings:
+        t.empty_section("work status", start_cmd="agentik work import-rows",
+                        count_note="0 work items")
+        return 0
+    else:
+        lines = stage.text_lines(readings, env=env)
+        if ns.all:
+            lines.append("closed: %d, each named by work list --all"
+                         % sum(len(got.shut) for got in readings))
+    for line in lines:
+        t.verbatim(line)
+    return 1 if red else 0
+
+
 def _build_work_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agentik work", add_help=False)
     p.add_argument("--json", action="store_true", default=False)
@@ -943,6 +787,9 @@ def _build_work_parser() -> argparse.ArgumentParser:
         p_ls.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
         p_ls.add_argument("--db", default=None)
         p_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if sub_name == "status":
+            for flag in STATUS_FLAGS:
+                p_ls.add_argument("--" + flag, action="store_true", default=False)
 
     p_show = subs.add_parser("show", add_help=False)
     p_show.add_argument("key")
@@ -973,7 +820,7 @@ def _render_work_rows(t: term.Term, header: str, rows: Sequence[Dict[str, Any]])
         return
     display_rows = []
     for r in rows:
-        parts = [r["level"] or "-", r["repo"], r["state"]]
+        parts = [r["level"] or "-", r["repo"], r["lifecycle_status"]]
         if r["dirty"] is not None:
             parts.append("dirty:%d" % r["dirty"])
         if r["gate"]:
@@ -982,32 +829,18 @@ def _render_work_rows(t: term.Term, header: str, rows: Sequence[Dict[str, Any]])
         status_tok = "ok"
         if r["gate"] and r["gate"].get("exit") not in (None, 0):
             status_tok = "fail"
-        elif r["state"] == "unknown":
+        elif r["lifecycle_status"] == "unknown":
             status_tok = "unknown"
         display_rows.append((status_tok, r["row"], "  ".join(parts)))
     t.reading(header=header, grade="healthy", rows=display_rows, passed=len(rows))
 
 
-def _emit_work_list(t: term.Term, subcommand: str, projected: List[Dict[str, Any]],
-                    json_mode: bool) -> int:
+def _emit_work_list(t: term.Term, projected: List[Dict[str, Any]], json_mode: bool) -> int:
     if json_mode:
-        payload: Dict[str, Any] = {
-            "schema": ROWS_SCHEMA,
-            "ok": True,
-            "rows": projected,
-            "skipped": [],
-            "trains": [],
-            "asks": [],
-        }
-        if subcommand == "status":
-            payload["summary"] = {
-                "total": len(projected),
-                "dirty": sum(1 for r in projected if r["dirty"] and r["dirty"] > 0),
-                "with_gate": sum(1 for r in projected if r["gate"] is not None),
-            }
-        t.json(payload)
+        t.json({"schema": ROWS_SCHEMA, "ok": True, "rows": projected, "skipped": [],
+                "trains": [], "asks": []})
         return 0
-    _render_work_rows(t, "work " + subcommand, projected)
+    _render_work_rows(t, "work list", projected)
     return 0
 
 
@@ -1145,29 +978,17 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
         return 0
 
     if ns.subcommand in ("list", "status", "show"):
-        if not os.path.lexists(db_path):  # a read creates no store: none is an empty answer
-            if ns.subcommand == "show":
-                return _emit_error(
-                    t, ROWS_SCHEMA, "work show", "not_found",
-                    "work item %r not found: no store at %s" % (ns.key, db_path),
-                    fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
-                )
-            return _emit_work_list(t, ns.subcommand, [], json_mode)
+        why = _status_usage(ns, json_mode) if ns.subcommand == "status" else ""
+        if why:
+            return _emit_error(t, ROWS_SCHEMA, "work status", "usage", why,
+                               json_mode=json_mode, exit_code=2)
         try:
             conn = _open_store(db_path, readonly=True)
         except state_db.StateError as exc:
-            return _emit_error(
-                t, ROWS_SCHEMA, "work " + ns.subcommand, "store_unavailable", exc.reason,
-                fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
-            )
+            return _unavailable(t, ROWS_SCHEMA, "work " + ns.subcommand, exc, json_mode)
         try:
-            join = _Join(conn, env=env_map)
-
-            def look(found: Sequence[Dict[str, Any]]) -> None:
-                """The worktrees of the repositories `found` works in, among all this machine's."""
-                tops = {state_db._top_of(r) for r in map(join.repo, found) if r}
-                join.worktrees = _discover_worktrees(_candidate_repo_dirs(
-                    conn, list(ns.repo_dirs or []) + sorted(tops), work_cwd), env=env_map)
+            if ns.subcommand == "status":
+                return _work_status(t, json_mode, conn, ns, env_map)
 
             if ns.subcommand == "show":
                 items = _query_work_items(conn, key=ns.key, records_repo=ns.repo)
@@ -1185,8 +1006,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                         fix="agentik work show %s --repo <repo>" % ns.key,
                         json_mode=json_mode, exit_code=2,
                     )
-                look(items)
-                row_22 = _row_to_22_keys(join, items[0], env=env_map)
+                row_22 = _with_live(conn, items[:1], env_map)[0]
                 if json_mode:
                     t.json({
                         "schema": ROWS_SCHEMA,
@@ -1207,10 +1027,8 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 all_items=bool(ns.all),
                 records_repo=ns.repo,
             )
-            look(items)
-            projected = [_row_to_22_keys(join, it, env=env_map)
-                         for it in _in_order(conn, items)]
-            return _emit_work_list(t, ns.subcommand, projected, json_mode)
+            return _emit_work_list(t, _with_live(conn, _in_order(conn, items), env_map),
+                                   json_mode)
         finally:
             conn.close()
 
@@ -1366,100 +1184,6 @@ def _newest_import_roots(conn: sqlite3.Connection) -> Dict[str, str]:
     return {name: root for name, root in roots.items() if root}
 
 
-def _backlog_view(root: str, env: Dict[str, str]) -> Tuple[Optional[Dict[str, Any]], str]:
-    """(the repository object of `agentik-decisions backlog --json <root>`, "") or (None, why).
-    The tool is found on `env`'s PATH and run with git's location variables left out."""
-    tool = shutil.which("agentik-decisions", path=env.get("PATH") or os.defpath)
-    if not tool:
-        return None, "agentik-decisions is not on PATH"
-    try:
-        proc = subprocess.run(
-            [tool, "backlog", "--json", root],
-            env=_git_env(env),
-            cwd=root,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=BACKLOG_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        return None, "agentik-decisions backlog took over %d s" % BACKLOG_TIMEOUT
-    except OSError as exc:
-        return None, "agentik-decisions backlog did not start: %s" % (exc.strerror or exc)
-    if proc.returncode != 0:
-        return None, "agentik-decisions backlog exited %d" % proc.returncode
-    try:
-        doc = json.loads(proc.stdout)
-    except (ValueError, RecursionError):
-        return None, "agentik-decisions backlog printed no JSON"
-    repos = doc.get("repos") if isinstance(doc, dict) else None
-    if not (isinstance(repos, list) and len(repos) == 1 and isinstance(repos[0], dict)):
-        return None, "agentik-decisions backlog held no view of %s" % root
-    fault = _view_fault(repos[0])
-    if fault:
-        return None, "agentik-decisions backlog held no view of %s: %s" % (root, fault)
-    return repos[0], ""
-
-
-def _positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-# How deep `order` and a step may nest. The decisions tool writes both flat; the answer prints
-# them through a printer that recurses, so a value nested deeper than this is a fault.
-VIEW_DEPTH = 16
-
-
-def _deeper_than(value: Any, limit: int) -> bool:
-    """Whether lists and objects nest in `value` past `limit` levels, read without recursion."""
-    stack = [(value, 0)]
-    while stack:
-        node, depth = stack.pop()
-        if isinstance(node, dict):
-            node = list(node.values())
-        elif not isinstance(node, list):
-            continue
-        if depth >= limit:
-            return True
-        stack.extend((child, depth + 1) for child in node)
-    return False
-
-
-def _view_fault(view: Dict[str, Any]) -> str:
-    """What makes one repository's backlog view unusable, or "" where its types hold: `items`
-    and `steps` lists of objects, each item's `rank` an integer above 0 (never a boolean),
-    its `id`, `title`, `placed_as` and `span` text, `after_step` an integer, the latter two
-    or null; `handoff` text or null, `order` an object or null, neither it nor a step nested
-    past `VIEW_DEPTH` levels."""
-    items, steps = view.get("items"), view.get("steps")
-    if not isinstance(items, list):
-        return "items is no list"
-    if not (isinstance(steps, list) and all(isinstance(s, dict) for s in steps)):
-        return "steps is no list of objects"
-    if not (view.get("handoff") is None or isinstance(view.get("handoff"), str)):
-        return "handoff is no text"
-    if not (view.get("order") is None or isinstance(view.get("order"), dict)):
-        return "order is no object"
-    if _deeper_than([view.get("order")] + steps, VIEW_DEPTH + 1):
-        return "order or a step nests past %d levels" % VIEW_DEPTH
-    for item in items:
-        if not isinstance(item, dict):
-            return "an item is no object"
-        if not _positive_int(item.get("rank")):
-            return "a rank is no integer above 0"
-        if "id" in item and not isinstance(item["id"], str):
-            return "an id is no text"
-        if not (isinstance(item.get("title"), str) and isinstance(item.get("placed_as"), str)):
-            return "a title or placed_as is no text"
-        after, span = item.get("after_step"), item.get("span")
-        if not (after is None or _positive_int(after)) or not (span is None or isinstance(span, str)):
-            return "an after_step or span is of another type"
-    return ""
-
-
 def _backlog_item(row: Dict[str, Any], placed: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """One finding in the backlog schema: `rank`, `title`, `placed_as`, `after_step` and `span`
     are the backlog's where it holds the finding (`placed`), else no rank and the store's text;
@@ -1532,19 +1256,10 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
                 "--level must be one of S1, S2, S3, S4",
                 json_mode=json_mode, exit_code=2,
             )
-        if not os.path.lexists(db_path):  # a read creates no store: none is an empty answer
-            if json_mode:
-                t.json({"schema": BACKLOG_SCHEMA, "ok": True, "repos": [], "skipped": []})
-                return 0
-            t.empty_section("findings", start_cmd="agentik work import-rows", count_note="0 findings")
-            return 0
         try:
             conn = _open_store(db_path, readonly=True)
         except state_db.StateError as exc:
-            return _emit_error(
-                t, BACKLOG_SCHEMA, "findings list", "store_unavailable", exc.reason,
-                fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
-            )
+            return _unavailable(t, BACKLOG_SCHEMA, "findings list", exc, json_mode)
         try:
             clauses: List[str] = []
             params: List[Any] = []
@@ -1583,7 +1298,7 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
                 view: Optional[Dict[str, Any]] = None
                 root = roots.get(repo_name)
                 if root and os.path.isdir(root):
-                    view, why = _backlog_view(root, env_map)
+                    view, why = stage.backlog(root)
                     if view is None:
                         (err if err is not None else sys.stderr).write(
                             "findings list: %s: no placement, ranks are null: %s\n"
@@ -2286,6 +2001,8 @@ def cmd_work(args, out, err) -> int:
             argv.extend(["--repo", args.repo])
         for rd in (getattr(args, "repo_dirs", None) or []):
             argv.extend(["--repo-dir", rd])
+        if sub == "status":
+            argv.extend("--" + flag for flag in STATUS_FLAGS if getattr(args, flag, False))
     elif sub == "show":
         argv.append(args.key)
         if getattr(args, "repo", None):

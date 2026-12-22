@@ -182,21 +182,21 @@ class TestR1OneNameOneRepository(Base):
 
 
 class TestR2ReadsCreateNothing(Base):
-    def test_reads_without_a_store_answer_empty_and_create_nothing(self):
+    def test_reads_without_a_store_are_unavailable_and_create_nothing(self):
         env = {"HOME": str(self.home), "PATH": BASE_PATH, "TERM": "dumb"}
         for verb in ("list", "status"):
             rc, out, err = self.run_cli(work_cli.run_work, [verb, "--json"], env=env, db=False)
-            self.assertEqual(rc, 0, out + err)
-            self.assertEqual(self.json_of(out)["rows"], [])
+            self.assertEqual(rc, 2, out + err)
+            self.assertEqual(self.json_of(out)["error"]["state"], "unavailable")
         rc, out, err = self.run_cli(work_cli.run_work, ["list"], env=env, db=False)
-        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(rc, 2, out + err)
         rc, out, err = self.run_cli(work_cli.run_work, ["show", "one", "--json"], env=env,
                                     db=False)
         self.assertEqual(rc, 2, out + err)
-        self.assertEqual(self.json_of(out)["error"]["code"], "not_found")
+        self.assertEqual(self.json_of(out)["error"]["code"], "store_unavailable")
         rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"], env=env, db=False)
-        self.assertEqual(rc, 0, out + err)
-        self.assertEqual(self.json_of(out)["repos"], [])
+        self.assertEqual(rc, 2, out + err)
+        self.assertEqual(self.json_of(out)["error"]["state"], "unavailable")
         self.assertFalse((self.home / ".local" / "state" / "agentik").exists())
         self.assertEqual(os.listdir(str(self.home)), [])
 
@@ -548,15 +548,20 @@ class TestR7BacklogValues(LauncherBase):
         self.assertEqual([i["rank"] for i in repo["items"]], [1, 2, 3, 5])
         self.assertEqual(repo["items"][1]["after_step"], 2)
         self.assertEqual(repo["items"][1]["span"], "src/b.py")
-        # With no such tool on the PATH, no rank of the store's own.
+        # With no such tool on the PATH, the same answer.
+        rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"])
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertEqual(json.loads(out)["repos"][0], repo)
+
+    def test_a_wish_list_that_does_not_read_gives_null_ranks(self):
+        (self.root / "NICE_TO_HAVE.md").write_bytes(b"\xff not text\n")
         rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"])
         self.assertEqual(rc, 0, out + err)
         repo = json.loads(out)["repos"][0]
         self.assertEqual([i["rank"] for i in repo["items"]], [None] * 4)
-        self.assertEqual([i["after_step"] for i in repo["items"]], [None] * 4)
         self.assertEqual((repo["steps"], repo["order"], repo["handoff"]), ([], None, None))
         self.assertEqual(len(err.splitlines()), 1, err)
-        self.assertIn("agentik-decisions", err)
+        self.assertIn("ranks are null", err)
 
 
 def _nice(*rows) -> str:
@@ -670,60 +675,6 @@ class TestR12OneSpellingOfTheName(Base):
                                         ["import-rows", str(self.tmp / "a" / spelling), "--json"])
             self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.names(), ["proj"])
-
-
-class TestR13AnyChildOutputEndsInNullRanks(LauncherBase):
-    """R13: whatever the decisions tool prints, null ranks and one line on stderr."""
-
-    def setUp(self):
-        super().setUp()
-        self.root = self.tmp / "proj"
-        _init_repo(self.root, {"NICE_TO_HAVE.md": _nice(("n1", "S4", "first finding"),
-                                                         ("n2", "S1", "second finding"))})
-        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.root), "--json"])
-        self.assertEqual(rc, 0, out + err)
-
-    def printing(self, doc_text):
-        printed = self.tmp / "printed.json"
-        printed.write_text(doc_text, encoding="utf-8")
-        self.launcher("cat '%s'" % printed)
-
-    def test_odd_shapes_give_null_ranks(self):
-        item = {"id": "n1", "line": 7, "title": "from the tool", "level": "S4",
-                "placed_as": "S4", "level_from": "cell", "after_step": None, "span": None}
-
-        def view(**over):
-            repo = {"repo": "proj", "nice": "NICE_TO_HAVE.md", "handoff": None, "order": None,
-                    "steps": [], "items": [dict(item, rank=1)], "closed": []}
-            repo.update(over)
-            return json.dumps({"schema": "backlog", "ok": True, "repos": [repo]})
-
-        cases = (
-            ("steps 5", view(steps=5)),
-            ("200,000 nested lists", "[" * 200000 + "]" * 200000),
-            ("rank true", view(items=[dict(item, rank=True)])),
-            ("rank -1", view(items=[dict(item, rank=-1)])),
-        )
-        for label, text in cases:
-            with self.subTest(label):
-                self.printing(text)
-                rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"],
-                                            env=self.tool_env)
-                self.assertEqual(rc, 0, out + err)
-                self.assertNotIn("Traceback", err)
-                repo = json.loads(out)["repos"][0]
-                self.assertEqual([i["rank"] for i in repo["items"]], [None, None])
-                self.assertEqual([i["title"] for i in repo["items"]],
-                                 ["second finding", "first finding"])
-                self.assertEqual((repo["steps"], repo["order"], repo["handoff"]), ([], None, None))
-                self.assertEqual(len(err.splitlines()), 1, err)
-        # The same view with a sound rank is taken: the cases above fail on their shape alone.
-        self.printing(view())
-        rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"], env=self.tool_env)
-        self.assertEqual(rc, 0, out + err)
-        self.assertEqual(err, "")
-        repo = json.loads(out)["repos"][0]
-        self.assertEqual([(i["id"], i["rank"]) for i in repo["items"]], [("n1", 1), ("n2", None)])
 
 
 # A child process that runs `work import-rows` and, once its import has returned, waits until
@@ -938,58 +889,6 @@ class TestR16AnyCountsIsRead(LauncherBase):
                 error = json.loads(out)["error"]
                 self.assertEqual((error["code"], error["bound_to"]),
                                  ("records_repo_taken", ident(self.a)))
-
-
-def _nested(depth: int) -> str:
-    return "[" * depth + "]" * depth
-
-
-class TestR17NestingInsideAcceptedFields(LauncherBase):
-    """R17: nesting inside `order` or a step, at any depth, ends in null ranks."""
-
-    def setUp(self):
-        super().setUp()
-        self.root = self.tmp / "proj"
-        _init_repo(self.root, {"NICE_TO_HAVE.md": _nice(("n1", "S4", "first finding"),
-                                                         ("n2", "S1", "second finding"))})
-        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.root), "--json"])
-        self.assertEqual(rc, 0, out + err)
-
-    printing = TestR13AnyChildOutputEndsInNullRanks.printing
-
-    def test_nesting_in_order_or_a_step_gives_null_ranks(self):
-        view = json.dumps({"schema": "backlog", "ok": True, "repos": [{
-            "repo": "proj", "nice": "NICE_TO_HAVE.md", "handoff": None,
-            "order": "ORDER", "steps": ["STEP"],
-            "items": [{"id": "n1", "line": 7, "title": "from the tool", "level": "S4",
-                       "placed_as": "S4", "level_from": "cell", "after_step": None,
-                       "span": None, "rank": 1}], "closed": []}]})
-        sound = {'"ORDER"': '{"a": [[1]]}', '"STEP"': '{"a": [2]}'}
-
-        def nested_at(mark, depth):
-            text = view
-            for at, value in sound.items():
-                text = text.replace(at, '{"a": %s}' % _nested(depth) if at == mark else value)
-            return text
-
-        for depth in (500, 1000, 5000):
-            for where, mark in (("order", '"ORDER"'), ("a step", '"STEP"')):
-                with self.subTest(where=where, depth=depth):
-                    self.printing(nested_at(mark, depth))
-                    rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"],
-                                                env=self.tool_env)
-                    self.assertEqual(rc, 0, out + err)
-                    self.assertNotIn("Traceback", err)
-                    repo = json.loads(out)["repos"][0]
-                    self.assertEqual([i["rank"] for i in repo["items"]], [None, None])
-                    self.assertEqual((repo["steps"], repo["order"]), ([], None))
-                    self.assertEqual(len(err.splitlines()), 1, err)
-        # A shallow value in the same places is taken.
-        self.printing(nested_at(None, 0))
-        rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"], env=self.tool_env)
-        self.assertEqual((rc, err), (0, ""), out)
-        repo = json.loads(out)["repos"][0]
-        self.assertEqual((repo["order"], repo["steps"]), ({"a": [[1]]}, [{"a": [2]}]))
 
 
 class TestR18AStoreFromBeforeNames(RunNames):

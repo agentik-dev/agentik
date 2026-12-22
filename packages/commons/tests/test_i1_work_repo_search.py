@@ -35,6 +35,8 @@ EXPECTED_22_KEYS = (
     "branch", "worktree", "tip", "dirty", "past", "record", "head", "gate",
     "ruling", "owed", "next", "cut", "asks", "statements",
 )
+# Beside the 22: the records name, the stored state and the derived stage (s2-work-cutover, S3).
+EXPECTED_KEYS = EXPECTED_22_KEYS + ("records_repo", "lifecycle_status", "stage")
 
 ROW_OPEN_MD = """# Row demo-one: a demo open work item
 
@@ -260,18 +262,21 @@ class TestR1WorkCLI(BaseI1Test):
             rows = doc["rows"]
             self.assertEqual(len(rows), 1)
             row = rows[0]
-            self.assertEqual(tuple(row.keys()), EXPECTED_22_KEYS)
+            self.assertEqual(tuple(row.keys()), EXPECTED_KEYS)
             self.assertEqual(row["row"], "demo-one")
             self.assertEqual(row["dirty"], 2)
             self.assertIsInstance(row["owed"], int)
             self.assertEqual(row["owed"], 1)
             self.assertEqual(row["tip"], head)
+            if sub_argv[0] == "status":     # its gate is the newest build record's, and none is
+                self.assertEqual((row["gate"], row["stage"]), (None, "building"))
+                continue
             self.assertIsNotNone(row["gate"])
             self.assertEqual(row["gate"]["id"], "20251213-100000-42")
             self.assertEqual(row["gate"]["state"], "exit")
             self.assertEqual(row["gate"]["exit"], 0)
             if sub_argv[0] == "show":
-                self.assertEqual(tuple(doc["row"].keys()), EXPECTED_22_KEYS)
+                self.assertEqual(tuple(doc["row"].keys()), EXPECTED_KEYS)
 
         # Mutate linked worktree after import-rows and insert newer repo_path-keyed gate_jobs row
         (wt / "dirty3.txt").write_text("dirty3\n", encoding="utf-8")
