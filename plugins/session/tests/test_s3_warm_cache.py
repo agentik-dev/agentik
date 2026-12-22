@@ -154,7 +154,7 @@ def test_what_python_tells_two_sources_apart_by(tmp_path):
     assert _run_made(top) == "seven"
     _make(top, "eight", WHEN + 1)                                       # neither: the old code
     assert _run_made(top) == "seven"
-    conftest.forget_made_code()                                         # as before each test
+    conftest.forget_made_code(tmp_path)                                 # as before each test
     assert _run_made(top) == "eight"
     _make(tmp_path / "other", "nine!", WHEN + 1)                        # another path
     assert _run_made(tmp_path / "other") == "nine!"
@@ -178,7 +178,7 @@ def test_only_what_the_plugin_and_python_compiled_is_kept(tmp_path):
     _make(tmp_path / "made", "one")
     _run_made(tmp_path / "made")
     assert set(_pyc(conftest.CACHE)) > set(kept)
-    conftest.forget_made_code()
+    conftest.forget_made_code(tmp_path)
     after = _pyc(conftest.CACHE)
     assert set(after) >= set(kept) and not [p for p in after if p.name.startswith("made.")]
     assert os.listdir(conftest.CACHE) == ["agentik"]
