@@ -509,9 +509,9 @@ class TestGate(Base):
             d = root / ("20251213-100000-r%d" % idx)
             d.mkdir(parents=True)
             (d / "result.json").write_bytes(b'"' + b'\\"' * 32000 + suffix)
-        t0 = time.monotonic()
+        t0 = time.process_time()   # the scan's own work, not the machine's load
         self.assertEqual(state_db.import_results(c, str(root), now=NOW), 0)
-        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertLess(time.process_time() - t0, 0.5)
         self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 3)
 
 

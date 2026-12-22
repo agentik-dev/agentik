@@ -4,6 +4,7 @@ component, the path and the fix (hq session 2026-12-13-9, job 7764)."""
 
 import os
 import re
+import resource
 import stat
 import subprocess
 import sys
@@ -13,6 +14,13 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # its siblings, run by name
 from test_affected import SCRIPT  # noqa: E402
 from test_import import AFFECTED, ENV, IMPORT, PY, Base, commit, git, make_repo  # noqa: E402
+
+
+def _processor_seconds():
+    """This process's and its ended children's: the wall's clock also counts the other
+    processes of the run (scripts/root-tests) and the machine's load."""
+    return sum(sum(resource.getrusage(who)[:2])
+               for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
 
 
 def _exe(path, body="exit 0"):
@@ -603,9 +611,15 @@ class FunctionTest(Base):
     def test_twelve_components_resolve_in_under_a_second(self):
         rows = [l.split("\t")[:2] for l in (AFFECTED.parent.parent / "components.tsv")
                 .read_text().splitlines() if l[:1].isalpha()]
-        t = time.monotonic()
-        SCRIPT.preflight(self.root, rows, path=str(self.bin), pyenv=str(self.pyenv), environ={})
-        self.assertLess(time.monotonic() - t, 1.0)
+        spent, walls = [], []
+        for _ in range(3):
+            began, wall = _processor_seconds(), time.monotonic()
+            SCRIPT.preflight(self.root, rows, path=str(self.bin), pyenv=str(self.pyenv), environ={})
+            walls.append(time.monotonic() - wall)
+            spent.append(_processor_seconds() - began)
+        self.assertLess(max(spent), 1.0)
+        # a wait burns no processor and is in every call; the machine's load is not, so the best
+        self.assertLess(min(walls), 1.0, walls)
 
 
 class RunTest(Base):

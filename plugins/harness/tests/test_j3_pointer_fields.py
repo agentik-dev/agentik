@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+import unittest
 from unittest import mock
 
 from agentik_harness import band, hooks
@@ -74,6 +75,9 @@ def judged(text):
     return "python %s, the parser %s the file" % (
         sys.version.split()[0], "loads" if parser_loads(text) else "refuses")
 
+
+# R1's five pointers, by letter (`PointerBase.pointer`).
+POINTERS = "abcde"
 
 # R1's values: the cutter's 13 shallow values, `false` and `null`.
 SHALLOW = (
@@ -213,26 +217,98 @@ class PointerBase(PointerFieldBase):
         return mock.patch.object(hooks, "collect_band_snapshot", fake)
 
 
+def shallow_cells(which):
+    """The shallow cells the matrix runs for pointer `which`, each a (key, value label, session
+    event group): a third of the product, turning with the key, the value and the pointer, so
+    that three pointers in a row run all of it."""
+    pi = POINTERS.index(which)
+    return [(key, vlabel, (ki // 3 + vi // 3 + pi // 3) % 3)
+            for ki, key in enumerate(KEYS)
+            for vi, (vlabel, _literal) in enumerate(SHALLOW)
+            if (ki + vi + pi) % 3 == 0]
+
+
+class MatrixChoiceTest(unittest.TestCase):
+    """What the matrix's choice of cells reaches, read from the function the matrix runs."""
+
+    CLASSES = (
+        ("a string", ("a string",)), ("a whole number", ("7", "-7")), ("a fraction", ("1.5",)),
+        ("a boolean", ("true", "false")), ("null", ("null",)), ("a list", ("[1]", '["a", 7]')),
+        ("a map", ('{"a": 1}',)), ("not finite", ("NaN", "Infinity", "-Infinity", "1e999")),
+        ("400 digits", ("an integer of 400 digits",)),
+    )
+
+    def short(self, chosen):
+        """What `chosen`, a map of pointer to cells, fails to reach: a list of sentences."""
+        labels = [vlabel for vlabel, _literal in SHALLOW]
+        short = []
+        for which in POINTERS:
+            cells = chosen[which]
+            for key in KEYS:
+                met = {v for k, v, _g in cells if k == key}
+                if len(met) < 5:
+                    short.append("%s: key %s meets %d values" % (which, key, len(met)))
+            for label in labels:
+                met = {k for k, v, _g in cells if v == label}
+                if len(met) < len(KEYS) // 3:
+                    short.append("%s: value %s meets %d keys" % (which, label, len(met)))
+            for name, members in self.CLASSES:
+                met = {g for _k, v, g in cells if v in members}
+                if met != {0, 1, 2}:
+                    short.append("%s: %s meets the groups %s" % (which, name, sorted(met)))
+        run = {(k, v) for which in POINTERS for k, v, _g in chosen[which]}
+        for what, at, names in (("key", 0, KEYS), ("value", 1, labels)):
+            for name in names:
+                met = {c[2] for which in POINTERS for c in chosen[which] if c[at] == name}
+                if met != {0, 1, 2}:
+                    short.append("all pointers: %s %s meets the groups %s" % (what, name, sorted(met)))
+        short += ["no pointer: key %s with value %s" % (key, label)
+                  for key in KEYS for label in labels if (key, label) not in run]
+        return short
+
+    def test_the_cells_reach_every_key_value_class_and_event_group(self):
+        self.assertEqual(sorted(m for _name, members in self.CLASSES for m in members),
+                         sorted(vlabel for vlabel, _literal in SHALLOW))
+        self.assertEqual(self.short({which: shallow_cells(which) for which in POINTERS}), [])
+
+    def test_a_narrower_choice_falls_short(self):
+        full = {which: shallow_cells(which) for which in POINTERS}
+        product = [(key, vlabel, (ki + vi) % 3) for ki, key in enumerate(KEYS)
+                   for vi, (vlabel, _literal) in enumerate(SHALLOW)]
+        cuts = [("one cell in five", {which: product[pi::5] for pi, which in enumerate(POINTERS)}),
+                ("one group", {which: [(k, v, 0) for k, v, _g in full[which]] for which in POINTERS}),
+                ("one group a key", {which: [(k, v, KEYS.index(k) // 3 % 3) for k, v, _g in full[which]]
+                                     for which in POINTERS})]
+        cuts += [("without the value %s" % label,
+                  {which: [c for c in full[which] if c[1] != label] for which in POINTERS})
+                 for label, _literal in SHALLOW]
+        cuts += [("without the key %s" % key,
+                  {which: [c for c in full[which] if c[0] != key] for which in POINTERS})
+                 for key in KEYS]
+        for name, chosen in cuts:
+            with self.subTest(cut=name):
+                self.assertNotEqual(self.short(chosen), [])
+
+
 class PointerMatrixTest(PointerBase):
     """R1: for each pointer (a) to (e) with one key replaced, no hook raises. The deep files run
     where the parser loads them, for R3's keys (R8's time)."""
 
     def run_matrix(self, which):
-        """Each key and value runs every event but the session events, which take one transcript
-        group per (key, value), turning with both: each key and each value meets all three groups,
-        and the file stays under R8's 100 s (the full product takes over 90 s a pointer)."""
+        """Each cell of `shallow_cells` runs every event but the session events, which take the
+        cell's one transcript group: over the five pointers each key and each value meets all
+        three groups. `MatrixChoiceTest` holds what the cells reach."""
         doc = self.pointer(which)
         groups, rest = self.events()
-        for ki, key in enumerate(KEYS):
-            for vi, (vlabel, literal) in enumerate(SHALLOW):
-                text = self.text(doc, key, literal)
-                for elabel, event, payload in groups[(ki + vi) % 3] + rest:
-                    with self.subTest(pointer=which, key=key, value=vlabel, event=elabel):
-                        self.assertIsInstance(self.call(text, event, payload), dict)
+        for key, vlabel, group in shallow_cells(which):
+            text = self.text(doc, key, dict(SHALLOW)[vlabel])
+            for elabel, event, payload in groups[group] + rest:
+                with self.subTest(pointer=which, key=key, value=vlabel, event=elabel):
+                    self.assertIsInstance(self.call(text, event, payload), dict)
         # The parsed deep files, for R3's keys: one shape and one session event a key, turning,
         # with every other event (R3's own tests run the session events with both shapes).
         shapes = (("a list nested 100,000 deep", _DEEP), ("a mapping nested 100,000 deep", _DEEP_MAP))
-        pi = "abcde".index(which)
+        pi = POINTERS.index(which)
         for ki, key in enumerate(TEXT_KEYS):
             vlabel, literal = shapes[(ki + pi) % 2]
             if not parser_loads(literal):
@@ -469,6 +545,96 @@ class TextFieldTest(PointerBase):
                 resp = self.call(self.text(doc, "successor_cid", literal), "PreInvocation",
                                  self.payload(self.tpath, 3))
                 self.assertIn("already handed over to %s" % UNREADABLE, self.message(resp))
+
+
+class GuardCallTest(PointerBase):
+    """Guard calls the matrix misses, or meets under one pointer alone and so with a third of the
+    values: each with every value of `SHALLOW` its guard refuses, whatever cells the matrix runs.
+    `_handover_callout`'s guard on `written_unspawned` has no test: the value is compared by
+    `==` alone, and nothing a pointer holds but that string equals it."""
+
+    NOT_TEXT = tuple(cell for cell in SHALLOW if cell[0] != "a string")
+    NOT_NUMBER = tuple(cell for cell in SHALLOW if cell[0] not in ("7", "-7", "1.5"))
+
+    def test_a_reset_that_is_no_time_reads_as_absent(self):
+        for value, want in (("2026-12-31T00:00:00Z", "2026-12-31T00:00:00Z"), ("soon", None), ("", None)):
+            with self.subTest(value=value):
+                got = band.normalize_auggie_usage({"used": 1, "limit": 2, "resetAt": value})
+                self.assertEqual((got["used_ratio"], got["reset_at"]), (0.5, want))
+
+    def test_stop_reads_a_deep_conversation_id_as_absent(self):
+        payload = self.stop_payload()
+        del payload["conversationId"]
+        meter = {"estimated_tokens": 320000, "ceiling_tokens": 350000, "mark": "RESPAWN"}
+        for vlabel, value in IN_MEMORY:
+            with self.subTest(value=vlabel):
+                self.assertEqual(evaluate_stop_handover(payload, dict(meter, conversation_id=value), {}),
+                                 (True, "respawn"))
+
+    def test_a_malformed_swarm_notice_mark_is_no_change_to_write(self):
+        for label, prev, writes in (("a notice to take back", "cutoff", 1), ("absent", None, 0),
+                                    ("7", 7, 0), ("[1]", [1], 0)) + tuple(
+                                        (vlabel, value, 0) for vlabel, value in IN_MEMORY):
+            with self.subTest(value=label), mock.patch.object(hooks, "patch_meter") as patch:
+                self.assertEqual(hooks._swarm_notices(CID, {"last_notified_swarm": prev}, {},
+                                                      "PreInvocation"), [])
+                self.assertEqual(patch.call_count, writes)
+
+    def test_a_malformed_state_still_gets_the_respawn_notice(self):
+        doc = self.pointer("c")
+        want = self.message(self.call(self.text(doc, "handover_state"), "SessionStart", self.payload()))
+        self.assertIn("reached RESPAWN (320k/350k tokens)", want)
+        for vlabel, literal in self.NOT_TEXT:
+            with self.subTest(value=vlabel):
+                resp = self.call(self.text(doc, "handover_state", literal), "SessionStart", self.payload())
+                self.assertEqual(self.message(resp), want)
+
+    def test_each_meter_notice_reads_a_malformed_number_as_absent(self):
+        for which, mark, words in (("c", "CHECKPOINT", "Finish the current unit"),
+                                   ("c", "RESPAWN", "Do not compact"),
+                                   ("e", "RESPAWN", "in this /swarm worker")):
+            doc = dict(self.pointer(which), mark=mark, estimated_tokens=290000)
+            for key, shown in (("estimated_tokens", "0k/350k"), ("ceiling_tokens", "290k/350k")):
+                for vlabel, literal in self.NOT_NUMBER:
+                    with self.subTest(notice=words, key=key, value=vlabel):
+                        resp = self.call(self.text(doc, key, literal), "SessionStart", self.payload())
+                        self.assertIn("reached %s (%s tokens)" % (mark, shown), self.message(resp))
+                        self.assertIn(words, self.message(resp))
+
+    def test_the_context_line_reads_every_malformed_number_as_absent(self):
+        snap = {"band": {"band": "steady"}, "context": {"mark": "OK"}}
+        want = format_band_markdown(snap)
+        self.assertIn("ctx `0k/350k` (0%)", want)
+        for key in ("estimated_tokens", "ceiling_tokens", "ratio"):
+            for vlabel, literal in self.NOT_NUMBER:
+                with self.subTest(key=key, value=vlabel):
+                    context = {"mark": "OK", key: json.loads(literal)}
+                    self.assertEqual(format_band_markdown(dict(snap, context=context)), want)
+
+    def test_an_owner_turn_reads_every_malformed_turn_count_as_none(self):
+        doc = self.pointer("c")
+        for vlabel, literal in self.NOT_NUMBER:
+            with self.subTest(value=vlabel):
+                self.call(self.text(doc, "user_turns", literal), "PreInvocation",
+                          self.payload(self.owner_tpath, 0))
+                self.assertEqual(read_meter(CID)["user_turns"], 1)
+
+    def test_an_unattached_successor_with_no_readable_start_has_no_minutes(self):
+        ptr = {"successor_cid": SUCC}
+        for key in ("created_at", "handover_created_at"):
+            self.assertEqual(handover_unattached_minutes(dict(ptr, **{key: iso(self.now - 3600)}),
+                                                         now=self.now), 60)
+            for vlabel, literal in SHALLOW:  # "x" is text, and no time
+                with self.subTest(key=key, value=vlabel):
+                    self.assertIsNone(handover_unattached_minutes(dict(ptr, **{key: json.loads(literal)}),
+                                                                  now=self.now))
+
+    def test_a_session_mode_that_is_not_text_is_interactive(self):
+        self.assertEqual(hooks._session_mode({}, {"session_mode": "unattended"}), "unattended")
+        for vlabel, literal in self.NOT_TEXT:
+            with self.subTest(value=vlabel):
+                self.assertEqual(hooks._session_mode({}, {"session_mode": json.loads(literal)}),
+                                 "interactive")
 
 
 class NullSuccessorTest(PointerBase):

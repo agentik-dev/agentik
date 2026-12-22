@@ -107,6 +107,7 @@ IDLE = 60.0
 POLL = 1.0
 GRACE = 5.0
 WAIT_POLL = 5
+WAIT_FIRST, WAIT_GROWTH = 0.1, 1.5      # `wait`'s first sleep, and how much longer each next one is
 KEEP = 14 * 86400
 TAKE = 3
 DONE_SHOWN = 5
@@ -2847,16 +2848,19 @@ def followed(root, gid: str) -> str:
     return gid
 
 
-def wait(root, gid: str, poll=WAIT_POLL, timeout=None, sleep=None, clock=None, spawn=None,
+def wait(root, gid: str, poll=None, timeout=None, sleep=None, clock=None, spawn=None,
          alive=_alive, follow: bool = False, observe: bool = False) -> tuple[int, dict | None]:
     """(0, result) once result.json is there; (2, None) for an id neither queued nor
     done; (1, None) past `timeout` seconds. Unless observing, spawns `serve` at the first poll, and again
     only when runner.json names no live pid. `follow` (hw5 F3, `gate wait`): a load flake's
-    wait is its rerun's, and the flake's own result once its rerun is taken out."""
+    wait is its rerun's, and the flake's own result once its rerun is taken out. With no `poll`
+    it sleeps `WAIT_FIRST` after the first look, then `WAIT_GROWTH` times longer each time, at
+    most `WAIT_POLL`, and spawns again only `WAIT_POLL` or more after its last spawn, since a
+    runner still writing its name is not yet a live pid; a given `poll` is a fixed interval."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     if not isinstance(gid, str) or not ID.match(gid):
         return 2, None
-    t0, first = clock(), True
+    t0, spawned, nap = clock(), None, WAIT_FIRST if poll is None else poll
     while True:
         cur = followed(root, gid) if follow else gid
         r = _load(result_path(root, cur))
@@ -2867,13 +2871,17 @@ def wait(root, gid: str, poll=WAIT_POLL, timeout=None, sleep=None, clock=None, s
             if r is None and cur != gid:                # the rerun taken out: the flake's
                 r = _load(result_path(root, gid))
             return (0, resolved(root, r)) if r is not None else (2, None)
-        if not observe and (first or not alive((runner_info(root) or {}).get("pid"))):
-            (spawn or spawn_serve)(root)
-            first = False
+        if not observe and (spawned is None or not alive((runner_info(root) or {}).get("pid"))):
+            now = clock()
+            if spawned is None or poll is not None or now - spawned >= WAIT_POLL:
+                spawned = now
+                (spawn or spawn_serve)(root)
         left = None if timeout is None else timeout - (clock() - t0)
         if left is not None and left <= 0:
             return 1, None
-        sleep(poll if left is None else min(poll, left))
+        sleep(nap if left is None else min(nap, left))
+        if poll is None:
+            nap = min(nap * WAIT_GROWTH, WAIT_POLL)
 
 
 def drop(root, gid: str, fx: Fx | None = None, alive=_alive) -> tuple[int, str]:
