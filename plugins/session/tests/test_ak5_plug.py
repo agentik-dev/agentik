@@ -40,13 +40,18 @@ def box(tmp_path):
 
 
 def _env(home, **extra):
-    env = {"HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"),
+    env = {"HOME": str(home), "XDG_CACHE_HOME": os.environ["XDG_CACHE_HOME"],   # conftest's CACHE
            "XDG_STATE_HOME": str(home / ".local" / "state"),
            "XDG_CONFIG_HOME": str(home / ".config"),
            "XDG_DATA_HOME": str(home / ".local" / "share"),
            "PATH": "/usr/bin:/bin", "TERM": "dumb"}
     env.update(extra)
     return env
+
+
+def _cold(home):
+    """For `_env`: this HOME's own cache, empty until the test's first command fills it."""
+    return {"XDG_CACHE_HOME": str(home / ".cache")}
 
 
 def sh(box, *argv, launcher=S, **extra):
@@ -93,11 +98,14 @@ def _describe_in_bounds(box, launcher=S):
     """ak5's line 1, `under 1 s` (ck2's review 1, F1): the first, cold call's own CPU, which
     workers on the cores beside it do not stretch, and a second, warm call's wall, which a wait
     in `describe` breaks; a cold first spawn on a loaded box took 1.001 s of wall, a warm 0.08 s."""
+    cold = _cold(box[0])
+    assert not os.path.exists(cold["XDG_CACHE_HOME"])
     c0 = _children_cpu()
-    rc, out, _ = sh(box, "describe", "--json", launcher=launcher)
+    rc, out, _ = sh(box, "describe", "--json", launcher=launcher, **cold)
     cpu = _children_cpu() - c0
+    assert list((box[0] / ".cache" / "agentik" / "pycache").rglob("cli.*.pyc"))
     t0 = time.monotonic()
-    rc2, out2, _ = sh(box, "describe", "--json", launcher=launcher)
+    rc2, out2, _ = sh(box, "describe", "--json", launcher=launcher, **cold)
     took = time.monotonic() - t0
     assert cpu < 1.0 and took < 1.0, (cpu, took)
     assert (rc2, out2) == (rc, out)
@@ -278,13 +286,50 @@ SECRET_READS = (("describe", "--json"), ("describe", "config", "--json"),
                 ("doctor",), ("status",), ("gate", "status"), ("unattended", "status"))
 
 
+VERBS = tuple(" ".join(a) for a in SECRET_READS)
+# Every read in one process: what a launcher's start for each would print, one after another.
+END = "-- the end of one read --"
+_DRIVER = r"""
+import io, sys
+from contextlib import redirect_stderr, redirect_stdout
+from claude_session import cli
+END = "-- the end of one read --"
+for argv in sys.argv[1:]:
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        try:
+            cli.main(argv.split())
+        except SystemExit:
+            pass
+        except BaseException as e:
+            print(repr(e), file=sys.stderr)
+    sys.stdout.write(out.getvalue() + "\n" + err.getvalue() + "\n" + END + "\n")
+"""
+
+
+def driven(box, **extra):
+    """What SECRET_READS print on both streams, each run by `_DRIVER` in one process."""
+    home, cwd = box
+    p = subprocess.run([sys.executable, "-c", _DRIVER, *VERBS], cwd=str(cwd),
+                       env=_env(home, PYTHONPATH=LIB_PATH, **extra),
+                       capture_output=True, timeout=120)
+    out, err = p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
+    assert p.returncode == 0 and out.count(END) == len(VERBS), (p.returncode, out, err)
+    return out, err
+
+
+LAUNCHED = "block"          # the one form whose reads go through the real launcher as well
+
+
 @pytest.mark.parametrize("form", sorted(SECRET_FILES))
 def test_a_secret_is_in_no_output(box, form):
     home, _ = box
     u = user_file(home, SECRET_FILES[form])
     for extra in ({}, {"CLAUDE_CODE_SESSION_ID": SID}):
-        for argv in SECRET_READS:
-            rc, out, err = sh(box, *argv, **extra)
+        said = [(VERBS, *driven(box, **extra))]
+        if form == LAUNCHED:
+            said += [(argv, *sh(box, *argv, **extra)[1:]) for argv in SECRET_READS]
+        for argv, out, err in said:
             for part in (SECRET, "s3cr3t"):
                 assert part not in out and part not in err, (form, argv, extra, out, err)
     rc, d = config(box, "gate.ntfy_topic")
@@ -468,21 +513,6 @@ def test_doctor_with_a_file_it_cannot_read(box, layer, how):
 
 # ---- review 2, R2-F1: no message quotes a layer file's text, whatever the line holds --------
 
-_DRIVER = r"""
-import io, sys
-from contextlib import redirect_stderr, redirect_stdout
-from claude_session import cli
-for argv in sys.argv[1:]:
-    out, err = io.StringIO(), io.StringIO()
-    with redirect_stdout(out), redirect_stderr(err):
-        try:
-            cli.main(argv.split())
-        except SystemExit:
-            pass
-        except BaseException as e:
-            print(repr(e), file=sys.stderr)
-    sys.stdout.write(out.getvalue() + "\n" + err.getvalue() + "\n")
-"""
 X = "{X}"
 BROKEN = ("gate:\n  ntfy_topic:\n    {X}\n", "gate:\n  ntfy_topic {X}\n",
           "gate: {{ntfy_topic {X}}}\n", "gate: {{wall: 1, {X}}}\n",
@@ -491,7 +521,6 @@ BROKEN = ("gate:\n  ntfy_topic:\n    {X}\n", "gate:\n  ntfy_topic {X}\n",
           "gate:\n  - {X}\n", "{X}\n", "gate:\n  ntfy_topic: '{X}' b\n",
           "gate:\n  {X}: [1\n", "gate:\n    ntfy_topic: a\n  {X}\n") + tuple(
           "gate:\n  ntfy_topic: a" + sep + "{X} b\n" for sep in "\f\v\x1c\x1d\x1e\x85 ")
-VERBS = tuple(" ".join(a) for a in SECRET_READS)
 
 
 @pytest.mark.parametrize("where", ["user", "repo"])
@@ -504,10 +533,7 @@ def test_a_secret_in_any_broken_shape_is_in_no_output(box, where):
         else:
             repo_file(cwd, "session:\n" + "".join("  " + ln + "\n" for ln in text.rstrip("\n").split("\n")))
         for extra in ({}, {"CLAUDE_CODE_SESSION_ID": SID}):
-            p = subprocess.run([sys.executable, "-c", _DRIVER, *VERBS], cwd=str(cwd),
-                               env=_env(home, PYTHONPATH=LIB_PATH, **extra),
-                               capture_output=True, timeout=120)
-            both = p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
+            both = "".join(driven(box, **extra))
             assert "s3cr3t" not in both, (where, shape, extra, both)
 
 
@@ -683,10 +709,11 @@ def test_reads_write_nothing(box):
     home, cwd = box
     user_file(home, "defaults:\n  effort: max\ntiers:\n  build: {model: sonnet}\n")
     repo_file(cwd, "session:\n  efort: low\n")
-    before = _tree(home)
+    before, cold = _tree(home), _cold(home)
     for argv in (("describe", "--json"), ("describe", "config", "--json"),
                  ("describe", "config", "--json", "effort"),
                  ("describe", "config", "--json", "nosuch"), ("describe",)):
-        sh(box, *argv)
-    sh(box, "describe", "config", "--json", CLAUDE_CODE_SESSION_ID=SID)
+        sh(box, *argv, **cold)
+    sh(box, "describe", "config", "--json", CLAUDE_CODE_SESSION_ID=SID, **cold)
+    assert (home / ".cache" / "agentik" / "pycache").is_dir()
     assert _tree(home) == before
