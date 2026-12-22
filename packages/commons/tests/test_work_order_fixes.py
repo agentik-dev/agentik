@@ -262,6 +262,43 @@ class TestX2SecondImport(Fixture):
         self.assertEqual(it["dropme"]["close_reason"], "2025-10-02 a better word")
 
 
+    def test_x2_a_done_line_that_opens_with_now_is_no_retirement(self):
+        """A person's `withdrawn now ...`, its row still in the file: one `closed_at`."""
+        for line in ("handoff-11: eleven, withdrawn now part of row 12",
+                     "handoff-11: eleven, withdrawn now alpha",
+                     "handoff-11: eleven, withdrawn history/rows/alpha/row.md"):
+            with self.subTest(line):
+                self.setUp()
+                self.checked()
+                self.done(line)
+                self.checked(NOW + DAY)
+                it = self.items()
+                self.assertEqual((it["handoff-11"]["status"], it["handoff-11"]["closed_at"]),
+                                 ("withdrawn", state_db.iso(NOW + DAY)))
+                for days in (2, 3):
+                    self.checked(NOW + days * DAY)
+                    self.assertEqual(self.items(), it)
+                self.done()                     # nor once the line is gone
+                self.checked(NOW + 4 * DAY)
+                self.assertEqual(self.items(), it)
+
+    def test_x2_a_done_line_of_a_retired_row_closes_it_once_it_is_loose(self):
+        self.checked()
+        self.row("ten")
+        self.write_handoff(changed(10, where="history/rows/ten/row.md"))
+        self.checked(NOW + DAY)
+        self.done("handoff-10: ten, dropped as too big")
+        self.checked(NOW + 2 * DAY)
+        self.assertEqual(self.items()["handoff-10"]["closed_at"], state_db.iso(NOW + DAY))
+        self.write_handoff(ROWS)
+        self.checked(NOW + 3 * DAY)
+        it = self.items()
+        self.assertEqual((it["handoff-10"]["status"], it["handoff-10"]["close_reason"]),
+                         ("dropped", "as too big"))
+        self.checked(NOW + 4 * DAY)
+        self.assertEqual(self.items(), it)
+
+
 class TestX3WayBack(Fixture):
     ASIDE = {"id", "imported_at", "closed_at", "work_item_id"}
 
@@ -298,6 +335,105 @@ class TestX3WayBack(Fixture):
         self.assertEqual(self.rows(), whole)
 
 
+    def lose_the_store(self):
+        self.state("export", str(self.root))
+        for path in self.tmp.glob("state.db*"):
+            path.unlink()
+        self.state("import", str(self.root))
+
+    def tombstones(self):
+        doc = json.loads((self.root / "state" / "snapshot-open.json").read_text())
+        return {t["key"]: t for t in doc["closed_tombstones"]}
+
+    def test_x3_a_retired_row_that_goes_loose_again_after_a_lost_store(self):
+        self.checked()
+        for argv in (("close", "handoff-11", "--status", "withdrawn"), ("close", "handoff-16")):
+            self.assertEqual(self.work(*argv)[0], 0)
+        self.row("ten")
+        self.write_handoff(changed(10, where="`history/rows/ten/row.md`"))
+        self.checked()
+        for _again in (1, 2):           # a restored store's own snapshot tells it too
+            self.lose_the_store()
+            self.checked()
+            self.assertEqual(self.items()["handoff-10"]["status"], "withdrawn")
+        told = self.tombstones()
+        plain = {"id", "records_repo", "key", "status", "closed_at", "done_date"}
+        self.assertEqual({k: set(t) - plain for k, t in told.items() if set(t) != plain},
+                         {"handoff-10": {"where_ref"}})
+        self.assertEqual(told["handoff-10"]["where_ref"], "history/rows/ten/row.md")
+        self.write_handoff(ROWS)
+        self.checked(NOW + DAY)
+        self.assertEqual(self.facts("handoff-10"), ("open", 10, 6, "S2", None, None))
+        it = self.items()
+        self.assertEqual((it["handoff-10"]["closed_at"], it["handoff-10"]["close_reason"],
+                          it["handoff-10"]["where_ref"]), (None, None, "-"))
+        self.assertEqual((it["handoff-11"]["status"], it["handoff-16"]["status"]),
+                         ("withdrawn", "closed"))       # a person's own closures stand
+        rc, out, err = self.work("order", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertIn((10, "ten"), [(r["n"], r["title"]) for r in json.loads(out)["steps"]])
+        self.checked(NOW + 2 * DAY)
+        self.assertEqual(self.items(), it)
+
+    def test_x3_a_retirement_closes_the_open_item_of_another_store(self):
+        """The file restored over a store that holds the row open: it stays the import's own."""
+        self.checked()
+        kept = self.store_copy()
+        self.row("ten")
+        self.write_handoff(changed(10, where="history/rows/ten/row.md"))
+        self.checked()
+        self.state("export", str(self.root))
+        self.put_store(kept)
+        self.state("import", str(self.root))
+        self.assertEqual(self.items()["handoff-10"]["status"], "withdrawn")
+        self.write_handoff(ROWS)
+        self.checked(NOW + DAY)
+        self.assertEqual(self.facts("handoff-10"), ("open", 10, 6, "S2", None, None))
+
+    def store_copy(self):
+        for path in self.tmp.glob("state.db-*"):
+            self.assertEqual(path.stat().st_size if path.name.endswith("-wal") else 0, 0, path)
+        return Path(self.db).read_bytes()
+
+    def put_store(self, data):
+        for path in self.tmp.glob("state.db*"):
+            path.unlink()
+        Path(self.db).write_bytes(data)
+
+    def test_x3_a_carried_closure_has_the_stores_own_mark(self):
+        """A standing file's retirement of an item the store closed another way is not told."""
+        self.checked()
+        self.row("ten")
+        self.write_handoff(changed(10, where="history/rows/ten/row.md"))
+        self.checked()
+        self.state("export", str(self.root))
+        c = self.open()
+        c.execute("UPDATE work_items SET status = 'closed', closed_at = NULL, where_ref = '-' "
+                  "WHERE key = 'handoff-10'")
+        c.close()
+        self.state("export", str(self.root))
+        told = self.tombstones()["handoff-10"]
+        self.assertEqual(told["status"], "closed")
+        self.assertNotIn("where_ref", told)
+        self.state("import", str(self.root))
+
+
+ROW_LINK = "[row](history/rows/child1/row.md)"
+LINK_MARKS = ("", ".", " .", "/", " /", "./", "/.", "..", "\u00a0.", "\u200b", " `.`", " <>", ")",
+              "]")
+LINKED = tuple(link + mark for link in (
+    ROW_LINK, "[row](./History/rows/child1/ 'the row')", "[history/rows/child1/row.md][1]",
+    "[`history/rows/child1`](the-plan)", "[row] (history/rows/child1/row.md)",
+    ROW_LINK + " " + ROW_LINK) for mark in LINK_MARKS) + (
+    "./" + ROW_LINK, "`" + ROW_LINK + "`.", "<" + ROW_LINK + ">.", "(" + ROW_LINK + ") .",
+    ROW_LINK * 2, ROW_LINK + " / " + ROW_LINK + " .", ROW_LINK + " history/rows/child1/row.md.",
+    "[a](history/rows/child1/row.md) [b](history/rows/child1/row.md)")
+OTHER_LINKS = (
+    "[the brief](history/rows/child1/brief.md).", "[a](b) [c](d).", "see " + ROW_LINK,
+    ROW_LINK + " and the plan", ROW_LINK + ", " + ROW_LINK, "[notes](history/rows/).",
+    ROW_LINK + " [the brief](history/rows/child1/brief.md)")
+
+
 class TestX4Lines(Fixture):
     NEAR = ("` history/rows/child1/row.md`", " history /rows/ child1/row.md",
             "`history/rows/child1/row.md", "History/Rows/child1/row.md",
@@ -324,6 +460,25 @@ class TestX4Lines(Fixture):
                 self.assertEqual((rc, out), (2, ""), err)
                 self.assertEqual(err.count("HANDOFF.md:%d" % (FIRST_LINE + 2)), 1, err)
                 self.assertEqual(self.store_bytes(), before)
+
+    def test_x4_a_link_with_a_mark_after_it_is_refused(self):
+        """W26 for a composition of its marks, and for two links to the row's file."""
+        self.checked()
+        before = self.store_bytes()
+        for form in LINKED:
+            with self.subTest(form):
+                self.write_handoff(changed(5, where=form))
+                with self.assertRaises(state_db.HandoffRefused) as caught:
+                    self.checked()
+                self.assertIn("HANDOFF.md:%d: " % (FIRST_LINE + 2), str(caught.exception))
+                self.assertEqual(self.store_bytes(), before)
+
+    def test_x4_a_link_elsewhere_or_among_words_is_a_reference(self):
+        for form in OTHER_LINKS:
+            with self.subTest(form):
+                self.write_handoff(changed(5, where=form))
+                self.checked()
+                self.assertEqual(self.items()["handoff-5"]["where_ref"], form)
 
     def test_x4_another_file_and_free_text_are_references(self):
         for form in self.FREE:

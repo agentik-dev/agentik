@@ -193,6 +193,20 @@ class TestR2Reader(unittest.TestCase):
             doc[where][0] = ["a"]
             self.assertTrue(self.fault(doc).startswith(where + "[0]: "))
 
+    def test_a_tombstones_where_ref_is_another_rows_folder(self):
+        """The one key a tombstone may have over its six, in version 2 alone: a retired row's."""
+        good = tomb(3, "handoff-10", status="withdrawn", where_ref="history/rows/ten/row.md")
+        doc = as_v2(snap(tombs=[good]))
+        self.assertEqual(state_db._read_snapshot(data_of(doc)), doc)
+        self.assertTrue(self.fault(snap(tombs=[good])).startswith("closed_tombstones[0]: "))
+        for bad in ({"where_ref": None}, {"where_ref": 5}, {"where_ref": "SECRET"},
+                    {"where_ref": "history/rows/SECRET/"}, {"status": "closed"}, {"key": "ten"},
+                    {"where_ref": "history/rows/SECRET\ud800/row.md"}):
+            with self.subTest(repr(bad)):
+                why = self.fault(as_v2(snap(tombs=[dict(good, **bad)])))
+                self.assertTrue(why.startswith("closed_tombstones[0].where_ref: "), why)
+                self.assertNotIn("SECRET", why)
+
     def test_the_top_of_the_file(self):
         for value in (None, "agentik.snapshot/3", 1, ["agentik.snapshot/1"]):
             self.assertTrue(self.fault(dict(self.good(), schema=value)).startswith("schema: "))
