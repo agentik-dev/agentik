@@ -62,12 +62,13 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import unicodedata
 
 from . import questions
 from .ask import LOCK, NEW_WAIT
 from .common import (GIT_TIMEOUT, Refusal, bounded, commit_texts, disk_text, held, keeps_crlf,
-                     on_disk, read_text, records_of, write_text)
+                     on_disk, read_text, records_of, write_text, TEMP_PREFIX)
 from .ledger import (DATE, IN_FORCE, READ_FORMAT, TREE_SESSION, amended, display,
                      final_parenthetical, folded, format_of, is_every, is_tree, lint, load,
                      ordered, parse)
@@ -78,7 +79,8 @@ from .tree import (REPO_VARIABLES, SCOPE_COMMAND, canonical, ceiling_for, first_
 
 __all__ = ["cmd_render", "block", "apply", "tilde", "is_ledger", "block_bytes", "growth",
            "tail_note", "tree_file", "list_gate", "gate_said", "holds_markers", "invited",
-           "hand_said", "companion_agents", "seed_agents_text",
+           "hand_said", "companion_agents", "seed_agents_text", "same_file", "hard_names",
+           "link_again",
            "BEGIN", "END", "TARGET", "AGENTS_TARGET", "GATES"]
 
 BEGIN = "<!-- BEGIN GENERATED: decisions -->"
@@ -87,13 +89,103 @@ TARGET = "CLAUDE.md"
 AGENTS_TARGET = "AGENTS.md"
 
 
-def companion_agents(path, into=None):
+def same_file(first, second):
+    """True when two paths are one file: for a `first` that exists, the same device and
+    inode (a symbolic or a hard link, or another case on a case-insensitive disk); else the
+    same resolved path, as a link to a file not yet written."""
+    if os.path.exists(first):
+        try:
+            return os.path.samefile(first, second)
+        except OSError:
+            return False
+    return os.path.realpath(first) == os.path.realpath(second)
+
+
+def identity(name):
+    """The device, inode, size and modification time in nanoseconds of the name itself, never
+    of what a link names; None where it is absent. The last two tell a save in place. The
+    inode's own change time is no part of it: a replace of the file's other name moves it."""
+    try:
+        found = os.lstat(name)
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
+
+
+def hard_names(path):
+    """The AGENTS.md beside `path` where it is one file with `path` by a hard link: its real
+    path, with its `identity`. Only where `path` is the CLAUDE.md of its folder, in any case
+    where the disk folds it; a write of any other file parts the names, so its header never
+    reaches CLAUDE.md. A write replaces the file at `path`'s real path, so this name would be
+    left on the old one; `link_again` takes it after the write. A symbolic link that spells
+    CLAUDE.md in another case, on a disk that folds it, is no hard link."""
+    if not os.path.exists(path):
+        return {}
+    folder, given = os.path.split(os.path.abspath(path))
+    if given != TARGET and not (_case_blind(folder) and _fold(given, True) == _fold(TARGET, True)):
+        return {}
+    real = os.path.realpath(path)
+    name = os.path.realpath(os.path.join(folder, AGENTS_TARGET))
+    kept = identity(name)
+    if name.casefold() == real.casefold() or kept is None or kept != identity(real):
+        return {}
+    return {name: kept}
+
+
+def link_again(path, names, verb, err):
+    """Make each of `names` (`hard_names`, read before `path` was written) a hard link of the
+    file now at `path`, by one rename each, so no name is ever absent. Return the names that
+    are links of it now. A name that another process has replaced, deleted, turned into a link
+    or saved in place since is left as it is, with a warning on `err`: its identity is read
+    directly before the rename. What is put there between that look and the rename is not told
+    apart, and is replaced."""
+    real, linked = os.path.realpath(path), []
+    for name, kept in names.items():
+        if same_file(name, real):
+            linked.append(name)
+            continue
+        try:
+            fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=os.path.dirname(name))
+            os.close(fd)
+            os.unlink(temp)  # `os.link` takes a free name alone
+            os.link(real, temp)
+            try:
+                ours = identity(name) == kept
+                if ours:
+                    os.replace(temp, name)
+            except OSError:
+                os.unlink(temp)
+                raise
+            if not ours:
+                os.unlink(temp)
+        except OSError as why:
+            ours = identity(name) == kept
+            if ours:
+                raise Refusal("%s: %s is written, and %s, a hard link of it before, could not "
+                              "be linked to it again: %s; it holds the old text"
+                              % (verb, display(path), display(name), why.strerror or why))
+        if ours:
+            linked.append(name)
+        else:
+            err.write("%s: warning: %s is left as it is: it was a hard link of %s, and "
+                      "another process changed it during the write\n"
+                      % (verb, display(name), display(path)))
+    return linked
+
+
+def companion_agents(path, into=None, relinks=False):
     """Return the AGENTS.md path beside `path` when `into` is unset and AGENTS.md exists
-    with GENERATED markers; else None."""
+    with GENERATED markers; else None. An AGENTS.md that is one file with the CLAUDE.md
+    beside it is no companion. `relinks` says the caller keeps a hard link (`link_again`);
+    for one that does not, its write parts the two names, so a hard-linked AGENTS.md stays
+    a companion and neither name is left stale."""
     if into:
         return None
     cand = os.path.join(os.path.dirname(path), AGENTS_TARGET)
     if is_ledger(cand, path) or not os.path.exists(cand):
+        return None
+    claude = os.path.join(os.path.dirname(path), TARGET)
+    if same_file(cand, claude) and (relinks or not hard_names(claude)):
         return None
     try:
         old = read_text(cand)
@@ -542,14 +634,8 @@ def tilde(path):
 
 
 def is_ledger(target, ledger):
-    """True when `target` is the ledger file: for a target that exists, the same file (a
-    hard link, or another case on a case-insensitive disk); else the same resolved path."""
-    if os.path.exists(target):
-        try:
-            return os.path.samefile(target, ledger)
-        except OSError:
-            return False
-    return os.path.realpath(target) == os.path.realpath(ledger)
+    """True when `target` is the ledger file (`same_file`)."""
+    return same_file(target, ledger)
 
 
 def fold_tails(text):
@@ -921,10 +1007,12 @@ def cmd_tree(args, ledger, path, out, err, ceiling):
     was, crlf = disk_text(target), keeps_crlf(target)
     # s4f2 review r1 B2: by the module's `commit_texts`, which a format-2 `render` joins
     # to the write of its ledger, so a failure at any replace leaves no file written
+    linked = hard_names(target)
     commit_texts([(target, text)])
-    gates = list_gate(target, err)
+    linked = link_again(target, linked, "render", err)
+    gates = [(name, list_gate(name, err)) for name in [target] + linked]
     out.write("render: wrote %s: %s\n" % (display(target), growth(was, text, crlf)))
-    gate_said(out, "render", [(target, gates)])
+    gate_said(out, "render", gates)
     return 0
 
 
@@ -1038,7 +1126,7 @@ def render_block(args, ledger, path, out, err):
     new = apply(old, block(ledger, path, target), display(target))
     if args.check:
         rc = check(old, new, ledger, path, target, out, err, ceiling)
-        comp = companion_agents(path, args.into)
+        comp = companion_agents(path, args.into, relinks=True)
         if comp is not None:
             old_a = read_text(comp)
             refuse_another(old_a, comp, path, "render")
@@ -1057,8 +1145,9 @@ def render_block(args, ledger, path, out, err):
         notes.append((target, was, new, crlf))
     want_agents = getattr(args, "agents_md", False) and not args.into
     comp = (os.path.join(os.path.dirname(path), AGENTS_TARGET) if want_agents
-            else companion_agents(path, args.into))
-    if comp is not None and not is_ledger(comp, path):
+            else companion_agents(path, args.into, relinks=True))
+    linked = hard_names(target)
+    if comp is not None and not is_ledger(comp, path) and not same_file(comp, target):
         old_a = read_text(comp) if os.path.exists(comp) else ""
         if want_agents and not holds_markers(old_a):
             apply(old_a, "", display(comp))
@@ -1084,6 +1173,7 @@ def render_block(args, ledger, path, out, err):
                 notes.append((comp, was_a, new_a, crlf_a))
     if writes:
         commit_texts(writes)
+        linked = link_again(target, linked, "render", err)
     listed = []
     for dest, before, after, crlf_d in notes:
         if after is None:
@@ -1091,6 +1181,7 @@ def render_block(args, ledger, path, out, err):
         else:
             out.write("render: wrote %s: %s\n" % (display(dest), growth(before, after, crlf_d)))
         listed.append((dest, list_gate(dest, err)))
+    listed += [(name, list_gate(name, err)) for name in linked]
     gate_said(out, "render", listed)
     return 0
 
