@@ -1254,17 +1254,11 @@ def _upsert_gate(conn, row: tuple) -> None:
         "THEN gate_jobs.target_repo_id END", row)
 
 
-def record_gate_result(conn, result: dict, path) -> None:
-    """Write `result` to `path` (0600, a temp file in its folder, `os.replace`) as the gate
-    writes it, then upsert its `gate_jobs` row; a database failure raises after the file
-    stands (hq ADR 138: both forms). The row is converted first, so a result `_gate_row`
-    refuses (no string `id`, an `exit` or `seconds` the store cannot hold) raises
-    `ValueError` and writes neither the file nor the row. The row's repository is read with git
-    after the file stands and before the lock. A result whose `COVERAGE` is not kept is one
-    `import_issues` line, in a run of its own, and its row's other values are written."""
-    path = os.fspath(path)
-    row = _gate_row(result, path)
-    _write_atomic(path, (json.dumps(result, indent=1) + "\n").encode("utf-8"), 0o600)
+def _write_gate_row(conn, result: dict, row: tuple, path: str) -> None:
+    """The one write of a result's `gate_jobs` row, whichever writer made or found its file. The
+    row's repository is read with git before the lock (`gate_target`). A result whose `COVERAGE`
+    is not kept is one `import_issues` line, in a run of its own, and its row's other values are
+    written."""
     targets = {row[1]: gate_target(row[1])}
     with _immediate(conn):
         now = time.time()
@@ -1277,13 +1271,24 @@ def record_gate_result(conn, result: dict, path) -> None:
             _run_end(conn, run_id, now, {"gate_jobs": 1})
 
 
+def record_gate_result(conn, result: dict, path) -> None:
+    """Write `result` to `path` (0600, a temp file in its folder, `os.replace`) as the gate
+    writes it, then upsert its `gate_jobs` row; a database failure raises after the file
+    stands (hq ADR 138: both forms). The row is converted first, so a result `_gate_row`
+    refuses (no string `id`, an `exit` or `seconds` the store cannot hold) raises
+    `ValueError` and writes neither the file nor the row. The row is `_write_gate_row`'s."""
+    path = os.fspath(path)
+    row = _gate_row(result, path)
+    _write_atomic(path, (json.dumps(result, indent=1) + "\n").encode("utf-8"), 0o600)
+    _write_gate_row(conn, result, row, path)
+
+
 def upsert_gate_result(conn, result: dict, path) -> None:
     """Upsert the `gate_jobs` row of `result`, whose file stands at `path` already: the file is
     neither read nor written. A result `_gate_row` refuses raises `ValueError` before any
-    write."""
-    row = _gate_row(result, os.fspath(path))
-    with _immediate(conn):
-        _upsert_gate(conn, row)
+    write. The row is `_write_gate_row`'s, as `record_gate_result`'s is."""
+    path = os.fspath(path)
+    _write_gate_row(conn, result, _gate_row(result, path), path)
 
 
 def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
