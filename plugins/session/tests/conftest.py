@@ -18,6 +18,7 @@ test, what an earlier test's own code compiled to. A test that means a cold star
 where the cache goes, names an `XDG_CACHE_HOME` of its own.
 """
 import atexit
+import contextlib
 import os
 import shutil
 import sys
@@ -123,8 +124,10 @@ def forget_made_code(*roots) -> None:
         shutil.rmtree(prefix / at.lstrip("/"), ignore_errors=True)
     for folder, ours in ((CACHE, "agentik"), (CACHE / "agentik", "pycache")):
         for p in (folder.iterdir() if folder.is_dir() else ()):
-            if p.name != ours:
-                shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+            if p.name != ours:              # one may go as we look: a job outlives its test
+                shutil.rmtree(p, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    p.unlink()
 
 
 @pytest.fixture(autouse=True)
