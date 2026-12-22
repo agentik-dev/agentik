@@ -196,16 +196,15 @@ class Git:
         return self._line
 
 
-def records_home(path):
+def records_home(path, resolver=None):
     """(whether the repository at `path` keeps its records out of its tree, their folder or
-    None), by the suite's one resolver where the caller carries it; else they are its own."""
-    try:
-        import agentik_records
-    except ImportError:
+    None), by the suite's one records resolver where the caller hands its module in (`resolve`
+    and `NoRepo` of it are used); with none handed in they are its own."""
+    if resolver is None:
         return False, None
     try:
-        answer = agentik_records.resolve(path)
-    except (agentik_records.NoRepo, OSError, subprocess.SubprocessError):
+        answer = resolver.resolve(path)
+    except (resolver.NoRepo, OSError, subprocess.SubprocessError):
         return False, None
     return answer["state"] != "own", answer["records"] if answer["state"] == "out" else None
 
@@ -754,12 +753,12 @@ def charter_in(records, name):
         return SITTINGS + best[2], ""
 
 
-def cut_of(row, git, since):
+def cut_of(row, git, since, resolver=None):
     """What a cut builder left: the charter on the tip, the commits past `since`,
     the worktree's loose paths. a repo whose records are out gives the charter in
     its records instead of the tip's."""
     tip = row["tip"]
-    out, home = records_home(row["path"])
+    out, home = records_home(row["path"], resolver)
     if not out:
         charter = charter_of(git, row["base"], tip)
         text = None
@@ -1629,7 +1628,7 @@ def gather(got, items, check):
         got.opened.append(row)
 
 
-def derive(row, git, repos, known, landed, env, stored, asks):
+def derive(row, git, repos, known, landed, env, stored, asks, resolver=None):
     """An open row's stage and every field beside it, its git facts already read."""
     rec, builds = row["rec"], row["rec"]["builds"]
     if builds:
@@ -1647,7 +1646,7 @@ def derive(row, git, repos, known, landed, env, stored, asks):
     count = git.run("rev-list", "--count", "%s..%s" % (since, row["tip"])) \
         if since and row["tip"] else None
     row["past"] = int(count) if count and count.isdigit() else None
-    row["cut"] = cut_of(row, git, since) if is_cut(row) else None
+    row["cut"] = cut_of(row, git, since, resolver) if is_cut(row) else None
     row["asks"] = [ask["file"] for ask in asks if ask["row"] == row["row"]]
 
 
@@ -1661,10 +1660,11 @@ def stale_done(git, sha, plain):
     return None if plain or len(at[1]) > 1 else "%s is not a merge" % sha
 
 
-def read(conn, items, roots, env=None, check=False):
+def read(conn, items, roots, env=None, check=False, resolver=None):
     """[Reading], one for each records name of the store's `items`, by name: every open item
     with its stage. `roots` gives a name's import root; a name with none has only its stored
-    closings, its open items skipped. `check` adds each closed row's own contradictions."""
+    closings, its open items skipped. `check` adds each closed row's own contradictions;
+    `resolver` is the caller's records resolver (`records_home`)."""
     env = os.environ if env is None else env
     memo, readings, by_name, targets = {}, [], {}, Targets(conn)
     for item in items:
@@ -1692,7 +1692,7 @@ def read(conn, items, roots, env=None, check=False):
         known = {r["row"] for r in got.opened} | landed | {n for _, _, n in got.skipped}
         for row in got.opened:
             derive(row, got.repos.git(row["path"]), got.repos, known, landed, env, stored,
-                   got.asks)
+                   got.asks, resolver)
         for row in got.shut:
             sha = row["done"]["sha"]
             red = stale_done(got.repos.git(row["path"]), sha, row["path"] == home) \

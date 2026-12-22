@@ -739,13 +739,13 @@ def _status_usage(ns: argparse.Namespace, json_mode: bool) -> str:
 
 
 def _work_status(t: term.Term, json_mode: bool, conn: sqlite3.Connection,
-                 ns: argparse.Namespace, env: Dict[str, str]) -> int:
+                 ns: argparse.Namespace, env: Dict[str, str], resolver: Any = None) -> int:
     """`agentik work status`: every open item's stage, derived by `stage.read` from its records,
     git and its gate job. Exit 1 where `--check` finds a row whose records contradict git."""
     items = _query_work_items(conn, all_items=True, records_repo=ns.repo)
     try:
         readings = stage.read(conn, items, _newest_import_roots(conn), env=env,
-                              check=ns.check)
+                              check=ns.check, resolver=resolver)
     except stage.Unreadable as exc:
         return _emit_error(t, ROWS_SCHEMA, "work status", "unreadable", str(exc),
                            json_mode=json_mode, exit_code=2)
@@ -862,11 +862,12 @@ def _emit_work_list(t: term.Term, projected: List[Dict[str, Any]], json_mode: bo
 
 def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
              now: Optional[float] = None, cwd: Optional[str] = None,
-             global_flags: Optional[Dict[str, Any]] = None) -> int:
+             global_flags: Optional[Dict[str, Any]] = None, resolver: Any = None) -> int:
     """Execute `agentik work (import-rows|list|status|show|close)`; a store or file error
-    is one refusal."""
+    is one refusal. `resolver` is the records resolver's module, from a caller that carries it
+    (`stage.records_home`)."""
     return _guarded(_run_work, argv, out=out, err=err, env=env, now=now, cwd=cwd,
-                    global_flags=global_flags)
+                    global_flags=global_flags, resolver=resolver)
 
 
 def _refuse_mismatch(t: term.Term, json_mode: bool, exc: source_ids.SourceMismatch) -> int:
@@ -905,7 +906,7 @@ def _emit_import(t: term.Term, json_mode: bool, real_root: str, told: Dict[str, 
 
 def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
               now: Optional[float] = None, cwd: Optional[str] = None,
-              global_flags: Optional[Dict[str, Any]] = None) -> int:
+              global_flags: Optional[Dict[str, Any]] = None, resolver: Any = None) -> int:
     """Execute `agentik work (import-rows|list|status|show|close)`."""
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
@@ -1071,7 +1072,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             return _unavailable(t, ROWS_SCHEMA, "work " + ns.subcommand, exc, json_mode)
         try:
             if ns.subcommand == "status":
-                return _work_status(t, json_mode, conn, ns, env_map)
+                return _work_status(t, json_mode, conn, ns, env_map, resolver)
 
             if ns.subcommand == "show":
                 items = _query_work_items(conn, key=ns.key, records_repo=ns.repo)
@@ -2067,7 +2068,8 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
 
 
 def cmd_work(args, out, err) -> int:
-    """Adapter for `agentik_harness.cli` dispatch."""
+    """Adapter for `agentik_harness.cli` dispatch, which hands its records resolver in as
+    `args._resolver`."""
     argv: List[str] = []
     sub = getattr(args, "work_cmd", None)
     if sub:
@@ -2120,6 +2122,7 @@ def cmd_work(args, out, err) -> int:
         err=err,
         env=getattr(args, "_env", None),
         global_flags=getattr(args, "_global_flags", None),
+        resolver=getattr(args, "_resolver", None),
     )
 
 

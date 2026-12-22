@@ -398,6 +398,14 @@ def _core_verb(mod_name, fn_name):
     return _runner
 
 
+def _work_verb(args, out, err):
+    """`agentik work`, with the records resolver this plugin carries handed in: the core
+    imports none."""
+    import agentik_records
+    args._resolver = agentik_records
+    return _core_verb("work_cli", "cmd_work")(args, out, err)
+
+
 _I1_REFUSAL_SCHEMAS = {
     "work": "agentik.rows/1",
     "findings": "agentik.decisions.backlog/1",
@@ -425,7 +433,7 @@ HARNESS_ONLY_VERBS = {
     "exec": cmd_exec,
     "milestone": cmd_milestone,
     "holdouts": cmd_holdouts,
-    "work": _core_verb("work_cli", "cmd_work"),
+    "work": _work_verb,
     "findings": _core_verb("work_cli", "cmd_findings"),
     "state": _core_verb("work_cli", "cmd_state"),
     "repo": _core_verb("repo_cli", "cmd_repo"),
