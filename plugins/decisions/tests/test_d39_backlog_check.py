@@ -3,6 +3,7 @@ row's state cell against git, read with `git -C` and never written; `--write` mo
 `building` row out to the done file. R7: the owner's file linked into a checkout stays the
 owner's. Every repo, HANDOFF and list is made here under the temp home, with made-up names."""
 
+import atexit
 import io
 import json
 import os
@@ -33,7 +34,9 @@ def git(repo, *argv):
     env = dict(os.environ, GIT_AUTHOR_DATE=DATE + " 12:00:00 +0000",
                GIT_COMMITTER_DATE=DATE + " 12:00:00 +0000")
     done = subprocess.run([GIT, "-C", repo, "-c", "user.name=f", "-c", "user.email=f",
-                           "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"]
+                           "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false",
+                           # no detached `git maintenance` in .git while a copy of it is made
+                           "-c", "maintenance.auto=false"]
                           + list(argv), env=env, capture_output=True, text=True, check=True)
     return done.stdout.strip()
 
@@ -58,28 +61,63 @@ def branch(repo, name, merge=None, delete=False):
     return tip, git(repo, "rev-parse", "HEAD")
 
 
+_PLANTED = {}   # the classes whose plant() built it: (its folder, plant's facts, its fault)
+
+
+def planted(cls):
+    """(folder, facts) of cls's repositories, built by cls.plant once a process in a folder of
+    their own, which goes when the process ends. A build that failed is not kept and not tried
+    again: each test that needs it is an error with the first fault."""
+    key = tuple(c for c in cls.__mro__ if "plant" in vars(c))
+    if key not in _PLANTED:
+        folder = tempfile.mkdtemp(prefix="decisions-orchard-")
+        atexit.register(shutil.rmtree, folder, True)
+        try:
+            _PLANTED[key] = (folder, cls.plant(folder), None)
+        except Exception as fault:
+            shutil.rmtree(folder, True)
+            _PLANTED[key] = (None, None, "%s: %s" % (type(fault).__name__, fault))
+    folder, facts, fault = _PLANTED[key]
+    if fault is not None:
+        raise RuntimeError("the repositories of %s were not built: %s" % (key[0].__name__, fault))
+    return folder, facts
+
+
 class Orchard(Hermetic):
-    """An hq checkout holding HANDOFF.md, and one member, `pear`, with its branches."""
+    """An hq checkout holding HANDOFF.md, and one member, `pear`, with its branches. plant()
+    builds the two once a process; each test works on its own copy of them, under self.tmp."""
+
+    @classmethod
+    def plant(cls, tmp):
+        """Builds the repositories in tmp, under the first test's hermetic home. What it returns
+        becomes each test's attributes: commits' ids, which every copy shares, never a path."""
+        hq, pear = os.path.join(tmp, "orchard-hq"), os.path.join(tmp, "pear")
+        for repo in (hq, pear):
+            os.makedirs(repo)
+            git(repo, "init", "-q")
+        facts = {"hq_plain": commit(hq, "start.txt")}
+        commit(pear, "start.txt")
+        branch(pear, "p1-live")
+        _, facts["p2_merge"] = branch(pear, "p2-done", merge="Merge p2-done: the drain")
+        branch(pear, "g2")
+        branch(pear, "g2b-edit-gates", merge="Merge g2b-edit-gates: the gates")
+        _, facts["p5_merge"] = branch(pear, "p5-quiet", merge="Fold the orchard work")
+        branch(pear, "p6-gone", merge="Fold more", delete=True)
+        facts["side"], _ = branch(pear, "side")
+        facts["pear_plain"] = commit(pear, "plain.txt")
+        return facts
 
     def setUp(self):
         super().setUp()
+        folder, facts = planted(type(self))
         self.tmp = tempfile.mkdtemp(prefix="decisions-d39-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        shutil.copytree(folder, self.tmp, symlinks=True, dirs_exist_ok=True)
+        for name in os.listdir(folder):   # a copy's files are new inodes to its index
+            git(os.path.join(self.tmp, name), "update-index", "-q", "--refresh")
+        vars(self).update(facts)
         self.hq = os.path.join(self.tmp, "orchard-hq")
         self.pear = os.path.join(self.tmp, "pear")
-        for repo in (self.hq, self.pear):
-            os.makedirs(repo)
-            git(repo, "init", "-q")
-        self.hq_plain = commit(self.hq, "start.txt")
-        commit(self.pear, "start.txt")
-        branch(self.pear, "p1-live")
-        _, self.p2_merge = branch(self.pear, "p2-done", merge="Merge p2-done: the drain")
-        branch(self.pear, "g2")
-        branch(self.pear, "g2b-edit-gates", merge="Merge g2b-edit-gates: the gates")
-        _, self.p5_merge = branch(self.pear, "p5-quiet", merge="Fold the orchard work")
-        branch(self.pear, "p6-gone", merge="Fold more", delete=True)
-        self.side, _ = branch(self.pear, "side")
-        self.pear_plain = commit(self.pear, "plain.txt")
         self.handoff = os.path.join(self.hq, "HANDOFF.md")
         self.done = os.path.join(self.hq, "history", "handoff-done.md")
         self.put(os.path.join(self.hq, "OPEN-QUESTIONS.md"), QUESTIONS)
@@ -173,7 +211,8 @@ class Copies(unittest.TestCase):
         self.assertTrue(inodes)
         for tmp, mine in seen:
             self.assertNotEqual(tmp, built[0])
-            self.assertEqual(set(mine), set(held))
+            self.assertEqual(set(mine) - {os.path.join("orchard-hq", "OPEN-QUESTIONS.md")},
+                             set(held))   # that file is each setUp's own
             self.assertFalse({row[1] for row in mine.values()} & inodes)
             for path, (mode, _, links, _) in mine.items():
                 self.assertFalse(stat.S_ISLNK(mode), path)
