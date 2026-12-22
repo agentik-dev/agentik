@@ -15,8 +15,9 @@ from .common import Refusal, commit_texts, disk_text, keeps_crlf, read_text
 from .ledger import (IN_FORCE, PROPOSED, SUPERSEDED, display, in_the_way, lint, parse,
                      where)
 from .render import (AGENTS_TARGET, TARGET, _checkout_top, apply, block, gate_said, growth,
-                     hand_said, holds_markers, is_ledger, list_gate, one_block,
-                     refuse_another, refuse_link_to_nothing, seed_agents_text)
+                     hand_said, hard_names, holds_markers, is_ledger, link_again, list_gate,
+                     one_block, refuse_another, refuse_link_to_nothing, same_file,
+                     seed_agents_text)
 from .tree import shell_word
 
 __all__ = ["cmd_init", "EMPTY"]
@@ -63,7 +64,8 @@ def cmd_init(args, out, err):
     writes = [(path, EMPTY), (target, new)]
     agents_path = os.path.join(folder, AGENTS_TARGET) if getattr(args, "agents_md", False) else None
     was_a, crlf_a, new_a = None, False, None
-    if agents_path is not None and not is_ledger(agents_path, path):
+    if agents_path is not None and not is_ledger(agents_path, path) \
+            and not same_file(agents_path, target):
         old_a = read_text(agents_path) if os.path.exists(agents_path) else ""
         apply(old_a, "", display(agents_path))
         base_a = old_a if old_a else seed_agents_text(new)
@@ -73,11 +75,14 @@ def cmd_init(args, out, err):
                       display(agents_path))
         one_block(new_a, display(agents_path), "init")
         writes.append((agents_path, new_a))
+    linked = hard_names(target)
     commit_texts(writes)  # all or none (dc1 r1 F2)
+    linked = link_again(target, linked, "init", err)
     out.write("init: wrote %s: # Decisions and its three sections, empty\n" % display(path))
     out.write("init: wrote %s: %s\n" % (display(target), growth(was, new, crlf)))
     listed = [(path, list_gate(path, err, "init")),
               (target, list_gate(target, err, "init"))]
+    listed += [(name, list_gate(name, err, "init")) for name in linked]
     if new_a is not None:
         out.write("init: wrote %s: %s\n" % (display(agents_path), growth(was_a, new_a, crlf_a)))
         listed.append((agents_path, list_gate(agents_path, err, "init")))
@@ -155,7 +160,7 @@ def init_format2(args, out, err):
     said = []
     for dest in [target] + ([os.path.join(folder, AGENTS_TARGET)]
                             if getattr(args, "agents_md", False) else []):
-        if dest != target and is_ledger(dest, path):
+        if dest != target and (is_ledger(dest, path) or same_file(dest, target)):
             continue
         old = read_text(dest) if os.path.exists(dest) else ""
         apply(old, "", display(dest))
@@ -172,6 +177,7 @@ def init_format2(args, out, err):
         if not union_held(old):
             union = old + ("\n" if old and not old.endswith("\n") else "") + format2.UNION + "\n"
             texts.append((attributes, union))
+    linked = hard_names(target)
     made = [p for p in (adrs, os.path.join(adrs, format2.DRAFTS)) if not os.path.isdir(p)]
     for place in made:
         os.mkdir(place)
@@ -181,6 +187,7 @@ def init_format2(args, out, err):
         for place in reversed(made):
             os.rmdir(place)
         raise
+    linked = link_again(target, linked, "init", err)
     out.write("init: wrote %s: format 2, the live view of no ADR\n" % display(path))
     out.write("init: wrote %s, empty, and %s/ for drafts\n" % (
         display(os.path.join(adrs, adrlog.LOG)), display(os.path.join(adrs, format2.DRAFTS))))
@@ -190,7 +197,7 @@ def init_format2(args, out, err):
         out.write("init: wrote %s: `%s`, so two clones' log lines merge\n"
                   % (display(attributes), format2.UNION))
     listed = format2.list_gates(path, err, "init") + [
-        (dest, list_gate(dest, err, "init")) for dest, *_rest in said]
+        (dest, list_gate(dest, err, "init")) for dest in [d for d, *_rest in said] + linked]
     gate_said(out, "init", listed)
     for dest, _was, _new, _crlf, old in said:
         hand_said(out, "init", dest, old)
@@ -252,10 +259,12 @@ def add_block2(path, out, err):
     was, crlf = disk_text(target), keeps_crlf(target)
     new = apply(old, block(view, path, target), display(target))
     one_block(new, display(target), "init")
+    linked = hard_names(target)
     commit_texts([(target, new)])
+    linked = link_again(target, linked, "init", err)
     out.write("init: %s is already there; it stays as it is\n" % display(path))
     out.write("init: wrote %s: %s\n" % (display(target), growth(was, new, crlf)))
-    gate_said(out, "init", [(target, list_gate(target, err, "init"))])
+    gate_said(out, "init", [(name, list_gate(name, err, "init")) for name in [target] + linked])
     hand_said(out, "init", target, old)
     next_act2(out, target)
     scan_said(out, "init", path, [target])
@@ -316,7 +325,8 @@ def add_block(path, out, err, agents_md=False):
     writes = [(target, new)]
     agents_path = os.path.join(os.path.dirname(path), AGENTS_TARGET) if agents_md else None
     was_a, crlf_a, new_a, old_a = None, False, None, ""
-    if agents_path is not None and not is_ledger(agents_path, path):
+    if agents_path is not None and not is_ledger(agents_path, path) \
+            and not same_file(agents_path, target):
         old_a = read_text(agents_path) if os.path.exists(agents_path) else ""
         if not holds_markers(old_a):
             base_a = old_a if old_a else seed_agents_text(new)
@@ -325,10 +335,12 @@ def add_block(path, out, err, agents_md=False):
             new_a = apply(base_a, block(ledger, path, agents_path), display(agents_path))
             one_block(new_a, display(agents_path), "init")
             writes.append((agents_path, new_a))
+    linked = hard_names(target)
     commit_texts(writes)
+    linked = link_again(target, linked, "init", err)
     out.write("init: %s is already there; it stays as it is\n" % display(path))
     out.write("init: wrote %s: %s\n" % (display(target), growth(was, new, crlf)))
-    listed = [(target, list_gate(target, err, "init"))]
+    listed = [(name, list_gate(name, err, "init")) for name in [target] + linked]
     if new_a is not None:
         out.write("init: wrote %s: %s\n" % (display(agents_path), growth(was_a, new_a, crlf_a)))
         listed.append((agents_path, list_gate(agents_path, err, "init")))
