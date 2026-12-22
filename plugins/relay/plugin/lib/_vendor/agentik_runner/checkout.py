@@ -48,7 +48,7 @@ PID_NAME = re.compile(r"pid-([1-9][0-9]*)")                     # a run with no 
 SHAPE = ("agentik", "gate-checkouts")                           # below the cache folder
 STATE_KEY = re.compile(r"[0-9a-f]{16}")
 GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
-HELD = "refs/agentik/gate/"     # P4-8: the source's ref that holds a job's sha, by its folder's name
+HELD = "refs/agentik/gate/"     # P4-8: the source's refs that hold a job's sha: `_ref`
 STEPS = ("folder", "repository", "objects", "main", "worktree", "confirmed", "virtualenvs")
 
 # ---- the environment's names (design/62 section 4, with F6 to F8) ---------------------------
@@ -382,11 +382,18 @@ def _rmtree(root, parts):
 
 # ---- the source's ref (P4-8) -----------------------------------------------------------------
 #
-# `HELD + <name>` says neither which state root's job wrote it nor, once the folder is gone, in
-# which source it is. So each state root keeps a record of each ref it writes, outside the
-# checkout: the file `<root>.refs/<name>`, the sha in its first line and the source's common
-# directory after it. It is written before the ref and goes after it. A ref with no record here
-# is another's, and nothing here removes it.
+# A ref is `HELD + <name>/<state>`, so its name says which state root's job wrote it, and no two
+# state roots write one ref: a removal and a sweep take their own state root's alone, whatever a
+# kill left. It does not say, once the folder is gone, in which source it is. So each state root
+# keeps a record of each ref it writes, outside the checkout: the file `<root>.refs/<name>`, the
+# sha in its first line and the source's common directory after it. It is written before the ref,
+# so it may name one that a kill kept from being written, and goes after it. Nothing here removes
+# a ref with no record.
+
+def _ref(root, name):
+    """The ref that holds the sha of `<root>/<name>` in its source."""
+    return "%s%s/%s" % (HELD, name, os.path.basename(root))
+
 
 def _records(root, make=False):
     """A descriptor of the folder of the records of `root`'s refs, made first with `make`."""
@@ -405,14 +412,17 @@ def _records(root, make=False):
 
 
 def _hold(made, env):
-    """Write the ref that holds `made.sha` in the source, and its record. A ref that is there
-    already is another job's: it stays, no record of it is left, and that is an error. The folder
-    `made.path` is new, so a record of its name is an earlier job's, which is over."""
-    ref = HELD + made.name
+    """Write the ref that holds `made.sha` in the source, and its record. A ref of the same name
+    that is there already, whichever state root's, is another job's: it stays, no record of it is
+    left, and that is an error. The folder `made.path` is new, so a record of its name is an
+    earlier job's, which is over."""
+    ref = _ref(made.root, made.name)
     if not _unhold(made.root, made.name, made._note):
         raise CheckoutError(1, "%s of an earlier job is still in %s" % (ref, made.common))
-    if _must(made.common, "for-each-ref", "--format=%(refname)", ref, env=env):
-        raise CheckoutError(1, "%s is in %s already: another job's" % (ref, made.common))
+    there = _must(made.common, "for-each-ref", "--count=1", "--format=%(refname)",
+                  HELD + made.name, env=env)
+    if there:
+        raise CheckoutError(1, "%s is in %s already: another job's" % (there, made.common))
     here = _records(made.root, make=True)
     try:
         fd = os.open(made.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600,
@@ -432,7 +442,7 @@ def _unhold(root, name, note=None):
     """Remove the ref that `_hold` wrote for `<root>/<name>`, then its record: whether no record
     is left. The source itself says whether the ref is there and holds the sha that was written.
     A failure is one log line; the record stays, and the next sweep tries again."""
-    ref, common, here = HELD + name, "", None
+    ref, common, here = _ref(root, name), "", None
     try:
         try:
             here = _records(root)
@@ -518,7 +528,8 @@ def sweep(root, live, note=None):
     whose process is gone. `live` gives the ids queued or running, and is called once the
     folders are listed, so a job that starts meanwhile keeps its own. Before them goes, by the
     same rule, each ref that this state root has a record of, whether or not its folder is there
-    (P4-8); a ref of another state root has none here."""
+    (P4-8). Where neither the root nor its records can be seen no checkout was made, so nothing
+    is opened, asked or said, whatever is in the place of the cache's folders."""
     def names(opened):
         fd = opened(root)
         try:
@@ -526,15 +537,14 @@ def sweep(root, live, note=None):
         finally:
             os.close(fd)
 
-    there = os.path.lexists(root)
+    there, kept = os.path.lexists(root), os.path.lexists(root + ".refs")
+    if not there and not kept:
+        return []
     why = _bad_root(root) if there else ""
     if not why:
         try:
             folders = names(_open_below) if there else []
-            try:
-                refs = names(_records)
-            except FileNotFoundError:
-                refs = []
+            refs = names(_records) if kept else []
             if not there and not refs:
                 return []
             ids = set(live())

@@ -2091,7 +2091,7 @@ class HeldTest(OutsideBase):
         made = self.make(gid=None)
         shutil.rmtree(made.path)
         self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [])
-        self.assertIn("pid-%d " % os.getpid(), self.refs())
+        self.assertIn("pid-%d/%s " % (os.getpid(), self.key), self.refs())
 
     def test_a_source_that_went_is_one_line_once(self):
         self.make()
