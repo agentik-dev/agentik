@@ -28,7 +28,7 @@ from test_pp1_publish_proof import here
 from test_s2aa_check_base import in_job, no_remote, origin_main, set_origin
 from test_s2aa_check_job import ON, box, on  # noqa: F401  (the fixtures)
 from test_s2aa_runner_publish import held_job
-from test_sq4_tree_proof import bare_main, forward, pub  # noqa: F401  (the fixture)
+from test_sq4_tree_proof import bare_main, forward, pub, publish_  # noqa: F401  (the fixture)
 
 TOP = Path(__file__).resolve().parents[3]
 ALL = ["commons", "runner", "relay"]
@@ -111,8 +111,10 @@ def strip(pub, gid):
 
 
 def land_(pub, rel):
-    """One landing of a commit of `rel`, by `gate land`; its job's id."""
-    git(pub.tree, "merge", "-q", "--ff-only", "main")
+    """One landing of a commit of `rel`, by `gate land`; its job's id. A landing before it took
+    the branch and its worktree away."""
+    if not pub.tree.exists():
+        git(pub.path, "worktree", "add", "-q", "-B", "work", str(pub.tree), "main")
     pub.sha = pub.commit(rel, "x\n")
     rc, out, err = pub.land()
     assert rc == 0, out + err
@@ -131,7 +133,7 @@ def test_g1_two_unpublished_landings_select_both_components(pub, capsys, key):
     assert ran(pub) == ["runner", "relay"]
     assert pub.record(gid)["completed_components"] == ["runner", "relay"]
     assert pub.record(gid)["base_tree"] == tree(pub, base)
-    rc, out, err = here(capsys, str(pub.path))
+    rc, out, err = publish_(pub)
     assert (rc, out) == (0, "publish scratch: ok %s, pushed to origin\n" % s), err
     assert bare_main(pub) == s and ran(pub) == []
 
@@ -160,7 +162,7 @@ def test_g1_the_retry_by_hand_selects_both(pub, capsys, key):
     gid = pub.check(pub.path)
     assert pub.result(gid)["exit"] == 0, pub.log(gid)
     assert ran(pub) == ["runner", "relay"]
-    rc, out, err = here(capsys, str(pub.path))
+    rc, out, err = publish_(pub)
     assert (rc, out) == (0, "publish scratch: ok %s, pushed to origin\n" % s), err
 
 

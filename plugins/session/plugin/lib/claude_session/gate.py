@@ -66,6 +66,10 @@ two more words, the commit and the repository's common directory (row s2aa-gate-
 `commit_check`): the runner starts it in that directory, and it checks a checkout of that commit,
 so what becomes of the queued folder moves neither the check nor its result.
 
+Where the checked commit's `make check` selects components, check.json also holds `land.COVERAGE`:
+the tree the selection is counted from, the head's, why, and the components completed; the job's
+result.json holds the same four (item 1.4b). The store's row has no column for them.
+
 The job removes its checkout; the runner removes what a job could not, one ended by SIGKILL or
 by its runner's death. `_finish` and `_recover` take the folder of the job they end
 (`_drop_checkout`), once its process group is gone, after the result, the inbox line and the
@@ -1951,6 +1955,16 @@ def _sweep_checkouts(root, fx: Fx) -> None:
         fx.log(f"gate: checkout: not swept: {err}")
 
 
+def _covered(root, gid) -> dict:
+    """What the check that job `gid` ran covers, by its record (`land.COVERAGE`, item 1.4b), for
+    its result; {} for a job that kept no record, or none that says so."""
+    if not os.path.lexists(entry_dir(root, gid) / "check.json"):
+        return {}
+    from . import land
+    rec = land._regular_record(land.check_path(root, gid))
+    return (land.coverage(rec) or {}) if isinstance(rec, dict) else {}
+
+
 def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
             note: str | None = None, flake: bool | None = None, pgid=None) -> dict:
     """Write result.json last, atomically; drop the entry; tell the inbox and ntfy; then the
@@ -1974,6 +1988,7 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
     if isinstance(chain, str) and CHAIN_RE.match(chain):     # nw2 R1: kept, the pin's keys first
         result.update({"chain": chain, "label": e.get("label") or ""})
     result.update(_measures(e))                               # hw1 W2: after every pin's key
+    result.update(_covered(root, gid))
     if flake is not None:                     # hw5 F3: a red whose second test was asked
         ceiling, along = e.get("ceiling"), e.get("alongside")
         result.update({"ceiling": ceiling if _number(ceiling) else None,

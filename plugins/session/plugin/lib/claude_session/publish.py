@@ -102,6 +102,17 @@ gate run <repo> --check`. A key at S that is refused queues nothing, `red proof 
 the virtualenvs read from the worktree that `check_job` made, and a record of a checkout proves
 nothing.
 
+Where S's `make check` selects components (item 1.4b; `land.components_of`), a proof also covers
+every unpublished commit: each component changed over R to S, or that depends on one, not those
+over S's first parent alone; every component where R is unknown, unreadable, absent or no ancestor
+of S (`land.published`). What the landing, the batch-merge or the check completed is in its record
+(`land.COVERAGE`; a landing's that took a kept check, in the record its line names), and one that
+is short of what S needs is no proof, `<id> is not taken: <why>` in a note: a second landing on an
+unpublished first is held for a check of both. A proof from before the record said so is taken
+where what it compared selects every component. `check_job`, and `gate run <repo> --check` by hand,
+check those components with the key on and off; a bare `make check` of main compares main with
+itself, so it proves nothing there.
+
 `main` again: a tracked file of the working tree that differs from S, read before the scans and
 after them, since the tree's scan would read another tree. `hygiene`, by land's roads (packet
 lh1-land-hygiene): a repo with no `scripts/hygiene` and no `hygiene:` or `hygiene-range:` line in
@@ -290,8 +301,13 @@ def strict_form(repo, s):
         return True, err.note
 
 
-def by_hand(repo, form):
-    """The command whose green proves a clean main, by the form of S's check."""
+def by_hand(repo, form, s):
+    """The command whose green proves a clean main, by the form of S's check. A bare `make check`
+    of main compares main with itself, so it checks no component where S selects them."""
+    try:
+        form = form or land.components_of(repo, s) is not None
+    except ValueError:
+        form = True
     return "agentik session gate run %s %s" % (repo, "--check" if form else "-- make check")
 
 
@@ -357,6 +373,33 @@ def same_line(repo, head, s):
     return lines[0] == lines[1] and tree is not None and _tree(repo, head) == tree
 
 
+KEPT = re.compile(r", check (\d{8}-\d{6}-[1-9]\d{0,11})\Z")     # the last words of a landing's line
+
+
+def covers(repo, s, gid, rec):
+    """Whether `rec`, job `gid`'s green record or result, completes every component that is
+    unpublished at S (`land.uncovered`); a note where it does not."""
+    why = land.uncovered(repo, s, rec, land.published(repo, s)[0])
+    if why:
+        note("proof: %s is not taken: %s" % (gid, why))
+    return not why
+
+
+def landed(root, gid, doc, prefix, s):
+    """What says which components the landing or batch-merge `gid` checked: its result, else its own
+    check's record, else the kept check's that its line, opened by `prefix`, names; where none is
+    kept, main as the result has it and S."""
+    if land.coverage(doc) != {}:
+        return doc
+    named = KEPT.search(gate.last_line(doc["log"], gid, prefix) or "")
+    for at in (gid, named and named.group(1)):
+        path = land.check_path(root, at)
+        rec = land._regular_record(path) if path is not None else None
+        if isinstance(rec, dict):
+            return rec
+    return {"main": doc.get("head"), "head": s}
+
+
 def record_proves(root, repo, s, form=False):
     """A check record of S's tree proves S: see the docstring's `proof`. With `form`, only one of
     a check in a checkout (`land.FORM`); without, none of those. Its note's text, or None; a
@@ -407,6 +450,8 @@ def record_proves(root, repo, s, form=False):
         if land.newer_red(root, gid, key, where, want, gate._branch(where) or "") \
                 or main_red(root, gid, repo, s, want):
             return None
+        if not covers(repo, s, gid, rec):
+            return None
         return ("the check record %s of main's tree, main's head %s" % (
             gid, "its checked head" if head == s else "of its checked head's tree and parents"))
     except Exception:                                   # noqa: BLE001 - then no proof
@@ -420,11 +465,13 @@ def proof(root, repo, name, s):
     code, out = land.read(repo, "rev-list", "--parents", "-n", "1", s)
     parents = out.split()[1:] if code == 0 else []
     for gid, doc in results(root):
-        if train_proves(doc, repo, name, s):
+        if train_proves(doc, repo, name, s) \
+                and covers(repo, s, gid, landed(root, gid, doc, "train %s: " % name, s)):
             return "the train %s, main's head its last merge" % gid
-        if landing_proves(doc, repo, name, s, parents):
+        if landing_proves(doc, repo, name, s, parents) \
+                and covers(repo, s, gid, landed(root, gid, doc, "land %s: " % name, s)):
             return "the landing %s, main's head its merge" % gid
-        if not form and check_proves(doc, repo, s):
+        if not form and check_proves(doc, repo, s) and covers(repo, s, gid, doc):
             return "the check %s on %s" % (gid, s)
     return record_proves(root, repo, s, form)
 
@@ -495,7 +542,7 @@ def queue_check(repo, name, s, root):
             raise land.Red("proof", note="the check %s of %s is red (exit %s); its log: %s; "
                            "on a clean main: %s"
                            % (last[0], s, last[1].get("exit"),
-                              gate.entry_dir(root, last[0]) / "log", by_hand(repo, form)))
+                              gate.entry_dir(root, last[0]) / "log", by_hand(repo, form, s)))
         env = {k: v for k, v in os.environ.items() if k not in gate.MAKE_ENV}
         cfg = gate._config(env)
         sid = env.get("CLAUDE_CODE_SESSION_ID") or ""
@@ -666,7 +713,7 @@ def turn(arg, root, dry=False):
                 raise land.Red("proof", 2, refused)
             raise land.Red("proof", note="no gate result proves %s checked green; on a clean main: "
                            "%s, with none of %s set"
-                           % (s, by_hand(repo, form), ", ".join(gate.MAKE_ENV)))
+                           % (s, by_hand(repo, form, s), ", ".join(gate.MAKE_ENV)))
         note("proof: " + why)
         step = "main"
         require_tree(repo, s)
