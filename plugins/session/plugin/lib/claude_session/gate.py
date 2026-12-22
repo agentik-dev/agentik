@@ -1479,7 +1479,7 @@ def _running_ids(root, alive=_alive, strict: bool = False) -> list[str]:
 
 def position(root, gid: str, alive=_alive, now=None) -> int:
     """The place among the entries not running in the pick's order (1 is next, hw5 F1); 0
-    when not queued, as an entry whose result stands is not (`status`'s rule)."""
+    when not queued, as an entry whose result stands is not."""
     run = _running_ids(root, alive)
     now = time.time() if now is None else now
     ids = [e["id"] for e in pick_order([e for e in entries(root) if e["id"] not in run
@@ -3378,14 +3378,6 @@ def _wait_text(why) -> str | None:
     return f"{kind} {why[1]}"
 
 
-def _ended_entry(gid: str, res: dict, grants: dict) -> dict:
-    """What a finished job that the runner still works on holds against the queue, its entry
-    gone: its folder, key, command and `rerun_of`, from its result, and whether it was light,
-    which its grant in the runner's file tells (no result says it). Its locks are in neither."""
-    return {**{k: res[k] for k in ("repo", "key", "command", "rerun_of") if k in res},
-            "id": gid, "light": grants.get(gid) == machine.LIGHT_CLASS}
-
-
 def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = None,
            strict: bool = False, largest=None) -> dict:
     """{running, queued, done, runner}: the entries running, a list; the rest in order, each
@@ -3403,28 +3395,19 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
     and since when, from the runner's holds.json. B6: with `strict`, a gate that cannot be
     read raises GateError and never reads as empty. Fix 1, F1 and F4: `largest`, the reader's
     own call of a folder to its volume's largest consumer, names it after a disk hold, once a
-    folder. s2-gate-import-drift R18: each job is in one list. The runner's file is read first,
-    then the queue, then the results, each once, and a job whose result stands is `done` alone,
-    among the last five while the runner or the queue still names it; until the runner's file
-    lets it go it holds the queue as it did (`them`)."""
+    folder."""
     fx = fx or Fx()
     r = runner_info(root, strict)
     live = r if r and alive(r.get("pid")) else None
     run = [gid for gid, _ in _pairs(r)] if live else []
     es = entries(root, strict)
     names = _result_names(root, strict)
-    byid = {e["id"]: e for e in es}
-    open_ = {n: _load(result_path(root, n)) for n in names if n in byid or n in run}
-    ended = {n: res for n, res in open_.items() if res is not None}
     held = _load(gate_dir(root) / HOLDS) or {}
-    running, starts = [], []
+    byid = {e["id"]: e for e in es}
+    running = []
     for gid in run:
-        if gid in ended:
-            starts.append(ended[gid].get("started"))
-            continue
         e = byid.get(gid, {})
         at = _started_at(root, gid)
-        starts.append(at)
         running.append({"id": gid, "repo": e.get("repo"), "label": e.get("label") or "",
                         "since": at, "seconds": (now - at) if at else None,
                         "caller": e.get("caller"), "queued": e.get("queued")})
@@ -3439,18 +3422,13 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
         if r not in seen:
             seen[r] = repo_path(r) == want
         return seen[r]
-    waiting = pick_order([e for e in es if e["id"] not in run and e["id"] not in ended],
-                         now)                                            # hw5 F1
+    waiting = pick_order([e for e in es if e["id"] not in run], now)     # hw5 F1
     queued, memo, last, cfg, big = [], {}, None, None, {}
-    named = r.get("running") if live and isinstance(r.get("running"), list) else []
-    grants = {x["id"]: x.get("grant") for x in named
-              if isinstance(x, dict) and isinstance(x.get("id"), str)}
-    them = [byid.get(g) or (_ended_entry(g, ended[g], grants) if g in ended else {"id": g})
-            for g in run]
+    them = [byid.get(g, {"id": g}) for g in run]
     for i, (e, why) in enumerate(_holds(waiting, them), 1):
-        if why is None and them:
+        if why is None and running:
             if last is None:
-                last = max((at for at in starts if _number(at) and at), default=0)
+                last = max((x["since"] for x in running if x["since"]), default=0)
                 cfg = _config(fx.env)
             why = _bar(cfg, fx, e, them, last, now, memo)
         wait = _wait_text(why)
@@ -3480,14 +3458,8 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
             tree["branch"] = _branch(want)
             tree["key"] = repo_key(want) if tree["branch"] else None
         return branch == tree["branch"] and res.get("key") == tree["key"]
-    to_come = set(ended) if want is None else set()         # R18: these keep a place of the five
     for n in names:
-        if want is None and n not in to_come and len(done) + len(to_come) >= DONE_SHOWN:
-            if not to_come:
-                break
-            continue
-        to_come.discard(n)
-        res = open_[n] if n in open_ else _load(result_path(root, n))
+        res = _load(result_path(root, n))
         if res is None:
             continue
         item = {**{k: res.get(k) for k in DONE_KEYS}, "head": _clean_head(res.get("head")),
@@ -3495,6 +3467,8 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
         item.update({k: res[k] for k in HOLD_KEYS if _number(res.get(k))})     # sq1 I2
         if want is None:
             done.append(item)
+            if len(done) == DONE_SHOWN:
+                break
             continue
         ended = res.get("ended")
         if isinstance(ended, (int, float)) and now - ended > KEEP:      # `_prune`'s rule

@@ -9,7 +9,6 @@ import io
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1036,7 +1035,7 @@ def table(w, st) -> list:
 @pytest.mark.parametrize("chain", [None, "a-chain"])
 @pytest.mark.parametrize("store", ["none", "held"])
 def test_a_finished_job_is_under_done_alone_in_each_form(m_, monkeypatch, store, chain):
-    """E1."""
+    """main's rule (0c53048d8), for as long as the store's write takes."""
     w = m_
     gid = queue(w, chain)
     with in_the_store_write(w, monkeypatch, store):
@@ -1052,82 +1051,10 @@ def test_a_finished_job_is_under_done_alone_in_each_form(m_, monkeypatch, store,
     assert lists(gate.status(w.root, w.now()), gid) == ["done"]
 
 
-@pytest.mark.parametrize("repo", [False, True])
-def test_a_job_is_in_one_list_whenever_status_reads(m_, monkeypatch, repo):
-    """E1's order: the job moves, by any number of its steps, just before any one read of a
-    status, and it stands in one list each time."""
-    w = m_
-    real = {n: getattr(gate, n) for n in ("_load", "_listdir")}
-    gid = "20270115-080000-1"
-    entry = {"id": gid, "repo": str(w.repo), "command": ["a", "x"], "key": "k", "queued": w.t}
-    result = {**entry, "exit": 0, "started": w.t, "ended": w.t, "seconds": 0.0}
-
-    def names(*ids):
-        gate._write_private(gate.gate_dir(w.root) / "runner.json", json.dumps(
-            {"pid": os.getpid(), "since": w.t, "running": [{"id": g, "pgid": 1} for g in ids]}))
-    path = gate._queue(w.root) / f"{gid}.json"
-    steps = [lambda: (names(), gate._write_private(path, json.dumps(entry))),
-             lambda: names(gid),
-             lambda: gate._mkdir(gate.entry_dir(w.root, gid)),
-             lambda: gate._write_private(gate.result_path(w.root, gid), json.dumps(result)),
-             lambda: gate._unlink(path),
-             lambda: names()]
-    gate._mkdir(gate._queue(w.root))
-
-    def read(first, last, at):
-        """The lists of the job, which moves from step `first` to `last` before read `at`;
-        and whether the status made that read."""
-        shutil.rmtree(gate.entry_dir(w.root, gid), ignore_errors=True)
-        for step in steps[:first + 1]:
-            step()
-        count = [0]
-
-        def then(name):
-            def f(*a, **k):
-                if count[0] == at:
-                    for step in steps[first + 1:last + 1]:
-                        step()
-                count[0] += 1
-                return real[name](*a, **k)
-            return f
-        with monkeypatch.context() as m:
-            for name in real:
-                m.setattr(gate, name, then(name))
-            st = gate.status(w.root, w.now(), fx=w.fx(), repo=str(w.repo) if repo else None)
-        return lists(st, gid), count[0] > at
-    seen = set()
-    for first in range(len(steps)):
-        for last in range(first, len(steps)):
-            at, made = 0, True
-            while made:
-                got, made = read(first, last, at)
-                assert len(got) == 1, (first, last, at, got)
-                seen.add(got[0])
-                at += 1
-            assert at > 4
-    assert seen == {"running", "queued", "done"}
-
-
-def test_a_long_job_that_just_ended_is_shown_among_the_last_five(m_, monkeypatch):
-    """E1: five younger results stand, so the count of `done` alone would leave the job out."""
-    w = m_
-    gid = queue(w)
-    young = [f"20270115-080000-{n}" for n in range(11, 17)]
-    for g in young:
-        gate._mkdir(gate.entry_dir(w.root, g))
-        gate._write_private(gate.result_path(w.root, g), json.dumps(
-            {"id": g, "repo": str(w.repo), "exit": 0, "ended": w.t, "seconds": 1.0}))
-    with in_the_store_write(w, monkeypatch):
-        st = gate.status(w.root, w.now())
-        assert lists(st, gid) == ["done"]
-        assert [x["id"] for x in st["done"]] == [*young[:1:-1], gid]
-    assert [x["id"] for x in gate.status(w.root, w.now())["done"]] == young[:0:-1]
-
-
 @pytest.mark.parametrize("chain", [None, "a-chain"])
 @pytest.mark.parametrize("store", ["none", "held"])
 def test_what_waits_on_the_finished_job_still_says_so(m_, monkeypatch, store, chain):
-    """E2: the runner starts nothing until its store write ends."""
+    """F2: the runner starts nothing until its store write ends."""
     w = m_
     user(w, "gate:\n  max_running: 1\n")
     gid = queue(w, chain)
@@ -1139,13 +1066,16 @@ def test_what_waits_on_the_finished_job_still_says_so(m_, monkeypatch, store, ch
         assert (queued(st, other)["wait"], queued(st, other)["position"]) \
             == ("running 1 of 1", 2)
         assert queued(gate.status(w.root, w.now(), repo=str(w.repo)), same)["wait"] == "key repo"
+        strict = gate.status(w.root, w.now(), strict=True)       # main's rule: both active lists
+        assert lists(strict, gid) == ["running", "done"]
+        assert queued(strict, same)["wait"] == "key repo"
         out = run("gate", "status")[1]
         assert "waits on key repo" in out and "waits on running 1 of 1" in out
     assert w.result(same)["exit"] == w.result(other)["exit"] == 0
 
 
 def test_the_settle_counts_from_the_finished_jobs_start(m_, monkeypatch):
-    """E2: its folder's time is its result's, so the start is read from the result."""
+    """F2: its folder's time is its result's, so the start is read from the result."""
     w = m_
     w.plan = {"a": (40, 0)}
     first, other = queue(w), add(w, "other")
@@ -1155,33 +1085,43 @@ def test_the_settle_counts_from_the_finished_jobs_start(m_, monkeypatch):
         assert queued(gate.status(w.root, w.now()), other)["wait"] == f"settle {60 - ran:g} s"
 
 
-@pytest.mark.parametrize("what", ["light", "rerun_of"])
-def test_a_finished_light_job_and_a_rerun_hold_as_they_did(m_, monkeypatch, what):
-    """E2: a light job takes none of `max_running`, and nothing starts beside a rerun."""
+def test_a_light_job_still_waits_on_the_finished_landing_of_its_repository(m_, monkeypatch):
+    """F2: a landing holds each light job of its key, whatever its worktree; its result has its
+    command."""
     w = m_
-    user(w, "gate:\n  max_running: 1\n")
-    first = add(w, first="a", light=what == "light")
-    if what == "rerun_of":
-        p = gate._queue(w.root) / f"{first}.json"
-        p.write_text(json.dumps({**json.loads(p.read_text()), what: "20270115-070000-9"}))
-    other = add(w, "other")
+    first, other = queue(w), add(w, "other", light=True)
+    key = json.loads((gate._queue(w.root) / f"{first}.json").read_text())["key"]
+    for gid, more in ((first, {"command": ["a", *gate.LAND_JOB, "r", "b", "s", "m"]}),
+                      (other, {"key": key})):
+        p = gate._queue(w.root) / f"{gid}.json"
+        p.write_text(json.dumps({**json.loads(p.read_text()), **more}))
     with in_the_store_write(w, monkeypatch):
-        st = gate.status(w.root, w.result(first)["started"] + 90)
-        assert lists(st, first) == ["done"]
-        assert queued(st, other)["wait"] == (None if what == "light" else f"rerun {first}")
+        st = gate.status(w.root, w.now())
+        assert (lists(st, first), queued(st, other)["wait"]) == (["done"], "key repo")
 
 
-def test_an_entry_beside_its_result_is_no_queued_job(m_):
-    """E1 and E3: what a dead runner left, which the next one only drops, is done, and it takes
-    no place in the queue."""
+@pytest.mark.parametrize("body", ["{", "[]", '{"id": "20270115-000000-9", "key": "k"}'])
+def test_a_result_of_another_job_or_cut_short_names_no_repository(m_, body):
+    """F2: such a result is not the job's, by the rule `status` lists it by."""
+    w = m_
+    gid, next_ = add(w), add(w)
+    gate._mkdir(gate.entry_dir(w.root, gid))
+    gate._write_private(gate.result_path(w.root, gid), body)
+    gate._unlink(gate._queue(w.root) / f"{gid}.json")
+    gate._write_private(gate.gate_dir(w.root) / "runner.json", json.dumps(
+        {"pid": os.getpid(), "since": w.t, "running": [{"id": gid, "pgid": 1}]}))
+    st = gate.status(w.root, w.now())
+    assert (lists(st, gid), lists(st, next_)) == (["running"], ["queued"])
+    assert "key" not in (queued(st, next_)["wait"] or "")
+
+
+def test_an_entry_beside_its_result_takes_no_place(m_):
+    """E3: what a dead runner left, which the next one only drops."""
     w = m_
     left, next_ = add(w), add(w)
     gate._mkdir(gate.entry_dir(w.root, left))
     gate._write_private(gate.result_path(w.root, left), json.dumps(
         {"id": left, "repo": str(w.repo), "exit": 0, "ended": w.t, "seconds": 1.0}))
-    st = gate.status(w.root, w.now())
-    assert (lists(st, left), lists(st, next_)) == (["done"], ["queued"])
-    assert (queued(st, next_)["position"], queued(st, next_)["wait"]) == (1, None)
     assert (gate.position(w.root, left), gate.position(w.root, next_)) == (0, 1)
 
 
