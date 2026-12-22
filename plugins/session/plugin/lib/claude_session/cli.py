@@ -2989,18 +2989,20 @@ def _store_failed(result) -> None:
 
 
 def _gate_import_check(root, env) -> int:
-    """`gate import-results --check` (R3, R5): writes nothing; `not imported <n>`, or the count's
-    line where n is not 0, and 1 for it, 0 at 0; 2 with no store, or one that cannot be read."""
+    """`gate import-results --check` (R3, R5, R7): writes nothing; a line for the jobs with no
+    row, one for those whose row differs and one for those no import can prove, and 1 for any;
+    `not imported 0` and 0 at none; 2 with no store, or one that cannot be read in its limit."""
     from . import gate
-    got = gate.store_drift(root, env)
+    got = gate.store_compare(root, env)
     if got is None:
         _die(f"gate import-results --check: no store at {gate.store_path(env)}; "
              "`agentik work import-rows` makes it", 2)
-    n, why = got
+    found, why = got
     if why is not None:
-        _die(f"gate import-results --check: {gate.drift_line(n, why)}", 2)
-    print(gate.drift_line(n, None) if n else "not imported 0", flush=True)
-    return 1 if n else 0
+        _die(f"gate import-results --check: {gate.drift_line(None, why)}", 2)
+    lines = gate.compare_lines(*found)
+    print("\n".join(lines) or "not imported 0", flush=True)
+    return 1 if lines else 0
 
 
 def _gate_within_wait(root, e: dict, within: int) -> int:
@@ -3968,8 +3970,10 @@ def build_parser() -> argparse.ArgumentParser:
                                            "store (state.db) and print how many; run again it "
                                            "changes no row; with no store, exit 2")
     gi.add_argument("--check", action="store_true",
-                    help="write nothing: count the finished jobs not in the store; exit 1 where "
-                         "any is, 0 at none, 2 with no store or one that cannot be read")
+                    help="write nothing: count the finished jobs not in the store, and name "
+                         "those whose repository, head or exit differs from their row and those "
+                         "whose result.json cannot be compared; exit 1 where any is, 0 at none, "
+                         "2 with no store or one that cannot be read")
     gv = gsub.add_parser("serve")     # internal: the runner that run, wait and status spawn
     gv.add_argument("--root", help=argparse.SUPPRESS)
     gt.set_defaults(func=cmd_gate)

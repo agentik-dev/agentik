@@ -2079,6 +2079,9 @@ def import_results(root, env) -> int:
 
 
 DRIFT_LIMIT = 1.0           # s2-gate-import-drift R4: the seconds the count may take, in all
+CHECK_LIMIT = 30.0          # R8: the seconds of `import-results --check`, which reads each file
+CHECK_SHOWN = 5             # R7: the jobs one line of the check names
+CHECK_FIELDS = ("repo", "head", "exit")     # what it compares, by result.json's keys
 IMPORT_VERB = "agentik session gate import-results"
 STORE_NOT_WRITTEN = "state.db not written: "                  # `_store_row`'s line in a log
 
@@ -2109,15 +2112,73 @@ def _drift_count(path: str, gdir: Path) -> int | None:
     return n
 
 
-def store_drift(root, env) -> tuple | None:
-    """s2-gate-import-drift R1 and R4: (n, None), the finished jobs whose result has no row in
-    the machine's store; (None, why) where the store stands and cannot be read (held, damaged,
-    of a newer schema, a link, or no answer inside `DRIFT_LIMIT`); None where no store stands,
-    or the file holds none, as `import_results` reads it. Reads only, never at import (a hook
-    imports this module and never calls this, hq ADR 138); the read runs on a thread that is
-    left, never waited past the limit."""
+def _compare(path: str, gdir: Path, opened) -> tuple | None:
+    """`import-results --check` (R7): (missing, conflicts, refused). `missing` counts the jobs
+    `_drift_count` counts, and a result.json that is a link; `conflicts` holds (id, the fields of `CHECK_FIELDS` that differ);
+    `refused` holds (folder, why) for a file no import can prove a row by: one the import
+    refuses, one whose id is not its folder's name (the import writes that other id's row), and
+    what is no file. Each file goes through the import's own step (`state_db._import_one`) into
+    a table in memory made by the store's own statement, so a bound, a refusal or a conversion
+    is the import's. The rows are read after the files: a job that ends meanwhile has its row.
+    `opened()` is called once the store is open. None where the file holds no store."""
+    import sqlite3
+    from agentik_core import state_db
+    conn = state_db.open(path, readonly=True)
+    mem = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        opened()
+        if not state_db.schema_version(conn):
+            return None
+        for (made,) in conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
+                                    "AND name = 'gate_jobs'"):
+            mem.execute(made)
+        read = "SELECT job_id, repo_path, head_sha, exit_code FROM gate_jobs"
+        try:
+            names = sorted(os.listdir(gdir))
+        except FileNotFoundError:
+            names = []
+        files, refused = {}, []
+        for name in names:
+            p = os.path.join(gdir, name, "result.json")
+            try:
+                regular = stat.S_ISREG(os.lstat(p).st_mode)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            files[name] = None                      # what stands there, its values not known
+            if not regular and not os.path.isfile(p):
+                refused.append((name, "result.json is not a file"))
+                continue
+            try:
+                state_db._import_one(mem, p)
+            except state_db._BadResult as bad:
+                refused.append((name, f"{type(bad.err).__name__}: {bad.err}"))
+                continue
+            got = mem.execute(read).fetchone()
+            mem.execute("DELETE FROM gate_jobs")
+            if got[0] != name:
+                refused.append((name, f"its id is {got[0]!r}"))
+                continue
+            files[name] = got[1:]
+        have = {row[0]: row[1:] for row in conn.execute(read)}
+    finally:
+        mem.close()
+        conn.close()
+    conflicts = []
+    for name, values in files.items():
+        if values is not None and name in have and values != have[name]:
+            conflicts.append((name, [f for f, a, b in zip(CHECK_FIELDS, values, have[name])
+                                     if a != b]))
+    return sum(name not in have for name in files), conflicts, refused
+
+
+def _read_store(env, limit: float, read, opening: float | None = None) -> tuple | None:
+    """`read(path, opened)` over the machine's store: (its value, None); (None, why) where the
+    store stands and cannot be read (held, damaged, of a newer schema, a link, or no answer
+    inside `limit`, or not open inside `opening`); None where no store stands, or the file
+    holds none, as `import_results` reads it. The read runs on a thread that is left, never
+    waited past the limit."""
     import threading
-    limit = DRIFT_LIMIT
+    until = time.monotonic() + limit
     try:
         path = store_path(env)
         if not stat.S_ISREG(os.stat(path).st_mode):
@@ -2129,21 +2190,70 @@ def store_drift(root, env) -> tuple | None:
     except Exception as err:                            # noqa: BLE001 - R4: a line, never a fail
         return None, " ".join(str(err).split()) or type(err).__name__
     box: dict = {}
+    opened = threading.Event()
 
-    def count():
+    def run():
         try:
-            box["n"] = _drift_count(path, gate_dir(root))
+            box["got"] = read(path, opened.set)
         except BaseException as err:                    # noqa: BLE001 - told on the caller's thread
             box["err"] = err
-    t = threading.Thread(target=count, name="gate-store-drift", daemon=True)
+        finally:
+            opened.set()
+    t = threading.Thread(target=run, name="gate-store-drift", daemon=True)
     t.start()
-    t.join(limit)
+    if opening is not None and opening < limit and not opened.wait(opening):
+        return None, f"no answer inside {opening:g} s"
+    t.join(max(0.0, until - time.monotonic()))
     if t.is_alive():
         return None, f"no answer inside {limit:g} s"
     if "err" in box:
         err = box["err"]
         return None, " ".join(str(err).split()) or type(err).__name__
-    return None if box["n"] is None else (box["n"], None)
+    return None if box["got"] is None else (box["got"], None)
+
+
+def store_drift(root, env) -> tuple | None:
+    """s2-gate-import-drift R1 and R4: (n, None), the finished jobs whose result has no row in
+    the machine's store; (None, why) and None as `_read_store` has them, inside `DRIFT_LIMIT`.
+    Reads ids alone (R6), never at import (a hook imports this module and never calls this, hq
+    ADR 138)."""
+    return _read_store(env, DRIFT_LIMIT, lambda path, _: _drift_count(path, gate_dir(root)))
+
+
+def store_compare(root, env) -> tuple | None:
+    """R7 and R8: `_compare`'s value inside `CHECK_LIMIT`, the store itself open inside
+    `DRIFT_LIMIT` as for the count: the longer limit is for the files. No other verb calls it."""
+    return _read_store(env, CHECK_LIMIT,
+                       lambda path, opened: _compare(path, gate_dir(root), opened), DRIFT_LIMIT)
+
+
+def _jobs_named(pairs) -> str:
+    """`<id> (<what>), ...`: `CHECK_SHOWN` at most, then how many more, on one line whatever a
+    folder's name or a message holds."""
+    def plain(text, most):
+        return "".join(c if c.isprintable() else c.encode("unicode_escape").decode()
+                       for c in str(text)[:most])
+    shown = ", ".join(f"{plain(name, 255)} ({plain(what, 200)})"
+                      for name, what in pairs[:CHECK_SHOWN])
+    more = len(pairs) - CHECK_SHOWN
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
+def compare_lines(missing: int, conflicts, refused) -> list:
+    """The lines of `import-results --check`, one for each count that is not 0 (R7)."""
+    lines = [drift_line(missing, None)] if missing else []
+    if conflicts:
+        n = len(conflicts)
+        differ = "s differ from their rows" if n != 1 else " differs from its row"
+        lines.append(f"gate: {n} finished job{differ} in the store (state.db): "
+                     f"{_jobs_named([(name, ', '.join(fields)) for name, fields in conflicts])}; "
+                     f"{IMPORT_VERB}")
+    if refused:
+        n = len(refused)
+        lines.append(f"gate: {n} finished job{'s' if n != 1 else ''} cannot be compared with the "
+                     f"store (state.db), and gate import-results mends none of them: "
+                     f"{_jobs_named(refused)}")
+    return lines
 
 
 def drift_line(n, why) -> str:
