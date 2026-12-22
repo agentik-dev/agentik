@@ -273,27 +273,32 @@ class CommonsTest(Tree):
 
     ALONE = "commons: no scripts/root-tests above this folder: its tests run in one process"
 
-    def make(self, top, cpus, *args):
+    def make(self, top, cpus, python=sys.executable):
         env = {k: v for k, v in self.env(cpus).items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
-        return subprocess.run(["make", "-C", str(top / "packages" / "commons"), *args, "test",
-                               "PYTHON=" + sys.executable], env=env, stdin=subprocess.DEVNULL,
+        return subprocess.run(["make", "-C", str(top / "packages" / "commons"), "test",
+                               "PYTHON=" + python], env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
-    def commons(self, with_runner, **files):
-        home = self.top / "packages" / "commons"
+    def commons(self, with_runner, top=None, **files):
+        top = top or self.top
+        home = top / "packages" / "commons"
         (home / "tests").mkdir(parents=True)
         shutil.copy(str(ROOT / "packages" / "commons" / "Makefile"), str(home))
         if with_runner:
-            (self.top / "scripts").mkdir()
-            shutil.copy(str(RUNNER), str(self.top / "scripts"))
+            (top / "scripts").mkdir()
+            shutil.copy(str(RUNNER), str(top / "scripts"))
         for name, text in files.items():
             (home / "tests" / (name + ".py")).write_text(text)
 
     def test_in_the_repository_it_is_this_runner(self):
-        out = self.make(ROOT, 2, "-n")
+        out = self.make(ROOT, 2, "echo")   # says the command and runs no test
         self.assertEqual(out.returncode, 0, out.stdout)
-        self.assertIn("%s %s --first test_" % (sys.executable, RUNNER), out.stdout)
+        said = [line.split() for line in out.stdout.splitlines() if "--first test_" in line]
+        self.assertTrue(said, out.stdout)
+        self.assertTrue(os.path.samefile(str(ROOT / "packages" / "commons" / said[-1][0]),
+                                         str(RUNNER)), out.stdout)
         self.assertNotIn("discover", out.stdout)
+        self.assertNotIn(self.ALONE, out.stdout)
 
     def test_each_file_has_a_process_and_a_red_is_a_red(self):
         self.commons(True, test_a=ONE % "pass", test_b=ONE % "self.fail('b')")
@@ -307,6 +312,17 @@ class CommonsTest(Tree):
         (self.top / "packages" / "commons" / "tests" / "test_b.py").unlink()
         self.assertEqual(self.make(self.top, 2).returncode, 0)
         self.assertEqual(os.listdir(str(self.temp)), [])
+
+    def test_a_path_that_holds_a_space_runs_every_test(self):
+        files = {"test_" + name: ONE % "pass" for name in "abc"}
+        for with_runner, ran in ((True, "3 of discover's 3 tests ran"), (False, "Ran 3 tests")):
+            with self.subTest(with_runner=with_runner):
+                top = self.top / ("sp ace %s" % with_runner)
+                self.commons(with_runner, top, **files)
+                out = self.make(top, 2)
+                self.assertEqual(out.returncode, 0, out.stdout)
+                self.assertIn(ran, out.stdout)
+                self.assertEqual(self.ALONE in out.stdout.splitlines(), not with_runner, out.stdout)
 
     def test_a_folder_that_stands_alone_runs_the_plain_command_and_says_so(self):
         self.commons(False, test_a=ONE % "pass")

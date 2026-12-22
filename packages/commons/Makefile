@@ -19,9 +19,6 @@ PREFIX ?= $(HOME)/.local
 PYTHON ?= python3
 FLOOR ?= /usr/bin/python3
 FRONT_DOOR_MAX_LINES := 120
-# The repository's runner of a folder's tests; empty where this folder stands alone (a copy or a
-# checkout of it with no repository around it).
-ROOT_TESTS := $(wildcard $(abspath $(REPO)/../..)/scripts/root-tests)
 # The files that take the longest, slowest first; the runner starts them first. A name that is gone
 # costs time and nothing else.
 SLOW_TESTS := test_settle.py test_records_cut.py test_door_probe.py test_lc1_line_corpus.py \
@@ -32,14 +29,16 @@ SLOW_TESTS := test_settle.py test_records_cut.py test_door_probe.py test_lc1_lin
 check: test lint hygiene recordlint marketplace-check voice-check surface-check
 
 # Each file in a process of its own, at most 4 at once (AGENTIK_CPUS), red unless each test that
-# the plain command finds ran once; the plain command itself where there is no such runner.
+# the plain command finds ran once; the plain command itself where there is no such runner (a
+# copy or a checkout of this folder with no repository around it). The shell looks for it, by a path
+# from this folder: make's own functions split a path at a space.
 test:
-ifneq ($(ROOT_TESTS),)
-	$(PYTHON) $(ROOT_TESTS) --first $(SLOW_TESTS)
-else
-	@echo 'commons: no scripts/root-tests above this folder: its tests run in one process'
-	$(PYTHON) -m unittest discover -s tests
-endif
+	@runner=../../scripts/root-tests; \
+	if [ -f "$$runner" ]; then \
+		set -x; exec $(PYTHON) "$$runner" --first $(SLOW_TESTS); \
+	fi; \
+	echo 'commons: no scripts/root-tests above this folder: its tests run in one process'; \
+	set -x; exec $(PYTHON) -m unittest discover -s tests
 
 lint:
 	sh -n bin/agentik
