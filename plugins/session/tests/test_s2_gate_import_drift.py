@@ -1103,14 +1103,16 @@ def test_a_light_job_still_waits_on_the_finished_landing_of_its_repository(m_, m
         assert (lists(st, first), queued(st, other)["wait"]) == (["done"], "key repo")
 
 
-@pytest.mark.parametrize("body", ["{", "[]", '{"id": "20270115-000000-9", "key": "k"}'])
+@pytest.mark.parametrize("body", ["{", "[]", '{"id": "20270115-000000-9", "key": "KEY"}'])
 def test_a_result_of_another_job_or_cut_short_names_no_repository(m_, body):
     """F2: such a result is not the job's."""
     w = m_
     gid, next_ = add(w), add(w)
     gate._mkdir(gate.entry_dir(w.root, gid))
-    gate._write_private(gate.result_path(w.root, gid), body)
-    gate._unlink(gate._queue(w.root) / f"{gid}.json")
+    path = gate._queue(w.root) / f"{gid}.json"
+    gate._write_private(gate.result_path(w.root, gid),
+                        body.replace("KEY", json.loads(path.read_text())["key"]))
+    gate._unlink(path)
     gate._write_private(gate.gate_dir(w.root) / "runner.json", json.dumps(
         {"pid": os.getpid(), "since": w.t, "running": [{"id": gid, "pgid": 1}]}))
     st = gate.status(w.root, w.now())
