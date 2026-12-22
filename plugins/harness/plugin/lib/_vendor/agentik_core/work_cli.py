@@ -643,7 +643,7 @@ def _md_cell(text: Optional[str]) -> str:
 
 
 def _order_state(cell: str, names: Sequence[str]) -> Dict[str, Any]:
-    """A state cell as `decisions backlog --json --order` reads it: its first word less one
+    """A state cell as `agentik decisions backlog --json --order` reads it: its first word less one
     trailing `:`, the rest, and what a `waiting:` cell waits on (`the owner`, `owner`, `row`,
     `branch`, else null) with its number."""
     split = cell.split(None, 1)
