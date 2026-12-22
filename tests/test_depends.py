@@ -98,14 +98,15 @@ class RealTableTest(unittest.TestCase):
 
 
 class CommonsReadsTest(unittest.TestCase):
-    """The scan on a made-up repository: a depends on commons, b on a, c on nothing."""
+    """The scan on a made-up repository: a depends on commons, b on a, c and d on nothing; a and
+    d are beside commons."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         (self.root / "components.tsv").write_text(
-            COMPONENTS + "commons\tpackages/commons\tsrc-commons\n")
-        (self.root / "depends.tsv").write_text("a\tcommons\nb\ta\nc\ncommons\n")
+            COMPONENTS + "commons\tpackages/commons\tsrc-commons\nd\tpackages/d\tsrc-d\n")
+        (self.root / "depends.tsv").write_text("a\tcommons\nb\ta\nc\ncommons\nd\n")
         (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n")
         subprocess.run(["git", "init", "-q", str(self.root)], check=True,
                        env=importlock.git_env())
@@ -119,6 +120,12 @@ class CommonsReadsTest(unittest.TestCase):
         full.write_text(text)
         importlock.git(self.root, "add", path)
 
+    def link(self, path, target):
+        full = self.root / path
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.symlink_to(target)
+        importlock.git(self.root, "add", path)
+
     def test_each_way_a_file_names_commons_is_found(self):
         for text in ("sh ../../packages/commons/scripts/sync\n", "X = 'packages/commons'\n",
                      'X = TOP / "packages" / "commons" / "lib"\n',
@@ -126,6 +133,29 @@ class CommonsReadsTest(unittest.TestCase):
                      'X = join(dirname(HERE), "commons", "lib")\n'):
             self.put("plugins/c/x", text)
             self.assertEqual(unled(self.root), {"c": ["plugins/c/x"]}, text)
+
+    def test_a_path_from_beside_commons_is_found(self):
+        for text in ("\tsh ../commons/scripts/sync --check .\n", "X = '../commons/lib'\n",
+                     "cd ../commons\n", 'X = join(HERE, "..", "commons")\n'):
+            self.put("packages/d/x", text)
+            self.assertEqual(unled(self.root), {"d": ["packages/d/x"]}, text)
+        self.put("packages/d/x", "../commons-x/lib ../a/lib x../commonsense\n")
+        self.put("plugins/c/x", "../commons/lib\n")  # plugins/commons, which is not commons
+        self.assertEqual(commons_reads(self.root), {})
+
+    def test_a_tracked_link_into_commons_is_found(self):
+        self.link("plugins/c/plugin/lib/core", "../../../../packages/commons/lib")
+        self.link("packages/d/whole", "../commons")
+        self.link("packages/a/core", "../commons/lib")
+        self.assertEqual(unled(self.root), {"c": ["plugins/c/plugin/lib/core"],
+                                            "d": ["packages/d/whole"]})
+        self.assertEqual(commons_reads(self.root)["a"], ["packages/a/core"])
+
+    def test_a_link_elsewhere_or_in_a_record_is_no_read(self):
+        self.link("plugins/c/x", "../../packages/commons-x/lib")
+        self.link("plugins/c/y", "../commons/lib")
+        self.link("plugins/c/history/z", "../../../packages/commons/lib")
+        self.assertEqual(commons_reads(self.root), {})
 
     def test_another_name_is_no_read(self):
         self.put("plugins/c/x", "agentik-commons' copy; packages/commons-x; packages/a\n")
