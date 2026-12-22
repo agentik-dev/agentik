@@ -108,6 +108,12 @@ class ProofTest(Tree):
         for n, name in ((1, "the one process"), (2, "test_a.py")):
             self.red("%s: exit 7 with no failing test" % name, cpus=(n,))
 
+    def test_exit_5_after_a_test_ran_is_red(self):
+        # from Python 3.12 unittest exits 5 where it ran none; that file has its own reason, below
+        self.files(test_a="import atexit, os, sys\nif 'discover' in sys.argv:\n"
+                          "    atexit.register(os._exit, 5)\n" + ONE % "pass")
+        self.red("test_a.py: exit 5 with no failing test", cpus=(2,))
+
     def test_a_file_that_runs_no_test(self):
         self.files(test_a=ONE % "pass", test_b="X = 1\n")
         self.red("test_b: holds no test")
