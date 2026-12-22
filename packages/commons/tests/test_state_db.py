@@ -837,6 +837,49 @@ class TestCoverage(Base):
             state_db.record_gate_result(c, dict(result(), **more), path)
             self.assertEqual(self.four(c), want)
 
+    def both_writers(self, more):
+        """(the row by column, its repository's identity, the issue lines) that each writer of
+        a result gives, in a store of its own: the gate's `upsert_gate_result`, which makes no
+        file, then `record_gate_result`."""
+        repo = self.tmp / "made-up-repo"
+        if not repo.exists():
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+        doc = dict(result(), repo=str(repo), **more)
+        n, got = len(self.conns), {}
+        path = self.tmp / ("result-%d.json" % n)
+        for how in ("upsert", "record"):
+            c = state_db.open(str(self.tmp / ("%d-%s.db" % (n, how))))
+            self.conns.append(c)
+            getattr(state_db, how + "_gate_result")(c, doc, str(path))
+            self.assertEqual(path.exists(), how == "record")
+            cur = c.execute("SELECT * FROM gate_jobs")
+            rows = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+            self.assertEqual(len(rows), 1)
+            of = c.execute("SELECT identity FROM repositories WHERE id = ?",
+                           (rows[0]["target_repo_id"],)).fetchone()
+            got[how] = (rows[0], of, self.issues(c))
+        self.assertEqual(got["record"][1], (str(repo / ".git"),))
+        return got["upsert"], got["record"]
+
+    def same(self, upsert, record):
+        for column, value in record[0].items():
+            with self.subTest(column=column):
+                self.assertEqual(upsert[0][column], value)
+        self.assertEqual(list(upsert[0]), list(record[0]))
+        self.assertEqual(upsert[1:], record[1:])
+
+    def test_w42_both_writers_store_what_a_check_covered(self):
+        upsert, record = self.both_writers(WHOLE)
+        self.assertEqual(tuple(record[0][k] for k in COVERAGE), STORED)
+        self.assertEqual(record[2], [])
+        self.same(upsert, record)
+
+    def test_w42_both_writers_say_what_is_not_kept(self):
+        upsert, record = self.both_writers({"base_tree": 7, "components": "bad"})
+        self.assertEqual(tuple(record[0][k] for k in COVERAGE), NONE)
+        self.assertEqual([i[0] for i in record[2]], [UNKEPT])
+        self.same(upsert, record)
+
     def test_v6_ten_thousand_names_are_kept_by_their_bytes(self):
         """The stored text of the four is `MAX_RESULT_BYTES` at most; no count of names is."""
         names = ["c"] * 10000
