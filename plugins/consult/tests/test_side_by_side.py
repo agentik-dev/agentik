@@ -3,6 +3,7 @@
 Each test runs the real rule in a temporary copy whose suite is made up. PY and FLOOR are two
 launchers of this interpreter that tell the suite which of the two it is, `live` or `held`.
 """
+import contextlib
 import os
 import shutil
 import signal
@@ -25,7 +26,7 @@ LATEST = 0.18
 # that holds in it ends once the process of the test that started it is gone.
 WATCH = 'while kill -0 "$MADE_UP_OWNER" 2>/dev/null; do sleep 0.2; done'
 
-SUITE = '''import os, subprocess, sys, tempfile, time, unittest
+SUITE = '''import os, signal, subprocess, sys, tempfile, time, unittest
 
 RUN, PLACE = os.environ["MADE_UP_RUN"], os.environ["MADE_UP_PLACE"]
 OTHER = {"live": "held", "held": "live"}[RUN]
@@ -47,6 +48,9 @@ def wait(name):
 
 class MadeUp(unittest.TestCase):
     def test_the_run(self):
+        time.sleep(float(os.environ.get("MADE_UP_LATE", "0")))
+        if RUN == os.environ.get("MADE_UP_DEAF"):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         print(RUN, "first", file=sys.stderr, flush=True)
         shut = os.path.join(tempfile.mkdtemp(), "shut")
         os.makedirs(os.path.join(shut, "in"))
@@ -91,9 +95,10 @@ class SideBySide(unittest.TestCase):
         os.chmod(path, 0o755)
         return path
 
-    def start(self, cpus=None, live=None, held=None, **made_up):
+    def start(self, cpus=None, live=None, held=None, out=None, **made_up):
         """The rule in a process group of its own, both streams in one file as a gate's log has
-        them. The environment is built here: a `make` this suite runs under passes it nothing."""
+        them, or stdout in `out`. The environment is built here: a `make` this suite runs under
+        passes it nothing."""
         for name in os.listdir(self.place):
             os.unlink(os.path.join(self.place, name))
         env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": self.tmp, "TMPDIR": self.spool,
@@ -106,8 +111,8 @@ class SideBySide(unittest.TestCase):
                  "%s=%s" % (HELD, self.python["held"] if held is None else held)]
         with open(os.path.join(self.tmp, "log"), "wb") as log:
             p = subprocess.Popen(
-                words, cwd=self.copy, env=env, stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True,
+                words, cwd=self.copy, env=env, stdin=subprocess.DEVNULL,
+                stdout=log if out is None else out, stderr=log, start_new_session=True,
                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         self.addCleanup(self.end, p)
         return p
@@ -251,6 +256,44 @@ class SideBySide(unittest.TestCase):
                 self.assertNotEqual(p.wait(timeout=BOUND), 0)
                 self.until(lambda: self.gone(p.pid), "a process outlived the stop")
                 self.assertEqual(os.listdir(self.spool), [])
+
+    def test_an_interrupt_from_before_the_runs_were_there_reaches_both(self):
+        # A full pipe as its stdout holds the rule at its first line, with neither run there yet.
+        # An interrupt not handed on lets both go on for 2 s, long enough to begin.
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        for end in (reader, writer):
+            os.set_blocking(end, False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(writer, b"\n")
+        os.set_blocking(writer, True)
+        p = self.start(out=writer, late="1", wait_live="never", wait_held="never")
+        os.close(writer)
+        self.until(lambda: os.listdir(self.spool), "the rule never started")
+        os.killpg(p.pid, signal.SIGINT)
+
+        def emptied():
+            with contextlib.suppress(BlockingIOError):
+                while os.read(reader, 65536):
+                    pass
+                return True
+            return False
+
+        self.until(emptied, "the rule outlived the stop")
+        self.assertNotEqual(p.wait(timeout=BOUND), 0)
+        self.until(lambda: self.gone(p.pid), "a process outlived the stop")
+        self.assertEqual(os.listdir(self.place), [], "a run went on after the stop")
+        self.assertEqual(os.listdir(self.spool), [])
+
+    def test_a_run_deaf_to_a_stop_is_killed(self):
+        p = self.start(deaf="held", wait_live="never", wait_held="never")
+        began = os.path.join(self.place, "held.began")
+        self.until(lambda: os.path.exists(began), "the held run never began")
+        os.killpg(p.pid, signal.SIGTERM)
+        self.assertNotEqual(p.wait(timeout=BOUND), 0)
+        self.until(lambda: self.gone(p.pid), "a process outlived the stop")
+        self.assertEqual(os.listdir(self.spool), [])
 
 
 if __name__ == "__main__":
