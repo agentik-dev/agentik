@@ -289,12 +289,18 @@ RUNNER = ROOT / "plugin" / "lib" / "agentik-session"      # what the launcher st
 # Every read in one process, each through the runner on the process's own streams. What ends a
 # read is shown as Python shows it at the end of a real start: the text or object that a
 # SystemExit carries, or any other error's whole traceback with its chain. A traceback quotes
-# source lines of the product and none of a test's, so a secret in one is a leak.
+# source lines of the product and none of a test's, so a secret in one is a leak. Each read
+# imports the plugin's own modules anew, so what one read keeps in them hides nothing of the next.
 END = "-- the end of one read --"
 _DRIVER = r"""
-import runpy, sys
+import os, runpy, sys
 end, runner, *reads = sys.argv[1:]
+lib = os.path.join(os.path.dirname(os.path.realpath(runner)), "")
 for read in reads:
+    ours = {name.split(".")[0] for name, m in sys.modules.items()
+            if (getattr(m, "__file__", None) or "").startswith(lib)}
+    for name in [name for name in sys.modules if name.split(".")[0] in ours]:
+        del sys.modules[name]
     sys.argv[:] = [runner, *read.split()]
     try:
         runpy.run_path(runner, run_name="__main__")
@@ -310,6 +316,7 @@ for read in reads:
 def driven(box, **extra):
     """What SECRET_READS print on both streams, each run by `_DRIVER` in one process."""
     home, cwd = box
+    assert RUNNER.read_bytes()          # with no runner each read is a traceback, and holds nothing
     env = _env(home, **extra)
     cache = os.path.join(env["XDG_CACHE_HOME"], "agentik", "pycache")       # the launcher's own
     p = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=" + cache, "-c", _DRIVER,
