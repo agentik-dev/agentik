@@ -4,7 +4,9 @@
 R1: the move, `instructionguard` importing every moved name, so each caller keeps working.
 R2 (O3-B4): with `instructionguard`, `shellreader` and `lineguard` blocked in a child process,
 `gatelists.file_check` still reads the owner's list, a folder's list and a checkout's list.
-R3: `instructionguard.check` answers a file tool's call by `gatelists.file_check`."""
+R3: `instructionguard.check` answers a file tool's call by `gatelists.file_check`.
+Q5 (the owner, update 19): a fault at any step of either denies Edit, Write, MultiEdit and Bash,
+named, by the hook."""
 from __future__ import annotations
 
 import ast
@@ -16,15 +18,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-from claude_session import instructionguard
-from test_g2b_gates import TOOLS, _lists, _listed, _payload, box  # noqa: F401  (the fixture)
+import pytest
+
+from claude_session import gatelists, hooks, instructionguard
+from test_g2b_gates import (TOOLS, _bash, _decision, _lists, _listed, _log, _payload,  # noqa: F401
+                            box)
 
 LIB = Path(__file__).resolve().parents[1] / "plugin" / "lib"
 SRC = LIB / "claude_session" / "gatelists.py"
 PARSERS = {"lineguard", "shellreader", "instructionguard"}
 MOVED = (
     # the constants the lists, the file tools' check and the lane's write read
-    "TOOLS", "SKILL", "REASON", "PLACE_REASON", "LIST", "REPO_LIST", "LIST_CAP", "OVER",
+    "TOOLS", "FAILS_CLOSED", "SKILL", "REASON", "PLACE_REASON", "LIST", "REPO_LIST", "LIST_CAP", "OVER",
     "OVER_NOTE", "UNREAD_NOTE", "_PC_CASE_SENSITIVE", "_GLOB", "MAIN_LABEL", "FORCE_WALL",
     # the three layers' readers
     "user_dir", "_lines_of", "_read_list", "past_cap", "_relative", "_rel_lines", "repo_lines",
@@ -209,6 +214,98 @@ def test_check_file_tool_equals_file_check(box, monkeypatch):
     assert seen == [instructionguard.log] * len(TOOLS)
 
 
+# ---- Q5 of update 19: a fault at any step denies the four tools, named ----------------------
+
+class Planted(Exception):
+    """The class a planted step raises, so the denial must name it."""
+
+
+def _nth(real, n):
+    """`real`, raising Planted at its call number `n` and answering as itself before it."""
+    calls = []
+
+    def step(*a, **k):
+        calls.append(a)
+        if len(calls) == n:
+            raise Planted("planted")
+        return real(*a, **k)
+    step.calls = calls
+    return step
+
+
+class _Text:
+    """A reason whose `format` raises."""
+
+    def format(self, **k):
+        raise Planted("planted")
+
+
+FILE_STEPS = (("_target", 1), ("_places_git", 1), ("gated", 1), ("_places_git", 2),
+              ("_over_note", 1))
+BASH_STEPS = (("_bash_gated", 1), ("_places_git", 1), ("_over_note", 1))
+FILE_TOOLS = ("Edit", "Write", "MultiEdit")
+
+
+def _call(box, tool):
+    """A call on a listed file: with no fault it is denied by the list, by its own reason."""
+    return _bash_payload(box) if tool == "Bash" else _payload(tool, box.repo / "CLAUDE.md")
+
+
+def _refused_by_name(out, tool):
+    d, reason = _decision(out)
+    assert d == "deny", out
+    assert reason.startswith(f"agentik-session: {tool} denied: the guard instructionguard.check "
+                             "failed (Planted) and fails closed."), reason
+
+
+def test_q5_fails_closed_is_the_hooks_four_tools():
+    assert gatelists.FAILS_CLOSED == hooks.FAIL_CLOSED_TOOLS == {*FILE_TOOLS, "Bash"}
+
+
+@pytest.mark.parametrize("tool,name,n", [(t, *s) for t in FILE_TOOLS for s in FILE_STEPS]
+                         + [("Bash", *s) for s in BASH_STEPS])
+def test_q5_a_fault_at_each_step_denies_named(box, monkeypatch, tool, name, n):
+    pay, mod = _call(box, tool), instructionguard if tool == "Bash" else gatelists
+    assert "is gated" in _decision(hooks.pre_tool_use(pay, box.env))[1]       # the control
+    before = len(_log(box))
+    step = _nth(getattr(mod, name), n)
+    monkeypatch.setattr(mod, name, step)
+    _refused_by_name(hooks.pre_tool_use(pay, box.env), tool)
+    assert len(step.calls) == n                                 # the planted call was reached
+    rows = _log(box)[before:]
+    assert [r["why"] for r in rows if r["decision"] == "open"] == ["Planted"], rows
+    if tool != "Bash":                                          # and with no hook, no log
+        step.calls.clear()
+        with pytest.raises(Planted):
+            gatelists.file_check(pay, box.env)
+
+
+@pytest.mark.parametrize("tool", FILE_TOOLS + ("Bash",))
+def test_q5_a_fault_in_the_reason_the_log_or_the_delegate_denies_named(box, monkeypatch, tool):
+    pay, mod = _call(box, tool), instructionguard if tool == "Bash" else gatelists
+    with monkeypatch.context() as m:
+        m.setattr(mod, "REASON", _Text())
+        _refused_by_name(hooks.pre_tool_use(pay, box.env), tool)
+    with monkeypatch.context() as m:                            # the `deny` line, then the `open`
+        m.setattr(instructionguard, "log", _nth(instructionguard.log, 1))
+        _refused_by_name(hooks.pre_tool_use(pay, box.env), tool)
+    if tool != "Bash":
+        with monkeypatch.context() as m:                        # the line for no target
+            m.setattr(instructionguard, "log", _nth(instructionguard.log, 1))
+            _refused_by_name(hooks.pre_tool_use(_payload(tool, ""), box.env), tool)
+        with monkeypatch.context() as m:
+            m.setattr(instructionguard, "file_check", _nth(gatelists.file_check, 1))
+            _refused_by_name(hooks.pre_tool_use(pay, box.env), tool)
+
+
+@pytest.mark.parametrize("name,n", FILE_STEPS)
+def test_q5_notebookedit_keeps_todays_answer(box, monkeypatch, name, n):
+    pay = _payload("NotebookEdit", box.repo / "CLAUDE.md")
+    assert "is gated" in _decision(hooks.pre_tool_use(pay, box.env))[1]
+    monkeypatch.setattr(gatelists, name, _nth(getattr(gatelists, name), n))
+    assert hooks.pre_tool_use(pay, box.env) == {}
+    assert _log(box)[-1]["decision"] == "open" and _log(box)[-1]["why"] == "Planted"
+
+
 def _bash_payload(box):
-    from test_g2b_gates import _bash
     return _bash("echo x >> CLAUDE.md", box.repo)
