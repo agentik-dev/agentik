@@ -1988,6 +1988,57 @@ class HeldTest(OutsideBase):
             self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
             shutil.rmtree(self.root, True)
 
+    def test_records_that_are_no_folder_are_one_line(self):
+        """`<state>.refs` as a file or a link to nothing, its checkout there or gone: it is there,
+        so it is said, and nothing is taken."""
+        refs = self.root + ".refs"
+        for what in ("a file", "a link to nothing"):
+            for folder in (True, False):
+                with self.subTest(what, folder=folder):
+                    self.lines.clear()
+                    if folder:
+                        text(os.path.join(self.root, GID, "f"), "")
+                    else:
+                        os.makedirs(os.path.dirname(self.root), exist_ok=True)
+                    if what == "a file":
+                        text(refs, "")
+                    else:
+                        os.symlink(os.path.join(self.tmp, "nothing"), refs)
+                    self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [])
+                    self.assertEqual(len(self.lines), 1, self.lines)
+                    self.assertIn("not swept", self.lines[0])
+                    self.assertTrue(os.path.lexists(refs))
+                    self.assertEqual(os.path.exists(os.path.join(self.root, GID)), folder)
+                    shutil.rmtree(self.cache)
+
+    def test_a_cache_that_cannot_be_entered_is_one_line_where_checkouts_are_made(self):
+        """Block 1 of review 11: a refusal is no absence. The caller alone knows whether
+        checkouts are made, and is asked only where a folder refused the look."""
+        self.make()
+        checkouts = os.path.dirname(self.root)
+        for folder in (self.cache, os.path.dirname(checkouts), checkouts):
+            for mode in (0o000, 0o600):
+                for made in (True, False, None):
+                    with self.subTest(folder[len(self.tmp):], mode=oct(mode), made=made):
+                        self.lines.clear()
+                        more = () if made is None else (lambda: made,)
+                        os.chmod(folder, mode)
+                        try:
+                            got = checkout.sweep(self.root, set, self.lines.append, *more)
+                        finally:
+                            os.chmod(folder, 0o700)
+                        self.assertEqual((got, len(self.lines)), ([], int(made is True)))
+                        for line in self.lines:
+                            self.assertIn("not swept", line)
+                            self.assertIn("Permission denied", line)
+        self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
+        self.lines.clear()
+        never = mock.Mock(side_effect=AssertionError("asked"))
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append, never), [GID])
+        self.assertEqual((self.refs(), self.lines), ("", []))
+        shutil.rmtree(self.cache)
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append, never), [])
+
     def test_gc_in_the_source_after_the_branch_went(self):
         made = self.make()
         self.git(self.repo, "branch", "-D", "work")

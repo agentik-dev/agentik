@@ -187,10 +187,56 @@ def test_with_the_key_off_a_runners_start_says_nothing(box, cache):  # noqa: F81
 
 @CACHES
 def test_with_the_key_on_a_cache_that_is_refused_is_one_line_of_its_job(on, cache):  # noqa: F811
-    for code, _, log in starts(on, words(on)):
+    """And one of the runner's own where the folder cannot be entered: what a kill left may be
+    behind it. Nothing is behind the link or the file."""
+    for code, logs, log in starts(on, words(on)):
         red = [ln for ln in log.splitlines() if "red checkout" in ln]
         assert (code != 0, len(red)) == ((False, 0) if cache == "absent" else (True, 1)), log
+        assert not_entered(logs, cache == "unreadable"), logs
     assert held(on) == ""
+
+
+def not_entered(logs, said=True):
+    """Whether a runner's lines are the one of a sweep that was refused, or none at all."""
+    return len(logs) == said and all("not swept: " in ln and "Permission denied" in ln
+                                     for ln in logs)
+
+
+@pytest.mark.parametrize("cache", ["unreadable"], indirect=True)
+@pytest.mark.parametrize("key, said", [(ON, True), (OFF, False), (None, False),
+                                       ("gate:\n  checkout: other\n", False)],
+                         ids=["on", "off", "no file", "a value it does not take"])
+def test_the_key_is_read_at_the_main_of_a_queued_jobs_repository(box, cache, key, said):  # noqa: F811
+    """A job of any command: its words do not say the key."""
+    if key:
+        box.key(key)
+    for code, logs, _ in starts(box, ["true"]):
+        assert code == 0 and not_entered(logs, said), logs
+
+
+@pytest.mark.parametrize("at", ["agentik", "agentik/gate-checkouts"])
+def test_what_a_kill_left_behind_a_folder_that_cannot_be_entered_is_said(lands, monkeypatch, at):
+    """Block 1 of review 11: one line at each start, and the first start after the mend sweeps."""
+    step_hook(lands, "check", KILL)
+    gid = queued(lands, words(lands))
+    with monkeypatch.context() as m:
+        m.setattr(checkout, "remove", lambda *a: False)
+        gate.serve(lands.root, fx())
+    step_hook(lands, "check")
+    left = ref(lands, gid, lands.sha)
+    assert held(lands) == left and lands.folders() == [gid]
+    folder = Path(os.environ["XDG_CACHE_HOME"], at)
+    assert lands.tmp in folder.parents
+    folder.chmod(0)
+    try:
+        for code, logs, _ in starts(lands, words(lands)):
+            assert code != 0 and not_entered(logs), logs
+            assert held(lands) == left
+    finally:
+        folder.chmod(0o700)
+    logs = []
+    gate.serve(lands.root, fx(logs))
+    assert (logs, held(lands), lands.folders()) == ([], "", [])
 
 
 # ---- who reads it -------------------------------------------------------------------------------
