@@ -215,6 +215,11 @@ class TestR3GitLocationVariables(Base):
         head = _init_repo(tool, {"app.py": "print(1)\n"})
         _git(tool, "worktree", "add", "-q", str(tool / ".claude" / "worktrees" / "one"),
              "-b", "one", head)
+        # the row's target, by the product's own registry
+        (root / ".claude" / "agentik").mkdir(parents=True)
+        (root / ".claude" / "agentik" / "config.yaml").write_text(
+            "schema: agentik.repo/1\nrole: product\ntargets:\n  tool:\n    checkout_path: %s\n"
+            % json.dumps(str(tool)), encoding="utf-8")
         env = dict(self.env, GIT_DIR=str(other / ".git"))
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(root), "--json"],
                                     env=env)

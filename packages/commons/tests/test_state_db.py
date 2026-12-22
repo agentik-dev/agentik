@@ -914,8 +914,7 @@ class TestImport(Base):
         c = self.open()
         root = self.make_root()
         state_db.import_hq(c, str(root), NOW)
-        product = self.tmp / "made-up-product"
-        product.mkdir()
+        product = root          # the repository that holds the records is the product
         path = state_db.export_snapshot(c, str(product))
         snap = product / "state" / "snapshot-open.json"
         self.assertEqual(path, str(snap))

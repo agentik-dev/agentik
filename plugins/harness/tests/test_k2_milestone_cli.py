@@ -113,7 +113,7 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         try:
             state_db.park_finding(
                 conn,
-                records_repo="demo-records", identity=state_db.Identity("/made-up/records", "folder"),
+                records_repo="demo-records", identity=state_db.repo_identity(str(self.repo)),
                 ext_id="F10",
                 level="S3",
                 finding="Keep outputs atomic",

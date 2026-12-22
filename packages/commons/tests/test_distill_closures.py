@@ -110,16 +110,16 @@ class TestR1OneWriter(ClosuresBase):
             with self.subTest(writer=name):
                 self.new_store()
                 self.restore(snap([item(1, "a")]))
-                self.put(snap([item(1, "a")], tombs=[tomb(7, "gone", "other", status="landed")]))
+                self.put(snap([item(1, "a")], tombs=[tomb(7, "gone", status="landed")]))
                 write()
                 self.assertEqual(self.doc()["closed_tombstones"],
-                                 [tomb(7, "gone", "other", status="landed")])
+                                 [tomb(7, "gone", status="landed")])
                 first = (self.prod / SNAP).read_bytes()
                 write()
                 self.assertEqual((self.prod / SNAP).read_bytes(), first)
                 self.new_store()
                 self.ok(self.state("import", str(self.prod)))
-                self.assertEqual(self.items()[("other", "gone")]["status"], "landed")
+                self.assertEqual(self.items()[("proj", "gone")]["status"], "landed")
 
     def test_what_the_store_says_of_an_item_goes_before_the_standing_closure(self):
         for name, write in self.writers():
@@ -191,7 +191,7 @@ class TestR1OneWriter(ClosuresBase):
             with self.subTest(writer=name):
                 self.new_store()
                 self.restore(snap([item(1, "a")], tombs=[tomb(2, "own"), tomb(9, "later")]))
-                self.put(snap(tombs=[tomb(5, "far", "other"), tomb(7, "k")]))
+                self.put(snap(tombs=[tomb(5, "far"), tomb(7, "k")]))
                 write()
                 self.assertEqual([(t["id"], t["key"]) for t in self.doc()["closed_tombstones"]],
                                  [(2, "own"), (5, "far"), (7, "k"), (9, "later")])
@@ -218,13 +218,14 @@ class TestR1OneWriter(ClosuresBase):
     def test_distill_gives_the_bytes_export_gives(self):
         self.restore(snap([item(1, "a"), item(2, "b")], [finding(1, "n1")], [tomb(3, "c")]))
         self.ok(self.work("close", "b"))
-        standing = data_of(snap([item(1, "a")], tombs=[tomb(3, "x"), tomb(8, "y", "other")]))
+        standing = data_of(snap([item(1, "a")], tombs=[tomb(3, "x"), tomb(8, "y")]))
         out = self.tmp / "out"
         for at, had in ((None, None), (None, standing), (out, None), (out, standing)):
             with self.subTest(out_dir=at is not None, standing=had is not None):
                 got = []
                 for verb in ("export", "distill"):
-                    root = at or self.prod
+                    # an export writes in the product repository alone
+                    root = self.prod if verb == "export" else at or self.prod
                     (root / SNAP).parent.mkdir(parents=True, exist_ok=True)
                     if had is None:
                         (root / SNAP).unlink() if (root / SNAP).exists() else None

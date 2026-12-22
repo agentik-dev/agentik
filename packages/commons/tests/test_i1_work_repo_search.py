@@ -207,6 +207,10 @@ class TestR1WorkCLI(BaseI1Test):
         (wt / "dirty1.txt").write_text("dirty\n", encoding="utf-8")
         (wt / "dirty2.txt").write_text("dirty2\n", encoding="utf-8")
 
+        # The rows' target is the one the product's own registry names
+        _write_config(hq, "schema: agentik.repo/1\nrole: product\ntargets:\n"
+                          "  demo-tool:\n    checkout_path: %s\n" % json.dumps(str(code_repo)))
+
         # Import clean hq rows
         out, err = io.StringIO(), io.StringIO()
         rc = work_cli.run_work(
@@ -512,8 +516,13 @@ class TestR2FindingsCLI(BaseI1Test):
 
 class TestR3StateExportCLI(BaseI1Test):
     def test_state_export_deterministic_with_90_day_tombstones(self):
+        product = self.tmp / "demo-product"
+        product.mkdir()
         conn = state_db.open(str(self.db_path))
         try:
+            with state_db._immediate(conn):     # the product whose records the rows are
+                state_db._bind_name(conn, "demo-hq", state_db.repo_identity(str(product)),
+                                    False, NOW)
             conn.execute(
                 "INSERT INTO work_items (records_repo, key, title, level, status, imported_at) "
                 "VALUES ('demo-hq', 'open-1', 'open row', 'S2', 'open', ?)",
@@ -530,14 +539,11 @@ class TestR3StateExportCLI(BaseI1Test):
                 (state_db.iso(NOW - 120 * DAY), state_db.iso(NOW - 95 * DAY), state_db.iso(NOW - 95 * DAY)[:10]),
             )
             state_db.park_finding(
-                conn, records_repo="demo-hq", identity=PARKED_BY, ext_id="n1", level="S3",
-                finding="parked s3", now=NOW,
+                conn, records_repo="demo-hq", identity=state_db.repo_identity(str(product)),
+                ext_id="n1", level="S3", finding="parked s3", now=NOW,
             )
         finally:
             conn.close()
-
-        product = self.tmp / "demo-product"
-        product.mkdir()
 
         out1, err1 = io.StringIO(), io.StringIO()
         with mock.patch.object(state_db, "export_snapshot", wraps=state_db.export_snapshot) as spy:

@@ -66,11 +66,11 @@ def snap(items=(), findings=(), tombs=()):
     return doc
 
 
-def as_v2(doc):
-    """A version 1 file's rows as `agentik.snapshot/2` writes them: schema 3's columns null
-    and no closed finding."""
+def as_v2(doc, product="proj"):
+    """A version 1 file's rows as `agentik.snapshot/2` writes them for `product`: schema 3's
+    columns null and no closed finding."""
     new = dict.fromkeys(set(state_db._SNAP_ITEM_2) - set(state_db._SNAP_ITEM))
-    return dict(doc, schema="agentik.snapshot/2", closed_findings=[],
+    return dict(doc, schema="agentik.snapshot/2", product_id=product, closed_findings=[],
                 work_items=[dict(new, **r) for r in doc["work_items"]])
 
 
@@ -379,7 +379,7 @@ class TestR2File(VerbBase):
                 self.assertIn(str(len(data) - 1), got[2])
             why = self.refused(self.state("export", str(self.prod)), "snapshot_too_large")
             self.assertNotIn("\n", why)
-            self.refused(self.state("export", str(empty)), "snapshot_too_large")
+            self.refused(self.state("export", str(empty)), "product_unresolved")
         self.assertEqual((self.prod / SNAP).read_bytes(), b"an older file")
         self.assertEqual(os.listdir(str(self.prod / "state")), ["snapshot-open.json"])
         self.assertEqual(os.listdir(str(empty)), [])
@@ -415,7 +415,7 @@ class TestR3Restore(VerbBase):
         got = self.items()
         held = dict(got["proj", "a"], owed=json.loads(got["proj", "a"]["owed"]))
         self.assertEqual({k: held[k] for k in a}, a)      # schema 3's columns: null
-        self.assertEqual(self.findings()["proj", "n1"], f)
+        self.assertEqual(self.findings()["proj", "n1"], dict(f, product_id="proj"))
         closed = got["proj", "c"]
         self.assertEqual({k: closed[k] for k in tomb(9, "c")}, tomb(9, "c", status="dropped"))
         for column in ("title", "level", "level_raw", "origin", "base", "branch", "shape",
@@ -532,6 +532,9 @@ class TestR4Order(VerbBase):
                    [tomb(12, "c"), tomb(20, "d", "third", closed_at="2025-12-01",
                                         done_date="2025-12-01")])
         c = self.open()     # the first store is filled by SQL, not by the code under test
+        for name in ("proj", "other", "third"):     # three records names of one product
+            with state_db._immediate(c):
+                state_db._bind_name(c, name, state_db.repo_identity(str(self.prod)), False, NOW)
         for table, rows in (("work_items", doc["work_items"] + [
                 dict(t, imported_at=EARLIER) for t in doc["closed_tombstones"]]),
                 ("findings", doc["findings"])):
@@ -857,8 +860,8 @@ class TestR1Verb(VerbBase):
         self.assertTrue(db.is_file())
         self.assertFalse(self.db.exists())
 
-    def test_the_usage_names_both_verbs(self):
-        self.assertIn("export or import", self.refused(self.state(), "usage"))
+    def test_the_usage_names_each_verb(self):
+        self.assertIn("export, import or backup", self.refused(self.state(), "usage"))
 
 
 if __name__ == "__main__":

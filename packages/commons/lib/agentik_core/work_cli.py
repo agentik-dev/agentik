@@ -4,8 +4,9 @@ Opens `state_db` with 1500 ms busy timeout (0 hook opens), refuses dirty histori
 (exit 2) before `import_hq`, emits 22-key `agentik.rows/1` JSON joined live with worktree
 dirty counts and latest `gate_jobs` status, enforces finding severity rules (S1/S2 reproducer,
 control-char refusal exit 2, 20% S3 milestone cap with floor 1 when planned > 0), and writes
-deterministic `state/snapshot-open.json` (`agentik.snapshot/1`) with 90-day closure tombstones,
-which `agentik state import` restores into the store.
+deterministic `state/snapshot-open.json` (`agentik.snapshot/2`), one product's records with its
+90-day closure tombstones, which `agentik state import` restores into the store. `agentik state
+backup` writes the whole store, every product's records, to a file outside git.
 
 Python 3.9 floor; standard library + agentik_core + agentik_term.
 """
@@ -54,6 +55,7 @@ BACKLOG_SCHEMA = "agentik.decisions.backlog/1"
 FINDINGS_LEVEL_SCHEMA = "agentik.findings.level/1"
 SNAPSHOT_SCHEMA = state_db.SNAPSHOT_SCHEMA
 STATE_IMPORT_SCHEMA = "agentik.state.import/1"
+STATE_BACKUP_SCHEMA = "agentik.state.backup/1"
 WORK_ORDER_SCHEMA = "agentik.work.order/1"
 
 TOMBSTONE_DAYS = 90
@@ -187,10 +189,16 @@ def _store_failure(ctx: Dict[str, Any], exc: BaseException) -> int:
 
 def _guarded(body, argv: Sequence[str], **kwargs: Any) -> int:
     """Run one verb's `body`; an `sqlite3.Error` or `OSError` it raises past its parsing ends
-    in one refusal through `_emit_error`, never a traceback."""
+    in one refusal through `_emit_error`, never a traceback, and so does a `StateError`."""
     ctx: Dict[str, Any] = {}
     try:
         return body(argv, ctx, **kwargs)
+    except state_db.StateError as exc:      # a product or a repository that does not resolve
+        if "t" not in ctx:
+            raise
+        return _emit_error(ctx["t"], ctx["schema"], ctx["label"], exc.code,
+                           "refused: %s; nothing written" % _printed(exc.reason),
+                           json_mode=ctx["json_mode"], exit_code=2)
     except (sqlite3.Error, OSError) as exc:
         if "t" not in ctx:
             raise
@@ -403,6 +411,21 @@ def _refuse_taken(t: term.Term, json_mode: bool, conn: sqlite3.Connection, real_
     )
 
 
+def _blocks_repo(blocks: Sequence[Dict[str, Any]]) -> Optional[str]:
+    """The identity (`state_db.repo_identity`) of the repository a `git worktree list` told of:
+    its first block is the main checkout. git is asked where the `.git` there is no folder."""
+    if not blocks:
+        return None
+    top = blocks[0]["path"]
+    common = os.path.join(top, ".git")
+    if os.path.isdir(common) and not os.path.islink(common):
+        return common
+    try:
+        return state_db.repo_identity(top).identity
+    except state_db.StateError:
+        return None
+
+
 def _discover_worktrees(repo_dirs: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """List live git worktrees across `repo_dirs` with their branch, HEAD sha, and dirty count."""
     seen_paths = set()
@@ -428,7 +451,9 @@ def _discover_worktrees(repo_dirs: Sequence[str], env: Optional[Dict[str, str]] 
             elif ln.startswith("branch "):
                 ref = ln[len("branch "):].strip()
                 cur["branch"] = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        repo = _blocks_repo(blocks)
         for b in blocks:
+            b["repo"] = repo
             wpath = b["path"]
             if wpath in seen_paths or not os.path.isdir(wpath):
                 continue
@@ -506,44 +531,137 @@ def _candidate_repo_dirs(conn: sqlite3.Connection, explicit_dirs: Optional[Seque
     return candidates
 
 
-def _latest_gate_job(conn: sqlite3.Connection, key: str, wt_path: Optional[str]) -> Optional[Dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT rowid, job_id, repo_path, head_sha, label, state, exit_code, started_at, ended_at, log_path "
-        "FROM gate_jobs "
-        "ORDER BY max(coalesce(started_at, ''), coalesce(ended_at, '')) DESC, rowid DESC"
-    ).fetchall()
-    for r in rows:
-        _rid, job_id, rpath, head_sha, label, state, exit_code, started_at, ended_at, log_path = r
-        matched = (label == key)
-        if not matched and wt_path and rpath:
-            matched = (rpath == wt_path) or (
-                repo_config.disk_case(os.path.realpath(rpath)) == wt_path
-            )
-        if matched:
-            return {
-                "id": job_id,
-                "repo": rpath,
-                "head": head_sha,
-                "label": label,
-                "state": state,
-                "exit": exit_code,
-                "started_at": started_at,
-                "ended_at": ended_at,
-                "log": log_path,
-            }
-    return None
+_TARGET_NAME = re.compile(r"^`?([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?)")
+CURRENT, STALE, UNKNOWN = "current", "stale", "unknown"
 
 
-def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
-                    worktrees: Sequence[Dict[str, Any]],
+class _Join:
+    """What the machine tells of a work item: the worktree, the tip and the gate job of the
+    repository its work is done in (P2). Every join is inside that one repository, named by the
+    registry and never by a folder's or a branch's bare name: an item whose repository does not
+    resolve has no worktree and no tip, and its jobs are candidates alone. Each repository's
+    jobs and branches are read once."""
+
+    def __init__(self, conn: sqlite3.Connection, env: Optional[Dict[str, str]] = None):
+        self.conn, self.env = conn, env
+        self.scoped = state_db.schema_version(conn) >= 3
+        self.worktrees: List[Dict[str, Any]] = []
+        self._repos: Dict[Tuple[Optional[str], str], Optional[str]] = {}
+        self._registry: Dict[str, Dict[str, Any]] = {}
+        self._jobs: Dict[Optional[str], List[Dict[str, Any]]] = {}
+        self._tips: Dict[str, Dict[str, str]] = {}
+
+    def repo(self, item: Dict[str, Any]) -> Optional[str]:
+        """The identity of the repository the item's work is done in, or None."""
+        product = item.get("product_id")
+        if not self.scoped or product is None:
+            return None
+        cell = (item.get("target_repo") or item.get("handoff_repo") or "").strip()
+        named = _TARGET_NAME.match(cell)
+        if cell and named is None:
+            return None
+        at = (product, named.group(1) if named else product)
+        if at not in self._repos:
+            self._repos[at] = self._resolve(*at)
+        return self._repos[at]
+
+    def _resolve(self, product: str, name: str) -> Optional[str]:
+        """The product itself, else a target its repository registers, else a records name
+        bound on this machine."""
+        own = self.conn.execute("SELECT identity FROM repositories WHERE product_id = ?",
+                                (product,)).fetchone()
+        if name == product or own is None:
+            return own[0] if own else None
+        if product not in self._registry:
+            from . import repo_cli
+            try:
+                self._registry[product] = repo_cli.discover_targets(state_db._top_of(own[0]))
+            except (OSError, UnicodeDecodeError, repo_config.RepoConfigError):
+                self._registry[product] = {}
+        stub = self._registry[product].get(name)
+        if stub is not None:
+            path = stub.get("checkout_path") or stub.get("common_dir")
+            found = state_db.gate_target(os.path.expanduser(path)) if path else None
+            return found.identity if found else None
+        bound = self.conn.execute(
+            "SELECT r.identity FROM records_names n JOIN repositories r ON r.id = n.repo_id "
+            "WHERE n.name = ?", (name,)).fetchone()
+        return bound[0] if bound else None
+
+    def _jobs_of(self, repo: Optional[str]) -> List[Dict[str, Any]]:
+        """The gate jobs of one repository, newest first; of None, those of no known one."""
+        if repo not in self._jobs:
+            where = "1" if not self.scoped else "target_repo_id IS NULL" if repo is None else \
+                "target_repo_id = (SELECT id FROM repositories WHERE identity = ?)"
+            self._jobs[repo] = [dict(zip(
+                ("id", "repo", "head", "label", "state", "exit", "started_at", "ended_at", "log"),
+                r)) for r in self.conn.execute(
+                "SELECT job_id, repo_path, head_sha, label, state, exit_code, started_at, "
+                "ended_at, log_path FROM gate_jobs WHERE " + where + " ORDER BY "
+                "max(coalesce(started_at, ''), coalesce(ended_at, '')) DESC, rowid DESC",
+                (repo,) if "?" in where else ())]
+        return self._jobs[repo]
+
+    def _tip(self, repo: str, item: Dict[str, Any]) -> Optional[str]:
+        """The tip of the item's branch where no worktree has it."""
+        if repo not in self._tips:
+            rc, out, _ = _git_run(repo, ["for-each-ref", "--format=%(objectname) %(refname)",
+                                         "refs/heads"], env=self.env)
+            self._tips[repo] = {ref[len("refs/heads/"):]: sha for sha, _s, ref in (
+                ln.partition(" ") for ln in out.splitlines())} if rc == 0 else {}
+        branch = (item.get("branch") or "").strip("`").strip()
+        return self._tips[repo].get(branch or item["key"])
+
+    def of(self, item: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str],
+                                                Optional[Dict[str, Any]]]:
+        """(the worktree, the tip, the gate job) of an item, each None where there is none."""
+        key, repo = item["key"], self.repo(item)
+        if repo is None:
+            # A job in another product's own repository is that product's and is not named.
+            named = [j["id"] for j in self._jobs_of(None) if j["label"] == key]
+            other = 0
+            if self.scoped:
+                for job, product in self.conn.execute(
+                        "SELECT g.job_id, r.product_id FROM gate_jobs g JOIN repositories r "
+                        "ON r.id = g.target_repo_id WHERE g.label = ? ORDER BY g.rowid DESC",
+                        (key,)).fetchall():
+                    if product in (None, item.get("product_id")):
+                        named.append(job)
+                    else:
+                        other += 1
+            return None, None, _unknown_gate(named) if named or other else None
+        wt = _match_worktree(item, [w for w in self.worktrees if w.get("repo") == repo])
+        tip = wt.get("head") if wt else self._tip(repo, item)
+        mine = [j for j in self._jobs_of(repo) if j["label"] == key or (
+            wt and j["repo"] and (j["repo"] == wt["path"] or repo_config.disk_case(
+                os.path.realpath(j["repo"])) == wt["path"]))]
+        for job in mine:
+            if tip and job["head"] == tip:
+                return wt, tip, dict(job, against_tip=CURRENT, candidates=[])
+        if mine and tip and all(j["head"] for j in mine):
+            return wt, tip, dict(mine[0], against_tip=STALE, candidates=[])
+        named = [j["id"] for j in mine or self._jobs_of(None) if mine or j["label"] == key]
+        return wt, tip, _unknown_gate(named) if named else None
+
+
+def _unknown_gate(candidates: Sequence[str]) -> Dict[str, Any]:
+    """The gate of an item whose job cannot be told: the jobs it may be, and no result."""
+    return dict(dict.fromkeys(("id", "repo", "head", "label", "state", "exit", "started_at",
+                               "ended_at", "log")),
+                against_tip=UNKNOWN, candidates=list(candidates))
+
+
+def _row_to_22_keys(join: _Join, item: Dict[str, Any],
                     env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-    """Project one `work_items` record joined with live worktree + latest `gate_jobs` to 22-key `agentik.rows/1`."""
-    wt = _match_worktree(item, worktrees)
+    """Project one `work_items` record joined with live worktree + its `gate_jobs` row to 22-key `agentik.rows/1`.
+
+    `gate` holds `against_tip`: `current` (the job checked the tip), `stale` (it checked an
+    older commit) or `unknown`, with the `candidates` it may be and no result. A stale or
+    unknown check says nothing of the tip, so neither `head` nor `next` is read from it."""
+    wt, tip, gate = join.of(item)
     wt_path = wt["path"] if wt else None
-    tip = wt.get("head") if wt else None
     dirty = wt.get("dirty") if wt else None
     past = _commits_past(wt_path, item.get("base"), env=env) if wt_path else None
-    gate = _latest_gate_job(conn, item["key"], wt_path)
 
     raw_owed = item.get("owed")
     owed_boxes: List[Any] = []
@@ -563,12 +681,11 @@ def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
     owed_count = len(open_owed)
 
     status = item["status"]
-    head_sha = (gate["head"] if gate and gate.get("head") else tip)
     next_text = ""
     next_cmd = None
     if status != "open":
         next_text = status
-    elif gate and gate.get("exit") not in (None, 0):
+    elif gate and gate["against_tip"] == CURRENT and gate["exit"] not in (None, 0):
         next_text = "fix gate %s exit %s" % (gate["id"], gate["exit"])
     elif open_owed:
         next_text = open_owed[0]
@@ -590,7 +707,7 @@ def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
         "dirty": dirty,
         "past": past,
         "record": item.get("source_path"),
-        "head": head_sha,
+        "head": tip,
         "gate": gate,
         "ruling": item.get("ruling"),
         "owed": owed_count,
@@ -600,6 +717,24 @@ def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
         "statements": [],
     }
     return row_obj
+
+
+def _named_scope(conn: sqlite3.Connection, name: str) -> Tuple[str, List[Any]]:
+    """The rows `--repo <name>` selects, as a condition and its values: those of that records
+    name and of the product it is bound to. A name the registry has no record of is
+    `ProductUnresolved`; a held one has no product, and its rows are read by its name alone."""
+    version = state_db.schema_version(conn)
+    if version < 2:
+        return "records_repo = ?", [name]
+    got = conn.execute("SELECT %s FROM records_names n LEFT JOIN repositories r "
+                       "ON r.id = n.repo_id WHERE n.name = ?"
+                       % ("r.product_id" if version >= 3 else "NULL"), (name,)).fetchone()
+    if got is None:
+        raise state_db.ProductUnresolved("no product of the store has the records name %s"
+                                         % _shown_name(name))
+    if version < 3:
+        return "records_repo = ?", [name]
+    return "records_repo = ? AND product_id IS ?", [name, got[0]]
 
 
 def _query_work_items(conn: sqlite3.Connection, *, status: Optional[str] = None,
@@ -616,8 +751,9 @@ def _query_work_items(conn: sqlite3.Connection, *, status: Optional[str] = None,
     elif not all_items:
         clauses.append("status = 'open'")
     if records_repo is not None:
-        clauses.append("records_repo = ?")
-        params.append(records_repo)
+        clause, values = _named_scope(conn, records_repo)
+        clauses.append(clause)
+        params.extend(values)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     cur = conn.execute("SELECT * FROM work_items" + where + " ORDER BY id", tuple(params))
     cols = [d[0] for d in cur.description]
@@ -966,7 +1102,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 json_mode=json_mode, exit_code=2,
             )
         try:
-            repo_name = ns.records_repo or os.path.basename(real_root)
+            repo_name = ns.records_repo or state_db.default_name(conn, real_root, identity)
             # Under the lock the binding alone decides (`state_db._bind_name`): the name's
             # record, read by its key, against the identity read above; a refusal rolls back.
             try:
@@ -1025,8 +1161,13 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
             )
         try:
-            repo_dirs = _candidate_repo_dirs(conn, ns.repo_dirs, work_cwd)
-            worktrees = _discover_worktrees(repo_dirs, env=env_map)
+            join = _Join(conn, env=env_map)
+
+            def look(found: Sequence[Dict[str, Any]]) -> None:
+                """The worktrees of the repositories `found` works in, among all this machine's."""
+                tops = {state_db._top_of(r) for r in map(join.repo, found) if r}
+                join.worktrees = _discover_worktrees(_candidate_repo_dirs(
+                    conn, list(ns.repo_dirs or []) + sorted(tops), work_cwd), env=env_map)
 
             if ns.subcommand == "show":
                 items = _query_work_items(conn, key=ns.key, records_repo=ns.repo)
@@ -1044,7 +1185,8 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                         fix="agentik work show %s --repo <repo>" % ns.key,
                         json_mode=json_mode, exit_code=2,
                     )
-                row_22 = _row_to_22_keys(conn, items[0], worktrees, env=env_map)
+                look(items)
+                row_22 = _row_to_22_keys(join, items[0], env=env_map)
                 if json_mode:
                     t.json({
                         "schema": ROWS_SCHEMA,
@@ -1065,7 +1207,8 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 all_items=bool(ns.all),
                 records_repo=ns.repo,
             )
-            projected = [_row_to_22_keys(conn, it, worktrees, env=env_map)
+            look(items)
+            projected = [_row_to_22_keys(join, it, env=env_map)
                          for it in _in_order(conn, items)]
             return _emit_work_list(t, ns.subcommand, projected, json_mode)
         finally:
@@ -1406,8 +1549,9 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
             clauses: List[str] = []
             params: List[Any] = []
             if ns.repo:
-                clauses.append("records_repo = ?")
-                params.append(ns.repo)
+                clause, values = _named_scope(conn, ns.repo)
+                clauses.append(clause)
+                params.extend(values)
             if ns.level:
                 clauses.append("level = ?")
                 params.append(ns.level)
@@ -1536,10 +1680,11 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
             # that a second admitter waits for the first and counts what it wrote.
             conn.execute("BEGIN IMMEDIATE")
             params: List[Any] = [fid]
-            repo_clause = ""
+            repo_clause, repo_params = "", []
             if ns.repo:
-                repo_clause = " AND records_repo = ?"
-                params.append(ns.repo)
+                clause, repo_params = _named_scope(conn, ns.repo)
+                repo_clause = " AND " + clause
+                params.extend(repo_params)
             cur = conn.execute(
                 "SELECT * FROM findings WHERE ext_id = ?" + repo_clause + " ORDER BY id",
                 tuple(params),
@@ -1549,7 +1694,7 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
             if not matches and _ROW_ID_RE.fullmatch(fid):
                 cur2 = conn.execute(
                     "SELECT * FROM findings WHERE id = ?" + repo_clause,
-                    tuple([int(fid)] + ([ns.repo] if ns.repo else [])),
+                    tuple([int(fid)] + repo_params),
                 )
                 matches = [dict(zip(cols, r)) for r in cur2.fetchall()]
             if not matches:
@@ -1667,7 +1812,42 @@ def _build_state_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--db", default=None)
     p_imp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    p_bak = subs.add_parser("backup", add_help=False)
+    p_bak.add_argument("dest")
+    p_bak.add_argument("--db", default=None)
+    p_bak.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
     return p
+
+
+def _state_backup(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str, str],
+                  work_cwd: str) -> int:
+    """`agentik state backup <file>`: every product's records, the whole store as it stands, in
+    one new file outside git (`state_db.backup`). The store is read, never moved to a newer
+    schema."""
+    t, json_mode = ctx["t"], ctx["json_mode"]
+    db_path = ns.db or _default_db_path(env_map)
+    ctx.update(db=db_path, label="state backup", schema=STATE_BACKUP_SCHEMA,
+               os_code="backup_target_invalid")
+    try:
+        conn = _open_store(db_path, readonly=True)
+    except state_db.StateError as exc:
+        return _emit_error(t, STATE_BACKUP_SCHEMA, "state backup", "store_unavailable",
+                           exc.reason, json_mode=json_mode, exit_code=2)
+    dest = os.path.join(os.path.abspath(work_cwd), os.path.expanduser(ns.dest))
+    try:
+        size = state_db.backup(conn, dest)
+        version = state_db.schema_version(conn)
+    finally:
+        conn.close()
+    if json_mode:
+        t.json({"schema": STATE_BACKUP_SCHEMA, "ok": True, "path": _printed(dest),
+                "bytes": size, "schema_version": version})
+        return 0
+    t.reading(header="state backup", grade="healthy", rows=[
+        ("ok", "path", _printed(dest)), ("ok", "bytes", str(size)),
+        ("ok", "schema_version", str(version))], passed=1)
+    return 0
 
 
 class _SnapshotAbsent(state_db.StateError):
@@ -1728,7 +1908,6 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
         return refuse("invalid_encoding", "refused: the product repository's real path %s (%s); "
                                           "nothing written" % (bad, _printed(real_prod)))
     snap_path = os.path.join(real_prod, state_db.SNAPSHOT_FILE)
-    own_name = ns.records_repo or os.path.basename(real_prod)
     try:
         data = _snapshot_bytes(real_prod)
         snapshot = state_db._read_snapshot(data)
@@ -1737,8 +1916,11 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
     except state_db.SnapshotInvalid as exc:
         return refuse(exc.code, "refused: %s is no snapshot to restore: %s; nothing written"
                       % (_printed(snap_path), exc.reason))
+    # A file that names its product is restored under it, whatever this folder is called.
+    product = snapshot.get("product_id")
+    own_name = ns.records_repo or product or os.path.basename(real_prod)
     identity = None
-    if any(row["records_repo"] == own_name for rows in snapshot.values()
+    if product is not None or any(row["records_repo"] == own_name for rows in snapshot.values()
            if isinstance(rows, list) for row in rows):
         try:        # before the lock: one git call
             identity = state_db.repo_identity(real_prod, env=env_map)
@@ -1763,6 +1945,8 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
         except state_db.RecordsNameTaken as refused:
             return _refuse_taken(t, json_mode, conn, real_prod, refused, verb=label,
                                  schema=schema)
+        except state_db.ProductMismatch as exc:
+            return refuse(exc.code, "refused: %s; nothing written" % _shown_name(exc.reason))
         # The rows are written from here on: a lock met at the index is no refusal.
         index_skipped = ""
         try:
@@ -1785,7 +1969,8 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
                "kept": "store"} for kind, repo, key in done["differ"]]
     if json_mode:
         doc = {"schema": schema, "ok": True, "path": _printed(snap_path), "sha256": digest,
-               "counts": counts, "names_held": names_held, "tombstones": tombstones,
+               "product_id": product, "counts": counts, "names_held": names_held,
+               "tombstones": tombstones,
                "differ": differ}
         if index_skipped:
             doc["search_index"] = index_skipped
@@ -1819,10 +2004,11 @@ def _in_window(closed_at: Optional[str], done_date: Optional[str], now_ts: float
     return bool(stamp) and stamp >= (cutoff_iso if "T" in stamp else cutoff_iso[:10])
 
 
-def _closure_tombstones(conn: sqlite3.Connection, now_ts: float) -> List[Dict[str, Any]]:
+def _closure_tombstones(conn: sqlite3.Connection, now_ts: float,
+                        product_id: str) -> List[Dict[str, Any]]:
     cur = conn.execute(
         "SELECT id, records_repo, key, status, closed_at, done_date "
-        "FROM work_items WHERE status != 'open' ORDER BY id"
+        "FROM work_items WHERE product_id = ? AND status != 'open' ORDER BY id", (product_id,)
     )
     tombstones: List[Dict[str, Any]] = []
     for wid, repo, key, status, closed_at, done_date in cur.fetchall():
@@ -1839,16 +2025,18 @@ def _closure_tombstones(conn: sqlite3.Connection, now_ts: float) -> List[Dict[st
 
 
 def _with_carried(conn: sqlite3.Connection, own: List[Dict[str, Any]],
-                  standing: List[Dict[str, Any]], now_ts: float) -> List[Dict[str, Any]]:
+                  standing: List[Dict[str, Any]], now_ts: float,
+                  product_id: str) -> List[Dict[str, Any]]:
     """`own`, the store's tombstones, with each of `standing` (the file's that is replaced)
     whose closure the store does not tell: its item is not in the store, or is closed there
     with no tombstone in `own`. One the store holds open is open. A carried closure ages as the
     store's do, and has its item's id and status where the store has the item, the standing
     file's stamps alone (R7: the file never says other than the store); else it keeps its own, or
-    takes the lowest free one where a row of the store has that: a parked finding can name any
-    of the store's items."""
+    takes the lowest free one where a row of the product has that: a parked finding can name
+    any of the product's items."""
     held = {(repo, key): (wid, status) for wid, repo, key, status in
-            conn.execute("SELECT id, records_repo, key, status FROM work_items")}
+            conn.execute("SELECT id, records_repo, key, status FROM work_items "
+                         "WHERE product_id = ?", (product_id,))}
     told = {(t["records_repo"], t["key"]) for t in own}
     used = {wid for wid, _status in held.values()}
     carried, moved = [], []
@@ -1874,29 +2062,55 @@ def _with_carried(conn: sqlite3.Connection, own: List[Dict[str, Any]],
     return sorted(own + carried, key=lambda row: row["id"])
 
 
-def snapshot_to_write(conn: sqlite3.Connection, root: str,
-                      now_ts: float) -> Tuple[bytes, Dict[str, Any], str]:
-    """The snapshot of the store for `<root>/state/snapshot-open.json`, for `state export` and
+def _standing_closures(conn: sqlite3.Connection, standing: Dict[str, Any],
+                       product_id: str) -> List[Dict[str, Any]]:
+    """The closures of a standing snapshot that are `product_id`'s. A version 1 file held the
+    whole machine's: a name of it counts where it is bound to the product here. In the product's
+    own file every name counts but one bound to another product here."""
+    bound = dict(conn.execute("SELECT n.name, r.product_id FROM records_names n "
+                              "JOIN repositories r ON r.id = n.repo_id"))
+    unbound = product_id if standing.get("product_id") == product_id else None
+    return [row for row in standing.get("closed_tombstones", [])
+            if bound.get(row["records_repo"], unbound) == product_id]
+
+
+def snapshot_to_write(conn: sqlite3.Connection, root: str, now_ts: float, *,
+                      identity: Optional["state_db.Identity"] = None,
+                      ) -> Tuple[bytes, Dict[str, Any], str]:
+    """The snapshot of one product for `<root>/state/snapshot-open.json`, for `state export` and
     `milestone distill` both: its bytes, its object, and why the file that stands there could
     not be read ("" where it was, or there is none). `SnapshotTooLarge` where the bytes are over
     what `state import` reads. Writes nothing under `root`.
 
+    The product is the one whose records the repository `identity` holds, else the repository
+    `root` is in (`state_db.product_of`); one the store does not know is refused.
+
     The object is `state_db.export_snapshot`'s, rendered in a temporary folder, with
-    `closed_tombstones`: the store's, and those the standing file alone tells (`_with_carried`).
-    One read transaction covers every list, so an item closed meanwhile is in one alone."""
-    standing, unread = [], ""
+    `closed_tombstones`: the product's, and those of the product the standing file alone tells
+    (`_with_carried`). One read transaction covers every list, the product's own lookup
+    included, so an item closed meanwhile is in one alone."""
+    if identity is None:
+        identity = state_db.repo_identity(root)
+    standing: Dict[str, Any] = {}
+    unread = ""
     try:
-        standing = state_db._read_snapshot(_snapshot_bytes(root)).get("closed_tombstones", [])
+        standing = state_db._read_snapshot(_snapshot_bytes(root))
     except _SnapshotAbsent:
         pass
     except state_db.SnapshotInvalid as exc:
         unread = exc.reason
     with state_db._one_moment(conn):
+        product_id = state_db.product_of(conn, identity)
+        if standing.get("product_id") not in (None, product_id):
+            unread = "the snapshot is of the product %s, not of %s" % (
+                _shown_name(standing["product_id"]), _shown_name(product_id))
+            standing = {}
         with tempfile.TemporaryDirectory(prefix="agentik-state-export-") as stage:
-            with open(state_db.export_snapshot(conn, stage), "rb") as fh:
+            with open(state_db.export_snapshot(conn, stage, product_id=product_id), "rb") as fh:
                 body = json.loads(fh.read().decode("utf-8"))
         body["closed_tombstones"] = _with_carried(
-            conn, _closure_tombstones(conn, now_ts), standing, now_ts)
+            conn, _closure_tombstones(conn, now_ts, product_id),
+            _standing_closures(conn, standing, product_id), now_ts, product_id)
     data = (json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     if len(data) > state_db.MAX_SNAPSHOT_BYTES:
         raise state_db.SnapshotTooLarge(
@@ -1922,7 +2136,7 @@ def _write_atomic_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
 def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
               now: Optional[float] = None, cwd: Optional[str] = None,
               global_flags: Optional[Dict[str, Any]] = None) -> int:
-    """Execute `agentik state (export|import)`; a store or file error is one refusal."""
+    """Execute `agentik state (export|import|backup)`; a store or file error is one refusal."""
     return _guarded(_run_state, argv, out=out, err=err, env=env, now=now, cwd=cwd,
                     global_flags=global_flags)
 
@@ -1930,7 +2144,7 @@ def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
 def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
                now: Optional[float] = None, cwd: Optional[str] = None,
                global_flags: Optional[Dict[str, Any]] = None) -> int:
-    """Execute `agentik state (export|import)`."""
+    """Execute `agentik state (export|import|backup)`."""
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
     work_cwd = os.getcwd() if cwd is None else cwd
@@ -1950,12 +2164,15 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
     if err_msg or ns is None or not ns.subcommand:
         return _emit_error(
             t, SNAPSHOT_SCHEMA, "state", "usage",
-            err_msg or "expected subcommand: export or import",
+            err_msg or "expected subcommand: export, import or backup",
             fix="agentik state --help", json_mode=json_mode, exit_code=2,
         )
     if ns.subcommand == "import":
         ctx.update(t=t, json_mode=json_mode)
         return _state_import(ns, ctx, env_map, now_ts, work_cwd)
+    if ns.subcommand == "backup":
+        ctx.update(t=t, json_mode=json_mode)
+        return _state_backup(ns, ctx, env_map, work_cwd)
 
     product_repo = ns.product_repo or work_cwd
     if not os.path.isdir(product_repo):
@@ -2024,6 +2241,7 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
             "schema": SNAPSHOT_SCHEMA,
             "ok": True,
             "path": snap_path,
+            "product_id": body["product_id"],
             "work_items": len(body["work_items"]),
             "findings": len(body["findings"]),
             "closed_tombstones": len(tombstones),
@@ -2144,6 +2362,8 @@ def cmd_state(args, out, err) -> int:
         argv.append(sub)
     if sub in ("export", "import") and getattr(args, "product_repo", None):
         argv.append(args.product_repo)
+    if sub == "backup" and getattr(args, "dest", None):
+        argv.append(args.dest)
     if sub == "import" and getattr(args, "records_repo", None):
         # One word, so a name starting with `-` is never read as an option.
         argv.append("--records-repo=" + args.records_repo)

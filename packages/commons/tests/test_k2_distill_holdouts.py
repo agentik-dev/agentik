@@ -24,9 +24,6 @@ if str(ROOT / "lib") not in sys.path:
 
 from agentik_core import distill, holdouts, state_db  # noqa: E402
 
-# The repository a finding parked with no import names (schema 2's `park_finding`).
-PARKED_BY = state_db.Identity("/made-up/records", "folder")
-
 NOW = 1765620000.0
 QUAL_REQ_FIND_RE = re.compile(r"(?<![a-z0-9-])([a-z][a-z0-9-]{0,63}):(R\d+\.\d+)\b")
 BARE_REQ_FIND_RE = re.compile(r"(?<![A-Za-z0-9_:-])(R\d+\.\d+)\b")
@@ -122,6 +119,10 @@ class _Base(unittest.TestCase):
         self.product_repo = self.tmp / "product-repo"
         self.product_repo.mkdir()
         self.conn = state_db.open(str(self.db_path))
+        # the product's repository holds the records the tests write
+        self.records = state_db.repo_identity(str(self.product_repo))
+        with state_db._immediate(self.conn):
+            state_db._bind_name(self.conn, "demo-records", self.records, False, NOW)
 
     def tearDown(self):
         try:
@@ -144,7 +145,7 @@ class _Base(unittest.TestCase):
             )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="F1",
             level="S3",
             finding="Keep snapshot deterministic",
@@ -153,7 +154,7 @@ class _Base(unittest.TestCase):
         )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="F2",
             level="S4",
             finding="Short-lived note",
@@ -170,6 +171,10 @@ class TestDistillMilestone(unittest.TestCase):
         self.product_repo = self.tmp / "product-repo"
         self.product_repo.mkdir()
         self.conn = state_db.open(str(self.db_path))
+        # the product's repository holds the records the tests write
+        self.records = state_db.repo_identity(str(self.product_repo))
+        with state_db._immediate(self.conn):
+            state_db._bind_name(self.conn, "demo-records", self.records, False, NOW)
 
     def tearDown(self):
         try:
@@ -192,7 +197,7 @@ class TestDistillMilestone(unittest.TestCase):
             )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="F1",
             level="S3",
             finding="Keep snapshot deterministic",
@@ -201,7 +206,7 @@ class TestDistillMilestone(unittest.TestCase):
         )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="F2",
             level="S4",
             finding="Short-lived note",
@@ -386,7 +391,7 @@ class TestDistillMilestone(unittest.TestCase):
     def test_r1_html_comments_em_dash_and_db_metadata_sanitization(self):
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="R1.1",
             level="S3",
             finding="Keep parser safe \u2014 check Bad_Key:R2.2 notes",

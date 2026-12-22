@@ -414,7 +414,7 @@ class TestP3Backup(ScopeBase):
         dangling = self.tmp / "dangling"
         dangling.symlink_to(self.tmp / "alpha" / "all.db")
         self.refused(self.state("backup", str(dangling)), "backup_target_invalid")
-        self.refused(self.state("backup"), "usage")
+        self.assertEqual(self.state("backup", json_mode=False)[0], 2)
 
     def test_an_older_store_is_backed_up_as_it_is(self):
         version_2(self.db, lambda c: None)

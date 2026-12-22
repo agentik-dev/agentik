@@ -620,9 +620,11 @@ class TestR5Runs(Base):
                                     "ORDER BY id").fetchall()
         self.open()
         c = self.raw()
-        self.assertEqual(c.execute("SELECT id, CAST(counts AS BLOB) FROM import_runs ORDER BY id")
-                         .fetchall(), before)
-        got = c.execute("SELECT kind, records_repo FROM import_runs ORDER BY id").fetchall()
+        # schema 3's own run, after them, names the rows and jobs it could give no product
+        self.assertEqual(c.execute("SELECT id, CAST(counts AS BLOB) FROM import_runs "
+                                   "WHERE id <= 10 ORDER BY id").fetchall(), before)
+        got = c.execute("SELECT kind, records_repo FROM import_runs WHERE id <= 10 "
+                        "ORDER BY id").fetchall()
         self.assertEqual(got, [("rows", "proj"), ("rows", "beta"), ("rows", None),
                                ("rows", None), ("rows", "gamma"), ("results", None),
                                ("rows", None), ("rows", None), ("results", None),
