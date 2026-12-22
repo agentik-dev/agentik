@@ -19,8 +19,9 @@ straight through.
 A file's whole output is printed when the file ends, under a line naming it, so no two mix. The
 last lines name each failing test and each reason the run is red, one line each. The temporary
 folder of the run holds every test's own, and goes with it. INT, TERM or HUP ends every process
-below this one, removes that folder and ends this one by the same signal. The processes stay in
-the caller's process group, so the gate's memory sample and its kill reach them.
+below this one, removes that folder and ends this one by the same signal; an error of this one's
+own, its closed output included, ends them and removes it too. The processes stay in the caller's
+process group, so the gate's memory sample and its kill reach them.
 
 Exits: 0 when every listed test ran once and passed, 1 otherwise, 2 on an argument.
 """
@@ -186,13 +187,15 @@ def end_all(pids):
     """Stops pids and every process below this one, until a look finds no new one, then kills
     them: one that is stopped can start no other between the look and the kill."""
     held, new = [], pids
-    while new:
-        for pid in new:
-            _signal(pid, signal.SIGSTOP)
-        held += new
-        new = [pid for pid in below(os.getpid()) if pid not in held]
-    for pid in held:
-        _signal(pid, signal.SIGKILL)
+    try:
+        while new:
+            for pid in new:
+                _signal(pid, signal.SIGSTOP)
+            held += new
+            new = [pid for pid in below(os.getpid()) if pid not in held]
+    finally:   # a look that fails leaves none of them stopped for good
+        for pid in held:
+            _signal(pid, signal.SIGKILL)
     for pid in pids:
         try:
             os.waitpid(pid, 0)   # Popen.wait would wait on the lock of a wait this one broke
@@ -246,8 +249,10 @@ def judge(listed, empty, parts):
     return said
 
 
-def run(folder, most):
-    began, live, done = time.monotonic(), [], []
+def run(folder, most, live):
+    """The reasons the run is red. live holds the parts that run, for the caller to end where this
+    raises."""
+    began, done = time.monotonic(), []
 
     def stop(signum, _frame):
         for each in STOPS:
@@ -299,9 +304,12 @@ def main(argv):
     if argv:
         sys.stderr.write("root-tests: takes no argument; AGENTIK_CPUS sets the processes\n")
         return 2
-    folder = tempfile.mkdtemp(prefix="root-tests-")
+    folder, live = tempfile.mkdtemp(prefix="root-tests-"), []
     try:
-        said = run(folder, jobs(os.environ, os.cpu_count()))
+        try:
+            said = run(folder, jobs(os.environ, os.cpu_count()), live)
+        finally:   # none is left but where run raised; one polled as ended has no process
+            end_all([part.proc.pid for part in live if part.proc.returncode is None])
     finally:
         shutil.rmtree(folder, True)
     for line in said:
