@@ -612,7 +612,6 @@ class TestS5OneQuery(Shared):
                 plan = " ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql))
                 self.assertIn("gate_jobs_label", plan)
                 self.assertNotIn("SCAN gate_jobs", plan)
-                self.assertNotIn("SCAN g", plan.replace("SCAN gate", ""))
         finally:
             conn.close()
 

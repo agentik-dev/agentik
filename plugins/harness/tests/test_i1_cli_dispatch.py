@@ -241,7 +241,7 @@ class TestI1HarnessCliDispatch(unittest.TestCase):
     def test_work_order_dispatch(self):
         self.cutover()
         doc = json.loads(self.run_verb("work", "order", "--repo", "demo-hq", "--json"))
-        self.assertEqual([s["key"] for s in doc["steps"]], ["r1"])
+        self.assertEqual([(s["n"], s["title"]) for s in doc["steps"]], [(1, "the first")])
 
     def test_work_order_markdown_dispatch(self):
         self.cutover()

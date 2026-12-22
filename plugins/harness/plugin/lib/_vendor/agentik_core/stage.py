@@ -1982,17 +1982,18 @@ def gates_in(conn, repo, wanted):
 
 
 def gates_unplaced(conn, wanted, scoped):
-    """{item id: its candidates} of the items whose target does not resolve, `wanted` [(item id,
-    key, product)]: the jobs labelled by its key. One in another product's own repository is that
-    product's, and is told of and not named."""
-    found = {}
-    for ident, key, product in wanted:
-        rows = conn.execute("SELECT job_id, %s FROM gate_jobs WHERE label = ?" % (
-            "(SELECT product_id FROM repositories r WHERE r.id = target_repo_id)" if scoped
-            else "NULL") + GATE_ORDER, (key,)).fetchall()
-        if rows:
-            found[ident] = _unknown_gate([job for job, at in rows if at in (None, product)])
-    return found
+    """{item id: its candidates} of all the items whose target does not resolve, `wanted` [(item
+    id, key, product)], by one query: the jobs labelled by its key. One in another product's own
+    repository is that product's, and is told of and not named."""
+    by_label = {}
+    for job, label, at in conn.execute(
+            "SELECT job_id, label, %s FROM gate_jobs WHERE label IN "
+            "(SELECT value FROM json_each(?))" % (
+                "(SELECT product_id FROM repositories r WHERE r.id = target_repo_id)" if scoped
+                else "NULL") + GATE_ORDER, (json.dumps([key for _, key, _ in wanted]),)):
+        by_label.setdefault(label, []).append((job, at))
+    return {ident: _unknown_gate([job for job, at in by_label[key] if at in (None, product)])
+            for ident, key, product in wanted if key in by_label}
 
 
 def live(conn, items, env=None):

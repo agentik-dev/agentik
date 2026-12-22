@@ -1022,8 +1022,13 @@ class TestR21TheCheckInsideTheWrite(RunNames):
 
         def bind_then_import_another(conn, name, *args, **kwargs):
             got = real(conn, name, *args, **kwargs)
-            calls.append(name)
-            if len(calls) == 1:  # the outer import's binding: the inner import runs whole here
+            # The outer import's binding in the store itself, which comes after the one in its
+            # copy: the inner import runs whole here.
+            stands = str(self.db) in [os.path.realpath(r[2]) for r in
+                                      conn.execute("PRAGMA database_list")]
+            if stands:
+                calls.append(name)
+            if stands and len(calls) == 1:
                 with mock.patch.object(state_db, "BUSY_TIMEOUT_MS", 50):
                     inner.append(self.run_cli(work_cli.run_work,
                                               ["import-rows", str(self.b), "--json"]))

@@ -981,9 +981,11 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                                    exc.reason, json_mode=json_mode, exit_code=2)
             return _emit_import(t, json_mode, real_root, dict(told, replay=True))
 
+        names = [ns.records_repo] if ns.records_repo else []
+
         def run(path: str, write: bool) -> Tuple[Optional[int], Dict[str, Any]]:
             """One import into the store at `path`: the exit code of a refusal it has printed,
-            or None and the answer."""
+            or None and the answer. The first run settles the records name for both."""
             try:
                 conn = _open_store(path, readonly=False, create_parent=write)
             except state_db.StateError as exc:
@@ -993,11 +995,12 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 ), {}
             check = source_ids.Check(real_root)
             try:
-                repo_name = ns.records_repo or state_db.default_name(conn, real_root, identity)
+                if not names:
+                    names.append(state_db.default_name(conn, real_root, identity))
                 # Under the lock the binding alone decides (`state_db._bind_name`): the name's
                 # record, read by its key, against the identity read above; a refusal rolls back.
                 try:
-                    counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name,
+                    counts = state_db.import_hq(conn, real_root, now_ts, records_repo=names[0],
                                                 identity=identity, claim=bool(ns.records_repo),
                                                 check=check)
                 except state_db.RecordsNameTaken as refused:
@@ -1011,7 +1014,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 # The rows are written from here on: a lock met at the index is no refusal.
                 try:
                     if write:
-                        search_cli.index_store(conn, records_repo=repo_name)
+                        search_cli.index_store(conn, records_repo=names[0])
                 except sqlite3.OperationalError as exc:
                     if not _store_busy(exc):
                         raise
@@ -1023,17 +1026,19 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 conn.close()
             return None, told
 
-        if ns.dry_run:      # the same import, into a copy of the store that is thrown away
-            try:
-                with source_ids.throwaway_copy(db_path) as copy:
-                    rc, told = run(copy, False)
-            except state_db.StateError as exc:
-                return _emit_error(
-                    t, WORK_IMPORT_SCHEMA, "work import-rows", "store_unavailable", exc.reason,
-                    json_mode=json_mode, exit_code=2,
-                )
+        # First into a copy of the store that is thrown away: what refuses the import is met
+        # there, so a refused one makes no store and moves none to a newer schema.
+        try:
+            with source_ids.throwaway_copy(db_path) as copy:
+                rc, told = run(copy, False)
+        except state_db.StateError as exc:
+            return _emit_error(
+                t, WORK_IMPORT_SCHEMA, "work import-rows", "store_unavailable", exc.reason,
+                json_mode=json_mode, exit_code=2,
+            )
+        if rc is None and ns.dry_run:
             told["dry_run"] = True
-        else:
+        elif rc is None:
             rc, told = run(db_path, True)
         return _emit_import(t, json_mode, real_root, told) if rc is None else rc
 
