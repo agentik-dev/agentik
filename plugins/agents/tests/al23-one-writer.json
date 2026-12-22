@@ -84,7 +84,7 @@
      "ceiling_usd": 2.222222,
      "grant_usd": 3.0,
      "label": "fix",
-     "model": "claude-opus-5-5",
+     "model": "claude-opus-5-6",
      "type": "implement"
     }
    ],
@@ -105,7 +105,7 @@
     "worktree": "<root>/home/code/proj/.claude/worktrees/w1"
    }
   },
-  "plan_text": "fan-out w1: 1 shard, budget $3.00, worst case $3.00; today $0.00 of $10.00 spent\n  warning: a budget of $3.00 is above the fan-out ceiling of $2.00; it runs, up to the hard bound of $3.00\n  01 implement claude-opus-5-5          grant $3.00, ceiling $2.22  fix\n  writes <root>/home/code/proj/.claude/worktrees/w1, branch w1 from main at a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed",
+  "plan_text": "fan-out w1: 1 shard, budget $3.00, worst case $3.00; today $0.00 of $10.00 spent\n  warning: a budget of $3.00 is above the fan-out ceiling of $2.00; it runs, up to the hard bound of $3.00\n  01 implement claude-opus-5-6          grant $3.00, ceiling $2.22  fix\n  writes <root>/home/code/proj/.claude/worktrees/w1, branch w1 from main at a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed",
   "rc": 0,
   "run_json": {
    "branch": "w1",

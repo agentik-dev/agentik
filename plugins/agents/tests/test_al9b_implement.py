@@ -49,12 +49,12 @@ KEY = "made-up-value-not-a-key-0123456789"
 # Each read type's argv at a207132 in al9d's flag forms, and its row, role and effort, by sha256;
 # review's since al16 T1, its model the newest Opus (at a207132: 7bd665e8..., 0ec8598f...);
 # all six since tw1, the role text's sentence on sending known Reads in one turn.
-PIN = {"review": ("fa8b6847ca70b0e840ea8ab30b213b89e0d4b16d783f21f5ce5c349dd1cf0b7b",
-                  "f0ac08bed793943d9ede581e38a3916bc4a06c9bc14194b29414e9e612a15937"),
+PIN = {"review": ("60e50444324e804174adbd8dbb8783f179a69df6ad9de0b366fab4b4053645cf",
+                  "50aedb586cd3fc7555f67f593da6eea584a5e223cf784620a19e9d268a598686"),
        "explore": ("e9687fb65de8cfdff23ee50791210ea3f76625a26e6c9dfdc90577123f77f39a",
                    "3589ecf3f279f8a78e32ebe12229ec07f345b78b1107f512d6d05f9f14a1b6aa"),
-       "analyze": ("68c3ce5001d605f92137b2a1c981837c2821945c64c1389e4c3cf5d1b59c0dad",
-                   "1fc3d6fc5e8a50a69ebcc5675c9afad6bc6f029f3f61de8529bec77f46654fd1")}
+       "analyze": ("f396ddd6a9405b5f8660cfd2ff6001ebd46cf7cb620b752321798dc7c4f3f2f1",
+                   "71c86a4b70ba576594969630ca90499a66410df4e3fb2a34c2dcf0c875f5815f")}
 ShardResult = collections.namedtuple(
     "ShardResult", "label type state cost_usd estimated result_path reason model")
 
@@ -213,7 +213,7 @@ class TypeTest(unittest.TestCase):
     def test_implement(self):
         t = T.TYPES["implement"]
         self.assertEqual((t.name, t.model, t.tools, t.schema, t.writes),
-                         ("implement", "claude-opus-5-5", ("Read", "Edit"), None, True))  # al16 T1
+                         ("implement", "claude-opus-5-6", ("Read", "Edit"), None, True))  # al16 T1
         self.assertEqual(T.EFFORT["implement"], "high")
         role = T.ROLES["implement"]
         for words in ("working folder", "no shell", ".git", "CLAUDE.md", "DECISIONS.md",
@@ -300,8 +300,8 @@ class KeyTest(World):
         self.assertEqual(lane.write_repos, ("/a/b", "/c"))
         self.assertEqual(lane[:6], (True, 20.0, 50.0, None, None, None))   # al17: the defaults
         self.assertEqual(C.DEFAULTS.write_repos, ())
-        self.assertEqual(C.Lane._fields[-4:], ("write_repos", "max_month_usd", "check_wall_sec",
-                                               "check_memory_mb"))   # al17 B3; al21 R9
+        self.assertEqual(C.Lane._fields[-5:], ("write_repos", "max_month_usd", "check_wall_sec",
+                                               "check_memory_mb", "opus_model"))   # al17 B3; al21 R9
 
     def test_refused(self):
         for value in ("[a/b]", "3", "/a/b", "[[/a]]", "[/a, 3]"):

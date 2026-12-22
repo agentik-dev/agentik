@@ -1,9 +1,9 @@
 """The shard types: the old wrapper's three read-only profiles (design/21 item 3), and two
 writing types, `implement` (design/32 A1, G23) and `mend` (al19 M1).
 
-Each type's model is a row of the status tool's PRICES, the newest Sonnet for explore and mend
-and the newest Opus for review, analyze and implement (al16 T1); a test fails a type the table
-does not price.
+The default for explore and mend is the newest priced Sonnet. The other types default to
+the newest priced Opus (al16 T1) unless the user pins a supported version in api.opus_model.
+Tests check the offered versions against the status tool's PRICES.
 The three read types' role prompts and efforts are the old wrapper's, as they were. A type
 with `writes` edits one new git worktree of a repo the user file's `api.write_repos` lists,
 with Read and Edit and no shell, the two file tools the CLI offers under `--bare`, an Edit of
@@ -12,7 +12,8 @@ branch of the job's id, and never pushes (apilane/write.py).
 """
 from collections import namedtuple
 
-OPUS = "claude-opus-5-5"        # the newest Opus in PRICES
+OPUS_MODELS = ("claude-opus-5-6", "claude-opus-5-5")
+OPUS = OPUS_MODELS[0]          # the newest Opus in PRICES
 SONNET = "claude-sonnet-5-5"    # the newest Sonnet in PRICES
 
 Type = namedtuple("Type", "name model tools schema writes", defaults=(False,))
@@ -124,9 +125,17 @@ NO_FABLE = ("explore", "mend")
 FABLE_EFFORT = {"high": "xhigh"}
 
 
-def model(name, fable=False):
-    """The model a shard of type `name` runs on, Fable when it asked for it."""
-    return FABLE if fable is True else TYPES[name].model
+def model(name, fable=False, *, lane=None):
+    """Resolve the same user choice for the plan, argv and run record."""
+    if fable is True:
+        return FABLE
+    default = TYPES[name].model
+    if default != OPUS:
+        return default
+    selected = getattr(lane, "opus_model", OPUS)
+    if selected not in OPUS_MODELS:
+        raise ValueError("unsupported api.opus_model")
+    return selected
 
 
 def effort(name, fable=False):
