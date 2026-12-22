@@ -478,8 +478,9 @@ def remove(root, name, note=None):
     """Remove `<root>/<name>`: whether nothing is there now, whoever took it. A refusal or a
     failure of any kind is one log line and no error, so it never changes a job's result (F12);
     a cut goes on to the caller. The ref that held its sha in the source goes first (P4-8); one
-    that stays is the next sweep's."""
-    if _named(name):
+    that stays is the next sweep's. Under a root that is refused neither goes, and the one line
+    is the folder's."""
+    if _named(name) and not (os.path.lexists(root) and _bad_root(root)):
         _unhold(root, name, note)
     return _remove_folder(root, name, note)
 
