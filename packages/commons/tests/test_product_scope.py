@@ -327,6 +327,27 @@ class TestP2GateJobs(ScopeBase):
         got = self.show("shared", "--repo-dir", str(two))
         self.assertEqual((got["worktree"], got["gate"]["id"]), (str(mine), "mine"))
 
+    def test_a_job_of_another_repository_at_the_same_commit_is_not_this_ones(self):
+        # Beta is a clone of Alpha, so one commit is the tip of the one branch in both
+        alpha = self.product("alpha", {"shared": row("shared", "w", branch="shared")})
+        beta = self.tmp / "beta"
+        shutil.copytree(str(alpha), str(beta))
+        for top in (alpha, beta):
+            self.ok(self.work("import-rows", str(top)))
+        mine, theirs = self.tree(alpha, "shared"), self.tree(beta, "shared")
+        tip = self.head(mine)
+        self.assertEqual(tip, self.head(theirs))
+        self.job("theirs", theirs, tip, label="shared", rc=1, ended=NOW + 900)
+        self.assertIsNone(self.show("shared", "--repo", "alpha")["gate"])
+        self.job("mine", mine, tip, label="shared")
+        for name, job, rc in (("alpha", "mine", 0), ("beta", "theirs", 1)):
+            gate = self.show("shared", "--repo", name)["gate"]
+            self.assertEqual((gate["id"], gate["exit"], gate["against_tip"]),
+                             (job, rc, "current"))
+        self.commit(mine)       # and a stale answer names Alpha's own job, though older
+        gate = self.show("shared", "--repo", "alpha")["gate"]
+        self.assertEqual((gate["id"], gate["against_tip"]), ("mine", "stale"))
+
     def test_a_target_no_registry_names_is_unknown(self):
         tool = self.tmp / "tool"
         tool.mkdir()
