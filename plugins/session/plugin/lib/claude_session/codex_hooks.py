@@ -172,9 +172,16 @@ def handle(event, payload, env):
     result = output(event, raw, context)
     old = observed(env)
     if probe or not old or (event == "PreToolUse" and not old.get("pre_tool")):
-        store._write_private(stamp_path(env), json.dumps({
+        stamp = json.dumps({
             "thread_id": sid, "at": time.time(), "pre_tool": event == "PreToolUse",
-            "generation": env.get("AGENTIK_CHAIN_GEN"), "chain": env.get("AGENTIK_CHAIN")}))
+            "generation": env.get("AGENTIK_CHAIN_GEN"), "chain": env.get("AGENTIK_CHAIN")})
+        try:
+            store._write_private(stamp_path(env), stamp)
+        except OSError:
+            # These handlers may already have consumed lines or gate results. Return
+            # their context and let the next hook retry the missing observation.
+            if event not in ("SessionStart", "UserPromptSubmit"):
+                raise
     return result
 
 
