@@ -2265,8 +2265,8 @@ def _import_order(conn, run_id: int, repo: str, root: str, folders: dict, closes
                  "position IS NOT NULL AND key NOT IN (%s)" % ", ".join("?" * len(keys)),
                  (repo,) + tuple(keys))
     _settle_numbers(conn, run_id, repo, rows, now)
-    open_items = dict(conn.execute("SELECT key, number FROM work_items WHERE records_repo = ? AND "
-                                "status = 'open'", (repo,)))
+    open_items = dict(conn.execute("SELECT key, number FROM work_items WHERE records_repo = ? "
+                                   "AND status = 'open'", (repo,)))
     for key in sorted(set(folders) - set(keys)):
         rec, rel, _digest = folders[key]
         nums, ranged = _parent_numbers(rec["origin"] or "")
