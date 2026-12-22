@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from agentik_term import term
 
-from . import repo_config, search_cli, stage, state_db
+from . import repo_config, search_cli, source_ids, stage, state_db
 
 __all__ = [
     "ROWS_SCHEMA",
@@ -777,6 +777,8 @@ def _build_work_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("root", nargs="?", default=None)
     p_imp.add_argument("--db", default=None)
     p_imp.add_argument("--records-repo", default=None)
+    p_imp.add_argument("--dry-run", action="store_true", default=False)
+    p_imp.add_argument("--replay", action="store_true", default=False)
     p_imp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     for sub_name in ("list", "status"):
@@ -853,6 +855,40 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                     global_flags=global_flags)
 
 
+def _refuse_mismatch(t: term.Term, json_mode: bool, exc: source_ids.SourceMismatch) -> int:
+    return _emit_error(
+        t, WORK_IMPORT_SCHEMA, "work import-rows", exc.code, exc.reason,
+        fix="agentik work import-rows --json", json_mode=json_mode, exit_code=2,
+        extra=exc.as_json())
+
+
+def _emit_import(t: term.Term, json_mode: bool, real_root: str, told: Dict[str, Any]) -> int:
+    """The answer of an import that passed, of `--dry-run` and of `--replay`."""
+    if json_mode:
+        t.json(dict({"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root}, **told))
+        return 0
+    counts, sources = told["counts"], told["sources"]
+    rows = [("ok", key, str(counts[key]))
+            for key in ("rows_read", "work_items_added", "findings_added")]
+    rows.append(("ok" if counts["issues"] == 0 else "warn", "issues", str(counts["issues"])))
+    rows.append(("ok", "sources", "%d rows, %d in the build order, %d in the wish list; "
+                 "each imported" % (sources["row"], sources["handoff"], sources["nice"])))
+    rows += [("warn", w["kind"], "%s: %s" % (w["place"], w["detail"])) for w in told["warnings"]]
+    if told["warnings"]:
+        rows.append(("warn", "warnings", ", ".join(
+            "%s %d" % kv for kv in told["warning_counts"].items())))
+    if "steps" in told:
+        rows.append(("ok", "replay", "%s; %d records are in no snapshot by its own rule"
+                     % (", ".join(told["steps"]), len(told["not_in_a_snapshot"]))))
+    if told.get("dry_run") or told.get("replay"):
+        rows.append(("ok", "written", "nothing"))
+    if told.get("search_index"):
+        rows.append(("warn", "search_index", told["search_index"]))
+    t.reading(header="work import-rows", grade="healthy", rows=rows, passed=counts["rows_read"],
+              all_rows=True)
+    return 0
+
+
 def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
               now: Optional[float] = None, cwd: Optional[str] = None,
               global_flags: Optional[Dict[str, Any]] = None) -> int:
@@ -886,6 +922,12 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                    ns.subcommand, ROWS_SCHEMA))
 
     if ns.subcommand == "import-rows":
+        if ns.dry_run and ns.replay:
+            return _emit_error(
+                t, WORK_IMPORT_SCHEMA, "work import-rows", "usage",
+                "--dry-run and --replay are two runs, and neither writes: give one",
+                json_mode=json_mode, exit_code=2,
+            )
         root = ns.root or work_cwd
         if not os.path.isdir(root):
             return _emit_error(
@@ -927,55 +969,73 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 exit_code=2,
                 extra={"paths": dirty_hist},
             )
-        try:
-            conn = _open_store(db_path, readonly=False, create_parent=True)
-        except state_db.StateError as exc:
-            return _emit_error(
-                t, WORK_IMPORT_SCHEMA, "work import-rows", "store_unavailable", exc.reason,
-                json_mode=json_mode, exit_code=2,
-            )
-        try:
-            repo_name = ns.records_repo or state_db.default_name(conn, real_root, identity)
-            # Under the lock the binding alone decides (`state_db._bind_name`): the name's
-            # record, read by its key, against the identity read above; a refusal rolls back.
+        if ns.replay:       # in stores of its own: what the machine's knows is not asked
             try:
-                counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name,
-                                            identity=identity, claim=bool(ns.records_repo))
-            except state_db.RecordsNameTaken as refused:
-                return _refuse_taken(t, json_mode, conn, real_root, refused)
+                told = source_ids.replay(
+                    real_root, now_ts, records_repo=ns.records_repo or os.path.basename(real_root),
+                    identity=identity, claim=bool(ns.records_repo))
+            except source_ids.SourceMismatch as exc:
+                return _refuse_mismatch(t, json_mode, exc)
             except state_db.StateError as exc:
                 return _emit_error(t, WORK_IMPORT_SCHEMA, "work import-rows", exc.code,
                                    exc.reason, json_mode=json_mode, exit_code=2)
-            # The rows are written from here on: a lock met at the index is no refusal.
-            index_skipped = ""
+            return _emit_import(t, json_mode, real_root, dict(told, replay=True))
+
+        def run(path: str, write: bool) -> Tuple[Optional[int], Dict[str, Any]]:
+            """One import into the store at `path`: the exit code of a refusal it has printed,
+            or None and the answer."""
             try:
-                search_cli.index_store(conn, records_repo=repo_name)
-            except sqlite3.OperationalError as exc:
-                if not _store_busy(exc):
-                    raise
-                index_skipped = ("not refreshed: the store was busy past %d ms (%s); the rows "
-                                 "are written, and the next import refreshes the index"
-                                 % (state_db.BUSY_TIMEOUT_MS, exc))
-        finally:
-            conn.close()
-        if json_mode:
-            doc = {"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root, "counts": counts}
-            if index_skipped:
-                doc["search_index"] = index_skipped
-            t.json(doc)
-            return 0
-        t.reading(
-            header="work import-rows",
-            grade="healthy",
-            rows=[
-                ("ok", "rows_read", str(counts["rows_read"])),
-                ("ok", "work_items_added", str(counts["work_items_added"])),
-                ("ok", "findings_added", str(counts["findings_added"])),
-                ("ok" if counts["issues"] == 0 else "warn", "issues", str(counts["issues"])),
-            ] + ([("warn", "search_index", index_skipped)] if index_skipped else []),
-            passed=counts["rows_read"],
-        )
-        return 0
+                conn = _open_store(path, readonly=False, create_parent=write)
+            except state_db.StateError as exc:
+                return _emit_error(
+                    t, WORK_IMPORT_SCHEMA, "work import-rows", "store_unavailable", exc.reason,
+                    json_mode=json_mode, exit_code=2,
+                ), {}
+            check = source_ids.Check(real_root)
+            try:
+                repo_name = ns.records_repo or state_db.default_name(conn, real_root, identity)
+                # Under the lock the binding alone decides (`state_db._bind_name`): the name's
+                # record, read by its key, against the identity read above; a refusal rolls back.
+                try:
+                    counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name,
+                                                identity=identity, claim=bool(ns.records_repo),
+                                                check=check)
+                except state_db.RecordsNameTaken as refused:
+                    return _refuse_taken(t, json_mode, conn, real_root, refused), {}
+                except source_ids.SourceMismatch as exc:
+                    return _refuse_mismatch(t, json_mode, exc), {}
+                except state_db.StateError as exc:
+                    return _emit_error(t, WORK_IMPORT_SCHEMA, "work import-rows", exc.code,
+                                       exc.reason, json_mode=json_mode, exit_code=2), {}
+                told = dict(check.as_json(), counts=counts)
+                # The rows are written from here on: a lock met at the index is no refusal.
+                try:
+                    if write:
+                        search_cli.index_store(conn, records_repo=repo_name)
+                except sqlite3.OperationalError as exc:
+                    if not _store_busy(exc):
+                        raise
+                    told["search_index"] = (
+                        "not refreshed: the store was busy past %d ms (%s); the rows "
+                        "are written, and the next import refreshes the index"
+                        % (state_db.BUSY_TIMEOUT_MS, exc))
+            finally:
+                conn.close()
+            return None, told
+
+        if ns.dry_run:      # the same import, into a copy of the store that is thrown away
+            try:
+                with source_ids.throwaway_copy(db_path) as copy:
+                    rc, told = run(copy, False)
+            except state_db.StateError as exc:
+                return _emit_error(
+                    t, WORK_IMPORT_SCHEMA, "work import-rows", "store_unavailable", exc.reason,
+                    json_mode=json_mode, exit_code=2,
+                )
+            told["dry_run"] = True
+        else:
+            rc, told = run(db_path, True)
+        return _emit_import(t, json_mode, real_root, told) if rc is None else rc
 
     if ns.subcommand in ("list", "status", "show"):
         why = _status_usage(ns, json_mode) if ns.subcommand == "status" else ""
@@ -1992,6 +2052,10 @@ def cmd_work(args, out, err) -> int:
         if getattr(args, "records_repo", None):
             # One word, so a name starting with `-` is never read as an option.
             argv.append("--records-repo=" + args.records_repo)
+        if getattr(args, "dry_run", False):
+            argv.append("--dry-run")
+        if getattr(args, "replay", False):
+            argv.append("--replay")
     elif sub in ("list", "status"):
         if getattr(args, "all", False):
             argv.append("--all")

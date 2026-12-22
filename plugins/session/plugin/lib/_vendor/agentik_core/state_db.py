@@ -2173,14 +2173,15 @@ def _import_order(conn, run_id: int, repo: str, root: str, folders: dict, closes
         _set_cells(conn, repo, key, {"parent_number": live[0] if len(live) == 1 else None})
 
 
-def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
+def _import_nice(conn, run_id: int, repo: str, root: str, now: float, seen: set) -> int:
+    """Park each wish-list row, its id put in `seen`; how many the store lacked."""
     rel = "NICE_TO_HAVE.md"
     path = os.path.join(root, rel)
     if not os.path.isfile(path):
         return 0
     data = _read(path)
     digest = _sha256(data)
-    added, seen, section, header = 0, set(), None, None
+    added, section, header = 0, None, None
     for i, ln in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
         if ln.startswith("## "):
             section, header = ln[3:].strip(), None
@@ -2222,7 +2223,7 @@ def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
 
 
 def import_hq(conn, root, now: float, *, records_repo: str | None = None,
-              identity: Identity | None = None, claim: bool = False) -> dict:
+              identity: Identity | None = None, claim: bool = False, check=None) -> dict:
     """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
     parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
     or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
@@ -2235,7 +2236,11 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
     bound to it (`_bind_name`): a name with no record is bound, a name bound to another
     repository raises `RecordsNameTaken`, and so does a held one unless `claim` (an import
     made with `--records-repo`), which binds it. Each refusal rolls back, nothing written. An
-    empty name (a root with no folder name, `/`) raises `RecordsNameEmpty` before anything."""
+    empty name (a root with no folder name, `/`) raises `RecordsNameEmpty` before anything.
+
+    `check(conn, run id, name, row keys, order numbers, finding ids)`, where given, is called
+    last in the transaction with the ids this run read (`source_ids.Check`): what it raises
+    rolls the run back."""
     root = os.path.realpath(os.fspath(root))
     repo = records_repo or os.path.basename(root)
     if not repo:
@@ -2280,9 +2285,12 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
         for key, (rec, rel, digest) in folders.items():
             counts["work_items_added"] += _put_item(conn, repo, rec, rel, digest, now)
         _import_order(conn, run_id, repo, root, folders, closes, order, now)
-        counts["findings_added"] = _import_nice(conn, run_id, repo, root, now)
+        nice = set()
+        counts["findings_added"] = _import_nice(conn, run_id, repo, root, now, nice)
         counts["issues"] = conn.execute("SELECT count(*) FROM import_issues WHERE run_id = ?",
                                         (run_id,)).fetchone()[0]
         _run_end(conn, run_id, now,
                  dict(counts, records_repo=records_repo) if records_repo else counts)
+        if check is not None:
+            check(conn, run_id, repo, list(folders), [r.number for r in order], nice)
     return counts
