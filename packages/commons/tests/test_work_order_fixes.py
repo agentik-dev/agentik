@@ -593,6 +593,29 @@ class TestW38DoneDates(Fixture):
                          ["2025-11-05", "2024-02-29", None, None, None, "2025-11-06", "2025-11-05",
                           None, "2025-11-05"])
 
+    def test_the_second_reader_takes_the_same_closing_word(self):
+        """A closing word opens the line's text or follows a comma; any other is prose. With the
+        second reader's own rule for it, a replay refused a sound line of over 90 days ago."""
+        lines = {"done 2025-01-05 and done": "2025-01-05",
+                 "x, done 2025-01-05, not dropped": "2025-01-05",
+                 "see, note: done 2025-01-05": None,
+                 "note: done 2025-01-05 abcdef1": None,
+                 "done 2025-01-05 abcdef1, dropped the rest": "2025-01-05",
+                 "x, done 2025-01-05, withdrawn": None}
+        for i, rest in enumerate(lines):
+            self.row("word%d" % i)
+        self.done(*["%sword%d: %s" % (("", "- 41 ")[i % 2], i, rest)
+                    for i, rest in enumerate(lines)])
+        rc, out, _err = self.work("import-rows", str(self.root), "--replay", "--json")
+        self.assertEqual(rc, 0, out)
+        self.checked()
+        it = self.items()
+        read = {s.id: s.closed for s in source_ids.read(str(self.root)) if s.kind == "row"}
+        for i, (rest, day) in enumerate(lines.items()):
+            with self.subTest(rest):
+                self.assertEqual((it["word%d" % i]["done_date"], read["word%d" % i]),
+                                 (day, day or ""))
+
     def test_a_replay_holds_them_in_the_snapshot(self):
         """No day is no day of over 90 days ago: the closure is the import's own moment."""
         self.row("cell", done="2025-02-30 1111111")
