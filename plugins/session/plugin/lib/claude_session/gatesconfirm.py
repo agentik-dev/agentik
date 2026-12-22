@@ -96,7 +96,7 @@ from .instructionguard import LIST_CAP                    # eg4 R1: the reader's
 
 
 def _lines(raw: bytes) -> set:
-    from .gatelists import _lines_of
+    from .instructionguard import _lines_of
     return set(_lines_of(raw))
 
 
@@ -217,7 +217,7 @@ def _copies_at(git, parts: list, fold: bool) -> tuple:
 def head_copies(path: str, env) -> tuple:
     """R6, R8, R9: (the bytes of each copy `HEAD` holds of the list `path`, in every checkout
     it is in by its spelling or its real path, None), or (None, why) where a read failed."""
-    from .gatelists import _case_blind
+    from .instructionguard import _case_blind
     seen, out = set(), []
     for form in dict.fromkeys((os.path.abspath(path), os.path.realpath(path))):
         fold = _case_blind(form)
