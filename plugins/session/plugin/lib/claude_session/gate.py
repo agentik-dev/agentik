@@ -1953,9 +1953,10 @@ def _sweep_checkouts(root, fx: Fx) -> None:
 
 def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
             note: str | None = None, flake: bool | None = None, pgid=None) -> dict:
-    """Write result.json last, atomically; drop the entry; tell the inbox and ntfy; then the
-    store's row, so that a held store delays no waiter (`_store_row`); then the checkout that
-    the job left, once its group `pgid` is gone (`_drop_checkout`). hw5 F3:
+    """Write result.json last, atomically, so that a held store delays no waiter; then the
+    store's row (`_store_row`); drop the entry; tell the inbox and ntfy, whose line comes after
+    the store's by the store's own timeout at most (s2-gate-import-drift R10); then the checkout
+    that the job left, once its group `pgid` is gone (`_drop_checkout`). hw5 F3:
     a red whose stop line was found (`flake` not None) keeps `RED_KEYS`; a flake's rerun is
     queued before its result is written, which names it, and no line is sent for it."""
     gid = e["id"]
@@ -1996,9 +1997,9 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
         _drop_checkout(root, fx, e, pgid)
         _prune(root, ended)
         return result
+    _store_row(root, fx, result)
     _tell(root, fx, cfg, result, lambda: (_unlink(_queue(root) / f"{gid}.json"),
                                           _unlink(cancel_path(root, gid))))
-    _store_row(root, fx, result)
     _drop_checkout(root, fx, e, pgid)
     _prune(root, ended)
     return result
@@ -2031,7 +2032,8 @@ def _store_row(root, fx: Fx, result: dict) -> None:
     was written from, where the store stands already at this module's schema; with no store
     nothing is made or said. The store never changes a job: whatever it raises is one line of
     the job's log, and `gate import-results` mends the row. An older store is not moved here,
-    since the move may hold the runner for 30 s of git (`state_db.MIGRATE_BUDGET`)."""
+    since the move may hold the runner for 30 s of git (`state_db.MIGRATE_BUDGET`). Its end,
+    whatever it was, is the job's `STORE_ENDED` file, which `_store_ended` waits for."""
     gid = result["id"]
     try:
         path = store_path(fx.env)
@@ -2054,6 +2056,11 @@ def _store_row(root, fx: Fx, result: dict) -> None:
                 log.write(f"gate {gid}: state.db not written: {why}\n"
                           .encode("utf-8", "replace"))
         except OSError:
+            pass
+    finally:
+        try:
+            (entry_dir(root, gid) / STORE_ENDED).touch(mode=0o600)
+        except OSError:                                 # a waiter then waits its bound
             pass
 
 
@@ -2084,10 +2091,21 @@ CHECK_SHOWN = 5             # R7: the jobs one line of the check names
 CHECK_FIELDS = ("repo", "head", "exit")     # what it compares, by result.json's keys
 IMPORT_VERB = "agentik session gate import-results"
 STORE_NOT_WRITTEN = "state.db not written: "                  # `_store_row`'s line in a log
+STORE_ENDED = "store-ended"         # R10: the empty file beside a result whose store write ended
+
+
+def _finished(gdir) -> list:
+    """The folders of `gdir` that hold a finished job, sorted: a `result.json` that is a file or
+    a link to one, the test of `state_db.import_results` (R12)."""
+    try:
+        names = sorted(os.listdir(gdir))
+    except FileNotFoundError:
+        return []
+    return [n for n in names if os.path.isfile(os.path.join(gdir, n, "result.json"))]
 
 
 def _drift_count(path: str, gdir: Path) -> int | None:
-    """The finished jobs under `gdir` (each folder holding a regular `result.json`) whose id
+    """The finished jobs under `gdir` (`_finished`) whose id
     has no `gate_jobs` row in the store at `path`, opened for reading only; None where the
     file holds no store (schema 0)."""
     from agentik_core import state_db
@@ -2098,26 +2116,15 @@ def _drift_count(path: str, gdir: Path) -> int | None:
         have = {r[0] for r in conn.execute("SELECT job_id FROM gate_jobs")}
     finally:
         conn.close()
-    try:
-        names = os.listdir(gdir)
-    except FileNotFoundError:
-        return 0
-    n = 0
-    for name in names:
-        try:
-            done = stat.S_ISREG(os.lstat(gdir / name / "result.json").st_mode)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        n += done and name not in have
-    return n
+    return sum(name not in have for name in _finished(gdir))
 
 
 def _compare(path: str, gdir: Path, opened) -> tuple | None:
     """`import-results --check` (R7): (missing, conflicts, refused). `missing` counts the jobs
-    `_drift_count` counts, and a result.json that is a link; `conflicts` holds (id, the fields of `CHECK_FIELDS` that differ);
+    `_drift_count` counts; `conflicts` holds (id, the fields of `CHECK_FIELDS` that differ);
     `refused` holds (folder, why) for a file no import can prove a row by: one the import
-    refuses, one whose id is not its folder's name (the import writes that other id's row), and
-    what is no file. Each file goes through the import's own step (`state_db._import_one`) into
+    refuses, and one whose id is not its folder's name (the import writes that other id's row).
+    Each file goes through the import's own step (`state_db._import_one`) into
     a table in memory made by the store's own statement, so a bound, a refusal or a conversion
     is the import's. The rows are read after the files: a job that ends meanwhile has its row.
     `opened()` is called once the store is open. None where the file holds no store."""
@@ -2133,23 +2140,11 @@ def _compare(path: str, gdir: Path, opened) -> tuple | None:
                                     "AND name = 'gate_jobs'"):
             mem.execute(made)
         read = "SELECT job_id, repo_path, head_sha, exit_code FROM gate_jobs"
-        try:
-            names = sorted(os.listdir(gdir))
-        except FileNotFoundError:
-            names = []
         files, refused = {}, []
-        for name in names:
-            p = os.path.join(gdir, name, "result.json")
-            try:
-                regular = stat.S_ISREG(os.lstat(p).st_mode)
-            except (FileNotFoundError, NotADirectoryError):
-                continue
+        for name in _finished(gdir):
             files[name] = None                      # what stands there, its values not known
-            if not regular and not os.path.isfile(p):
-                refused.append((name, "result.json is not a file"))
-                continue
             try:
-                state_db._import_one(mem, p)
+                state_db._import_one(mem, os.path.join(gdir, name, "result.json"))
             except state_db._BadResult as bad:
                 refused.append((name, f"{type(bad.err).__name__}: {bad.err}"))
                 continue
@@ -2273,16 +2268,52 @@ def drift_status_line(root, env) -> str | None:
     return drift_line(*got)
 
 
+def _store_ended(log) -> None:
+    """R10: a result is read while its runner is still at the store write, so wait for that
+    write's end, the `STORE_ENDED` file beside the job's `log`: until the result is as old as the
+    store's busy timeout and one second, so a runner that died there costs that once, and a
+    result from before the mark, or one dated as far ahead, costs nothing."""
+    if not isinstance(log, str) or not log:
+        return
+    d = os.path.dirname(log)
+    mark = os.path.join(d, STORE_ENDED)
+    if os.path.exists(mark):
+        return
+    from agentik_core import state_db
+    bound = state_db.BUSY_TIMEOUT_MS / 1000 + 1
+    try:
+        age = time.time() - os.stat(os.path.join(d, "result.json")).st_mtime
+    except (OSError, ValueError):
+        return
+    if abs(age) >= bound:
+        return
+    left, step = bound - max(0.0, age), 0.02
+    until = time.monotonic() + left
+    for _ in range(int(left / step) + 1):               # counted too: a clock may stand
+        if os.path.exists(mark) or time.monotonic() >= until:
+            return
+        time.sleep(step)
+
+
 def store_failed_line(result) -> str | None:
     """R2: the line `_store_row` wrote to this job's log where its own write to the store
-    failed, read from the log's tail; None where it wrote none."""
+    failed, read from the log's tail once that write has ended (`_store_ended`); None where it
+    wrote none."""
     if not isinstance(result, dict):
         return None
+    _store_ended(result.get("log"))
     mark = f"gate {result.get('id')}: {STORE_NOT_WRITTEN}"
     for ln in reversed(log_lines(result.get("log"))):
         if ln.startswith(mark):
             return ln.rstrip("\n")
     return None
+
+
+def say_store_failed(result) -> None:
+    """R2 and R11: `store_failed_line` on stderr, beside each result line a verb prints."""
+    line = store_failed_line(result)
+    if line is not None:
+        print(line, file=sys.stderr, flush=True)
 
 
 def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
@@ -2343,7 +2374,7 @@ def _not_rerun(root, fx: Fx, cfg: dict, e: dict) -> dict | None:
     load, not rerun` as its line is sent and the rerun is taken out of the queue; a pass that
     finds the first still `load` beside that result does it all again (hw5b D1). Last, the
     store's row of the result this call left (`_store_row`), as `_finish` writes its own. The
-    first's result, or None."""
+    first's result, or None. The line told is the first's, whose own row stands (R10)."""
     gid = e["id"]
     of = e.get("rerun_of")
     first = _load(result_path(root, of)) if isinstance(of, str) and ID.match(of) else None
