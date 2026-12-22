@@ -18,7 +18,9 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "bounded"
-HIGH = str(100.0 * (os.cpu_count() or 1))  # a 1-minute load far above any --load 1 line
+# a 1-minute load ten times --load 1's line, no higher: with ten cores or more, a line that counts
+# them twice is not under it, and the refusals below are red
+HIGH = str(10.0 * (os.cpu_count() or 1))
 NOT_CONFIRMED = "is not confirmed"
 
 # The two programs below load the script, then change what it reads of the machine: the load is
@@ -167,23 +169,31 @@ class Exits(BoundedCase):
 
 class Lifeline(BoundedCase):
     def test_a_kill_of_the_callers_group_reaches_the_command(self):
-        # ADV10-1: the relay SIGKILLs the verify line's group; the suite under it must die too
-        pidfile, lock = self.tmp / "suite", self.tmp / "lock"
-        self.addCleanup(self.end_pid, pidfile)
-        inner = "echo $$ > %s; exec sleep 30" % shlex.quote(str(pidfile))
-        line = " ".join(shlex.quote(w) for w in (
-            sys.executable, str(SCRIPT), "--lock", str(lock), "--wall", "600", "--",
-            "sh", "-c", inner)) + "; true"
-        caller = subprocess.Popen(["sh", "-c", line], start_new_session=True, env=self.env())
-        try:
-            self.assertTrue(wait_for(lambda: pid_in(pidfile), 10))
-            suite = pid_in(pidfile)
-            self.assertTrue(alive(suite))
-        finally:
-            os.killpg(caller.pid, signal.SIGKILL)
-            caller.wait(timeout=5)
-        self.assertTrue(wait_for(lambda: not alive(suite), 2), "the suite outlived its caller")
-        self.assertTrue(wait_for(lambda: lock_free(lock), 2), "the lock outlived the suite")
+        # ADV10-1: the relay SIGKILLs the verify line's group; the suite under it must die too.
+        # ADV10-2: with no --lock as well, since the guardian is then handed other descriptors
+        lock = self.tmp / "lock"
+        for name, head in (("locked", ("--lock", str(lock))), ("no lock", ())):
+            with self.subTest(name):
+                pidfile = self.tmp / name
+                self.addCleanup(self.end_pid, pidfile)
+                inner = "echo $$ > %s; exec sleep 30" % shlex.quote(str(pidfile))
+                line = " ".join(shlex.quote(w) for w in (
+                    sys.executable, str(SCRIPT), *head, "--wall", "600", "--",
+                    "sh", "-c", inner)) + "; true"
+                caller = subprocess.Popen(["sh", "-c", line], start_new_session=True,
+                                          env=self.env())
+                try:
+                    self.assertTrue(wait_for(lambda: pid_in(pidfile), 10))
+                    suite = pid_in(pidfile)
+                    self.assertTrue(alive(suite))
+                finally:
+                    os.killpg(caller.pid, signal.SIGKILL)
+                    caller.wait(timeout=5)
+                self.assertTrue(wait_for(lambda: not alive(suite), 2),
+                                "the suite outlived its caller")
+                if head:
+                    self.assertTrue(wait_for(lambda: lock_free(lock), 2),
+                                    "the lock outlived the suite")
 
     def test_a_term_without_a_wall_ends_the_command(self):
         # d12: the handler never waits under the main thread's waitpid lock; 128+15, no traceback
