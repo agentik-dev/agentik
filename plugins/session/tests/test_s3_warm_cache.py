@@ -173,6 +173,10 @@ def test_each_python_reads_its_own_file(tmp_path):
 def test_only_what_the_plugin_and_python_compiled_is_kept(tmp_path):
     assert _started(os.environ).returncode == 0
     kept = _pyc(conftest.CACHE)
+    assert [p for p in kept if "claude_session" in p.parts]
+    if Path(os.path.realpath(tempfile.gettempdir())) in ROOT.parents:
+        # a checkout under the temporary folder: the plugin's own code goes too, by design
+        kept = [p for p in kept if str(ROOT) not in str(p)]
     (conftest.CACHE / "other-tool").mkdir()
     (conftest.CACHE / "agentik" / "note").write_text("x")
     _make(tmp_path / "made", "one")
