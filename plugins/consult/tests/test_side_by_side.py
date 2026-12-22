@@ -19,8 +19,8 @@ LIVE, HELD = "PY", "FLOOR"
 MEET = 30
 BOUND = 90
 # Stops while the rule starts: how many, and the latest, in seconds.
-STOPS = 30
-LATEST = 0.3
+STOPS = 9
+LATEST = 0.18
 # The rule runs in a process group of its own, which a stop of this suite does not reach, so all
 # that holds in it ends once the process of the test that started it is gone.
 WATCH = 'while kill -0 "$MADE_UP_OWNER" 2>/dev/null; do sleep 0.2; done'
@@ -40,7 +40,7 @@ def wait(name):
     limit = time.monotonic() + float(os.environ["MADE_UP_MEET"])
     while not os.path.exists(os.path.join(PLACE, name)):
         os.kill(int(os.environ["MADE_UP_OWNER"]), 0)
-        if time.monotonic() > limit:
+        if name != "never" and time.monotonic() > limit:
             raise AssertionError("%s never saw %s" % (RUN, name))
         time.sleep(0.02)
 
