@@ -8,6 +8,7 @@ import resource
 import stat
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # its siblings, run by name
@@ -610,9 +611,15 @@ class FunctionTest(Base):
     def test_twelve_components_resolve_in_under_a_second(self):
         rows = [l.split("\t")[:2] for l in (AFFECTED.parent.parent / "components.tsv")
                 .read_text().splitlines() if l[:1].isalpha()]
-        began = _processor_seconds()
-        SCRIPT.preflight(self.root, rows, path=str(self.bin), pyenv=str(self.pyenv), environ={})
-        self.assertLess(_processor_seconds() - began, 1.0)
+        spent, walls = [], []
+        for _ in range(3):
+            began, wall = _processor_seconds(), time.monotonic()
+            SCRIPT.preflight(self.root, rows, path=str(self.bin), pyenv=str(self.pyenv), environ={})
+            walls.append(time.monotonic() - wall)
+            spent.append(_processor_seconds() - began)
+        self.assertLess(max(spent), 1.0)
+        # a wait burns no processor and is in every call; the machine's load is not, so the best
+        self.assertLess(min(walls), 1.0, walls)
 
 
 class RunTest(Base):
