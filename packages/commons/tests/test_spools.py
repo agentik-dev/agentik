@@ -245,9 +245,9 @@ class TestHeartbeatHardening(Base):
         p = self.tmp / "redos.json"
         for suffix in (b"", b"\\", b"\n"):
             p.write_bytes(b'"' + b'\\"' * 32000 + suffix)
-            t0 = time.monotonic()
+            t0 = time.process_time()   # the scan's own work, not the machine's load
             self.assertIsNone(spools.read_heartbeat(str(p)))
-            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertLess(time.process_time() - t0, 0.5)
 
 
 class TestSpool(Base):

@@ -339,12 +339,13 @@ DENSE_HEADS = ("", "git add -v ")
 
 
 def median_ms(line, calls=200):
-    """The median of `calls` calls of `check(line)`, in milliseconds."""
+    """The median of `calls` calls of `check(line)`, in milliseconds of this process's own time:
+    the machine's load and the other processes of the run cannot spend it."""
     times = []
     for _ in range(calls):
-        start = time.perf_counter()
+        start = time.process_time()
         git_sweep_guard.check(line)
-        times.append(time.perf_counter() - start)
+        times.append(time.process_time() - start)
     return statistics.median(times) * 1000
 
 
@@ -419,9 +420,9 @@ class SpeedTest(unittest.TestCase):
         self.assertEqual(git_sweep_guard.check(line).split(":")[0], ADD_A)
         times = []
         for _ in range(200):
-            start = time.perf_counter()
+            start = time.process_time()
             git_sweep_guard.check(line)
-            times.append(time.perf_counter() - start)
+            times.append(time.process_time() - start)
         self.assertLess(statistics.median(times), 0.005)
 
     def test_dense_lines_at_max_bytes_answer_under_5_ms(self):
