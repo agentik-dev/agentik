@@ -135,6 +135,11 @@ class TestR12StoredRoot(ReadsBase):
             self.db.unlink()
         a = self.store(kind, version)
         for fn, argv in self.READS:
+            if version == 1 and argv[0] == "status":    # below schema 3 it has no stage to derive
+                rc, text = self.call(fn, argv, a)
+                self.assertEqual(rc, 2, text)
+                self.assertIn("unavailable", text)
+                continue
             self.answered(fn, argv, a)
         self.assertEqual(self.version(), 3 if version == 2 else version,
                          "a read-only verb left the version")

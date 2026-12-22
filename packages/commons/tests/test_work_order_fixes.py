@@ -1,0 +1,605 @@
+"""The build-order import after its two reads: a second import over a store that holds a first.
+
+Each class names the acceptance line it proves (X1 to X9). The fixture is
+`test_work_order_import`'s: 14 build-order rows and 14 row folders, every name made up, in a
+temporary folder. Python 3.9 floor, standard library alone.
+"""
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import unittest
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import test_work_order_import as first  # noqa: E402  (its fixture)
+from agentik_core import source_ids  # noqa: E402
+from test_product_scope import version_2  # noqa: E402  (a store by version 2's statements)
+
+state_db, work_cli = first.state_db, first.work_cli
+NOW, DAY, ROWS, row_md = first.NOW, first.DAY, first.ROWS, first.row_md
+FIRST_LINE = 11                 # HANDOFF.md's line of the first row
+NICE_HEAD = "".join(first.NICE.splitlines(True)[:6])
+
+
+def without(*numbers):
+    return [r for r in ROWS if r[0] not in numbers]
+
+
+def changed(number, **cells):
+    """ROWS with the cells of one row changed, by name."""
+    names = ("number", "item", "level", "repo", "where", "state")
+    return [tuple(cells.get(n, c) for n, c in zip(names, r)) if r[0] == number else r
+            for r in ROWS]
+
+
+class Fixture(first.Fixture):
+    def row(self, key, **kw):
+        folder = self.root / "history" / "rows" / key
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "row.md").write_text(row_md(key, **kw))
+
+    def done(self, *lines):
+        path = self.root / "history" / "handoff-done.md"
+        path.write_text(first.DONE_LINES + "".join(ln + "\n" for ln in lines))
+
+    def nice(self, *lines):
+        (self.root / "NICE_TO_HAVE.md").write_text(NICE_HEAD + "".join(x + "\n" for x in lines))
+
+    def file_away(self):
+        """What the cutover does: HANDOFF.md moves under history/."""
+        (self.root / "HANDOFF.md").rename(self.root / "history" / "HANDOFF.md")
+
+    def checked(self, now=NOW):
+        """One import with the check of the sources, as the verb runs it."""
+        c = self.open()
+        try:
+            return state_db.import_hq(c, str(self.root), now, identity=self.ident,
+                                      check=source_ids.Check(str(self.root)))
+        finally:
+            c.close()
+
+    def told(self, like=""):
+        """(path, kind, detail) of each issue of the newest run whose kind holds `like`."""
+        return [r for r in self.raw().execute(
+            "SELECT path, kind, detail FROM import_issues WHERE run_id = "
+            "(SELECT max(id) FROM import_runs) ORDER BY id") if like in r[1]]
+
+    def facts(self, key):
+        it = self.items()[key]
+        return tuple(it[c] for c in ("status", "number", "position", "level", "parent_number",
+                                     "landed_sha"))
+
+
+class TestX1Dates(Fixture):
+    BAD = ("2025-02-30", "2025-11-31", "0000-00-00", "1234-56-78", "2025-13-45", "0000-01-01")
+
+    def test_x1_an_impossible_date_is_no_date_and_one_issue(self):
+        self.nice(*["| n%d | S%d | tool | a finding | none | review 2, %s |" % (i, 3 + i % 2, day)
+                    for i, day in enumerate(self.BAD, 1)])
+        rc, out, err = self.work("import-rows", str(self.root))
+        self.assertEqual(rc, 0, err)
+        got = self.raw().execute("SELECT ext_id, parked_at, expires_at, status, origin "
+                                 "FROM findings ORDER BY ext_id").fetchall()
+        self.assertEqual(got, [("n%d" % i, None, None, "parked", "review 2, " + day)
+                               for i, day in enumerate(self.BAD, 1)])
+        issues = self.told("nice")
+        self.assertEqual([p for p, _k, _d in issues],
+                         ["NICE_TO_HAVE.md:%d" % (6 + i) for i in range(1, 7)])
+        for (_p, _k, detail), (i, day) in zip(issues, enumerate(self.BAD, 1)):
+            self.assertIn("n%d" % i, detail)
+            self.assertIn(day, detail)
+
+    def test_x1_the_first_date_of_a_cell_is_the_findings(self):
+        self.nice("| n1 | S4 | tool | two | none | review 2025-11-02, again 2025-11-20 |",
+                  "| n2 | S4 | tool | a bad one first | none | 2025-02-30, then 2025-11-05 |")
+        self.checked()
+        self.assertEqual(self.raw().execute("SELECT ext_id, parked_at FROM findings ORDER BY 1")
+                         .fetchall(), [("n1", "2025-11-02T00:00:00Z"),
+                                       ("n2", "2025-11-05T00:00:00Z")])
+        self.assertEqual([p for p, _k, _d in self.told("nice")], ["NICE_TO_HAVE.md:8"])
+
+
+class TestX2SecondImport(Fixture):
+    def cases(self):
+        """name: (the change after the first import, {key: facts after the second}, the count of
+        issues about a number another row took). Facts are status, number, position, level,
+        parent and sha."""
+        def gone_and_changed():
+            self.file_away()
+            self.row("eps", level="S3", extra="| ruling | a word |\n")
+            self.row("child5", origin="HANDOFF row 9", extra="| ruling | a word |\n")
+
+        def left_and_changed():
+            self.write_handoff(without(9))
+            self.row("eps", level="S3", extra="| ruling | a word |\n")
+
+        def left_with_line():
+            self.write_handoff(without(10, 3))
+            self.done("- 10 handoff-10: ten, done 2025-11-01 abcdef7",
+                      "3 alpha: the item, done 2025-11-02 abcdef8")
+
+        def got_its_folder():
+            self.row("ten")
+            self.write_handoff(changed(10, where="`history/rows/ten/row.md`"))
+
+        def got_and_lost_its_folder():
+            got_its_folder()
+            self.checked(NOW + 60)
+            self.write_handoff(ROWS)
+
+        def number_to_a_loose_row():
+            self.write_handoff(changed(3, item="another", where="-"))
+
+        def number_to_a_folder():
+            self.write_handoff(changed(3, where="history/rows/child4/row.md"))
+
+        def named_by_the_file():
+            self.write_handoff(ROWS + [(21, "a child", "S1", "tool",
+                                        "history/rows/child1/row.md", "open")])
+
+        def close(*keys):
+            def verb():
+                for key in keys:
+                    rc, _out, err = self.work("close", key)
+                    self.assertEqual(rc, 0, err)
+            return verb
+
+        def closed_and_filed_away():
+            close("alpha")()
+            self.file_away()
+
+        alpha, ten = ("open", 3, 2, "S2", None, None), ("open", 10, 6, "S2", None, None)
+        return {
+            "HANDOFF.md gone": (self.file_away, {
+                "eps": ("open", 9, 1, "S1", None, None), "alpha": alpha, "handoff-10": ten,
+                "child1": ("open", None, None, "S2", 3, None),
+                "child2": ("open", None, None, "S1", 7, None),
+                "child5": ("open", None, None, "S2", 9, None)}, 0),
+            "HANDOFF.md gone, then a row.md changed": (gone_and_changed, {
+                "eps": ("open", 9, 1, "S1", None, None),
+                "child5": ("open", None, None, "S2", 9, None)}, 0),
+            "a joined row left, its row.md changed": (left_and_changed, {
+                "eps": ("open", 9, None, "S1", None, None), "alpha": alpha[:2] + (1,) + alpha[3:]},
+                0),
+            "a row left with its done line": (left_with_line, {
+                "handoff-10": ("closed", 10, None, "S2", None, "abcdef7"),
+                "alpha": ("closed", 3, None, "S2", None, "abcdef8"),
+                "kid10": ("open", None, None, "S2", None, None),
+                "child1": ("open", None, None, "S2", None, None)}, 0),
+            "a row left without a line": (lambda: self.write_handoff(without(10, 3)), {
+                "handoff-10": ("open", 10, None, "S2", None, None),
+                "alpha": ("open", 3, None, "S2", None, None),
+                "kid10": ("open", None, None, "S2", 10, None)}, 0),
+            "a loose row got its folder": (got_its_folder, {
+                "handoff-10": ("withdrawn", 10, None, "S2", None, None), "ten": ten,
+                "kid10": ("open", None, None, "S2", 10, None)}, 0),
+            "and lost it again": (got_and_lost_its_folder, {
+                "handoff-10": ten, "ten": ("open", None, None, "S2", None, None)}, 1),
+            "a number moved to a loose row": (number_to_a_loose_row, {
+                "alpha": ("open", None, None, "S2", None, None), "handoff-3": alpha,
+                "child1": ("open", None, None, "S2", 3, None)}, 1),
+            "a number moved to a folder": (number_to_a_folder, {
+                "alpha": ("open", None, None, "S2", None, None), "child4": alpha}, 1),
+            "an item the file comes to name": (named_by_the_file, {
+                "child1": ("open", 21, 15, "S1", None, None), "alpha": alpha}, 0),
+            "a parent the store closed": (close("handoff-10", "alpha"), {
+                "handoff-10": ("closed",) + ten[1:], "alpha": ("closed",) + alpha[1:],
+                "kid10": ("open", None, None, "S2", None, None),
+                "child1": ("open", None, None, "S2", None, None)}, 0),
+            "closed, and HANDOFF.md gone": (closed_and_filed_away, {
+                "alpha": ("closed",) + alpha[1:],
+                "child1": ("open", None, None, "S2", 3, None)}, 0),
+        }
+
+    def test_x2_what_the_store_holds_after_each_change(self):
+        for name in self.cases():
+            with self.subTest(name):
+                self.setUp()
+                self.row("kid10", origin="HANDOFF 10")
+                self.checked()
+                self.assertEqual(self.facts("kid10")[4], 10)
+                change, want, taken = self.cases()[name]
+                change()
+                self.checked(NOW + DAY)
+                self.assertEqual({key: self.facts(key) for key in want}, want)
+                self.assertEqual(len(self.told("another row")), taken, self.told())
+                it = self.items()
+                live = [i["number"] for i in it.values()
+                        if i["status"] == "open" and i["number"] is not None]
+                self.assertEqual(sorted(live), sorted(set(live)))
+                self.checked(NOW + 2 * DAY)             # and the next import changes no row
+                self.assertEqual(self.items(), it)
+                self.assertEqual(self.told("another row"), [])
+
+    def test_x2_the_reason_names_the_folder_and_the_issue_the_number(self):
+        self.checked()
+        self.row("ten")
+        rows = [r if r[0] != 3 else r[:4] + ("-", "open") for r in
+                changed(10, where="history/rows/ten/row.md")]
+        self.write_handoff(rows)
+        self.checked(NOW + DAY)
+        it = self.items()["handoff-10"]
+        self.assertEqual((it["status"], it["close_reason"]), ("withdrawn", "now ten"))
+        (_path, _kind, detail), = self.told("another row")
+        self.assertIn("alpha", detail)
+        self.assertIn("3", detail)
+
+    def test_x2_a_file_with_no_row_changes_no_parent(self):
+        self.checked()
+        before = self.items()
+        self.write_handoff([])
+        self.checked(NOW + DAY)
+        self.assertEqual(self.items(), before)
+
+    def test_x2_an_item_is_no_parent_of_its_own(self):
+        self.row("alpha", origin="HANDOFF 3")
+        self.checked()
+        self.write_handoff(without(3))
+        self.checked(NOW + DAY)
+        self.assertEqual(self.facts("alpha")[:5], ("open", 3, None, "S2", None))
+
+    def test_x2_a_done_line_after_the_first_import(self):
+        """On unchanged files: it closes an open item, and its sha and reason reach a closed one."""
+        self.checked()
+        self.done("child4: the item, done 2025-11-02 abcdef8",
+                  "nosha: the item with no sha, done 2025-10-04 abcdef9",
+                  "dropme: the dropped item, dropped 2025-10-02 a better word")
+        self.checked(NOW + DAY)
+        it = self.items()
+        self.assertEqual((it["child4"]["status"], it["child4"]["landed_sha"]),
+                         ("closed", "abcdef8"))
+        self.assertEqual(it["nosha"]["landed_sha"], "abcdef9")
+        self.assertEqual(it["dropme"]["close_reason"], "2025-10-02 a better word")
+
+
+class TestX3WayBack(Fixture):
+    ASIDE = {"id", "imported_at", "closed_at", "work_item_id"}
+
+    def state(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        rc = work_cli.run_state(list(argv) + ["--db", str(self.db)], out=out, err=err,
+                                env=dict(os.environ), now=NOW, cwd=str(self.root))
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+
+    def rows(self):
+        c = self.raw()
+        out = {}
+        for table, key in (("work_items", "key"), ("findings", "ext_id")):
+            cur = c.execute("SELECT * FROM %s" % table)
+            names = [d[0] for d in cur.description]
+            for r in cur:
+                row = dict(zip(names, r))
+                out[table, row[key]] = {k: v for k, v in row.items() if k not in self.ASIDE}
+        return out
+
+    def test_x3_a_lost_store_after_the_cutover(self):
+        self.assertEqual(self.work("import-rows", str(self.root))[0], 0)
+        self.file_away()
+        self.assertEqual(self.work("import-rows", str(self.root))[0], 0)
+        whole = self.rows()
+        self.assertEqual(whole["work_items", "child1"]["parent_number"], 3)
+        self.assertEqual(whole["work_items", "eps"]["level"], "S1")
+        self.state("export", str(self.root))
+        for path in self.tmp.glob("state.db*"):
+            path.unlink()
+        self.state("import", str(self.root))
+        self.assertEqual(self.work("import-rows", str(self.root))[0], 0)
+        self.maxDiff = None
+        self.assertEqual(self.rows(), whole)
+
+
+class TestX4Lines(Fixture):
+    NEAR = ("` history/rows/child1/row.md`", " history /rows/ child1/row.md",
+            "`history/rows/child1/row.md", "History/Rows/child1/row.md", "history/rows/child1/ROW.md",
+            "./history/rows/child1/row.md", "history/rows/child1/row.md/", "history/rows/child1/",
+            "history/rows/child1", "`history/rows/child1`", "``history/rows/child1/row.md``",
+            "history/rows/child1/row.md.", "[row](history/rows/child1/row.md)",
+            "[`history/rows/child1/row.md`](the-plan)", "[row](<./history/rows/child1/>)",
+            "<history/rows/child1/row.md>", "[[history/rows/child1/row.md]]",
+            "history/./rows//child1/row.md")
+    FREE = ("history/rows/child1/brief.md", "`history/rows/child1/build-1.md`",
+            "[the brief](history/rows/child1/brief.md)", "the plan's section 2", "-",
+            "see history/rows/child1/row.md", "history/rows/child1 and the plan",
+            "history/rows/", "docs/history/rows/child1/row.md", "[a](b) and [c](d)")
+
+    def test_x4_a_near_form_is_refused_with_its_line(self):
+        self.assertEqual(self.work("import-rows", str(self.root))[0], 0)
+        before = self.store_bytes()
+        for form in self.NEAR:
+            with self.subTest(form):
+                self.write_handoff(changed(5, where=form))
+                rc, out, err = self.work("import-rows", str(self.root))
+                self.assertEqual((rc, out), (2, ""), err)
+                self.assertEqual(err.count("HANDOFF.md:%d" % (FIRST_LINE + 2)), 1, err)
+                self.assertEqual(self.store_bytes(), before)
+
+    def test_x4_another_file_and_free_text_are_references(self):
+        for form in self.FREE:
+            with self.subTest(form):
+                self.write_handoff(changed(5, where=form))
+                self.checked()
+                it = self.items()
+                self.assertEqual((it["handoff-5"]["where_ref"], it["child1"]["number"]),
+                                 (form, None))
+        self.write_handoff(changed(5, where="`history/rows/child1/row.md`"))    # the control
+        self.checked()
+        self.assertEqual(self.items()["child1"]["number"], 5)
+
+    def read_text(self, text):
+        """(the numbers imported, the issues that name HANDOFF.md) with no check of the sources."""
+        (self.root / "HANDOFF.md").write_text(text)
+        self.imp()
+        c = self.raw()
+        got = [n for (n,) in c.execute("SELECT number FROM work_items WHERE position IS NOT NULL "
+                                       "ORDER BY position")]
+        return got, [r for r in self.told() if r[0].startswith("HANDOFF.md") and "level" not in r[1]]
+
+    BAD_LINES = {
+        "a letter after the number": "| 12a | x | S2 | tool | - | open |",
+        "a bold number": "| **10** | x | S2 | tool | - | open |",
+        "a sign": "| +5 | x | S2 | tool | - | open |",
+        "a leading zero": "| 010 | x | S2 | tool | - | open |",
+        "a number past the store's": "| 99999999999999999999 | x | S2 | tool | - | open |",
+        "no number": "| | x | S2 | tool | - | open |",
+        "five cells": "| 10 | x | S2 | tool | open |",
+        "a lone backtick": "| 10 | the 'a`b' one | S2 | tool | - | open |",
+        "a bare pipe": "| 10 | a | b | S2 | tool | - | open |",
+        "the header again": "| # | item | level | repo | where | state |",
+        "a separator again": "|---|---|---|---|---|---|",
+        "a line with no pipe first": "10 | x | S2 | tool | - | open |",
+    }
+
+    def test_x4_each_line_not_taken_is_one_issue(self):
+        rows = without(10)
+        for name, line in self.BAD_LINES.items():
+            with self.subTest(name):
+                got, issues = self.read_text(first.HEAD + first.table(rows[:2]) + line + "\n"
+                                             + first.table(rows[2:]))
+                self.assertEqual(got, [r[0] for r in rows])
+                self.assertEqual([p for p, _k, _d in issues], ["HANDOFF.md:%d" % (FIRST_LINE + 2)])
+
+    def test_x4_the_check_and_the_issue_name_a_line_once(self):
+        for name in ("a letter after the number", "five cells", "a lone backtick",
+                     "a leading zero"):
+            with self.subTest(name):
+                (self.root / "HANDOFF.md").write_text(
+                    first.HEAD + first.table(without(10)) + self.BAD_LINES[name] + "\n")
+                rc, out, err = self.work("import-rows", str(self.root), "--json")
+                error = json.loads(out)["error"]
+                place = "HANDOFF.md:%d" % (FIRST_LINE + 13)
+                self.assertEqual(rc, 2)
+                self.assertEqual(error["message"].count(place), 1, error)
+                (found,) = error["dropped"]
+                self.assertEqual(found["place"], place)
+                self.assertIn("handoff: ", found["why"])
+
+    def test_x4_a_header_that_differs(self):
+        good = "| # | item | level | repo | where | state |"
+        for header in ("| # | item | repo | level | where | state |",
+                       "| # | item | level | repo | state |", "| n | item | level | repo | where | "
+                       "state |", "| # | item | level | repo | where | state | more |"):
+            with self.subTest(header):
+                got, issues = self.read_text(
+                    first.HEAD.replace(good, header) + first.table(ROWS[:3]))
+                self.assertEqual(got, [])
+                self.assertEqual([p for p, _k, _d in issues],
+                                 ["HANDOFF.md:%d" % n for n in (9, 11, 12, 13)])
+                self.assertIn("header", issues[0][1])
+
+    def test_x4_a_second_table_under_the_heading(self):
+        for head in ("| # | item | level | repo | where | state |", "| n | a | b | c | d | e |"):
+            with self.subTest(head):
+                got, issues = self.read_text(
+                    first.HEAD + first.table(ROWS[:2]) + "\nSome words.\n\n" + head
+                    + "\n|---|---|---|---|---|---|\n" + first.table(ROWS[2:4]))
+                self.assertEqual(got, [9, 3])
+                self.assertEqual([p for p, _k, _d in issues],
+                                 ["HANDOFF.md:%d" % n for n in (16, 18, 19)])
+                self.assertIn("second table", issues[0][1])
+
+    def test_x4_a_table_under_the_next_heading_is_no_part_of_it(self):
+        for gap in ("\n", ""):
+            with self.subTest(gap):
+                got, issues = self.read_text(
+                    first.HEAD + first.table(ROWS[:2]) + gap + "## Later\n" + gap
+                    + first.table(ROWS[2:4]))
+                self.assertEqual((got, issues), ([9, 3], []))
+
+
+class TestX5Parents(Fixture):
+    # The open numbers are 3, 5 and 7 to 17 less 6, 18 and 19, and 20.
+    FORMS = {
+        "HANDOFF 3": (3, 0), "HANDOFF row 3": (3, 0), "row 3": (3, 0), "a split of row 7b": (7, 0),
+        "row 3.": (3, 0), "see row 12 of the table": (12, 0), "rows 3, 99": (3, 0),
+        "HANDOFF 3, 2025-12-03": (3, 0), "HANDOFF 3 - 2025-12-03": (3, 0), "row 3 - a word": (3, 0),
+        "HANDOFF row 99": (None, 0),
+        "rows 3, 5": (None, 1), "rows 3 and 5": (None, 1), "rows 99, 3, and 5": (None, 1),
+        "HANDOFF 3, 5": (None, 1), "HANDOFF row 3 (see also rows 5, 7)": (None, 1),
+        "rows 3 to 5": (None, 1), "rows 3-5": (None, 1), "rows 3 through 9": (None, 1),
+        "row 3/5": (None, 1), "rows 3 - 5": (None, 1), "rows 3\u20135": (None, 1),
+        "rows 99, 3 to 5": (None, 1), "HANDOFF 12-03": (None, 1),
+        "row 7abc123": (None, 0), "row 9f2a1bc": (None, 0), "row 3b5c6e0": (None, 0),
+        "row 3.5": (None, 0), "row 3.5 of the table": (None, 0),
+        "arrow 5": (None, 0), "narrow 12": (None, 0), "throw 3": (None, 0),
+        "the 5th row": (None, 0), "built at 3f2a1bc": (None, 0), "HANDOFF 2025-12-03": (None, 0),
+    }
+
+    def test_x5_each_form(self):
+        for i, form in enumerate(self.FORMS):
+            self.row("form%02d" % i, origin=form)
+        self.row("shut", origin="rows 3 to 5", done="2025-12-01 1111111")
+        self.checked()
+        it, issues = self.items(), self.told("from cell")
+        got = {form: (it["form%02d" % i]["parent_number"],
+                      sum("form%02d/" % i in p for p, _k, _d in issues))
+               for i, form in enumerate(self.FORMS)}
+        self.maxDiff = None
+        self.assertEqual(got, self.FORMS)
+        self.assertFalse([p for p, _k, _d in issues if "shut" in p])
+
+    def test_x5_a_range_is_an_unset_parent_in_the_answer(self):
+        self.row("ranged", origin="rows 3 to 5")
+        rc, out, _err = self.work("import-rows", str(self.root), "--json")
+        doc = json.loads(out)
+        self.assertEqual((rc, doc["warning_counts"]["unset_parent"]), (0, 2))   # child3 too
+        self.assertIn("history/rows/ranged/row.md", [w["place"] for w in doc["warnings"]])
+
+
+class TestX6DoneLines(Fixture):
+    LINES = {
+        "x, done 2025-10-01 abcdef1, dropped the second half":
+            ("closed", "2025-10-01", "abcdef1", None),
+        "done 2025-10-01 abcdef1, withdrawn 2025-10-09": ("closed", "2025-10-01", "abcdef1", None),
+        "x, dropped the first half, done 2025-10-01 abcdef1":
+            ("closed", "2025-10-01", "abcdef1", None),
+        "x, done 2025-10-01 abcdef1, done 2025-10-05 abcdef2":
+            ("closed", "2025-10-05", "abcdef2", None),
+        "x, done 2025-10-04": ("closed", "2025-10-04", None, "2025-10-04"),
+        "x, dropped the old verb, withdrawn 2025-10-03 not needed":
+            ("withdrawn", "2025-10-03", None, "2025-10-03 not needed"),
+        "x, done 2025-10-04, dropped 2025-10-05 too big":
+            ("dropped", "2025-10-05", None, "2025-10-05 too big"),
+        "some words": ("closed", None, None, "some words"),
+    }
+
+    def test_x6_each_line(self):
+        for rest, want in self.LINES.items():
+            for lead in ("k: ", "- k: ", "41 k: ", "- 41b k, "):
+                with self.subTest(lead + rest):
+                    self.assertEqual(state_db.done_lines(lead + rest + "\n"), {"k": want})
+
+    def test_x6_the_later_of_two_lines_of_one_key_wins(self):
+        self.assertEqual(state_db.done_lines("k: x, dropped 2025-10-02 no\n"
+                                             "k: x, done 2025-10-03 abcdef3\n"),
+                         {"k": ("closed", "2025-10-03", "abcdef3", None)})
+
+    def test_x6_a_second_reader_takes_the_same_day(self):
+        """A closure of over 90 days is in no snapshot, whatever word comes after it."""
+        self.done("alpha2: x, done 2025-01-02 abcdef1, dropped the second half",
+                  "- 41 alpha3, done 2025-01-02 abcdef1, dropped 2025-12-01")
+        self.row("alpha2")
+        self.row("alpha3")
+        rc, out, _err = self.work("import-rows", str(self.root), "--replay", "--json")
+        doc = json.loads(out)
+        self.assertEqual(rc, 0, doc)
+        for key in ("alpha2", "alpha3"):
+            self.assertIn("history/rows/%s/row.md" % key, doc["not_in_a_snapshot"])
+
+
+class TestX7Markdown(Fixture):
+    def test_x7_a_pipe_inside_backticks(self):
+        rows = [(3, "a \\| b pipe", "S2", "tool", "`history/rows/alpha/row.md`", "open"),
+                (5, "the `a\\|b` form", "S3", "tool", "`x\\|y`", "waiting: the owner: a word"),
+                (7, "seven", "S2", "tool", "the plan", "waiting: row 3; see `p\\|q`")]
+        self.write_handoff(rows)
+        self.checked()
+        before = self.items()
+        rc, out, err = self.work("order", "--markdown")
+        self.assertEqual(rc, 0, err)
+        lint = self.tmp / "lint"
+        lint.mkdir()
+        (lint / "HANDOFF.md").write_text(out)
+        proc = subprocess.run([sys.executable, str(first.RECORDLINT), "HANDOFF.md"], cwd=str(lint),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True, timeout=60)
+        self.assertEqual((proc.returncode, proc.stdout), (0, "HANDOFF.md: held: 3 rows\n"))
+        loader = SourceFileLoader("recordlint_of_the_test", str(first.RECORDLINT))
+        reader = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(reader)          # its `cells` splits as the old reader does
+        printed = [reader.cells(ln) for ln in out.splitlines() if re.match(r"\| [0-9]", ln)]
+        self.assertEqual(printed, [[str(r[0])] + list(r[1:]) for r in rows])
+        (self.root / "HANDOFF.md").write_text(out)
+        self.checked(NOW + DAY)
+        self.assertEqual(self.items(), before)
+
+
+class TestX8Unavailable(Fixture):
+    FORMS = ((), ("--json",), ("--markdown",))
+
+    def unavailable(self, *argv):
+        rc, out, err = self.work(*argv)
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("|", out)
+        if "--json" in argv:
+            doc = json.loads(out)
+            self.assertEqual((doc["ok"], doc["error"]["state"]), (False, "unavailable"))
+        else:
+            self.assertEqual(out, "")
+            self.assertIn("unavailable", err)
+
+    def test_x8_an_absent_store(self):
+        for form in self.FORMS:
+            with self.subTest(form):
+                self.unavailable("order", *form)
+        self.assertFalse(self.db.exists())
+
+    def test_x8_a_store_below_schema_3(self):
+        version_2(self.db, lambda c: c.execute(
+            "INSERT INTO work_items (records_repo, key, status, imported_at) "
+            "VALUES ('proj', 'k', 'open', '2025-12-01T00:00:00Z')"))
+        before = self.store_bytes()
+        for argv in [("order",) + f for f in self.FORMS] + [
+                ("status",), ("status", "--json"), ("status", "--check"), ("status", "--lines")]:
+            with self.subTest(argv):
+                self.unavailable(*argv)
+        self.assertEqual(self.store_bytes(), before)
+        self.assertEqual(self.work("list")[0], 0)           # the list reads one as before
+        self.checked()                                      # the control: the import moves it
+        self.assertEqual(self.work("order", "--markdown")[0], 0)
+        self.assertEqual(self.work("status")[0], 0)
+
+    def test_x8_what_is_not_committed_is_refused(self):
+        self.git(self.root, "init", "-q")
+        self.git(self.root, "add", ".")
+        self.git(self.root, "commit", "-qm", "fixture")
+        self.assertEqual(self.work("import-rows", str(self.root))[0], 0)
+        before = self.store_bytes()
+        for name in ("HANDOFF.md", "history/handoff-done.md", "NICE_TO_HAVE.md"):
+            path = self.root / name
+            kept = path.read_bytes()
+            for how in ("edited", "absent"):
+                with self.subTest(name, how=how):
+                    path.write_bytes(kept + b"\n") if how == "edited" else path.unlink()
+                    rc, out, _err = self.work("import-rows", str(self.root), "--json")
+                    error = json.loads(out)["error"]
+                    self.assertEqual((rc, error["code"], error["paths"]),
+                                     (2, "dirty_history", [name]))
+                    self.assertEqual(self.store_bytes(), before)
+                    path.write_bytes(kept)
+        self.assertIn("HANDOFF.md", error["remedy"])
+        self.assertEqual(self.work("import-rows", str(self.root))[0], 0)
+
+
+class TestX9Survivors(Fixture):
+    def test_x9_json_carries_the_number_a_row_waits_on(self):
+        self.checked()
+        rc, out, _err = self.work("order", "--json")
+        self.assertEqual(rc, 0)
+        steps = {s["n"]: s["state"] for s in json.loads(out)["steps"]}
+        self.assertEqual((steps[5]["on"], steps[5]["n"]), ("row", 3))
+        self.assertEqual((steps[15]["on"], steps[15]["n"]), ("owner", 2))
+        self.assertEqual((steps[9]["on"], steps[9]["n"]), ("the owner", None))
+
+    def test_x9_a_snapshots_closed_finding_closes_the_one_the_store_holds(self):
+        c = self.open()
+        self.imp(c=c)
+        c.execute("UPDATE findings SET status = 'closed' WHERE ext_id = 'n3'")
+        snap = state_db._read_snapshot(work_cli.snapshot_to_write(c, str(self.root), NOW)[0])
+        c.execute("UPDATE findings SET status = 'parked' WHERE ext_id = 'n3'")
+        got = state_db.import_snapshot(c, snap, NOW, records_repo="proj", identity=self.ident,
+                                       in_window=lambda a, b: work_cli._in_window(a, b, NOW))
+        self.assertEqual(got["counts"]["findings_closed"], 1)
+        self.assertEqual(c.execute("SELECT status FROM findings WHERE ext_id = 'n3'").fetchone(),
+                         ("closed",))
+
+
+if __name__ == "__main__":
+    unittest.main()
