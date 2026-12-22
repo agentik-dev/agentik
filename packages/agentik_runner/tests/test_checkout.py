@@ -1650,7 +1650,8 @@ class SweepTest(OutsideBase):
 
 
 class KillTest(OutsideBase):
-    """A9: SIGKILL after each step of the making, in a child interpreter."""
+    """A9: SIGKILL after each step of the making, in a child interpreter. Until the sweep the source
+    holds P4-8's ref, written from the step `objects` on, and no other change; after it, none."""
 
     DRIVE = ("import os, signal, sys\n"
              "from agentik_runner import checkout\n"
@@ -1672,10 +1673,15 @@ class KillTest(OutsideBase):
                                     self.main, self.state, gid), cwd=PACKAGE, env=self.env,
                                    stderr=subprocess.PIPE)
                 self.assertEqual(p.returncode, -signal.SIGKILL, (step, p.stderr))
-                self.assertEqual(files(self.repo), before, step)
                 self.assertEqual(len(os.listdir(self.root)), 1, step)
+                held = {os.path.join(".git", "refs", "agentik", "gate", name):
+                        self.sha.encode() + b"\n" for name in os.listdir(self.root)}
+                if step in ("folder", "repository"):
+                    held = {}
+                self.assertEqual(files(self.repo), dict(before, **held), step)
                 self.assertEqual(len(checkout.sweep(self.root, set)), 1, step)
                 self.assertEqual(os.listdir(self.root), [], step)
+                self.assertEqual(files(self.repo), before, step)
 
 
 class PlaceTest(unittest.TestCase):
