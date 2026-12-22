@@ -299,8 +299,9 @@ class TestX3WayBack(Fixture):
 class TestX4Lines(Fixture):
     NEAR = ("` history/rows/child1/row.md`", " history /rows/ child1/row.md",
             "`history/rows/child1/row.md", "History/Rows/child1/row.md", "history/rows/child1/ROW.md",
-            "./history/rows/child1/row.md", "history/rows/child1/row.md/", "history/rows/child1/",
-            "history/rows/child1", "`history/rows/child1`", "``history/rows/child1/row.md``",
+            "./history/rows/child1/row.md", "history/rows/child1/row.md/",
+            "history/rows/child1/", "history/rows/child1", "`history/rows/child1`",
+            "``history/rows/child1/row.md``",
             "history/rows/child1/row.md.", "[row](history/rows/child1/row.md)",
             "[`history/rows/child1/row.md`](the-plan)", "[row](<./history/rows/child1/>)",
             "<history/rows/child1/row.md>", "[[history/rows/child1/row.md]]",
@@ -334,13 +335,14 @@ class TestX4Lines(Fixture):
         self.assertEqual(self.items()["child1"]["number"], 5)
 
     def read_text(self, text):
-        """(the numbers imported, the issues that name HANDOFF.md) with no check of the sources."""
+        """(the numbers imported, the issues of HANDOFF.md) with no check of the sources."""
         (self.root / "HANDOFF.md").write_text(text)
         self.imp()
         c = self.raw()
         got = [n for (n,) in c.execute("SELECT number FROM work_items WHERE position IS NOT NULL "
                                        "ORDER BY position")]
-        return got, [r for r in self.told() if r[0].startswith("HANDOFF.md") and "level" not in r[1]]
+        return got, [r for r in self.told() if r[0].startswith("HANDOFF.md")
+                     and "level" not in r[1]]
 
     BAD_LINES = {
         "a letter after the number": "| 12a | x | S2 | tool | - | open |",

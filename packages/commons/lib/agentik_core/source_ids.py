@@ -30,12 +30,14 @@ _OPENS = {"handoff": re.compile(r"[^0-9A-Za-z]*[0-9]"),
 _A_DAY = re.compile(r"\W*[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DONE_CELL = re.compile(r"^\s*\|\s*`?done`?\s*\|(.*)$", re.I | re.M)
 _DONE_WORDS = re.compile(r"\b(?:done|dropped|withdrawn)\b")
+_DONE_SHA = re.compile(r"[,:]\s+done\s+([0-9]{4}-[0-9]{2}-[0-9]{2})\s+[0-9a-f]{7,40}\b")
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 # The import's own words for what is a warning (`state_db._import_order`): the record is
 # imported, and one of its cells is settled another way.
 WARNINGS = {"handoff: the folder's level differs from the row's": "level_override",
-            "handoff: the from cell names two or more open numbers": "unset_parent"}
+            "handoff: the from cell names two or more open numbers": "unset_parent",
+            "handoff: the from cell names a range of numbers": "unset_parent"}
 WARNING_KINDS = ("level_override", "unset_parent", "store_only")
 STEPS = ("import", "export", "restore", "import again")
 
@@ -116,9 +118,10 @@ def _closed_lines(text: str) -> dict:
         if len(words) > 1 and re.fullmatch(r"[0-9]+[a-z]?", words[0]):
             words = words[1:]
         if len(words) > 1 and words[0][-1] in ":,":
+            shas = _DONE_SHA.findall(ln)        # its day is the closure's, whatever word follows
             ends = [m.end() for m in _DONE_WORDS.finditer(ln)]
             day = _DAY.search(ln, ends[-1]) if ends else None
-            out[words[0][:-1]] = day.group() if day else ""
+            out[words[0][:-1]] = shas[-1] if shas else day.group() if day else ""
     return out
 
 
