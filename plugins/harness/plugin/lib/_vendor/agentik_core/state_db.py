@@ -1254,12 +1254,15 @@ def _upsert_gate(conn, row: tuple) -> None:
         "THEN gate_jobs.target_repo_id END", row)
 
 
-def _write_gate_row(conn, result: dict, row: tuple, path: str) -> None:
+_ASK = object()                         # no repository was handed in: `gate_target` is asked
+
+
+def _write_gate_row(conn, result: dict, row: tuple, path: str, target=_ASK) -> None:
     """The one write of a result's `gate_jobs` row, whichever writer made or found its file. The
-    row's repository is read with git before the lock (`gate_target`). A result whose `COVERAGE`
-    is not kept is one `import_issues` line, in a run of its own, and its row's other values are
-    written."""
-    targets = {row[1]: gate_target(row[1])}
+    row's repository is `target`, or where none is given is read with git before the lock
+    (`gate_target`). A result whose `COVERAGE` is not kept is one `import_issues` line, in a run
+    of its own, and its row's other values are written."""
+    targets = {row[1]: gate_target(row[1]) if target is _ASK else target}
     with _immediate(conn):
         now = time.time()
         _upsert_gate(conn, row)
@@ -1283,12 +1286,14 @@ def record_gate_result(conn, result: dict, path) -> None:
     _write_gate_row(conn, result, row, path)
 
 
-def upsert_gate_result(conn, result: dict, path) -> None:
+def upsert_gate_result(conn, result: dict, path, *, target=_ASK) -> None:
     """Upsert the `gate_jobs` row of `result`, whose file stands at `path` already: the file is
     neither read nor written. A result `_gate_row` refuses raises `ValueError` before any
-    write. The row is `_write_gate_row`'s, as `record_gate_result`'s is."""
+    write. The row is `_write_gate_row`'s, as `record_gate_result`'s is. `target` is what
+    `gate_target` gave for the job's repository, from a caller that asked before: with it, None
+    where it was not known, no git runs here."""
     path = os.fspath(path)
-    _write_gate_row(conn, result, _gate_row(result, path), path)
+    _write_gate_row(conn, result, _gate_row(result, path), path, target)
 
 
 def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",

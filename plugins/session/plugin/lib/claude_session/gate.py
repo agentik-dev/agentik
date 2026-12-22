@@ -1914,6 +1914,22 @@ def _tree_read(fx: Fx, gid: str, repo) -> str | None:
         return None
 
 
+def _target_read(fx: Fx, e: dict) -> None:
+    """The repository of job `e` for its store's row, kept on the entry in memory as `target`:
+    read once, at its start or, where it never started, before its result is written, since the
+    call is git's and nothing after the result waits for git (s2-gate-import-drift R10). The
+    store itself is not opened; where none stands git is not asked. None where it was not read."""
+    if "target" in e:
+        return
+    e["target"] = None
+    try:
+        if os.path.isfile(store_path(fx.env)):
+            from agentik_core import state_db
+            e["target"] = state_db.gate_target(e.get("repo"))
+    except Exception as err:                            # noqa: BLE001 (a null, never a job's)
+        fx.log(f"gate {e.get('id')}: the repository of its row was not read: {err}")
+
+
 def _measures(e: dict) -> dict:
     """hw1 W2: the result's `waited`, `cpu_seconds` and `tree`, from what the runner kept on
     the entry in its memory, each null where it was not read; hw6 R6: `peak_mb`, null where no
@@ -2050,18 +2066,19 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
         else:
             result.update({"flake": FLAKE, "rerun": rerun["id"]})
     result.update(_marks(e))
+    _target_read(fx, e)                               # the last git call before the result
     _write_private(result_path(root, gid), json.dumps(result, indent=1) + "\n")
     if flake:                                         # its line waits for the rerun's (F3)
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
-        _store_row(root, fx, result)
+        _store_row(root, fx, result, e["target"])
         _drop_checkout(root, fx, e, pgid)
         _prune(root, ended)
         return result
     def take():
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
-    _store_row(root, fx, result)
+    _store_row(root, fx, result, e["target"])
     _tell(root, fx, cfg, result, take)
     _drop_checkout(root, fx, e, pgid)
     _prune(root, ended)
@@ -2090,17 +2107,19 @@ def store_version(path: str) -> int | None:
         conn.close()
 
 
-def _store_row(root, fx: Fx, result: dict) -> None:
+def _store_row(root, fx: Fx, result: dict, target=None) -> None:
     """The second form of a finished job: its `gate_jobs` row, from the dict its result.json
     was written from, where the store stands already at this module's schema; with no store
-    nothing is made or said. The store never changes a job: whatever it raises is one line of
-    the job's log, and `gate import-results` mends the row. An older store is not moved here,
-    since the move may hold the runner for 30 s of git (`state_db.MIGRATE_BUDGET`). Its end,
-    failed or not, is the job's `STORE_ENDED` file, which `_store_ended` waits for; a runner
-    that dies here leaves none, and the next one tells the job (`_tell_untold`)."""
+    nothing is made or said. `target` is the job's repository as `_target_read` left it: no git
+    runs here, and a row whose repository is None has it from the next import. The store never
+    changes a job: whatever it raises is one line of the job's log, and `gate import-results`
+    mends the row. An older store is not moved here, since the move may hold the runner for 30 s
+    of git (`state_db.MIGRATE_BUDGET`). Its end, failed or not, is the job's `STORE_ENDED` file,
+    which `_store_ended` waits for; a runner that dies here leaves none, and the next one tells
+    the job (`_tell_untold`)."""
     gid = result["id"]
     try:
-        _upsert_row(root, fx, result)
+        _upsert_row(root, fx, result, target)
     except Exception as err:                            # noqa: BLE001 - R2: no job is changed
         why = " ".join(str(err).split()) or type(err).__name__
         try:
@@ -2115,7 +2134,7 @@ def _store_row(root, fx: Fx, result: dict) -> None:
         pass
 
 
-def _upsert_row(root, fx: Fx, result: dict) -> None:
+def _upsert_row(root, fx: Fx, result: dict, target) -> None:
     path = store_path(fx.env)
     version = store_version(path)
     if version is None:
@@ -2126,7 +2145,8 @@ def _upsert_row(root, fx: Fx, result: dict) -> None:
                                    if version else "the file holds no schema")
     conn = state_db.open(path)
     try:
-        state_db.upsert_gate_result(conn, result, result_path(root, result["id"]))
+        state_db.upsert_gate_result(conn, result, result_path(root, result["id"]),
+                                    target=target)
     finally:
         conn.close()
 
@@ -2430,7 +2450,9 @@ def _sweep_told(root, fx: Fx, cfg: dict) -> set:
 
 def _tell_ended(root, fx: Fx, cfg: dict, gid: str) -> None:
     """Of a result with no `STORE_ENDED` mark, whose writer is dead: the store's row, then the
-    line and the post. One with its mark is told no second time. A flake has its row alone: its
+    line and the post. The row has no repository until the next import: what the dead runner read
+    is gone with it, and no git runs once a result stands. One with its mark is told no second
+    time. A flake has its row alone: its
     rerun's line is the one, or `_not_rerun` sent it."""
     result = _load(result_path(root, gid))
     if result is None or result.get("id") != gid \
@@ -2441,7 +2463,7 @@ def _tell_ended(root, fx: Fx, cfg: dict, gid: str) -> None:
         _tell(root, fx, cfg, result, lambda: None)
 
 
-def _left(root, e: dict, now) -> dict | None:
+def _left(root, fx: Fx, e: dict) -> dict | None:
     """Build 2, S2: the result a rerun taken out of the queue leaves under its own id, exit
     130, `flake: load, not rerun` and `rerun_of` the first, so its id is never unknown; a
     reader takes the first's result for it (`resolved`). One already there is kept. The result
@@ -2451,10 +2473,11 @@ def _left(root, e: dict, now) -> dict | None:
         return None
     _mkdir(entry_dir(root, gid))
     result = {"id": gid, "repo": e.get("repo"), "command": e.get("command"),
-              "exit": CALLER_EXIT, "started": None, "ended": now, "seconds": None,
+              "exit": CALLER_EXIT, "started": None, "ended": fx.now(), "seconds": None,
               "log": str(entry_dir(root, gid) / "log"), "caller": e.get("caller"),
               "cut": CUT_CALLER, "head": None, "key": _str_or_none(e.get("key")),
               "flake": NOT_RERUN, "rerun_of": e.get("rerun_of")}
+    _target_read(fx, e)
     _write_private(result_path(root, gid), json.dumps(result, indent=1) + "\n")
     return result
 
@@ -2477,7 +2500,7 @@ def _not_rerun(root, fx: Fx, cfg: dict, e: dict) -> dict | None:
     gid = e["id"]
     of = e.get("rerun_of")
     first = _load(result_path(root, of)) if isinstance(of, str) and ID.match(of) else None
-    left = _left(root, e, fx.now())
+    left = _left(root, fx, e)
     def take():
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
@@ -2490,7 +2513,7 @@ def _not_rerun(root, fx: Fx, cfg: dict, e: dict) -> dict | None:
             take()
         _tell(root, fx, cfg, first, mark)
     if left is not None:
-        _store_row(root, fx, left)
+        _store_row(root, fx, left, e["target"])
     return first
 
 
@@ -2540,6 +2563,7 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
         e["head"] = _clean_head(commit[1] if commit else fx.head(e["repo"]))
     except Exception:
         e["head"] = None
+    _target_read(fx, e)
     # Packet gl1 R1: the machine just before the spawn, the dirt first so that the load is the
     # last read; neither moves `started`. The end sides are read once the child is reaped.
     e["beside"] = [c.e["id"] for c in s.running]
