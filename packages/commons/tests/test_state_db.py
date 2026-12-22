@@ -4,10 +4,13 @@ One process, no thread, an injected `now`, made-up rows; no test reads a real ho
 repository. Python 3.9 floor.
 """
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT / "lib"))
 
-from agentik_core import state_db  # noqa: E402
+from agentik_core import search_cli, state_db, work_cli  # noqa: E402
 
 NOW = 1765620000.0                      # 2025-12-13T10:00:00Z
 DAY = 86400.0
@@ -930,6 +933,384 @@ class TestImport(Base):
         self.assertEqual(first.decode(), json.dumps(data, indent=1, sort_keys=True) + "\n")
         ids = [f["id"] for f in data["findings"]]
         self.assertEqual(ids, sorted(ids))
+
+
+# ---- S10, S11: a store whose side files are gone, and a path that is no file --------------------
+
+# One open in a child, so that a hang fails its test and does not stop the file: the thing is
+# made in the folder by its short name (a socket's path has a length limit), then opened.
+CHILD = r"""
+import os, socket, sys
+sys.path.insert(0, sys.argv[1])
+from agentik_core import state_db
+os.chdir(sys.argv[2])
+kind, how = sys.argv[3:5]
+if kind.endswith("folder"):
+    os.mkdir("real")
+elif kind.endswith("FIFO"):
+    os.mkfifo("real")
+else:
+    s = socket.socket(socket.AF_UNIX)
+    s.bind("real")
+if kind.startswith("link"):
+    os.symlink("real", "state.db")
+else:
+    os.rename("real", "state.db")
+before = sorted(os.listdir("."))
+try:
+    state_db.open(os.path.join(sys.argv[2], "state.db"), readonly=how == "readonly")
+    print("opened")
+except state_db.Unavailable as err:
+    print("Unavailable", err.reason.count("\n"), "regular" in err.reason,
+          sorted(os.listdir(".")) == before)
+"""
+
+
+class Bare(Base):
+    """A store as a copy, a restore or Homebrew's SQLite leaves it: closed whole, with no
+    `-wal` and no `-shm` beside it."""
+
+    def bare(self) -> bytes:
+        c = sqlite3.connect(str(self.db), isolation_level=None)
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        c.close()
+        for p in self.sides():
+            p.unlink()
+        self.assertEqual(self.sides(), [])
+        return self.db.read_bytes()
+
+    def sides(self) -> list:
+        return [p for p in (Path(str(self.db) + s) for s in ("-wal", "-shm")) if p.exists()]
+
+    def schema1(self):
+        """A store that the schema 1 library made."""
+        spec = importlib.util.spec_from_file_location(
+            "state_db_schema1", str(ROOT / "tests" / "fixtures" / "state_db_schema1.py"))
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        old.open(str(self.db)).close()
+
+    def connects(self, first=None):
+        """What `sqlite3.connect` was given for the store, call by call (the probe's own, in
+        memory, left out). With `first`, the first call raises it and the store's file goes
+        before the second."""
+        real, seen = sqlite3.connect, []
+
+        def connect(target, *a, **kw):
+            if self.db.name not in str(target):
+                return real(target, *a, **kw)
+            seen.append(target)
+            if first is not None and len(seen) == 1:
+                raise first
+            if first is not None and len(seen) == 2:
+                self.db.unlink()
+            return real(target, *a, **kw)
+        patcher = mock.patch.object(state_db.sqlite3, "connect", connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+
+class TestReadonlyBare(Bare):
+    def test_s10_a_store_with_no_side_files_is_read(self):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                if self.db.exists():
+                    self.db.unlink()
+                if version == 1:
+                    self.schema1()
+                else:
+                    self.open().close()
+                w = sqlite3.connect(str(self.db))
+                w.execute("INSERT INTO gate_jobs (job_id, repo_path, state, result_json) "
+                          "VALUES ('g1', '/made/up', 'exit', '/made/up/r')")
+                w.commit()
+                w.close()
+                before = self.bare()
+                c = self.open(readonly=True)
+                self.assertEqual(state_db.schema_version(c), version)
+                self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("g1",)])
+                self.assertEqual(c.execute("PRAGMA query_only").fetchone()[0], 1)
+                self.assertEqual(c.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+                self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
+                for sql in ("DELETE FROM gate_jobs", "CREATE TABLE made_up (x)",
+                            "INSERT INTO schema_version VALUES (9, 'x', 'y')"):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        c.execute(sql)
+                c.close()
+                self.assertEqual(self.db.read_bytes(), before)     # no move, no row, no table
+
+    def test_s10_a_link_to_one_is_read(self):
+        self.open().close()
+        self.bare()
+        link = self.tmp / "link.db"
+        link.symlink_to(self.db)
+        c = state_db.open(str(link), readonly=True)
+        self.conns.append(c)
+        self.assertEqual(state_db.schema_version(c), 2)
+
+    def test_s10_the_second_open_never_makes_a_store(self):
+        self.open().close()
+        self.bare()
+        seen = self.connects(sqlite3.OperationalError("unable to open database file"))
+        with self.assertRaises(state_db.Unavailable):
+            self.open(readonly=True)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def newer(self):
+        c = self.open()
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (3, 'x', 'y')")
+        c.close()
+
+    def test_s10_a_newer_store_with_no_side_files_is_too_new(self):
+        self.newer()
+        self.bare()
+        with self.assertRaises(state_db.TooNew):
+            self.open(readonly=True)
+
+    def test_s10_a_newer_store_is_opened_once(self):
+        self.newer()
+        hold = sqlite3.connect(str(self.db), isolation_level=None)      # keeps the side files
+        self.conns.append(hold)
+        hold.execute("SELECT * FROM schema_version").fetchall()
+        seen = self.connects()
+        with self.assertRaises(state_db.TooNew):
+            self.open(readonly=True)
+        self.assertEqual(len(seen), 1)
+
+    def refused(self, names) -> str:
+        with self.assertRaises(state_db.Unavailable) as cm:
+            self.open(readonly=True)
+        self.assertNotIn("\n", cm.exception.reason)
+        self.assertIn(str(self.db), cm.exception.reason)
+        self.assertEqual(sorted(os.listdir(str(self.tmp))), names)
+        return cm.exception.reason
+
+    def test_s10_an_absent_store_stays_absent(self):
+        self.refused([])
+
+    def test_s10_a_file_that_is_no_database(self):
+        words = b"made-up words, no database " * 100
+        self.db.write_bytes(words)
+        self.assertIn("not a database", self.refused(["state.db"]))
+        self.assertEqual(self.db.read_bytes(), words)
+
+    def test_s10_an_empty_file_reads_as_version_0(self):
+        self.db.write_bytes(b"")
+        c = self.open(readonly=True)
+        self.assertEqual(state_db.schema_version(c), 0)
+        c.close()
+        self.assertEqual(self.db.read_bytes(), b"")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_s10_a_file_with_no_read_permission(self):
+        self.open().close()
+        self.bare()
+        self.db.chmod(0)
+        try:
+            self.refused(["state.db"])
+        finally:
+            self.db.chmod(0o600)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every folder")
+    def test_s10_a_folder_that_cannot_be_written(self):
+        """Neither open works, since neither may make the side files there."""
+        self.open().close()
+        self.bare()
+        self.tmp.chmod(0o500)
+        try:
+            self.refused(["state.db"])
+        finally:
+            self.tmp.chmod(0o700)
+
+    def test_s10_a_held_store_answers_as_before(self):
+        """A lock is no file that cannot be opened: the verbs tell it apart (exit 3), and no
+        second open waits the timeout again."""
+        self.open().close()
+        hold = sqlite3.connect(str(self.db), isolation_level=None)
+        self.conns.append(hold)
+        hold.execute("PRAGMA locking_mode = EXCLUSIVE")
+        hold.execute("BEGIN EXCLUSIVE")
+        hold.execute("INSERT INTO schema_version VALUES (9, 'x', 'y')")
+        seen = self.connects()
+        with mock.patch.object(state_db, "BUSY_TIMEOUT_MS", 40):
+            with self.assertRaises(sqlite3.OperationalError) as cm:
+                self.open(readonly=True)
+        self.assertIn("locked", str(cm.exception))
+        self.assertEqual(len(seen), 1)
+
+    def reads_bare_itself(self) -> bool:
+        """Whether this SQLite opens a bare WAL store `mode=ro` by itself (Homebrew's), seen on
+        a copy in a folder of its own."""
+        with tempfile.TemporaryDirectory() as d:
+            copy = Path(d) / "copy.db"
+            copy.write_bytes(self.db.read_bytes())
+            c = sqlite3.connect("file:%s?mode=ro" % copy, uri=True)
+            try:
+                c.execute("SELECT * FROM schema_version").fetchall()
+                return True
+            except sqlite3.OperationalError:
+                return False
+            finally:
+                c.close()
+
+    def writable_again(self):
+        self.db.chmod(0o600)
+        c = self.open()
+        c.execute("INSERT INTO gate_jobs (job_id, repo_path, state, result_json) "
+                  "VALUES ('g1', '/made/up', 'exit', '/made/up/r')")
+        self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("g1",)])
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_s15_a_bare_store_that_may_only_be_read(self):
+        """SQLite would make the side files with the store's own mode, 0400, and they would
+        refuse every write after the store is writable again."""
+        self.open().close()
+        before = self.bare()
+        if self.reads_bare_itself():
+            self.skipTest("this SQLite reads a bare store mode=ro, with no second open")
+        self.db.chmod(0o400)
+        self.assertIn("may not write", self.refused(["state.db"]))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.writable_again()
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_s15_no_second_open_of_a_file_that_may_only_be_read(self):
+        """The same on every SQLite: the first open is refused as Apple's refuses it."""
+        self.open().close()
+        self.bare()
+        self.db.chmod(0o400)
+        seen = self.connects(sqlite3.OperationalError("unable to open database file"))
+        self.assertIn("may not write", self.refused(["state.db"]))
+        self.assertEqual(len(seen), 1)
+        self.writable_again()
+
+    def test_s16_a_path_with_the_signs_of_a_uri(self):
+        """`mode=ro` beside the side files, and `mode=rw` after a first open that fails."""
+        real = sqlite3.connect
+        for name in ("a?b", "a#b", "a%41b", "a b", "a ?#%41&=x b"):
+            folder = self.tmp / name
+            folder.mkdir()
+            self.db = folder / "state.db"
+            w = self.open()
+            w.execute("INSERT INTO gate_jobs (job_id, repo_path, state, result_json) "
+                      "VALUES ('g1', '/made/up', 'exit', '/made/up/r')")
+            for mode in ("ro", "rw"):
+                seen = []
+
+                def connect(target, *a, **kw):
+                    if str(target).startswith("file:"):
+                        seen.append(target[-2:])
+                        if mode == "rw" and len(seen) == 1:
+                            raise sqlite3.OperationalError("unable to open database file")
+                    return real(target, *a, **kw)
+                with self.subTest(name=name, mode=mode):
+                    with mock.patch.object(state_db.sqlite3, "connect", connect):
+                        c = self.open(readonly=True)
+                    self.assertEqual(seen, ["ro", "rw"][:1 + (mode == "rw")])
+                    self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(),
+                                     [("g1",)])
+                    c.close()
+            w.close()
+        self.assertEqual(len(list(self.tmp.iterdir())), 5)      # nothing made beside the five
+
+    def test_s16_the_connection_of_a_failed_try_is_closed(self):
+        """Each try is closed as it fails, before the next one, and the one returned is open."""
+        real = sqlite3.connect
+        self.open().close()
+        for fails, want in ((1, ["open ro", "close ro", "open rw"]),
+                            (2, ["open ro", "close ro", "open rw", "close rw"])):
+            log = []
+
+            def connect(target, *a, **kw):
+                if not str(target).startswith("file:"):
+                    return real(target, *a, **kw)
+                mode = target[-2:]
+                bad = len(log) < 2 * fails
+
+                class Seen(sqlite3.Connection):
+                    def execute(self, sql, *args):
+                        if bad and "sqlite_master" in sql:
+                            raise sqlite3.OperationalError("unable to open database file")
+                        return super().execute(sql, *args)
+
+                    def close(self):
+                        log.append("close " + mode)
+                        super().close()
+                log.append("open " + mode)
+                return real(target, *a, factory=Seen, **kw)
+            with self.subTest(fails=fails):
+                with mock.patch.object(state_db.sqlite3, "connect", connect):
+                    if fails == 1:
+                        c = self.open(readonly=True)
+                        self.assertEqual(state_db.schema_version(c), 2)
+                    else:
+                        with self.assertRaises(state_db.Unavailable):
+                            self.open(readonly=True)
+                self.assertEqual(log, want)
+
+    def test_s11_a_path_that_is_no_regular_file(self):
+        for kind in ("folder", "FIFO", "socket", "link to a folder", "link to a FIFO"):
+            for how in ("readonly", "write"):
+                with self.subTest(kind=kind, how=how), tempfile.TemporaryDirectory() as d:
+                    try:
+                        p = subprocess.run([sys.executable, "-c", CHILD, str(ROOT / "lib"), d,
+                                            kind, how], stdin=subprocess.DEVNULL, timeout=8,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    except subprocess.TimeoutExpired:
+                        self.fail("the open hung")
+                    self.assertEqual(p.stdout.decode(), "Unavailable 0 True True\n",
+                                     p.stderr.decode())
+
+
+class TestReadersOfABareStore(Bare):
+    """One reader of each kind: the same answer over the store whole and with no side files."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "demo"
+        self.repo.mkdir()
+        self.kept = c = self.open()              # open through the first read: the side files stay
+        c.execute("INSERT INTO work_items (records_repo, key, title, level, status, imported_at)"
+                  " VALUES (?, 'lantern-row', 'a made-up row about lanterns', 'S2', 'open', ?)",
+                  (str(self.repo), iso(NOW)))
+        state_db.park_finding(c, records_repo=str(self.repo), ext_id="n1", level="S3", now=NOW,
+                              identity=state_db.Identity("/made-up/records", "folder"),
+                              finding="a made-up finding about lanterns")
+        search_cli.index_store(c)
+
+    def both(self, fn, argv, **kw) -> str:
+        env = {"HOME": str(self.tmp), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "XDG_STATE_HOME": str(self.tmp / "xdg")}
+        got = []
+        for side in ("there", "gone"):
+            if side == "gone":
+                self.kept.close()
+                self.bare()
+            out, err = io.StringIO(), io.StringIO()
+            rc = fn(argv + ["--db", str(self.db), "--json"], out=out, err=err, env=env,
+                    cwd=str(self.tmp), **kw)
+            got.append((rc, out.getvalue(), err.getvalue()))
+        self.assertEqual(got[0][0], 0, got[0])
+        self.assertEqual(got[1], got[0])
+        return got[1][1]
+
+    def test_s10_work_list(self):
+        self.assertIn("lantern-row", self.both(work_cli.run_work, ["list"], now=NOW))
+
+    def test_s10_findings_list(self):
+        self.assertIn("finding about lanterns", self.both(work_cli.run_findings, ["list"], now=NOW))
+
+    def test_s10_state_export(self):
+        product = self.tmp / "made-up-product"
+        product.mkdir()
+        self.both(work_cli.run_state, ["export", str(product)], now=NOW)
+        self.assertIn("lantern-row", (product / "state" / "snapshot-open.json").read_text())
+
+    def test_s10_search(self):
+        self.assertIn("lantern-row", self.both(search_cli.run_search,
+                                               ["lanterns", "--repo", str(self.repo)]))
 
 
 if __name__ == "__main__":

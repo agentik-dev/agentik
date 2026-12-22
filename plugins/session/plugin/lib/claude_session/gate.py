@@ -36,6 +36,11 @@ of the state root holds one of the environment; a command's own words are kept a
 older plugin's entry runs as it was written. `show` is `gate show`, one entry with the names of
 its environment and none of its values.
 
+A result has a second form (hq ADR 138): `_finish`, and `_not_rerun` for a rerun that never ran,
+upserts its `gate_jobs` row in the machine's store, `state.db`, where that file stands already
+(`_store_row`). The file stays the one every
+reader takes, and a store that fails changes no job; `import_results` is `gate import-results`.
+
 A result follows the chain (packet nw2-chain-inbox, design/31 items 8 to 12). `enqueue` writes
 `chain` on every entry (`chain_for`): the chain's name where the caller is a chain's sitting or
 its helper and, where the chain's home holds `sitting.json`, the session it names; else null,
@@ -55,6 +60,19 @@ the eight names `land.main` drops and `gate.check_drop`'s, writing `<state>/gate
 writes that file; `_prune` removes it with its folder. Its kind is `make check`; `gate publish`
 takes no such job's result as a proof, but takes its record where it is the newest of main's
 head tree and holds `publish.record_proves`'s tests (packet sq4-tree-proof).
+
+Where main's `.claude/agentik/config.yaml` holds `gate.checkout: commit`, the job's command has
+two more words, the commit and the repository's common directory (row s2aa-gate-checkout;
+`commit_check`): the runner starts it in that directory, and it checks a checkout of that commit,
+so what becomes of the queued folder moves neither the check nor its result.
+
+The job removes its checkout; the runner removes what a job could not, one ended by SIGKILL or
+by its runner's death. `_finish` and `_recover` take the folder of the job they end
+(`_drop_checkout`), once its process group is gone, after the result, the inbox line and the
+entry's end; the folder is computed from the entry's own environment, as the job computed it. At
+its start, after `_recover`, the runner sweeps the folder of its own state root
+(`_sweep_checkouts`), where each name that is no queued or running id goes. A removal or a sweep
+that fails is one line of the runner's log and changes no result, exit code or inbox line.
 """
 
 from __future__ import annotations
@@ -118,7 +136,8 @@ MORE = "{n} more: agentik session gate status"
 MORE_REPO = "{n} more: agentik session gate status --repo {path} --json"
 LAND_JOB = ("gate", "land", "--in-job")     # a landing's job, then repo, branch, sha, merge
 TRAIN_JOB = ("gate", "train", "--in-job")   # a train's job, then repo and the triples (sq2a)
-CHECK_JOB = ("gate", "run", "--check", "--in-job")    # a kept check's job, then its worktree
+CHECK_JOB = ("gate", "run", "--check", "--in-job")    # a kept check's job, then its worktree,
+                                                      # or worktree, sha and common directory
 PUBLISH_CHECK = ("gate", "publish", "--in-job")       # pp1 R2: publish's check, then repo, sha
 ENTRY_KEYS = ("id", "repo", "command", "env", "locks", "wall", "label", "caller", "queued",
               "key", "key_name", "chain")
@@ -183,6 +202,7 @@ GUARDS = ("load", "pressure", "disk")
 GRANT_ENV = ("AGENTIK_CPUS", "AGENTIK_MEM_MB", "GOMAXPROCS")   # B5; no digest counts them
 HOLDS = "holds.json"                    # the runner's word on what holds each entry, since when
 FLAKE, NOT_RERUN = "load", "load, not rerun"
+GROUP_LOOKS, GROUP_LOOK = 40, 0.05      # the looks for a job's group to be gone, and between them
 RECLAIM_WORDS = ("machine", "reclaim", "--run")     # hw10 R1: the reclaim job's last words
 RECLAIM_EVERY = 3600.0                  # hw10 R6: the gate queues no reclaim within this of one
 RECLAIM_WALL = 900                      # sw13 D1: the reclaim job's wall, above LIGHT_WALL
@@ -270,10 +290,12 @@ def _hand(root, gid: str):
     raise OSError(f"the drop mark of {gid} kept moving")
 
 
-def _sweep_drops(root) -> set:
+def _sweep_drops(root, tell=None) -> set:
     """Build 2, S7: the ids a drop has in hand, each mark whose flock is held; a mark whose
     flock is free is a dead drop's and goes, its entry then queued as it was, or, where the
-    drop wrote its result, dropped by the step as any entry beside its result is."""
+    drop wrote its result, dropped by the step as any entry beside its result is. Before the
+    mark goes its id is handed to `tell` (`_sweep_told`), since the mark may be all that still
+    names a job whose drop died before it told anyone (s2-gate-import-drift R24)."""
     held = set()
     try:
         names = os.listdir(_queue(root))
@@ -292,6 +314,8 @@ def _sweep_drops(root) -> set:
         except OSError:
             held.add(gid)
         else:
+            if tell is not None:
+                tell(gid)
             _unlink(_queue(root) / name)
         finally:
             os.close(fd)
@@ -490,12 +514,12 @@ def _head(repo: str) -> str | None:
     return out if _HEAD.match(out) else None
 
 
-def _tree(repo: str) -> str | None:
-    """`git -C <repo> rev-parse HEAD^{tree}`, run as `_head` runs git: the head's tree, else
-    None (hw1 W2). Never raises."""
+def _tree(repo: str, rev: str = "HEAD") -> str | None:
+    """`git -C <repo> rev-parse HEAD^{tree}`, run as `_head` runs git: the head's tree, or that of
+    the commit `rev`, else None (hw1 W2). Never raises."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        p = subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", "HEAD^{tree}"],
+        p = subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", rev + "^{tree}"],
                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=GIT_WAIT)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -598,17 +622,41 @@ def _runner_argv(words) -> bool:
         and os.path.basename(words[4]) == os.path.basename(head[4])
 
 
-def check_worktree(command) -> str | None:
-    """The worktree of a kept check's job, the whole command a runner's argv, then `gate run
-    --check --in-job` and one word (packet nw5-check-proof, brief 2, R4 and R5; brief 3, R4);
-    else None."""
+def _check_words(command) -> list[str] | None:
+    """What follows a kept check's job, the whole command a runner's argv, then `gate run --check
+    --in-job` (packet nw5-check-proof, brief 2, R4 and R5; brief 3, R4): one word, its worktree,
+    or three, its worktree, a full sha and the repository's common directory (row
+    s2aa-gate-checkout, P2-2); else None."""
     n = len(self_argv())
-    if not isinstance(command, list) or len(command) != n + len(CHECK_JOB) + 1:
+    if not isinstance(command, list) or not _runner_argv(command[:n]) \
+            or tuple(command[n:n + len(CHECK_JOB)]) != CHECK_JOB:
         return None
-    if not _runner_argv(command[:n]) or tuple(command[n:-1]) != CHECK_JOB:
+    words = command[n + len(CHECK_JOB):]
+    if len(words) not in (1, 3) or not all(isinstance(w, str) and w for w in words):
         return None
-    where = command[-1]
-    return where if isinstance(where, str) and where else None
+    if len(words) == 3 and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", words[1]):
+        return None
+    return words
+
+
+def check_worktree(command) -> str | None:
+    """The worktree of a kept check's job of either form (`_check_words`); else None."""
+    words = _check_words(command)
+    return None if words is None else words[0]
+
+
+def commit_check(command) -> tuple[str, str, str] | None:
+    """(worktree, sha, common directory) of a kept check's job that runs in a checkout of the
+    sha; else None, also for one that runs in its worktree."""
+    words = _check_words(command)
+    return None if words is None or len(words) != 3 else (words[0], words[1], words[2])
+
+
+def _check_of(command) -> tuple[str | None, str | None] | None:
+    """What makes two kept checks one job (P2-3): the worktree, and the sha of the form that has
+    one; None for another command."""
+    words = _check_words(command)
+    return None if words is None else (repo_path(words[0]), words[1] if len(words) == 3 else None)
 
 
 def publish_check(command) -> tuple[str, str] | None:
@@ -853,14 +901,21 @@ def _label(text, most: int = LABEL_MOST) -> str:
 def open_line(root, name: str, now, alive=_alive) -> str | None:
     """design/31 item 11: `gate: 2 jobs of this chain are open: <id> <label> running 31 min,
     est 54; <id> <label> queued`, or None with none open."""
-    es = open_jobs(root, name)
+    return _open_text(root, open_jobs(root, name), now, alive)
+
+
+def _open_text(root, es: list[dict], now, alive=_alive) -> str | None:
+    """`open_line` of the entries `es`. A chain's entry stands until its line is written, so
+    one whose result stands is open still, and says that it ended (s2-gate-import-drift R18)."""
     if not es:
         return None
     running = set(_running_ids(root, alive))
     parts = []
     for e in es[:OPEN_NAMED]:
         head = " ".join(x for x in (e["id"], _label(e.get("label"))) if x)
-        if e["id"] in running:
+        if result_path(root, e["id"]).exists():
+            parts.append(f"{head} ended, its line to come")
+        elif e["id"] in running:
             at = _started_at(root, e["id"])
             mins = "?" if at is None else str(max(0, round((now - at) / 60)))
             got = key_estimates(root, e.get("command")).get(entry_key(e))
@@ -882,8 +937,10 @@ def gate_words(n: int) -> str:
 
 def chain_status_lines(root, name: str, now, alive=_alive) -> list[str]:
     """`gate status --chain`: the chain's open jobs, then its results of the last 24 hours,
-    newest first, each `taken` or `waiting`."""
-    out = [open_line(root, name, now, alive) or f"gate: no job of chain {name} is open"]
+    newest first, each `taken` or `waiting`. The entries are read before the results, so a job
+    stands once (s2-gate-import-drift R18); one whose line is not written yet is `waiting`."""
+    es = open_jobs(root, name)
+    coming, listed, out = {e["id"] for e in es}, set(), []
     box = chain_inbox(root, name)
     for n in _result_names(root):
         r = _load(result_path(root, n))
@@ -892,8 +949,11 @@ def chain_status_lines(root, name: str, now, alive=_alive) -> list[str]:
         ended = r.get("ended")
         if not isinstance(ended, (int, float)) or ended < now - OLD_LINE:
             continue
-        out.append(wait_line(r) + ("; waiting" if (box / f"{n}.json").exists() else "; taken"))
-    return out
+        listed.add(n)
+        out.append(wait_line(r) + ("; waiting" if n in coming or (box / f"{n}.json").exists()
+                                   else "; taken"))
+    return [_open_text(root, [e for e in es if e["id"] not in listed], now, alive)
+            or f"gate: no job of chain {name} is open", *out]
 
 
 def _a_text(v) -> bool:
@@ -924,14 +984,10 @@ def chain_status(root, name: str, now, alive=_alive) -> dict:
     code and the time it ended. Reads only. Review 2, F1: a job is built only from fields of
     the expected type (`_a_text`, `_an_exit`, `_an_end_time`); one with a field of another
     type is skipped as a cut-short result is, so no value of a record reaches the printer
-    that is no strict JSON."""
+    that is no strict JSON. A job is `ended` alone once its result stands, the runner's file
+    and the queue read before the results (s2-gate-import-drift R18)."""
     running = set(_running_ids(root, alive))
-    jobs = []
-    for e in open_jobs(root, name):
-        gid, repo, label = e.get("id"), e.get("repo"), e.get("label")
-        if _a_text(gid) and _a_text(repo) and _a_text(label):
-            jobs.append({"id": gid, "repo": repo, "label": label,
-                         "state": "running" if gid in running else "queued"})
+    es, jobs, ended_ids = open_jobs(root, name), [], set()
     for n in _result_names(root):
         r = _load(result_path(root, n))
         if r is None or r.get("chain") != name:
@@ -941,9 +997,16 @@ def chain_status(root, name: str, now, alive=_alive) -> dict:
         if not (_a_text(gid) and _a_text(repo) and _a_text(label) and _an_exit(code)
                 and _an_end_time(ended)) or ended < now - OLD_LINE:
             continue
+        ended_ids.add(n)
         jobs.append({"id": gid, "repo": repo, "label": label,
                      "state": "ended", "exit": code, "ended": ended})
-    return {"chain": name, "jobs": jobs}
+    still = []
+    for e in es:
+        gid, repo, label = e.get("id"), e.get("repo"), e.get("label")
+        if gid not in ended_ids and _a_text(gid) and _a_text(repo) and _a_text(label):
+            still.append({"id": gid, "repo": repo, "label": label,
+                          "state": "running" if gid in running else "queued"})
+    return {"chain": name, "jobs": still + jobs}
 
 
 def withheld(name, value=None) -> bool:
@@ -1287,7 +1350,7 @@ def is_reclaim(e: dict) -> bool:
 
 def reclaim_open(root) -> dict | None:
     """hw10 R1: the reclaim entry queued or running, else None."""
-    return next((e for e in entries(root) if is_reclaim(e)), None)
+    return next((e for e in entries(root) if is_reclaim(e) and not is_closed(root, e)), None)
 
 
 def reclaim_enqueue(root, env, now) -> tuple[dict, str]:
@@ -1358,16 +1421,16 @@ def _reclaim_due(root, fx, cfg: dict, holds: dict, now) -> dict | None:
 def open_entry(root, repo, command, tree, alive=_alive, to=None,
                locks=()) -> tuple[dict, str] | None:
     """hw1 W4: (the oldest open entry of this folder, its state) whose head's tree at its queue
-    is `tree` and whose command is `command`, a check job's matched by its worktree alone, since
-    the runner's own argv may differ between installs; None for no tree (a dirty folder) or no
-    such entry. The state is `running` or `queued position <n>`. sw12a, n426: with `to`, the
-    caller's chain or else its session, only an entry whose result line goes there (its chain,
-    else its caller), and only one that holds each of `locks` (`lock_path`'s spelling); a label
-    and a wall are the entry's own."""
+    is `tree` and whose command is `command`, a check job's matched by its worktree and its sha
+    (`_check_of`), since the runner's own argv may differ between installs; None for no tree (a
+    dirty folder) or no such entry. The state is `running` or `queued position <n>`. sw12a,
+    n426: with `to`, the caller's chain or else its session, only an entry whose result line goes
+    there (its chain, else its caller), and only one that holds each of `locks` (`lock_path`'s
+    spelling); a label and a wall are the entry's own."""
     if not _clean_head(tree):
         return None
     real = repo_path(repo)
-    where = check_worktree(command)
+    check = _check_of(command)
     running = _running_ids(root, alive)
     for e in entries(root):
         if e.get("tree") != tree or repo_path(e.get("repo")) != real \
@@ -1378,8 +1441,8 @@ def open_entry(root, repo, command, tree, alive=_alive, to=None,
         held = e.get("locks") if isinstance(e.get("locks"), list) else []
         if any(lk not in held for lk in locks):
             continue                        # n426: a lock the caller asked for is not held
-        same = repo_path(check_worktree(e.get("command"))) == repo_path(where) \
-            if where is not None else e.get("command") == list(command)
+        same = _check_of(e.get("command")) == check if check is not None \
+            else e.get("command") == list(command)
         if same:
             state = "running" if e["id"] in running \
                 else f"queued position {position(root, e['id'], alive)}"
@@ -1403,6 +1466,15 @@ def entries(root, strict: bool = False) -> list[dict]:
         if e is not None and e.get("id") == stem:
             out.append(e)
     return sorted(out, key=lambda e: _counter(e["id"]))
+
+
+def is_closed(root, e: dict) -> bool:
+    """Whether `e`, an entry of no chain, stands beside its own result, as it does until the
+    store's row is written (`_finish`): it waits for nothing and holds nothing, so a reader
+    takes it as gone (s2-gate-import-drift R24). The result is one that `status` shows."""
+    r = None if e.get("chain") else _load(result_path(root, e["id"]))
+    return r is not None and r.get("id") == e["id"] and type(r.get("exit")) is int \
+        and 0 <= r["exit"] <= 255
 
 
 def runner_info(root, strict: bool = False) -> dict | None:
@@ -1445,10 +1517,11 @@ def _running_ids(root, alive=_alive, strict: bool = False) -> list[str]:
 
 def position(root, gid: str, alive=_alive, now=None) -> int:
     """The place among the entries not running in the pick's order (1 is next, hw5 F1); 0
-    when not queued."""
+    when not queued, as an entry whose result stands is not."""
     run = _running_ids(root, alive)
     now = time.time() if now is None else now
-    ids = [e["id"] for e in pick_order([e for e in entries(root) if e["id"] not in run], now)]
+    ids = [e["id"] for e in pick_order([e for e in entries(root) if e["id"] not in run
+                                        and not result_path(root, e["id"]).exists()], now)]
     return ids.index(gid) + 1 if gid in ids else 0
 
 
@@ -1475,8 +1548,12 @@ def busy_slot(root, key: str, priority: bool, now: float, alive=_alive) -> dict 
 
 
 def _started_at(root, gid: str):
-    """When an entry started: its directory's mtime, made at the start and touched again
-    only by its result; a directory not there yet reads the runner's file."""
+    """When an entry started: its result's `started`, where one stands; else its directory's
+    mtime, made at the start and touched again only by its result; a directory not there yet
+    reads the runner's file."""
+    res = _load(result_path(root, gid)) or {}
+    if res.get("id") == gid and _number(res.get("started")):
+        return res["started"]
     for path in (entry_dir(root, gid), gate_dir(root) / "runner.json"):
         try:
             return path.stat().st_mtime
@@ -1888,11 +1965,60 @@ def _marks(e: dict) -> dict:
     return out
 
 
+def _drop_checkout(root, fx: Fx, e: dict, pgid=None) -> None:
+    """Remove the checkout that job `e` left (P2-7): the folder of its id below the root that its
+    own environment gives, or the runner's where the entry holds none (P2-9). A job that made
+    none, or removed its own, costs one look. While the group `pgid` still answers the folder
+    stays, and the next start's sweep takes it, where the entry's root is the runner's own: the
+    sweep reads no other, so a folder under another cache stays for good, as it does where the
+    runner dies before this removal is done. Whatever fails is one log line."""
+    gid = e["id"]
+    try:
+        from agentik_runner import checkout
+        env = e.get("env")
+        at = checkout.root_for(str(root), env if isinstance(env, dict) else fx.env)
+        if not os.path.lexists(os.path.join(at, gid)):
+            return
+        for _ in range(GROUP_LOOKS):
+            if not _signal_group(pgid, 0, fx):
+                break
+            fx.sleep(GROUP_LOOK)
+        else:
+            fx.log(f"gate {gid}: checkout: not removed: the job's group {pgid} still runs")
+            return
+        checkout.remove(at, gid, lambda text: fx.log(f"gate {gid}: {text}"))
+    except Exception as err:                            # noqa: BLE001 - no result hangs on it
+        fx.log(f"gate {gid}: checkout: not removed: {err}")
+
+
+def _queued_ids(root) -> set:
+    """The id of every entry file in the queue, a running job's among them, whether or not it
+    parses; GateError where the queue cannot be read."""
+    return {n[:-5] for n in _listdir(_queue(root), strict=True)
+            if n.endswith(".json") and ID.match(n[:-5])}
+
+
+def _sweep_checkouts(root, fx: Fx) -> None:
+    """Remove what a kill left of this state root's checkouts, by the runner's own environment.
+    The queue is read once the folders are listed, so an entry queued meanwhile keeps its own."""
+    try:
+        from agentik_runner import checkout
+        checkout.sweep(checkout.root_for(str(root), fx.env), lambda: _queued_ids(root),
+                       lambda text: fx.log(f"gate: {text}"))
+    except Exception as err:                            # noqa: BLE001 - the queue runs
+        fx.log(f"gate: checkout: not swept: {err}")
+
+
 def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
-            note: str | None = None, flake: bool | None = None) -> dict:
-    """Write result.json last, atomically; drop the entry; tell the inbox and ntfy. hw5 F3:
-    a red whose stop line was found (`flake` not None) keeps `RED_KEYS`; a flake's rerun is
-    queued before its result is written, which names it, and no line is sent for it."""
+            note: str | None = None, flake: bool | None = None, pgid=None) -> dict:
+    """Write result.json last, atomically, so that a held store delays no waiter; then the
+    store's row (`_store_row`); drop the entry, a chain's once its line is written; tell the
+    inbox and ntfy, which a store that fails delays by its own timeout at most
+    (s2-gate-import-drift R10). A runner that dies at the store has told nobody, and the entry
+    is where the next one finds a job that no runner's file names (`_step`, R24). Then the
+    checkout that the job left, once its group `pgid` is gone (`_drop_checkout`). hw5 F3: a red
+    whose stop line was found (`flake` not None) keeps `RED_KEYS`; a flake's rerun is queued
+    before its result is written, which names it, and no line is sent for it."""
     gid = e["id"]
     d = entry_dir(root, gid)
     _mkdir(d)
@@ -1928,12 +2054,333 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
     if flake:                                         # its line waits for the rerun's (F3)
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
+        _store_row(root, fx, result)
+        _drop_checkout(root, fx, e, pgid)
         _prune(root, ended)
         return result
-    _tell(root, fx, cfg, result, lambda: (_unlink(_queue(root) / f"{gid}.json"),
-                                          _unlink(cancel_path(root, gid))))
+    def take():
+        _unlink(_queue(root) / f"{gid}.json")
+        _unlink(cancel_path(root, gid))
+    _store_row(root, fx, result)
+    _tell(root, fx, cfg, result, take)
+    _drop_checkout(root, fx, e, pgid)
     _prune(root, ended)
     return result
+
+
+def store_path(env) -> str:
+    """The machine's store (hq ADR 138), where the `work` verbs resolve it."""
+    from agentik_core import work_cli           # here, never at import: a hook imports this module
+    return work_cli._default_db_path(env)
+
+
+def store_version(path: str) -> int | None:
+    """The schema version of the store at `path`, read and nothing made: 0 for a file that
+    holds none, None where no file is. A store that cannot be read raises."""
+    from agentik_core import state_db
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    conn = state_db.open(path, readonly=True)
+    try:
+        return state_db.schema_version(conn)
+    finally:
+        conn.close()
+
+
+def _store_row(root, fx: Fx, result: dict) -> None:
+    """The second form of a finished job: its `gate_jobs` row, from the dict its result.json
+    was written from, where the store stands already at this module's schema; with no store
+    nothing is made or said. The store never changes a job: whatever it raises is one line of
+    the job's log, and `gate import-results` mends the row. An older store is not moved here,
+    since the move may hold the runner for 30 s of git (`state_db.MIGRATE_BUDGET`). Its end,
+    failed or not, is the job's `STORE_ENDED` file, which `_store_ended` waits for; a runner
+    that dies here leaves none, and the next one tells the job (`_tell_untold`)."""
+    gid = result["id"]
+    try:
+        _upsert_row(root, fx, result)
+    except Exception as err:                            # noqa: BLE001 - R2: no job is changed
+        why = " ".join(str(err).split()) or type(err).__name__
+        try:
+            with _open_log(entry_dir(root, gid) / "log") as log:
+                log.write(f"gate {gid}: state.db not written: {why}\n"
+                          .encode("utf-8", "replace"))
+        except OSError:
+            pass
+    try:                                                # never in a `finally`: R22
+        (entry_dir(root, gid) / STORE_ENDED).touch(mode=0o600)
+    except OSError:                                     # a waiter then waits its bound
+        pass
+
+
+def _upsert_row(root, fx: Fx, result: dict) -> None:
+    path = store_path(fx.env)
+    version = store_version(path)
+    if version is None:
+        return
+    from agentik_core import state_db
+    if version != state_db.SCHEMA_VERSION:
+        raise state_db.Unavailable(f"schema version {version}, not {state_db.SCHEMA_VERSION}"
+                                   if version else "the file holds no schema")
+    conn = state_db.open(path)
+    try:
+        state_db.upsert_gate_result(conn, result, result_path(root, result["id"]))
+    finally:
+        conn.close()
+
+
+def import_results(root, env) -> int:
+    """`gate import-results`: every result.json under `root` upserted into the store; the number
+    read. A file that does not read is a line of `import_issues`. GateError, and no store
+    made, where there is none."""
+    from agentik_core import state_db
+    import sqlite3
+    path = store_path(env)
+    try:
+        if not store_version(path):
+            raise GateError(f"no store at {path}; `agentik work import-rows` makes it")
+        if not gate_dir(root).is_dir():
+            return 0
+        conn = state_db.open(path)
+        try:
+            return state_db.import_results(conn, gate_dir(root))
+        finally:
+            conn.close()
+    except (state_db.StateError, sqlite3.Error, OSError) as err:
+        raise GateError(f"{path}: {' '.join(str(err).split())}") from None
+
+
+DRIFT_LIMIT = 1.0           # s2-gate-import-drift R4: the seconds the count may take, in all
+CHECK_LIMIT = 30.0          # R8: the seconds of `import-results --check`, which reads each file
+CHECK_SHOWN = 5             # R7: the jobs one line of the check names
+CHECK_FIELDS = ("repo", "head", "exit")     # what it compares, by result.json's keys
+IMPORT_VERB = "agentik session gate import-results"
+STORE_NOT_WRITTEN = "state.db not written: "                  # `_store_row`'s line in a log
+STORE_ENDED = "store-ended"         # R10: the empty file beside a result whose store write ended
+
+
+def _finished(gdir) -> list:
+    """The folders of `gdir` that hold a finished job, sorted: a `result.json` that is a file or
+    a link to one, the test of `state_db.import_results` (R12)."""
+    try:
+        names = sorted(os.listdir(gdir))
+    except FileNotFoundError:
+        return []
+    return [n for n in names if os.path.isfile(os.path.join(gdir, n, "result.json"))]
+
+
+def _drift_count(path: str, gdir: Path) -> int | None:
+    """The finished jobs under `gdir` (`_finished`) whose id
+    has no `gate_jobs` row in the store at `path`, opened for reading only; None where the
+    file holds no store (schema 0)."""
+    from agentik_core import state_db
+    conn = state_db.open(path, readonly=True)
+    try:
+        if not state_db.schema_version(conn):
+            return None
+        have = {r[0] for r in conn.execute("SELECT job_id FROM gate_jobs")}
+    finally:
+        conn.close()
+    return sum(name not in have for name in _finished(gdir))
+
+
+def _compare(path: str, gdir: Path, opened) -> tuple | None:
+    """`import-results --check` (R7): (missing, conflicts, refused). `missing` counts the jobs
+    `_drift_count` counts; `conflicts` holds (id, the fields of `CHECK_FIELDS` that differ);
+    `refused` holds (folder, why) for a file no import can prove a row by: one the import
+    refuses, and one whose id is not its folder's name (the import writes that other id's row).
+    Each file goes through the import's own step (`state_db._import_one`) into
+    a table in memory made by the store's own statement, so a bound, a refusal or a conversion
+    is the import's. The rows are read after the files: a job that ends meanwhile has its row.
+    `opened()` is called once the store is open. None where the file holds no store."""
+    import sqlite3
+    from agentik_core import state_db
+    conn = state_db.open(path, readonly=True)
+    mem = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        opened()
+        if not state_db.schema_version(conn):
+            return None
+        for (made,) in conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
+                                    "AND name = 'gate_jobs'"):
+            mem.execute(made)
+        read = "SELECT job_id, repo_path, head_sha, exit_code FROM gate_jobs"
+        files, refused = {}, []
+        for name in _finished(gdir):
+            files[name] = None                      # what stands there, its values not known
+            try:
+                state_db._import_one(mem, os.path.join(gdir, name, "result.json"))
+            except state_db._BadResult as bad:
+                refused.append((name, f"{type(bad.err).__name__}: {bad.err}"))
+                continue
+            got = mem.execute(read).fetchone()
+            mem.execute("DELETE FROM gate_jobs")
+            if got[0] != name:
+                refused.append((name, f"its id is {got[0]!r}"))
+                continue
+            files[name] = got[1:]
+        have = {row[0]: row[1:] for row in conn.execute(read)}
+    finally:
+        mem.close()
+        conn.close()
+    conflicts = []
+    for name, values in files.items():
+        if values is not None and name in have and values != have[name]:
+            conflicts.append((name, [f for f, a, b in zip(CHECK_FIELDS, values, have[name])
+                                     if a != b]))
+    return sum(name not in have for name in files), conflicts, refused
+
+
+def _read_store(env, limit: float, read, opening: float | None = None) -> tuple | None:
+    """`read(path, opened)` over the machine's store: (its value, None); (None, why) where the
+    store stands and cannot be read (held, damaged, of a newer schema, a link, or no answer
+    inside `limit`, or not open inside `opening`); None where no store stands, or the file
+    holds none, as `import_results` reads it. The read runs on a thread that is left, never
+    waited past the limit."""
+    import threading
+    until = time.monotonic() + limit
+    try:
+        path = store_path(env)
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        if os.path.islink(path):
+            return None, f"{path} is a link"
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except Exception as err:                            # noqa: BLE001 - R4: a line, never a fail
+        return None, " ".join(str(err).split()) or type(err).__name__
+    box: dict = {}
+    opened = threading.Event()
+
+    def run():
+        try:
+            box["got"] = read(path, opened.set)
+        except BaseException as err:                    # noqa: BLE001 - told on the caller's thread
+            box["err"] = err
+        finally:
+            opened.set()
+    t = threading.Thread(target=run, name="gate-store-drift", daemon=True)
+    t.start()
+    if opening is not None and opening < limit and not opened.wait(opening):
+        return None, f"no answer inside {opening:g} s"
+    t.join(max(0.0, until - time.monotonic()))
+    if t.is_alive():
+        return None, f"no answer inside {limit:g} s"
+    if "err" in box:
+        err = box["err"]
+        return None, " ".join(str(err).split()) or type(err).__name__
+    return None if box["got"] is None else (box["got"], None)
+
+
+def store_drift(root, env) -> tuple | None:
+    """s2-gate-import-drift R1 and R4: (n, None), the finished jobs whose result has no row in
+    the machine's store; (None, why) and None as `_read_store` has them, inside `DRIFT_LIMIT`.
+    Reads ids alone (R6), never at import (a hook imports this module and never calls this, hq
+    ADR 138)."""
+    return _read_store(env, DRIFT_LIMIT, lambda path, _: _drift_count(path, gate_dir(root)))
+
+
+def store_compare(root, env) -> tuple | None:
+    """R7 and R8: `_compare`'s value inside `CHECK_LIMIT`, the store itself open inside
+    `DRIFT_LIMIT` as for the count: the longer limit is for the files. No other verb calls it."""
+    return _read_store(env, CHECK_LIMIT,
+                       lambda path, opened: _compare(path, gate_dir(root), opened), DRIFT_LIMIT)
+
+
+def _jobs_named(pairs) -> str:
+    """`<id> (<what>), ...`: `CHECK_SHOWN` at most, then how many more, on one line whatever a
+    folder's name or a message holds."""
+    def plain(text, most):
+        return "".join(c if c.isprintable() else c.encode("unicode_escape").decode()
+                       for c in str(text)[:most])
+    shown = ", ".join(f"{plain(name, 255)} ({plain(what, 200)})"
+                      for name, what in pairs[:CHECK_SHOWN])
+    more = len(pairs) - CHECK_SHOWN
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
+def compare_lines(missing: int, conflicts, refused) -> list:
+    """The lines of `import-results --check`, one for each count that is not 0 (R7)."""
+    lines = [drift_line(missing, None)] if missing else []
+    if conflicts:
+        n = len(conflicts)
+        differ = "s differ from their rows" if n != 1 else " differs from its row"
+        lines.append(f"gate: {n} finished job{differ} in the store (state.db): "
+                     f"{_jobs_named([(name, ', '.join(fields)) for name, fields in conflicts])}; "
+                     f"{IMPORT_VERB}")
+    if refused:
+        n = len(refused)
+        lines.append(f"gate: {n} finished job{'s' if n != 1 else ''} cannot be compared with the "
+                     f"store (state.db), and gate import-results mends none of them: "
+                     f"{_jobs_named(refused)}")
+    return lines
+
+
+def drift_line(n, why) -> str:
+    """The one line of a count (R1) or of a store that cannot be read (R4)."""
+    if why is not None:
+        return ("gate: the store (state.db) could not be read, so the finished jobs not in it "
+                f"are not counted: {why}")
+    return (f"gate: {n} finished job{'s are' if n != 1 else ' is'} not in the store (state.db); "
+            f"{IMPORT_VERB}")
+
+
+def drift_status_line(root, env) -> str | None:
+    """What `gate status` and `doctor` add (R1): None with no store and at 0, as the base."""
+    got = store_drift(root, env)
+    if got is None or got == (0, None):
+        return None
+    return drift_line(*got)
+
+
+def _store_ended(log) -> None:
+    """R10: a result is read while its runner is still at the store write, so wait for that
+    write's end, the `STORE_ENDED` file beside the job's `log`: until the result is as old as the
+    store's busy timeout and one second, so a runner that died there costs that once, and a
+    result from before the mark, or one dated as far ahead, costs nothing."""
+    if not isinstance(log, str) or not log:
+        return
+    d = os.path.dirname(log)
+    mark = os.path.join(d, STORE_ENDED)
+    if os.path.exists(mark):
+        return
+    from agentik_core import state_db
+    bound = state_db.BUSY_TIMEOUT_MS / 1000 + 1
+    try:
+        age = time.time() - os.stat(os.path.join(d, "result.json")).st_mtime
+    except (OSError, ValueError):
+        return
+    if abs(age) >= bound:
+        return
+    left, step = bound - max(0.0, age), 0.02
+    until = time.monotonic() + left
+    for _ in range(int(left / step) + 1):               # counted too: a clock may stand
+        if os.path.exists(mark) or time.monotonic() >= until:
+            return
+        time.sleep(step)
+
+
+def store_failed_line(result) -> str | None:
+    """R2: the line `_store_row` wrote to this job's log where its own write to the store
+    failed, read from the log's tail once that write has ended (`_store_ended`); None where it
+    wrote none."""
+    if not isinstance(result, dict):
+        return None
+    _store_ended(result.get("log"))
+    mark = f"gate {result.get('id')}: {STORE_NOT_WRITTEN}"
+    for ln in reversed(log_lines(result.get("log"))):
+        if ln.startswith(mark):
+            return ln.rstrip("\n")
+    return None
+
+
+def say_store_failed(result) -> None:
+    """R2 and R11: `store_failed_line` on stderr, beside each result line a verb prints."""
+    line = store_failed_line(result)
+    if line is not None:
+        print(line, file=sys.stderr, flush=True)
 
 
 def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
@@ -1944,9 +2391,9 @@ def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
     if "chain" in result:
         # Brief 2, R2: a chain's line is written while its entry is still queued, so a
         # `wait_chain` that reads no open job then reads the line, and never answers 2 in
-        # between. A runner that dies here leaves the entry beside its result, which the
-        # next one only drops (`_recover`, `_step`): the line is not written twice. One that
-        # dies after the result and before the line leaves no line, as before this order.
+        # between. A runner that dies here leaves the entry beside its result and its mark,
+        # which the next one only drops (`_recover`, `_step`): the line is not written twice.
+        # One that died before the mark told nothing, and the next one does (`_tell_untold`).
         try:
             inbox_write(root, caller, result)
         except OSError as err:
@@ -1962,13 +2409,46 @@ def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
         fx.log(err)
 
 
-def _left(root, e: dict, now) -> None:
+def _tell_untold(root, fx: Fx, cfg: dict, gid: str) -> None:
+    """s2-gate-import-drift R22: a result with no `STORE_ENDED` mark is a runner's that died
+    before it told anyone (R10's order), and is told now (`_tell_ended`); the caller takes the
+    entry out after. One a live `gate drop` has in hand is left to it, which tells it itself;
+    that is read before the job's mark, since the drop lets go only after it. Where that drop
+    then dies, the sweep of its own mark tells the job (`_sweep_told`)."""
+    if gid not in _sweep_told(root, fx, cfg):
+        _tell_ended(root, fx, cfg, gid)
+
+
+def _sweep_told(root, fx: Fx, cfg: dict) -> set:
+    """`_sweep_drops`, each dead drop's job told where the drop had not (R24). A rerun taken
+    out is left to `_not_rerun`, which sent the first's line or sends it at the entry."""
+    def tell(gid):
+        if (_load(result_path(root, gid)) or {}).get("flake") != NOT_RERUN:
+            _tell_ended(root, fx, cfg, gid)
+    return _sweep_drops(root, tell)
+
+
+def _tell_ended(root, fx: Fx, cfg: dict, gid: str) -> None:
+    """Of a result with no `STORE_ENDED` mark, whose writer is dead: the store's row, then the
+    line and the post. One with its mark is told no second time. A flake has its row alone: its
+    rerun's line is the one, or `_not_rerun` sent it."""
+    result = _load(result_path(root, gid))
+    if result is None or result.get("id") != gid \
+            or (entry_dir(root, gid) / STORE_ENDED).exists():
+        return
+    _store_row(root, fx, result)
+    if result.get("flake") not in (FLAKE, NOT_RERUN):
+        _tell(root, fx, cfg, result, lambda: None)
+
+
+def _left(root, e: dict, now) -> dict | None:
     """Build 2, S2: the result a rerun taken out of the queue leaves under its own id, exit
     130, `flake: load, not rerun` and `rerun_of` the first, so its id is never unknown; a
-    reader takes the first's result for it (`resolved`). One already there is kept."""
+    reader takes the first's result for it (`resolved`). One already there is kept. The result
+    written, or None; its store's row is `_not_rerun`'s, after the waiter is served."""
     gid = e["id"]
     if result_path(root, gid).exists():
-        return
+        return None
     _mkdir(entry_dir(root, gid))
     result = {"id": gid, "repo": e.get("repo"), "command": e.get("command"),
               "exit": CALLER_EXIT, "started": None, "ended": now, "seconds": None,
@@ -1976,6 +2456,7 @@ def _left(root, e: dict, now) -> None:
               "cut": CUT_CALLER, "head": None, "key": _str_or_none(e.get("key")),
               "flake": NOT_RERUN, "rerun_of": e.get("rerun_of")}
     _write_private(result_path(root, gid), json.dumps(result, indent=1) + "\n")
+    return result
 
 
 def resolved(root, r):
@@ -1990,23 +2471,26 @@ def _not_rerun(root, fx: Fx, cfg: dict, e: dict) -> dict | None:
     """hw5 F3: rerun `e` has not started `RERUN_WAIT` after its flake, or is dropped (build 2,
     S5): the rerun leaves its result (`_left`, S2) first, then the flake's result reads `flake:
     load, not rerun` as its line is sent and the rerun is taken out of the queue; a pass that
-    finds the first still `load` beside that result does it all again (hw5b D1). The first's
-    result, or None."""
+    finds the first still `load` beside that result does it all again (hw5b D1). Last, the
+    store's row of the result this call left (`_store_row`), as `_finish` writes its own. The
+    first's result, or None. The line told is the first's, whose own row stands (R10)."""
     gid = e["id"]
     of = e.get("rerun_of")
     first = _load(result_path(root, of)) if isinstance(of, str) and ID.match(of) else None
-    _left(root, e, fx.now())
+    left = _left(root, e, fx.now())
     def take():
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
     if first is None or first.get("flake") != FLAKE:
         take()
-        return first
-    first["flake"] = NOT_RERUN
-    def mark():
-        _write_private(result_path(root, first["id"]), json.dumps(first, indent=1) + "\n")
-        take()
-    _tell(root, fx, cfg, first, mark)
+    else:
+        first["flake"] = NOT_RERUN
+        def mark():
+            _write_private(result_path(root, first["id"]), json.dumps(first, indent=1) + "\n")
+            take()
+        _tell(root, fx, cfg, first, mark)
+    if left is not None:
+        _store_row(root, fx, left)
     return first
 
 
@@ -2035,8 +2519,12 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
     the spawn answers, so a runner that dies in between leaves the entry named and the next
     one closes it, 125, and never runs it twice; with no pgid, `_recover` signals nothing.
     The child holds its log; the runner reopens it at the end. A command that cannot start
-    is closed here, 127, and counts as no start."""
+    is closed here, 127, and counts as no start. A check in a checkout of its commit
+    (`commit_check`) starts in the repository's common directory, and its head and tree are that
+    commit's: the folder it was queued for may have moved or gone (design/62, F5), and its dirt
+    is none of the check's, so it is not read."""
     gid = e["id"]
+    commit = commit_check(e["command"])
     d = entry_dir(root, gid)
     _mkdir(d)
     s.starting = gid
@@ -2049,18 +2537,20 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
     # Packet FW2 R2: the head before the spawn, since a queued entry's repo may move while it
     # waits; kept on the entry in memory for `_finish`. A head that raises reads None.
     try:
-        e["head"] = _clean_head(fx.head(e["repo"]))
+        e["head"] = _clean_head(commit[1] if commit else fx.head(e["repo"]))
     except Exception:
         e["head"] = None
     # Packet gl1 R1: the machine just before the spawn, the dirt first so that the load is the
     # last read; neither moves `started`. The end sides are read once the child is reaped.
     e["beside"] = [c.e["id"] for c in s.running]
-    e["dirty"] = {"start": _dirty_read(fx, gid, e["repo"], "start"), "end": None}
+    e["dirty"] = {"start": None if commit else _dirty_read(fx, gid, e["repo"], "start"),
+                  "end": None}
     e["load"] = {"start": _loads_read(fx, gid, "start"), "end": None}
     one = e["load"]["start"][0] if isinstance(e["load"]["start"], list) else None
     e["load_judged"] = _judged(one if _number(one) else None, _grants(s))     # sq1 I3
     # hw1 W2: the head's tree where the folder was clean at the start, read after its dirt.
-    e["start_tree"] = _tree_read(fx, gid, e["repo"]) if e["dirty"]["start"] == 0 else None
+    e["start_tree"] = _tree(commit[2], commit[1]) if commit \
+        else _tree_read(fx, gid, e["repo"]) if e["dirty"]["start"] == 0 else None
     started = fx.now()
     q = e.get("queued")
     e["waited"] = round(max(0.0, started - q), 1) if _number(q) and _number(started) else None
@@ -2068,7 +2558,7 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
         log.write(f"gate {gid}: {e['repo']}: {shlex.join(e['command'])}\n".encode())
         log.flush()
         try:
-            p = fx.popen(e["command"], cwd=e["repo"], env=grant_env(e),
+            p = fx.popen(e["command"], cwd=commit[2] if commit else e["repo"], env=grant_env(e),
                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True, close_fds=True)
         except (OSError, ValueError, subprocess.SubprocessError) as err:
@@ -2090,18 +2580,19 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
 
 
 def _close(root, fx: Fx, cfg: dict, e: dict, rc: int, started, cut, s: _Set,
-           reaped: bool = True) -> None:
+           reaped: bool = True, pgid=None) -> None:
     """Close a started entry: the end sides of its load and dirt read after `ended`, when a
-    child was reaped (a 127 had none, so its end sides stay null)."""
+    child was reaped (a 127 had none, so its end sides stay null); `pgid` is the child's group."""
     ended = fx.now()
     if reaped:
         e["load"]["end"] = _loads_read(fx, e["id"], "end")
-        e["dirty"]["end"] = _dirty_read(fx, e["id"], e["repo"], "end")
+        if commit_check(e["command"]) is None:
+            e["dirty"]["end"] = _dirty_read(fx, e["id"], e["repo"], "end")
     with _open_log(entry_dir(root, e["id"]) / "log") as log:
         log.write(f"gate {e['id']}: exit {rc} in {round(ended - started)} s\n".encode())
     flake = is_flake(e, rc, entry_dir(root, e["id"]) / "log") if reaped and cut is None \
         else None
-    _finish(root, fx, cfg, e, rc, started, ended, cut, flake=flake)
+    _finish(root, fx, cfg, e, rc, started, ended, cut, flake=flake, pgid=pgid)
     _runner_write(root, fx, s)
 
 
@@ -2195,15 +2686,16 @@ def _reap(root, fx: Fx, cfg: dict, s: _Set) -> bool:
             code = CALLER_EXIT if cut == CUT_CALLER else 124
         if code is not None:
             s.running.remove(c)
-            _close(root, fx, cfg, c.e, code, c.started, cut, s)
+            _close(root, fx, cfg, c.e, code, c.started, cut, s, pgid=c.proc.pid)
             closed = True
     return closed
 
 
 def _recover(root, fx: Fx, cfg: dict) -> None:
     """A runner.json while this runner holds the flock is a dead runner's: for each entry
-    it names, kill the group, when it names one, and write 125 unless a result is there;
-    drop the file."""
+    it names, kill the group, when it names one, write 125 unless a result is there, which is
+    told where it was not (`_tell_untold`), and remove the checkout the job left; drop the
+    file."""
     path = gate_dir(root) / "runner.json"
     r = runner_info(root)
     if r is None:
@@ -2211,14 +2703,16 @@ def _recover(root, fx: Fx, cfg: dict) -> None:
         return
     for gid, pgid in _pairs(r):
         killed = _kill_group(pgid, fx)
+        e = _load(_queue(root) / f"{gid}.json") or {"id": gid}
+        e["id"] = gid
         if result_path(root, gid).exists():
+            _tell_untold(root, fx, cfg, gid)
             _unlink(_queue(root) / f"{gid}.json")
+            _drop_checkout(root, fx, e, pgid)
         else:
-            e = _load(_queue(root) / f"{gid}.json") or {"id": gid}
-            e["id"] = gid
             what = "its group was killed" if killed else "no group to kill"
             _finish(root, fx, cfg, e, 125, _started_at(root, gid), fx.now(), CUT_DIED,
-                    note=f"the runner (pid {r.get('pid')}) died; {what}")
+                    note=f"the runner (pid {r.get('pid')}) died; {what}", pgid=pgid)
     _unlink(path)
     fx.log(f"gate: a stale runner.json (pid {r.get('pid')}) was recovered")
 
@@ -2242,13 +2736,14 @@ def _step(root, fx: Fx, cfg: dict, s: _Set) -> bool:
     if _reap(root, fx, cfg, s):
         return True
     running = [c.e for c in s.running]
-    busy = {x["id"] for x in running} | _sweep_drops(root)     # build 2, S7: in a drop's hand
+    busy = {x["id"] for x in running} | _sweep_told(root, fx, cfg)   # S7: in a drop's hand
     es = [e for e in entries(root) if e["id"] not in busy]
     for e in es:
         if result_path(root, e["id"]).exists():       # a runner died after its result
             if (_load(result_path(root, e["id"])) or {}).get("flake") == NOT_RERUN:
                 _not_rerun(root, fx, cfg, e)          # hw5b D1: a take-out cut short
             else:
+                _tell_untold(root, fx, cfg, e["id"])
                 _unlink(_queue(root) / f"{e['id']}.json")
             return True
     _sweep_marks(root)
@@ -2464,7 +2959,8 @@ def _admit(root, fx: Fx, cfg: dict, e: dict, s: _Set, now, memo):
 
 
 def serve(root, fx: Fx | None = None) -> int:
-    """The runner. Exits 0 when another holds gate/runner.lock; else runs the queue,
+    """The runner. Exits 0 when another holds gate/runner.lock; else closes what a dead runner
+    left, sweeps the checkouts no queued entry has (`_sweep_checkouts`) and runs the queue,
     and after `fx.idle` seconds with nothing running or queued removes runner.json, releases
     the lock, rescans, and retakes it when an entry appeared, else exits 0."""
     fx = fx or Fx()
@@ -2475,6 +2971,7 @@ def serve(root, fx: Fx | None = None) -> int:
             return 0
         cfg = _config(fx.env, fx.log)
         _recover(root, fx, cfg)
+        _sweep_checkouts(root, fx)
         _prune(root, fx.now())
         while True:
             s = _Set(fx.now())
@@ -2919,7 +3416,9 @@ def drop(root, gid: str, fx: Fx | None = None, alive=_alive) -> tuple[int, str]:
         e, r = _load(path), _load(result_path(root, gid))
         if r is not None or e is None:                      # it ended in between
             r = r or _load(result_path(root, gid))
-            _unlink(drop_path(root, gid))
+            if r is None or (entry_dir(root, gid) / STORE_ENDED).exists():
+                _unlink(drop_path(root, gid))
+            # else a drop this one waited on died before it told: the sweep tells it (R24)
             return (0, wait_line(resolved(root, r))) if r is not None \
                 else (2, f"gate drop: no gate {gid} under {gate_dir(root)}")
         cfg = _config(fx.env, fx.log)
@@ -2971,6 +3470,15 @@ def _wait_text(why) -> str | None:
     return f"{kind} {why[1]}"
 
 
+def _ended_entry(root, gid: str) -> dict:
+    """The entry of a running job that the queue holds no more, as its result tells it: its
+    folder, key and command, so that what waits on its repository says so while the runner
+    writes the store's row (s2-gate-import-drift R19). Its locks and `top` are in no result."""
+    res = _load(result_path(root, gid)) or {}
+    kept = ("repo", "key", "command") if res.get("id") == gid else ()
+    return {"id": gid, **{k: res[k] for k in kept if k in res}}
+
+
 def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = None,
            strict: bool = False, largest=None) -> dict:
     """{running, queued, done, runner}: the entries running, a list; the rest in order, each
@@ -2994,6 +3502,8 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
     live = r if r and alive(r.get("pid")) else None
     run = [gid for gid, _ in _pairs(r)] if live else []
     es = entries(root, strict)
+    if not strict:                                      # strict counts keep it, as main's rule
+        es = [e for e in es if not is_closed(root, e)]
     names = _result_names(root, strict)
     held = _load(gate_dir(root) / HOLDS) or {}
     byid = {e["id"]: e for e in es}
@@ -3017,7 +3527,7 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
         return seen[r]
     waiting = pick_order([e for e in es if e["id"] not in run], now)     # hw5 F1
     queued, memo, last, cfg, big = [], {}, None, None, {}
-    them = [byid.get(g, {"id": g}) for g in run]
+    them = [byid.get(g) or _ended_entry(root, g) for g in run]
     for i, (e, why) in enumerate(_holds(waiting, them), 1):
         if why is None and running:
             if last is None:
