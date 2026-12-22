@@ -6,6 +6,7 @@ the count's time limit is lowered here."""
 import contextlib
 import hashlib
 import io
+import json
 import os
 import re
 import sqlite3
@@ -323,3 +324,227 @@ def test_no_hook_module_names_the_count():
         p = lib / name
         if p.exists():
             assert "store_drift" not in p.read_text() and "drift_line" not in p.read_text(), name
+
+
+# ---- build 2: --check compares each result with its row ----------------------------------------
+
+CONFLICT = re.compile(r"^gate: (\d+) finished jobs? (?:differs from its row|differ from their rows) "
+                      r"in the store \(state\.db\): (.+); agentik session gate import-results$")
+REFUSED = re.compile(r"^gate: (\d+) finished jobs? cannot be compared with the store "
+                     r"\(state\.db\), and gate import-results mends none of them: (.+)$")
+CHECK = ("gate", "import-results", "--check")
+
+
+def edit(w, gid, **over):
+    """`gid`'s result.json with the keys of `over` set."""
+    gate.result_path(w.root, gid).write_text(json.dumps({**w.result(gid), **over}))
+
+
+def set_row(db, gid, **over):
+    with contextlib.closing(sqlite3.connect(str(db))) as c:
+        for column, value in over.items():
+            c.execute(f"UPDATE gate_jobs SET {column} = ? WHERE job_id = ?", (value, gid))
+        c.commit()
+
+
+def imported(w, n=2):
+    """`n` finished jobs, each with its row; the store and the ids."""
+    db = make_store(w)
+    gids = [serve(w) for _ in range(n)]
+    assert run(*CHECK) == (0, "not imported 0\n", "")
+    return db, gids
+
+
+CONFLICTS = {"repo": ("row", {"repo_path": "/made/up"}, "repo"),
+             "repo_null_in_the_row": ("row", {"repo_path": None}, "repo"),
+             "repo_null_in_the_file": ("file", {"repo": None}, "repo"),
+             "head": ("row", {"head_sha": "c" * 40}, "head"),
+             "head_null_in_the_row": ("row", {"head_sha": None}, "head"),
+             "head_null_in_the_file": ("file", {"head": None}, "head"),
+             "exit": ("row", {"exit_code": 1}, "exit"),
+             "exit_null_in_the_row": ("row", {"exit_code": None}, "exit"),
+             "exit_null_in_the_file": ("file", {"exit": None}, "exit"),
+             "all": ("row", {"repo_path": None, "head_sha": "d", "exit_code": 9},
+                     "repo, head, exit")}
+
+
+@pytest.mark.parametrize("name", list(CONFLICTS))
+def test_a_row_that_differs_is_a_conflict_until_the_import(m_, name):
+    """B1, B2 (a conflict alone) and B4."""
+    side, over, fields = CONFLICTS[name]
+    db, (gid, other) = imported(m_)
+    set_row(db, gid, **over) if side == "row" else edit(m_, gid, **over)
+    rc, out, err = run(*CHECK)
+    assert (rc, err, out.count("\n")) == (1, "", 1), out
+    assert CONFLICT.match(out.rstrip("\n")).groups() == ("1", f"{gid} ({fields})")
+    assert run("gate", "status")[1].count("state.db") == 0       # R6: ids alone
+    assert run("gate", "import-results")[:2] == (0, "imported 2\n")
+    assert run(*CHECK) == (0, "not imported 0\n", "")
+
+
+def test_a_field_the_check_does_not_name_is_no_conflict(m_):
+    db, (gid, other) = imported(m_)
+    set_row(db, gid, label="another", seconds=1.5)
+    assert run(*CHECK) == (0, "not imported 0\n", "")
+    set_row(db, other, label="another", exit_code=1)
+    assert CONFLICT.match(run(*CHECK)[1].rstrip("\n")).groups() == ("1", f"{other} (exit)")
+
+
+def test_conflicts_name_five_jobs_and_then_how_many_more(m_):
+    db, gids = imported(m_, 7)
+    for gid in gids[:5]:
+        set_row(db, gid, exit_code=3)
+    line = CONFLICT.match(run(*CHECK)[1].rstrip("\n"))
+    assert line.groups() == ("5", ", ".join(f"{g} (exit)" for g in sorted(gids[:5])))
+    for gid in gids:
+        set_row(db, gid, exit_code=3)
+    line = CONFLICT.match(run(*CHECK)[1].rstrip("\n"))
+    assert line.groups() == ("7", ", ".join(f"{g} (exit)" for g in sorted(gids)[:5])
+                             + " and 2 more")
+
+
+def test_jobs_with_no_row_and_conflicts_are_two_counts_on_two_lines(m_):
+    """B2: both at once; either alone is in the tests above and in build 1's."""
+    db, gids = imported(m_, 3)
+    with contextlib.closing(sqlite3.connect(str(db))) as c:
+        c.execute("DELETE FROM gate_jobs WHERE job_id IN (?, ?)", gids[:2])
+        c.commit()
+    set_row(db, gids[2], head_sha=None)
+    rc, out, err = run(*CHECK)
+    first, second = out.splitlines()
+    assert (rc, err) == (1, "")
+    assert DRIFT.match(first).group(1) == "2"
+    assert CONFLICT.match(second).groups() == ("1", f"{gids[2]} (head)")
+
+
+# B3: each file has an older row of its id in the store, so the count of ids alone passes it.
+REFUSALS = {"another_id": lambda d: json.dumps({**d, "id": "made-up-id"}),
+            "damaged": lambda d: "{not json",
+            "not_an_object": lambda d: "[1, 2]",
+            "not_text": lambda d: b"\xff\xfe{}",
+            "too_large": lambda d: json.dumps({**d, "x": "y" * state_db.MAX_RESULT_BYTES}),
+            "too_deep": lambda d: json.dumps({**d, "x": 0})[:-2] + "[" * 300 + "]" * 300 + "}",
+            "exit_text": lambda d: json.dumps({**d, "exit": "0"}),
+            "exit_too_large": lambda d: json.dumps({**d, "exit": 2 ** 70}),
+            "no_id": lambda d: json.dumps({k: v for k, v in d.items() if k != "id"}),
+            "a_label_the_store_cannot_bind": lambda d: json.dumps({**d, "label": "\ud800"})}
+
+
+@pytest.mark.parametrize("name", list(REFUSALS))
+def test_a_file_the_import_cannot_take_is_named_and_never_passed(m_, name):
+    db, (gid, other) = imported(m_)
+    text = REFUSALS[name](m_.result(gid))
+    p = gate.result_path(m_.root, gid)
+    p.write_bytes(text if isinstance(text, bytes) else text.encode())
+    for _ in range(2):                               # before the import, and after: it mends none
+        rc, out, err = run(*CHECK)
+        assert (rc, err, out.count("\n")) == (1, "", 1), out
+        n, named = REFUSED.match(out.rstrip("\n")).groups()
+        assert n == "1" and named.startswith(f"{gid} (") and other not in named
+        assert ("made-up-id" in named) == (name == "another_id")
+        assert run("gate", "import-results")[0] == 0
+    with contextlib.closing(sqlite3.connect(str(db))) as c:
+        refused = c.execute("SELECT count(*) FROM import_issues").fetchone()[0]
+    assert (refused == 0) == (name == "another_id")  # the import's own word on the same file
+
+
+def test_a_link_and_no_file_at_a_results_place(m_, tmp_path):
+    """The import follows a link, so the check compares through it; what is no file is named."""
+    db, (gid, other) = imported(m_)
+    p = gate.result_path(m_.root, gid)
+    os.rename(p, tmp_path / "moved.json")
+    p.symlink_to(tmp_path / "moved.json")
+    assert run(*CHECK) == (0, "not imported 0\n", "")
+    set_row(db, gid, exit_code=4)
+    assert CONFLICT.match(run(*CHECK)[1].rstrip("\n")).group(2) == f"{gid} (exit)"
+    os.unlink(p)
+    os.mkfifo(p)
+    rc, out, _ = run(*CHECK)
+    assert rc == 1 and REFUSED.match(out.rstrip("\n")).group(2).startswith(f"{gid} (")
+
+
+def test_a_folders_name_makes_no_second_line(m_):
+    imported(m_)
+    d = gate.gate_dir(m_.root) / "a\nb\x1b[31m"
+    d.mkdir()
+    (d / "result.json").write_text("{not json")
+    rc, out, _ = run(*CHECK)
+    assert rc == 1 and len(out.splitlines()) == 2 and "\x1b" not in out
+    assert DRIFT.match(out.splitlines()[0]) and REFUSED.match(out.splitlines()[1])
+
+
+def test_the_compare_writes_nothing(m_):
+    """B5, with a conflict, a refused file and a job with no row at once."""
+    db, gids = imported(m_, 4)
+    set_row(db, gids[0], exit_code=3)
+    gate.result_path(m_.root, gids[1]).write_text("{not json")
+    with contextlib.closing(sqlite3.connect(str(db), isolation_level=None)) as c:
+        c.execute("DELETE FROM gate_jobs WHERE job_id = ?", (gids[2],))
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    store, folder, names = db.read_bytes(), digest(gate.gate_dir(m_.root)), tree(m_.home)
+    rc, out, err = run(*CHECK)
+    assert (rc, err, len(out.splitlines())) == (1, "", 3)
+    assert db.read_bytes() == store and digest(gate.gate_dir(m_.root)) == folder
+    assert set(tree(m_.home)) - set(names) <= {
+        str(db.relative_to(m_.home)) + side for side in ("-wal", "-shm")}
+
+
+def test_the_check_has_its_own_limit(m_, monkeypatch):
+    """B6: 30 s, lowered here; past it exit 2 with the line. `status` keeps its own."""
+    imported(m_)
+    assert (gate.CHECK_LIMIT, gate.DRIFT_LIMIT) == (30.0, 1.0)
+    real = state_db._read_bounded
+
+    def slow(path, *a):
+        time.sleep(0.3)
+        return real(path, *a)
+    monkeypatch.setattr(state_db, "_read_bounded", slow)
+    monkeypatch.setattr(gate, "DRIFT_LIMIT", 0.25)           # under one read: not the check's
+    assert run(*CHECK) == (0, "not imported 0\n", "")
+    monkeypatch.setattr(gate, "CHECK_LIMIT", 0.1)
+    t0 = time.monotonic()
+    rc, out, err = run(*CHECK)
+    assert time.monotonic() - t0 < 0.29
+    assert (rc, out, err.count("\n")) == (2, "", 1)
+    assert "could not be read" in err and "0.1 s" in err
+
+
+def test_status_and_doctor_read_no_results_contents(m_, monkeypatch):
+    """B6: the count of ids stands where every read of a result.json raises."""
+    db, gids = imported(m_)
+    forget(db)
+
+    def no(*a, **k):
+        raise AssertionError("a result.json was read")
+    for name in ("_read_bounded", "_import_one", "_gate_row"):
+        monkeypatch.setattr(state_db, name, no)
+    monkeypatch.setattr(gate, "CHECK_LIMIT", 0.0)
+    assert DRIFT.match(run("gate", "status")[1].splitlines()[-1]).group(1) == "2"
+    real = io.open
+
+    def opened(file, *a, **k):
+        return no() if str(file).endswith("result.json") else real(file, *a, **k)
+    monkeypatch.setattr("builtins.open", opened)
+    monkeypatch.setattr(io, "open", opened)
+    assert gate.store_drift(m_.root, os.environ) == (2, None)
+    assert "2 finished jobs" in str(doctor._check_gate_store(os.environ))
+    assert run(*CHECK)[0] == 2                               # the check does read them
+
+
+def test_three_thousand_imported_jobs_are_checked_in_time(m_, monkeypatch):
+    """B7: under 10 s; the number is printed for the record."""
+    db, (gid,) = imported(m_, 1)
+    one = m_.result(gid)
+    for i in range(2999):
+        d = gate.gate_dir(m_.root) / f"made-up-{i:04}"
+        d.mkdir()
+        (d / "result.json").write_text(json.dumps({**one, "id": d.name}, indent=1))
+    assert run("gate", "import-results")[:2] == (0, "imported 3000\n")
+    t0 = time.monotonic()
+    got = run(*CHECK)
+    took = time.monotonic() - t0
+    print(f"B7: 3000 jobs in {took:.2f} s")
+    assert got == (0, "not imported 0\n", "")
+    assert took < 10, took
+    set_row(db, "made-up-2998", exit_code=1)                 # each file was read, the last too
+    assert CONFLICT.match(run(*CHECK)[1].rstrip("\n")).groups() == ("1", "made-up-2998 (exit)")
