@@ -265,6 +265,27 @@ class FollowTest(unittest.TestCase):
         got = PROG.follow(self.path, offset, ident)[0]
         self.assertEqual([o["event"] for o in got], ["done"] * 5)
 
+    def test_a_cut_that_keeps_the_first_line_is_told_by_the_size_alone(self):
+        self.write((n, "plan") for n in range(1, 4))
+        _g, offset, ident = PROG.follow(self.path)
+        self.write([(1, "plan"), (2, "done")])       # cut in place, below the offset
+        got, end, again = PROG.follow(self.path, offset, ident)
+        self.assertEqual(again, ident, "the same file and first line: the size alone tells the cut")
+        self.assertLess(end, offset)
+        self.assertEqual([(o["n"], o["event"]) for o in got], [(1, "plan"), (2, "done")])
+
+    def test_a_replaced_file_with_the_same_first_line_is_told_by_the_inode_alone(self):
+        self.write((n, "plan") for n in range(1, 4))
+        _g, offset, ident = PROG.follow(self.path)
+        os.rename(self.path, self.path + ".old")     # kept, so its inode is not given again
+        self.write([(1, "plan")] + [(n, "done") for n in range(2, 6)])
+        got, end, again = PROG.follow(self.path, offset, ident)
+        self.assertEqual((again[0], again[2]), (ident[0], ident[2]))
+        self.assertNotEqual(again[1], ident[1], "the inode alone tells the new file")
+        self.assertGreater(end, offset)
+        self.assertEqual([(o["n"], o["event"]) for o in got],
+                         [(1, "plan")] + [(n, "done") for n in range(2, 6)])
+
 
 if __name__ == "__main__":
     unittest.main()
