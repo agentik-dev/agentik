@@ -2758,6 +2758,8 @@ def cmd_gate(args) -> int:
         if rc == 2:
             _die(text, 2)
         print(text, flush=True)
+        if rc == 0:
+            _store_failed_of(root, text)
         return rc
     if verb == "show":                                    # gs1-gate-env, G4
         doc = gate.show(root, args.id)
@@ -2790,7 +2792,10 @@ def cmd_gate(args) -> int:
                   flush=True)
             return 0
         gate.spawn_serve(root)
-        print("\n".join(gate.chain_status_lines(root, name, time.time())))
+        lines = gate.chain_status_lines(root, name, time.time())
+        print("\n".join(lines), flush=True)
+        for line in lines:
+            _store_failed_of(root, line)
         return 0
     if verb == "status":
         gate.spawn_serve(root)
@@ -2912,10 +2917,10 @@ def cmd_gate(args) -> int:
             print(json.dumps({"busy": False, **result}), flush=True)
         else:
             print(gate.wait_line(result), flush=True)
-            _store_failed(result)
-            if code != 0:
-                for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
-                    print(ln)
+        gate.say_store_failed(result)
+        if code != 0 and not args.json:
+            for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
+                print(ln)
         return 0 if code == 0 else 1
     if within is not None:
         return _gate_within_wait(root, e, within)
@@ -2979,13 +2984,13 @@ def _gate_within(args) -> int | None:
     return int(raw)
 
 
-def _store_failed(result) -> None:
-    """s2-gate-import-drift R2: the one line of a job whose own write to the store failed, on
-    the stderr of its result line; nothing else."""
+def _store_failed_of(root, line: str) -> None:
+    """s2-gate-import-drift R11: `gate.say_store_failed` for the job a printed result line
+    names, `gate <id> <repo>: ...`: a dropped rerun's line is its first's."""
     from . import gate
-    line = gate.store_failed_line(result)
-    if line is not None:
-        print(line, file=sys.stderr, flush=True)
+    words = line.split(" ", 2)
+    if words[0] == "gate" and len(words) == 3 and gate.ID.match(words[1]):
+        gate.say_store_failed(gate._load(gate.result_path(root, words[1])))
 
 
 def _gate_import_check(root, env) -> int:
@@ -3024,7 +3029,7 @@ def _gate_within_wait(root, e: dict, within: int) -> int:
               flush=True)
         return gate.QUEUED
     print(gate.wait_line(result), flush=True)
-    _store_failed(result)
+    gate.say_store_failed(result)
     if gate.strict_code(result) != 0:
         for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
             print(ln)
@@ -3043,6 +3048,7 @@ def _gate_kept(root, repo) -> bool:
         return False
     print(f"kept {gid}", flush=True)
     print(gate.wait_line(result), flush=True)
+    gate.say_store_failed(result)
     return True
 
 
@@ -3247,7 +3253,7 @@ def _gate_land(root, args, env) -> int:
     if rc != 0 or result is None:
         _die(f"gate land: {e['id']} has no result under {gate.gate_dir(root)}", 1)
     print(gate.wait_line(result), file=sys.stderr, flush=True)
-    _store_failed(result)
+    gate.say_store_failed(result)
     code = gate.strict_code(result)
     line = gate.last_line(result.get("log"), e["id"], f"land {name}: ") or ""
     if line.startswith(f"land {name}: ok "):
@@ -3339,7 +3345,7 @@ def _gate_train(root, args, env) -> int:
     if rc != 0 or result is None:
         _die(f"gate train: {e['id']} has no result under {gate.gate_dir(root)}", 1)
     print(gate.wait_line(result), file=sys.stderr, flush=True)
-    _store_failed(result)
+    gate.say_store_failed(result)
     code = gate.strict_code(result)
     lines = train.log_lines(result.get("log"), e["id"], name)
     for line in lines:
@@ -3411,8 +3417,8 @@ def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False) -> 
     if rc == 1:
         _die(f"gate wait: {gid} is still queued or running after {timeout:g} s; "
              "agentik session gate status shows it", 1)
-    print(json.dumps(result, indent=2) if as_json else gate.wait_line(result))
-    _store_failed(result)
+    print(json.dumps(result, indent=2) if as_json else gate.wait_line(result), flush=True)
+    gate.say_store_failed(result)
     # Packet FW2 R1: wait's own 2 and 1 print nothing on stdout, so a line there marks the
     # code as the job's.
     return gate.strict_code(result) if strict else 0

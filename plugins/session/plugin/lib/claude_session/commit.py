@@ -459,6 +459,7 @@ def _gate_check(top: str, argv: list, env, caller, wall, named: bool = False) ->
     if rc != 0 or result is None:
         return 1
     print(gate.wait_line(result), file=sys.stderr, flush=True)
+    gate.say_store_failed(result)
     return gate.strict_code(result)
 
 
@@ -523,6 +524,7 @@ def _queued(cwd: str, paths: list, check: str, msg: str, env, caller, wall, name
             print(f"commit {name}: red gate exit 1", flush=True)
             return 1
         print(gate.wait_line(result), file=sys.stderr, flush=True)
+        gate.say_store_failed(result)
         code, gid = gate.strict_code(result), str(result.get("id"))
         line = gate.last_line(result.get("log"), gid, f"commit {name}: ") or ""
         if code != BUSY or not line.startswith(f"commit {name}: red busy "):
