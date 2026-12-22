@@ -1802,11 +1802,11 @@ def _in_window(closed_at: Optional[str], done_date: Optional[str], now_ts: float
 def _closure_tombstones(conn: sqlite3.Connection, now_ts: float,
                         product_id: str) -> List[Dict[str, Any]]:
     cur = conn.execute(
-        "SELECT id, records_repo, key, status, closed_at, done_date "
+        "SELECT id, records_repo, key, status, closed_at, done_date, where_ref "
         "FROM work_items WHERE product_id = ? AND status != 'open' ORDER BY id", (product_id,)
     )
     tombstones: List[Dict[str, Any]] = []
-    for wid, repo, key, status, closed_at, done_date in cur.fetchall():
+    for wid, repo, key, status, closed_at, done_date, where_ref in cur.fetchall():
         if _in_window(closed_at, done_date, now_ts):
             tombstones.append({
                 "id": wid,
@@ -1815,6 +1815,7 @@ def _closure_tombstones(conn: sqlite3.Connection, now_ts: float,
                 "status": status,
                 "closed_at": closed_at,
                 "done_date": done_date,
+                **state_db.retired_mark(key, status, where_ref),
             })
     return tombstones
 
@@ -1825,24 +1826,26 @@ def _with_carried(conn: sqlite3.Connection, own: List[Dict[str, Any]],
     """`own`, the store's tombstones, with each of `standing` (the file's that is replaced)
     whose closure the store does not tell: its item is not in the store, or is closed there
     with no tombstone in `own`. One the store holds open is open. A carried closure ages as the
-    store's do, and has its item's id and status where the store has the item, the standing
-    file's stamps alone (R7: the file never says other than the store); else it keeps its own, or
-    takes the lowest free one where a row of the product has that: a parked finding can name
-    any of the product's items."""
-    held = {(repo, key): (wid, status) for wid, repo, key, status in
-            conn.execute("SELECT id, records_repo, key, status FROM work_items "
+    store's do, and has its item's id, status and mark of a retirement (`state_db.retired_mark`)
+    where the store has the item, the standing file's stamps alone (R7: the file never says other
+    than the store); else it keeps its own, or takes the lowest free one where a row of the
+    product has that: a parked finding can name any of the product's items."""
+    held = {(repo, key): (wid, status, where_ref) for wid, repo, key, status, where_ref in
+            conn.execute("SELECT id, records_repo, key, status, where_ref FROM work_items "
                          "WHERE product_id = ?", (product_id,))}
     told = {(t["records_repo"], t["key"]) for t in own}
-    used = {wid for wid, _status in held.values()}
+    used = {wid for wid, _status, _where in held.values()}
     carried, moved = [], []
     for row in standing:
         name = (row["records_repo"], row["key"])
-        wid, status = held.get(name, (None, None))
+        wid, status, where_ref = held.get(name, (None, None, None))
         if name in told or status == "open" or not _in_window(
                 row["closed_at"], row["done_date"], now_ts):
             continue
         if wid is not None:
-            carried.append(dict(row, id=wid, status=status))
+            row = {c: v for c, v in row.items() if c != "where_ref"}
+            carried.append(dict(row, id=wid, status=status,
+                                **state_db.retired_mark(row["key"], status, where_ref)))
         elif row["id"] in used:
             moved.append(row)
         else:
