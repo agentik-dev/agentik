@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -47,6 +48,20 @@ type world struct {
 	ledger     *effects.FakeLedger
 }
 
+// quietGit writes in the config in the git folder dir that git starts no
+// housekeeping there: internal/night's quietGit says what a detached one removes.
+func quietGit(t *testing.T, dir string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(dir, "config"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newWorld(t *testing.T) *world {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -68,6 +83,8 @@ func newWorld(t *testing.T) *world {
 	remote := filepath.Join(dir, "remote.git")
 	gitIn(t, dir, "init", "-q", "--bare", "-b", "main", remote)
 	gitIn(t, dir, "init", "-q", "-b", "main", w.root)
+	quietGit(t, remote) // what it receives starts it too
+	quietGit(t, filepath.Join(w.root, ".git"))
 	write(t, w.root, "a.txt", "a\n")
 	gitIn(t, w.root, "add", ".")
 	gitIn(t, w.root, "commit", "-qm", "one")
@@ -79,6 +96,18 @@ func newWorld(t *testing.T) *world {
 	w.ledger = &effects.FakeLedger{Clock: clock, Night: "2026-09-22-1"}
 	w.fx = effects.Effects{Git: effects.OSGit{}, Shell: effects.OSShell{}, Clock: clock, FS: effects.OSFS{}, Ledger: w.ledger}
 	return w
+}
+
+// TestNewWorldStartsNoMaintenance: a commit in newWorld's repo leaves no
+// maintenance running beside the test.
+func TestNewWorldStartsNoMaintenance(t *testing.T) {
+	w := newWorld(t)
+	write(t, w.root, "b.txt", "b\n")
+	gitIn(t, w.root, "add", "b.txt")
+	t.Setenv("GIT_TRACE", "1")
+	if out := gitIn(t, w.root, "commit", "-qm", "b"); !strings.Contains(out, "git commit") || strings.Contains(out, "maintenance") {
+		t.Fatalf("the commit's trace, want one with no maintenance:\n%s", out)
+	}
 }
 
 // stage stages a1 off main through night.Stage and commits touch in it.

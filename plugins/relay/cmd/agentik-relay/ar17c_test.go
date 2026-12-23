@@ -63,7 +63,8 @@ func newSignalWorld(t *testing.T, branch bool) signalWorld {
 			t.Fatal(err)
 		}
 	}
-	gits := [][]string{{"init", "-q", "-b", "main"}, {"add", "."}, {"commit", "-qm", "fixture"}}
+	gits := [][]string{{"init", "-q", "-b", "main"}, {"config", "maintenance.auto", "false"}, {"config", "gc.auto", "0"},
+		{"add", "."}, {"commit", "-qm", "fixture"}}
 	if branch {
 		gits = append(gits, []string{"branch", "r"})
 	}
