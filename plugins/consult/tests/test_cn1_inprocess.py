@@ -1,4 +1,4 @@
-"""Row cn1-consult-inprocess-m2, R1 to R8: each test names its ruling by the word its `-k`
+"""Row cn1-consult-inprocess-m2, R1 to R9: each test names its ruling by the word its `-k`
 selects (inprocess_guard, inprocess_verdict, inprocess_raises, inprocess_prints, inprocess_loads,
 inprocess_returns, spec_kind).
 
@@ -16,12 +16,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
 from tests.test_c1_check import ADDRESS, CLEAN, HANDOFF, LIB, Base, rows_of
 from tests.test_c3_review import ReviewBase, answer, fenced
 from consult import check, discover, review, table  # noqa: E402
+from agentik_term import term  # noqa: E402
 
 CHECKERS = os.path.join(LIB, "consult", "checkers")
 FIVE = ("recordlint", "doclint", "description-bytes", "readme-top", "hygiene")
@@ -225,6 +227,74 @@ class Prints(Base):
         self.assertNotIn("LOAD-NOISE", json.dumps(got))
         self.assertEqual([r["status"] for r in rows_of(got, "recordlint")], ["ok"])
         self.assertEqual(code, 0, got["checks"])
+
+
+class LoadPrints(Base):
+    """R7, R9: a line printed at load by a checker called through its `main` is in no byte of
+    the report, whose rows are those the same checker gives with no such line."""
+
+    NOISE = {None: "", "stdout": "\nprint('LOAD-NOISE')\n",
+             "stderr": "\nimport sys as _sys\n_sys.stderr.write('LOAD-NOISE\\n')\n"}
+    # a main that prints nothing and exits outside the table: its row shows the first line held
+    # on either stream, where description-bytes' own passing row shows stdout's last line alone
+    MUTE = "\nmain = lambda argv: 7\n"
+
+    def reports(self, tops, checker_id, stream, more):
+        """(exit, the `--json` report) and (exit, the text) of a check of `tops`, each with the
+        checkers loaded afresh from a copy where this one prints a line on `stream` at load."""
+        from consult import inprocess
+        where = os.path.join(tempfile.mkdtemp(dir=self.tmp), "checkers")
+        shutil.copytree(CHECKERS, where)
+        with open(os.path.join(where, SCRIPT[checker_id]), "a", encoding="utf-8") as fh:
+            fh.write(more + self.NOISE[stream])
+        got = []
+        for as_json in (True, False):
+            out, err = io.StringIO(), io.StringIO()
+            t = term.Term(out=out, err=err, env=self.env)
+            with mock.patch.dict(inprocess.LOADED, clear=True), \
+                    mock.patch.object(inprocess, "CHECKERS", where), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = check.run_check(t, tops, as_json, self.env, {})
+                t.flush()
+            self.assertEqual(err.getvalue(), "")
+            got.append((code, out.getvalue()))
+        return got
+
+    def quiet(self, tops, checker_id, stream):
+        """The reports with the line are those without it; the rows of each repo, by its top."""
+        for more, status in (("", "ok"), (self.MUTE, "unknown")):
+            with self.subTest(checker=checker_id, stream=stream, main=more or "its own"):
+                want = self.reports(tops, checker_id, None, more)
+                got = self.reports(tops, checker_id, stream, more)
+                rows = rows_of(json.loads(want[0][1]), checker_id)
+                self.assertEqual([r["status"] for r in rows], [status] * len(tops), rows)
+                for (code, text), (want_code, want_text) in zip(got, want):
+                    self.assertNotIn("LOAD-NOISE", text)
+                    self.assertEqual(text, want_text)
+                    self.assertEqual(code, want_code)
+                rows = rows_of(json.loads(got[0][1]), checker_id)
+                self.assertEqual([r["repo"] for r in rows], tops)
+                told = [[r[k] for k in ("name", "status", "detail", "remedy", "line")]
+                        for r in rows]
+                self.assertEqual(told, told[:1] * len(tops))
+
+    def test_inprocess_loads_a_stdout_line_of_hygiene_is_in_no_report(self):
+        self.quiet([self.repo()], "hygiene", "stdout")
+
+    def test_inprocess_loads_a_stderr_line_of_hygiene_is_in_no_report(self):
+        self.quiet([self.repo()], "hygiene", "stderr")
+
+    def test_inprocess_loads_a_stdout_line_of_description_bytes_is_in_no_report(self):
+        self.quiet([self.repo()], "description-bytes", "stdout")
+
+    def test_inprocess_loads_a_stderr_line_of_description_bytes_is_in_no_report(self):
+        self.quiet([self.repo()], "description-bytes", "stderr")
+
+    def test_inprocess_loads_two_repositories_in_one_run_get_equal_rows(self):
+        tops = [self.repo("one"), self.repo("two")]
+        for checker_id in ("hygiene", "description-bytes"):
+            for stream in ("stdout", "stderr"):
+                self.quiet(tops, checker_id, stream)
 
 
 class Returns(Base):
