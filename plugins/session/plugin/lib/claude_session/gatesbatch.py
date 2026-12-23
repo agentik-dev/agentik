@@ -62,7 +62,7 @@ NEW_MODE = 0o644
 WIDTH = 100                               # columns where no window says otherwise
 SAY = "agentik-session: gates batch: "
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-HELD = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+HELD = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 
 class Refused(Exception):
@@ -592,11 +592,16 @@ def place(top_fd: int, staged: str, fd: int, name: str, new: bool) -> None:
 
 
 @contextlib.contextmanager
-def signals_held():
+def signals_held(*streams):
+    """Holds the signals that would end the write. What was written to `streams` is passed on
+    before they are released, since a held one then ends the process with no flush."""
     before = signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
     try:
         yield
     finally:
+        for s in streams:
+            with contextlib.suppress(OSError):         # a reader that left; the text stays unsent
+                s.flush()
         signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
@@ -947,6 +952,10 @@ def gates_batch(manifest: str, expect, env, cwd: str, out, err, ancestors=None, 
     if not gatesconfirm.confirm(m, [], None, env, err, SAY, ancestors, tty, host,
                                 f"{SAY}{count} to write in {shown_name(batch.top)}\n", show, count):
         return 1
+    now = head_of(batch.top)
+    if now[0] != head[0]:
+        return refuse((f"the branch was {shown(head[0])} and is now {shown(now[0])}",
+                       "preview again"))
     try:
         if prepare(m, env).hash != batch.hash:
             raise Refused("a file, a draft or the manifest changed while the code was asked",
@@ -954,7 +963,7 @@ def gates_batch(manifest: str, expect, env, cwd: str, out, err, ancestors=None, 
     except Refused as e:
         return refuse(e.why)
     writer = Writer(batch)
-    with signals_held():
+    with signals_held(out, err):
         try:
             why = writer.run()
             if why is not None:
@@ -964,7 +973,7 @@ def gates_batch(manifest: str, expect, env, cwd: str, out, err, ancestors=None, 
         finally:
             writer.close()
         try:
-            record = write_record(batch, head, seen.get("device"), env)
+            record = write_record(batch, now, seen.get("device"), env)
         except OSError as e:
             record = None
             err.write(f"{SAY}warning: the files are written, but no record of the approval "
