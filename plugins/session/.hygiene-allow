@@ -113,6 +113,7 @@ tests/test_n239_option_make.py: renamed
 # g2b: the edit gates name the ledger tool that writes a gated file (its render verb, its skill).
 design/packets/g2b-edit-gates.md: sibling
 plugin/lib/claude_session/instructionguard.py: sibling
+plugin/lib/claude_session/gatelists.py: sibling
 tests/test_g2b_gates.py: sibling
 # h4: the packet lists the repo's one tracked `.claude` file, the README renderer's config, by its path.
 design/packets/h4-hardening.md: sibling
