@@ -16,6 +16,10 @@
 #   K1: a root, a cwd, or a Grep's or Glob's resolved path that J1 would refuse.
 #   K2: a home's secret folder where it really lies, through links, and a search that holds it.
 #   M1: a written path with whitespace at an end of any part between its slashes.
+#   U6: the config and credentials of the git folder that the workspace's .git names, as a
+#       worktree file or as a link, under any spelling the file system opens them by; a
+#       search that starts at that folder; and every read where that .git cannot be read.
+#       A Grep from above that folder passes and leaves the two files out.
 input=$(cat)
 case $input in
 *'"agent_type"'*'agents:local-'*) ;;
@@ -24,7 +28,7 @@ esac
 py=/usr/bin/python3
 [ -x "$py" ] || py=python3
 out=$(printf '%s' "$input" | "$py" -I -c '
-import fnmatch, json, os, re, sys, unicodedata
+import fnmatch, json, os, re, stat, sys, unicodedata
 
 # The deny-list, its one place. FOLDERS holds each folder of apilane/wall.py SECRET_ROOTS
 # (tests/test-descriptions.py reads that constant, so the two cannot drift).
@@ -271,31 +275,104 @@ def way_in(folder):
          "folder that does not hold it, and %s." % (tool, said, folder, MAY % root))
 
 
-def git_files(top):
-    # Where the workspace .git is a worktree file: the config and credentials of the folder
-    # it names and of that folder commondir, which the name rules do not reach (U6).
+def git_text(path, lead):
+    # The folder a file of git names after the word lead, as git reads it (one blank after
+    # the word, the line end dropped) and with the blanks at its ends dropped too: nothing
+    # where there is no such file or it does not start with lead; an OSError where it is
+    # there and cannot be read, is no regular file, or is longer than any path.
     try:
-        with open(os.path.join(top, ".git")) as f:
-            line = f.read(4096).strip()
-    except (OSError, UnicodeError):
-        return []
-    if not line.startswith("gitdir:"):
-        return []
-    dirs = [os.path.realpath(os.path.join(top, line[7:].strip()))]
-    try:
-        with open(os.path.join(dirs[0], "commondir")) as f:
-            dirs.append(os.path.realpath(os.path.join(dirs[0], f.read(4096).strip())))
-    except (OSError, UnicodeError):
-        pass
-    return [os.path.join(d, n) for d in dirs for n in ("config", "credentials")]
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError
+    with open(path, "rb") as f:
+        text = os.fsdecode(f.read(65537))
+    if not text.startswith(lead):
+        return set()
+    if len(text) > 65536:
+        raise OSError
+    rest = text[len(lead):]
+    return {rest.strip(), rest[1 if lead else 0:].rstrip("\r\n")} - {""}
 
 
-for g in git_files(top):
-    if full == g:
-        deny("This %s of %s names the git config or credentials of this worktree, and %s." % (
-            tool, said, MAY % root))
-    if tool != "Read" and g.startswith(full.rstrip(os.sep) + os.sep):
-        way_in(os.path.relpath(os.path.dirname(g), top))
+def git_dirs(top):
+    # The folders whose config and credentials the name rules do not reach (U6): the one the
+    # workspace .git names where it is a worktree file, or a link to a folder, and the one
+    # that folder names in its commondir. Where a file that would name one cannot be read,
+    # the folder is not known, so the call is refused.
+    dot = os.path.join(top, ".git")
+    try:
+        if os.path.isdir(dot):
+            dirs = set() if os.path.realpath(dot) == dot else {os.path.realpath(dot)}
+        else:
+            dirs = {os.path.realpath(os.path.join(top, d)) for d in git_text(dot, "gitdir:")}
+        for d in sorted(dirs):
+            dirs |= {os.path.realpath(os.path.join(d, c))
+                     for c in git_text(os.path.join(d, "commondir"), "")}
+    except (OSError, ValueError):
+        unread("the .git of the workspace, which names its git folder", root)
+    return sorted(dirs)
+
+
+def same(a, b):
+    # One file: by the text, by the folded text, or by its identity, since a file system
+    # that folds names opens one under another and realpath keeps the case as written.
+    if a == b or norm(a) == norm(b):
+        return True
+    try:
+        return os.path.samestat(os.stat(a), os.stat(b))
+    except OSError:
+        return False
+
+
+def below(path, folder):
+    # The parts of path beneath folder, matched on the way up as same matches; else None.
+    parts, here = [], path
+    while True:
+        up = os.path.dirname(here)
+        if up == here:
+            return None
+        parts.insert(0, os.path.basename(here))
+        if same(up, folder):
+            return parts
+        here = up
+
+
+def leave_out(folder, parts):
+    # The exclusion for the file parts beneath the searched folder: each part as its folder
+    # lists it, a letter as its two cases, and a run of anything but a letter, a digit, a dot,
+    # a dash or an underscore as *, since the tool splits a glob at a blank and at a comma and
+    # reads a bracket and a brace; the wider match leaves out more, never less. None where a
+    # part is listed under more than one name.
+    out, here = [], folder
+    for p in parts:
+        ls = listed(here, p) or [p]
+        if len(ls) != 1:
+            return None
+        out.append(re.sub(r"\*+", "*", "".join(
+            both(c) if c.isascii() and (c.isalnum() or c in "._-") else "*" for c in ls[0])))
+        here = os.path.join(here, ls[0])
+    return "!**/" + "/".join(out)
+
+
+more = []
+for d in git_dirs(top):
+    for g in (os.path.join(d, "config"), os.path.join(d, "credentials")):
+        if same(full, g):
+            deny("This %s of %s names the git config or credentials of this worktree, and "
+                 "%s." % (tool, said, MAY % root))
+        # A search from the git folder itself stays refused, as a Grep from .git is (J4). One
+        # from above it passes: a Glob lists names, and a Grep leaves the two files out and
+        # searches the rest (review 10 F2).
+        parts = below(g, full) if tool != "Read" else None
+        if not parts or (tool == "Glob" and len(parts) > 1):
+            continue
+        token = leave_out(full, parts) if len(parts) > 1 else None
+        if not token:
+            way_in(os.path.relpath(d, top))
+        if token not in more:
+            more.append(token)
 
 
 if tool != "Read":
@@ -326,7 +403,8 @@ if tool == "Grep":
     # A token holds no brace: in a brace a part with a slash anchors every part to the
     # search root (measured, build 6). The tool matches a glob case-sensitive and the hook
     # cannot pass it a case-blind flag, so each letter is a class of its two cases (R29, B3).
-    excl = " ".join("!**/" + both(n) for n in NAMES + FOLDERS)
+    excl = ["!**/" + both(n) for n in NAMES + FOLDERS]
+    excl = " ".join(excl + [t for t in more if t not in excl])
     glob = (own + " " + excl) if isinstance(own, str) and own.strip() else excl
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "allow",
