@@ -147,6 +147,56 @@ class RangeTest(RootHygieneBase):
         self.assertIn("%s  plugins/one/more.txt  person  1" % sha[:12], out.stdout)
         self.assertEqual(self.run_hygiene("--require-private").returncode, 0)
 
+    def conflict(self, resolved, **author):
+        """Under the real root's identity row, an own merge whose two sides wrote one line of
+        main.md apart, resolved by hand to the files `resolved`; every commit is the forge's
+        no-reply identity's, the merge's author `author` where given."""
+        me = dict(ENV, GIT_AUTHOR_EMAIL=NOREPLY, GIT_COMMITTER_EMAIL=NOREPLY)
+
+        def run(env, *args, code=0):
+            out = subprocess.run(["git", *args], cwd=str(self.mono), env=env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+
+        def write(files, message, env=me):
+            for name, text in files.items():
+                (self.mono / name).write_text(text)
+                run(env, "add", "--", name)
+            run(env, "commit", "-q", "-m", message)
+        row = "(commit identity)/*@" + NOREPLY.partition("@")[2] + ": identity\n"
+        write({".hygiene-allow": row, "main.md": "one\n"}, "the root's identity row")
+        run(me, "checkout", "-q", "-b", "side")
+        write({"main.md": "one of side\n"}, "side work")
+        run(me, "checkout", "-q", "main")
+        write({"main.md": "one of main\n"}, "main work")
+        run(me, "merge", "-q", "--no-ff", "side", code=1)
+        write(resolved, "merge side", dict(me, **author))
+        self.assertEqual(len(git(self.mono, "rev-list", "--parents", "-n", "1", "HEAD").split()), 3)
+        return self.head()
+
+    def test_a_conflict_resolved_by_hand_with_clean_content_is_clean(self):
+        """The scratch commit a merge's own content is scanned in has an identity no allow row
+        names: its row is none of the merge's."""
+        self.conflict({"main.md": "one of both\n"})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), ["commits: 4 scanned, 0 with a hit"])
+
+    def test_a_resolved_merges_own_author_no_allow_row_names_is_red(self):
+        sha = self.conflict({"main.md": "one of both\n"},
+                            GIT_AUTHOR_NAME="Jqz", GIT_AUTHOR_EMAIL="jqz" + "@made-up-family.net")
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%s  (commit identity)  identity  1" % sha[:12], out.stdout.splitlines())
+        self.assertEqual(self.last(out), "commits: 4 scanned, 1 with a hit: %s" % sha[:12])
+
+    def test_a_merges_file_named_as_the_identity_row_is_still_read(self):
+        """A root file whose name is the identity row's path hides no term in a merge."""
+        sha = self.conflict({"main.md": "one of both\n", "(commit identity)": "ask %s\n" % TERM})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%s  (commit identity)  person  1" % sha[:12], out.stdout.splitlines())
+
     def test_a_merge_that_brings_its_parents_lines_alone_is_clean(self):
         git(self.mono, "checkout", "-q", "-b", "side")
         side = commit(self.mono, {"side.md": "ask %s\n" % TERM}, "a side hit")
