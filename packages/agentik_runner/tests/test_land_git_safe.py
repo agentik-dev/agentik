@@ -98,6 +98,7 @@ class PoisonedRepo:
             "GIT_COMMITTER_EMAIL": "runner-test",
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHONPATH": ROOT,
+            "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": self.top,
         }
         self.repo = os.path.join(self.top, "repo")
@@ -181,6 +182,9 @@ class LandGitSafeTest(unittest.TestCase):
         # Add a nested directory lookup path (a sibling worktree) so worktrees() and nested() run.
         fx.add_car("side", {"b.txt": "side\n"})
         job_env = fx.poison_config_and_job_env()
+        # The landing's Python imports the runner from this checkout, and leaves no bytecode in it.
+        subprocess.run([sys.executable, "-c", "import sys; assert sys.dont_write_bytecode"],
+                       env=job_env, check=True)
 
         p = subprocess.run(
             [sys.executable, "-c", DRIVE_LAND, fx.repo, "feat", sha, msg],
