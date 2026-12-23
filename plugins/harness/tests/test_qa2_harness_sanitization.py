@@ -9,6 +9,7 @@ holds no `agy` or `auggie`; `subprocess.run` is faked for the workflow script.
 """
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -596,6 +597,91 @@ class SyncStatusLineTest(unittest.TestCase):
                 self.assertEqual((got, line), ("preserved_custom", {"type": "command", "command": cmd}))
                 got, line = self.sync({"type": "command", "command": cmd}, force=True)
                 self.assertEqual((got, line["command"]), ("wrote", self.want))
+
+    def assert_kept_without_force(self, cmd):
+        """`cmd` is the user's: every byte of the file stays, and `--force` alone replaces it."""
+        value = {"type": "command", "command": cmd, "padding": 1}
+        got, line = self.sync(value)
+        self.assertEqual((got, line), ("preserved_custom", value))
+        with open(self.path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), json.dumps({"statusLine": value}))
+        got, line = self.sync(value, force=True)
+        self.assertEqual((got, line["command"]), ("wrote", self.want))
+
+    def test_r21_a_joined_redirection_or_assignment_is_the_users(self):
+        session = "claude-" + "session"
+        for cmd in ("/opt/mine>/tmp/agentik-harness statusline",
+                    "/opt/mine</dev/null>/tmp/agentik-harness statusline",
+                    "/opt/mine>/tmp/agentik harness statusline",
+                    "/opt/mine>/tmp/" + session + " statusline",
+                    "/opt/mine>/tmp/python3 -m claude_session.statusline",
+                    ">/tmp/agentik-harness statusline",
+                    "X=/agentik-harness statusline",
+                    "X=/agentik harness statusline",
+                    "X=/python3 -m claude_session.statusline",
+                    "X=/bash ${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh",
+                    "/opt/mine>/tmp/bash ${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh",
+                    "agentik-harness statusline --host claude>/tmp/x",
+                    "agentik-harness statusline --host claude>>/tmp/x",
+                    "agentik-harness statusline --host claude&>/tmp/x",
+                    "agentik-harness statusline --host claude>&/tmp/x",
+                    "agentik-harness statusline --host >/tmp/x",
+                    "agentik harness statusline --host claude>/tmp/x",
+                    "python3 -m claude_session.statusline --host claude>/tmp/x"):
+            with self.subTest(cmd=cmd):
+                self.assert_kept_without_force(cmd)
+
+    def test_r21_a_substitution_of_another_shell_is_the_users(self):
+        for launcher in ("agentik-harness statusline", "agentik harness statusline",
+                         "python3 -m claude_session.statusline"):
+            for host in ('"${ mine; }"', '"${| mine; }"', "=(prog)"):
+                with self.subTest(launcher=launcher, host=host):
+                    self.assert_kept_without_force("%s --host %s" % (launcher, host))
+
+    def test_r21_a_word_with_a_character_outside_the_set_is_the_users(self):
+        for char in "<>=(){}$*?[]!#;&|`\\'\"\t\n%^":
+            for cmd in ("agentik-harness statusline --host " + shlex.quote("claude%sx" % char),
+                        shlex.quote("/opt/a%sb/agentik-harness" % char) + " statusline",
+                        shlex.quote("/opt/a%sb/agentik" % char) + " harness statusline",
+                        shlex.quote("/opt/a%sb/python3" % char) + " -m claude_session.statusline"):
+                with self.subTest(char=char, cmd=cmd):
+                    self.assert_kept_without_force(cmd)
+
+    def test_r21_a_word_of_the_set_alone_is_agentiks(self):
+        for cmd in ("'/opt/My Tools_1.2/a-b+c:d@e,f~g/agentik-harness' statusline --host 'my host'",
+                    "/home/ren\u00e9/.local/bin/agentik-harness statusline --host claude"):
+            with self.subTest(cmd=cmd):
+                got, line = self.sync({"type": "command", "command": cmd})
+                self.assertEqual((got, line["command"]), ("wrote", self.want))
+
+    def test_r21_every_line_sync_writes_reads_as_agentiks(self):
+        """Whatever `sync` writes as a `statusLine`, for each host, a later `sync` upgrades (a home
+        that moved stands for the change). `codex` writes from the owner's terminal alone, and its
+        preview names no `statusLine`."""
+        written = []
+        for host in ("claude", "agy", "auggie", "all"):
+            home = os.path.join(self.tmp, host)
+            env = {"HOME": home, "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": os.path.join(home, "state")}
+            os.makedirs(os.path.join(home, ".claude"))
+            sync.sync_targets(host=host, repos=[home], env=env)
+            for folder, _, names in os.walk(home):
+                for name in names:
+                    path = os.path.join(folder, name)
+                    with open(path, encoding="utf-8") as fh:
+                        text = fh.read()
+                    if "statusLine" in text:
+                        self.assertTrue(name.endswith(".json"), path)
+                        written.append((host, path, json.loads(text)["statusLine"]))
+        self.assertEqual([host for host, _, _ in written], ["claude", "all"])
+        for host, path, line in written:
+            with self.subTest(host=host, line=line):
+                got = sync._sync_claude_statusline(path, env=self.env)
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual((got, json.load(fh)["statusLine"]), ("wrote", dict(line, command=self.want)))
+                self.assertEqual(sync._sync_claude_statusline(path, env=self.env), "fresh")
+        env = {"HOME": self.tmp, "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": os.path.join(self.tmp, "state")}
+        res = sync.sync_targets(host="codex", repos=[self.tmp], env=env, dry_run=True)
+        self.assertNotIn("statusLine", json.dumps(res))
 
     def test_r13_null_is_not_an_object(self):
         got, line = self.sync(None)
