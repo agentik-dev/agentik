@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest import mock
 
+from tests._timing import scaled
 from tests.test_c1_check import Base, CLEAN, write
 from consult import discover, review, table  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
 
@@ -244,7 +245,7 @@ class TheBoundedLookupOfALedger(Cases, Base):
         self.assertGreater(os.path.getsize(os.path.join(top, MARKET)), 1048576)
         began = time.monotonic()
         self.assertEqual(discover.top_of(os.path.join(top, "plugins/a"), self.env), top)
-        self.assertLess(time.monotonic() - began, 2.5)
+        self.assertLess(time.monotonic() - began, scaled(2.5))
         self.answer(top, "plugins/a", "")
 
     def test_case_16_plugins_not_a_list_and_entries_not_objects(self):
@@ -301,11 +302,11 @@ class TheBoundedLookupOfALedger(Cases, Base):
         with mock.patch("builtins.open", spy_open), mock.patch("os.open", spy_os_open):
             asking = threading.Thread(target=ask, daemon=True)
             asking.start()
-            asking.join(2.5)
+            asking.join(scaled(2.5))
         if asking.is_alive():
             # a reader blocked on the pipe: a writer that opens and closes it lets it go
             os.close(real_os_open(pipe, os.O_WRONLY | os.O_NONBLOCK))
-            asking.join(5)
+            asking.join(scaled(5))
             self.fail("top_of blocked on a marketplace file that is a named pipe")
         self.assertEqual(got, [top])
         self.assertNotIn(pipe, [os.fsdecode(p) if isinstance(p, bytes) else p for p in opened])
