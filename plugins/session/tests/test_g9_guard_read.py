@@ -767,6 +767,7 @@ def test_lp2_a_pipe_as_a_record_never_holds_the_answer(box, warm, name):
             env={**box.env, **warm, "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugin")},
             capture_output=True, timeout=scaled(4)).stdout)
     assert said[0] and said[1] == said[0]
+    assert "reached its deadline" not in said[0]        # two calls cut there would match too
     assert ('"deny"' in said[1]) is (name not in ("meter.json", "resolved.json"))
 
 

@@ -690,15 +690,16 @@ NOT_REGULAR = ("a directory", "a FIFO", "a dangling link", "a link to 2 MiB")
 @pytest.mark.parametrize("shape", [*NOT_REGULAR, "2 MiB", "garbage", "paths 5", "a string"])
 def test_h3_a_bad_waiting_entry_never_blocks_the_next_change(gb, shape):
     """Acceptance 3: the next change is said at its own Post within half a second of
-    processor time (a wait is `_bounded`'s to fail). A regular
+    processor time, and any wait is inside the hook's own 4.5 s deadline. A regular
     file of the check's own naming that is bad is one guard error and gone; an entry that is
     no regular file is left as it is and logged never (brief 4 J2). A later Post logs no more."""
     at = _plant(gb, shape)
     try:
         p = _changed(gb, "toolu_h3")
         cpu = time.process_time()
-        out, _ = _bounded(lambda: hooks.post_tool_use(p, gb.env))
+        out, wall = _bounded(lambda: hooks.post_tool_use(p, gb.env))
         took = time.process_time() - cpu
+        assert wall < min(scaled(scaled(0.5)), 4.5)
         assert _said(out)[1] == OWNER.format(_drawn(gb.repo / "CLAUDE.md")) and took < 0.5
         rows = _log(gb)
         bad = shape not in NOT_REGULAR
