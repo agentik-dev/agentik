@@ -6,9 +6,16 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BOUNDED="${BOUNDED:-$(cd "$HERE/.." && pwd)/scripts/bounded}"
+# Every bound on elapsed time and every wait's ceiling below is a number times this, tests/_timing.py's
+# factor, a whole number here: 1 runs the suite under the numbers it is written with.
+F="${AGENTIK_TEST_TIME_FACTOR:-3}"
 pass=0; fail=0
 check() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected $2, got $3)"; fi; }
 
+# running CMDLINE: how many processes have CMDLINE as their whole command line.
+running() { pgrep -fx "$1" | wc -l | tr -d ' '; }
+# gone CMDLINE: waits up to 3 s, times F, for every process matching CMDLINE to exit.
+gone() { i=0; while [ "$i" -lt $((30 * F)) ] && [ "$(running "$1")" != 0 ]; do sleep 0.1; i=$((i + 1)); done; }
 last() { tail -1 "$1" 2>/dev/null; }
 
 # Survivor markers carry this run's pid and are matched whole (pgrep -fx), so a sibling worktree
@@ -26,7 +33,7 @@ t0=$(date +%s)
 BOUNDED_GRACE=1 env -u BOUNDED_DEPTH python3 "$BOUNDED" --wall 1 -- sh -c 'echo $$ > "$1"; exec sleep 30' sh "$work/pid" 2>"$work/wall.err"
 rc=$?; elapsed=$(( $(date +%s) - t0 ))
 check "the wall exits 124" 124 "$rc"
-check "...in under 5 s" yes "$([ "$elapsed" -lt 5 ] && echo yes || echo "no ($elapsed s)")"
+check "...in under $((5 * F)) s" yes "$([ "$elapsed" -lt $((5 * F)) ] && echo yes || echo "no ($elapsed s)")"
 check "...with no survivor" dead "$(kill -0 "$(cat "$work/pid")" 2>/dev/null && echo alive || echo dead)"
 check "...and its last stderr line is the wall stop (ADV10-4)" "bounded: stop: wall" "$(last "$work/wall.err")"
 
@@ -52,12 +59,17 @@ check "a load refusal exits 2" 2 "$?"
 check "...its last stderr line is the load stop" "bounded: stop: load" "$(last "$work/load.err")"
 check "...and the command does not run" absent "$([ -e "$work/loaded" ] && echo present || echo absent)"
 
-# ADV10-5: two runners started together on one lock file; exactly one runs, the other exits 2.
-mkdir "$work/race"
-python3 "$BOUNDED" --lock "$work/race.lock" -- sh -c 'touch "$1/$$"; sleep 1' sh "$work/race" 2>"$work/race1.err" &
-r1=$!
-python3 "$BOUNDED" --lock "$work/race.lock" -- sh -c 'touch "$1/$$"; sleep 1' sh "$work/race" 2>"$work/race2.err" &
-r2=$!
+# ADV10-5: two runners started together on one lock file; exactly one runs, the other exits 2. The
+# command holds the lock until the other runner's exit is on disk, however late that one started.
+mkdir "$work/race" "$work/race.ended"
+race() {
+  python3 "$BOUNDED" --lock "$work/race.lock" -- sh -c 'touch "$1/$$"
+    i=0; while [ "$i" -lt "$2" ] && [ -z "$(ls "$1.ended")" ]; do sleep 0.1; i=$((i + 1)); done' \
+    sh "$work/race" $((100 * F)) 2>"$work/race$1.err"
+  rc=$?; touch "$work/race.ended/$1"; return "$rc"
+}
+race 1 & r1=$!
+race 2 & r2=$!
 wait "$r1"; rc1=$?; wait "$r2"; rc2=$?
 check "two runners on one lock: exactly one marker (ADV10-5)" 1 "$(ls "$work/race" | wc -l | tr -d ' ')"
 check "...and one runner exits 2" 1 "$( { [ "$rc1" = 2 ] && echo x; [ "$rc2" = 2 ] && echo x; } | wc -l | tr -d ' ')"
@@ -74,32 +86,40 @@ python3 "$BOUNDED" --lock "$work/aged.lock" -- touch "$work/aged" 2>/dev/null
 check "a live holder 1000 s old still refuses with 2 (ADV10-5)" 2 "$?"
 check "...and the command does not run" absent "$([ -e "$work/aged" ] && echo present || echo absent)"
 
-# ADV10-2: bounded's whole group SIGKILLed at 1 s leaves no survivor of the command 3 s later.
-BOUNDED_GRACE=1 python3 -c '
-import os, signal, subprocess, sys, time
+# ADV10-2: bounded's whole group SIGKILLed once its command runs leaves no survivor of the command.
+# STARTED waits for the command's process, sys.argv[-2], for at most sys.argv[-1] s.
+STARTED='
+def started():
+    end = time.monotonic() + float(sys.argv[-1])
+    while subprocess.run(["pgrep", "-fx", sys.argv[-2]], stdout=subprocess.DEVNULL).returncode:
+        if time.monotonic() > end:
+            sys.exit("the command never started: " + sys.argv[-2])
+        time.sleep(0.05)
+'
+said=$(BOUNDED_GRACE=1 python3 -c "import os, signal, subprocess, sys, time$STARTED"'
 p = subprocess.Popen([sys.executable, sys.argv[1], "--wall", "20", "--"] + sys.argv[2].split(),
                      preexec_fn=os.setsid, stderr=subprocess.DEVNULL)
-time.sleep(1)
+started()
 os.killpg(p.pid, signal.SIGKILL)
 p.wait()
-' "$BOUNDED" "$m353"
-sleep 3
-check "a SIGKILLed group leaves no $m353 behind (ADV10-2)" 0 "$(pgrep -fx "$m353" | wc -l | tr -d ' ')"
+print("killed")
+' "$BOUNDED" "$m353" $((10 * F)))
+gone "$m353"
+check "a SIGKILLed group leaves no $m353 behind (ADV10-2)" "killed 0" "$said $(running "$m353")"
 
 # S13b: TERM, then INT and HUP 0.2 s apart, give one cut: the first signal's 143, no traceback,
-# no survivor 3 s later (the old copy re-entered the cut on the last signal and exited 129).
-rc=$(BOUNDED_GRACE=2 python3 -c '
-import signal, subprocess, sys, time
+# no survivor (the old copy re-entered the cut on the last signal and exited 129).
+rc=$(BOUNDED_GRACE=2 python3 -c "import signal, subprocess, sys, time$STARTED"'
 p = subprocess.Popen([sys.executable, sys.argv[1], "--wall", "20", "--",
                       "sh", "-c", "trap \"\" TERM; " + sys.argv[3]], stderr=open(sys.argv[2], "w"))
-time.sleep(1)
+started()
 for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     p.send_signal(s); time.sleep(0.2)
 print(p.wait())
-' "$BOUNDED" "$work/cut.err" "$m32")
-sleep 3
+' "$BOUNDED" "$work/cut.err" "$m32" $((10 * F)))
+gone "$m32"
 check "TERM, INT, HUP give one cut: 143, no traceback, no survivor (S13b)" "143 0 0" \
-  "$rc $(grep -c Traceback "$work/cut.err") $(pgrep -fx "$m32" | wc -l | tr -d ' ')"
+  "$rc $(grep -c Traceback "$work/cut.err") $(running "$m32")"
 
 alive=0; for d in $decoys; do kill -0 "$d" 2>/dev/null && alive=$((alive + 1)); done
 check "the survivor cases passed with both decoys alive (ADV11-4)" 2 "$alive"
