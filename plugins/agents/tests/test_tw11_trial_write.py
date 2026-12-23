@@ -24,6 +24,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al9b_implement as al9b  # noqa: E402
 import test_al23_overlap_trial as al23  # noqa: E402
 from apilane import progress as P  # noqa: E402
@@ -109,14 +110,14 @@ class KillTest(Direct):
         self.assertEqual(self.marked(), [])
 
     def test_n171_n208_a_real_stop_signal_during_the_trials_check_cuts_it(self):
-        cmd = 'case "$(pwd)" in *-trial) kill -TERM %d; sleep 30;; esac' % os.getpid()
+        cmd = 'case "$(pwd)" in *-trial) kill -TERM %d; sleep 120;; esac' % os.getpid()
         job = self.wjob(check={"commands": [sh(cmd)]})
         files = {n: (lambda n: lambda t: al9b.put(os.path.join(t, "f%d.txt" % n), "x\n"))(n)
                  for n in (1, 2)}
         t0 = time.monotonic()
         _r, obj = self.run_job(files, job=job)
         t = obj["trial"]
-        self.assertLess(time.monotonic() - t0, 20, "the check's sleep was not cut")
+        self.assertLess(time.monotonic() - t0, scaled(20), "the check's sleep was not cut")
         self.assertEqual((t["merged"], t["untried"], t["verify"]["why"]),
                          (["c1-01", "c1-02"], [], "stopped"), t)
         self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)  # put back

@@ -70,7 +70,9 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 /usr/bin/python3 "$TMP/stub.py" "$STUB_PORT" & STUB_PID=$!
-for _ in $(seq 1 40); do curl -fsS -m 1 -o /dev/null "http://127.0.0.1:$STUB_PORT/api/tags" 2>/dev/null && break; sleep 0.1; done
+# n tries of 0.1 s or 0.05 s, one factor over every test's own bound (tests/_timing.py)
+TRIES=$((100 * ${AGENTIK_TEST_TIME_FACTOR:-3}))
+for _ in $(seq 1 $TRIES); do curl -fsS -m 1 -o /dev/null "http://127.0.0.1:$STUB_PORT/api/tags" 2>/dev/null && break; sleep 0.1; done
 export LOCALRIG_OLLAMA_URL="http://127.0.0.1:$STUB_PORT"
 
 echo "== BSD portability: the idioms that broke a cold start =="
@@ -435,7 +437,7 @@ stop_stubs
 n=$(wc -l < "$COLD/pids")
 env STUB_SERVE=mute STUB_PIDS="$COLD/pids" AGENTROUTE_LISTEN="127.0.0.1:$COLD_PORT" PATH="$COLD/fakebin:$PATH" \
   "$COLD/bin/claude-local" --not-a-real-flag >/dev/null 2>&1 & launcher=$!
-for _ in $(seq 1 40); do [ "$(wc -l < "$COLD/pids")" -gt "$n" ] && break; sleep 0.05; done
+for _ in $(seq 1 $TRIES); do [ "$(wc -l < "$COLD/pids")" -gt "$n" ] && break; sleep 0.05; done
 cold_pid=$(sed -n "$((n+1))p" "$COLD/pids")
 kill -TERM "$launcher"; wait "$launcher" 2>/dev/null; rc=$?   # quiet: no job notice
 check "$( [ "$rc" = "143" ] && [ -n "$cold_pid" ] && echo 0 || echo 1 )" \
