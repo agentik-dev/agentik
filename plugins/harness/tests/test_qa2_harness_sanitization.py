@@ -413,6 +413,19 @@ class UsageUnreadTest(HarnessBase):
         resp = handle_hook_event("SessionStart", {"conversationId": "c-qa2", "cwd": self.repo})
         self.assertIn("Agentik pacing band is `unknown`", json.dumps(resp))
 
+    def test_r20_antigravity_turn_notice_names_unknown_once(self):
+        """With usage unread the first turn's system message names the band, the second's does not."""
+        log = os.path.join(self.repo, "transcript.jsonl")
+        self.write(log, '{"type":"PLANNER_RESPONSE","input_tokens":175000}\n')
+        payload = {"conversationId": "c-qa2-turn", "cwd": self.repo, "transcriptPath": log}
+        first, second = [handle_hook_event("PreInvocation", dict(payload))["injectSteps"][0]["systemMessage"]
+                         for _ in range(2)]
+        self.assertIn("Agentik pacing band is `unknown`", first["systemMessage"])
+        self.assertIn("agentik harness band --refresh", first["systemMessage"])
+        self.assertEqual(second["systemMessage"], "")
+        for step in (first, second):
+            self.assertIn("[meter:", step["metadata"]["user_markdown"])
+
 
 class WorkflowScriptTest(unittest.TestCase):
     """R6: the unattended workflow script halts before a packet where the band is unread."""
