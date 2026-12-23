@@ -10,7 +10,6 @@ home. Stdlib, 3.9.
 import json
 import os
 import pty
-import re
 import select
 import shutil
 import signal
@@ -429,8 +428,9 @@ class Ux15SurfaceTests(Home):
                         r, _, _ = select.select([master], [], [], 0.1)
                         if r:
                             out_chunks.append(os.read(master, 4096))
-                            if re.search(rb"(?m)^id +lane\b", b"".join(out_chunks)):
+                            if b"lane" in b"".join(out_chunks):
                                 break
+                    self.assertIn(b"lane", b"".join(out_chunks), "no header was drawn")
                     p2.send_signal(signal.SIGINT)
                     while time.time() < end:
                         r, _, _ = select.select([master], [], [], 0.1)
