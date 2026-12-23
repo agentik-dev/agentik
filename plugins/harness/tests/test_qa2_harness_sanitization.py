@@ -660,7 +660,7 @@ class SyncStatusLineTest(unittest.TestCase):
 
     def test_r21_a_word_of_the_set_alone_is_agentiks(self):
         for cmd in ("'/opt/My Tools_1.2/a-b+c:d@e,f~g/agentik-harness' statusline --host 'my host'",
-                    "/home/ren\u00e9/.local/bin/agentik-harness statusline --host claude"):
+                    "/opt/ren\u00e9/.local/bin/agentik-harness statusline --host claude"):
             with self.subTest(cmd=cmd):
                 got, line = self.sync({"type": "command", "command": cmd})
                 self.assertEqual((got, line["command"]), ("wrote", self.want))
