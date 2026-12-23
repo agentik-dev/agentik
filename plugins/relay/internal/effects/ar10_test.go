@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // TestAR10_0_NestedReadsTheVar: Nested is true only when getenv holds
@@ -179,7 +181,7 @@ func TestAR10_8_ShellSweepsBackground(t *testing.T) {
 	dir := t.TempDir()
 	start := time.Now()
 	exit, last, err := OSShell{}.Run(dir, "sleep 27.1828 >/dev/null 2>&1 & echo $! > pid; echo ok", time.Minute)
-	if exit != 0 || last != "ok" || err != nil || time.Since(start) > 2*time.Second {
+	if exit != 0 || last != "ok" || err != nil || time.Since(start) > testtime.Scaled(2*time.Second) {
 		t.Fatalf("Run = %d %q %v in %v", exit, last, err, time.Since(start))
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "pid"))
@@ -191,7 +193,7 @@ func TestAR10_8_ShellSweepsBackground(t *testing.T) {
 	if pid <= 1 {
 		t.Fatalf("pid file %q", b)
 	}
-	for deadline := time.Now().Add(time.Second); ; {
+	for deadline := time.Now().Add(testtime.Scaled(time.Second)); ; {
 		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
 			return
 		}
@@ -203,7 +205,8 @@ func TestAR10_8_ShellSweepsBackground(t *testing.T) {
 	}
 }
 
-// TestAR10_9_WaitReturnsWithinASecond: Run returns within a second of the
+// TestAR10_9_WaitReturnsWithinASecond: Run returns within a second (as
+// testtime.Scaled has it, against holders that sleep 30 s) of the
 // shell's exit whatever holds its pipes: a backgrounded sleep in the
 // line's group holding stdout (swept), and one that left the group
 // (setpgrp) holding stderr (cut off, the output before the exit kept; since
@@ -216,6 +219,7 @@ func TestAR10_9_WaitReturnsWithinASecond(t *testing.T) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("no perl")
 	}
+	second := testtime.Scaled(time.Second)
 	for i, line := range []string{
 		"echo 0; sleep 29.9792 & echo $! > pid",
 		`echo 0; perl -e 'setpgrp(0, 0); open(F, ">left"); close(F); sleep 30' 1>&2 & p=$!; n=0; ` +
@@ -235,14 +239,14 @@ func TestAR10_9_WaitReturnsWithinASecond(t *testing.T) {
 				}
 			}
 			if (exit != 0) != held || last != "0" || (err != nil) != held {
-				t.Fatalf("%s: Run = %d %q %v in %v, want 0 (held: -1 and an error) \"0\" under 1 s", line, exit, last, err, took)
+				t.Fatalf("%s: Run = %d %q %v in %v, want 0 (held: -1 and an error) \"0\" under %s", line, exit, last, err, took, second)
 			}
-			if took < time.Second {
+			if took < second {
 				break
 			}
-			t.Logf("%s: try %d of 3: Run returned in %v, not under 1 s", line, try, took)
+			t.Logf("%s: try %d of 3: Run returned in %v, not under %s", line, try, took, second)
 			if try == 3 {
-				t.Fatalf("%s: Run never returned under 1 s in 3 tries", line)
+				t.Fatalf("%s: Run never returned under %s in 3 tries", line, second)
 			}
 		}
 	}

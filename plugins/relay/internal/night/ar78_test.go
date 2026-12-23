@@ -16,6 +16,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/queue"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // One gate verify at a time per root, its wait uncounted (AR78): nights on
@@ -253,7 +254,8 @@ func ar78KillBeatsFree(t *testing.T) {
 }
 
 // TestAR78_6_KillEndsTheWait (AR78 rulings 1, 3, 4): r1's verify behind
-// h0; `kill r1` at its `verify-wait` line ends the wait within 1 s: the
+// h0; `kill r1` at its `verify-wait` line ends the wait within 1 s
+// (testtime.Scaled): the
 // verify unrun, last the kill's, no block line run; r1 failed owner-kill.
 // First, a kill and a free that land together: the kill wins (F2).
 func TestAR78_6_KillEndsTheWait(t *testing.T) {
@@ -276,10 +278,10 @@ func TestAR78_6_KillEndsTheWait(t *testing.T) {
 	}
 	select {
 	case d := <-took:
-		if d >= time.Second {
-			t.Fatalf("the verify line landed %s after the kill, want under 1 s", d)
+		if d >= testtime.Scaled(time.Second) {
+			t.Fatalf("the verify line landed %s after the kill, want under %s", d, testtime.Scaled(time.Second))
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testtime.Scaled(time.Second)):
 		t.Fatal("no verify gate line timed after the kill")
 	}
 	if r := sh.runs(); len(r) != 0 {

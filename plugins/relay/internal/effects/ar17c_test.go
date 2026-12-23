@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // TestAR17C_2_SetsidDaemonSwept: a daemon that forks, setsid()s and closes
@@ -47,7 +49,7 @@ func TestAR17C_2_SetsidDaemonSwept(t *testing.T) {
 	if _, serr := fmt.Sscanf(err.Error(), "orphans: %d", &n); serr != nil || n < 1 {
 		t.Fatalf("orphans count in %q: %d (%v), want >= 1", err, n, serr)
 	}
-	for deadline := time.Now().Add(3 * time.Second); ; {
+	for deadline := time.Now().Add(testtime.Scaled(3 * time.Second)); ; {
 		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
 			return
 		}

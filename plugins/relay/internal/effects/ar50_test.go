@@ -2,6 +2,7 @@ package effects
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // killLeft kills, at t's cleanup, the process whose pid a fake wrote to
@@ -59,19 +62,22 @@ func TestAR50_1_AsksBounded(t *testing.T) {
 	onAsk := func(do string) string {
 		return `case "$2" in *pycache_prefix*) ` + do + `;; *) echo ` + root + `;; esac`
 	}
+	// The bound, and a child that would hold the pin well past it.
+	bound := testtime.Scaled(10 * time.Second)
+	hold := fmt.Sprintf(`sleep %g`, testtime.Scaled(30*time.Second).Seconds())
 	for _, c := range []struct {
 		name string
 		body func(pid string) string
 		says string // what the pin's error says; "" when the pin succeeds
 	}{
 		{"the prefix ask waits on a child that holds its output", func(pid string) string {
-			return onAsk(`sleep 20 & echo $! > ` + pid + `; wait`)
+			return onAsk(hold + ` & echo $! > ` + pid + `; wait`)
 		}, ""},
 		{"the prefix ask leaves a child holding its output, answers and exits 0", func(pid string) string {
-			return onAsk(`sleep 20 & echo $! > ` + pid + `; echo "$PYTHONPYCACHEPREFIX"; exit 0`)
+			return onAsk(hold + ` & echo $! > ` + pid + `; echo "$PYTHONPYCACHEPREFIX"; exit 0`)
 		}, ""},
 		{"the roots answer leaves a child holding its output, answers and exits 0", func(pid string) string {
-			return `case "$2" in *pycache_prefix*) echo "$PYTHONPYCACHEPREFIX";; *) sleep 20 & echo $! > ` + pid + `; echo ` + root + `; exit 0;; esac`
+			return `case "$2" in *pycache_prefix*) echo "$PYTHONPYCACHEPREFIX";; *) ` + hold + ` & echo $! > ` + pid + `; echo ` + root + `; exit 0;; esac`
 		}, "timed out, its output still held 1s after its exit"},
 		{"the roots answer execs a sleep", func(pid string) string {
 			return `case "$2" in *pycache_prefix*) echo "$PYTHONPYCACHEPREFIX";; *) echo $$ > ` + pid + `; exec sleep 300;; esac`
@@ -90,8 +96,8 @@ func TestAR50_1_AsksBounded(t *testing.T) {
 			if err == nil {
 				t.Cleanup(func() { p.Release() })
 			}
-			if took >= 10*time.Second {
-				t.Errorf("PinAt took %s, want under 10 s: the ask's child held the pin", took.Round(time.Millisecond))
+			if took >= bound {
+				t.Errorf("PinAt took %s, want under %s: the ask's child held the pin", took.Round(time.Millisecond), bound)
 			}
 			if c.says != "" {
 				if !errors.Is(err, ErrUnpinnedTool) {

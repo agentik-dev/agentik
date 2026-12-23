@@ -10,6 +10,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/effects"
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // After a usage-limit wake, status and report read the row's new part
@@ -49,7 +50,7 @@ func TestAR77_1_StatusReadsThePart(t *testing.T) {
 	clock.Advance(10 * time.Minute)
 	var st night.Status
 	var r night.RowStatus
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(testtime.Scaled(5 * time.Second)); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		if st, r = ar77Row(o); r.State == "running" && r.Elapsed == "1h12m0s" {
 			break
 		}
