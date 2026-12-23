@@ -569,15 +569,12 @@ class SyncStatusLineTest(unittest.TestCase):
                     "agentik harness statusline|tee /tmp/x",
                     "/opt/bin/" + "claude-" + "session statusline||true",
                     "python3 -m claude_session.statusline || echo fallback",
-                    "bash ${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh && mine"):
+                    "bash ${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh && mine",
+                    # an operator inside a quoted word is no list, and no character of R21's set
+                    "agentik-harness statusline --host 'a;b'"):
             got, line = self.sync({"type": "command", "command": cmd})
             self.assertEqual((got, line), ("preserved_custom", {"type": "command", "command": cmd}), cmd)
             got, line = self.sync({"type": "command", "command": cmd}, force=True)
-            self.assertEqual((got, line["command"]), ("wrote", self.want), cmd)
-        # an operator character inside a longer quoted word is no list; a quoted word that is an
-        # operator alone reads as the operator, and the line is kept
-        for cmd in ("agentik-harness statusline --host 'a;b'",):
-            got, line = self.sync({"type": "command", "command": cmd})
             self.assertEqual((got, line["command"]), ("wrote", self.want), cmd)
 
     def test_r14_a_second_program_is_the_users(self):
@@ -626,6 +623,7 @@ class SyncStatusLineTest(unittest.TestCase):
                     "agentik-harness statusline --host claude&>/tmp/x",
                     "agentik-harness statusline --host claude>&/tmp/x",
                     "agentik-harness statusline --host >/tmp/x",
+                    "agentik-harness\rstatusline",
                     "agentik harness statusline --host claude>/tmp/x",
                     "python3 -m claude_session.statusline --host claude>/tmp/x"):
             with self.subTest(cmd=cmd):
@@ -639,7 +637,7 @@ class SyncStatusLineTest(unittest.TestCase):
                     self.assert_kept_without_force("%s --host %s" % (launcher, host))
 
     def test_r21_a_word_with_a_character_outside_the_set_is_the_users(self):
-        for char in "<>=(){}$*?[]!#;&|`\\'\"\t\n%^":
+        for char in "<>=(){}$*?[]!#;&|`\\'\"\t\r\n%^":
             for cmd in ("agentik-harness statusline --host " + shlex.quote("claude%sx" % char),
                         shlex.quote("/opt/a%sb/agentik-harness" % char) + " statusline",
                         shlex.quote("/opt/a%sb/agentik" % char) + " harness statusline",
@@ -682,6 +680,43 @@ class SyncStatusLineTest(unittest.TestCase):
         env = {"HOME": self.tmp, "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": os.path.join(self.tmp, "state")}
         res = sync.sync_targets(host="codex", repos=[self.tmp], env=env, dry_run=True)
         self.assertNotIn("statusLine", json.dumps(res))
+
+    ODD_HOMES = ("a=b", "a%b", "a#b", "a(b", "Zoe\u0308", "a b", "a'b")
+
+    def test_r22_the_line_sync_writes_now_is_agentiks_under_any_home(self):
+        for name in self.ODD_HOMES:
+            with self.subTest(home=name):
+                self.env = {"HOME": os.path.join(self.tmp, name)}
+                got, line = self.sync(None, absent=True)
+                self.assertEqual(got, "wrote")
+                self.assertEqual(sync._sync_claude_statusline(self.path, env=self.env), "fresh")
+                got, again = self.sync({"type": "command", "command": line["command"]})
+                self.assertEqual((got, again), ("wrote", line))  # the interval alone is filled
+
+    def test_r22_an_older_form_under_a_home_outside_the_set_is_kept(self):
+        for name in self.ODD_HOMES:
+            home = os.path.join(self.tmp, name)
+            self.env = {"HOME": home}
+            self.want = home + "/.local/bin/agentik-harness statusline --host claude"
+            for cmd in (home + "/.local/bin/agentik-harness statusline",
+                        home + "/.local/bin/" + "claude-" + "session statusline --host claude",
+                        self.want + " "):
+                with self.subTest(home=name, cmd=cmd):
+                    self.assert_kept_without_force(cmd)
+
+    def test_r22_the_scripts_word_is_held_to_the_set_beside_one_naming(self):
+        script = "/hooks/band-statusline.sh"
+        for var in ("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PLUGIN_ROOT"):
+            for word in ("/opt/mine>/tmp/" + var, "/opt/mine</dev/null>/tmp" + var, "/opt/mine>" + var,
+                         "$X" + var, "${X}" + var, "/opt/*" + var, var + "/a=b", var + var, var + "/%x",
+                         "'/opt/a;b'" + var, "/opt/mine;" + var):
+                with self.subTest(word=word):
+                    self.assert_kept_without_force("bash " + word + script)
+                    self.assert_kept_without_force("/bin/sh " + word + script)
+        for word in ("/opt/CLAUDE_PLUGIN_ROOT", "$CLAUDE_PLUGIN_ROOT_OLD", "${CLAUDE_PLUGIN_ROOT:-/opt}",
+                     "$OLD_CLAUDE_PLUGIN_ROOT"):
+            with self.subTest(word=word):
+                self.assert_kept_without_force("bash " + word + script)
 
     def test_r13_null_is_not_an_object(self):
         got, line = self.sync(None)
