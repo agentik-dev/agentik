@@ -343,16 +343,15 @@ def leave_out(folder, parts):
     # The exclusion for the file parts beneath the searched folder: each part as its folder
     # lists it, a letter as its two cases, and a run of anything but a letter, a digit, a dot,
     # a dash or an underscore as *, since the tool splits a glob at a blank and at a comma and
-    # reads a bracket and a brace; the wider match leaves out more, never less. None where a
-    # part is listed under more than one name.
+    # reads a bracket and a brace; the wider match leaves out more, never less. A part its
+    # folder lists under more than one name is * whole.
     out, here = [], folder
     for p in parts:
         ls = listed(here, p) or [p]
-        if len(ls) != 1:
-            return None
         out.append(re.sub(r"\*+", "*", "".join(
-            both(c) if c.isascii() and (c.isalnum() or c in "._-") else "*" for c in ls[0])))
-        here = os.path.join(here, ls[0])
+            both(c) if c.isascii() and (c.isalnum() or c in "._-") else "*"
+            for c in (ls[0] if len(ls) == 1 else "*"))))
+        here = os.path.join(here, p)
     return "!**/" + "/".join(out)
 
 
@@ -366,13 +365,10 @@ for d in git_dirs(top):
         # from above it passes: a Glob lists names, and a Grep leaves the two files out and
         # searches the rest (review 10 F2).
         parts = below(g, full) if tool != "Read" else None
-        if not parts or (tool == "Glob" and len(parts) > 1):
-            continue
-        token = leave_out(full, parts) if len(parts) > 1 else None
-        if not token:
+        if parts and len(parts) == 1:
             way_in(os.path.relpath(d, top))
-        if token not in more:
-            more.append(token)
+        if parts and tool == "Grep":
+            more.append(leave_out(full, parts))
 
 
 if tool != "Read":
@@ -404,7 +400,7 @@ if tool == "Grep":
     # search root (measured, build 6). The tool matches a glob case-sensitive and the hook
     # cannot pass it a case-blind flag, so each letter is a class of its two cases (R29, B3).
     excl = ["!**/" + both(n) for n in NAMES + FOLDERS]
-    excl = " ".join(excl + [t for t in more if t not in excl])
+    excl = " ".join(excl + [t for t in dict.fromkeys(more) if t not in excl])
     glob = (own + " " + excl) if isinstance(own, str) and own.strip() else excl
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "allow",

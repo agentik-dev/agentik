@@ -980,6 +980,20 @@ class ReadHookTest(unittest.TestCase):
                     self.assertEqual(kind, "allow")
                     self.assertTrue(same_file(got["updatedInput"]["path"], os.path.join(ws, start or "")))
 
+        # a config its folder lists under two names, neither as written: the exclusion is * there
+        ws, dirs = self.git_ws("two", ".bare")
+        os.rename(os.path.join(dirs[0], "config"), os.path.join(dirs[0], "Config"))
+        os.link(os.path.join(dirs[0], "Config"), os.path.join(dirs[0], "Config2"))
+        with self.subTest(ws="two"):
+            if not os.path.exists(os.path.join(dirs[0], "config")):
+                self.skipTest("this file system does not open 'Config' as 'config'")
+            kind, got = self.ask(ws, "Grep", {"pattern": "made-up"})
+            self.assertEqual(kind, "allow")
+            tokens = tokens_of(got["updatedInput"]["glob"])
+            self.assertIn("!**/" + both_cases(".bare") + "/*", tokens)
+            self.assertEqual(searched(got["updatedInput"]["path"], tokens), {"plain.txt", os.path.join("src", "a.py")})
+            self.assertEqual(self.ask(ws, "Glob", {"pattern": "**/*.py"})[0], "allow")
+
     def test_v3_a_git_file_the_hook_cannot_read_refuses_every_read(self):
         if os.geteuid() == 0:
             self.skipTest("root reads a file of mode 0")
