@@ -70,7 +70,7 @@ voice-check:
 	$(PYTHON) scripts/voice --check
 
 surface-check:
-	@if [ -x "$(FLOOR)" ]; then $(FLOOR) -m unittest tests/test_term.py tests/test_cli_style.py tests/test_cw6_bounded_floor.py tests/test_gr1_gherkin_run.py tests/test_gr2_gherkin_run.py; fi
+	@if [ -x "$(FLOOR)" ]; then $(FLOOR) -m unittest tests/test_term.py tests/test_cli_style.py tests/test_cw6_bounded_floor.py tests/test_gr1_gherkin_run.py tests/test_gr2_gherkin_run.py tests/test_bounded.py tests/test_doclint.py; fi
 	@$(PYTHON) -I -c 'import json, pathlib, subprocess, sys, tempfile; sys.path.insert(0, "lib"); from agentik_term import term; vec = json.loads(pathlib.Path("tests/surface-vectors.json").read_text(encoding="utf-8")); rv = dict(vec["reading"]["input"]); w = rv.pop("width"); lines = term.format_reading(mode=term.Mode(surface=term.SURFACE_SCREEN, color=True, tier=term.ColorTrue), width=w, **rv); tf = tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False); tf.write("\n".join(lines) + "\n"); tf.close(); rc = subprocess.run([sys.executable, "-I", "scripts/screenlines", "check", "--corpus", "templates/screen.yaml", tf.name], check=False).returncode; pathlib.Path(tf.name).unlink(); raise SystemExit(rc)'
 	@$(PYTHON) -I -c 'import pathlib, sys; bad = [str(p) for p in [*pathlib.Path("lib/agentik_term").rglob("*.py"), pathlib.Path("tests/test_term.py"), pathlib.Path("tests/test_cli_style.py")] if "\u2014" in p.read_text(encoding="utf-8")]; sys.exit("em-dash found: " + ", ".join(bad) if bad else 0)'
 
