@@ -6,7 +6,9 @@ so the code that runs is the owning tool's own. It is loaded once, by its path (
 no `.py`), and compiled in memory, so no bytecode is written beside it. A call runs as a child
 ran: with the child's environment (check.child_env) as `os.environ`, in the repo's top, with an
 empty stdin, and with stdout and stderr captured, so nothing a checker prints reaches check's
-own output; the caller reads what a checker's `main` printed as that run's output.
+own output; the caller reads what a checker's `main` printed as that run's output. The two
+streams a checker sees are the same two objects for every load and call of the process, so one
+kept from the load writes to the call that is running (R11).
 """
 
 import contextlib
@@ -38,10 +40,41 @@ def load(name):
     return mod
 
 
+class Forward(io.TextIOBase):
+    """A text stream that lives as long as the process and writes to its current `target`: a
+    buffer nobody reads, but for the length of a call."""
+
+    def __init__(self):
+        super(Forward, self).__init__()
+        self.discard()
+
+    def discard(self):
+        self.target = io.StringIO()
+
+    def write(self, text):
+        return self.target.write(text)
+
+    def flush(self):
+        self.target.flush()
+
+    def writable(self):
+        return True
+
+    def close(self):
+        """Nothing: a checker that closes its stream ends neither the next call's nor this
+        call's buffer, which is still to be read."""
+
+    def __getattr__(self, name):
+        return getattr(self.target, name)
+
+
+STDOUT, STDERR = Forward(), Forward()
+
+
 @contextlib.contextmanager
-def as_child(env, cwd, out, err):
-    """The block runs with `env` as the environment, in `cwd`, stdin empty and stdout and stderr
-    written to `out` and `err`; all four are put back after it, whatever it raised."""
+def as_child(env, cwd):
+    """The block runs with `env` as the environment, in `cwd`, stdin empty and what it prints
+    thrown away, but inside `printing_to`; all five are put back after it, whatever it raised."""
     saved = dict(os.environ)
     try:
         here = os.getcwd()
@@ -54,11 +87,13 @@ def as_child(env, cwd, out, err):
         raise NotStarted(exc.strerror or str(exc))
     os.environ.clear()
     os.environ.update(env)
-    sys.stdin, sys.stdout, sys.stderr = io.StringIO(""), out, err
+    sys.stdin, sys.stdout, sys.stderr = io.StringIO(""), STDOUT, STDERR
     try:
         yield
     finally:
         sys.stdin, sys.stdout, sys.stderr = streams
+        STDOUT.discard()
+        STDERR.discard()
         os.environ.clear()
         os.environ.update(saved)
         if here is not None:
@@ -66,3 +101,16 @@ def as_child(env, cwd, out, err):
                 os.chdir(here)
             except OSError:
                 pass
+
+
+@contextlib.contextmanager
+def printing_to(out, err):
+    """Inside `as_child`, the block's stdout and stderr are written to `out` and `err`, by a
+    stream kept from an earlier block too; a stream the load put in their place is not used."""
+    sys.stdout, sys.stderr = STDOUT, STDERR
+    STDOUT.target, STDERR.target = out, err
+    try:
+        yield
+    finally:
+        STDOUT.discard()
+        STDERR.discard()

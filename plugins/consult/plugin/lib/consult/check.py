@@ -13,7 +13,6 @@ and a wall, after which the group is killed. No file of the repo under review is
 executed, and nothing is written.
 """
 
-import contextlib
 import os
 import shlex
 import shutil
@@ -136,13 +135,12 @@ def in_process(repo, checker, run, env):
     command = list(run.argv)
     out, err = io.StringIO(), io.StringIO()
     try:
-        with inprocess.as_child(child_env(env), repo.top, out, err):
-            # the load prints to two buffers of its own, thrown away: `out` and `err`, which are
-            # read as the checker's output, hold the call's alone (R7, R9)
-            with contextlib.redirect_stdout(io.StringIO()), \
-                    contextlib.redirect_stderr(io.StringIO()):
-                mod = inprocess.load(run.script)
-            got = checker.call(mod, run)
+        with inprocess.as_child(child_env(env), repo.top):
+            # what the load prints is thrown away: `out` and `err`, which are read as the
+            # checker's output, hold the call's alone (R7, R9), by a kept stream too (R11)
+            mod = inprocess.load(run.script)
+            with inprocess.printing_to(out, err):
+                got = checker.call(mod, run)
     except inprocess.NotStarted as exc:
         return [row(repo, run, "unknown", "could not start: %s" % exc, command=command)], True
     except table.Usage as exc:
