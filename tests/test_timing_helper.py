@@ -1,8 +1,9 @@
 """Tests of the one factor every test's own time bound goes through: `scaled()` of `_timing.py`,
-the same bytes in each component with Python tests."""
+the same bytes in each component with Python tests, and the two lines of each shell suite."""
 
 import importlib.util
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,8 @@ FOLDERS = ("packages/agentik_runner/tests", "packages/commons/tests", "plugins/a
            "plugins/consult/tests", "plugins/decisions/tests", "plugins/harness/tests",
            "plugins/observer/tests", "plugins/relay/tests/serve", "plugins/respeak/tests",
            "plugins/session/tests", "plugins/spec/tests")
+SHELLS = ("plugins/agents/tests/test-rig.sh", "plugins/respeak/tests/test_bounded.sh",
+          "plugins/respeak/tests/test_render.sh")
 
 
 def differing(root):
@@ -89,6 +92,27 @@ class ScaledTest(unittest.TestCase):
     def test_no_number_is_three_times(self):
         for value in ("fast", "3x", "nan", "inf"):
             self.assertEqual(self.scaled(value, 5), 15, value)
+
+
+class ShellTest(unittest.TestCase):
+    """The shell suites compute with whole numbers: what is none, or is under 1, is 3."""
+
+    def test_each_suite_reads_the_factor_by_the_same_two_lines(self):
+        held = []
+        for file in SHELLS:
+            lines = (ROOT / file).read_text().splitlines()
+            at = [i for i, line in enumerate(lines) if NAME in line]
+            self.assertEqual(len(at), 1, file)
+            held.append("\n".join(lines[at[0]:at[0] + 2]))
+        self.assertEqual(len(set(held)), 1, held)
+        for value, want in ((None, "3"), ("1", "1"), ("3", "3"), ("10", "10"), ("", "3"),
+                            ("0", "3"), ("1.5", "3"), ("0.99", "3"), ("-2", "3"), ("08", "3"),
+                            ("fast", "3"), ("3x", "3"), ("nan", "3"), ("1 2", "3")):
+            env = {"PATH": "/usr/bin:/bin", **({} if value is None else {NAME: value})}
+            # with a socket as its stdin bash reads the user's own .bashrc
+            p = subprocess.run(["/bin/bash", "--norc", "-uc", held[0] + '\necho "$((F))"'], env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, want + "\n", ""), value)
 
 
 if __name__ == "__main__":

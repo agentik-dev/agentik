@@ -23,7 +23,7 @@ import (
 func TestAR13_2_SignalReapsGroups(t *testing.T) {
 	pids := t.TempDir() // the child's pid file: written once it ignores TERM
 	w, q, by := nightWorld(t, spec{id: "r1", echo: "ok", fixture: "ok.jsonl",
-		env: []string{"FAKECLAUDE_DELAY_MS=20000", "FAKECLAUDE_IGNORE_TERM=1", "FAKECLAUDE_PIDFILE=" + pids}},
+		env: []string{"FAKECLAUDE_DELAY_MS=60000", "FAKECLAUDE_IGNORE_TERM=1", "FAKECLAUDE_PIDFILE=" + pids}},
 		spec{id: "r2", echo: "ok", fixture: "ok.jsonl"})
 	night.KillGrace = 300 * time.Millisecond
 	groups := &effects.Groups{}

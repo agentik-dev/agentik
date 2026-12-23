@@ -13,8 +13,9 @@ DEADLINE="$REPO_ROOT/plugin/scripts/respeak-deadline.sh"
 RENDER="$REPO_ROOT/plugin/scripts/respeak-render.sh"
 README_RENDER="$REPO_ROOT/scripts/readme-render.sh"
 # Every bound on elapsed time and every wait's ceiling below is a number times this, tests/_timing.py's
-# factor, a whole number here: 1 runs the suite under the numbers it is written with.
+# factor: 1 runs the suite under the numbers it is written with, and what is no whole number over 0 is 3.
 F="${AGENTIK_TEST_TIME_FACTOR:-3}"
+case "$F" in ''|0*|*[!0-9]*) F=3 ;; esac
 pass=0; fail=0
 ok() { pass=$((pass + 1)); echo "ok   - $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL - $1"; }

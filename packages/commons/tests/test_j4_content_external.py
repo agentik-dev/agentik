@@ -284,7 +284,7 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
             "    - content/protected/*.md\n"
             "  allow_write:\n"
             "    - content/**/*.md\n"
-            "  check_timeout_sec: %d\n" % scaled(10),
+            "  check_timeout_sec: %d\n" % int(scaled(10)),
         )
         _write_file(os.path.join(self.repo, ".claude", "edit-gates"), "CLAUDE.md\nscripts/deploy.sh\n")
         _write_file(os.path.join(self.repo, "CLAUDE.md"), "# Site instructions\n")
@@ -586,10 +586,10 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertEqual(to_res.returncode, 124)
         self.assertEqual(to_res.worktrees_created, 0)
 
-        # Config check_timeout_sec clamps caller timeout_sec (the repo's is scaled(10))
+        # Config check_timeout_sec clamps caller timeout_sec (the repo's is int(scaled(10)))
         clamped = run_foreground_check(self.repo, [sys.executable, "-c", "print('fast')"], timeout_sec=120)
         self.assertTrue(clamped.ok)
-        self.assertEqual(clamped.timeout_sec, scaled(10))
+        self.assertEqual(clamped.timeout_sec, int(scaled(10)))
 
         for bad_to in (0, -1, True, float("nan"), float("inf")):
             with self.assertRaises(ValueError):
