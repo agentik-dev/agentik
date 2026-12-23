@@ -336,7 +336,7 @@ def receipt_row(row):
 
 
 class Update:
-    bound, tied, catalogues, kept = {}, {}, {}, {}  # see __init__; an update that judged nothing has none
+    bound, tied, catalogues, kept, copies = {}, {}, {}, {}, {}  # see __init__; an update that judged nothing has none
 
     def __init__(self, cmd, nouns):
         self.cmd, self.t, self.env, self.o = cmd, cmd.t, cmd.env, cmd.opts
@@ -357,7 +357,7 @@ class Update:
         self.unfit = None  # the failure of a checkout pulled and not installed (R14)
         # a judged repo's identity -> (its top, its HEAD at the verdict, {a folder installed from:
         # its changes then}), and -> those folders, of each that a plugin is installed from (R30)
-        self.bound, self.tied, self.catalogues, self.kept = {}, {}, {}, {}
+        self.bound, self.tied, self.catalogues, self.kept, self.copies = {}, {}, {}, {}, {}
         self.astray = []  # the findings of R28
         self.released, self.free, self.bare = [], {}, []  # R27: what is a release; its plugins; no hashes
 
@@ -764,6 +764,7 @@ class Update:
             tops.setdefault(key, top)
             if market:
                 self.tied.setdefault(key, []).extend(folders)
+            return key
 
         if self.has_claude:
             self.marketplaces(add)
@@ -826,8 +827,11 @@ class Update:
             listed = self.listed(page)
             if release or kind not in ("directory", "file"):
                 if local:
-                    add(local, record, exact=True, market=True)
+                    key = add(local, record, exact=True, market=True)
                     self.catalogues[page] = sources(listed)
+                    if key and kind == "git":  # R50: step 1 brings this copy to its repository's HEAD
+                        self.copies[page] = (at, key, {i.partition("@")[0]: i for i in mine},
+                                             list((listed or {}).values()))
                 else:
                     self.released.append("the marketplace %s" % name)
                 for src in (listed or {}).values():
@@ -881,11 +885,12 @@ class Update:
                 self.refuse("no-record", i + ":", "%s names no source for it that is a release or is here" % page)
 
     @staticmethod
-    def listed(page):
-        """{plugin: its `source`} of a marketplace file, or None where it cannot be read."""
+    def listed(page, text=None):
+        """{plugin: its `source`} of a marketplace file (or of `text`, one's bytes), or None where
+        it cannot be read."""
         try:
-            plugins = _object(page).get("plugins")
-        except Unread:
+            plugins = (_object(page) if text is None else json.loads(text)).get("plugins")
+        except (Unread, ValueError, AttributeError):
             return None
         if not isinstance(plugins, list):
             return None
@@ -1089,8 +1094,12 @@ class Update:
         where a local marketplace's catalogue now names other sources than those judged (R42). A
         release's catalogue is read again by `offered`."""
         for page, then in self.catalogues.items():
-            if sources(self.listed(page)) != then:
-                return "ancestry: refused: not-as-judged: %s: it names other sources than those judged" % page
+            now = self.listed(page)
+            if sources(now) != then:
+                line = self.brought(page, now) if page in self.copies and now is not None else True
+                if line:
+                    return line if line is not True else \
+                        "ancestry: refused: not-as-judged: %s: it names other sources than those judged" % page
         for key, folders in self.tied.items():
             for folder in folders or [None]:
                 line = self.shifted(key, folder)
@@ -1098,9 +1107,54 @@ class Update:
                     return line
         return None
 
+    def brought(self, page, now):
+        """R50: None where step 1 itself brought a `git` marketplace's copy to the catalogue of the
+        commit judged, each source that the verdict did not judge held to R37 here: a path inside
+        the copy or a release goes on, a local folder is judged where a repository is there. Else
+        True where the catalogue is not that commit's, or the finding (the guard's: its lines)."""
+        at, key, mine, then = self.copies[page]
+        top, head, _ = self.bound.get(key) or (None, None, None)
+        said = self._git(top, "show", head + ":.claude-plugin/marketplace.json") if head else None
+        if said is None or sources(self.listed(page, said)) != sources(now):
+            return True
+        copy = os.path.realpath(at)
+        for name, src in now.items():
+            if src in then:
+                continue
+            if isinstance(src, str) and src:
+                path = os.path.realpath(os.path.join(at, src))
+                path, release = (None, True) if (path + os.sep).startswith(copy.rstrip(os.sep) + os.sep) \
+                    else (path, None)
+            else:
+                path, release = origin(src)
+            if not path:
+                if release or name not in mine:
+                    continue
+                return "ancestry: refused: no-record: %s: %s names no source for it that is a release or " \
+                    "is here" % (mine[name], page)
+            new, why = self.here(path, exact=not isinstance(src, str))
+            if why:
+                return "ancestry: refused: local-source: %s %s; %s names it" % (path, why, page)
+            k = checkouts.repo_key(new) or new
+            if k not in self.bound:
+                self.bind(k, new)
+                try:
+                    got = self.judge(new)
+                    code, lines = got.code, list(got.lines)
+                except Exception as e:  # fail closed: a check that did not run is no pass
+                    code, lines = 2, ["ancestry: error: %s: %s" % (type(e).__name__, e)]
+                if code:
+                    return lines
+                self.say_named(lines)
+            self.tied.setdefault(k, [])
+        self.catalogues[page] = sources(now)
+        self.copies[page] = (at, key, mine, list(now.values()))
+        return None
+
     def stop(self, mid, line, **values):
-        """The failure that ends the run on `line`."""
-        return mid, values, 1, {"findings": [line], "again": self.cmd.say("update", "--dry-run")}
+        """The failure that ends the run on `line` (or on the guard's lines)."""
+        return mid, values, 1, {"findings": line if isinstance(line, list) else [line],
+                                "again": self.cmd.say("update", "--dry-run")}
 
     # ---- the ancestry (row s2-cutover-ancestry-refusal R6) ------------------------------------
 
