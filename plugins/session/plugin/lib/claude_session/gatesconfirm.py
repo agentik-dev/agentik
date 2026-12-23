@@ -779,6 +779,12 @@ NO_LIST_ASKS = ("asks: the file is gated and is no list, so the write asks for a
                 "a terminal of your own (/dev/tty); no flag, variable or hash stands in\n")
 
 
+def code_line(what: str, code: str) -> str:
+    """The line that asks for the code; what is typed goes on after it."""
+    return (f"To write {what}, type the code {code} and press return "
+            "(anything else writes nothing): ")
+
+
 def confirm(t: str, gone: list, failed, env, err, say: str, ancestors=None, tty=None,
             host=None, head=None, show=None, what="it") -> bool:
     """R2, R5; eg5 R1, R7: True where the owner typed the code at the terminal; else the
@@ -821,8 +827,7 @@ def confirm(t: str, gone: list, failed, env, err, say: str, ancestors=None, tty=
                           "nothing written\n")
                 return False
             code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
-            term.write((f"{asked}To write {what}, type the code {code} and press return "
-                        "(anything else writes nothing): ").encode("utf-8", "replace"))
+            term.write((asked + code_line(what, code)).encode("utf-8", "replace"))
             answer = term.readline(ANSWER_CAP)
             why = terminal_refusal(term, hk) if show is not None else None
             if why is not None:

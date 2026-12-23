@@ -77,8 +77,8 @@ class Refused(Exception):
 
 # Letters, marks and symbols that show as nothing or as a space, though their category is L, M or S.
 _BLANK = frozenset(itertools.chain(
-    (0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0), range(0x180B, 0x1810),
-    range(0xFE00, 0xFE10), range(0xE0100, 0xE01F0)))
+    (0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0, 0x13441, 0x13442, 0x16FE4,
+     0x1D159), range(0x180B, 0x1810), range(0xFE00, 0xFE10), range(0xE0100, 0xE01F0)))
 _HEX = re.compile(r"(?<!\\)(?:\\\\)*\\[xuU]")
 
 
@@ -99,6 +99,13 @@ def shown(text: str) -> str:
             out.append("\\x%02x" % n if n < 0x100 else
                        "\\u%04x" % n if n < 0x10000 else "\\U%08x" % n)
     return "".join(out)
+
+
+def shown_name(path: str) -> str:
+    """`shown` for a path, a run of two or more spaces in hex too: two spaces part the table's
+    columns, so a name cannot hold what looks like one."""
+    return "".join("\\x20" * len(part) if part.startswith("  ") else shown(part)
+                   for part in re.split("(  +)", path))
 
 
 def columns(text: str) -> int:
@@ -282,8 +289,8 @@ def left_over(top_fd: int) -> list:
 
 
 def kept_name(path: str) -> str:
-    return (f"{shown(path)}: this name is kept for a batch's staged copy; remove the file before "
-            "the next run")
+    return (f"{shown_name(path)}: this name is kept for a batch's staged copy; remove the file "
+            "before the next run")
 
 
 # ---- the batch ------------------------------------------------------------------------------
@@ -416,11 +423,11 @@ def prepare(manifest: str, env) -> Batch:
     real = os.path.realpath(top)
     tops = gatelists._walk(top, {}, False)
     if not tops or tops[0] != top:
-        raise Refused(f"top {shown(top)} is not the top of a checkout")
+        raise Refused(f"top {shown_name(top)} is not the top of a checkout")
     try:
         top_fd = os.open(real, DIR)
     except OSError as e:
-        raise Refused(f"top {shown(top)} cannot be opened ({e.strerror or e})")
+        raise Refused(f"top {shown_name(top)} cannot be opened ({e.strerror or e})")
     try:
         left = left_over(top_fd)
         if left:
@@ -431,19 +438,19 @@ def prepare(manifest: str, env) -> Batch:
             e = Entry(f["file"], f["from"], f.get("note", ""))
             key = tuple(gatesconfirm._name_key(p, fold) for p in e.file.split("/"))
             if key in seen:
-                why.append(f"{shown(e.file)}: it is named twice (as {shown(seen[key])})")
+                why.append(f"{shown_name(e.file)}: it is named twice (as {shown_name(seen[key])})")
                 continue
             seen[key] = e.file
             bad = _fill(e, top, real, top_fd, env)
             if bad:
-                why.append(f"{shown(e.file)}: {bad}")
+                why.append(f"{shown_name(e.file)}: {bad}")
             else:
                 entries.append(e)
         for key, name in seen.items():
             for n in range(1, len(key)):
                 if key[:n] in seen:
-                    why.append(f"{shown(name)}: {shown(seen[key[:n]])} is a file of the batch, "
-                               "not a folder")
+                    why.append(f"{shown_name(name)}: {shown_name(seen[key[:n]])} is a file of "
+                               "the batch, not a folder")
     finally:
         os.close(top_fd)
     rows = size = 0
@@ -468,15 +475,22 @@ def files_word(n: int) -> str:
     return f"{n} file" + ("" if n == 1 else "s")
 
 
+def counted(rows: list, after: int, width: int = WIDTH) -> list:
+    """`rows` under a first line that says how many lines follow it, `after` more than `rows`."""
+    return wrap(f"== {len(rows) + after} lines follow: set the terminal to keep them all",
+                width) + rows
+
+
 def changes(batch: Batch, branch: str, width: int = WIDTH) -> list:
     """Every diff of the batch, in one run."""
-    lines = [f"== {files_word(len(batch.entries))} for {shown(batch.top)}, branch {shown(branch)}",
-             f"== real path: {shown(batch.real)}",
+    lines = [f"== {files_word(len(batch.entries))} for {shown_name(batch.top)}, "
+             f"branch {shown(branch)}",
+             f"== real path: {shown_name(batch.real)}",
              "== \\\\ is one backslash; \\x, \\u and \\U with hex digits stand for one hidden "
              "character",
              "== a line that starts with ~ goes on from the line above"]
     for n, e in enumerate(batch.entries, 1):
-        lines += ["", f"== {n} of {len(batch.entries)}: {shown(e.file)} ({e.state})"]
+        lines += ["", f"== {n} of {len(batch.entries)}: {shown_name(e.file)} ({e.state})"]
         lines += [m + t for m, t in e.rows]
         if not e.rows and not e.done:
             lines.append("== the file is empty")
@@ -486,20 +500,21 @@ def changes(batch: Batch, branch: str, width: int = WIDTH) -> list:
 def table(batch: Batch, branch: str, width: int = WIDTH) -> list:
     """One line a file, under its folder; a note that does not fit beside its file is on the row
     below it."""
-    lines = ["", f"== To write in {shown(batch.top)}, branch {shown(branch)}:"]
+    lines = ["", f"== The files, in {shown_name(batch.top)}, branch {shown(branch)}:"]
     if any(e.note for e in batch.entries):
         lines.append("== After | is the session's own note; this tool does not check it.")
     numbered = enumerate(batch.entries, 1)
     for folder, group in itertools.groupby(numbered, key=lambda ne: ne[1].folder):
         group = list(group)
         fresh = " (new folder)" if group[0][1].missing else ""
-        lines.append((shown("/".join(folder)) + "/" if folder else "top folder") + fresh)
+        # A name never starts a row: `~ ` and `== ` there are the tool's own.
+        lines.append((f"in {shown_name('/'.join(folder))}/" if folder else "top folder") + fresh)
         cells = []
         for n, e in group:
             count = " ".join(f"{m}{e.count(m)}" for m in "+-" if e.count(m))
             flags = " ".join(f"{w} {k}" for w, k in (("escaped", e.escaped),
                                                      ("non-ASCII", e.foreign)) if k)
-            cells.append((f"{n:>2} {shown(e.name)}", e.state, count, flags))
+            cells.append((f"{n:>2} {shown_name(e.name)}", e.state, count, flags))
         wide = [max(columns(c[i]) for c in cells) for i in range(4)]
         for (_n, e), cell in zip(group, cells):
             line = "  ".join(c + " " * (w - columns(c)) for c, w in zip(cell, wide) if w)
@@ -526,14 +541,17 @@ def screen(batch: Batch, branch: str, size) -> str:
     """What the owner is shown before the code is asked."""
     width = max(size[0], 40) if size else WIDTH
     listed = table(batch, branch, width)
-    need = len(listed) + 1                # the code's line
+    # The code's line in the rows it takes, with the code as the owner types it there.
+    blank = "X" * gatesconfirm.CODE_LEN
+    asks = len(wrap(gatesconfirm.code_line(files_word(len(batch.todo)), blank) + blank, width))
+    need = len(listed) + asks
     if size is None:
-        listed.append("== The size of this window is not known: scroll up if the list starts "
-                      "above it.")
+        listed += wrap("== The size of this window is not known: scroll up if the list starts "
+                       "above it.", width)
     elif need > size[1]:
-        listed.append(f"== The list is {need} lines and this window shows {size[1]}: scroll up "
-                      "to read it all.")
-    return "\n".join(changes(batch, branch, width) + listed) + "\n"
+        listed += wrap(f"== The list is {need} lines and this window shows {size[1]}: scroll up "
+                       "to read it all.", width)
+    return "\n".join(counted(changes(batch, branch, width) + listed, asks, width)) + "\n"
 
 
 def write_all(term, data: bytes) -> None:
@@ -619,7 +637,7 @@ class Writer:
                 why = f"{e.strerror}" if isinstance(e, OSError) and e.strerror else \
                     str(e) or type(e).__name__
                 self._put_back()
-                return f"{shown(self.at.file)}: {why}" if self.at else why
+                return f"{shown_name(self.at.file)}: {why}" if self.at else why
         finally:
             self._clean()
 
@@ -790,7 +808,7 @@ class Writer:
             fault = self.faults.get(e)
             if fault and fault != state and not state.startswith("as before"):
                 state += f"; not put back ({fault})"
-            lines.append(f"{shown(e.file)}: {state}")
+            lines.append(f"{shown_name(e.file)}: {state}")
         try:
             top = os.open(self.batch.real, DIR)
         except OSError:
@@ -798,7 +816,7 @@ class Writer:
         else:
             left = left_over(top)
         try:
-            lines += [f"{shown('/'.join(key))}/: {self._folder_left(top, key, ident)}"
+            lines += [f"{shown_name('/'.join(key))}/: {self._folder_left(top, key, ident)}"
                       for key, ident in reversed(self.made) if key in self.faults]
         finally:
             if top is not None:
@@ -913,7 +931,8 @@ def gates_batch(manifest: str, expect, env, cwd: str, out, err, ancestors=None, 
     head = head_of(batch.top)
     count = files_word(len(batch.todo))
     if expect is None:
-        out.write("\n".join(changes(batch, head[0]) + table(batch, head[0])) + "\n\n")
+        rows = changes(batch, head[0]) + table(batch, head[0])
+        out.write("\n".join(counted(rows, 4)) + "\n\n")          # the empty line and these three
         out.write(f"hash: {batch.hash}\n"
                   f"on the owner's yes: agentik session gates batch {shlex.quote(m)} --expect "
                   f"{batch.hash}\n"
@@ -926,7 +945,7 @@ def gates_batch(manifest: str, expect, env, cwd: str, out, err, ancestors=None, 
         seen["device"] = gatesconfirm.terminal_name(term, dict(gatesconfirm.HOST, **(host or {})))
         write_all(term, screen(batch, head[0], window(term)).encode("utf-8"))
     if not gatesconfirm.confirm(m, [], None, env, err, SAY, ancestors, tty, host,
-                                f"{SAY}{count} to write in {shown(batch.top)}\n", show, count):
+                                f"{SAY}{count} to write in {shown_name(batch.top)}\n", show, count):
         return 1
     try:
         if prepare(m, env).hash != batch.hash:
@@ -950,7 +969,7 @@ def gates_batch(manifest: str, expect, env, cwd: str, out, err, ancestors=None, 
             record = None
             err.write(f"{SAY}warning: the files are written, but no record of the approval "
                       f"({e.strerror or e})\n")
-        out.write(f"gates: wrote {count} in {shown(batch.top)}\n"
-                  + "".join(f"  {shown(e.file)} ({e.state})\n" for e in batch.todo)
+        out.write(f"gates: wrote {count} in {shown_name(batch.top)}\n"
+                  + "".join(f"  {shown_name(e.file)} ({e.state})\n" for e in batch.todo)
                   + (f"record: {record}\n" if record else ""))
     return 0
