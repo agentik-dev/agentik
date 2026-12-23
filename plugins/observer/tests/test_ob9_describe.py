@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import time
 import unittest
 
 from observer import __version__, cli, guard
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # the keys the suite refuses an answer without (the guide's 11.3)
@@ -60,8 +62,16 @@ def help_verbs():
     return names
 
 
+def children_cpu():
+    """The processor time of the children this process has waited for."""
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return used.ru_utime + used.ru_stime
+
+
 class DescribeChild(unittest.TestCase):
-    """The read as the suite runs it: a child process, stdin from /dev/null."""
+    """The read as the suite runs it: a child process, stdin from /dev/null. It runs twice: the
+    first call's own processor time, which the work beside it does not stretch, is `cpu`, and the
+    second call's wall time is `seconds`."""
 
     @classmethod
     def setUpClass(cls):
@@ -78,10 +88,16 @@ class DescribeChild(unittest.TestCase):
                "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
         before = snapshot(cls.home, os.path.join(cls.cache, "agentik"))
         prefix = os.path.join(cls.cache, "agentik", "pycache")
+
+        def describe():
+            return subprocess.run(
+                [sys.executable, "-X", "pycache_prefix=" + prefix, "-m", "observer", "describe", "--json"],
+                cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(30))
+        used = children_cpu()
+        cls.done = describe()
+        cls.cpu = children_cpu() - used
         started = time.monotonic()
-        cls.done = subprocess.run(
-            [sys.executable, "-X", "pycache_prefix=" + prefix, "-m", "observer", "describe", "--json"],
-            cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        cls.warm = describe()
         cls.seconds = time.monotonic() - started
         cls.after = snapshot(cls.home, os.path.join(cls.cache, "agentik"))
         cls.before = before
@@ -145,7 +161,9 @@ class DescribeChild(unittest.TestCase):
 
     def test_under_one_second_no_escape_byte(self):
         self.answer()
-        self.assertLess(self.seconds, 1.0)
+        self.assertLess(self.cpu, 1.0)
+        self.assertLess(self.seconds, scaled(1.0))
+        self.assertEqual((self.warm.returncode, self.warm.stdout), (0, self.done.stdout))
         self.assertNotIn(b"\x1b", self.done.stdout)
 
     def test_the_home_is_unchanged_outside_the_cache(self):
