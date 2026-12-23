@@ -2,6 +2,7 @@ package night_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,8 +23,10 @@ import (
 // detail, the sitting line is written and groups.json is cleared.
 func TestAR13_2_SignalReapsGroups(t *testing.T) {
 	pids := t.TempDir() // the child's pid file: written once it ignores TERM
+	// how long the child and the line last unless killed: twice the test's bound
+	deaf := testtime.Scaled(20 * time.Second)
 	w, q, by := nightWorld(t, spec{id: "r1", echo: "ok", fixture: "ok.jsonl",
-		env: []string{"FAKECLAUDE_DELAY_MS=60000", "FAKECLAUDE_IGNORE_TERM=1", "FAKECLAUDE_PIDFILE=" + pids}},
+		env: []string{fmt.Sprintf("FAKECLAUDE_DELAY_MS=%d", deaf.Milliseconds()), "FAKECLAUDE_IGNORE_TERM=1", "FAKECLAUDE_PIDFILE=" + pids}},
 		spec{id: "r2", echo: "ok", fixture: "ok.jsonl"})
 	night.KillGrace = 300 * time.Millisecond
 	groups := &effects.Groups{}
@@ -40,7 +43,7 @@ func TestAR13_2_SignalReapsGroups(t *testing.T) {
 		for end := time.Now().Add(testtime.Scaled(5 * time.Second)); time.Now().Before(end) && count(w.ledger.Written(), "spawn") == 0; {
 			time.Sleep(10 * time.Millisecond)
 		}
-		exit, _, _ := w.fx.Shell.Run(t.TempDir(), "trap '' TERM; sleep 40", time.Minute)
+		exit, _, _ := w.fx.Shell.Run(t.TempDir(), fmt.Sprintf("trap '' TERM; sleep %.0f", deaf.Seconds()), 2*deaf)
 		lineExit <- exit
 	}()
 	go func() {
