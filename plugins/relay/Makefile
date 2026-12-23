@@ -30,7 +30,7 @@ TLA_JAR = design/tla/.tools/tla2tools.jar
 help:
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
 check:  ## the gate, bounded (conventions §5): one per tree (.check.lock), a 2520 s wall, held above load 4 x cores only when the CPU confirms the load
-	$(PY) -B scripts/bounded --lock .check.lock --wall 2520--load 4 -- $(UNLOCKED) check-unlocked
+	$(PY) -B scripts/bounded --lock .check.lock --wall 2520 --load 4 -- $(UNLOCKED) check-unlocked
 check-unlocked: test py-test acceptance vet fmt doclint hygiene plugin-version-check binary-version-check descriptions validate  ## the gate's body: test, vet, fmt, doclint, hygiene, the binary's stamp, descriptions, validate, README freshness
 	@if [ ! -f design/readme/source.md ]; then echo "readme: skipped, absent design/readme/source.md"; \
 	elif shasum -c --status design/readme/rendered.sha256; then echo "readme: fresh"; \
