@@ -726,7 +726,7 @@ def test_a_folder_replaced_by_a_link_puts_all_back(b, monkeypatch, k, where):
     moved.rename(folder)
     after = b.tree()
     if k == 3:                                           # the new folder is the one that was moved
-        assert "c/d/: this new folder is left" in err
+        assert "\n  c/d/: it was replaced\n" in err
         assert {n: v for n, v in after.items() if n not in ("c", "c/d")} == before
     else:
         assert after == before
@@ -1250,6 +1250,304 @@ def test_a_doubled_backslash_is_not_counted_as_escaped(b):
     batch = gb.prepare(str(b.manifest), b.env)
     assert batch.entries[0].escaped == 0
     assert "escaped" not in "\n".join(gb.table(batch, "main", 100))
+
+
+# ---- review 2: the folders left, git unread, a changed mode, other text replaced, raw paths ------
+
+@pytest.mark.parametrize("how", ["link", "file"])
+@pytest.mark.parametrize("folder", ["c", "c/d"])
+def test_a_made_folder_replaced_by_a_link_or_a_file_is_not_said_to_be_left(b, monkeypatch, how,
+                                                                           folder):
+    p = b.top / folder
+
+    def swap():
+        p.rename(b.tmp / "moved")
+        if how == "link":
+            (b.tmp / "else").mkdir()
+            p.symlink_to(b.tmp / "else")
+        else:
+            p.write_text("mine\n")
+    _back(monkeypatch, at_fail=swap)
+    err = _stops(b, "stopped at c/d/four.md: Input/output error")
+    assert _line(err, "c/d/") == "it was replaced"
+    assert _line(err, "c/d/four.md") == "its folder was replaced"
+    if folder == "c":
+        assert _line(err, "c/") == "it was replaced"
+    else:                                                # `c/` is the batch's own, and not empty
+        assert _line(err, "c/").startswith("this new folder is left (")
+    assert p.is_symlink() if how == "link" else p.read_text() == "mine\n"
+
+
+@pytest.mark.parametrize("how,words", [("gone", "is gone"), ("file", "was replaced")])
+def test_a_made_folder_is_not_said_to_be_left_where_top_is_no_folder(b, monkeypatch, how, words):
+    def away():
+        (b.top / "c" / "other").write_text("mine\n")     # so `c/` cannot be removed
+        b.top.rename(b.tmp / "oldtop")
+        if how == "file":
+            b.top.write_text("x\n")
+    _back(monkeypatch, at_fail=away)
+    err = _stops(b)
+    assert _line(err, "c/") == f"the checkout's folder {words}"
+    assert "this new folder is left" not in err
+
+
+def test_a_made_folder_that_cannot_be_read_is_not_said_to_be_left(b, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("root reads it")
+    _back(monkeypatch, at_fail=lambda: (b.top / "c").chmod(0))
+    try:
+        err = _stops(b)
+    finally:
+        (b.top / "c").chmod(0o755)
+    assert _line(err, "c/") == _line(err, "c/d/") == "not known (Permission denied)"
+
+
+UNREAD = "nothing written:\n  git could not be read, so the branch is not known\n"
+
+
+def _no_git(b, monkeypatch, how):
+    """Git gives no answer about HEAD from here on."""
+    def late(*a, **k):
+        raise subprocess.TimeoutExpired("git", 1)
+    if how == "config":
+        with open(b.top / ".git" / "config", "a") as f:
+            f.write("[broken\n")
+    elif how == "ref":                                   # the branch's own file holds no commit
+        (b.top / ".git" / "refs" / "heads" / "main").write_text("0000\n")
+    elif how == "no git":
+        monkeypatch.setattr(gatesconfirm, "_git_bin", lambda: None)
+    elif how == "late":
+        monkeypatch.setattr(gb.subprocess, "run", late)
+    else:                                                # HEAD is a commit for the first call alone
+        real = subprocess.run
+        monkeypatch.setattr(gb.subprocess, "run", lambda cmd, **k: real(
+            cmd if "symbolic-ref" in cmd else ["/usr/bin/false"], **k))
+
+
+@pytest.mark.parametrize("when", ["preview", "display", "answer"])
+@pytest.mark.parametrize("how", ["config", "ref", "no git", "late", "no commit"])
+def test_where_git_does_not_answer_nothing_is_written(b, monkeypatch, how, when):
+    if how == "no commit":
+        _git(b.top, "checkout", "-q", "--detach")
+    monkeypatch.setattr(gb, "head_of", HEAD_OF)
+    h, before = b.hash(), b.tree()
+    tty = Tty(then=lambda: _no_git(b, monkeypatch, how))
+    if when != "answer":
+        _no_git(b, monkeypatch, how)
+        tty = _no_ask                                    # the terminal is not opened
+    rc, out, err = b.run(None if when == "preview" else h, tty)
+    assert rc == 1 and out == "" and UNREAD in err, (out, err)
+    assert b.tree() == before and not b.state.exists()
+
+
+def test_git_unread_at_both_readings_writes_nothing(b, monkeypatch):
+    """Review 2's case: HEAD moved while the code was asked, and neither reading could see it."""
+    h = b.hash()
+    monkeypatch.setattr(gb, "head_of", HEAD_OF)
+    _no_git(b, monkeypatch, "config")
+    rc, _, err = b.run(h, Tty(then=lambda: (b.top / ".git/HEAD").write_text(
+        "ref: refs/heads/other\n")))
+    assert rc == 1 and UNREAD in err and not (b.top / "c").exists()
+
+
+def _commit(b):
+    got = subprocess.run(["git", "rev-parse", "HEAD"], cwd=b.top, capture_output=True, text=True)
+    assert got.returncode == 0
+    return got.stdout.strip()
+
+
+def test_a_detached_head_is_shown_with_its_commit_and_recorded(b, monkeypatch):
+    _git(b.top, "checkout", "-q", "--detach")
+    monkeypatch.setattr(gb, "head_of", HEAD_OF)
+    at = f"a detached HEAD at {_commit(b)}"
+    out = b.run()[1]
+    tty = Tty()
+    assert b.run(b.hash(), tty)[0] == 0
+    for text in (out, tty.text):
+        text = text.replace("\n~ ", "")
+        assert f"== 4 files for {b.top}, {at}\n" in text
+        assert f"== The files, in {b.top}, {at}:\n" in text and "branch" not in text
+    path, = (b.state / "agentik-session" / "gates").iterdir()
+    doc = json.loads(path.read_text())
+    assert doc["branch"] is None and doc["head"] == _commit(b)
+    written(b)
+
+
+@pytest.mark.parametrize("start,then", [("detached", "commit"), ("detached", "branch"),
+                                        ("branch", "detached")])
+def test_a_detached_head_that_moved_writes_nothing(b, monkeypatch, start, then):
+    if start == "detached":
+        _git(b.top, "checkout", "-q", "--detach")
+    monkeypatch.setattr(gb, "head_of", HEAD_OF)
+    h, before, first = b.hash(), b.tree(), _commit(b)
+    act = {"commit": ("commit", "-q", "--allow-empty", "-m", "x"),
+           "branch": ("checkout", "-q", "main"), "detached": ("checkout", "-q", "--detach")}[then]
+    rc, out, err = b.run(h, Tty(then=lambda: _git(b.top, *act)))
+    was = "branch main" if start == "branch" else f"a detached HEAD at {first}"
+    now = "branch main" if then == "branch" else f"a detached HEAD at {_commit(b)}"
+    assert rc == 1 and out == ""
+    assert f"nothing written:\n  the checkout was on {was} and is now on {now}\n" in err
+    assert b.tree() == before and not b.state.exists()
+
+
+def test_a_branch_with_no_commit_yet_is_a_branch(b, monkeypatch):
+    _git(b.top, "checkout", "-q", "--orphan", "fresh")
+    monkeypatch.setattr(gb, "head_of", HEAD_OF)
+    tty = Tty()
+    assert b.run(b.hash(), tty)[0] == 0 and "branch fresh" in tty.text
+
+
+def test_a_draft_with_another_mode_is_said_so(b, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("root writes in it")
+    a, real = b.top / "a", gb.place
+
+    def place(top_fd, staged, fd, name, new):
+        real(top_fd, staged, fd, name, new)
+        if name == "two.md":
+            (a / name).chmod(0o777)
+            a.chmod(0o555)
+    monkeypatch.setattr(gb, "place", place)
+    try:
+        err = _stops(b, "stopped at a/two.md: it has another mode\n")
+    finally:
+        a.chmod(0o755)
+    assert _line(err, "a/two.md") == ("holds its approved draft with another mode; not put back "
+                                      "(Permission denied)")
+    assert _line(err, "a/one.md") == "holds its approved draft; not put back (Permission denied)"
+
+
+@pytest.mark.parametrize("how,why,state", [
+    ("mode", "it has another mode", "holds its approved draft with another mode"),
+    ("text", "it does not hold its draft", "holds other text")])
+def test_no_reason_speaks_of_a_write_the_batch_did_not_make(b, monkeypatch, how, why, state):
+    p = b.put("b/three.md", NEW["b/three.md"])
+    _at(monkeypatch, 3, lambda *_: p.chmod(0o600) if how == "mode" else p.write_text("mine\n"))
+    err = _stops(b, f"stopped at b/three.md: {why}\n")
+    assert _line(err, "b/three.md") == state
+
+
+OTHER = "other text was there and was replaced by the old text"
+
+
+def _lines(err, name):
+    return re.findall(f"^  {re.escape(name)}: (.*)$", err, re.M)
+
+
+@pytest.mark.parametrize("how", ["in place", "saved as a new file", "over the limit"])
+def test_other_text_replaced_by_a_put_back_is_said(b, monkeypatch, how):
+    p = b.top / "a/one.md"
+
+    def act():
+        if how == "saved as a new file":
+            p.unlink()
+        p.write_text("mine\n" if how != "over the limit" else "x" * (gb.MAX_FILE + 1))
+    _back(monkeypatch, at_fail=act)
+    before = b.tree()
+    err = _stops(b)
+    assert _lines(err, "a/one.md") == ["as before", OTHER] and err.count(OTHER) == 1
+    assert b.tree() == before
+
+
+def test_a_put_back_over_the_draft_or_the_old_text_says_no_more(b, monkeypatch):
+    def act():
+        (b.top / "a/one.md").write_text(OLD["a/one.md"][0])
+        (b.top / "a/two.md").chmod(0o600)                # the draft's text with another mode
+    _back(monkeypatch, at_fail=act)
+    err = _stops(b)
+    assert "was there" not in err and err.count(": as before\n") == 4
+
+
+def test_other_text_removed_with_a_new_file_is_said(b, monkeypatch):
+    p = b.top / "b/three.md"
+    _back(monkeypatch, at_fail=lambda: p.write_text("mine\n"))
+    err = _stops(b)
+    assert _lines(err, "b/three.md") == ["as before", "other text was there and was removed"]
+    assert not p.exists()
+
+
+def test_a_link_replaced_by_a_put_back_is_not_called_other_text(b, monkeypatch):
+    p, away = b.top / "a/one.md", b.tmp / "away.md"
+    away.write_text("outside\n")
+
+    def act():
+        p.unlink()
+        p.symlink_to(away)
+    _back(monkeypatch, at_fail=act)
+    err = _stops(b)
+    assert _lines(err, "a/one.md") == ["as before", "what was there could not be read and was "
+                                       "replaced by the old text"]
+    assert away.read_text() == "outside\n" and not p.is_symlink()
+
+
+def test_other_text_that_a_put_back_did_not_replace_is_not_said_to_be(b, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("root writes in it")
+    a = b.top / "a"
+
+    def act():
+        (a / "one.md").write_text("mine\n")
+        a.chmod(0o555)
+    _back(monkeypatch, at_fail=act)
+    try:
+        err = _stops(b)
+    finally:
+        a.chmod(0o755)
+    assert _lines(err, "a/one.md") == ["holds other text; not put back (Permission denied)"]
+
+
+def test_other_text_replaced_in_a_folder_that_was_moved_is_said_so(b, monkeypatch):
+    """The path holds another folder's file then, and that one was not replaced."""
+    def act():
+        (b.top / "a/one.md").write_text("mine\n")
+        _elsewhere(b, "a")
+    _back(monkeypatch, at_fail=act)
+    err = _stops(b)
+    assert _lines(err, "a/one.md") == ["its folder was replaced",
+                                       "in the folder that was moved, " + OTHER]
+    assert (b.tmp / "moved/one.md").read_text() == OLD["a/one.md"][0]
+    assert (b.top / "a/one.md").read_text() == "NOT SHOWN\n"
+
+
+def test_a_refusal_shows_its_path_in_hex(b):
+    (b.tmp / "z.md").write_text("z\n")
+    (b.top / "a" / "l  \u3164.md").symlink_to(b.tmp / "z.md")
+    inner = b.top / "c" / "in  \u3164"
+    inner.mkdir(parents=True)
+    _git(inner, "init", "-q")
+    b.write({"a/l  \u3164.md": "x\n", "c/in  \u3164/x.md": "x\n"})
+    err = b.refused(f"it is reached through a symbolic link ({b.top}/a/l\\x20\\x20\\u3164.md)",
+                    f"its checkout is {b.top}/c/in\\x20\\x20\\u3164, not top")
+    assert "\u3164" not in err and "l  " not in err
+
+
+def _two_names(b):
+    """`b/three.md` already as drafted, under a second name from before the batch."""
+    b.put("b/three.md", NEW["b/three.md"])
+    os.link(b.top / "b/three.md", b.tmp / "second")
+
+
+def test_a_file_already_as_drafted_may_have_two_names(b):
+    _two_names(b)
+    rc, out, err = b.run(b.hash(), Tty())
+    assert (rc, err) == (0, "") and "wrote 3 files" in out
+    written(b)
+
+
+def test_a_second_name_is_not_said_of_a_file_the_batch_did_not_write(b, monkeypatch):
+    _two_names(b)
+    _back(monkeypatch)
+    err = _stops(b)
+    assert _line(err, "b/three.md") == "as before" and "second name" not in err
+
+
+def test_the_record_holds_the_commit_read_after_the_answer(b, monkeypatch):
+    monkeypatch.setattr(gb, "head_of", HEAD_OF)
+    h, first = b.hash(), _commit(b)
+    tty = Tty(then=lambda: _git(b.top, "commit", "-q", "--allow-empty", "-m", "x"))
+    assert b.run(h, tty)[0] == 0
+    path, = (b.state / "agentik-session" / "gates").iterdir()
+    assert json.loads(path.read_text())["head"] == _commit(b) != first
 
 
 # ---- G7: the record ------------------------------------------------------------------------------
