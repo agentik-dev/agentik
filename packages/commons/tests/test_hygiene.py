@@ -6,6 +6,7 @@ Every term of the private list here is invented."""
 import json
 import os
 import random
+import re
 import subprocess
 import tempfile
 import unittest
@@ -19,7 +20,7 @@ REGEXES = ["quuxvill[e]\\.example", "zorbla[x]-ops", "glimmerwic[k]"]
 PRIVATE = ("# the tests' private list: invented terms\n\n"
            "domain\t%s\n   \nprivate\t%s\n  # an indented comment\nperson\t%s\n"
            % tuple(REGEXES))
-GENERIC = ["home", "lan", "sibling", "secret", "email", "renamed"]
+GENERIC = ["home", "lan", "sibling", "secret", "email", "renamed", "account"]
 
 # One fixture per group; each assembled so the literal never sits in this file.
 FIXTURES = {
@@ -269,13 +270,14 @@ class HygieneTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as repo:
             git(repo, "init", "-q")
             Path(repo, "e.md").write_text("mail al" + "ice@" + "example.com\nno at here\n")
+            # 172.32 and 172.15 lie outside RFC 1918: public addresses, each a hit too
             Path(repo, "n.md").write_text(
                 "172." + "20.1.2\n172." + "31.0.1\nnas" + ".local here\n"
-                "172.32.0.1\n172.15.0.1\n~/.local/state\n")
+                "172." + "32.0.1\n172." + "15.0.1\n~/.local/state\n")
             code, d = self.json_in(repo)
             self.assertEqual(code, 1)
             self.assertEqual(lf(d["groups"]["email"]), {"lines": 1, "files": 1})
-            self.assertEqual(lf(d["groups"]["lan"]), {"lines": 3, "files": 1})
+            self.assertEqual(lf(d["groups"]["lan"]), {"lines": 5, "files": 1})
 
     def test_binary_scanned_for_home_over_printable_runs(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -367,7 +369,7 @@ class HygieneTest(unittest.TestCase):
         code, d = self.json_result()
         self.assertEqual(list(d["groups"]), sorted(GENERIC + ["domain", "private", "person"]))
         code, out, err = run(self.repo)
-        groups = [row.split()[0] for row in out.splitlines()[1:10]]
+        groups = [row.split()[0] for row in out.splitlines()[1:11]]
         self.assertEqual(groups, GENERIC + ["domain", "private", "person"])
         for args in ((), ("--json",), ("--require-private",)):
             code, out, err = run(self.repo, *args)
@@ -468,7 +470,7 @@ NOT_OLD = ["my-claude-code-" + "session", "xclaude-code-" + "agents", "claude-" 
            "`agentik relay run`", "`" + "decision" + "s", "Agent" + "routes"]
 
 
-def run_files(files, *args):
+def run_files(files, *args, env=None):
     """The scan over a scratch repo holding `files`, all added."""
     with tempfile.TemporaryDirectory() as repo:
         git(repo, "init", "-q")
@@ -476,7 +478,7 @@ def run_files(files, *args):
             Path(repo, name).parent.mkdir(parents=True, exist_ok=True)
             Path(repo, name).write_text(text)
         git(repo, "add", "-A")
-        return run(repo, *args)
+        return run(repo, *args, env=env)
 
 
 class RenamedTest(unittest.TestCase):
@@ -818,6 +820,148 @@ class PrivateListTest(unittest.TestCase):
             self.assertEqual(len([k for k in plain if k[1] == "dot"]), 10, plain)
             for row in (".*zq[t]erm", "zq[t]erm.*", ".*zq[t]erm.*", "(?i).*zq[t]erm"):
                 self.assertEqual(self.private_hits([("dot", row)], *args), plain, (row, args))
+
+
+class ShapesTest(unittest.TestCase):
+    """The reads the generic groups gained: a Linux or Windows home folder, a CGNAT, link-local
+    or public IPv4 address, an IPv6 ULA or link-local address, a private network's host name,
+    an address with no dotted domain or spelled out, an account's public identifiers and two
+    credentials with no vendor prefix of the older kind; each with the made-up, stock or
+    reserved values it leaves alone. Every value is invented and assembled at runtime."""
+
+    def hits(self, group, lines):
+        """The files, one per line, that hold a hit of `group`."""
+        files = {"f%02d.txt" % i: line + "\n" for i, line in enumerate(lines)}
+        code, out, _ = run_files(files, "--json")
+        return sorted(f["path"] for f in json.loads(out)["files"] if f["group"] == group)
+
+    def assert_each_hits(self, group, lines):
+        self.assertEqual(self.hits(group, lines), ["f%02d.txt" % i for i in range(len(lines))])
+
+    def assert_none_hits(self, group, lines):
+        self.assertEqual(self.hits(group, lines), [])
+
+    def test_s1_a_linux_or_windows_home_folder_is_a_home_hit(self):
+        self.assert_each_hits("home", [
+            "notes in /ho" + "me/jqzample/projects", "cd /ho" + "me/jqzample",
+            "C:\\Us" + "ers\\jqzample\\Documents", '"D:\\\\Us' + 'ers\\\\jqzample\\\\x"'])
+
+    def test_s1_a_made_up_or_stock_user_or_a_url_path_is_no_home_hit(self):
+        self.assert_none_hits("home", [
+            "/ho" + "me/user/notes", "/ho" + "me/runner/work", "/ho" + "me/linuxbrew/.linuxbrew",
+            "/ho" + "me/alice/x", "https://example.org/ho" + "me/jqzample",
+            "C:\\Us" + "ers\\Public\\x", "/var/ho" + "me/jqzample"])
+
+    def test_s2_an_ipv6_ula_or_link_local_address_is_a_lan_hit(self):
+        self.assert_each_hits("lan", ["at f" + "d12:3456:789a::10 now", "f" + "e80::1ff:fe23:4567:890a",
+                                      "[f" + "d00:1:2:3:4:5:6:7]:22"])
+
+    def test_s2_a_range_a_documentation_address_or_a_clock_is_no_lan_hit(self):
+        self.assert_none_hits("lan", ["f" + "d00::/8", "f" + "e80::/10", "2001:d" + "b8::1",
+                                      "::1", "12:34:56", "f" + "dab12 is a hash"])
+
+    def test_s3_a_cgnat_link_local_or_public_ipv4_address_is_a_lan_hit(self):
+        self.assert_each_hits("lan", ["tailnet 100." + "101.102.103", "169." + "254.12.34",
+                                      "router 44." + "55.66.77 here"])
+
+    def test_s3_loopback_documentation_masks_and_versions_are_no_lan_hit(self):
+        self.assert_none_hits("lan", [
+            "127." + "9.9.9", "192." + "0.2.10", "198." + "51.100.7", "203." + "0.113.99",
+            "0.0.0.0", "255.255.255.0", "224.0.0.251", "jdk 21." + "0.5.1", "8.8.8.8",
+            "1.2.3." + "4.5", "v1." + "20.30.40", "300.1.2.3"])
+
+    # Each RFC 1918 block has a row of its own, and no other row reads it, so each test here goes
+    # red when that row alone is gone: a line of two blocks hides the loss of one.
+    def test_s3_the_192_168_block_alone_is_a_lan_hit(self):
+        self.assert_each_hits("lan", ["nas at 192." + "168.1.9 here", "192." + "168.0.0/16"])
+
+    def test_s3_the_10_block_alone_is_a_lan_hit(self):
+        self.assert_each_hits("lan", ["host 10." + "0.0.7 here", "10." + "20.30.40"])
+
+    def test_s3_the_172_16_block_is_a_lan_hit_from_end_to_end(self):
+        self.assert_each_hits("lan", ["172." + "16.0.1", "172." + "19.1.2", "172." + "20.1.2",
+                                      "172." + "29.1.2", "172." + "30.1.2", "172." + "31.0.1"])
+
+    def test_s4_a_private_networks_host_name_is_a_lan_hit(self):
+        self.assert_each_hits("lan", ["nas-box.l" + "an", "printer.inter" + "nal",
+                                      "router.home.ar" + "pa", "mybox.tail1234.ts.n" + "et"])
+
+    def test_s4_a_method_or_a_longer_word_is_no_lan_hit(self):
+        self.assert_none_hits("lan", ["obj.inter" + "nal()", "x.l" + "anes", "a.inter" + "nals",
+                                      "host.example.te" + "st"])
+
+    def test_s5_an_address_with_no_dotted_domain_or_spelled_out_is_an_email_hit(self):
+        self.assert_each_hits("email", [
+            "write to <jqz" + "@fileserver01>", "ssh jqz" + "@fileserver01",
+            "ssh -p 22 jqz" + "@fileserver01", "scp a jqz" + "@nas01:~/x",
+            "rsync -a x jqz" + "@nas01:/data", "jqz (a" + "t) example-family (do" + "t) net"])
+
+    def test_s5_a_plugin_id_a_package_pin_a_decorator_or_a_reserved_host_is_no_email_hit(self):
+        self.assert_none_hits("email", [
+            "install session" + "@agentik", "npm i pkg" + "@latest", "uses: actions/checkout" + "@v4",
+            "    @property", "tool" + "@9.9", "ssh git" + "@localhost", "<t" + "@example>",
+            "a @ b", "Jqz <jqz" + "@x> 1700000000 +0000"])
+
+    def test_s1_a_file_url_or_a_doubled_slash_home_is_a_home_hit(self):
+        """Review B1: a `/` before `/home/` names a home folder still (a `file://` URL)."""
+        self.assert_each_hits("home", ["open file:///ho" + "me/jqzample/notes.txt",
+                                       "see //ho" + "me/jqzample/notes"])
+
+    def test_s4_a_host_name_before_a_sentences_period_is_a_lan_hit(self):
+        """Review B2: a sentence's period after the suffix keeps the host name a hit."""
+        self.assert_each_hits("lan", ["The share is on nas-box.l" + "an.", "ping db01.inter" + "nal.",
+                                      "see router.home.ar" + "pa. Then", "on mybox.tail1.ts.n" + "et."])
+
+    def test_s4_a_suffix_inside_a_longer_dotted_name_is_no_lan_hit(self):
+        self.assert_none_hits("lan", ["x.l" + "an.example.org", "db.inter" + "nal.example.com",
+                                      "obj.inter" + "nal.method()", "a.l" + "an-b"])
+
+    def test_s5_an_scp_relative_path_or_an_ssh_url_is_an_email_hit(self):
+        """Review B3: the scp form with a relative remote path, and an ssh-family URL."""
+        self.assert_each_hits("email", [
+            "git clone jqz" + "@nas01:repos/x.git", "git remote add o ssh://jqz" + "@nas01/srv/x.git",
+            "sftp://jqz" + "@nas01/in", "rsync://jqz" + "@nas01/mod/"])
+
+    def test_s5_a_web_urls_userinfo_or_a_reserved_url_host_is_no_email_hit(self):
+        self.assert_none_hits("email", [
+            "http://jqz" + "@nas01:8080/x", "ssh://git" + "@localhost/x", "scp://t" + "@example/x",
+            "pkg" + "@1.2:3/x", "ssh://jqz" + "@a/x"])
+
+    def test_s7_an_accounts_public_identifier_is_an_account_hit(self):
+        self.assert_each_hits("account", [
+            "arn:aws:iam::" + "123456789012:user/x", "recipient: age" + "1" + "q" * 58,
+            "ssh-ed25519 AAA" + "AC3NzaC1lZDI1NTE5AAAA" + "B" * 40 + " x"])
+
+    def test_s7_a_bucket_arn_a_word_or_a_bare_key_type_is_no_account_hit(self):
+        self.assert_none_hits("account", [
+            "arn:aws:s3:::bucket/key", "age" + "1" + "b" * 58, "ssh-ed25519 keys", "age1 prose"])
+
+    def test_s8_a_payment_key_or_a_webhook_url_is_a_secret_hit(self):
+        self.assert_each_hits("secret", [
+            "key: s" + "k_live_" + "Q" * 24, "r" + "k_test_" + "a1" * 10,
+            "https://hooks.sla" + "ck.com/services/T00000000/B00000000/" + "X" * 24])
+
+    def test_s8_a_prefix_in_prose_or_a_publishable_key_is_no_secret_hit(self):
+        self.assert_none_hits("secret", ["the s" + "k_live_ prefix", "p" + "k_live_" + "Q" * 24,
+                                         "task" + "_live_" + "Q" * 24,
+                                         "https://hooks.sla" + "ck.com/services/"])
+
+    def test_s9_private_rows_from_a_registry_catch_a_relative_path_and_a_url(self):
+        """The private repos' names, rows of the private list a registry would generate
+        (`private<TAB>(?<![\\w.-])<name>(?![\\w-])`): a relative path or a forge URL is a hit,
+        a longer name is none. The registry's names here are made up."""
+        names = ["made-up-private-h" + "q", "zq-private-" + "repo"]
+        rows = "".join("private\t(?<![\\w.-])%s(?![\\w-])\n" % re.escape(n) for n in names)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rows.tsv")
+            Path(path).write_text(rows)
+            files = {"a.md": "../" + names[0] + "/history/x.md\n",
+                     "b.md": "https://github.com/made-up-owner/" + names[1] + "\n",
+                     "c.md": names[1] + "-public-fork\n"}
+            code, out, _ = run_files(files, "--json", env={ENV: path})
+            self.assertEqual(sorted((f["path"], f["group"]) for f in json.loads(out)["files"]),
+                             [("a.md", "private"), ("b.md", "private")])
+
 
 if __name__ == "__main__":
     unittest.main()

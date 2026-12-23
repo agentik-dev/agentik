@@ -220,13 +220,17 @@ class Help(Base):
                     "marker that holds it; on a format-2 ledger, also each block of the "
                     "archive's legacy text, and each line with no number of the archived "
                     "ledger, a superseded line among them, that holds it",
-            "render": "render [--scope tree] [--into PATH] [--check | --lint | --fold-tails] "
-                      "[--ceiling] the lint, then the generated block in the CLAUDE.md beside "
-                      "the ledger, or in PATH; --scope tree writes the ledger's `Every session "
-                      "of the tree` alone, the whole file, into the CLAUDE.md of the folder "
-                      "that holds the repo; --check and --lint print the file's loaded bytes "
-                      "beside its ceiling, and --ceiling fails a file over it; --fold-tails "
-                      "first writes each tail in force in form T2, once HEAD holds the ledger"}
+            "render": "render [--scope tree] [--into PATH] [--check | --lint | --fold-tails | "
+                      "--repair] [--ceiling] the lint, then the generated block in the CLAUDE.md "
+                      "beside the ledger, or in PATH; --scope tree writes the ledger's `Every "
+                      "session of the tree` alone, the whole file, into the CLAUDE.md of the "
+                      "folder that holds the repo; --check and --lint print the file's loaded "
+                      "bytes beside its ceiling, and --ceiling fails a file over it; --fold-tails "
+                      "first writes each tail in force in form T2, once HEAD holds the ledger; "
+                      "--repair completes a stopped format-2 write from its journal, sweeps stray "
+                      "temp files and drops duplicate adr log lines and blank lines, then "
+                      "renders; it acts only on the ledger's own files, and asks at the terminal "
+                      "before it changes a file"}
         top = self.ok("--help")
         for verb, text in tops.items():
             self.assertIn("  %-18s%s\n" % (verb, text), top, verb)

@@ -35,8 +35,11 @@ REPO = os.path.dirname(HERE)
 # -- n233: a turn cut after its own result line keeps the billed figure ---------------------------
 class TurnTest(al24.Stream):
     def test_a_timeout_after_the_result_line_books_the_billed_figure(self):
+        # ft1: the stand-in's start must reach its result line before the deadline; it took
+        # past 1 s under a loaded check (gate job 7946), so the deadline is 10 s and the stall
+        # after the result line 60 s, the group ended at the deadline either way
         seen = []
-        r = self.turn([al24.result(), "sleep 5"], timeout=1, note=lambda **f: seen.append(f))
+        r = self.turn([al24.result(), "sleep 60"], timeout=10, note=lambda **f: seen.append(f))
         self.assertEqual((r.state, r.cost_usd, r.estimated), ("timeout", 0.0421, False))
         self.assertIn({"billed": 0.0421}, seen)
 

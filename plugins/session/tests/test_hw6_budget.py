@@ -9,6 +9,7 @@ import random
 
 import pytest
 
+from agentik_runner.land import GRAFTS, NO_REPLACE
 from claude_session import cli, gate, land, machine, resolver
 
 from conftest import calm_snapshot
@@ -239,7 +240,9 @@ def test_b5_the_grant_goes_down_and_a_set_gomaxprocs_stands(w):
     kw = w.spawned[0][1]
     assert (kw["env"]["AGENTIK_CPUS"], kw["env"]["GOMAXPROCS"]) == ("2", "2")
     assert {k: v for k, v in kw["env"].items() if k not in gate.GRANT_ENV} == \
-        {**ENV, gate.JOB_MARK: e["id"]}
+        {**ENV, gate.JOB_MARK: e["id"],
+         NO_REPLACE: "1", GRAFTS: os.devnull,  # update 19 Part 1.2 (a): every job's two pins
+         "GIT_ADVICE": "0"}  # s2-gate-graft-advice R1: and the advice they bring, quiet
 
 
 def test_b5_a_check_kept_at_the_pin_still_proves_its_tree():

@@ -22,6 +22,10 @@ Each car is a branch, its head's sha and its merge file, in the order given; a t
    `stamp` target C is the car's sha and the merge is a true merge: none of a ready step's
    work is done there, so a conflict is red merge and a version that does not step is the
    check's red; the cars then land one at a time.
+   Before the merge, settle on `T..C`, T given by its commit id (`land.require_settle`): red
+   `settle` at the car, none landed (row s2-live-wiring-settle-landing, R5); a linked `refs`,
+   `refs/heads` or `refs/heads/main` is red `refs` before main's first read, before each
+   settle and before the fast-forward (R6).
 4. The merge, in the scratch at T: `git merge --no-ff --commit -F <merge-file> C`, confirmed as
    `land.merge` confirms one; in a stamped repo its tree must be C's, else red merge.
 5. Once, after the last merge, in the scratch: `scripts/plugin-version-check` where the tree
@@ -30,7 +34,10 @@ Each car is a branch, its head's sha and its merge file, in the order given; a t
    check is looked for, and a train is never a flake.
 6. Green: `require_main`, main still M0, each car's branch at its sha and its worktree clean,
    `require_no_overlap` of the scratch head, then `git merge --ff-only <scratch head>` in the
-   main checkout, which refuses a moved main and loses no commit.
+   main checkout, which refuses a moved main and loses no commit. Then main's tree must be the
+   last car's verdict tree, else red `settle-tree` at that car, main reset to M0 by `git reset
+   --merge` only where main is still S with nothing staged beyond it, and none landed; a main
+   left at S keeps every car as it is (R5).
 7. Each car's `.venv` link, worktree and branch go, as a landing's.
 
 Stdout, green: one line a car, then the train's, exit 0:
@@ -109,6 +116,8 @@ def reads(repo, cars):
         if not (os.path.isfile(car.message) and os.access(car.message, os.R_OK)):
             raise land.Red("merge-file", note="cannot read " + car.message)
         land.require_merge_text(car.message, car.branch)
+    at("refs")
+    land.require_refs(repo)
     at("main")
     land.require_main(repo)
     code, m0 = land.read(repo, "rev-parse", "--verify", "-q", land.MAIN + "^{commit}")
@@ -140,19 +149,49 @@ def scratch_path(repo, gid):
     return path
 
 
+def _safe_link_parent(base, name):
+    if not isinstance(name, str) or not name or os.path.isabs(name) or "\\" in name \
+            or "\0" in name:
+        return False
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    cur = base
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) or not os.path.isdir(cur):
+            return False
+    return True
+
+
 def scratch_add(repo, path, m0, linked, checks=None):
-    """R3: the scratch worktree at M0, then the links, each name put in `linked` once made."""
+    """R3: the scratch worktree at M0, then the safe, ignored links the main checkout holds,
+    each name put in `linked` once made (ss1 R1)."""
     if checks is None:
         checks = land.PlainChecks()
     at("worktree")
     code = land.run(repo, "git", "worktree", "add", "-q", "--detach", path, m0)
     if code != 0:
         raise land.Red("worktree", code, "git worktree add exit %d: no scratch worktree" % code)
-    for name in checks.links():
-        src, dst = os.path.join(repo, name), os.path.join(path, name)
-        if os.path.lexists(src) and not os.path.lexists(dst):
+    for name in checks.links(repo):
+        try:
+            if not _safe_link_parent(path, name):
+                note("links: %s not linked (parent folder absent in %s)" % (name, path))
+                continue
+            src, dst = os.path.join(repo, name), os.path.join(path, name)
+            if not os.path.lexists(src):
+                note("links: %s not linked (absent in %s)" % (name, repo))
+                continue
+            if os.path.lexists(dst):
+                note("links: %s not linked (already present in %s)" % (name, path))
+                continue
+            if land.read(path, "check-ignore", "-q", "--", name)[0] != 0:
+                note("links: %s not linked (not ignored in %s)" % (name, path))
+                continue
             os.symlink(os.path.realpath(src), dst)
             linked.append(name)
+        except Exception as err:
+            note("links: %s not linked (%s: %s)" % (name, type(err).__name__, err))
 
 
 def listed(repo, path):
@@ -281,6 +320,49 @@ def after_check(repo, cars, m0, s):
     at("sha")
     if ours != m0:
         land.require_main_unmoved(repo, m0, s, cars[0].branch)
+    at("refs")
+    land.require_refs(repo)
+
+
+def settle_car(repo, car, ours):
+    """R5 (s2-live-wiring-settle-landing): settle on `T..C`, T the scratch head as a commit id,
+    before the car's merge; red `settle` at the car. The tree settle screened."""
+    at("settle", car)
+    note("settle: %s..%s in %s" % (ours, car.copy, repo))
+    return land.require_settle(repo, car.copy, ours)
+
+
+def merged_tree(scratch, car, new, screened):
+    """Review 1, B2: the scratch head after the car's merge has the tree settle screened for
+    that car, every car and not the last alone; else red `settle-tree` at the car, before the
+    check, and none landed (main is not yet moved)."""
+    at("settle-tree", car)
+    code, now = land.read(scratch, "rev-parse", "--verify", "-q", new + "^{tree}")
+    if code == 0 and now == screened:
+        return
+    raise land.Red("settle-tree", 1, "the merge of %s at %s makes tree %s, not %s, the tree "
+                   "settle screened for %s" % (car.copy, new, now or "(unread)", screened,
+                                               car.branch))
+
+
+def settled_tree(repo, car, m0, s, screened):
+    """R5: after the fast-forward, main's tree is the last car's verdict tree; else red
+    `settle-tree` at that car, main reset to M0 only where main is still the scratch head and
+    nothing is staged beyond it (`land.take_back`), and then none landed. Where main stays at S
+    the cars are left as they are, for a person."""
+    global MOVED, TRIED, CLEANING
+    at("settle-tree", car)
+    code, now = land.read(repo, "rev-parse", "--verify", "-q", land.MAIN + "^{tree}")
+    if code == 0 and now == screened:
+        return
+    why = "main's new tree %s is not %s, the tree settle screened for %s" \
+        % (now or "(unread)", screened, car.branch)
+    took = land.take_back(repo, m0, s)
+    if land.read(repo, "rev-parse", "-q", "--verify", land.MAIN)[1] == m0:
+        MOVED = TRIED = ""
+    else:
+        CLEANING = True
+    raise land.Red("settle-tree", 1, why + "; " + took)
 
 
 def forward(repo, s):
@@ -359,9 +441,12 @@ def train(repo, cars, name, log=None, root=None, gid=None, checks=None):
     try:
         scratch = scratch_path(repo, gid)
         scratch_add(repo, scratch, m0, linked, checks=checks)
+        screened = None
         for car in cars:
             ready_car(scratch, car, s, stamped)
+            screened = settle_car(repo, car, s)
             s = merge_car(scratch, car, s, stamped)
+            merged_tree(scratch, car, s, screened)
         if stamped:
             version_step(scratch)
         unscanned = scans(scratch, "%s..%s" % (m0, s))
@@ -381,6 +466,7 @@ def train(repo, cars, name, log=None, root=None, gid=None, checks=None):
                 MOVED = s
             if cut:
                 raise cut
+        settled_tree(repo, cars[-1], m0, s, screened)
     finally:
         if scratch:
             cut = scratch_remove(repo, scratch, linked)

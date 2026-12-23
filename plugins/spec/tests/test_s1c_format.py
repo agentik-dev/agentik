@@ -110,18 +110,22 @@ class TheTable(Lint):
 
 
 class TheVerb(Lint):
-    """R4, section 3 lines 1 and 6: `agentik-spec lint` gives reqlint's bytes and exit."""
+    """R4, section 3 lines 1 and 6: `agentik-spec lint` gives reqlint's bytes and exit, given
+    the key's proposals log (row sp1 R3): no case's key has one, so the program is given an
+    empty log, and an answer line of a case is refused."""
 
     def test_every_case_through_the_verb_gives_the_programs_bytes(self):
         for c in CASES:
             for more in ((), ("--json",)):
                 with self.subTest(c["name"], json=bool(more)):
                     words = self.argv_of(c, *more)
-                    alone = self.program(*words)
+                    alone = self.program(*words + ["--proposals", os.devnull])
                     verb = self.run_argv([LAUNCHER, "lint"] + words)
                     self.assertEqual((verb.returncode, verb.stdout, verb.stderr),
                                      (alone.returncode, alone.stdout, alone.stderr))
-                    self.assertEqual(verb.returncode, c["exit"])
+                    unlogged = b"is not in the proposals log" in verb.stdout
+                    self.assertEqual(verb.returncode, 1 if unlogged and not c["exit"]
+                                     else c["exit"])
 
     def test_lint_with_no_file_exits_2_on_one_stderr_line(self):
         for words in ([], ["--json"], ["--nosuch"]):

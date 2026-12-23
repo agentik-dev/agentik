@@ -28,7 +28,7 @@ DROP = resolver.GATE_DEFAULTS["check_drop"][0]     # the one name check_drop hel
 DEFAULT_DROP = [DROP, "CLAUDE_CODE_*", "CLAUDE_SESSION_*", "CLAUDE_PID", "CLAUDE_EFFORT",
                 "CLAUDECODE", "AI_AGENT", "*_SESSION_ID", "SSH_AUTH_SOCK", "OLDPWD", "SHLVL", "_"]
 KEYS = {"id", "key", "started", "ended", "tree", "head", "main", "worktree", "links", "exit",
-        "cut", "clean", "env"}
+        "cut", "clean", "uid", "tools", "env"}
 
 
 def run(*argv):

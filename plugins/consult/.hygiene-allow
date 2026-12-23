@@ -18,3 +18,6 @@ plugin/lib/consult/checkers/doclint: renamed  # check's own copy of scripts/docl
 plugin/lib/consult/table.py: sibling  # the checkers' table names the ledger tool, its files and its install line
 tests/fixtures/recorded.json: sibling  # outputs recorded from the ledger tool's real runs
 .hygiene-allow: sibling  # this file names the ledger tool's paths
+# The range scan reads each commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under (hq row hp1 R8).
+(commit identity)/*@users.noreply.github.com: identity

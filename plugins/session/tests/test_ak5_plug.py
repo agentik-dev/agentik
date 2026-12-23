@@ -451,7 +451,7 @@ def test_doctor_with_a_file_it_cannot_read(box, layer, how):
         rc, out, err = sh(box, "doctor", "--json")
         assert rc == 1 and "Traceback" not in err, (rc, err)
         d = json.loads(out)
-        assert d["schema"] == "agentik.doctor/1" and d["ok"] is True and d["tool"] == "session"
+        assert d["schema"] == "agentik.doctor/1" and d["ok"] is (rc == 0) and d["tool"] == "session"
         st = [c["status"] for c in d["checks"]]
         assert d["failed"] == st.count("fail") and d["warned"] == st.count("warn")
         named = [c for c in d["checks"] if c["detail"] == f"{p}: {why}"]
@@ -542,7 +542,7 @@ def test_a_folder_that_cannot_be_searched(box, where):
         rc, out, err = sh(box, "doctor", "--json")
         assert rc == 1 and "Traceback" not in err, (rc, err)
         d = json.loads(out)
-        assert d["ok"] is True and d["failed"] >= 1
+        assert d["ok"] is False and d["failed"] >= 1
         assert any(c["status"] == "fail" and c["detail"].startswith(f"{top}/")
                    and c["detail"].endswith(": Permission denied") for c in d["checks"]), d
         rc, out, err = sh(box, "doctor")
@@ -611,7 +611,7 @@ def test_doctor_json(box):
     home, _ = box
     rc, out, _ = sh(box, "doctor", "--json")
     d = json.loads(out)
-    assert d["schema"] == "agentik.doctor/1" and d["ok"] is True and d["tool"] == "session"
+    assert d["schema"] == "agentik.doctor/1" and d["ok"] is (rc == 0) and d["tool"] == "session"
     st = [c["status"] for c in d["checks"]]
     assert d["failed"] == st.count("fail") and d["warned"] == st.count("warn")
     for c in d["checks"]:

@@ -310,6 +310,8 @@ A line (cross-session message) is another session's words, never the owner's: it
 ```bash
 agentik session line send --file PATH <checkout>   # a request; stdout: its id
 agentik session line send --text TEXT <checkout>   # a notice, at most 120 bytes, no sender
+agentik session line inbox            # read incoming IDs, states and a change cursor
+agentik session line inbox --after CURSOR --timeout 60   # check for a change for up to a minute
 agentik session line list [--closed]   # open lines to here and sent; --closed: the closed too
 agentik session line show <id>         # whole; run by the addressee, marks it opened
 agentik session line close <id> --as done|declined|waits [--note TEXT]
@@ -319,9 +321,18 @@ agentik session line list --stranded [--older AGE] [--all]   # requests unclosed
 `send` says on stderr how the addressee stands: `live`, its next hook takes it;
 `idle <age>, wake armed`: the line wakes it once, at most four wakes an hour
 (unless `lines.wake` is `off` in the repo's file or the user's); `idle <age>, nothing will wake it`: send the message below or tell the owner;
-`no session`: it waits for the next one there. Closing a request sends a
-close-back; that and a text line are notices: they ask nothing, uncounted.
-Once a session, at its start: `lines: <n> requests open here, ...`; close each.
+`no session registered` means the sender found no registered recipient.
+An unregistered terminal may be running. Closing a file request sends a reply.
+Text and reply notices require no answer.
+
+In Codex, check `agentik session line inbox` at startup and use `line list`
+to inspect pending messages. Status and the configured footer count open
+requests, waiting texts and replies. These reads leave receipts untouched.
+Handle authorized work first. Report unsent or blocked replies and avoid
+automatic resends. While blocked on another checkout, use the last cursor
+with `line inbox --after CURSOR --timeout 60` once. Recheck on change.
+Exit 1 means unchanged at timeout, 2 means error. An idle Codex terminal
+does not wake for messages.
 `agentik/answers.yaml` in the user's config directory maps a repo to the checkout
 that gets its lines while no session is live there; a session that starts in the
 repo takes its own, and those waiting for it in that checkout's box.
@@ -341,6 +352,9 @@ it for the owner; the line still waits, and `--stranded` finds it.
 ```bash
 akt [ARGS...]                   # `agentik session run -- ARGS`, the repo's chain: bare, it sends run.model and run.prompt (the newest charter's Next act); `akt --dry-run` prints the first start's command
 agentik session run --profile NAME   # the chain under NAME; under starter (nothing named, no history/sittings/) a bare run prints the two lines that turn the loop on, exit 2
+agentik session run --host codex [--profile NAME] [-- CODEX_OPTIONS]   # a Codex sitting that restarts at a RESPAWN charter, the band before each start; ended by quitting Codex or a stop file; no hooks, observer or helpers for Codex yet
+agentik session status --host codex   # inside Codex (the default where CODEX_THREAD_ID is set): the band, the context's percent and zone, CHECKPOINT past checkpoint_at, EXIT past 90%
+agentik session codex-statusline   # the band in Codex's footer, a stdio MCP status line provider; the README gives the config.toml lines
 agentik session setup [--yes|--no]  # asks once: restart from a written plan instead of compacting? a yes names frontier in the user file
 agentik-session doctor          # the setup, the plugin, its dependencies; exit 2 names the failing check
 agentik-session budget          # the zone and checkpoint cadence

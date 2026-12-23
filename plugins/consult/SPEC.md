@@ -20,3 +20,4 @@ tag-manual: manual
 - 1.4 `check` MUST NOT start a model.
 - 1.5 `review` MUST start only on a person's command, never from a hook, a schedule or another tool.
 - 1.6 `review` MUST write a proposed rewrite outside the repo under review.
+- 2.1 `check` MUST verify, in an external-mode repository, by a live uncached `git status --porcelain`, that no tracked or untracked suite or Augment file is in it.

@@ -13,7 +13,7 @@ import sys
 from unittest import mock
 
 import decisions
-from decisions import ask
+from decisions import ask, batchaccept
 from tests.hermetic import SAMPLE, Hermetic
 
 ANSWER = "**Your answer:**"
@@ -30,6 +30,11 @@ QUESTIONS = (
 HOLD = ("import fcntl, sys\nf = open(sys.argv[1], 'a')\nfcntl.flock(f, fcntl.LOCK_EX)\n"
         "print('held', flush=True)\nsys.stdin.read()\n")
 LIB = os.path.dirname(os.path.dirname(os.path.abspath(decisions.__file__)))
+# s2-live-wiring-reply-tty R1 to R3: a person at a terminal of their own, with no agent among the
+# ancestors, here and in a child on a pty (`python -m decisions` with the ancestors replaced)
+PERSON = {"env": lambda: {}, "ancestors": lambda: ["zsh", "login"], "tty": io.BytesIO}
+CHILD = [sys.executable, "-c", "import sys; from decisions import batchaccept, cli; "
+         "batchaccept.HOST['ancestors'] = lambda: ['zsh', 'login']; sys.exit(cli.main())"]
 
 
 def sha(path):
@@ -61,6 +66,9 @@ class Reply(Hermetic):
         self.stdin = mock.patch.object(sys, "stdin", io.StringIO(""))
         self.stdin.start()
         self.addCleanup(self.stdin.stop)
+        self.person = mock.patch.dict(batchaccept.HOST, PERSON)
+        self.person.start()
+        self.addCleanup(self.person.stop)
 
     def read(self, path):
         with open(path, encoding="utf-8", newline="") as handle:
@@ -311,7 +319,7 @@ class Line6Ask(Reply):
     def pty(self, typed):
         master, slave = os.openpty()
         env = dict(os.environ, PYTHONPATH=LIB)
-        child = subprocess.Popen([sys.executable, "-m", "decisions", "reply", str(self.n),
+        child = subprocess.Popen(CHILD + ["reply", str(self.n),
                                   "--say", "north", "--ledger", self.ledger], stdin=slave,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                                  cwd=self.pear)

@@ -272,7 +272,8 @@ class HostDetectionAndSetupTest(SuitePlaneBase):
         self.assertEqual(rc, 0, out + err)
         res = json.loads(out)
         self.assertTrue(res["ok"])
-        self.assertTrue(os.path.isfile(os.path.join(self.work, ".augment", "rules", "agentik.md")))
+        self.assertFalse(os.path.exists(os.path.join(self.work, ".augment")))
+        self.assertTrue(os.path.isfile(os.path.join(self.home, ".augment", "settings.json")))
         self.assertTrue(os.path.isfile(os.path.join(self.bindir, "agentik-harness")))
 
     def test_setup_update_and_remove_host_claude_preserves_marketplace_flow(self):
@@ -592,7 +593,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
                 ],
             }, mf)
         with open(os.path.join(pdir, "known_marketplaces.json"), "w", encoding="utf-8") as mkf:
-            json.dump({"agentik": {"source": {"source": "github", "repo": "agentik-dev/agentik-commons"},
+            json.dump({"agentik": {"source": {"source": "github", "repo": "agentik-dev/agentik"},
                                    "installLocation": mk_loc}}, mkf)
         with open(os.path.join(self.home, "versions.json"), "w", encoding="utf-8") as vf:
             json.dump({"session@agentik": "1.0.0", "harness@agentik": "0.2.8"}, vf)

@@ -38,7 +38,7 @@ SETTING_KEYS = {"key", "value", "default", "type", "choices", "summary", "source
 CHANGE_KEYS = {"kind", "command", "path", "block", "note"}
 WARNING_KEYS = {"key", "reason", "value", "path", "line"}
 LAYER_KEYS = {"name", "path", "present", "travels"}
-MARKET_REMEDY = "claude plugin marketplace add agentik-dev/agentik-commons"
+MARKET_REMEDY = "claude plugin marketplace add agentik-dev/agentik"
 
 STUB = """#!/bin/sh
 case "$*" in
@@ -48,7 +48,7 @@ case "$*" in
   *) exit 1 ;;
 esac
 """
-KNOWN_MARKET = '[{"name":"agentik","source":"github","repo":"agentik-dev/agentik-commons"}]'
+KNOWN_MARKET = '[{"name":"agentik","source":"github","repo":"agentik-dev/agentik"}]'
 KNOWN_PLUGINS = '[{"id":"respeak@agentik","version":"0.6.0","scope":"user"}]'
 # A fork's install of this very folder, from the made-up marketplace acme-tools.
 FORK_PLUGINS = ('[{"id":"respeak@acme-tools","version":"0.12.6-acme.1","scope":"user","installPath":"%s"}]'
@@ -173,7 +173,7 @@ class Describe(Case):
         self.assertIn({"name": "PyYAML", "kind": "package", "optional": False},
                       [{k: n[k] for k in ("name", "kind", "optional")} for n in obj["needs"]])
         self.assertIn(("claude", "program", True), [(n["name"], n["kind"], n["optional"]) for n in obj["needs"]])
-        self.assertEqual([v["name"] for v in obj["verbs"]], ["describe", "doctor", "config"])
+        self.assertEqual([v["name"] for v in obj["verbs"]], ["describe", "doctor", "config", "render", "check", "measure"])
         self.assertFalse(any(v["top"] for v in obj["verbs"]))
         self.assertEqual(obj["reads"], [
             {"kind": "config", "name": "settings", "argv": ["describe", "config", "--json"]},
@@ -219,7 +219,7 @@ class Config(Case):
             res = rc.resolve(target=self.box.proj)
         want = [k for k, _ in leaves(res.config) if k not in ("version", "schema")]
         self.assertEqual(sorted(s["key"] for s in obj["settings"]), sorted(want))
-        self.assertEqual(len(obj["settings"]), 121)  # four leaves per shipped profile
+        self.assertEqual(len(obj["settings"]), 120)  # four leaves per shipped profile; three corpus pointers became style.packs and style.extra_corpora
         for s in obj["settings"]:
             self.assertEqual(s["value"], s["default"], s["key"])
             self.assertEqual(s["source"]["layer"], "default", s["key"])
@@ -337,7 +337,7 @@ class Dotted(Case):
     """R1-F2: a file key spelt with a dot is unknown: no second setting, the real one sourced where
     its value comes from, and one `unknown` warning at the dotted key's own line."""
 
-    COUNT = 121  # four leaves per shipped profile
+    COUNT = 120  # four leaves per shipped profile; three corpus pointers became two pack keys
 
     def dotted(self, files, key, value, source, warning):
         for name, text in files.items():

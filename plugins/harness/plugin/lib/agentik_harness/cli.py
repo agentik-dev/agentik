@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import shlex
 import shutil
@@ -12,7 +13,7 @@ from agentik_term import term
 
 from . import VERSION
 from .band import cmd_band
-from .conversations_client import cmd_respawn, cmd_spawn
+from .conversations_client import cmd_handover, cmd_respawn, cmd_spawn
 from .decisions_bridge import cmd_ask, cmd_render
 from .exec_run import cmd_exec
 from .hooks import cmd_hook
@@ -21,7 +22,7 @@ from .run_bounded import cmd_run_bounded
 from .session_loop import cmd_session
 from .statusline import cmd_statusline
 from .sync import cmd_sync
-from .term_io import make_term, refuse
+from .term_io import make_term, refuse, term_from_args
 from .vocabulary import cmd_vocabulary
 
 __all__ = [
@@ -44,15 +45,24 @@ HARNESS_ONLY_SUMMARIES = {
     "ask": "emit open owner questions as Antigravity ask_question or Claude JSON",
     "spawn": "start a new Antigravity conversation via ConversationService",
     "respawn": "start a successor conversation from a sitting charter or an out-of-tree handover",
+    "handover": "clear an abandoned conversation handover pointer",
     "statusline": "render the unified single-line Agentik TUI status bar for Antigravity, Claude Code, and Auggie",
     "hook": "handle Antigravity and Auggie lifecycle hooks",
     "run-bounded": "run a noisy command, spill full output under XDG state, print at most 4 KB",
     "session": "launch the configured host session (agy, claude, or auggie) with in-tab handover reattachment",
     "exec": "run one non-interactive prompt via subscription, api, or local lane",
+    "milestone": "atomically distill milestone STATE.md, DELTA-m<M>.md, and snapshot-open.json",
+    "holdouts": "run blind post-build holdout features in a registered target checkout",
     "tasks": "runs agentik decisions rows, arguments passed through",
     "message": "runs agentik session line, arguments passed through",
     "check-queue": "runs agentik session gate, arguments passed through",
     "batch-merge": "runs agentik session gate train, arguments passed through",
+    "work": "import, list, inspect, and close SQLite-backed work items",
+    "findings": "list and update severity levels on SQLite-backed findings",
+    "state": "export deterministic SQLite operational state snapshots",
+    "repo": "list and verify repository postures, instruction files, and leases",
+    "target": "register and verify external target stubs with zero target footprint",
+    "search": "search repo-scoped SQLite FTS5 records and optional Markdown",
 }
 
 # design/48 section 1.1 (row mh1b R2): a standard-term verb that hands every word after it,
@@ -173,6 +183,223 @@ def _alias_split(argv):
     return None
 
 
+def _load_agentik_core():
+    """Import vendored or PYTHONPATH `agentik_core` (`distill`, `holdouts`, `state_db`)."""
+    vendor_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "_vendor",
+    )
+    if os.path.isdir(vendor_dir) and vendor_dir not in sys.path:
+        sys.path.append(vendor_dir)
+    from agentik_core import distill, holdouts, state_db
+    return distill, holdouts, state_db
+
+
+def _default_state_db_path(repo, explicit_db, env_map):
+    if explicit_db:
+        return os.path.expanduser(explicit_db)
+    if env_map.get("AGENTIK_STATE_DB"):
+        return os.path.expanduser(env_map["AGENTIK_STATE_DB"])
+    repo_db = os.path.join(repo, "state", "state.db")
+    if os.path.isfile(repo_db):
+        return repo_db
+    state_home = env_map.get("XDG_STATE_HOME")
+    if not state_home:
+        home = env_map.get("HOME") or os.path.expanduser("~")
+        state_home = os.path.join(home, ".local", "state")
+    xdg_db = os.path.join(state_home, "agentik", "state.db")
+    if os.path.isfile(xdg_db) or os.path.isdir(os.path.dirname(xdg_db)):
+        return xdg_db
+    return repo_db
+
+
+def cmd_milestone(args, out, err):
+    """Handle `agentik milestone distill <M>`."""
+    t = term_from_args(args, out=out, err=err)
+    gflags = getattr(args, "_global_flags", None) or {}
+    json_mode = bool(getattr(args, "json", False) or gflags.get("json_mode", False))
+    action = getattr(args, "milestone_action", None)
+    if action != "distill":
+        if json_mode:
+            t.json({"ok": False, "error": "missing subcommand: distill"})
+            return 2
+        return refuse(
+            t, "milestone", "missing subcommand: distill", fix="agentik milestone distill --help"
+        )
+
+    env_map = os.environ if getattr(args, "_env", None) is None else args._env
+    repo = args.repo or os.getcwd()
+    db_path = _default_state_db_path(repo, args.db, env_map)
+
+    distill, _holdouts, state_db = _load_agentik_core()
+
+    items = None
+    raw_items = []
+    if args.items_file:
+        try:
+            with open(args.items_file, "rb") as fh:
+                raw_text = fh.read().decode("utf-8")
+            state_db._check_json_depth(raw_text)
+            loaded = json.loads(raw_text)
+            if not isinstance(loaded, list):
+                raise ValueError("--items-file must hold a JSON array")
+            raw_items.extend(loaded)
+        except (OSError, UnicodeDecodeError, RecursionError, ValueError) as exc:
+            if json_mode:
+                t.json({"ok": False, "error": str(exc)})
+                return 2
+            return refuse(t, "milestone distill", str(exc))
+    if args.items:
+        raw_items.extend(args.items)
+    if args.items_file or args.items:
+        items = raw_items
+
+    conn = None
+    try:
+        conn = state_db.open(db_path)
+        result = distill.distill_milestone(
+            conn, repo, args.milestone, items=items, out_dir=args.out_dir
+        )
+    except (distill.DistillError, state_db.StateError, OSError) as exc:
+        if json_mode:
+            t.json({"ok": False, "error": str(exc)})
+            return 2
+        return refuse(t, "milestone distill", str(exc))
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    payload = dict(result)
+    payload["ok"] = True
+    if json_mode:
+        t.json(payload)
+        return 0
+    t.reading(
+        header="agentik milestone distill m%s" % result["milestone"],
+        grade="healthy",
+        rows=[
+            {"state": "ok", "label": "STATE.md", "finding": result["state_path"]},
+            {"state": "ok", "label": "DELTA", "finding": result["delta_path"]},
+            {"state": "ok", "label": "snapshot", "finding": result["snapshot_path"]},
+            {
+                "state": "ok",
+                "label": "counts",
+                "finding": "%d delta, %d open work items, %d parked S3 findings"
+                % (
+                    result["delta_count"],
+                    result["open_work_items"],
+                    result["parked_s3_findings"],
+                ),
+            },
+        ],
+        passed=4,
+        all_rows=True,
+    )
+    return 0
+
+
+def cmd_holdouts(args, out, err):
+    """Handle `agentik holdouts run <target>` without leaking assertion diffs or scenario text."""
+    t = term_from_args(args, out=out, err=err)
+    gflags = getattr(args, "_global_flags", None) or {}
+    json_mode = bool(getattr(args, "json", False) or gflags.get("json_mode", False))
+    action = getattr(args, "holdouts_action", None)
+    if action != "run":
+        if json_mode:
+            t.json({"ok": False, "error": "missing subcommand: run"})
+            return 2
+        return refuse(
+            t, "holdouts", "missing subcommand: run", fix="agentik holdouts run --help"
+        )
+
+    env_map = os.environ if getattr(args, "_env", None) is None else args._env
+    repo = args.repo or os.getcwd()
+    explicit_db = args.db or env_map.get("AGENTIK_STATE_DB")
+    if explicit_db:
+        db_path = os.path.expanduser(explicit_db)
+    else:
+        cand = _default_state_db_path(repo, None, env_map)
+        db_path = cand if os.path.isfile(cand) else None
+
+    _distill, holdouts, state_db = _load_agentik_core()
+
+    conn = None
+    try:
+        if db_path is not None:
+            conn = state_db.open(db_path, readonly=True)
+        result = holdouts.run_holdouts(
+            repo,
+            args.target,
+            conn=conn,
+            retries=args.retries,
+            gherkin_run=args.gherkin_run,
+            env=env_map,
+        )
+    except holdouts.HoldoutError as exc:
+        rc = getattr(exc, "exit_code", 1)
+        if json_mode:
+            t.json({"ok": False, "target": args.target, "error": str(exc)})
+            return rc
+        return refuse(t, "holdouts run", str(exc), state="failed", exit_code=rc)
+    except (state_db.StateError, ValueError) as exc:
+        if json_mode:
+            t.json({"ok": False, "target": args.target, "error": str(exc)})
+            return 2
+        return refuse(t, "holdouts run", str(exc), exit_code=2)
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    rc = 0 if result["ok"] else 1
+    if json_mode:
+        t.json(result)
+        return rc
+    rows = [
+        {
+            "state": "ok" if result["ok"] else "fail",
+            "label": result["target"],
+            "finding": "%d passed, %d failed, %d total (attempts: %d)"
+            % (result["passed"], result["failed"], result["total"], result["attempts"]),
+        }
+    ]
+    if result["failed_tags"]:
+        rows.append(
+            {
+                "state": "fail",
+                "label": "failed_tags",
+                "finding": ", ".join(result["failed_tags"]),
+            }
+        )
+    t.reading(
+        header="agentik holdouts run %s" % result["target"],
+        grade="healthy" if result["ok"] else "unhealthy",
+        rows=rows,
+        passed=result["passed"],
+        need=result["failed"],
+        all_rows=True,
+    )
+    return rc
+
+
+def _core_verb(mod_name, fn_name):
+    def _runner(args, out, err):
+        import importlib
+        mod = importlib.import_module("agentik_core." + mod_name)
+        return getattr(mod, fn_name)(args, out, err)
+    return _runner
+
+
+_I1_REFUSAL_SCHEMAS = {
+    "work": "agentik.rows/1",
+    "findings": "agentik.decisions.backlog/1",
+    "state": "agentik.snapshot/1",
+    "repo": "agentik.repo/1",
+    "target": "agentik.target/1",
+    "search": "agentik.search/1",
+}
+
 HARNESS_ONLY_VERBS = {
     "sync": cmd_sync,
     "band": cmd_band,
@@ -182,12 +409,21 @@ HARNESS_ONLY_VERBS = {
     "ask": cmd_ask,
     "spawn": cmd_spawn,
     "respawn": cmd_respawn,
+    "handover": cmd_handover,
     "statusline": cmd_statusline,
     "hook": cmd_hook,
     "run-bounded": cmd_run_bounded,
     "session": cmd_session,
     "start": cmd_session,
     "exec": cmd_exec,
+    "milestone": cmd_milestone,
+    "holdouts": cmd_holdouts,
+    "work": _core_verb("work_cli", "cmd_work"),
+    "findings": _core_verb("work_cli", "cmd_findings"),
+    "state": _core_verb("work_cli", "cmd_state"),
+    "repo": _core_verb("repo_cli", "cmd_repo"),
+    "target": _core_verb("repo_cli", "cmd_target"),
+    "search": _core_verb("search_cli", "cmd_search"),
 }
 for _alias in EXEC_ALIASES:
     HARNESS_ONLY_VERBS[_alias] = _alias_exec(_alias)
@@ -199,6 +435,27 @@ for _v in SUITE_VERB_SUMMARIES:
         VERBS[_v] = _suite_verb(_v)
 
 
+class _DriverFlagAction(argparse.Action):
+    """Store both `driver` and `host` attributes so `--driver` and deprecated `--host` alias cleanly."""
+
+    def __call__(self, _parser, namespace, values, _option_string=None):
+        setattr(namespace, "driver", values)
+        setattr(namespace, "host", values)
+
+
+def _add_driver_flag(subparser, choices, default, help_text=None):
+    subparser.add_argument(
+        "--driver",
+        "--host",
+        dest="host",
+        action=_DriverFlagAction,
+        choices=choices,
+        default=default,
+        help=help_text,
+    )
+    subparser.set_defaults(driver=default, host=default)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="agentik harness",
@@ -208,7 +465,8 @@ def build_parser():
     subs = parser.add_subparsers(dest="verb", metavar="<verb>")
 
     p_sync = subs.add_parser("sync", help=HARNESS_ONLY_SUMMARIES["sync"])
-    p_sync.add_argument("--host", choices=("agy", "claude", "auggie", "all"), default="all")
+    _add_driver_flag(p_sync, choices=("agy", "claude", "auggie", "codex", "all"), default="all")
+    p_sync.add_argument("--instructions", action="store_true")
     p_sync.add_argument("--plugin-dir", default=None, help="override Antigravity plugin destination")
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.add_argument("--check", action="store_true",
@@ -219,10 +477,15 @@ def build_parser():
 
     # `quota` (design/48 section 1.1, row mh1b R1) is the standard term for `band`: one flag set.
     for band_verb in ("band", "quota"):
-        p_band = subs.add_parser(band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb])
+        p_band = subs.add_parser(
+            band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb],
+            description="Show credit usage and context. Auggie displays the current session's "
+                        "latest matching hook measurement for up to 180 seconds. Missing or stale "
+                        "context shows a reason. Credit availability determines the exit status.",
+        )
         p_band.add_argument("--repo", default=None)
         p_band.add_argument("--model", default=None)
-        p_band.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default=None)
+        _add_driver_flag(p_band, choices=("auto", "agy", "claude", "auggie"), default=None)
         p_band.add_argument("--refresh", action="store_true")
         p_band.add_argument("--json", action="store_true")
 
@@ -274,7 +537,8 @@ def build_parser():
     p_src.add_argument("--handover", default=None, metavar="FILE", help="explicit handover file")
     p_respawn.add_argument(
         "--mode", choices=("interactive", "unattended"), default=None,
-        help=("interactive: orient-and-park successor; unattended: successor runs Next act "
+        help=("interactive: successor prints a readiness summary, then runs Next act, pausing "
+              "only on an owner's decision; unattended: successor runs Next act "
               "(default: $AGENTIK_SESSION_MODE, then the predecessor meter's session_mode, then "
               "the charter's Mode line, else unattended for charters and interactive for handovers)"),
     )
@@ -294,12 +558,21 @@ def build_parser():
     p_respawn.add_argument("--dry-run", action="store_true")
     p_respawn.add_argument("--json", action="store_true")
 
+    p_ho = subs.add_parser(
+        "handover",
+        help=HARNESS_ONLY_SUMMARIES["handover"],
+        description="Explicit Draft 155 cleanup verb for an abandoned conversation handover pointer.",
+    )
+    p_ho.add_argument("action", choices=("clear",), help="handover pointer action")
+    p_ho.add_argument("conversation_id", metavar="CID", help="conversation id whose pointer to clear")
+    p_ho.add_argument("--json", action="store_true")
+
     p_sline = subs.add_parser("statusline", help=HARNESS_ONLY_SUMMARIES["statusline"])
-    p_sline.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default="auto")
+    _add_driver_flag(p_sline, choices=("auto", "agy", "claude", "auggie"), default="auto")
     p_sline.add_argument("--no-color", action="store_true")
 
     p_hook = subs.add_parser("hook", help=HARNESS_ONLY_SUMMARIES["hook"])
-    p_hook.add_argument("--host", choices=("auto", "agy", "auggie"), default="auto")
+    _add_driver_flag(p_hook, choices=("auto", "agy", "auggie"), default="auto")
     p_hook.add_argument(
         "event",
         choices=(
@@ -344,9 +617,11 @@ def build_parser():
             "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`."
         ),
     )
-    p_sess.add_argument(
-        "--host", choices=("auto", "agy", "claude", "auggie"), default=None,
-        help="target host (default: $AGENTIK_HOST, then defaults.host in config, else auto)",
+    _add_driver_flag(
+        p_sess,
+        choices=("auto", "agy", "claude", "auggie"),
+        default=None,
+        help_text="target driver (default: $AGENTIK_DRIVER, $AGENTIK_HOST, defaults.host in config, else auto)",
     )
     p_sess.add_argument(
         "--profile", default=None, metavar="NAME",
@@ -372,6 +647,8 @@ def build_parser():
         "--harness-help", action="help",
         help="show wrapper options and exit (pass -- --help for the host CLI's own help)",
     )
+    p_sess.add_argument("--handover", "--charter", metavar="FILE",
+                        help="start fresh Auggie work from a handover's Next act")
     p_sess.add_argument("--auto-rotate", action="store_true",
                         help="also switch hands-free after the handover sits idle (default: "
                              "context.auto_rotate_tui)")
@@ -393,9 +670,11 @@ def build_parser():
             "stamping `<state_root>/runs/<run_id>.json` for `agentik observer`."
         ),
     )
-    p_exec.add_argument(
-        "--host", choices=("auto", "claude", "agy", "auggie"), default=None,
-        help="target host for subscription lane (default: $AGENTIK_HOST > defaults.host > auto)",
+    _add_driver_flag(
+        p_exec,
+        choices=("auto", "claude", "agy", "auggie"),
+        default=None,
+        help_text="target driver for subscription lane (default: $AGENTIK_DRIVER > $AGENTIK_HOST > defaults.host > auto)",
     )
     p_exec.add_argument(
         "--lane", choices=("subscription", "api", "local"), default=None,
@@ -412,9 +691,152 @@ def build_parser():
     p_exec.add_argument("--json", action="store_true", help="emit structured JSON output or plan")
     p_exec.add_argument("prompt_words", nargs="*", metavar="[--] PROMPT")
 
+    p_ms = subs.add_parser(
+        "milestone",
+        help=HARNESS_ONLY_SUMMARIES["milestone"],
+        description="Atomically distill milestone STATE.md, DELTA-m<M>.md, and state/snapshot-open.json.",
+    )
+    p_ms.add_argument("--json", action="store_true", help="emit structured JSON output")
+    ms_subs = p_ms.add_subparsers(dest="milestone_action", metavar="<action>")
+    p_ms_distill = ms_subs.add_parser(
+        "distill",
+        help="write STATE.md, DELTA-m<M>.md, and state/snapshot-open.json atomically",
+    )
+    p_ms_distill.add_argument("milestone", metavar="M", help="milestone identifier (for example 4)")
+    p_ms_distill.add_argument("--repo", default=None, metavar="DIR", help="product repository root")
+    p_ms_distill.add_argument("--db", default=None, metavar="FILE", help="state.db path")
+    p_ms_distill.add_argument("--out-dir", default=None, metavar="DIR", help="output directory override")
+    p_ms_distill.add_argument(
+        "--item", action="append", dest="items", default=None, metavar="TEXT",
+        help="delta item text carrying <key>:R<n>.<k> or [non-spec] (repeatable)",
+    )
+    p_ms_distill.add_argument(
+        "--items-file", default=None, metavar="FILE",
+        help="JSON file holding an array of delta items",
+    )
+    p_ms_distill.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                              help="emit structured JSON output")
+
+    p_ho = subs.add_parser(
+        "holdouts",
+        help=HARNESS_ONLY_SUMMARIES["holdouts"],
+        description="Run blind post-build holdout features in a registered target checkout.",
+    )
+    p_ho.add_argument("--json", action="store_true", help="emit structured JSON output")
+    ho_subs = p_ho.add_subparsers(dest="holdouts_action", metavar="<action>")
+    p_ho_run = ho_subs.add_parser(
+        "run",
+        help="execute holdouts/<target>/*.feature and report counts and failed tags only",
+    )
+    p_ho_run.add_argument("target", metavar="TARGET", help="registered holdout target name")
+    p_ho_run.add_argument("--repo", default=None, metavar="DIR", help="product repository root")
+    p_ho_run.add_argument("--db", default=None, metavar="FILE", help="state.db path")
+    p_ho_run.add_argument("--retries", type=int, default=0, metavar="N",
+                          help="automatic retries on failure (capped at 1)")
+    p_ho_run.add_argument("--gherkin-run", default=None, metavar="PATH",
+                          help="explicit gherkin-run script path")
+    p_ho_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                          help="emit structured JSON output")
+
     for alias in EXEC_ALIASES:  # row mh1b R2: every word after the verb goes to the target
         p_alias = subs.add_parser(alias, help=HARNESS_ONLY_SUMMARIES[alias], add_help=False)
         p_alias.add_argument("words", nargs=argparse.REMAINDER, metavar="ARGS")
+
+    p_work = subs.add_parser("work", help=HARNESS_ONLY_SUMMARIES["work"])
+    p_work.add_argument("--json", action="store_true", default=False)
+    wsubs = p_work.add_subparsers(dest="work_cmd", metavar="<subcommand>")
+    p_wimp = wsubs.add_parser("import-rows", help="import clean historical rows and findings into state.db")
+    p_wimp.add_argument("root", nargs="?", default=None)
+    p_wimp.add_argument("--db", default=None)
+    p_wimp.add_argument("--records-repo", default=None)
+    p_wimp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    for wsub in ("list", "status"):
+        p_wls = wsubs.add_parser(wsub, help="show SQLite work items joined with live worktrees and gate_jobs")
+        p_wls.add_argument("--all", action="store_true", default=False)
+        p_wls.add_argument("--status", default=None)
+        p_wls.add_argument("--repo", default=None)
+        p_wls.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
+        p_wls.add_argument("--db", default=None)
+        p_wls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_wshow = wsubs.add_parser("show", help="inspect one work item by key")
+    p_wshow.add_argument("key")
+    p_wshow.add_argument("--repo", default=None)
+    p_wshow.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
+    p_wshow.add_argument("--db", default=None)
+    p_wshow.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_wclose = wsubs.add_parser("close", help="close a work item and record UTC closed_at")
+    p_wclose.add_argument("key")
+    p_wclose.add_argument("--status", default="closed")
+    p_wclose.add_argument("--repo", default=None)
+    p_wclose.add_argument("--db", default=None)
+    p_wclose.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_find = subs.add_parser("findings", help=HARNESS_ONLY_SUMMARIES["findings"])
+    p_find.add_argument("--json", action="store_true", default=False)
+    fsubs = p_find.add_subparsers(dest="findings_cmd", metavar="<subcommand>")
+    p_fls = fsubs.add_parser("list", help="list findings in backlog-compatible JSON or screen format")
+    p_fls.add_argument("--repo", default=None)
+    p_fls.add_argument("--level", default=None)
+    p_fls.add_argument("--status", default=None)
+    p_fls.add_argument("--all", action="store_true", default=False)
+    p_fls.add_argument("--db", default=None)
+    p_fls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_flvl = fsubs.add_parser("level", help="update finding severity level (S1..S4) with guardrails")
+    p_flvl.add_argument("finding_id")
+    p_flvl.add_argument("level")
+    p_flvl.add_argument("--reason", required=True)
+    p_flvl.add_argument("--reproducer", default=None)
+    p_flvl.add_argument("--planned", type=int, default=None)
+    p_flvl.add_argument("--repo", default=None)
+    p_flvl.add_argument("--db", default=None)
+    p_flvl.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_state = subs.add_parser("state", help=HARNESS_ONLY_SUMMARIES["state"])
+    p_state.add_argument("--json", action="store_true", default=False)
+    ssubs = p_state.add_subparsers(dest="state_cmd", metavar="<subcommand>")
+    p_sexp = ssubs.add_parser("export", help="export deterministic state/snapshot-open.json")
+    p_sexp.add_argument("product_repo", nargs="?", default=None)
+    p_sexp.add_argument("--db", default=None)
+    p_sexp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_repo = subs.add_parser("repo", help=HARNESS_ONLY_SUMMARIES["repo"])
+    p_repo.add_argument("--json", action="store_true", default=False)
+    rsubs = p_repo.add_subparsers(dest="repo_cmd", metavar="<subcommand>")
+    p_rls = rsubs.add_parser("list", help="list deduplicated repositories with posture and lease status")
+    p_rls.add_argument("paths", nargs="*")
+    p_rls.add_argument("--product-repo", action="append", dest="product_repos", default=None)
+    p_rls.add_argument("--db", default=None)
+    p_rls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_rst = rsubs.add_parser("status", help="check posture, Draft 155 instruction files, leases, and cleanliness")
+    p_rst.add_argument("path", nargs="?", default=None)
+    p_rst.add_argument("--product-repo", action="append", dest="product_repos", default=None)
+    p_rst.add_argument("--db", default=None)
+    p_rst.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_tgt = subs.add_parser("target", help=HARNESS_ONLY_SUMMARIES["target"])
+    p_tgt.add_argument("--json", action="store_true", default=False)
+    tsubs = p_tgt.add_subparsers(dest="target_cmd", metavar="<subcommand>")
+    p_tadd = tsubs.add_parser("add", help="register an external target stub under <product-repo>/targets/<name>/")
+    p_tadd.add_argument("name")
+    p_tadd.add_argument("checkout_path")
+    p_tadd.add_argument("--product-repo", default=None)
+    p_tadd.add_argument("--branch-policy", default="pr")
+    p_tadd.add_argument("--worktree", default="required")
+    p_tadd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_tst = tsubs.add_parser("status", help="verify external target stubs and checkouts")
+    p_tst.add_argument("name", nargs="?", default=None)
+    p_tst.add_argument("--product-repo", default=None)
+    p_tst.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_srch = subs.add_parser("search", help=HARNESS_ONLY_SUMMARIES["search"])
+    p_srch.add_argument("query", nargs="*")
+    p_srch.add_argument("--repo", default=None)
+    p_srch.add_argument("--records-repo", default=None)
+    p_srch.add_argument("--db", default=None)
+    p_srch.add_argument("--markdown", action="store_true", default=False)
+    p_srch.add_argument("--reindex", action="store_true", default=False)
+    p_srch.add_argument("--limit", type=int, default=20)
+    p_srch.add_argument("--json", action="store_true", default=False)
 
     p_desc = subs.add_parser("describe", help=SUITE_VERB_SUMMARIES["describe"])
     p_desc.add_argument("words", nargs="*")
@@ -440,7 +862,7 @@ def _insert_passthrough_separator(argv):
     """
     sess_own = (
         {"--auto-rotate", "--headless", "--exec", "--harness-help", "--park", "-h", "--help"},
-        {"--host", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
+        {"--driver", "--host", "--handover", "--charter", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
     )
     own = {
         "session": sess_own,
@@ -554,7 +976,15 @@ def main(argv=None, out=None, err=None, env=None):
             if exc.code:
                 msg = cap_err.getvalue().strip() or "invalid usage"
                 last_ln = msg.splitlines()[-1] if msg else "invalid usage"
-                return refuse(t, first, last_ln, fix="agentik harness %s --help" % first)
+                fix_cmd = "agentik harness %s --help" % first
+                if gflags.get("json_mode") and first in _I1_REFUSAL_SCHEMAS:
+                    t.json({
+                        "schema": _I1_REFUSAL_SCHEMAS[first],
+                        "ok": False,
+                        "error": {"code": "usage", "message": last_ln, "remedy": fix_cmd},
+                    })
+                    return 2
+                return refuse(t, first, last_ln, fix=fix_cmd)
             htext = cap_out.getvalue()
             if htext:
                 if "--version" in rest:

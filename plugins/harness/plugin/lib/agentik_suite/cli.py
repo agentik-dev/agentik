@@ -634,11 +634,12 @@ class Command:
         except OSError:
             return
 
-    def _on_path(self):
+    def _on_path(self, env=None):
+        env = self.env if env is None else env
         seen, found = set(), []
-        home = self.env.get("HOME")
+        home = env.get("HOME")
         real_local = os.path.realpath(os.path.join(home, ".local")) if home else None
-        for entry in self.env.get("PATH", "").split(os.pathsep):
+        for entry in env.get("PATH", "").split(os.pathsep):
             entry = entry or "."
             real_entry = os.path.realpath(entry)
             if real_local and real_entry.endswith(os.sep + os.path.join(".local", "bin")):

@@ -41,10 +41,11 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import (budget, charter, gate, harness, install, instructionguard, instructions, ledger,
-               lineguard, meter, policystore, records, resolver, rules, sessionconfig,
+from . import (bashrules, budget, charter, gate, harness, install, instructionguard, instructions,
+               ledger, lineguard, meter, policystore, records, resolver, rules, sessionconfig,
                shellreader, store, workflowguard)
 from .budget import CLEAR, EXHAUSTED, RESERVE, UNKNOWN, WINDDOWN
 
@@ -330,6 +331,9 @@ def _token(text: object, limit: int = 64) -> str:
 
 COUNTER = "_prompts_since_checkpoint"
 LAST_CHECKPOINT = "_last_checkpoint_at"
+# Row s2-stop-hook-names-respawn R1, R8: the overlay's mark `checkpoint --waiting-owner` sets
+# (a pause for the owner's reply).
+WAITING_OWNER = "_waiting_owner"
 
 
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")      # \Z: a trailing newline never passes
@@ -450,6 +454,8 @@ def sittings(env, now: float) -> list:
     found = []
     for sid in names:
         a = _small_json(base / sid / ACTIVITY)
+        if a and a.get("host") == "codex":
+            continue  # Its rollout, not the shared activity stamp, supplies this row.
         at = _pct(a.get("at")) if a else None
         if at is not None and abs(now - at) <= OPEN_S:
             found.append((at, sid))
@@ -507,11 +513,18 @@ def _checkpoint_k(m: dict) -> float:
 
 def _past_checkpoint(m: dict) -> bool:
     """r1 F1: is the used share at or past 100 * checkpoint_at? False when it cannot say."""
+    return _past_share(m, _checkpoint_k(m))
+
+
+def _past_share(m: dict, k) -> bool:
+    """The used share, max(pct_context, pct_turns), at or past 100 * k; False when it cannot
+    say (`_past_checkpoint`'s reading at main, at any line: R11, an infinite share is past it
+    and a NaN is not)."""
     try:
         used = max(float(m.get("pct_context")), float(m.get("pct_turns")))
-    except (TypeError, ValueError, OverflowError):
+        return used >= 100.0 * float(k)
+    except (TypeError, ValueError, OverflowError, AttributeError):
         return False
-    return used >= 100.0 * _checkpoint_k(m)
 
 
 def _meter_words(m: dict, burst=None) -> str:
@@ -600,6 +613,8 @@ def _stamp(payload: dict, env, name: str, body: dict) -> None:
     try:
         sdir = _session_dir(payload.get("session_id"), env, fallback=False)
         if sdir is not None:
+            if name == ACTIVITY and payload.get("_agentik_host") == "codex":
+                body = dict(body, host="codex")
             store._write_private(sdir / name, json.dumps(body))
     except Exception:                                   # noqa: BLE001
         pass
@@ -1370,7 +1385,8 @@ def _wait_id(c) -> str | None:
 def _helper_wait(payload: dict, env) -> dict | None:
     """Packet nw3-helper-wait R2 to R8: a helper's Bash under `say` or `refuse` whose line
     holds a long sleep or a second wait on one job: the denial (`refuse`) or the passing call's
-    context (`say`); None otherwise, under `allow`, for the main thread and on any fault. A
+    context (`say`); None otherwise, under `allow` and for the main thread; a fault raises on to
+    `_gated`, which denies the call, named (Q5), and gives None on another tool. A
     first wait is recorded only where the call passes. hw2 H1, after nw3's two and in this
     order: a background shell, `gate run --wait`, a `gate wait` with no bound of WAIT_BOUND s or
     less, the line's sleeps adding to a minute, a sleep on a line whose masked text holds a loop
@@ -1477,6 +1493,8 @@ def _helper_wait(payload: dict, env) -> dict | None:
                 out["systemMessage"] = HELPER_WAIT_SAY
             return out
     except Exception:                                   # noqa: BLE001  (R8: a fault passes)
+        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+            raise
         return None
     return None
 
@@ -1488,16 +1506,19 @@ MAIN_WAIT = ("agentik-session: a foreground wait holds this session's turn, so t
 
 def _main_wait(payload: dict, env) -> dict | None:
     """mw1: the main thread's foreground Bash under `say` or `refuse`, judged by three of
-    `_helper_wait`'s clauses: denied, or told as context; None otherwise and on a fault."""
+    `_helper_wait`'s clauses: denied, or told as context; None otherwise. A fault raises on to
+    `_gated` (Q5) on the four tools, and gives None on another."""
     ti = payload.get("tool_input")
+    ti = ti if isinstance(ti, dict) else {}     # no tool_input, or no dict: no command to judge
     try:
         if payload.get("agent_id") or ti.get("run_in_background") is True:
             return None
         value, cwd = _helper_wait_value(payload, env), payload.get("cwd")
-        if value == "allow" or not isinstance(ti["command"], str):
+        command = ti.get("command")
+        if value == "allow" or not isinstance(command, str):
             return None
         here = cwd if isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd else None
-        cmds = shellreader.commands(ti["command"], here, env)[0]
+        cmds = shellreader.commands(command, here, env)[0]
         ws = [w for w in map(_tool_args, cmds) if w]
         slept = sum(_sleep_seconds(c.args) or 0.0 for c in cmds if c.name == "sleep")
         clause = (any(w[:2] == ["gate", "run"] and _run_waits(w[2:]) for w in ws)
@@ -1510,6 +1531,8 @@ def _main_wait(payload: dict, env) -> dict | None:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
                                        MAIN_WAIT.format(clause)}} if clause else None
     except Exception:                                   # noqa: BLE001  (a fault passes)
+        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+            raise
         return None
 
 
@@ -1923,6 +1946,172 @@ def _deny(reason: str, note: str | None) -> dict:
     return out
 
 
+# s2-hook-fail-closed-on-error R1 (the owner's Q5 on update 19): on these tools' calls a gating
+# rule that raises denies the call, named, in the spawn gate's wording (wfg r1); this overturns
+# rc1 R1's and g2b R4's fail-open there. A stamp, a heartbeat or a log write is no gate.
+FAIL_CLOSED_TOOLS = frozenset({"Bash", "Edit", "Write", "MultiEdit"})
+GUARD_FAILED = ("agentik-session: {tool} denied: the guard {rule} failed ({cls}) and fails "
+                "closed. Retry once; if it repeats, report this line.")
+
+
+class _GuardFailed(Exception):
+    """R1: a gating rule raised on a FAIL_CLOSED_TOOLS call; `out` is the call's denial."""
+
+    def __init__(self, out: dict):
+        super().__init__("a gating rule failed")
+        self.out = out
+
+
+def _fails_closed(tool) -> bool:
+    return isinstance(tool, str) and tool in FAIL_CLOSED_TOOLS
+
+
+def _guard_failed(tool: str, rule: str, exc: BaseException) -> dict:
+    """R1's denial of a `tool` call whose gating `rule` raised `exc`."""
+    return _deny(GUARD_FAILED.format(tool=tool, rule=rule, cls=type(exc).__name__),
+                 f"agentik-session: denied a {tool} call: the guard {rule} failed.")
+
+
+def _gated(tool, rule: str, fn, *args, failed=None):
+    """R1's one wrapper: `fn(*args)`. Where it raises on a FAIL_CLOSED_TOOLS call, _GuardFailed
+    carries the call's denial: the rule's own refusal of its error where `failed(e)` gives one
+    (lineguard's R14, its mark and log), the rule and the class added to its reason; else
+    GUARD_FAILED. On another tool the exception goes on as before."""
+    try:
+        return fn(*args)
+    except Exception as e:                              # noqa: BLE001  (Q5: fails closed)
+        if not _fails_closed(tool):
+            raise
+        try:
+            own = failed(e) if failed is not None else None
+            hso = own.get("hookSpecificOutput") if isinstance(own, dict) else None
+            if isinstance(hso, dict) and hso.get("permissionDecision") == "deny":
+                hso["permissionDecisionReason"] = (
+                    f"{hso.get('permissionDecisionReason') or ''} (the guard {rule} failed "
+                    f"({type(e).__name__}) and fails closed)")
+                raise _GuardFailed(own) from None
+        except _GuardFailed:
+            raise
+        except Exception:                               # noqa: BLE001 - its own record failed
+            pass
+        raise _GuardFailed(_guard_failed(tool, rule, e)) from None
+
+
+def _fail_open(fn, *args) -> None:
+    """R2: a stamp, a heartbeat or a call file is no gate: its fault is swallowed here, so it
+    never reaches the dispatcher's fail-closed answer."""
+    try:
+        fn(*args)
+    except Exception:                                   # noqa: BLE001 - no gate
+        pass
+
+
+def _dispatch_failed(event: str, payload: dict, exc: BaseException) -> dict:
+    """R2: the dispatcher's answer when a handler raised: for PreToolUse on a FAIL_CLOSED_TOOLS
+    call, R1's denial naming `pre_tool_use`; for any other event or tool, {} as before."""
+    try:
+        tool = payload.get("tool_name") if isinstance(payload, dict) else None
+        if event in ("pre-tool-use", "PreToolUse") and _fails_closed(tool):
+            return _guard_failed(tool, "pre_tool_use", exc)
+    except Exception:                                   # noqa: BLE001  (the line itself failed)
+        if event in ("pre-tool-use", "PreToolUse"):
+            return _deny("agentik-session: denied: the guard pre_tool_use failed and fails "
+                         "closed. Retry once; if it repeats, report this line.", None)
+    return {}
+
+
+# A folder a line names by `git -C <dir>`, `cd <dir>`, a `GIT_DIR=<dir>` prefix, git's
+# `--git-dir <dir>`, or a gate verb's first operand (`session gate <verb> <dir>`, past its
+# options, an option's operand skipped as lineguard's `_RUN_TAKES` and `_LAND_TAKES` list
+# them), bare or in one pair of quotes
+_TARGET_WORD = r"""("[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)"""
+_TARGET = re.compile(r"""(?:(?<![\w-])(?:-C|cd|--git-dir)[ \t]+|(?<![\w-])(?:GIT_DIR|--git-dir)="""
+                     r"""|\bsession[ \t]+gate[ \t]+[\w-]+[ \t]+(?:--(?:session|lock|wall|timeout|"""
+                     r"""label|within|cpu|mem)(?:=|[ \t]+)"""
+                     + _TARGET_WORD.replace("(", "(?:", 1)
+                     + r"""[ \t]+|-[^\s;&|()<>]*[ \t]+)*)(?!-)""" + _TARGET_WORD)
+
+
+def _covered(payload: dict, env, rule: str) -> bool:
+    """Whether lineguard's rule `rule` (`sweep`, `push`) covers a checkout the call stands in
+    or names, by lineguard's own folder test: the checkout (`lineguard.top_of`) of the cwd or of
+    a folder the line names by `-C` or `cd` (review 1 B3), by `GIT_DIR=` or `--git-dir`, or as
+    a gate verb's folder (the ruling at build 3), a leading `~` or `$HOME` read from `env`, and
+    a relative one read from the folder the last `cd` before it moved to, each `cd` in turn,
+    and from the cwd too, since a `cd` in a subshell or one that fails moves nothing (the
+    two-stage read's B2), and a title of the rule's cell in the `CLAUDE.md` files it reads
+    (`lineguard.arming`). Any one covered is enough. A missing cwd is read as its nearest
+    existing parent (`lineguard.top_of_cwd`)."""
+    cwd = payload.get("cwd")
+    if not (isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd):
+        return False
+    command = (payload.get("tool_input") or {}).get("command")
+    folders, home, at = [cwd], (env or {}).get("HOME") or "", cwd
+    for found in _TARGET.finditer(command if isinstance(command, str) else ""):
+        word = found.group(1)
+        word = word[1:-1] if word[:1] in "'\"" and len(word) > 1 else word
+        word = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", lambda _: home, word) if home else word
+        if not word or "\0" in word:
+            continue
+        named = [os.path.normpath(os.path.join(base, word)) for base in (at, cwd)]
+        folders += [folder for folder in named if folder not in folders]
+        if found.group().startswith("cd"):
+            at = named[0]
+    cell = next(c for name, c, *_ in lineguard.RULES if name == rule)
+    seen: dict = {}
+    lineguard.top_of_cwd(cwd, seen)
+    for folder in folders:
+        top = lineguard.top_of(folder, seen)
+        if top and lineguard.arming(cell, top, env):
+            return True
+    return False
+
+
+def _bad_cwd(cwd) -> str | None:
+    """Row s2-bash-hook-invalid-cwd R1, R2: the reason to refuse a Bash call whose cwd holds a
+    NUL or is not absolute, the cwd shown escaped (`repr`, so a NUL is never raw) and cut to 200
+    characters; row s3-bash-hook-cwd-empty R1, R2: or is empty, or is not a string, its type
+    named; else None. An absent or null cwd is not refused (R4), nor is a missing folder."""
+    if cwd is None:
+        return None
+    if not isinstance(cwd, str):
+        return (f"agentik-session: refused a Bash call: its cwd is not a string but a value of "
+                f"type {type(cwd).__name__}, so no folder can be read from it.")
+    if not cwd:
+        return ("agentik-session: refused a Bash call: its cwd is empty, so no folder can be "
+                "read from it.")
+    shown = repr(cwd)
+    shown = shown if len(shown) <= 200 else shown[:199] + "…"
+    if "\0" in cwd:
+        return (f"agentik-session: refused a Bash call: its cwd {shown} holds a NUL character, "
+                "so no folder can be read from it.")
+    if not os.path.isabs(cwd):
+        return (f"agentik-session: refused a Bash call: its cwd {shown} is not an absolute path, "
+                "so no folder can be read from it.")
+    return None
+
+
+def _bash_checks(payload: dict, env) -> str | None:
+    """Row s2-live-wiring-bash-hook R5 to R7: the reason to refuse a Bash line, or None. The
+    sweep check (`agentik_core.git_sweep_guard`) reads a line where lineguard's sweep rule
+    covers the checkout, the push check (`bashrules`) a helper's where its push rule does
+    (build 1's decide 1), and the recursive `rm` check every caller's. It may raise: the hook
+    then refuses."""
+    from agentik_core import git_sweep_guard
+    bad = _bad_cwd(payload.get("cwd"))          # row s2-bash-hook-invalid-cwd: fail closed,
+    if bad:                                     # before the command is read (review 1's F1)
+        return bad
+    ti = payload.get("tool_input")
+    command = ti.get("command") if isinstance(ti, dict) else None
+    if not isinstance(command, str):
+        return None
+    said = git_sweep_guard.check(command)
+    if said and _covered(payload, env, "sweep"):
+        return f"agentik-session: refused by the sweep check: {said}."
+    helper = bool(payload.get("agent_id")) and _covered(payload, env, "push")
+    return bashrules.check(command, helper=helper)
+
+
 def _told(out: dict, told: tuple | None) -> dict:
     """`out` with the launch line (packet nw4-launch-room R9) as context for the model, in
     `hookSpecificOutput.additionalContext`, and said to the person in `systemMessage`."""
@@ -2072,13 +2261,520 @@ def _reviewer_write(payload: dict, env) -> dict | None:
     return _deny(REVIEWER_WRITE_DENY.format(why=why), REVIEWER_WRITE_NOTE)
 
 
+def _write_heartbeat(payload: dict, env, event: str) -> None:
+    """I3 R1: <1ms hook heartbeat via `agentik_core.spools.write_heartbeat` (no fsync, 0 SQLite
+    opens, never raises)."""
+    try:
+        from agentik_core import spools
+
+        sid = payload.get("session_id")
+        valid_sid = sid if isinstance(sid, str) and _SID.match(sid) else None
+        spool_dir = env.get("AGENTIK_SPOOL_DIR") if env else None
+        if valid_sid is None and not spool_dir:
+            return
+        aid = payload.get("agent_id")
+        tool = payload.get("tool_name")
+        cwd = payload.get("cwd") or (env.get("CLAUDE_PROJECT_DIR") if env else None)
+        run_id = payload.get("run_id") or (env.get("AGENTIK_RUN_ID") if env else None)
+        hb_doc = {
+            "session_id": valid_sid,
+            "agent_id": aid if isinstance(aid, str) and _SID.match(aid) else None,
+            "event": event,
+            "tool": _token(tool) if isinstance(tool, str) and tool else None,
+            "at": time.time(),
+            "pid": os.getpid(),
+            "cwd": cwd if isinstance(cwd, str) and cwd else None,
+            "run_id": run_id if isinstance(run_id, str) and run_id else None,
+        }
+        if valid_sid is not None and not payload.get("agent_id"):
+            state_root = os.fspath(resolver.state_dir(env))
+            # On SessionStart, only create heartbeats/ if the state root already exists
+            # (so a failed start writes nothing, preserving test_failure_writes_nothing).
+            if event != "SessionStart" or os.path.isdir(state_root):
+                hb_dir = os.path.join(state_root, "heartbeats")
+                if not os.path.isdir(hb_dir):
+                    os.makedirs(hb_dir, mode=0o700, exist_ok=True)
+                if not os.path.islink(hb_dir):
+                    spools.write_heartbeat(os.path.join(hb_dir, f"{valid_sid}.json"), hb_doc)
+        if isinstance(spool_dir, str) and spool_dir:
+            st = os.lstat(spool_dir)
+            if (
+                not stat.S_ISLNK(st.st_mode)
+                and stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.getuid()
+                and (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) == 0
+            ):
+                spools.write_heartbeat(os.path.join(spool_dir, "heartbeat.json"), hb_doc)
+    except Exception:                                   # noqa: BLE001 - never breaks a hook
+        pass
+
+
+_I3_LEDGER_DIR = "decision" + "s"
+_I3_LEDGER_FILE = _I3_LEDGER_DIR.upper() + ".md"
+_I3_BEGIN_GEN = "<!-- BEGIN GENERATED: " + _I3_LEDGER_DIR + " -->"
+_I3_END_GEN = "<!-- END GENERATED: " + _I3_LEDGER_DIR + " -->"
+_I3_TREE_AREA = "every session of the tree"
+_I3_AREA_HEAD = re.compile(r"^###\s+(.+?)\s*$")
+_I3_ADR_HEAD = re.compile(r"^#### ADR (\d+):\s+(.+?)\s*$")
+_I3_GEN_EVERY = re.compile(r"^(\d+)\.\s+\*\*(.+?)\.?\*\*")
+_I3_GEN_OTHER = re.compile(r"^-\s+(\d+)\s+(.+?)\s+\(([^()]+)\)\s*$")
+_I3_SAFE_CID = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
+_I3_ISO_FRAC = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:[Zz]|([+-]\d{2}):?(\d{2}))?$"
+)
+_I3_GIT_STRIP = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+})
+
+
+def _i3_clean_git_env(env) -> dict:
+    base = os.environ if env is None else env
+    return {
+        k: v for k, v in base.items()
+        if k not in _I3_GIT_STRIP
+        and not k.startswith("GIT_CONFIG_KEY_")
+        and not k.startswith("GIT_CONFIG_VALUE_")
+    }
+
+
+def _i3_read_regular_text(path: str, max_bytes: int = 512 * 1024) -> str | None:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _i3_parse_ledger_entries(text: str) -> dict[int, str]:
+    m_in = re.search(r"(?m)^## In force\s*$", text)
+    if m_in:
+        rest = text[m_in.end():]
+        m_next = re.search(r"(?m)^## ", rest)
+        section = rest[:m_next.start()] if m_next else rest
+    else:
+        section = text
+    area = ""
+    entries: dict[int, str] = {}
+    for line in section.splitlines():
+        ma = _I3_AREA_HEAD.match(line)
+        if ma:
+            area = ma.group(1)
+            continue
+        md = _I3_ADR_HEAD.match(line)
+        if md:
+            if area.lower() == _I3_TREE_AREA:
+                continue
+            entries[int(md.group(1))] = md.group(2).strip().rstrip(".")
+    return entries
+
+
+def _i3_parse_gen_block(text: str):
+    lines = text.splitlines()
+    in_fence = False
+    b_idx = None
+    e_idx = None
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if stripped == _I3_BEGIN_GEN and b_idx is None:
+            b_idx = idx
+        elif stripped == _I3_END_GEN and b_idx is not None and e_idx is None:
+            e_idx = idx
+            break
+    if b_idx is None or e_idx is None or e_idx <= b_idx:
+        return ("missing_markers", None, None)
+    block_lines = lines[b_idx + 1:e_idx]
+    block = "\n".join(block_lines)
+    entries: dict[int, str] = {}
+    for raw in block_lines:
+        m_ev = _I3_GEN_EVERY.match(raw)
+        if m_ev:
+            entries[int(m_ev.group(1))] = m_ev.group(2).strip().rstrip(".")
+            continue
+        m_ot = _I3_GEN_OTHER.match(raw)
+        if m_ot:
+            entries[int(m_ot.group(1))] = m_ot.group(2).strip().rstrip(".")
+    norm = block.replace("render --into AGENTS.md", "render").strip()
+    return ("ok", entries, norm)
+
+
+def _i3_q(value, limit: int = 80) -> str:
+    """A value the drift line takes from a file, a configuration value, a reader's error or
+    a path, as Python's `repr`, cut to at most `limit` characters: it stands in quotes, and
+    every character `str.isprintable` refuses is a backslash escape (the fix row's R1)."""
+    s = value if isinstance(value, str) else str(value)
+    r = repr(s)
+    if len(r) <= limit:
+        return r
+    n = min(len(s), limit)
+    while n > 0:
+        r = repr(s[:n]) + "..."
+        if len(r) <= limit:
+            return r
+        n -= max(1, (len(r) - limit) // 10)
+    return "''..."
+
+
+def _i3_bounded(head: str, items: list, sep: str = "; ", tail: str = "") -> str:
+    """`head`, the items joined whole while the line, `tail` included, fits `MAX_OUT`
+    characters, and the first that does not fit and all after it as `and <n> more`. A line
+    that fits `MAX_OUT` whole is written whole; only one that does not is cut (R12)."""
+    whole = head + sep.join(items) + tail
+    if len(whole) <= MAX_OUT:
+        return whole
+    out, n = head, len(items)
+    for i, item in enumerate(items):
+        piece = (sep if i else "") + item
+        rest = n - i - 1
+        reserve = len("%sand %d more" % (sep, rest)) if rest else 0
+        if len(out) + len(piece) + reserve + len(tail) > MAX_OUT:
+            out += "%sand %d more" % (sep if i else "", n - i)
+            break
+        out += piece
+    return out + tail
+
+
+def _i3_check_ledger_drift(folder: str, label_prefix: str, issues: list[str]) -> None:
+    def named(fname: str) -> str:
+        return _i3_q(label_prefix + fname) if label_prefix else fname
+
+    ledger_text = _i3_read_regular_text(os.path.join(folder, _I3_LEDGER_FILE))
+    if ledger_text is None:
+        return
+    expected_entries = _i3_parse_ledger_entries(ledger_text)
+    claude_path = os.path.join(folder, "CLAUDE.md")
+    agents_path = os.path.join(folder, "AGENTS.md")
+    claude_text = _i3_read_regular_text(claude_path)
+    agents_text = _i3_read_regular_text(agents_path)
+    if claude_text is None and agents_text is None and not os.path.lexists(claude_path):
+        issues.append(f"{named('CLAUDE.md')} is missing while {named(_I3_LEDGER_FILE)} exists")
+    blocks: dict[str, str] = {}
+    for fname, ftext in (("CLAUDE.md", claude_text), ("AGENTS.md", agents_text)):
+        if ftext is None:
+            continue
+        status, r_entries, norm = _i3_parse_gen_block(ftext)
+        if status == "missing_markers":
+            issues.append(
+                f"{named(fname)} is missing generated block (drift vs {named(_I3_LEDGER_FILE)})"
+            )
+        elif r_entries != expected_entries:
+            issues.append(f"{named(fname)} drifted from {named(_I3_LEDGER_FILE)} (run render --check)")
+        elif norm is not None:
+            blocks[fname] = norm
+    if "CLAUDE.md" in blocks and "AGENTS.md" in blocks and blocks["CLAUDE.md"] != blocks["AGENTS.md"]:
+        issues.append(f"{named('AGENTS.md')} generated block drifted from {named('CLAUDE.md')}")
+
+
+def _session_start_drift(payload: dict, env) -> str | None:
+    """I3 R2: concise SessionStart drift report for `.claude/edit-gates` tracking (Draft 154
+    posture rules), ledger vs CLAUDE.md/AGENTS.md drift, and Draft 155 4-condition symlink check.
+    Zero SQLite opens, never raises."""
+    if payload.get("agent_id") or env.get("CLAUDE_SESSION_HELPER") == "1":
+        return None
+    try:
+        from agentik_core import content_fence, repo_config
+        from . import yamlsubset
+
+        cwd = payload.get("cwd") or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+        if not isinstance(cwd, str) or not os.path.isdir(cwd):
+            return None
+        cwd_real = os.path.realpath(cwd)
+        git_env = _i3_clean_git_env(env)
+        is_git = False
+        repo_root = cwd_real
+        try:
+            top_proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", cwd, "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, env=git_env, timeout=3.0,
+            )
+            if top_proc.returncode == 0 and top_proc.stdout.strip():
+                repo_root = os.path.realpath(top_proc.stdout.strip())
+                is_git = True
+        except (OSError, subprocess.SubprocessError):
+            is_git = False
+
+        issues: list[str] = []
+        rc = None
+        posture = "unconfigured"
+        gates_rel = ".claude/edit-gates"
+        try:
+            rc = repo_config.read(repo_root)
+            posture = rc.posture
+            if rc.edit_gates:
+                gates_rel = rc.edit_gates
+        except repo_config.RepoConfigError as rc_err:
+            # Distinguish legacy unconfigured flow-YAML session configs (neither `schema` nor
+            # `role` set) from invalid or escaping `agentik.repo/1` manifests, which must never
+            # downgrade `managed`/`product` to `unconfigured` and fail open.
+            cfg_rel = os.path.join(".claude", "agentik", "config.yaml")
+            _resolved_cfg, rel_cfg = content_fence.normalize_repo_path(repo_root, cfg_rel)
+            raw_cfg = (
+                _i3_read_regular_text(os.path.join(repo_root, cfg_rel))
+                if rel_cfg is not None
+                else None
+            )
+            legacy_doc = None
+            if raw_cfg is not None:
+                try:
+                    parsed = yamlsubset.load(raw_cfg)
+                    if isinstance(parsed, dict):
+                        legacy_doc = parsed
+                except yamlsubset.YAMLSubsetError:
+                    legacy_doc = None
+            if legacy_doc is not None and "schema" not in legacy_doc and "role" not in legacy_doc:
+                rc = None
+            else:
+                issues.append(f".claude/agentik/config.yaml invalid ({_i3_q(rc_err.reason)})")
+                if isinstance(legacy_doc, dict):
+                    raw_role = legacy_doc.get("role")
+                    if raw_role in repo_config.ROLES:
+                        posture = raw_role
+                    raw_eg = legacy_doc.get("edit_gates")
+                    if isinstance(raw_eg, str) and raw_eg:
+                        gates_rel = raw_eg
+
+        # (a) .claude/edit-gates tracking per Draft 154 posture rules
+        if is_git or posture in ("managed", "product"):
+            parts = [p for p in gates_rel.split("/") if p]
+            bad_rel = (
+                not parts
+                or gates_rel.startswith(("/", "~"))
+                or "." in parts
+                or ".." in parts
+            )
+            if bad_rel:
+                issues.append(f"edit_gates path {_i3_q(gates_rel)} must be a repo-relative path inside the checkout")
+            else:
+                resolved_gates, checked_rel = content_fence.normalize_repo_path(repo_root, gates_rel)
+                if checked_rel is None:
+                    issues.append(f"{_i3_q(gates_rel)} escapes the repository root")
+                else:
+                    gates_abs = os.path.join(repo_root, gates_rel)
+                    exists = os.path.lexists(gates_abs)
+                    is_reg = False
+                    if exists:
+                        try:
+                            is_reg = stat.S_ISREG(os.lstat(resolved_gates).st_mode)
+                        except OSError:
+                            is_reg = False
+                    tracked = False
+                    if is_git:
+                        ls_proc = subprocess.run(
+                            ["git", "--no-optional-locks", "-C", repo_root, "ls-files",
+                             "--error-unmatch", "--", gates_rel],
+                            capture_output=True, text=True, env=git_env, timeout=3.0,
+                        )
+                        tracked = ls_proc.returncode == 0
+                    if exists and not is_reg:
+                        issues.append(f"{_i3_q(gates_rel)} is not a regular file")
+                    elif exists and not tracked:
+                        issues.append(f"{_i3_q(gates_rel)} is untracked by git (track or remove it)")
+                    elif not exists and posture in ("managed", "product"):
+                        issues.append(f"{_i3_q(gates_rel)} is missing in role: {posture} repository")
+
+        # (b1) Draft 155 4-condition symlink check (and CLAUDE.md/AGENTS.md regular-file rule)
+        if rc is not None:
+            inst = content_fence.validate_instruction_files(repo_root)
+            if not inst.ok:
+                issues.extend(_i3_q(e) for e in inst.errors)
+        else:
+            for fname in ("CLAUDE.md", "AGENTS.md"):
+                fpath = os.path.join(repo_root, fname)
+                if os.path.lexists(fpath):
+                    try:
+                        st_f = os.lstat(fpath)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(st_f.st_mode):
+                        issues.append(f"{fname} must be a regular file, not a symbolic link")
+
+        # (b2) CLAUDE.md / AGENTS.md drift vs ledger file (repo root + component cwd if distinct)
+        _i3_check_ledger_drift(repo_root, "", issues)
+        if cwd_real != repo_root and cwd_real.startswith(repo_root.rstrip(os.sep) + os.sep):
+            rel_sub = os.path.relpath(cwd_real, repo_root).replace(os.sep, "/") + "/"
+            _i3_check_ledger_drift(cwd_real, rel_sub, issues)
+
+        if not issues:
+            return None
+        return _i3_bounded("agentik-session: repo drift: ", issues)
+    except Exception:                                   # noqa: BLE001 - never breaks a hook
+        return None
+
+
+def _i3_parse_utc_epoch(val) -> float | None:
+    """`created_at` as epoch seconds, or None outside 0 to `spools.MAX_AT` (the fix row's R2):
+    a number is compared before any conversion to `float`, a parsed ISO stamp after."""
+    from agentik_core import spools
+
+    if _num(val):
+        return float(val) if spools.valid_at(val) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        m = _I3_ISO_FRAC.match(s)
+        if m:
+            head, frac, tz_h, tz_m = m.group(1), m.group(2), m.group(3), m.group(4)
+            head = head.replace("t", "T").replace(" ", "T")
+            frac_part = "." + (frac[:6].ljust(6, "0")) if frac else ""
+            tz_part = f"{tz_h}:{tz_m}" if tz_h and tz_m else "+00:00"
+            s = f"{head}{frac_part}{tz_part}"
+        elif s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        try:
+            epoch = dt.astimezone(timezone.utc).timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+        return epoch if spools.valid_at(epoch) else None
+    return None
+
+
+def _i3_read_bounded_json(path: Path) -> dict:
+    from agentik_core import spools
+
+    text = _i3_read_regular_text(os.fspath(path), max_bytes=65536)
+    if text is None:
+        return {}
+    try:
+        spools._check_json_depth(text)
+        doc = json.loads(text)
+    except spools.READ_ERRORS:
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _i3_valid_cid(cid) -> bool:
+    return isinstance(cid, str) and bool(_I3_SAFE_CID.match(cid)) and ".." not in cid
+
+
+def _i3_successor_attached(roots: list[Path], succ: str, doc: dict) -> bool:
+    if doc.get("successor_attached_at"):
+        return True
+    for key in ("successor_turns", "attached_turns"):
+        v = doc.get(key)
+        if _num(v) and v > 0:
+            return True
+    for root in roots:
+        smeter = _i3_read_bounded_json(root / "sessions" / succ / "meter.json")
+        if not smeter:
+            continue
+        if bool(smeter.get("initial_prompt_consumed")):
+            return True
+        for key in ("turns", "user_turns", "attached_turns"):
+            v = smeter.get(key)
+            if _num(v) and v > 0:
+                return True
+    return False
+
+
+def _unattached_handover_notice(payload: dict, env) -> str | None:
+    """I3 R3 (Draft 155): emit a read-only notice when a completed handover pointer names a
+    `successor_cid` with UTC `created_at` older than 900 s and 0 attached successor turns.
+    Never deletes or modifies any pointer file; 0 SQLite opens; never raises."""
+    if payload.get("agent_id") or env.get("CLAUDE_SESSION_HELPER") == "1":
+        return None
+    try:
+        session_root = resolver.state_dir(env)
+        harness_root = session_root.parent / "agentik-harness"
+        roots = [session_root]
+        if harness_root != session_root:
+            roots.append(harness_root)
+
+        cur_sid = payload.get("session_id")
+        cur_cwd = payload.get("cwd") or env.get("CLAUDE_PROJECT_DIR")
+        cur_real = os.path.realpath(cur_cwd) if isinstance(cur_cwd, str) and cur_cwd else None
+        now = time.time()
+
+        candidates: list[Path] = []
+        for root in roots:
+            sessions_dir = root / "sessions"
+            if sessions_dir.is_dir() and not sessions_dir.is_symlink():
+                for entry in sorted(os.listdir(sessions_dir)):
+                    sdir = sessions_dir / entry
+                    if sdir.is_symlink() or not sdir.is_dir():
+                        continue
+                    candidates.append(sdir / "handover.json")
+                    candidates.append(sdir / "meter.json")
+            handovers_dir = root / "handovers"
+            if handovers_dir.is_dir() and not handovers_dir.is_symlink():
+                for entry in sorted(os.listdir(handovers_dir)):
+                    if entry.endswith(".json"):
+                        candidates.append(handovers_dir / entry)
+
+        found: dict[str, int] = {}
+        for p in candidates:
+            try:                                        # each pointer judged on its own (R2)
+                doc = _i3_read_bounded_json(p)
+                if not doc or doc.get("handover_state") != "completed":
+                    continue
+                succ = doc.get("successor_cid")
+                if not _i3_valid_cid(succ) or succ == cur_sid:
+                    continue
+                ptr_cwd = doc.get("cwd") or doc.get("workspace")
+                if isinstance(ptr_cwd, str) and ptr_cwd and cur_real is not None:
+                    if os.path.realpath(ptr_cwd) != cur_real:
+                        continue
+                created_epoch = _i3_parse_utc_epoch(
+                    doc.get("created_at") or doc.get("handover_created_at")
+                )
+                if created_epoch is None or (now - created_epoch) <= 900.0:
+                    continue
+                if _i3_successor_attached(roots, succ, doc):
+                    continue
+                mins = int((now - created_epoch) // 60)
+                found[succ] = max(found.get(succ, 0), mins)
+            except Exception:                           # noqa: BLE001 - skip this pointer alone
+                continue
+
+        if not found:
+            return None
+        return _i3_bounded(
+            "agentik-session: unattached handover (>15m): successor ",
+            [f"{succ} ({mins}m)" for succ, mins in sorted(found.items())],
+            ", ", " has 0 attached turns (pointer untouched)",
+        )
+    except Exception:                                   # noqa: BLE001 - never breaks a hook
+        return None
+
+
 def pre_tool_use(payload: dict, env=None) -> dict:
     """The spawn gate (§2.2): under `ask` or `deny`, a spawn in the late zones
     asks, and under `deny` one in the reserve is refused. A subagent's call: {}.
     Every tool's call is stamped first (respawn-r1 §3.3); the gate acts on spawns only.
     The Bash refusals come before the call opens, in this order: a helper's charter open or
     close (n33), a RESPAWN close in the background (rc1), the stray writes (g8, lineguard),
-    a gated file's write (g2b), the main thread's close while a job is out (rc2), and, under
+    a sweeping `git add` or `git commit`, a helper's push and a recursive `rm` of a variable
+    (s2 bash-hook), a gated file's write (g2b), the main thread's close while a job is out
+    (rc2), and, under
     the session's `helpers.wait` (nw3), a helper's second wait on one gate job or its sleep of
     a minute or more, and (hw2) its background shell, `gate run --wait`, an unbounded
     `gate wait`, sleeps adding to a minute and a sleep in a loop, and (mw1) the main thread's
@@ -2093,9 +2789,24 @@ def pre_tool_use(payload: dict, env=None) -> dict:
     whether the helper fits (room.py) is said as context and to the person; under `deny` a
     narrow launch that does not fit and one with no room are refused, after the zone gate's
     own refusal. A helper's call, the `off` posture and a waived discipline are told nothing,
-    and a fault in its reads gives no line."""
-    _tool_stamp(payload, os.environ if env is None else env, "PreToolUse")
-    if _helper_charter(payload):     # n33 R6: whatever the posture, and no call opened
+    and a fault in its reads gives no line.
+    (s2-hook-fail-closed R1) On a FAIL_CLOSED_TOOLS call each gating rule runs through
+    `_gated`: one that raises denies the call with GUARD_FAILED, the rule and the exception's
+    class named; on another tool its exception goes on as before."""
+    try:
+        return _pre_tool_use(payload, env)
+    except _GuardFailed as failed:
+        return failed.out
+
+
+def _pre_tool_use(payload: dict, env) -> dict:
+    """pre_tool_use's body: its rules in its order, each gating rule through `_gated`, each
+    stamp through `_fail_open` (R2: no stamp's fault reaches the dispatcher's denial)."""
+    _env = os.environ if env is None else env
+    _fail_open(_write_heartbeat, payload, _env, "PreToolUse")
+    _fail_open(_tool_stamp, payload, _env, "PreToolUse")
+    tool = payload.get("tool_name") or ""
+    if _gated(tool, "_helper_charter", _helper_charter, payload):   # n33 R6: any posture
         return {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -2104,10 +2815,9 @@ def pre_tool_use(payload: dict, env=None) -> dict:
             },
             "systemMessage": "agentik-session: denied a helper's charter open or close.",
         }
-    held = _reviewer_write(payload, os.environ if env is None else env)   # sr2 R4
+    held = _gated(tool, "_reviewer_write", _reviewer_write, payload, _env)   # sr2 R4
     if held is not None:
         return held
-    tool = payload.get("tool_name") or ""
     warn = None
     if tool in SPAWNING_TOOLS:       # wfd, wfg: any posture, a helper's too, no call opened
         try:
@@ -2126,39 +2836,34 @@ def pre_tool_use(payload: dict, env=None) -> dict:
         if posture not in ("signal", "ask"):
             warn = None
     if tool == "Bash":               # rc1 R1: any posture, a helper's too, no call opened
-        try:
-            background = _background_close(payload)
-        except Exception:                               # noqa: BLE001  (R1: fails open)
-            background = False
-        if background:
+        if _gated(tool, "_background_close", _background_close, payload):   # Q5: fails closed
             return _deny(BACKGROUND_CLOSE_DENY,
                          "agentik-session: denied a RESPAWN close run in the background.")
     if tool == "Bash":               # g8: the stray-write refusals, a helper's too, no call opened
-        try:
-            line = lineguard.check(payload, os.environ if env is None else env)
-        except Exception as e:                          # noqa: BLE001  (R14: an error refuses)
-            line = lineguard.failed(payload, os.environ if env is None else env, e)
+        line = _gated(tool, "lineguard.check", lineguard.check, payload, _env,   # R14's record
+                      failed=lambda e: lineguard.failed(payload, _env, e))
         if line:
             return line
+    if tool == "Bash":               # s2 bash-hook R5: beside lineguard, a helper's too
+        line = _gated(tool, "_bash_checks", _bash_checks, payload, _env)
+        if line:
+            return _deny(line, "agentik-session: denied a Bash line before it ran.")
     if tool in instructionguard.TOOLS:   # g2b: an edit or a Bash write of a gated file is refused
-        try:
-            guard = instructionguard.check(payload, os.environ if env is None else env)
-        except Exception:                               # noqa: BLE001  (R4: fails open)
-            guard = {}
-        if guard:
+        guard = _gated(tool, "instructionguard.check", instructionguard.check, payload, _env)
+        if guard:                    # Q5 overturns g2b R4's fail-open on the four tools
             return guard             # a refused call opens none
     if tool == "Bash":               # rc2 R4: any posture, the main thread's alone, no call opened
-        line = _jobs_out_line(payload, os.environ if env is None else env)   # never raises
+        line = _gated(tool, "_jobs_out_line", _jobs_out_line, payload, _env)
         if line:
             return _deny(line, "agentik-session: asked once before a RESPAWN close while a "
                                "background job is not known to have ended.")
     said = None
     if tool == "Bash":               # nw3: under helpers.wait, a helper's, mw1 the main thread's
-        said = (_helper_wait(payload, os.environ if env is None else env)
-                or _main_wait(payload, os.environ if env is None else env))
+        said = (_gated(tool, "_helper_wait", _helper_wait, payload, _env)
+                or _gated(tool, "_main_wait", _main_wait, payload, _env))
         if said and "permissionDecision" in said["hookSpecificOutput"]:
             return said              # refuse: a refused call opens none
-    _open_call(payload, os.environ if env is None else env)
+    _fail_open(_open_call, payload, _env)
     if said:
         return said                  # say: the call passes, and the rule is said
     if tool not in SPAWNING_TOOLS:
@@ -2511,6 +3216,11 @@ def _with_gate(out: dict, event: str, lines: list[str]) -> dict:
 LINE_SHARE = 256                        # lines.SHARE: a hook's bytes kept for its line (R4)
 
 
+def _line_payload(payload: dict) -> dict:
+    """The Codex adapter marks its payload. Plain hook dispatch always selects Claude."""
+    return payload if payload.get("_agentik_host") == "codex" else dict(payload, _agentik_host="claude")
+
+
 def _line_take(payload: dict, env, start: bool = False, out: dict | None = None) -> str | None:
     """One line for this session, or None: on PostToolUse only while the handler's own
     output leaves the line its share (`out`). Never raises."""
@@ -2519,6 +3229,7 @@ def _line_take(payload: dict, env, start: bool = False, out: dict | None = None)
             return None
         from . import lines
         root = resolver.state_dir(env)
+        payload = _line_payload(payload)
         line = lines.take(root, payload, env, start=start)
         return line if line is not None else _line_count(root, payload, env)
     except Exception:                                   # noqa: BLE001 - never a failed hook
@@ -2551,7 +3262,7 @@ def _standing(payload: dict, env, act: str) -> None:
     SessionStart and removed (`forget`) at SessionEnd. Never raises."""
     try:
         from . import standing
-        getattr(standing, act)(resolver.state_dir(env), payload, env)
+        getattr(standing, act)(resolver.state_dir(env), _line_payload(payload), env)
     except Exception:                                   # noqa: BLE001 - never a failed hook
         pass
 
@@ -2627,7 +3338,8 @@ def user_prompt_submit(payload: dict) -> dict:
             f"{count} prompts since the last checkpoint (cadence is {cadence} in "
             f"the '{zone}' zone). Commit or durably record what is done, then "
             "run `agentik-session checkpoint`, so this session can be handed off "
-            "at any moment rather than only when it is convenient.")
+            "at any moment rather than only when it is convenient."
+            + _respawn_named(sid, os.environ))      # s2-stop-hook-names-respawn R4
 
     if not bits:
         return _gate_ups(payload, {})
@@ -2962,10 +3674,17 @@ def session_start(payload: dict, env=None) -> dict:
     except Exception as e:                              # noqa: BLE001 - raised again below
         out, raised = {}, e
     _process(payload, env)
+    _write_heartbeat(payload, env, "SessionStart")      # I3 R1: <1ms heartbeat, after _start_said
     line = _left_line(payload, env)
     refused = _service_refused(payload, env)            # rs2-service-profile R4
     if refused:
         line = refused if line is None else f"{line}\n{refused}"
+    drift = _session_start_drift(payload, env)          # I3 R2: edit-gates & instruction drift
+    if drift:
+        line = drift if line is None else f"{line}\n{drift}"
+    handover = _unattached_handover_notice(payload, env)  # I3 R3: >15m unattached handover
+    if handover:
+        line = handover if line is None else f"{line}\n{handover}"
     if line is None:
         if raised is not None:
             raise raised
@@ -3527,6 +4246,58 @@ def _job_open(payload: dict, sdir: Path) -> None:
         pass
 
 
+# s2-stop-hook-names-respawn R16: a main-thread Monitor is a wait until it ends. Its record is a
+# watcher's, so the Stop past the line alone reads it. It ends at its last notice (the one with
+# a `<status>`; an event's has none), at the main thread's TaskStop, or at its timeout.
+MONITOR_S, MONITOR_MAX_S = 300.0, 3600.0    # the host's default, and the longest a record holds
+
+
+def _monitor_open(payload: dict, sdir: Path) -> None:
+    """R16: a main-thread Monitor call writes `jobs/<tool_use_id>` {at, task, watcher, until}:
+    `until` is the timeout the response declares, else the input's, else MONITOR_S, and at most
+    MONITOR_MAX_S (a persistent one's too), so no record outlasts it. Never raises."""
+    try:
+        tid = payload.get("tool_use_id")
+        if (payload.get("agent_id") or payload.get("tool_name") != "Monitor"
+                or not isinstance(tid, str) or not _SID.match(tid)):
+            return
+        resp, ti = (v if isinstance(v, dict) else {}
+                    for v in (payload.get("tool_response"), payload.get("tool_input")))
+        task = next((v for v in (resp.get("taskId"), resp.get("backgroundTaskId"))
+                     if isinstance(v, str) and v), None)
+        ms = next((v for v in (resp.get("timeoutMs"), ti.get("timeout_ms"))
+                   if _num(v) and v > 0), None)
+        secs = (MONITOR_MAX_S if resp.get("persistent") is True or ti.get("persistent") is True
+                else MONITOR_S if ms is None else min(ms / 1000, MONITOR_MAX_S))
+        now = time.time()
+        store._write_private(sdir / JOBS / tid, json.dumps(
+            {"at": now, "task": task, "watcher": True, "until": now + secs}))
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _monitor_stopped(payload: dict, sdir: Path) -> None:
+    """R16: the main thread's TaskStop removes the Monitor record of the task it names, since
+    the host may send no notice for it. A Bash job's record is left as before. Never raises."""
+    try:
+        if payload.get("agent_id") or payload.get("tool_name") != "TaskStop":
+            return
+        ti = payload.get("tool_input")
+        ti = ti if isinstance(ti, dict) else {}
+        named = [v for v in (ti.get("task_id"), ti.get("shell_id")) if isinstance(v, str) and v]
+        for p, rec in _jobs_open(sdir):
+            if "until" in rec and rec.get("task") in named:
+                p.unlink(missing_ok=True)
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _waits_open(sdir: Path) -> bool:
+    """R16: a `jobs/` record stands that is no Monitor's past its `until`."""
+    now = time.time()
+    return any(not _num(rec.get("until")) or rec["until"] > now for _, rec in _jobs_open(sdir))
+
+
 _WAIT_WORDS = (("agentik-session", "gate", "wait"), ("claude-session", "gate", "wait"),
                ("agentik", "session", "gate", "wait"))
 
@@ -3549,6 +4320,29 @@ def gate_wait_call(cmd) -> bool:
     return any(tuple(words[:len(w)]) == w for w in _WAIT_WORDS)
 
 
+WAKE = "wake.json"      # s2-stop-hook-names-respawn R10: the main thread's scheduled wake {until}
+
+
+def _wake_open(payload: dict, sdir: Path) -> None:
+    """R10: a main-thread ScheduleWakeup call with a finite, positive `delaySeconds` writes
+    `wake.json` {until}: its time, by this clock. Never raises."""
+    try:
+        ti = payload.get("tool_input")
+        delay = ti.get("delaySeconds") if isinstance(ti, dict) else None
+        if (payload.get("agent_id") or payload.get("tool_name") != "ScheduleWakeup"
+                or not _num(delay) or not 0 < float(delay) < 1e9):
+            return
+        store._write_private(sdir / WAKE, json.dumps({"until": time.time() + float(delay)}))
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _wake_pending(sdir: Path) -> bool:
+    """R10: a scheduled wake whose time has not come (`wake.json` {until} in the future)."""
+    until = _load_json(sdir / WAKE).get("until")
+    return bool(_num(until) and float(until) > time.time())
+
+
 def _jobs_open(sdir: Path) -> list:
     """The records under `jobs/`, [(path, the object or {} when it does not parse)], by name;
     a temp file (a leading dot) is none. [] when the folder is absent."""
@@ -3561,9 +4355,10 @@ def _jobs_open(sdir: Path) -> list:
 
 def _jobs_notice(payload: dict, env) -> None:
     """rc2 R3: each `<task-notification>` block of a main-thread prompt removes the record its
-    `<tool-use-id>` names, or whose `task` its `<task-id>` names, whatever its status. A
-    prompt with no block costs one substring test, one with blocks a scan linear in its
-    length (pl2 R7); a fault leaves the records."""
+    `<tool-use-id>` names, or whose `task` its `<task-id>` names, whatever its status; a
+    Monitor's only where the block has a `<status>` before any `<event>` (R16: an event's
+    notice leaves it running). A prompt with no block costs one substring test, one with
+    blocks a scan linear in its length (pl2 R7); a fault leaves the records."""
     try:
         prompt = payload.get("prompt")
         if not (isinstance(prompt, str) and NOTICE_OPEN in prompt) or payload.get("agent_id"):
@@ -3571,16 +4366,19 @@ def _jobs_notice(payload: dict, env) -> None:
         sdir = _session_dir(payload.get("session_id"), env, fallback=False)
         if sdir is None:
             return
-        calls, tasks = set(), set()
+        named, ended = set(), set()                     # ended: by a block with a status
         for block in _blocks(prompt, NOTICE_OPEN, NOTICE_CLOSE):
-            calls.update(_tag_values(block, "tool-use-id"))
-            tasks.update(_tag_values(block, "task-id"))
-        calls.discard("")
-        tasks.discard("")
-        if not (calls or tasks):
+            ids = {(tag, v) for tag in ("tool-use-id", "task-id")
+                   for v in _tag_values(block, tag) if v}
+            named |= ids
+            if _tag_values(block.partition("<event>")[0], "status"):
+                ended |= ids
+        if not named:
             return
         for p, rec in _jobs_open(sdir):
-            if p.name in calls or (isinstance(rec.get("task"), str) and rec["task"] in tasks):
+            by = ended if "until" in rec else named
+            if ("tool-use-id", p.name) in by or (isinstance(rec.get("task"), str)
+                                                 and ("task-id", rec["task"]) in by):
                 p.unlink(missing_ok=True)
     except Exception:                                   # noqa: BLE001
         pass
@@ -3596,8 +4394,8 @@ def _hhmm(at) -> str:
 def _jobs_out_line(payload: dict, env) -> str | None:
     """rc2 R4: for the main thread's foreground respawn close (rc1's predicate; a background
     one met rc1's refusal first), while a record under `jobs/` has no `asked`: the line, and
-    each such record gains `asked`. None for every other call, when every record was asked,
-    and on any fault, so this guard's failure passes the call."""
+    each such record gains `asked`. None for every other call and when every record was asked.
+    A fault raises on to `_gated`, which denies the call, named (Q5); on another tool, None."""
     try:
         ti = payload.get("tool_input")
         if (payload.get("agent_id") or payload.get("tool_name") != "Bash"
@@ -3630,6 +4428,8 @@ def _jobs_out_line(payload: dict, env) -> str | None:
                 store._write_private(p, json.dumps({**rec, "asked": now}))
         return line
     except Exception:                                   # noqa: BLE001
+        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+            raise
         return None
 
 
@@ -3638,8 +4438,13 @@ def post_tool_use(payload: dict, env=None) -> dict:
     the outcome said after it (R3), then the gate's inbox lines, the whole under MAX_OUT
     (S38)."""
     env = os.environ if env is None else env
+    _write_heartbeat(payload, env, "PostToolUse")
     waiting = instructionguard.post(payload, env)     # held on disk first (brief 3 H1)
-    out = _with_changed(payload, env, _post_tool_use(payload, env), waiting)
+    out = _post_tool_use(payload, env)
+    if payload.get("_agentik_host") == "codex":
+        # Codex discards post-tool context. Leave notices for UserPromptSubmit.
+        return out
+    out = _with_changed(payload, env, out, waiting)
     return _with_gate(out, "PostToolUse", _gate_lines(payload, env, "PostToolUse", out, False,
                                                       line=_line_take(payload, env, out=out)))
 
@@ -3683,6 +4488,9 @@ def _post_tool_use(payload: dict, env) -> dict:
     if sdir is not None:
         _confirm(payload, sdir)
         _job_open(payload, sdir)                         # rc2 R2: never raises
+        _wake_open(payload, sdir)                        # s2-stop-hook R10: never raises
+        _monitor_open(payload, sdir)                     # s2-stop-hook R16: never raises
+        _monitor_stopped(payload, sdir)                  # s2-stop-hook R16: never raises
         _park_stopped(payload, sdir)                     # hw4 P4: never raises
     line = _ran_unconfirmed(payload, env, sdir)          # rc3 R2: read first, it only reads
     return _with_respawn(_post_meter(payload, env, sdir,
@@ -3895,8 +4703,150 @@ def stop(payload: dict, env=None) -> dict:
         start = _turn_start(payload, env)
         _stamp(payload, env, TURN_ENDED, {"at": time.time()})
         _backs(payload, env)
-        return _burst_stop(payload, env, start)
+        return _burst_stop(payload, env, start) or _respawn_stop(payload, env)
     return {}
+
+
+# ---- past the checkpoint line, the respawn line (row s2-stop-hook-names-respawn) -------------
+
+RESPAWN_LINE = "agentik session checkpoint --respawn --charter {f}"
+HANDOVER = "handover.json"  # R13: the single-shot latch {handover_requested: 1}, the session's own
+RESPAWN_STOP = ("RESPAWN: past the checkpoint line ({pct}% used) with nothing out and no respawn "
+                "mark: bring the charter current with a Next act that opens RESPAWN:, commit, "
+                "then run `{line}` in a foreground call of its own and end the turn{wait}")
+WAIT_CLAUSE = ("; where the sitting waits on the owner's reply or a command in the owner's "
+               "terminal, run `agentik session checkpoint --waiting-owner` and end the turn")
+RESPAWN_LATCHED = ("agentik-session: past the checkpoint line the handover was asked for at an "
+                   "earlier Stop, so this one passes; the respawn line is `{line}`")
+RESPAWN_UNSUPERVISED = ("agentik-session: past the checkpoint line ({pct}% used) with no "
+                        "supervisor, this Stop passes; the respawn line is `{line}`")
+RESPAWN_UNSAVED = ("agentik-session: the handover latch cannot be saved, so this Stop passes "
+                   "(fail open); the respawn line is `{line}`")
+
+
+def _latched(sdir: Path) -> bool:
+    """R13: the latch is set (`handover.json` {handover_requested: 1}), read from state alone."""
+    return _load_json(sdir / HANDOVER).get("handover_requested") == 1
+
+
+def _latch_set(sdir: Path) -> bool:
+    """R13: set the latch and read it back; False where it is not kept (R10). Never raises."""
+    try:
+        store._write_private(sdir / HANDOVER, json.dumps({"handover_requested": 1,
+                                                          "at": time.time()}))
+        return _latched(sdir)
+    except Exception:                                   # noqa: BLE001
+        return False
+
+
+def _recorded_charter(sdir: Path) -> str | None:
+    """The charter this sitting's `charter open` recorded (`charter.json` {path}): absolute,
+    a file, a path _SAFE_PATH takes; else None. Never raises."""
+    try:
+        rec = _load_json(sdir / CHARTER_REC).get("path")
+        if isinstance(rec, str) and os.path.isabs(rec) and _SAFE_PATH.match(rec) \
+                and os.path.isfile(rec):
+            return rec
+    except Exception:                                   # noqa: BLE001
+        pass
+    return None
+
+
+def _respawn_due(sid, env) -> tuple | None:
+    """R7: (the session's folder, its meter, the respawn line) where the sitting keeps the
+    discipline, its posture is not `off`, its meter is read (not on a guessed window) and the
+    used share is at or past `burst.line` (the row's `checkpoint_at`); the line names the
+    recorded charter, else NO_CHARTER. None otherwise and on any fault."""
+    try:
+        sdir = _session_dir(sid, env, fallback=False)
+        if sdir is None:
+            return None
+        s = _load_json(sdir / "resolved.json").get("session") or {}
+        if not isinstance(s, dict) or not discipline(s) or state(sid, env)[0].posture == "off":
+            return None
+        m = meter.load(sdir)
+        if not isinstance(m, dict) or m.get("window_guessed") is True:
+            return None
+        line = _burst_frac(s)
+        if not (_num(line) and 0 < float(line) <= 1 and _past_share(m, line)):
+            return None
+        return sdir, m, RESPAWN_LINE.format(f=_recorded_charter(sdir) or NO_CHARTER)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def respawn_line(sid, env) -> str | None:
+    """R3: the respawn line past the checkpoint line (`_respawn_due`), else None."""
+    due = _respawn_due(sid, env)
+    return due[2] if due else None
+
+
+def _respawn_named(sid, env) -> str:
+    """R4: the cadence reminder's clause past the checkpoint line, else ""."""
+    line = respawn_line(sid, env) if isinstance(sid, str) else None
+    return f" Past the checkpoint line the close is the respawn form: `{line}`." if line else ""
+
+
+def _supervised(sid, env) -> bool:
+    """R13, R14: a supervisor is active: launcher-respawn mode (the chain, CHAIN_VAR) or an
+    unattended sitting a supervisor holds (`CLAUDE_SESSION_SERVICE` names this session's own
+    id, `lines._marked`, rs1 R1), the chain variable set or not."""
+    from . import lines
+    return bool(CHAIN_RE.match(str(env.get(CHAIN_VAR) or ""))) or lines._marked(env, sid)
+
+
+def _respawn_stop(payload: dict, env) -> dict:
+    """R1, R8, R13: the main thread's Stop past the checkpoint line (`_respawn_due`) with a
+    charter recorded, no `respawn.json` (whose presence clears the latch), none out by
+    `room.burst_out`, no `jobs/` record out (`_waits_open`, R16) and no scheduled wake pending (R10). Below
+    `checkpoint_at` (the row's `handover_at`) a `checkpoint --waiting-owner` mark passes it
+    quietly and sets no latch. With no supervisor (`_supervised`) it never blocks and warns with
+    the respawn line. With one, the latch set passes it with the warning; else it sets the
+    latch and blocks once, and a latch that is not kept passes it with the warning (R10). A
+    pass past the line spends the mark; below the line nothing is written (R11). {} on any
+    fault."""
+    from . import room
+    try:
+        sid = payload.get("session_id")
+        if payload.get("agent_id") or not (isinstance(sid, str) and _SID.match(sid)):
+            return {}
+        due = _respawn_due(sid, env)
+        if due is None:
+            return {}                                   # R11: the mark waits for the line
+        sdir, m, line = due
+        marked = sessionconfig.load_overlay(sid).get(WAITING_OWNER) is True
+
+        def passes(out=None):
+            try:
+                if marked:
+                    sessionconfig.save_overlay({WAITING_OWNER: False}, sid)
+            except Exception:                           # noqa: BLE001  (the pass stands)
+                pass
+            return out or {}
+
+        if os.path.lexists(sdir / MARKER):
+            try:
+                (sdir / HANDOVER).unlink(missing_ok=True)   # R13: the respawn mark clears it
+            except OSError:
+                pass
+            return passes()
+        if (_recorded_charter(sdir) is None or room.burst_out(sid, env) != []
+                or _waits_open(sdir) or _wake_pending(sdir)):
+            return passes()
+        high = _past_checkpoint(m)                      # R7: the row's handover_at
+        if not high and marked:
+            return passes()
+        pct = int(min(max(float(m.get("pct_context")), float(m.get("pct_turns"))), 999.0))
+        if not _supervised(sid, env):
+            return passes({"systemMessage": RESPAWN_UNSUPERVISED.format(pct=pct, line=line)})
+        if _latched(sdir):
+            return passes({"systemMessage": RESPAWN_LATCHED.format(line=line)})
+        if not _latch_set(sdir):
+            return passes({"systemMessage": RESPAWN_UNSAVED.format(line=line)})
+        return {"decision": "block", "reason": RESPAWN_STOP.format(
+            pct=pct, line=line, wait="" if high else WAIT_CLAUSE)}
+    except Exception:                                   # noqa: BLE001
+        return {}
 
 
 # ---- a burst's last hand-back (packet bs4a-burst-line; hq design/35 item 11) -----------------
@@ -4078,8 +5028,8 @@ def _burst_stop(payload: dict, env, start=None) -> dict:
     ledger's (F6). So no state of the session's folder holds two Stops in a row with no
     helper's end between them, and a stamp not written holds nothing. sw11a n630: a job's
     notice delivered inside a turn reaches no prompt hook, so first, while a `jobs/` record
-    that is no watcher's is open, the transcript's last 8 MiB (the payload's, else meter.json's)
-    is read: each notice the harness wrote goes to `_jobs_notice` (fix 1 F1: only a string that
+    that is no watcher's, or a Monitor's (R16), is open, the transcript's last 8 MiB (the
+    payload's, else meter.json's) is read: each notice the harness wrote goes to `_jobs_notice` (fix 1 F1: only a string that
     starts with the notice's tag at `queue-operation.content`, at `attachment.prompt` of a
     `queued_command`, or as a `user` entry's string `message.content`; a tool's result or the
     assistant's words copied in `api-request-blob` that quote a notice clear nothing).
@@ -4092,9 +5042,9 @@ def _burst_stop(payload: dict, env, start=None) -> dict:
             return {}
         sid = payload.get("session_id")
         sdir = _session_dir(sid, env, fallback=False)
-        held = ([p for p, r in _jobs_open(sdir) if r.get("watcher") is not True]
-                if sdir is not None else [])
-        tp = held and (payload.get("transcript_path")
+        recs = _jobs_open(sdir) if sdir is not None else []
+        held = [p for p, r in recs if r.get("watcher") is not True]
+        tp = (held or any("until" in r for _, r in recs)) and (payload.get("transcript_path")
                        or ((meter.load(sdir) or {}).get("transcript") or {}).get("path"))
         if isinstance(tp, str) and tp:
             def notice(o):
@@ -4732,6 +5682,9 @@ def dispatch(event: str) -> int:
     tool call it was inspecting, and a budget advisor is never worth breaking a
     session over. Stop (SILENT) exits 0 with nothing on stdout but its block, even when it fails;
     PreCompact (QUIET_PASS) prints only a block, and nothing when it passes or fails.
+    A PreToolUse handler that raises on a FAIL_CLOSED_TOOLS call prints its denial, the guard
+    `pre_tool_use` and the exception's class named (s2-hook-fail-closed R2); any other event's
+    or tool's raise prints {} as before.
     Every call first bounds hooks.jsonl: one lstat (S49), and notes its row's ids (hk1-hook-log).
     """
     try:
@@ -4753,10 +5706,13 @@ def dispatch(event: str) -> int:
         parks_seen(payload, os.environ)     # hw4 P4 (SubagentStop's own handler reads it)
     try:
         out = HANDLERS[event](payload)
-    except Exception:
-        out = {}
+    except Exception as e:       # s2-hook-fail-closed R2: a gated tool's PreToolUse denies
+        out = _dispatch_failed(event, payload, e)
     if (event in SILENT and not (event in ("subagent-stop", "SubagentStop", "stop", "Stop")
-            and out.get("decision") == "block")) or (event in QUIET_PASS and not out):  # hw4b K1, bs4a L5
+            and out.get("decision") == "block")
+            and not (event in ("stop", "Stop") and isinstance(out, dict)    # s2-stop-hook R2:
+                     and isinstance(out.get("systemMessage"), str))) or (   # the fail-open line
+            event in QUIET_PASS and not out):  # hw4b K1, bs4a L5
         return 0
     print(json.dumps(out or {}))
     if isinstance(out, dict) and out.get("decision") == "block":

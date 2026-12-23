@@ -10,7 +10,7 @@ import json
 import os
 from unittest import mock
 
-from tests.test_s2_intake import Checkout, R2_5, R6, TWO, desk, revised
+from tests.test_s2_intake import Checkout, R2_5, R6, TWO, desk, revised, unanswered
 from tests.test_s4a_allocation_line import BROKEN_REASONS, alloc
 
 DATE = "2026-12-01"
@@ -35,6 +35,8 @@ class Desk(Checkout):
 
     def take(self, text):
         data = text if isinstance(text, bytes) else text.encode("utf-8")
+        if not os.path.exists(os.path.join(self.keydir, "proposals.jsonl")):
+            data = unanswered(data)  # a key with no proposals log answers nothing (row sp1 R3)
         self.write(self.live, data.replace(b"key: loans\n", b"key: desk\n", 1))
         p = self.run_tool("intake", "requirements/desk.md")
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)

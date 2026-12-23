@@ -13,28 +13,39 @@ Auggie (`--host auggie`, `settings.json` hook contract):
   appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
 - `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
   configured `command_guards`.
+
+On both hosts a `PreToolUse` hook that reaches its own deadline, half a second inside the timeout
+the host was given, denies the call in the host's form and says the reason on `stderr` too. Auggie's
+then exits 2. Antigravity's exits 0, since a non-zero hook exit fails open there.
 """
 
 import json
+import math
 import os
 import re
 import shlex
 import sys
 import time
 
+from . import agy_banner, drivers, guardproc, pretool
 from .band import (
     collect_band_snapshot,
     extract_agy_pid,
     extract_launch_id,
     extract_parent_cid,
     format_band_markdown,
+    format_meter,
+    handover_unattached_minutes,
     is_interactive_wrapper,
+    meter_number,
+    meter_roster,
+    meter_text,
     modify_meter,
     parse_iso_epoch,
     patch_meter,
     read_meter,
+    resolve_agy_next_move,
     session_dir,
-    state_dir,
     transcript_parent_cid,
     valid_conversation_id,
 )
@@ -46,7 +57,7 @@ from .conversations_client import (
 )
 from .decisions_bridge import is_gated_path
 from .session_loop import bind_launch
-from .statusline import render_statusline
+from .statusline import statusline_with_state
 from .vocabulary import check_files, check_text, discover_vocabulary, load_vocabulary_spec
 from .yaml_lite import load_merged_preferences, resolve_clean_workspace
 
@@ -61,7 +72,6 @@ __all__ = [
 ]
 
 OWNER_DOC_NAMES = frozenset({"OPEN-QUESTIONS.md", "HANDOFF.md", "NICE_TO_HAVE.md", "README.md"})
-_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _CHARTER_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d+)(?:-([A-Za-z0-9_.-]+))?\.md$")
 _SUITE_RUNNER_RE = re.compile(
     r"^\s*(?:make\s+(?:check|test)\b|pytest\b|python3?\s+-m\s+(?:pytest|unittest)\b|go\s+test\b)"
@@ -73,6 +83,14 @@ HANDOVER_LATCH = "handover.latch"
 # `ask` prompts only where the owner has not chosen Always Allow, the documented
 # equivalent of the permission flow the tool had before the hook matched it.
 PASS_THROUGH = {"decision": "ask"}
+
+
+def _hook_contract(resolved, payload, env=None):
+    """Derive the normalized `(driver, session_id, role)` hook contract safely."""
+    try:
+        return drivers.contract_for_hook(resolved, payload, env=env)
+    except drivers.ContractError:
+        return drivers.Contract(resolved, None, None)
 
 
 def _save_meter_notifications(conversation_id, band_name, mark_name, env=None):
@@ -102,7 +120,7 @@ def _resolve_hook_workspace(payload, env=None):
         cur_meter = read_meter(cid, env=env)
         if cur_meter and cur_meter.get("workspace"):
             fallbacks.append(cur_meter["workspace"])
-        parent_from_meter = (cur_meter or {}).get("parent_cid")
+        parent_from_meter = meter_text((cur_meter or {}).get("parent_cid"))
         if parent_from_meter and valid_conversation_id(parent_from_meter):
             pmeter = read_meter(parent_from_meter, env=env)
             if pmeter and pmeter.get("workspace"):
@@ -133,8 +151,8 @@ def _ctx_thresholds(meter, ctx_cfg):
     """Return `(tokens, ceiling, respawn_tokens, cutoff_tokens, drain_tokens)` for a meter."""
     meter = meter or {}
     ctx_cfg = ctx_cfg or {}
-    ceiling = int(meter.get("ceiling_tokens") or ctx_cfg.get("ceiling_tokens", 350000))
-    tokens = int(meter.get("estimated_tokens") or 0)
+    ceiling = int(meter_number(meter.get("ceiling_tokens")) or ctx_cfg.get("ceiling_tokens", 350000))
+    tokens = int(meter_number(meter.get("estimated_tokens")))
     respawn = int(round(ceiling * float(ctx_cfg.get("respawn_pct", 0.90))))
     cutoff = int(round(ceiling * float(ctx_cfg.get("swarm_wave_cutoff_pct", 0.70))))
     drain = int(ctx_cfg.get("swarm_drain_ceiling_tokens", 450000))
@@ -147,7 +165,7 @@ def _session_mode(env, meter):
     raw = str(env.get("AGENTIK_SESSION_MODE") or "").strip().lower()
     if raw in ("interactive", "unattended"):
         return raw
-    raw = str((meter or {}).get("session_mode") or "").strip().lower()
+    raw = (meter_text((meter or {}).get("session_mode")) or "").strip().lower()
     return raw if raw in ("interactive", "unattended") else "interactive"
 
 
@@ -163,6 +181,18 @@ def _live_chains(repo):
     except (OSError, UnicodeDecodeError):
         return set()
     return chains
+
+
+def has_charter(repo):
+    """Whether the workspace contains a charter, independent of its live status."""
+    if not repo:
+        return False
+    try:
+        with os.scandir(os.path.join(repo, "history", "sittings")) as entries:
+            return any(_CHARTER_RE.fullmatch(e.name) and e.is_file(follow_symlinks=False)
+                       for e in entries)
+    except OSError:
+        return False
 
 
 def resolve_handover_target(repo, meter=None):
@@ -181,7 +211,7 @@ def resolve_handover_target(repo, meter=None):
         return None
     chains = _live_chains(repo)
     newest = {}
-    started = float((meter or {}).get("started_at_epoch") or 0)
+    started = float(meter_number((meter or {}).get("started_at_epoch")))
     fresh = []
     for name in names:
         m = _CHARTER_RE.match(name)
@@ -209,7 +239,10 @@ def _is_child_conversation(cid, payload, meter, env=None):
     """Return `(True, parent_cid)` for child subagents; `(False, None)` otherwise."""
     payload = payload if isinstance(payload, dict) else {}
     meter = meter if isinstance(meter, dict) else {}
-    existing = str(meter.get("parent_cid") or "").strip()
+    # Any truthy `parent_cid` marks a child, with no `str()` on it (R4: Stop's gates fail closed).
+    existing = meter.get("parent_cid")
+    if isinstance(existing, str):
+        existing = existing.strip()
     if existing:
         return True, existing
     from_payload = extract_parent_cid(payload)
@@ -262,7 +295,7 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     cid = str(
         payload.get("conversationId")
         or payload.get("conversation_id")
-        or meter.get("conversation_id")
+        or meter_text(meter.get("conversation_id"))
         or ""
     )
     is_child, _parent = _is_child_conversation(cid, payload, meter, env=env)
@@ -271,18 +304,18 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     tokens, _ceiling, respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
     swarm_active = bool(meter.get("swarm_active"))
     at_respawn = meter.get("mark") == "RESPAWN" or tokens >= respawn
-    coordinator = int(meter.get("swarm_waves") or 0) > 0 or bool(meter.get("swarm_wave_denied"))
+    coordinator = int(meter_number(meter.get("swarm_waves"))) > 0 or bool(meter.get("swarm_wave_denied"))
     wave_boundary = coordinator and not swarm_active and tokens >= cutoff
     past_drain = swarm_active and tokens >= drain
     if not (at_respawn or wave_boundary):
         return False, "below-respawn"
     if payload.get("terminationReason") != "NO_TOOL_CALL" or payload.get("error"):
         return False, "termination"
-    if payload.get("fullyIdle") is not True or int(meter.get("running_subagents") or 0) != 0:
+    if payload.get("fullyIdle") is not True or int(meter_number(meter.get("running_subagents"))) != 0:
         return False, "not-idle"
     if payload.get("continuationActive"):
         return False, "continuation"
-    if str(meter.get("handover_state") or "none") != "none" or meter.get("successor_cid"):
+    if _handover_latched(meter):
         return False, "latched"
     if swarm_active and not past_drain:
         return False, "swarm-active"
@@ -387,7 +420,7 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
         else:
             steps.append(
                 "Reply with the attach line it prints, which opens the successor with its "
-                "orient-and-park prompt, and stop. It reads:\n    %s" % paste
+                "prompt to execute the handover's `Next act`, and stop. It reads:\n    %s" % paste
             )
     else:
         steps.append("Stop; the successor resumes `Next act` on its own.")
@@ -530,8 +563,40 @@ def _is_swarm_worker(cid, transcript_path, meter, env=None):
     return False
 
 
+_UNREADABLE_SUCCESSOR = "a successor whose id is not readable"
+_DONE_WAKEUP = (
+    "This conversation's handover completed with no successor; Agentik terminated a stale "
+    "scheduled or system wakeup."
+)
+
+
+def _handover_latched(doc):
+    """Stop's latch predicate: a truthy `handover_state` that is not the `str` `none`, or a truthy
+    `successor_cid`, of any type. It calls no `str()` on either (R4)."""
+    state = doc.get("handover_state")
+    if state and not (isinstance(state, str) and state == "none"):
+        return True
+    return bool(doc.get("successor_cid"))
+
+
+def _successor_reading(meter):
+    """`(succ, unreadable)` for a pointer's `successor_cid`.
+
+    A non-blank `str` holding no `/`, `\\`, `..` or NUL is the successor's id. `None` or an absent
+    key is no successor. Any other value (another type, a blank `str`, a path-like `str`) is a
+    successor whose id is not readable: the pointer holds, and the id is never shown, compared or
+    joined to the meters folder (R10, R11). It never raises.
+    """
+    raw = meter.get("successor_cid")
+    if raw is None:
+        return None, False
+    if isinstance(raw, str) and raw.strip() and not any(t in raw for t in ("/", "\\", "..", "\x00")):
+        return raw, False
+    return None, True
+
+
 def _handover_callout(meter, workspace, env=None):
-    succ = str(meter.get("successor_cid") or "")
+    succ, unreadable = _successor_reading(meter)
     if succ:
         ws_target = meter.get("workspace") or workspace or "."
         # `-i` stays until the wrapper has started the successor with it (initial_prompt_consumed).
@@ -546,10 +611,13 @@ def _handover_callout(meter, workspace, env=None):
             "\n\n**Handed over** to `%s`; attach this terminal to the successor:\n\n```\n"
             "%s\n```" % (succ, paste)
         )
-    if meter.get("handover_state") == "written_unspawned" and meter.get("fallback_command"):
+    if unreadable:
+        return "\n\n**Handed over** to %s; do nothing further here." % _UNREADABLE_SUCCESSOR
+    fallback = meter_text(meter.get("fallback_command"))
+    if meter_text(meter.get("handover_state")) == "written_unspawned" and fallback:
         return (
             "\n\n**Handover written, no successor started**; start it yourself:\n\n```\n%s\n```"
-            % meter["fallback_command"]
+            % fallback
         )
     return ""
 
@@ -557,9 +625,9 @@ def _handover_callout(meter, workspace, env=None):
 def _swarm_notices(cid, meter, ctx_cfg, event, env=None):
     tokens, _ceiling, _respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
     active = bool(meter.get("swarm_active"))
-    waves = int(meter.get("swarm_waves") or 0)
-    workers = ", ".join(meter.get("swarm_worker_names") or []) or "none"
-    prev = str(meter.get("last_notified_swarm") or "")
+    waves = int(meter_number(meter.get("swarm_waves")))
+    workers = ", ".join(meter_roster(meter.get("swarm_worker_names"))) or "none"
+    prev = meter_text(meter.get("last_notified_swarm")) or ""
     notices = []
     state = ""
     if active and tokens >= drain:
@@ -585,7 +653,7 @@ def _swarm_notices(cid, meter, ctx_cfg, event, env=None):
         not active
         and (waves > 0 or meter.get("swarm_wave_denied"))
         and tokens >= cutoff
-        and str(meter.get("handover_state") or "none") == "none"
+        and (meter_text(meter.get("handover_state")) or "none") == "none"
     ):
         state = "boundary"
         if prev != "boundary" or event == "SessionStart":
@@ -599,6 +667,50 @@ def _swarm_notices(cid, meter, ctx_cfg, event, env=None):
     return notices
 
 
+def _handover_epoch(pointer, now=None):
+    """The time a handover pointer records, or `0.0` where the hook cannot read one.
+
+    `handed_over_at` counts only as an `int` or `float` (not `bool`) that converts to a finite
+    float no later than `now`; where it is absent or null, `created_at` is read as an ISO time
+    by the same rule. Any other value (a string, a list, `true`, NaN, an infinity, an integer
+    too large for a float, a future time) reads as `0.0`: the handover holds for this wakeup,
+    as with a well-formed pointer. It never raises.
+    """
+    now = time.time() if now is None else now
+    raw = pointer.get("handed_over_at")
+    try:
+        if raw is None:
+            epoch = parse_iso_epoch(pointer.get("created_at"))
+        elif isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 0.0
+        else:
+            epoch = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if epoch is None or not math.isfinite(epoch) or epoch > now:
+        return 0.0
+    return epoch
+
+
+def _stale_wakeup_steps(pointer):
+    """The `[step, created]` keys of the wakeups a pointer has already ended. It never raises.
+
+    A value that is not a list reads as none; a scalar element is a step with no stamp, a
+    two-item list is a key, and any other element is skipped.
+    """
+    raw = pointer.get("stale_wakeup_steps")
+    if not isinstance(raw, list):
+        return []
+    seen = []
+    for k in raw:
+        if isinstance(k, (list, tuple)):
+            if len(k) == 2:
+                seen.append(list(k))
+        elif k is None or isinstance(k, (str, int, float)):
+            seen.append([k, None])
+    return seen
+
+
 def _handle_session_or_pre_invocation(event, payload, env=None):
     env = os.environ if env is None else env
     cwd = _resolve_hook_workspace(payload, env=env)
@@ -606,7 +718,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         pref_cwd = cwd or os.getcwd()
     except OSError:
         pref_cwd = "."
-    cid = payload.get("conversationId") or "local"
+    contract = _hook_contract("agy", payload, env=env)
+    cid = contract.session_id or "local"
     tpath = payload.get("transcriptPath")
     agy_pid = extract_agy_pid(payload)
     launch_id = extract_launch_id(env)
@@ -625,6 +738,10 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
     banner = format_band_markdown(snap)
     band_info = snap["band"]
     ctx_info = snap["context"]
+    tokens = int(meter_number(ctx_info.get("estimated_tokens")))
+    ceiling = int(meter_number(ctx_info.get("ceiling_tokens")))
+    if tokens >= 0 and ceiling > 0:
+        banner += " · " + format_meter(tokens, ceiling)
     band_name = band_info["band"]
     mark_name = ctx_info.get("mark", "OK")
     prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
@@ -650,7 +767,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
     notices = []
     prev_band = ctx_info.get("last_notified_band", "steady")
     prev_mark = ctx_info.get("last_notified_mark", "OK")
-    handover_state = str(ctx_info.get("handover_state") or "none")
+    handover_state = meter_text(ctx_info.get("handover_state")) or "none"
     callout = _handover_callout(ctx_info, cwd, env=env)
     kind, step, created, content = _latest_input(tpath)
     if event == "PreInvocation" and kind == "user" and cid != "local":
@@ -658,15 +775,19 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         if ctx_info.get("last_user_turn") != ukey:
             # Owner turns let `agentik harness session` lift its rotation floor.
             patch_meter(cid, {"last_user_turn": ukey,
-                              "user_turns": int(ctx_info.get("user_turns") or 0) + 1},
+                              "user_turns": int(meter_number(ctx_info.get("user_turns"))) + 1},
                         env=env, create=False)
 
-    if handover_state == "completed" and ctx_info.get("successor_cid"):
-        succ = ctx_info["successor_cid"]
-        handed_at = float(ctx_info.get("handed_over_at") or 0)
+    succ, succ_unreadable = _successor_reading(ctx_info)
+    # The pointer holds where the state names a completed handover, or where a successor is
+    # recorded whose id the hook cannot read (R10, R11); such an id is never shown or followed.
+    # A completed handover with no successor (a done pointer) names none (R12).
+    if handover_state == "completed" or succ_unreadable:
+        no_successor = not succ and not succ_unreadable
+        named = "`%s`" % succ if succ else _UNREADABLE_SUCCESSOR
+        handed_at = _handover_epoch(ctx_info)
         key = [step, created]
-        seen = [list(k) if isinstance(k, (list, tuple)) else [k, None]
-                for k in (ctx_info.get("stale_wakeup_steps") or [])]
+        seen = _stale_wakeup_steps(ctx_info)
         invocation = _invocation_num(payload)
         if (
             event == "PreInvocation"
@@ -677,7 +798,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             and created is not None
             and created >= handed_at
             and key not in seen
-            and not _successor_gone(succ, env=env)
+            and (not succ or not _successor_gone(succ, env=env))
         ):
             patch_meter(cid, {"stale_wakeup_steps": (seen + [key])[-20:]}, env=env, create=False)
             return {
@@ -685,8 +806,10 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                     {
                         "systemMessage": {
                             "systemMessage": (
-                                "This conversation handed over to `%s`; Agentik terminated a stale "
-                                "scheduled or system wakeup. Do nothing further here." % succ
+                                (_DONE_WAKEUP if no_successor else
+                                 "This conversation handed over to %s; Agentik terminated a stale "
+                                 "scheduled or system wakeup." % named)
+                                + " Do nothing further here."
                             ),
                             "metadata": {"user_markdown": banner + callout},
                         }
@@ -694,10 +817,25 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 ],
                 "terminationBehavior": "terminate",
             }
-        notices.append(
-            "This conversation already handed over to `%s`. Answer the owner briefly and point them "
-            "to the successor rather than continuing work here." % succ
+        if not no_successor:
+            notices.append(
+                "This conversation already handed over to %s. Answer the owner briefly and point "
+                "them to the successor rather than continuing work here." % named
+            )
+        unattached_mins = (
+            handover_unattached_minutes(ctx_info, env=env, now=time.time()) if succ else None
         )
+        if unattached_mins is not None:
+            callout += (
+                "\n\n**Unattached successor (`%s`, %dm > 15m)**: attach to `%s` or clear the "
+                "abandoned pointer with `agentik harness handover clear %s`."
+                % (succ[:8], unattached_mins, succ, cid)
+            )
+            notices.append(
+                "Successor `%s` has been unattached for %dm (> 15m); attach to it or run "
+                "`agentik harness handover clear %s` to clear the abandoned pointer."
+                % (succ, unattached_mins, cid)
+            )
 
     if band_name != "steady" and (event == "SessionStart" or band_name != prev_band):
         notices.append(
@@ -717,8 +855,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 "Workers never hand over on their own: post your state (branch, last commit, what "
                 "is left) to the board and ask @coordinator for a fresh replacement."
                 % (
-                    int(round(ctx_info.get("estimated_tokens", 0) / 1000.0)),
-                    int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0)),
+                    int(round(meter_number(ctx_info.get("estimated_tokens", 0)) / 1000.0)),
+                    int(round(meter_number(ctx_info.get("ceiling_tokens", 350000), 350000) / 1000.0)),
                 )
             )
     elif mark_name == "RESPAWN" and handover_state == "none" and not swarm_active:
@@ -726,8 +864,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             _session_mode(env, ctx_info) == "interactive"
             and _interactive_opted_out(ctx_cfg)
         )
-        tok_k = int(round(ctx_info.get("estimated_tokens", 0) / 1000.0))
-        ceil_k = int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0))
+        tok_k = int(round(meter_number(ctx_info.get("estimated_tokens", 0)) / 1000.0))
+        ceil_k = int(round(meter_number(ctx_info.get("ceiling_tokens", 350000), 350000) / 1000.0))
         if opted_out:
             callout += (
                 "\n\nAt %dk ceiling: finish current step, then run 'agentik harness respawn "
@@ -759,10 +897,17 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             "Agentik context meter reached CHECKPOINT (%dk/%dk tokens). Finish the current "
             "unit of work cleanly and prepare the sitting charter for handover before 315k."
             % (
-                int(round(ctx_info.get("estimated_tokens", 0) / 1000.0)),
-                int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0)),
+                int(round(meter_number(ctx_info.get("estimated_tokens", 0)) / 1000.0)),
+                int(round(meter_number(ctx_info.get("ceiling_tokens", 350000), 350000) / 1000.0)),
             )
         )
+
+    next_mv = resolve_agy_next_move(here=cid, env=env)
+    if next_mv.kind != "none" and next_mv.segment:
+        details = agy_banner.detail_lines(next_mv)
+        callout += "\n\n**%s**" % next_mv.segment
+        if details:
+            callout += "\n\n```\n%s\n```" % "\n".join(details)
 
     _save_meter_notifications(cid, band_name, mark_name, env=env)
     sys_text = " ".join(notices)
@@ -809,6 +954,10 @@ def _check_ask_question_args(args, cwd):
     return None
 
 
+# The longest command line, in characters, a command guard matches; session's own bound.
+LINE_MAX = 262144
+
+
 def _check_command_guards(cmd_line, cwd, env=None):
     if not cmd_line:
         return None
@@ -819,6 +968,12 @@ def _check_command_guards(cmd_line, cwd, env=None):
         pat = guard.get("deny_pattern")
         if not pat:
             continue
+        if len(cmd_line) > LINE_MAX:
+            return (
+                "agentik-harness: this command line is %d characters, past the %d a command guard "
+                "reads, so it is refused unread. Put it in a script file and run that."
+                % (len(cmd_line), LINE_MAX)
+            )
         allow_pat = guard.get("allow_pattern")
         if re.search(str(pat), cmd_line):
             if allow_pat and re.search(str(allow_pat), cmd_line):
@@ -950,8 +1105,8 @@ def _guard_swarm_call(payload, args, cwd, env):
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     tokens, _ceiling, _respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
-    roster = list(meter.get("swarm_worker_names") or [])
-    waves = int(meter.get("swarm_waves") or 0)
+    roster = meter_roster(meter.get("swarm_worker_names"))
+    waves = int(meter_number(meter.get("swarm_waves")))
     if tokens >= drain:
         return {
             "decision": "deny",
@@ -985,11 +1140,11 @@ def _record_swarm_call(payload, args, env):
     names = swarm_names(args)
 
     def apply(doc):
-        live = list(doc.get("swarm_worker_names") or [])
+        live = meter_roster(doc.get("swarm_worker_names"))
         now = round(time.time(), 3)
         if action == "add":
             if not live and names:
-                doc["swarm_waves"] = int(doc.get("swarm_waves") or 0) + 1
+                doc["swarm_waves"] = int(meter_number(doc.get("swarm_waves"))) + 1
                 doc["swarm_wave_started_at"] = now
             live.extend(n for n in names if n not in live)
         else:
@@ -1012,10 +1167,29 @@ def _handle_post_tool_use(payload, env=None):
     return {}
 
 
-def _handle_post_invocation(payload):
-    cwd = payload.get("cwd") or os.getcwd()
-    _ = cwd
+def _handle_post_invocation(payload, env=None):
+    env = os.environ if env is None else env
+    contract = _hook_contract("agy", payload, env=env)
+    cid = contract.session_id
+    if cid and cid != "local" and valid_conversation_id(cid):
+        patch_meter(
+            cid,
+            {"agent_state": "idle", "tool_confirmation_pending": False},
+            env=env,
+            create=True,
+        )
     return {}
+
+
+def _stop_idle(cid, env):
+    if cid and cid != "local" and valid_conversation_id(cid):
+        patch_meter(
+            cid,
+            {"agent_state": "idle", "tool_confirmation_pending": False},
+            env=env,
+            create=False,
+        )
+    return {"decision": "stop"}
 
 
 def _handle_stop(payload, env=None):
@@ -1031,9 +1205,10 @@ def _handle_stop(payload, env=None):
         pref_cwd = cwd or os.getcwd()
     except OSError:
         pref_cwd = "."
-    cid = payload.get("conversationId")
+    contract = _hook_contract("agy", payload, env=env)
+    cid = contract.session_id
     tpath = payload.get("transcriptPath")
-    if not cid or not valid_conversation_id(cid):
+    if not cid or cid == "local" or not valid_conversation_id(cid):
         return {"decision": "stop"}
     agy_pid = extract_agy_pid(payload)
     launch_id = extract_launch_id(env)
@@ -1061,31 +1236,27 @@ def _handle_stop(payload, env=None):
         if meta_patch:
             patch_meter(cid, meta_patch, env=env, create=False)
     if payload.get("continuationActive"):
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     meter = read_meter(cid, env) or {}
     if _is_swarm_worker(cid, tpath, meter, env):
         # Never auto-hand-over a /swarm worker: its board belongs to the coordinator.
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     is_child, _ = _is_child_conversation(cid, payload, meter, env=env)
     if is_child:
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     charter = resolve_handover_target(cwd, meter)
     fire, why = evaluate_stop_handover(payload, meter, ctx_cfg, env=env, charter=charter)
     if not fire:
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     mode = _session_mode(env, meter)
     won = []
 
     def latch(doc):
         # Compare-and-set inside the meter lock: re-check the latch predicates, then
         # take the lifetime latch file only once the meter is sure to flip.
-        if (
-            str(doc.get("handover_state") or "none") != "none"
-            or doc.get("successor_cid")
-            or (doc.get("swarm_active") and why != "drain-cap")
-        ):
+        if _handover_latched(doc) or (doc.get("swarm_active") and why != "drain-cap"):
             return None
         if not _take_latch(cid, env):
             return None
@@ -1106,7 +1277,7 @@ def _handle_stop(payload, env=None):
         except OSError:
             pass
     if doc is None or not won:
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     reason = build_handover_instruction(cid, doc, ctx_cfg, mode, charter=charter, kind=why, env=env)
     return {"decision": "continue", "reason": reason}
 
@@ -1116,6 +1287,10 @@ def handle_auggie_hook_event(event, payload, env=None):
     env = os.environ if env is None else env
     payload = dict(payload or {})
     cwd = _resolve_hook_workspace(payload, env=env) or (payload.get("cwd") or os.getcwd())
+
+    if event == "PreToolUse" and env.get("AGENTIK_AUGGIE_LAUNCH"):
+        from .auggie_session import observe
+        observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env, cwd)
 
     if event == "PreToolUse":
         tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -1140,69 +1315,45 @@ def handle_auggie_hook_event(event, payload, env=None):
                         "and regenerate via `agentik harness render` rather than editing directly."
                         % (os.path.basename(str(target)), gfile)
                     )
-                    return {
-                        "continue": False,
-                        "stopReason": why,
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": why,
-                        },
-                    }
+                    return pretool.auggie_deny(why)
         if tname in ("bash", "launch-process", "run_command", "shell"):
             cmd_line = str(
                 tinput.get("command") or tinput.get("CommandLine") or ""
             )
             why = _check_command_guards(cmd_line, cwd, env=env)
             if why:
-                return {
-                    "continue": False,
-                    "stopReason": why,
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": why,
-                    },
-                }
+                return pretool.auggie_deny(why)
         return {"continue": True}
 
     if event in ("SessionStart", "UserPromptSubmit", "PreInvocation", "Stop"):
         payload.setdefault("hook_event_name", event)
-        line = render_statusline(payload, color=True, host="auggie", env=env)
-        sid = str(
-            payload.get("session_id")
-            or payload.get("conversation_id")
-            or payload.get("conversationId")
-            or env.get("AUGMENT_SESSION_ID")
-            or os.path.basename(cwd.rstrip(os.sep))
-            or "default"
-        )
-        safe_sid = _SAFE_ID_RE.sub("_", sid)[:96] or "default"
-        cpath = os.path.join(state_dir(env), "statusline", "auggie-%s.json" % safe_sid)
+        line, reading = statusline_with_state(payload, color=True, host="auggie", env=env)
+        contract = _hook_contract("auggie", payload, env=env)
+        mark = reading["mark"]
         notice = ""
-        if os.path.isfile(cpath):
-            try:
-                with open(cpath, encoding="utf-8") as fh:
-                    cdoc = json.load(fh)
-                mark = cdoc.get("mark", "OK")
-                tok_k = int(round((cdoc.get("estimated_tokens") or 0) / 1000.0))
-                ceil_k = int(round((cdoc.get("ceiling_tokens") or 140000) / 1000.0))
-                if mark == "RESPAWN":
-                    notice = (
-                        "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
-                        "Write a concise sitting handover in history/sittings/ and start a fresh session rather than compacting."
-                        % (tok_k, ceil_k)
-                    )
-                elif mark == "CHECKPOINT" and event in ("SessionStart", "UserPromptSubmit"):
-                    notice = (
-                        "Agentik context meter reached CHECKPOINT (%dk/%dk tokens). "
-                        "Finish the current unit cleanly and prepare handover before %dk."
-                        % (tok_k, ceil_k, int(round(ceil_k * 0.9)))
-                    )
-            except (OSError, ValueError):
-                pass
+        if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "UserPromptSubmit"):
+            tok_k = round(reading["tokens"] / 1000)
+            ceil_k = round(reading["ceiling"] / 1000)
+            if mark == "RESPAWN":
+                notice = (
+                    "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
+                    "Write a concise sitting handover in history/sittings/ and start a fresh session rather than compacting."
+                    % (tok_k, ceil_k)
+                )
+            else:
+                notice = (
+                    "Agentik context meter reached CHECKPOINT (%dk/%dk tokens). "
+                    "Finish the current unit cleanly and prepare handover before %dk."
+                    % (tok_k, ceil_k, round(reading["ceiling"] * reading["respawn_pct"] / 1000))
+                )
         resp = {"systemMessage": line, "continue": True}
-        if notice and event in ("SessionStart", "UserPromptSubmit"):
+        if env.get("AGENTIK_AUGGIE_LAUNCH"):
+            from .auggie_session import observe
+            extra = observe(event, payload, contract.session_id, mark, env, reading["workspace"])
+            if "systemMessage" in extra:
+                extra["systemMessage"] = line + " · " + extra["systemMessage"]
+            resp.update(extra)
+        if notice:
             resp["hookSpecificOutput"] = {
                 "hookEventName": event,
                 "additionalContext": notice,
@@ -1212,17 +1363,8 @@ def handle_auggie_hook_event(event, payload, env=None):
     return {"continue": True}
 
 
-def handle_hook_event(event, payload, env=None, host="auto"):
-    resolved = host
-    if resolved == "auto":
-        if event == "UserPromptSubmit" or (
-            isinstance(payload, dict)
-            and ("tool_input" in payload or "hook_event_name" in payload)
-            and "conversationId" not in payload
-        ):
-            resolved = "auggie"
-        else:
-            resolved = "agy"
+def handle_hook_event(event, payload, env=None, host="auto", driver=None):
+    resolved = pretool.resolve_host(event, payload, env, driver if driver is not None else host)
 
     if resolved == "auggie":
         return handle_auggie_hook_event(event, payload, env=env)
@@ -1234,22 +1376,55 @@ def handle_hook_event(event, payload, env=None, host="auto"):
     if event == "PostToolUse":
         return _handle_post_tool_use(payload, env=env)
     if event == "PostInvocation":
-        return _handle_post_invocation(payload)
+        return _handle_post_invocation(payload, env=env)
     if event == "Stop":
         return _handle_stop(payload, env=env)
     _ = check_files
     return {}
 
 
-def cmd_hook(args, out, err):
-    _ = err
-    env = getattr(args, "_env", None)
-    host = getattr(args, "host", "auto") or "auto"
-    raw = sys.stdin.read()
+def _is_stdout(out):
+    """Whether `out` is this process's own standard output, which a host reads."""
     try:
-        payload = json.loads(raw) if raw.strip() else {}
-    except ValueError:
-        payload = {}
-    resp = handle_hook_event(args.event, payload, env=env, host=host)
-    out.write(json.dumps(resp) + "\n")
-    return 0
+        return out.fileno() == 1
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def cmd_hook(args, out, err):
+    """The hook. A PreToolUse's guards run in a process of their own, whose parent holds the
+    deadline and alone answers the host: the runner starts the two before this module is imported,
+    and a hook reached another way starts them here. A library call, its `out` no host's, runs
+    them in place."""
+    env = getattr(args, "_env", None)
+    host = getattr(args, "driver", None) or getattr(args, "host", "auto") or "auto"
+    if args.event == "PreToolUse" and not guardproc.held() and _is_stdout(out):
+        return pretool.run(
+            lambda: _run_hook(args.event, env, host, sys.stdout, sys.stderr), env, host)
+    return _run_hook(args.event, env, host, out, err)
+
+
+def _run_hook(event, env, host, out, err):
+    """Read the payload and answer it. A PreToolUse's exception is a denial, the whole answer
+    (R21): both hosts let a call run whose hook ended in a traceback."""
+    payload = {}
+    try:
+        raw = sys.stdin.read()
+        try:
+            doc = json.loads(raw) if raw.strip() else {}
+            drivers._check_doc_depth(doc)
+        except (ValueError, RecursionError):
+            doc = {}
+        if isinstance(doc, dict):
+            payload = doc
+        if event == "PreToolUse":
+            pretool.note_call(payload, env, host)
+        said, code = json.dumps(handle_hook_event(event, payload, env=env, host=host)) + "\n", 0
+    except Exception as e:  # noqa: BLE001 - fails closed
+        if event != "PreToolUse":
+            raise
+        call = pretool.call_of(payload, env, host)
+        said, why, code = pretool.denial(pretool.RAISED, call, error=type(e).__name__)
+        err.write(why)
+    out.write(said)
+    return code

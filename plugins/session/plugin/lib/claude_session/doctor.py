@@ -131,11 +131,10 @@ class Report:
         return bool(self.checks) and all(c.ok for c in self.checks)
 
     def as_dict(self) -> dict:
-        """The plug's doctor read (packet ak5 R8): `ok` says the read ran; `failed`, `warned`,
-        and `unknown` count the statuses, so "no check failed" is `failed` 0."""
+        """The doctor read reports the same health verdict as the command's exit code."""
         from .plug import withheld     # plug imports this module; a secret's text stays out
         st = [c.status for c in self.checks]
-        doc = {"schema": "agentik.doctor/1", "ok": True, "tool": "session",
+        doc = {"schema": "agentik.doctor/1", "ok": exit_code(self) == 0, "tool": "session",
                "failed": st.count("fail"), "warned": st.count("warn")}
         if "unknown" in st:
             doc["unknown"] = st.count("unknown")
@@ -969,7 +968,8 @@ def _check_measure(env) -> Check:
 
 def _check_hooks_cut(env) -> Check | None:
     """Packet hk1 R2: `warn` while `hooks.jsonl` (both generations) holds a PreToolUse cut at
-    its wall, since a guard that was cut passed its line unread; no row otherwise. It reads the account's log,
+    its wall, since one cut by TERM passed its line unread and one cut at its own deadline was
+    denied (row s2-hook-timeout-fail-closed); no row otherwise. It reads the account's log,
     every session's rows, whatever `sid` they name (hk1-hook-log)."""
     from . import harness
     try:
@@ -980,9 +980,9 @@ def _check_hooks_cut(env) -> Check | None:
         return None
     n = cut[str(harness.CUT_DEADLINE)] + cut[str(harness.CUT_TERM)]
     return Check("hooks", True,
-                 f"{n} PreToolUse cut at the wall in hooks.jsonl ({cut['124']} at the deadline, "
-                 f"exit 124; {cut['143']} by TERM, exit 143): a guard that was cut passed its "
-                 "line unread; `agentik session report --hooks` counts them by event", warn=True)
+                 f"{n} PreToolUse cut at the wall in hooks.jsonl: {cut['124']} at the deadline, "
+                 f"exit 124, each call denied; {cut['143']} by TERM, exit 143, its line passed "
+                 "unread; `agentik session report --hooks` counts them by event", warn=True)
 
 
 def _check_follow(env) -> Check | None:

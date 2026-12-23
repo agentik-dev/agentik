@@ -133,6 +133,9 @@ class TheFixture(Checkout):
 
     def test_check_on_the_fixture_exits_0_and_one_line_removed_is_owed(self):
         self.taken(desk(1))
+        # revision 2's answer lines name the proposals the log raised (row sp1 R3)
+        self.write(self.plog, b"".join(x + b"\n" for x in self.read(PROPOSALS).split(b"\n")
+                                       if x and b'"closed"' not in x))
         self.taken(desk(2))
         data, _lines = fixture_lines()
         self.write(self.alog, data)

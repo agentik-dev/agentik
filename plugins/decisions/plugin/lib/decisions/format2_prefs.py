@@ -27,8 +27,8 @@ import difflib
 import os
 import re
 
-from . import ask, preferences, tree
-from .common import Refusal, commit_texts, held, read_text, records_of
+from . import ask, preferences, recover, tree
+from .common import Refusal, commit_texts, read_text, records_of
 from .format2_questions import _records
 from .ledger import display, format_of
 
@@ -292,7 +292,7 @@ def cmd_prefer(args, path, out, err):
         events, event, warnings = _built(args, log, path)
         preview(out, target, events, event, _edited(target, events) + warnings)
         return _reversal(out, err, path, args)
-    with held(os.path.join(home, ask.LOCK), ask.NEW_WAIT, err):
+    with recover.hold(home, ask.LOCK, ask.NEW_WAIT, err, "prefer"):
         events, event, warnings = _built(args, log, path)
         # s4f2 R6: a hand edit is named before the write replaces it
         err.writelines("prefer: warning: %s\n" % edit for edit in _edited(target, events))
@@ -310,7 +310,8 @@ def cmd_prefer(args, path, out, err):
             except OSError as exc:
                 raise Refusal("%s: unwritable: %s" % (folder, exc))
             # review r1 B1: the file as rendered, in LF, even where it held CRLF
-            commit_texts([(log, old + preferences.line(event) + "\n"), (target, text, True)])
+            commit_texts([(log, old + preferences.line(event) + "\n"), (target, text, True)],
+                         journal=recover.path_of(home))
         except Refusal:
             if made and os.path.isdir(folder):
                 try:

@@ -58,6 +58,8 @@
 #                               `sysctl -n vm.loadavg`, else /proc/loadavg)
 #   --max-rounds not 1 to 5
 #   --out the source itself, by any path (a symlink, a relative path)
+#   the corpus packs do not load: an unknown pack, a selection of no pack,
+#                               or one entry in two packs (the measure's exit 2)
 # The runner gets `--tools Read Grep Glob` (a restriction, where
 # --allowedTools only pre-approves) and `--max-turns RESPEAK_RENDER_MAX_TURNS`
 # (default 8), and runs under respeak-deadline.sh for RESPEAK_RENDER_WALL
@@ -189,11 +191,31 @@ PY
 
 # --- 1b. resolved configuration for the output path (layered; --mode on top) ---
 RESOLVED="$TMPDIR_R/resolved-config.yaml"
+# $RESPEAK_PACKS (agentik-respeak render --packs) replaces style.packs for the agent and the measure.
+packs_set=()
+[ -n "${RESPEAK_PACKS:-}" ] && packs_set=(--set "style.packs=[${RESPEAK_PACKS}]")
 if ! CLAUDE_PLUGIN_ROOT="$PLUGIN_ROOT" "$RESPEAK_PY" "$SCRIPT_DIR/respeak-config.py" resolve \
-      --for "$OUT" --mode "$MODE" --format yaml > "$RESOLVED" 2> "$TMPDIR_R/resolve.err"; then
+      --for "$OUT" --mode "$MODE" ${packs_set[@]+"${packs_set[@]}"} --format yaml > "$RESOLVED" 2> "$TMPDIR_R/resolve.err"; then
   echo "respeak-render: could not resolve the layered config for $OUT; rendering with the agent's own file reads" >&2
   cat "$TMPDIR_R/resolve.err" >&2
   RESOLVED=""
+fi
+
+# --- 1c. the corpus packs load once before any runner starts: an unknown pack, a
+#         selection of no pack or one entry in two packs is a setup error (exit 2),
+#         never a style failure found after a narrator round ---
+PREFLIGHT="$TMPDIR_R/preflight.md"
+: > "$PREFLIGHT"
+if [ -n "$RESOLVED" ] && [ -s "$RESOLVED" ]; then
+  preflight_report="$("$RESPEAK_PY" "$MEASURE" "$PREFLIGHT" --config "$RESOLVED" 2>&1 </dev/null)"
+else
+  preflight_report="$("$RESPEAK_PY" "$MEASURE" "$PREFLIGHT" 2>&1 </dev/null)"
+fi
+if [ $? -ne 0 ]; then
+  # One stderr line: the measure's own cause, else its last line.
+  cause="$(printf '%s\n' "$preflight_report" | sed -n 's/^[[:space:]]*respeak-measure: //p' | tail -n 1)"
+  [ -n "$cause" ] || cause="$(printf '%s\n' "$preflight_report" | sed '/^[[:space:]]*$/d' | tail -n 1)"
+  refuse "the corpus packs do not load: ${cause:-the measure failed}; fix --packs, style.packs or style.extra_corpora"
 fi
 
 # --- 2. prompt: mode + resolved config + optional contract notes + source material ---

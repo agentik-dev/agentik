@@ -21,17 +21,20 @@ SIB = "frobnitz"   # a made-up private term of the sibling group
 
 
 class RootHygieneBase(Base):
+    @classmethod
+    def plant(cls, tmp):
+        facts = super().plant(tmp)
+        (tmp / "private.tsv").write_text("person\t%s\nsibling\t%s\n" % (TERM, SIB))
+        # an imported commit with a hit: scanned in its source, never again here
+        leak = commit(tmp / "src-one", {"leak.txt": "ask %s\n" % TERM}, "a source's own hit")
+        # a source that declares its records out: its root allow file comes in by the merge
+        commit(tmp / "src-two", {".hygiene-allow": "records: out\n"}, "two declares")
+        cls.plant_import(tmp)
+        return dict(facts, leak=leak, base=git(tmp / "mono", "rev-parse", "HEAD"))
+
     def setUp(self):
         super().setUp()
-        private = self.tmp / "private.tsv"
-        private.write_text("person\t%s\nsibling\t%s\n" % (TERM, SIB))
-        self.env = dict(ENV, AGENTIK_HYGIENE_PRIVATE=str(private))
-        # an imported commit with a hit: scanned in its source, never again here
-        self.leak = commit(self.one, {"leak.txt": "ask %s\n" % TERM}, "a source's own hit")
-        # a source that declares its records out: its root allow file comes in by the merge
-        commit(self.two, {".hygiene-allow": "records: out\n"}, "two declares")
-        self.assertEqual(self.imp().returncode, 0)
-        self.base = self.head()
+        self.env = dict(ENV, AGENTIK_HYGIENE_PRIVATE=str(self.tmp / "private.tsv"))
 
     def head(self):
         return git(self.mono, "rev-parse", "HEAD")
@@ -92,6 +95,27 @@ class RangeTest(RootHygieneBase):
         out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(self.last(out), "commits: 4 scanned, 0 with a hit")
+
+    def test_an_own_commits_identity_no_allow_row_names_is_one_row(self):
+        """The author no root allow row names is the root scan's row, once, though the commit
+        changes a component's path that component's scan also reads; a row naming the address
+        clears it."""
+        (self.mono / "plugins/one/more.txt").write_text("fine\n")
+        git(self.mono, "add", "--", "plugins/one/more.txt")
+        env = dict(ENV, GIT_AUTHOR_NAME="Jqz", GIT_AUTHOR_EMAIL="jqz" + "@made-up-family.net")
+        subprocess.run(["git", "commit", "-q", "-m", "a made-up author"], cwd=str(self.mono),
+                       env=env, check=True)
+        sha = self.head()
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines()[:-1],
+                         ["%s  (commit identity)  identity  1" % sha[:12]])
+        path = self.mono / ".hygiene-allow"
+        allow = path.read_text() if path.exists() else ""
+        commit(self.mono, {".hygiene-allow": allow + "(commit identity)/*"
+                           + "@made-up-family.net: identity\n"}, "the address's row")
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_a_component_commits_message_counts_once(self):
         sha = commit(self.mono, {"plugins/one/more.txt": "fine\n"}, "ask %s" % TERM)
@@ -241,7 +265,7 @@ class SharedHistoryTest(RootHygieneBase):
         """A source cloned from another: its import merge's parent is the other's locked commit
         too, and the merge brings that source's files alone (hq R4: not scanned again)."""
         subprocess.run(["git", "clone", "-q", str(self.one), str(self.tmp / "src-three")],
-                       check=True)
+                       check=True, env=ENV)
         table = (self.mono / "components.tsv").read_text()
         commit(self.mono, {"components.tsv": table + "three\tplugins/three\tsrc-three\n"},
                "a third component, sharing one's history")
@@ -449,6 +473,39 @@ class GateReadTest(RootHygieneBase):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
         self.assertIn("graft", out.stderr)
 
+    def test_a_null_graft_file_gives_the_answer_of_a_run_without_it(self):
+        """GIT_GRAFT_FILE=/dev/null holds no graft, and git given it reads no info/grafts: the
+        red answer and the green one are those of a run without it, an info/grafts on disk or
+        not."""
+        self.drop()
+        null = dict(self.env, GIT_GRAFT_FILE=os.devnull)
+        ranges = (("main..side", 1), ("%s..main" % self.base, 0))
+        plain = {rng: self.hygiene_in(self.mono, rng) for rng, _ in ranges}
+        for on_disk in (False, True):
+            if on_disk:
+                grafts = self.mono / ".git" / "info" / "grafts"
+                grafts.parent.mkdir(parents=True, exist_ok=True)
+                grafts.write_text(git(self.mono, "rev-parse", "side") + "\n")
+                self.assertEqual(self.hygiene_in(self.mono, "main..side").returncode, 2)
+            for rng, code in ranges:
+                with self.subTest(range=rng, info_grafts=on_disk):
+                    self.assertEqual(plain[rng].returncode, code, plain[rng].stderr)
+                    out = self.hygiene_in(self.mono, rng, null)
+                    self.assertEqual((out.returncode, out.stdout), (code, plain[rng].stdout),
+                                     out.stderr)
+
+    def test_a_graft_variable_naming_a_real_file_exits_2(self):
+        """Any other file is a graft file still, an empty one too."""
+        self.drop()
+        for name, text in (("empty", ""), ("full", self.main + "\n")):
+            with self.subTest(name):
+                grafts = self.tmp / name
+                grafts.write_text(text)
+                out = self.hygiene_in(self.mono, "main..side",
+                                      dict(self.env, GIT_GRAFT_FILE=str(grafts)))
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn("graft file, %s" % grafts.resolve(), out.stderr)
+
     def test_replace_refs_on_mains_lists_change_nothing(self):
         sha = self.drop()
         for path in (LIST, "plugins/one/" + LIST):
@@ -596,6 +653,67 @@ class GateMatchTest(unittest.TestCase):
         fold = self.rh.folds(self.root)
         self.assertTrue(self.rh.gated(self.root, "alias/one/" + LEDGER_FILE, pats, fold))
         self.assertFalse(self.rh.gated(self.root, "alias/one/README.md", pats, fold))
+
+
+class ScratchMaintenanceTest(unittest.TestCase):
+    """hq row hp1-hygiene-patch R9: the merge scan's scratch repository turns git's background
+    work off, so its two commits start no detached `git maintenance` or `gc`, read under git's
+    own trace of the commands it runs."""
+
+    def test_the_merge_scratch_commits_start_no_background_maintenance(self):
+        rh = root_hygiene()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        trace = os.path.join(tmp, "trace")
+        real = rh.raw
+
+        def traced(root, *args, env=None):
+            return real(root, *args, env=dict(os.environ if env is None else env, GIT_TRACE=trace))
+        rh.raw = traced
+        rh.scan_commit = lambda ctx, repo, sha, merge: []
+        rh.scan_merge_content(None, "0" * 40, {"a.txt": (b"one\n", True),
+                                               "b.txt": (b"two\n", False)}, tmp)
+        text = open(trace, encoding="utf-8", errors="replace").read()
+        self.assertEqual(text.count("built-in: git commit"), 2, text)
+        spawned = [line for line in text.splitlines() if "run_command:" in line
+                   and ("maintenance" in line or " gc " in line + " ")]
+        self.assertEqual(spawned, [])
+
+
+# the forge's no-reply form, assembled so this file holds no address
+NOREPLY = "12345+someone" + "@users.noreply." + "github.com"
+RANGE_ALLOWS = ["plugins/session", "packages/agentik_runner", "plugins/spec", "plugins/consult"]
+
+
+class ComponentRangeIdentityTest(unittest.TestCase):
+    """hq row hp1-hygiene-patch R8: each component whose `hygiene-range` scans commits under its
+    own allow file holds the root's row for a forge no-reply identity, so its range scan of a
+    commit made under that identity is clean, and is red under an allow file without the row."""
+
+    def scan(self, repo, allow):
+        return subprocess.run([PY, str(COMMONS), "--allow", str(allow), "--commits", "HEAD"],
+                              cwd=str(repo), env=ENV, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+
+    def test_each_range_scanned_allow_file_clears_a_no_reply_identity(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        repo = tmp / "repo"
+        git(tmp, "init", "-q", "-b", "main", str(repo))
+        (repo / "notes.md").write_text("fine\n")
+        git(repo, "add", "--", "notes.md")
+        env = dict(ENV, GIT_AUTHOR_EMAIL=NOREPLY, GIT_COMMITTER_EMAIL=NOREPLY)
+        subprocess.run(["git", "commit", "-q", "-m", "a no-reply identity"], cwd=str(repo),
+                       env=env, check=True)
+        bare = tmp / "bare-allow"
+        bare.write_text("# no identity row\n")
+        out = self.scan(repo, bare)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("identity", out.stdout)
+        for prefix in RANGE_ALLOWS:
+            with self.subTest(component=prefix):
+                out = self.scan(repo, ROOT / prefix / ".hygiene-allow")
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
 
 if __name__ == "__main__":

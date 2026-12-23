@@ -75,8 +75,8 @@ func TestRL4_4_Mode0000(t *testing.T) {
 	d := t.TempDir()
 	codes := []int{
 		rl4Unrunnable(t, d, "old", "0.0.9", 0),
-		rl4Unrunnable(t, d, "new", "0.4.0", 0),
-		rl4Unrunnable(t, d, "plain", "0.4.0", 0o644),
+		rl4Unrunnable(t, d, "new", dw1Newer, 0),
+		rl4Unrunnable(t, d, "plain", dw1Newer, 0o644),
 	}
 	if os.Geteuid() != 0 && (codes[0] != 1 || codes[1] != 1 || codes[2] != 1) {
 		t.Errorf("exits %v; want 1 1 1 for a user who is not root", codes)

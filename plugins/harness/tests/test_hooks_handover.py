@@ -273,7 +273,12 @@ class StopHandoverTest(HookHandoverBase):
         prompt = cc.build_handover_prompt(
             "interactive", handover_path=cc.ephemeral_handover_path(CID), predecessor_cid=CID)
         self.assertIn("\n    cd <repo> && agy -r <successor> -i %s\n" % shlex.quote(prompt), reason + "\n")
-        self.assertIn("Make zero file edits and start zero helpers.", reason)
+        self.assertIn("then execute that `Next act` at once without waiting for confirmation", reason)
+        self.assertNotIn("zero file edits", reason.casefold())
+        # j3: the Stop step says what the pasted line opens; orient-and-park is gone
+        self.assertIn("which opens the successor with its prompt to execute the handover's "
+                      "`Next act`, and stop.", reason)
+        self.assertNotIn("orient-and-park", reason)
 
         self.write(cc.ephemeral_handover_path(CID),
                    "## Goal\ng\n\n## Completed\nc\n\n## Working tree and branches\nw\n\n## Next act\nn\n")
@@ -301,7 +306,7 @@ class StopHandoverTest(HookHandoverBase):
         from agentik_harness.session_loop import SessionSupervisor
         self.seed()
         patch_meter(CID, {"workspace": self.repo, "successor_cid": SUCC, "handover_state": "completed"})
-        prompt = "Orient and park: make zero file edits and start zero helpers."
+        prompt = "Read the handover, summarize, then execute its `Next act` without waiting."
         patch_meter(SUCC, {"predecessor_cid": CID, "initial_prompt": prompt, "workspace": self.repo})
         self.write(cc.ephemeral_handover_path(CID),
                    "## Goal\ng\n\n## Completed\nc\n\n## Working tree and branches\nw\n\n## Next act\nn\n")
@@ -1089,3 +1094,24 @@ class SwarmWorkerTest(HookHandoverBase):
         self.assertEqual(m2["parent_cid"], parent_uuid)
         self.assertNotIn("handover_state", m2)
         self.assertFalse(os.path.exists(os.path.join(session_dir(child_cid2), "handover.latch")))
+
+
+SUCCESSOR_RULE = (
+    "A successor started from a handover reads it and executes its `Next act` without waiting "
+    "for confirmation, pausing only where the handover names an owner's decision that blocks the act."
+)
+
+
+class SuccessorRuleTextTest(HarnessBase):
+    """j3 R4: the rendered rules and the session skill say what a successor does first."""
+
+    def test_rules_skill_and_auggie_session_file_say_the_successor_executes_next_act(self):
+        from agentik_harness.agy_assets import auggie_command_files
+        rendered = render_agy_plugin_files(DEFAULT_PREFERENCES)
+        auggie = auggie_command_files({})["agentik-session.md"]
+        for name, text in (("rules/AGENTS.md", rendered["rules/AGENTS.md"]),
+                           ("skills/session/SKILL.md", rendered["skills/session/SKILL.md"]),
+                           ("agentik-session.md", auggie)):
+            with self.subTest(asset=name):
+                self.assertEqual(text.count(SUCCESSOR_RULE), 1)
+        self.assertNotIn("agy -r", auggie)

@@ -65,7 +65,7 @@ class Unreadable(ValueError):
                          else "%s: %s" % (path, message))
 
 
-def read(path, blanks=None):
+def read(path, blanks=None, raw=None):
     """The events of the log at `path`, in file order; a missing file is none. A line that
     is not a JSON object, or one whose `event` is unknown, is `Unreadable`, so an event's
     index plus one is its line number. e2 R2: a blank line is skipped, and its number is
@@ -80,14 +80,16 @@ def read(path, blanks=None):
     events = []
     for number, data in enumerate(parts, 1):
         try:
-            raw = data.decode("utf-8")
+            text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise Unreadable(path, number, "not UTF-8 (%s)" % exc)
-        if not raw.strip():
+        if not text.strip():
             if blanks is not None:
                 blanks.append(number)
             continue
-        events.append(_event(path, number, raw))
+        events.append(_event(path, number, text))
+        if raw is not None:
+            raw.append(data)
     return events
 
 
@@ -470,9 +472,9 @@ def lint(folder):
     read past, and I4 leaves with them; c1 R4: a milestone line is read and never checked against another. b2 R3: an ADR's digest in force may be that of its
     one release line, from which its earlier lines are read no more. A `status:` line is checked against the fold once the log and the files agree, and
     `proposed` outside `proposed/` is a problem."""
-    blanks = []
+    blanks, raw = [], []
     try:
-        events = read(os.path.join(folder, LOG), blanks)
+        events = read(os.path.join(folder, LOG), blanks, raw)
     except Unreadable as exc:
         return ["%s:%d: %s" % (LOG, exc.line, exc.message)]
     problems, adrs, texts, numbered = [], {}, {}, {}
@@ -492,7 +494,7 @@ def lint(folder):
         if not name.startswith("%04d-" % number):
             problems.append("ADR %d: the file %s must be named %04d-<slug>.md"
                             % (number, name, number))
-    problems += _against_the_log(adrs, texts, events, broken)
+    problems += _against_the_log(adrs, texts, events, broken, raw)
     agree = not problems
     problems += _numbers(folder, numbered)
     state = _fold(adrs, events)
@@ -520,7 +522,7 @@ def _supersedes_lines(events):
             if event.get("event") != "accept" and SUPERSEDES in event]
 
 
-def _against_the_log(adrs, texts, events, broken):
+def _against_the_log(adrs, texts, events, broken, raw=None):
     """I1 and I2: one digest line per ADR, its file's digest, a file for each line and a
     line for each file."""
     problems, lines, named = [], {}, set()
@@ -532,7 +534,7 @@ def _against_the_log(adrs, texts, events, broken):
         # the release line's from it on
         freed = [line for line in at if events[line - 1]["event"] == RELEASE]
         rest = [line for line in at if line not in freed]
-        found, in_force = _convert_lines(number, rest, events) if rest \
+        found, in_force = _convert_lines(number, rest, events, raw) if rest \
             else ([], None)
         if freed:
             more = _release_lines(number, rest, freed)
@@ -634,18 +636,26 @@ def _release_lines(number, rest, freed):
     return problems
 
 
-def _convert_lines(number, at, events):
+def _convert_lines(number, at, events, raw=None):
     """I1 for ADR `number`'s digest lines at `at`: (problems, the line whose digest is in
     force, or None where a second digest line leaves none). d67b R6: one convert line,
     after an import line of the ADR, takes the digest over. c3 R3: either line's `adds`
-    and `retires` are read past."""
+    and `retires` are read past. qa3 R6: a second digest line whose bytes equal an earlier
+    line's adds the `--repair` hint."""
     problems, in_force, first = [], at[0], None
     for extra in at:
         event = events[extra - 1]
         if event["event"] != CONVERT:
             if extra != at[0]:
-                problems.append("%s:%d: a second digest line for ADR %d, whose first is line "
-                                "%d" % (LOG, extra, number, at[0]))
+                msg = "%s:%d: a second digest line for ADR %d, whose first is line %d" % (
+                    LOG, extra, number, at[0])
+                if raw is not None:
+                    same = next((prev for prev in at
+                                 if prev < extra and raw[prev - 1] == raw[extra - 1]), None)
+                    if same is not None:
+                        msg += ("; the same bytes as line %d, which agentik decisions "
+                                "render --repair removes" % same)
+                problems.append(msg)
                 in_force = None
             continue
         if first is not None:

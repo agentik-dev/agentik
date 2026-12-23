@@ -22,7 +22,7 @@ Every rendered narrative opens with a marker line, `📣 respeak · <mode>`, so 
 
 ## The corpus and the check
 
-The rules are data (`plugin/corpus/*.yaml`), not prompt prose, so they are versionable and lintable. `respeak-measure.py` scans a narrative in zero tokens; the skill and the renderer rewrite up to two rounds against its report. `respeak-check.sh` applies the same scan to a repo's Markdown from committed config, for a make target or CI, and reads a setup failure as an error, never a pass. A project opts in with `gate.enabled: true` in its committed file. No hook runs any of this.
+The rules are data (the packs under `plugin/corpus/packs/`, joined in the order `style.packs` names them), not prompt prose, so they are versionable and lintable. `respeak-measure.py` scans a narrative in zero tokens; the skill and the renderer rewrite up to two rounds against its report. `respeak-check.sh` applies the same scan to a repo's Markdown from committed config, for a make target or CI, and reads a setup failure as an error, never a pass. A project opts in with `gate.enabled: true` in its committed file. No hook runs any of this.
 
 ## The editorial pass
 

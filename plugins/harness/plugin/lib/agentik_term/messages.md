@@ -321,6 +321,8 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `setup.need.module`: `{name}` needs it, and none of `{tried}` has `{module}`; setup goes on without it
 - `setup.market.ok`: known to Claude Code
 - `setup.market.missing`: not known to Claude Code; setup would add it
+- `setup.market.lacks.local`: the folder `{path}` does not list `{names}`; run make local-marketplace in the suite's checkout
+- `setup.market.lacks`: does not list `{names}`; run claude plugin marketplace update agentik
 - `setup.plugin.ok`: installed at version `{version}`
 - `setup.plugin.missing`: not installed; setup would install it
 - `setup.plugin.broken`: listed at version `{version}`, but its folder is gone; setup would install it again
@@ -707,6 +709,7 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `doctor.settings.unchecked`: watcher `{name}` in `{path}` needs both match and start, so status --check skips it
 - `doctor.plan.path`: not on PATH
 - `doctor.plan.market`: not known to Claude Code
+- `doctor.plan.market.lacks`: does not list `{names}`
 - `doctor.plan.plugin`: not installed
 - `doctor.plan.absent`: default set, not installed: `{names}`
 - `doctor.plan.python`: Python `{version}` at `{path}`, older than the `{floor}` minimum
@@ -831,6 +834,8 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `err.inbox.answer.twice`: `{word}` names two checkouts here, `{paths}`; give the path of the one you mean
 - `err.inbox.answer.writer`: `{tool}` gives the questions but has no reply verb, so nothing is written
 - `err.inbox.answer.tty`: no terminal to ask you on; give --yes, or --dry-run to see the line
+- `err.inbox.answer.inside`: inbox answer --yes writes only for a person at a terminal of their own, and this runs inside an agent's session ({why}), so nothing is written
+- `err.inbox.answer.notty`: inbox answer --yes writes only for a person at a terminal of their own, and /dev/tty does not open ({why}), so nothing is written
 - `err.inbox.answer.exec`: `{path}` cannot be run, so nothing is written
 - `inbox.answer.unsent`: no line told `{name}`'s sitting, since `{why}`.
 - `inbox.answer.still`: Its inbox and its next ask still show question `{n}` answered, not entered.
@@ -968,8 +973,8 @@ The picker's fixed words (row sc12-picker); a refusal's `!` is the writer's mark
 - `issue.send.web.nogh`: gh is not on PATH, so the issue goes by the browser.
 - `issue.send.web.noaccount`: gh holds no github.com account, so the issue goes by the browser.
 - `err.issue.send.tty`: send needs a terminal; this process has none, so send from your own terminal
-- `err.issue.send.inside`: send files nothing from inside Claude Code; send from your own terminal
-- `err.issue.send.parent`: send files nothing from a process Claude Code started; use your terminal
+- `err.issue.send.inside`: send files nothing from inside an agent's session; send from your own terminal
+- `err.issue.send.parent`: send files nothing from a process an agent's session started; use your terminal
 - `err.issue.send.ps`: send cannot read the process list, so it cannot tell what started it
 - `err.issue.send.as`: gh holds `{count}` accounts: pass --as LOGIN, or gh auth switch --user LOGIN
 - `err.issue.send.inactive`: `{login}` is not gh's active account; run gh auth switch --user `{login}`

@@ -15,12 +15,13 @@ import os
 import re
 import stat
 
+from .types import OPUS, OPUS_MODELS
+
 Lane = collections.namedtuple(
     "Lane", "enabled max_fanout_usd max_day_usd console_limit_usd proxy ca_file write_repos "
-    "max_month_usd check_wall_sec check_memory_mb", defaults=(None, 600, 4096))
+    "max_month_usd check_wall_sec check_memory_mb opus_model", defaults=(None, 600, 4096, OPUS))
 DEFAULTS = Lane(False, 20.0, 50.0, None, None, None, ())   # al17: a lane with no ceilings set runs a $5 or $10 job
-KEYS = ("enabled", "max_fanout_usd", "max_day_usd", "console_limit_usd", "proxy", "ca_file",
-        "write_repos", "max_month_usd", "check_wall_sec", "check_memory_mb")
+KEYS = Lane._fields
 # al21 R9: a lane-run check's two caps, the most a job may ask: seconds of wall clock and MB of
 # resident memory a command; positive integers.
 CHECK_CAPS = ("check_wall_sec", "check_memory_mb")
@@ -233,6 +234,11 @@ def lane(roots):
         if api["enabled"] is not True and api["enabled"] is not False:
             raise ConfigFault(path, line("enabled"), "api.enabled is true or false, nothing else")
         values["enabled"] = api["enabled"]
+    if "opus_model" in api:
+        if api["opus_model"] not in OPUS_MODELS:
+            raise ConfigFault(path, line("opus_model"),
+                              "api.opus_model must be one of " + ", ".join(OPUS_MODELS))
+        values["opus_model"] = api["opus_model"]
     for key in MONEY:
         if key in api:
             v = api[key]

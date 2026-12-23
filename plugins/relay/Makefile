@@ -17,27 +17,54 @@ endif
 PLUGIN_VERSION := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' plugin/.claude-plugin/plugin.json)
 STAMP := -X main.version=$(PLUGIN_VERSION)
 NIGHT := github.com/agentik-dev/agentik-relay/internal/night
+# rl3 R1: go test's -p follows the gate's AGENTIK_CPUS, min(8, max(1, int(AGENTIK_CPUS))), as
+# decisions' p1a R5 computes it; unset, empty or a value int() refuses, no -p (go's default).
+GOTEST_P := $(if $(strip $(AGENTIK_CPUS)),$(shell $(PY) -B -c 'import sys; a = sys.argv[1].strip(); \
+	print("-p %d" % min(8, max(1, int(a))) if a.lstrip("+-").isdigit() else "")' "$(AGENTIK_CPUS)" 2>/dev/null))
+GOTEST := go test $(strip -race $(GOTEST_P) -timeout 15m)
 
 JAVA ?= $(shell test -x /opt/homebrew/opt/openjdk/bin/java && echo /opt/homebrew/opt/openjdk/bin/java || command -v java)
 TLA_JAR = design/tla/.tools/tla2tools.jar
 
-.PHONY: help check check-unlocked test py-test vet fmt lint doclint hygiene descriptions validate binary-version-check build install doctor readme readme-status readme-stamp clean tla tla-tools
+.PHONY: help check check-unlocked test py-test acceptance trace vet fmt lint doclint hygiene descriptions validate binary-version-check build install doctor readme readme-status readme-stamp clean tla tla-tools
 help:
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
 check:  ## the gate, bounded (conventions §5): one per tree (.check.lock), an 840 s wall, held above load 4 x cores only when the CPU confirms the load
 	$(PY) -B scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(UNLOCKED) check-unlocked
-check-unlocked: test py-test vet fmt doclint hygiene plugin-version-check binary-version-check descriptions validate  ## the gate's body: test, vet, fmt, doclint, hygiene, the binary's stamp, descriptions, validate, README freshness
+check-unlocked: test py-test acceptance vet fmt doclint hygiene plugin-version-check binary-version-check descriptions validate  ## the gate's body: test, vet, fmt, doclint, hygiene, the binary's stamp, descriptions, validate, README freshness
 	@if [ ! -f design/readme/source.md ]; then echo "readme: skipped, absent design/readme/source.md"; \
 	elif shasum -c --status design/readme/rendered.sha256; then echo "readme: fresh"; \
 	else echo "readme: stale, run make readme"; exit 2; fi
-test:  ## go test (no network, no quota): every package but internal/night in one go test, beside one go test of internal/night per line of its testdata/shards.txt, all at once, non-zero when any is (AR84); the 15 min package timeout a ceiling
-	test -s internal/night/testdata/shards.txt || { echo "test: internal/night/testdata/shards.txt is missing or empty, so no night test would run"; exit 2; }; \
-	pids=; go test -race -timeout 15m $$(go list ./... | grep -v '/internal/night$$') & pids=$$!; \
-	while read -r p; do go test -race -timeout 15m -run "$$p" ./internal/night & pids="$$pids $$!"; done < internal/night/testdata/shards.txt; \
+# Rechecking millions of file accesses for cached night results can take longer
+# than running the shards. Use -count=1 to skip result caching and keep the build cache.
+test:  ## go test (no network, no quota): every package but internal/night and internal/gate in one go test, beside one go test of each of those per line of its testdata/shards.txt, all at once, non-zero when any is (AR84, rl3 R2); -p from AGENTIK_CPUS, 1 to 8 (rl3 R1); the 15 min package timeout a ceiling
+	for s in internal/night/testdata/shards.txt internal/gate/testdata/shards.txt; do test -s $$s || { echo "test: $$s is missing or empty, so no test of its package would run"; exit 2; }; done; \
+	pids=; $(GOTEST) $$(go list ./... | grep -vE '/internal/(night|gate)$$') & pids=$$!; \
+	while read -r p; do $(GOTEST) -count=1 -run "$$p" ./internal/night & pids="$$pids $$!"; done < internal/night/testdata/shards.txt; \
+	while read -r p; do $(GOTEST) -run "$$p" ./internal/gate & pids="$$pids $$!"; done < internal/gate/testdata/shards.txt; \
 	rc=0; for p in $$pids; do wait $$p || rc=$$?; done; exit $$rc
 py-test:  ## the Python side's tests (rl1-serve R11) under the floor, then under python3.12 where one runs (each says which ran)
 	$(FLOOR) -B -m unittest discover -s tests/serve
 	@if [ -n "$(PY312)" ]; then echo "py-test: $(PY312)"; "$(PY312)" -B -m unittest discover -s tests/serve; else echo "py-test: no python3.12 runs here; the floor alone ran"; fi
+# The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
+# scripts/gherkin-run under py-test's interpreters, the floor, then python3.12 where one runs (each
+# says which ran); each run writes its Cucumber JSON report to ACCEPTANCE_REPORT.
+ACCEPTANCE_REPORT = dist/acceptance-cucumber.json
+acceptance:  ## the feature files (features/) under the floor, then under python3.12 where one runs (each says which ran), the report at dist/
+	@echo "acceptance: the floor, $(FLOOR)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+	@if [ -n "$(PY312)" ]; then echo "acceptance: $(PY312)"; PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib "$(PY312)" scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features; else echo "acceptance: no python3.12 runs here; the floor alone ran"; fi
+# Not in check: acceptance, then the spec tool's reading of its report, a line a statement. The
+# report is read even after a red run, so a contradicted line shows; trace is red where the runner
+# was, where `agentik spec` is not on PATH, and where a line reads contradicted, since
+# `trace --results` itself exits 0 on one.
+trace:  ## acceptance, then agentik spec trace over its report: red on a contradicted line (not in check)
+	@agentik spec trace --help >/dev/null 2>&1 || { echo "trace: unrun, no agentik spec on PATH" >&2; exit 2; }
+	@$(UNLOCKED) --no-print-directory acceptance; rc=$$?; \
+	out=$$(agentik spec trace --results $(ACCEPTANCE_REPORT)) || rc=1; printf '%s\n' "$$out"; \
+	if printf '%s\n' "$$out" | grep -Eq '^[^ ]+ +contradicted( |$$)'; then \
+	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
+	exit $$rc
 vet:  ## go vet, then the README's top (GUIDE §10)
 	go vet ./...
 	$(PY) -B scripts/readme-top

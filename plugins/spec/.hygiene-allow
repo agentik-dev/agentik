@@ -32,10 +32,14 @@ tests/test_fx2_adopt_converted_prose.py: sibling  # the tests write an export wi
 tests/sb2_fixture.py: sibling  # an earlier commit of this file named the ledger's generated view in a list of files a test guards
 plugin/lib/spec/vocab.py: sibling  # the two environment variables that switch the vocabulary search off, as the ledger tool names them
 docs/spec-convert.md: sibling  # the conversion's page names the ledger tool's verb that drafts an ADR, at the step where the session stops
-plugin/skills/convert/SKILL.md: sibling  # the convert skill's allowed tools and its fourth step name the ledger tool's command
+plugin/skills/convert/SKILL.md: sibling  # the convert skill's allowed-tools list names the ledger tool's verbs, and its fourth step the ledger tool's command
 tests/test_s5a_convert_page.py: sibling  # the test holds the ledger tool's command in the page against the page's text
-tests/test_s5a_convert_skill.py: sibling  # the test holds the skill's allowed tools, the ledger tool's command among them
+tests/test_s5a_convert_skill.py: sibling  # the test holds the skill's allowed-tools list, which names the ledger tool's verbs
 plugin/skills/author/SKILL.md: sibling  # the author skill names the plain-language skill it renders its questions through
 tests/test_s5b_author_skill.py: sibling  # the test holds the sentence of the skill that names the plain-language skill
 plugin/skills/merge/SKILL.md: sibling  # the merge skill names the plain-language skill it renders its batch through
 tests/test_s5c_merge_skill.py: sibling  # the test holds the sentence of the skill that names the plain-language skill
+tests/test_sp1_skill_tools.py: sibling  # the test holds each skill's allowed-tools list, which names the ledger tool's verbs, and the ledger tool's wide entries no list may hold
+# The range scan reads each commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under (hq row hp1 R8).
+(commit identity)/*@users.noreply.github.com: identity

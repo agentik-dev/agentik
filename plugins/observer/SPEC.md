@@ -17,6 +17,7 @@ tag-manual: manual
 - 1.1 `agentik-observer status` MUST print one row per live session with its verdict and evidence.
 - 1.2 The `guard` module's `write`, `append` and `make_dir` MUST refuse a path outside the observer's own state root.
 - 1.3 `guard.run` MUST refuse to start any program outside `guard.PROGRAMS`.
+- 7.1 `verdict.rule_handed_over` MUST report a handed-over session whose successor has been unattached for more than 15 minutes after the pointer's `created_at`.
 
 ### The shape
 - 4.1 `agentik-observer watch` MUST run in the foreground, reading and redrawing every `--every` seconds until Ctrl-C ends it with exit 0.
@@ -37,3 +38,7 @@ tag-manual: manual
 - 6.2 `report.band_line` MUST return the session count, then the counts of sessions stuck, limited or waiting on you and of open questions, or `N sessions; nothing waits on you` when none holds.
 - 6.3 `band.tsx` MUST NOT run a program, write a file or hook a gating event.
 - 6.4 `plugin/hooks/hooks.json` MUST load `band.tsx` as its only module.
+- 8.1 `agentik-observer describe --json` and `agentik-observer doctor --json` MUST run on the Python standard library alone.
+- 8.2 `agentik-observer doctor --json` MUST keep the root fact keys it printed before the describe contract.
+- 8.3 `agentik-observer describe --json` MUST NOT print the table-only `spec` key.
+- 8.4 `agentik-observer doctor` MUST grade an absent state folder whose nearest existing ancestor is writable `note`, outside the passed count.

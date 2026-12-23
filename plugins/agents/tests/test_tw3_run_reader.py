@@ -141,10 +141,15 @@ class QueueTest(Reader):
                 time.sleep(1.5)
                 seen.append(os.path.exists(done))
             return 0.0
-        box, _ = self.turn("flood", 200000, done, tick=tick)
+        # ft1: the deadline is a cap, not what is tested: the read takes about 2.5 s alone and
+        # past 20 s under a loaded check (gate jobs 7893, 7946), so it is 300 s, 200 times the
+        # tick's stall
+        box, _ = self.turn("flood", 200000, done, tick=tick, timeout=300)
         self.assertEqual(seen, [False])
         self.assertEqual((box["lines"], box["bad"]), (200001, 0))
         self.assertIsNotNone(box["envelope"])
+        # ft1 R11: the read ended at stdout's end, not at its 300 s cap
+        self.assertFalse(box["timed_out"])
 
 
 class HeldTest(Reader):

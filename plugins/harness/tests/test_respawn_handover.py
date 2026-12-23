@@ -106,6 +106,100 @@ class FakeLS(object):
         return [p for m, p in self.calls if m == method]
 
 
+UNATTENDED_PIN = {
+    ("charter", False): (
+        "Resume the unattended Agentik sitting from its charter without compacting prior context.\n"
+        "1. Read the sitting charter at `/x/charter.md` (`Done-ness`, `Handover`, `Waits on the owner`, `Next act`).\n"
+        "2. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`.\n"
+        "Predecessor conversation: `pred-1234abcd` (handed over; do not resume it)."
+    ),
+    ("charter", True): (
+        "Resume the unattended Agentik sitting from its charter without compacting prior context.\n"
+        "1. Read the sitting charter at `/x/charter.md` (`Done-ness`, `Handover`, `Waits on the owner`, `Next act`).\n"
+        "2. Read the structured handover state at `/x/state.json`.\n"
+        "3. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`.\n"
+        "Predecessor conversation: `pred-1234abcd` (handed over; do not resume it)."
+    ),
+    ("handover", False): (
+        "Resume the unattended Agentik work from the predecessor handover without compacting prior context.\n"
+        "1. Read the handover at `/x/handover.md` (`Goal`, `Completed`, `Working tree and branches`, `Next act`).\n"
+        "2. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`.\n"
+        "Predecessor conversation: `pred-1234abcd` (handed over; do not resume it)."
+    ),
+    ("handover", True): (
+        "Resume the unattended Agentik work from the predecessor handover without compacting prior context.\n"
+        "1. Read the handover at `/x/handover.md` (`Goal`, `Completed`, `Working tree and branches`, `Next act`).\n"
+        "2. Read the structured handover state at `/x/state.json`.\n"
+        "3. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`.\n"
+        "Predecessor conversation: `pred-1234abcd` (handed over; do not resume it)."
+    ),
+}
+
+EXECUTE_NEXT_ACT = "then execute that `Next act` at once without waiting for confirmation"
+
+REMOVED_PARK_PHRASES = (
+    "stop immediately",
+    "waiting for the owner's instruction",
+    "zero file edits",
+    "zero helpers",
+)
+
+
+class HandoverPromptTest(HarnessBase):
+    """j3 R1 and R2: the interactive successor executes `Next act`; unattended is unchanged."""
+
+    def test_interactive_prompt_executes_next_act_and_pauses_only_on_an_owner_decision(self):
+        for state in (None, "/x/state.json"):
+            with self.subTest(state=state):
+                prompt = cc.build_handover_prompt(
+                    "interactive", handover_path="/x/handover.md", state_path=state,
+                    predecessor_cid="pred-1234abcd")
+                self.assertIn("`/x/handover.md`", prompt)
+                if state:
+                    self.assertIn("`/x/state.json`", prompt)
+                for want in ("`agentik harness band`", "`Next act`", "3-line readiness summary",
+                             "`Loaded from pred-123`", "without waiting", "`Waits on the owner`",
+                             "owner's decision"):
+                    self.assertIn(want, prompt)
+                folded = prompt.casefold()
+                for gone in REMOVED_PARK_PHRASES:
+                    self.assertNotIn(gone.casefold(), folded)
+                # R2: no loop and no further rotation started by the successor itself
+                for gone in ("loop", "respawn", "rotat"):
+                    self.assertNotIn(gone, folded)
+                self.assertNotIn("\n", prompt)
+                self.assertNotIn("Predecessor conversation", prompt)
+
+    def test_interactive_prompt_ends_the_summary_on_execute_and_names_the_blocking_decision(self):
+        # R8: a pause names the decision; R9: the pause follows the instruction to execute directly
+        for state in (None, "/x/state.json"):
+            with self.subTest(state=state):
+                prompt = cc.build_handover_prompt(
+                    "interactive", handover_path="/x/handover.md", state_path=state,
+                    predecessor_cid="pred-1234abcd")
+                self.assertIn("say which decision", prompt)
+                self.assertIn("at once without waiting for confirmation. Pause only", prompt)
+
+    def test_unattended_prompt_is_pinned_byte_for_byte(self):
+        for (kind, with_state), want in sorted(UNATTENDED_PIN.items()):
+            with self.subTest(kind=kind, state=with_state):
+                kw = {"charter_path": "/x/charter.md"} if kind == "charter" else {
+                    "handover_path": "/x/handover.md"}
+                if with_state:
+                    kw["state_path"] = "/x/state.json"
+                got = cc.build_handover_prompt("unattended", predecessor_cid="pred-1234abcd", **kw)
+                self.assertEqual(got, want)
+
+    def test_respawn_mode_help_names_the_executing_successor(self):
+        from agentik_harness import cli
+        parser = cli.build_parser()
+        sub = [a for a in parser._actions if a.choices and "respawn" in (a.choices or {})][0]
+        mode = [a for a in sub.choices["respawn"]._actions if a.dest == "mode"][0]
+        self.assertNotIn("orient-and-park", mode.help)
+        self.assertIn("interactive: successor prints a readiness summary, then runs Next act", mode.help)
+        self.assertIn("unattended: successor runs Next act", mode.help)
+
+
 class RespawnHandoverTest(HarnessBase):
 
     def setUp(self):
@@ -141,7 +235,7 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(doc["request"]["tags"], ["agentik", "respawn", "unattended"])
         self.assertFalse(os.path.isdir(os.path.join(self.state, "agentik-harness", "sessions")))
 
-    def test_charter_declared_interactive_mode_uses_orient_and_park(self):
+    def test_charter_declared_interactive_mode_executes_next_act(self):
         self.write(self.charter, "# Sitting\n\n- **Mode:** interactive\n\n## Next act\nWait.\n")
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
         rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--dry-run")
@@ -152,7 +246,8 @@ class RespawnHandoverTest(HarnessBase):
         prompt = doc["initial_prompt"]
         self.assertIn("3-line readiness summary", prompt)
         self.assertIn("`Loaded from %s`" % PRED[:8], prompt)
-        self.assertIn("Make zero file edits and start zero helpers.", prompt)
+        self.assertIn(EXECUTE_NEXT_ACT, prompt)
+        self.assertNotIn("zero file edits", prompt.casefold())
         self.assertEqual(
             doc["predecessor_update"],
             {"conversationId": PRED, "annotations": {"tags": ["agentik", "handed-over"]}},
@@ -265,10 +360,10 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(stat.S_IMODE(os.stat(ip_path).st_mode), 0o600)
         with open(ip_path, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), succ["initial_prompt"])
-        # R1: the paste line's -i is exactly the successor's orient-and-park prompt
+        # R1: the paste line's -i is exactly the successor's prompt, which executes `Next act`
         expected = "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(succ["initial_prompt"]))
         self.assertIn("\n    %s\n" % expected, out)
-        self.assertIn("Make zero file edits and start zero helpers.", succ["initial_prompt"])
+        self.assertIn(EXECUTE_NEXT_ACT, succ["initial_prompt"])
         self.assertIn(shlex.quote(succ["initial_prompt"]), out)
         self.assertNotIn("and orient (3-line summary", out)
 
@@ -285,7 +380,12 @@ class RespawnHandoverTest(HarnessBase):
             doc["attach_command"],
             "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(prompt)),
         )
-        self.assertIn("Make zero file edits and start zero helpers.", doc["attach_command"])
+        self.assertIn(EXECUTE_NEXT_ACT, doc["attach_command"])
+        # the shell reads the -i prompt back as one word, byte for byte
+        self.assertEqual(
+            shlex.split(doc["attach_command"]),
+            ["cd", self.repo, "&&", "agy", "-r", SUCC, "-i", prompt],
+        )
 
     def test_unattended_charter_live_archives_and_reports_json(self):
         self.live_env()
@@ -329,11 +429,14 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn("ConversationService unavailable", err)
         self.assertIn("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset", err)
         self.assertIn("start the successor yourself:\n    cd ", out)
-        # R2(a): an interactive fallback orients and parks; it never invites unasked work
+        # R2(a): an interactive fallback starts the successor with the interactive prompt, which
+        # summarizes, then executes the handover's `Next act` unless an owner's decision blocks it
         prompt = cc.build_handover_prompt("interactive", handover_path=path, predecessor_cid=PRED)
         expected = "cd %s && agy -i %s" % (self.repo, shlex.quote(prompt))
         self.assertIn("\n    %s\n" % expected, out)
-        self.assertIn("Make zero file edits and start zero helpers.", out)
+        self.assertIn(EXECUTE_NEXT_ACT, out)
+        self.assertIn("3-line readiness summary", out)
+        self.assertNotIn("zero file edits", out.casefold())
         self.assertNotIn("and continue", out)
         meter = read_meter(PRED)
         self.assertEqual(meter["handover_state"], "written_unspawned")
@@ -369,7 +472,7 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn("CreateConversation returned no conversation id", err)
         meter = read_meter(PRED)
         self.assertEqual(meter["handover_state"], "written_unspawned")
-        self.assertIn("Make zero file edits", meter["fallback_command"])
+        self.assertIn(EXECUTE_NEXT_ACT, meter["fallback_command"])
         self.assertNotIn("successor_cid", meter)
 
     def test_http_protocol_error_is_returned_and_respawn_writes_unspawned(self):
@@ -801,7 +904,7 @@ class RespawnHandoverTest(HarnessBase):
                 self.assertEqual(len(first.by_method("CreateConversation")), 1)
                 prompt = (read_meter(succ) or {}).get("initial_prompt")
                 self.assertTrue(prompt, "the successor's meter holds no initial_prompt")
-                self.assertIn("Make zero file edits and start zero helpers.", prompt)
+                self.assertIn(EXECUTE_NEXT_ACT, prompt)
                 retry = FakeLS(new_cid="succ-f1-second")
                 with mock.patch.object(cc, "call_conversation_service", retry):
                     rc, out, err = self.run_cli("respawn", "--ephemeral")
@@ -812,3 +915,75 @@ class RespawnHandoverTest(HarnessBase):
                 for name, text in (("retry", out + err), ("banner", banner)):
                     self.assertGreater(text.count("agy -r "), 0, "%s prints no paste line" % name)
                     self.assertEqual(text.count("agy -r "), text.count(expected), "%s: %s" % (name, text))
+
+    def test_unattended_respawn_under_live_interactive_supervisor_defers_prompt_to_meter(self):
+        # J3 R5(b): live AGENTIK_INTERACTIVE_WRAPPER=="1" + alive AGENTIK_SUPERVISOR_PID
+        # passes prompt_text=None to CreateConversation and stores initial_prompt in meter.json
+        # even when mode == "unattended", so SessionSupervisor._loop() starts turn 1 after reaping.
+        self.live_env()
+        live_env = {
+            "AGENTIK_INTERACTIVE_WRAPPER": "1",
+            "AGENTIK_SUPERVISOR_PID": str(os.getpid()),
+        }
+        fake = FakeLS()
+        with mock.patch.dict(os.environ, live_env), \
+                mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli(
+                "respawn", "--charter", self.charter, "--mode", "unattended", "--json"
+            )
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual(doc["mode"], "unattended")
+        create = fake.by_method("CreateConversation")[0]
+        self.assertNotIn("prompt", create)
+        succ_m = read_meter(SUCC)
+        self.assertEqual(succ_m["session_mode"], "unattended")
+        self.assertIn("execute `Next act`", succ_m["initial_prompt"])
+        self.assertEqual(doc["initial_prompt"], succ_m["initial_prompt"])
+        self.assertIn(" -i ", doc["attach_command"])
+
+        # Without wrapper or when supervisor PID is dead/malformed/non-int, unattended keeps CreateConversation prompt
+        dead_pid = 99989
+        while True:
+            try:
+                os.kill(dead_pid, 0)
+                dead_pid += 1
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                dead_pid += 1
+        for idx, extra_env in enumerate((
+            {"AGENTIK_INTERACTIVE_WRAPPER": "0", "AGENTIK_SUPERVISOR_PID": str(os.getpid())},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": str(dead_pid)},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "not-an-int"},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "1"},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": str(2 ** 31)},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "\u00b2"},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "9" * 5000},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1"},
+        )):
+            with self.subTest(idx=idx, extra_env=extra_env):
+                pred_i = "pred-sup-%d" % idx
+                succ_i = "succ-sup-%d" % idx
+                self.live_env(pred_i)
+                os.environ.pop("AGENTIK_INTERACTIVE_WRAPPER", None)
+                os.environ.pop("AGENTIK_SUPERVISOR_PID", None)
+                fake_i = FakeLS(new_cid=succ_i)
+                with mock.patch.dict(os.environ, extra_env), \
+                        mock.patch.object(cc, "call_conversation_service", fake_i):
+                    rc_i, _, err_i = self.run_cli(
+                        "respawn", "--charter", self.charter, "--mode", "unattended", "--json"
+                    )
+                self.assertEqual(rc_i, 0, err_i)
+                create_i = fake_i.by_method("CreateConversation")[0]
+                self.assertIn("prompt", create_i)
+                self.assertNotIn("initial_prompt", read_meter(succ_i))
+
+        # EPERM and OverflowError from os.kill are handled safely (treat supervisor as not ours/alive)
+        for err_cls in (PermissionError, OverflowError):
+            with mock.patch.object(cc.os, "kill", side_effect=err_cls("x")):
+                self.assertFalse(
+                    cc._has_live_interactive_supervisor(
+                        {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": str(os.getpid())}
+                    )
+                )

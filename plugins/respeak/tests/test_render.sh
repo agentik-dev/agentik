@@ -413,7 +413,7 @@ check "the survivor cases passed with all five decoys alive (ADV11-4)" 5 "$alive
 
 # --- design/41 (the refuter's F2): the retry never orders a suggest reword --
 rroot="$work/plugin-sg"; cp -R "$REPO_ROOT/plugin" "$rroot"
-cat > "$rroot/corpus/suggestions.yaml" <<'YAML'
+cat > "$rroot/corpus/packs/agentik-house/suggestions.yaml" <<'YAML'
 version: 1
 categories:
   ledger_idiom:

@@ -5,3 +5,9 @@
 LICENSE: person
 records: out
 agentik_runner/launch.py: sibling,renamed
+# The range scan reads each commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under (hq row hp1 R8).
+(commit identity)/*@users.noreply.github.com: identity
+# row s2-hardening-post-8091 R8: commit 166726556303 set a made-up git author/committer address
+# at the reserved .invalid domain in the Seatbelt test fixture; the tree now uses a bare name.
+tests/test_sandbox_git_seatbelt.py: email

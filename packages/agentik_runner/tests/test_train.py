@@ -2,6 +2,7 @@
 default seam object, `land.PlainChecks`, in a child interpreter, in a made-up repo in a temp
 folder (its own HOME and git identity)."""
 
+import json
 import os
 import subprocess
 import sys
@@ -59,6 +60,75 @@ class TwoCars(unittest.TestCase):
         self.assertEqual(s.main_head(), before)
         self.assertTrue(os.path.isdir(s.tree) and os.path.isdir(self.two))
         self.assertEqual(os.listdir(os.path.join(s.repo, ".claude", "worktrees")), [])
+
+
+DRIVE_ADD = ("import json, sys\n"
+             "from agentik_runner import train\n"
+             "class Names:\n"
+             "    def links(self, tree=None):\n"
+             "        return json.loads(sys.argv[4])\n"
+             "linked = []\n"
+             "train.scratch_add(sys.argv[1], sys.argv[2], sys.argv[3], linked, Names())\n"
+             "print(json.dumps(linked))\n")
+
+
+class ScratchLinks(unittest.TestCase):
+    """ss1-gate-links-reuse-noqueue-2 R4 (M35, M37, M39): `scratch_add` links no name whose
+    parent in the scratch is a link, none with an empty, `.` or `..` part, and never over a
+    path the scratch holds."""
+
+    def setUp(self):
+        self.s = Scratch()
+        self.addCleanup(self.s.close)
+        s = self.s
+        s.env["GIT_CONFIG_GLOBAL"] = os.devnull
+        os.makedirs(os.path.join(s.repo, "sub"))
+        s.write(s.repo, {".gitignore": ".claude/worktrees/\n.venv\npinned.txt\n",
+                         "sub/keep.txt": "keep\n", "pinned.txt": "tracked\n"})
+        os.symlink("sub", os.path.join(s.repo, "lnk"))
+        s.git(s.repo, "add", ".gitignore", "sub/keep.txt", "lnk")
+        s.git(s.repo, "add", "-f", "pinned.txt")
+        s.git(s.repo, "commit", "-q", "-m", "links")
+        for d in (".venv", "sub/.venv"):
+            os.makedirs(os.path.join(s.repo, d))
+        self.m0 = s.git(s.repo, "rev-parse", "main")
+        self.path = os.path.join(s.repo, ".claude", "worktrees", "train-links")
+
+    def add(self, names):
+        """(the names linked, the notes): `scratch_add` driven in a child interpreter, with the
+        user-set names given as `gate.check_links`."""
+        p = subprocess.run([sys.executable, "-c", DRIVE_ADD, self.s.repo, self.path, self.m0,
+                            json.dumps(names)], cwd=self.s.top, env=self.s.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout), p.stderr
+
+    def why(self, name, reason):
+        return "links: %s not linked (%s" % (name, reason)
+
+    def test_m35_a_parent_that_is_a_link_in_the_scratch(self):
+        self.assertTrue(os.path.islink(os.path.join(self.s.repo, "lnk")))
+        linked, err = self.add(["lnk/.venv"])
+        self.assertEqual(linked, [], err)
+        self.assertIn(self.why("lnk/.venv", "parent folder absent"), err)
+        self.assertFalse(os.path.lexists(os.path.join(self.path, "sub", ".venv")))
+
+    def test_m37_a_name_with_an_empty_dot_or_dot_dot_part(self):
+        odd = ["./.venv", "sub/../.venv", "sub//.venv", ".venv/."]
+        linked, err = self.add(odd + [".venv"])
+        self.assertEqual(linked, [".venv"], err)                # the plain name is linked
+        for name in odd:
+            self.assertIn(self.why(name, "parent folder absent"), err)
+        self.assertFalse(os.path.lexists(os.path.join(self.path, "sub", ".venv")))
+
+    def test_m39_a_name_the_scratch_holds_is_never_linked_over(self):
+        linked, err = self.add(["pinned.txt"])
+        self.assertEqual(linked, [], err)
+        self.assertIn(self.why("pinned.txt", "already present"), err)
+        dst = os.path.join(self.path, "pinned.txt")
+        self.assertFalse(os.path.islink(dst))
+        with open(dst) as fh:
+            self.assertEqual(fh.read(), "tracked\n")
 
 
 if __name__ == "__main__":

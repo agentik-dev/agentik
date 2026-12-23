@@ -112,7 +112,27 @@ class LandCase(unittest.TestCase):
             fh.write(text)
         if mode:
             os.chmod(path, mode)
+        if name.startswith(".git/hooks/"):
+            self._enable_test_hooks()
         return path
+
+    def _enable_test_hooks(self):
+        bindir = os.path.join(self.tmp, "hook-git")
+        if os.path.exists(os.path.join(bindir, "git")):
+            return
+        real = shutil.which("git", path=self.env["PATH"])
+        os.makedirs(bindir, exist_ok=True)
+        gpath = os.path.join(bindir, "git")
+        with open(gpath, "w") as fh:
+            fh.write(
+                '#!/bin/sh\n'
+                'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
+                '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ]; then\n'
+                '  shift 4; set -- -c core.fsmonitor=false "$@"\n'
+                'fi\n'
+                'exec "%s" "$@"\n' % real)
+        os.chmod(gpath, 0o755)
+        self.env["PATH"] = bindir + os.pathsep + self.env["PATH"]
 
     def worktree(self, name):
         return os.path.join(self.repo, ".claude", "worktrees", name)
@@ -552,8 +572,24 @@ class TestAmendment2(LandCase):
     def git_wrapped(self, arms):
         """An env whose `git` first runs these `case` arms on "$1 $2", $REAL the real one."""
         bindir = os.path.join(self.tmp, "wrapped")
-        self.write(bindir, "git", '#!/bin/sh\nREAL=%s\ncase "$1 $2" in\n%s\nesac\nexec "$REAL" "$@"\n'
-                   % (shutil.which("git", path=self.env["PATH"]), arms), 0o755)
+        self.write(
+            bindir,
+            "git",
+            '#!/bin/sh\n'
+            'REAL=%s\n'
+            'HAD_SAFE=0\n'
+            'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
+            '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ]; then\n'
+            '  HAD_SAFE=1; shift 4\n'
+            'fi\n'
+            'case "$1 $2" in\n%s\nesac\n'
+            'if [ "$HAD_SAFE" = 1 ]; then\n'
+            '  set -- -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"\n'
+            'fi\n'
+            'exec "$REAL" "$@"\n'
+            % (shutil.which("git", path=self.env["PATH"]), arms),
+            0o755,
+        )
         env = dict(self.env)
         env["PATH"] = bindir + os.pathsep + env["PATH"]
         return env
@@ -852,8 +888,10 @@ class TestAmendment2(LandCase):
         self.git("commit", "-qm", "link", cwd=tree)
         before = self.main_sha()
         p = self.land("work", self.git("rev-parse", "HEAD", cwd=tree))
-        self.assertRed(p, "hygiene", 127)
+        # settle refuses the link out of the repository before the hygiene scan runs.
+        self.assertRed(p, "settle", 1)
         self.assertEqual(self.main_sha(), before)
+        self.assertFalse(os.path.lexists("/nonexistent-hygiene"))
 
     # F7.
 

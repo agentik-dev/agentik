@@ -63,7 +63,7 @@ class Shapes(Case):
 
     def test_n6_a_mapping_on_a_leaf_keeps_the_setting(self):
         obj = self.user("narrative:\n  tech_level: {a: 1}\n")
-        self.assertEqual(len(obj["settings"]), 121)  # four leaves per shipped profile
+        self.assertEqual(len(obj["settings"]), 120)  # four leaves per shipped profile; three corpus pointers became style.packs and style.extra_corpora
         s = self.setting(obj, "narrative.tech_level")
         self.assertIsNone(s["value"])
         self.assertEqual((s["source"]["layer"], s["source"]["line"]), ("user", 2))

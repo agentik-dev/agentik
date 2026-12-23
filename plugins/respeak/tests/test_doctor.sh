@@ -35,7 +35,7 @@ cat > "$work/bin/claude" <<'SH'
 #!/bin/bash
 case "$*" in
   "--version") echo "9.9.9 (Claude Code)" ;;
-  "plugin marketplace list --json") echo '[{"name":"other","source":"github","repo":"x/y"},{"name":"agentik","source":"github","repo":"agentik-dev/agentik-commons"}]' ;;
+  "plugin marketplace list --json") echo '[{"name":"other","source":"github","repo":"x/y"},{"name":"agentik","source":"github","repo":"agentik-dev/agentik"}]' ;;
   "plugin list --json") echo '[{"id":"respeak@agentik","version":"0.6.0","scope":"user"}]' ;;
   *) exit 1 ;;
 esac
@@ -72,7 +72,7 @@ out_all="$(run_doctor "$work/bin:$(dirname "$py"):/usr/bin:/bin" --all)"; rc=$?
 check "exits 0 with --all" 0 "$rc"
 check_in "all: python row" "$py $pyver pyyaml=yes" "$out_all"
 check_in "all: claude row" "9.9.9" "$out_all"
-check_in "all: marketplace row" "agentik github agentik-dev/agentik-commons" "$out_all"
+check_in "all: marketplace row" "agentik github agentik-dev/agentik" "$out_all"
 check_in "all: plugin row" "respeak@agentik 0.6.0, manifest $manifest" "$out_all"
 check_in "all: provider row" "provider" "$out_all"
 check_in "all: config row" "1 unknown keys" "$out_all"

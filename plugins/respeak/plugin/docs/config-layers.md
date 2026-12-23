@@ -134,7 +134,7 @@ both.
 | --- | --- | --- |
 | `gate.enabled`, `gate.include`, `gate.exclude` | plugin, project, project local, env, invocation | turning enforcement on and choosing which files it covers is a project decision; a stray folder file cannot flip it. The gate covers Markdown files only (`.md`, `.markdown`, `.mdx`, any letter case): `include` and `exclude` narrow within that set, and `explain` says "not a Markdown file" for anything else. The shipped `include` is `**/*.md`; list `**/*.mdx` or `**/*.markdown` to cover those too |
 | `never_compress` | same | what is never compressed stays reviewable in one git-tracked file |
-| `style.banned_phrases`, `style.replacements`, `style.rules` | same | corpus pointers are resources, not tone |
+| `style.packs` (and the retired `style.banned_phrases`, `style.replacements`, `style.rules`) | same | the corpus packs are resources, not tone; `style.extra_corpora` may come from any layer and each layer's list is added after the last, except under the committed check, which reads both keys from the committed project file alone |
 | `version`, `schema` | same | file identity |
 | everything else (`narrative`, `modes`, `profiles`, `style` budgets and switches, `editorial_pass`, `data`, `gate.fail_on`, `gate.allow`) | any layer | tone, and per-file leniency |
 
@@ -381,7 +381,7 @@ scopes:
     narrative: { tone: { formality: 0.9, directness: 1.0 } }
 ```
 
-**CI.** `respeak-check.sh` reads every `gate.*` key from the plugin defaults and the committed project file with its scopes only; it drops the same keys from every other layer, names each drop in its report, and reads as an error when it cannot reach a verdict. A folder file, an ignored local file, `RESPEAK_CONFIG`, or the session provider cannot turn that check green.
+**CI.** `respeak-check.sh` reads every `gate.*` key, `style.packs` and `style.extra_corpora` from the plugin defaults and the committed project file with its scopes only; it drops the same keys from every other layer, names each drop in its report, and reads as an error when it cannot reach a verdict. It ignores `RESPEAK_PACKS`; only its own `--packs` changes the packs for one run. A folder file, an ignored local file, the user file, `RESPEAK_CONFIG`, `RESPEAK_PACKS`, or the session provider cannot turn that check green.
 
 ```sh
 bash scripts/respeak-check.sh                   # every Markdown file git knows about

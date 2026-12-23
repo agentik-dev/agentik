@@ -7,57 +7,65 @@ bundles.tsv names the members, one a row: the plugin (a component of components.
 member's name below _vendor/, and its source, a folder or a file of this tree. The source lies
 in a component the plugin depends on through depends.tsv, to any depth, so that a change of the
 source selects the plugin's check (scripts/check-affected). A folder's files are the ones git
-tracks below it, at any depth; a file member is one tracked file. Their bytes are read from the
-working tree, so a source edited and not yet committed is what a build writes and what --check
-compares with.
+tracks below it, at any depth; a file member is one tracked file. A build reads their bytes from
+the working tree, so a source edited and not yet committed is what a build writes; --check reads
+them from HEAD (R9).
 
 A bundle is _vendor/<member>/... (a file member: _vendor/<member>), each file mode 644 and each
 folder 755, and _vendor/MANIFEST.sha256: a `# <member> <source>` line a member, then
 `<sha256>  <path below _vendor>` a file, each part sorted. No time, commit id, user or host
 enters a bundle: the same sources give the same bytes on every run and every machine.
 
-A build writes only a bundle that differs: it stages the new one beside the old in plugin/lib/,
-swaps it in and removes the old; a plugin with no row has its _vendor/ removed. With plugin
+A build writes only a bundle whose disk differs from the build's files, judged from the disk and
+those files alone, never from the index (row hp1-hygiene-docs-mr3b R5): it stages the new one
+beside the old in plugin/lib/, swaps it in and removes the old; a plugin with no row has its
+_vendor/ removed. A bytecode folder (__pycache__) of a bundle is passed over where it is a real
+folder, whatever the index holds (R10); one a commit holds is --check's to report. With plugin
 names it builds those alone.
 
---check builds every bundle into a temporary folder outside the tree, writes nothing in the
-tree, and prints `<plugin>: missing <path>`, `<plugin>: differs <path>` (bytes), `<plugin>: mode
-<path>` (an executable bit, the one bit git keeps), `<plugin>: extra <path>` (a file, folder or
-link the build lacks), each sorted, paths from the tree's top; exit 1. A bytecode folder
-(__pycache__) of a bundle is passed over where it is a real folder and git tracks neither it nor
-a path below it; a tracked one is `extra`, and a build drops it. A tracked link or gitlink is
-`extra` whatever its name, _vendor/ itself and a file of the build included, whatever the
-working tree holds there. A check of no bundle is no pass (hq ADR 140): where bundles.tsv
+--check judges the commit (mr3-build R39; row hp1-hygiene-docs-mr3b R5, R9): each file of the
+build of HEAD's sources must be an entry of HEAD's tree of mode 100644 whose blob is the build's
+bytes. It reads every input at HEAD, the sources (git ls-tree -r HEAD and each blob) and
+components.tsv, depends.tsv and bundles.tsv included; it reads no file on disk and not the
+index, writes nothing, and prints
+`<plugin>: missing <path>` (HEAD holds no regular file there), `<plugin>: differs <path>`
+(another blob), `<plugin>: mode <path>` (100755), `<plugin>: extra <path>` (an entry of HEAD
+the build lacks: a file, a folder, a link or a gitlink), each sorted, paths from the tree's top;
+exit 1. A link or gitlink of HEAD is `extra` whatever its name, a file of the build included;
+_vendor/ itself as one is its one line. A bytecode folder only on disk is never read; one HEAD
+holds is `extra`. A check of no bundle is no pass (hq ADR 140): where bundles.tsv
 is absent or holds no row, --check exits 1. Green: one line a plugin with a bundle, exit 0. The script writes
 no bytecode, under any interpreter.
 
 Exit 2, nothing written: usage; components.tsv, depends.tsv or bundles.tsv at fault (a row
-without three fields, an unknown plugin, a member named twice or not a plain name, a source
+without three fields, an unknown plugin, a member named twice or not a plain name, a row whose
+member or source has a __pycache__ component (R11: a build passes such a folder over), a source
 outside every component or in one the plugin does not depend on); a source that git does not
-track or that is gone (`<plugin>: <member>: <path> is gone`), or that holds a link, a submodule
-or another non-regular file; a plugin with no plugin/lib/ (`<plugin>: <prefix> has no
-plugin/lib/ folder`). Standard library only; Python 3.9.
+track (for --check, that HEAD does not hold) or, for a build, that is gone from the working tree
+(`<plugin>: <member>: <path> is gone`), or that holds a link, a submodule or another non-regular
+file; a plugin with no plugin/lib/ (`<plugin>: <prefix> has no plugin/lib/ folder`; for --check,
+in HEAD's tree). Standard library only; Python 3.9.
 """
 
 import hashlib
 import os
 import shutil
 import stat
+import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True   # nothing beside the scripts, whatever the interpreter's prefix
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from importlock import components, git, read_depends, rows, top  # noqa: E402
+from importlock import components, git, git_env, read_depends, rows, top  # noqa: E402
 
 TABLE = "bundles.tsv"
 VENDOR = "_vendor"
 MANIFEST = "MANIFEST.sha256"
 STAGE = ".build-plugins."
 BYTECODE = "__pycache__"
-GITLINK = "160000"                   # git's mode of a gitlink
 REGULAR = ("100644", "100755")       # git's modes of a regular file
+TREE = "040000"                      # git's mode of a folder
 USAGE = "usage: scripts/build-plugins [--check] [<plugin> ...]"
 OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
              "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
@@ -87,8 +95,71 @@ def closure(table, name):
     return seen
 
 
+def at_head(root, paths, recursive=False):
+    """{path from the top: (git's mode, object id)} of each entry HEAD's tree holds at paths, or
+    below them where recursive (files, links and gitlinks then; no folder)."""
+    args = ["ls-tree", "-z", "--full-tree"] + (["-r"] if recursive else []) + ["HEAD", "--"]
+    _code, out = git(root, *(args + list(paths)))
+    held = {}
+    for entry in out.split("\0"):
+        info, _tab, path = entry.partition("\t")
+        if info:
+            mode, _kind, oid = info.split(" ")
+            held[path] = (mode, oid)
+    return held
+
+
+def blobs(root, oids):
+    """{object id: bytes} of each blob, read by one `git cat-file --batch`."""
+    oids = sorted(set(oids))
+    if not oids:
+        return {}
+    run = subprocess.run(["git", "cat-file", "--batch"], cwd=str(root), env=git_env(),
+                         input="".join(o + "\n" for o in oids).encode(),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if run.returncode != 0:
+        raise RuntimeError("git cat-file --batch: %s" % run.stderr.decode(errors="replace").strip())
+    data, got, at = run.stdout, {}, 0
+    for oid in oids:
+        end = data.index(b"\n", at)
+        head = data[at:end].decode().split(" ")
+        if len(head) != 3 or head[1] != "blob":
+            raise RuntimeError("git cat-file --batch: %s is no blob" % oid)
+        start = end + 1
+        got[oid] = data[start:start + int(head[2])]
+        at = start + int(head[2]) + 1
+    return got
+
+
+class HeadFile:
+    def __init__(self, data):
+        self.data = data
+
+    def exists(self):
+        return self.data is not None
+
+    def read_text(self):
+        return self.data.decode()
+
+
+class HeadTop:
+    """The three tables as HEAD's tree holds them, in the shape importlock's readers take a
+    folder: `top / name` is a file with exists() and read_text() (R9). A table HEAD holds as no
+    regular file is absent."""
+
+    def __init__(self, root):
+        held = at_head(root, ["components.tsv", "depends.tsv", TABLE])
+        regular = {p: oid for p, (mode, oid) in held.items() if mode in REGULAR}
+        data = blobs(root, regular.values())
+        self.files = {p: data[oid] for p, oid in regular.items()}
+
+    def __truediv__(self, name):
+        return HeadFile(self.files.get(name))
+
+
 def read_table(root):
-    """{plugin: [(member, source)]} in components.tsv order, members sorted; refused on a fault."""
+    """{plugin: [(member, source)]} in components.tsv order, members sorted; refused on a fault.
+    root is the tree's top, or a HeadTop for the tables at HEAD (R9)."""
     try:
         comps = components(root)
         deps = read_depends(root, comps)
@@ -108,6 +179,9 @@ def read_table(root):
         if any(m == member for m, _s in table.get(plugin, [])):
             raise Refusal("build-plugins: %s: %s has %s twice" % (TABLE, plugin, member))
         source = source.strip("/")
+        if BYTECODE in [member] + source.split("/"):   # R11: a build passes such a folder over
+            raise Refusal("build-plugins: %s: the row %r names a %s folder, which a build passes "
+                          "over, so it is no member" % (TABLE, "\t".join(row), BYTECODE))
         src_comp = owner(source, comps)
         if src_comp is None:
             raise Refusal("build-plugins: %s: %s lies in no component" % (TABLE, source))
@@ -123,16 +197,30 @@ def read_table(root):
 
 
 def tracked(root, source, whose):
-    """The tracked files of a source, [(path from the top, path below the source)], sorted;
-    `whose` is `<plugin>: <member>`, what a refusal names."""
+    """The files of a source the index holds, [(path from the top, path below the source, None)],
+    sorted; `whose` is `<plugin>: <member>`, what a refusal names."""
     _code, out = git(root, "ls-files", "-s", "-z", "--full-name", "--", source)
-    found = []
+    entries = []
     for entry in out.split("\0"):
-        if not entry:
-            continue
-        meta, _, path = entry.partition("\t")
-        mode = meta.split()[0]
-        if mode not in ("100644", "100755"):
+        if entry:
+            meta, _, path = entry.partition("\t")
+            entries.append((meta.split()[0], path, None))
+    return sources(entries, source, whose)
+
+
+def tracked_at_head(root, source, whose):
+    """The files of a source HEAD's tree holds, [(path from the top, path below the source, blob
+    id)], sorted (R9)."""
+    return sources([(mode, path, oid) for path, (mode, oid) in
+                    at_head(root, [source], recursive=True).items()], source, whose)
+
+
+def sources(entries, source, whose):
+    """[(path, path below the source, ref)] of the entries (mode, path, ref) at or below source,
+    bytecode left out, sorted; refused on an entry that is no regular file, or on none."""
+    found = []
+    for mode, path, ref in entries:
+        if mode not in REGULAR:
             raise Refusal("build-plugins: %s is not a regular file in git (mode %s)" % (path, mode))
         if path == source:
             rel = ""
@@ -142,7 +230,7 @@ def tracked(root, source, whose):
             continue
         if BYTECODE in rel.split("/") or rel.endswith(".pyc"):
             continue
-        found.append((path, rel))
+        found.append((path, rel, ref))
     if not found:
         raise Refusal("build-plugins: %s: %s is gone: git tracks no file there" % (whose, source))
     return sorted(found, key=lambda pr: pr[1])
@@ -164,13 +252,20 @@ def read_file(root, path, whose):
         return f.read()
 
 
-def bundle(root, plugin, members):
-    """{path below _vendor: bytes}, the manifest included."""
+def bundle(root, plugin, members, head=False):
+    """{path below _vendor: bytes}, the manifest included: the sources as the index lists them
+    and the working tree holds them, or, where head is set, as HEAD's tree holds them (R9)."""
     files, heads = {}, []
     for member, source in members:
         whose = "%s: %s" % (plugin, member)
         heads.append("# %s %s\n" % (member, source))
-        for path, rel in tracked(root, source, whose):
+        if head:
+            listed = tracked_at_head(root, source, whose)
+            data = blobs(root, [oid for _p, _r, oid in listed])
+            for _path, rel, oid in listed:
+                files[member + ("/" + rel if rel else "")] = data[oid]
+            continue
+        for path, rel, _ref in tracked(root, source, whose):
             files[member + ("/" + rel if rel else "")] = read_file(root, path, whose)
     lines = ["%s  %s\n" % (hashlib.sha256(files[p]).hexdigest(), p) for p in sorted(files)]
     files[MANIFEST] = "".join(heads + lines).encode()
@@ -193,55 +288,32 @@ def write_tree(folder, files):
         os.chmod(p, 0o644)
 
 
-def tracked_below(root, folder):
-    """{path below folder, from folder: git's mode} of each entry git tracks there (a bundle's
-    committed files; a link is 120000, a gitlink 160000). The folder itself, where git tracks
-    it as one entry (a link or a gitlink), is the key "" (R30)."""
-    rel = os.path.relpath(str(folder), str(root))
-    _code, out = git(root, "ls-files", "-s", "-z", "--full-name", "--", rel)
-    kept = {}
-    for entry in out.split("\0"):
-        info, _tab, path = entry.partition("\t")
-        if path == rel:
-            kept[""] = info.split(" ")[0]
-        elif path.startswith(rel + "/"):
-            kept[path[len(rel) + 1:]] = info.split(" ")[0]
-    return kept
-
-
-def present(folder, kept=None):
-    """{path below folder: lstat} of every entry. A bytecode folder is passed over where it is a
-    real folder (no link) and `kept` ({path below folder that git tracks: mode}) holds neither it
-    nor a path below it; a tracked gitlink is one entry, never walked into."""
-    kept = kept or {}
+def present(folder):
+    """{path below folder: lstat} of every entry, from the disk alone (R10): a bytecode folder is
+    passed over where it is a real folder (no link), whatever the index holds."""
     found = {}
     if not os.path.lexists(folder):
         return found
     if os.path.islink(folder) or not os.path.isdir(folder):
         return {"": os.lstat(folder)}
 
-    def passed_over(here, rel, d):
-        return (d == BYTECODE and not os.path.islink(os.path.join(here, d))
-                and not any(k == rel or k.startswith(rel + "/") for k in kept))
+    def passed_over(here, d):
+        return d == BYTECODE and not os.path.islink(os.path.join(here, d))
 
     for here, dirs, names in os.walk(folder):
         rel_here = os.path.relpath(here, folder)
         rel_of = (lambda n: n) if rel_here == "." else (lambda n: rel_here + "/" + n)
-        dirs[:] = sorted(d for d in dirs if not passed_over(here, rel_of(d), d))
+        dirs[:] = sorted(d for d in dirs if not passed_over(here, d))
         for n in sorted(dirs + names):
             found[rel_of(n)] = os.lstat(os.path.join(here, n))
-        dirs[:] = [d for d in dirs if kept.get(rel_of(d)) != GITLINK]
     return found
 
 
-def findings(plugin, target, files, shown, kept=None):
-    """The lines --check prints for one plugin's _vendor/ against the files a build gives;
-    `kept`, {path below _vendor/ that git tracks: mode}. A tracked entry that is no regular file
-    (a link or a gitlink) is `extra`, whatever its name (R23), the folder itself included,
-    whatever the working tree holds (R30), a file of the build included (R37)."""
-    kept = kept or {}
-    odd = {rel for rel, mode in kept.items() if mode not in REGULAR}
-    have = present(target, kept)
+def findings(plugin, target, files, shown):
+    """The ways one plugin's _vendor/ on disk differs from the files a build gives, the disk and
+    those files alone (R5, review 5's N1; R10: the index decides nothing)."""
+    odd = set()
+    have = present(target)
     want_dirs = {"/".join(p.split("/")[:k]) for p in files for k in range(1, p.count("/") + 1)}
     out = []
     for rel in sorted(files):
@@ -269,6 +341,75 @@ def findings(plugin, target, files, shown, kept=None):
     order = {"missing": 0, "differs": 1, "mode": 2, "extra": 3}
     return ["%s: %s %s" % (plugin, k, (shown + "/" + r) if r else shown)
             for k, r in sorted(out, key=lambda kr: (order[kr[0]], kr[1]))]
+
+
+def committed(root, folder):
+    """{path below folder, from folder: (git's mode, object id)} of each entry HEAD's tree holds
+    there, its folders included (040000). The folder itself, where HEAD holds it as an entry that
+    is no folder (a link or a gitlink), is the key "" (R5: HEAD alone)."""
+    rel = os.path.relpath(str(folder), str(root))
+    _code, out = git(root, "ls-tree", "-r", "-t", "-z", "--full-tree", "HEAD", "--", rel)
+    held = {}
+    for entry in out.split("\0"):
+        info, _tab, path = entry.partition("\t")
+        if not info:
+            continue
+        mode, _kind, oid = info.split(" ")
+        if path == rel:
+            if mode != TREE:
+                held[""] = (mode, oid)
+        elif path.startswith(rel + "/"):
+            held[path[len(rel) + 1:]] = (mode, oid)
+    return held
+
+
+def blob_id(data, fmt):
+    """git's object id of a blob holding data, in the repository's object format."""
+    return hashlib.new(fmt, b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def judged(plugin, files, shown, held, fmt):
+    """The lines --check prints for one plugin's _vendor/ as HEAD's tree holds it (R5): each file
+    of the build an entry of mode 100644 whose blob is the build's bytes. A link or gitlink is
+    `extra` whatever its name (R23), a file of the build included (R37); _vendor/ itself as one
+    (R30) is its one line."""
+    if "" in held:
+        return ["%s: extra %s" % (plugin, shown)]
+    odd = {rel for rel, (mode, _oid) in held.items() if mode not in REGULAR and mode != TREE}
+    want_dirs = {"/".join(p.split("/")[:k]) for p in files for k in range(1, p.count("/") + 1)}
+    out = []
+    for rel in sorted(files):
+        if rel in odd:
+            continue
+        mode, oid = held.get(rel, (None, None))
+        if mode not in REGULAR:
+            out.append(("missing", rel))
+        elif oid != blob_id(files[rel], fmt):
+            out.append(("differs", rel))
+        elif mode != "100644":
+            out.append(("mode", rel))
+    extra = set(odd)
+    for rel, (mode, _oid) in held.items():
+        if rel in odd or rel in files or (mode == TREE and rel in want_dirs):
+            continue
+        extra.add(rel)
+    out += [("extra", rel) for rel in extra]
+    order = {"missing": 0, "differs": 1, "mode": 2, "extra": 3}
+    return ["%s: %s %s" % (plugin, k, shown + "/" + r)
+            for k, r in sorted(out, key=lambda kr: (order[kr[0]], kr[1]))]
+
+
+def lib_at_head(root, plugin, prefix):
+    """prefix/plugin/lib, from the top, where HEAD's tree holds it as a folder reached through
+    folders alone (`HEAD:<path>` follows no link), R9; refused as lib_of refuses."""
+    lib = prefix.rstrip("/") + "/plugin/lib"
+    run = subprocess.run(["git", "cat-file", "--batch-check"], cwd=str(root), env=git_env(),
+                         input="HEAD:%s\n" % lib, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         universal_newlines=True)
+    if run.returncode != 0 or run.stdout.split(" ")[1:2] != ["tree"]:
+        raise Refusal("build-plugins: %s: %s has no plugin/lib/ folder (or it is a link)"
+                      % (plugin, prefix))
+    return lib
 
 
 def lib_of(root, plugin, prefix):
@@ -299,7 +440,7 @@ def build(root, plugin, prefix, members):
             print("build-plugins: %s: no member; %s removed" % (plugin, shown))
         return
     files = bundle(root, plugin, members)
-    if not findings(plugin, target, files, shown, tracked_below(root, target)):
+    if not findings(plugin, target, files, shown):
         print("build-plugins: %s: %s unchanged, %d files" % (plugin, shown, len(files)))
         return
     stage = lib / (STAGE + "new-" + os.urandom(6).hex())
@@ -314,22 +455,21 @@ def build(root, plugin, prefix, members):
     print("build-plugins: %s: %s written, %d files" % (plugin, shown, len(files)))
 
 
-def check(root, plugin, prefix, members, scratch):
-    lib = lib_of(root, plugin, prefix)
-    target = lib / VENDOR
+def check(root, plugin, prefix, members):
+    rel = lib_at_head(root, plugin, prefix)
+    target = root / rel / VENDOR
     shown = "%s/plugin/lib/%s" % (prefix, VENDOR)
-    lines = ["%s: extra %s/plugin/lib/%s" % (plugin, prefix, n) for n in sorted(os.listdir(lib))
+    _code, out = git(root, "ls-tree", "-z", "--name-only", "--full-tree", "HEAD", "--", rel + "/")
+    names = sorted(os.path.basename(n) for n in out.split("\0") if n)   # HEAD's plugin/lib/
+    lines = ["%s: extra %s/plugin/lib/%s" % (plugin, prefix, n) for n in names
              if n.startswith(STAGE)]
     if not members:
-        if os.path.lexists(target):
+        if VENDOR in names:
             lines.append("%s: extra %s" % (plugin, shown))
         return lines
-    files = bundle(root, plugin, members)
-    fresh = os.path.join(scratch, plugin)
-    write_tree(fresh, files)   # the rebuild, outside the tree; compared from disk
-    built = {rel: open(os.path.join(fresh, rel), "rb").read()
-             for rel, st in present(fresh).items() if stat.S_ISREG(st.st_mode)}
-    lines += findings(plugin, str(target), built, shown, tracked_below(root, target))
+    files = bundle(root, plugin, members, head=True)
+    fmt = git(root, "rev-parse", "--show-object-format")[1]
+    lines += judged(plugin, files, shown, committed(root, target), fmt)
     if not lines:
         print("build-plugins: %s: %s is the build, %d files" % (plugin, shown, len(files)))
     return lines
@@ -345,18 +485,24 @@ def main(argv):
         return 2
     try:
         root = top()
-        table, prefixes = read_table(root)
-        plugins = [n for n in prefixes if n in table or
-                   os.path.lexists(root / prefixes[n] / "plugin" / "lib" / VENDOR)]
+        if checking:   # R9: the tables, and which plugin holds a bundle, as HEAD has them
+            table, prefixes = read_table(HeadTop(root))
+            vendors = {n: "%s/plugin/lib/%s" % (p.rstrip("/"), VENDOR) for n, p in prefixes.items()}
+            libs = sorted({v.rsplit("/", 1)[0] + "/" for v in vendors.values()})
+            held = at_head(root, libs) if libs else {}   # each lib's entries, a link's too
+            plugins = [n for n in prefixes if n in table or vendors[n] in held]
+        else:
+            table, prefixes = read_table(root)
+            plugins = [n for n in prefixes if n in table or
+                       os.path.lexists(root / prefixes[n] / "plugin" / "lib" / VENDOR)]
         for n in names:
             if n not in prefixes:
                 raise Refusal("build-plugins: %s is not a component" % n)
         chosen = [n for n in prefixes if n in names] if names else plugins
         if checking:
             lines = []
-            with tempfile.TemporaryDirectory(prefix="build-plugins-") as scratch:
-                for n in chosen:
-                    lines += check(root, n, prefixes[n], table.get(n, []), scratch)
+            for n in chosen:
+                lines += check(root, n, prefixes[n], table.get(n, []))
             if not table:
                 if lines:
                     print("\n".join(lines))

@@ -28,7 +28,7 @@ def today():
 
 # This package's version, one with the three manifests; `agentik-decisions --version`
 # prints it and `doctor` compares the tool on PATH with it.
-VERSION = "0.53.9"
+VERSION = "0.55.10"
 
 # Every child this tool starts is bounded (ADV6-6): a hang is a Refusal or a
 # warn, never a wait. The tests lower it.
@@ -504,7 +504,8 @@ def on_disk(text, crlf):
 TEMP_PREFIX = ".decisions-"
 
 
-def commit_texts(texts, as_read=False):
+def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error=None,
+                 on_commit=None):
     """Write every `(path, text)` or none (ADV6-9).
 
     A path that is a link is written through it: the file it names is replaced
@@ -518,7 +519,19 @@ def commit_texts(texts, as_read=False):
     to a temp file beside the file it replaces first; then the temps replace
     their files in order. On any failure the temps go, every file already
     replaced gets its original bytes back (a file that did not exist is
-    removed), and the write is refused."""
+    removed), and the write is refused.
+
+    qa3 R1, R2: with `journal` set (a format-2 write's `<records>/.new.journal`),
+    every temp file is written and fsynced, then the journal naming each target,
+    temp, sha256 and each path of `removes` with its sha256 is written to its own
+    temp, fsynced, renamed into place and its folder fsynced; then the targets
+    are replaced, `removes` are removed (an OSError passed to `on_remove_error`),
+    and the journal is removed. An exception before the journal is in place
+    removes every temp file and re-raises; an OSError during the replacements
+    rolls back as before and removes the journal. qa4 step 3: `on_commit()`, where given,
+    is called once the journal is in place and its folder fsynced, before the first
+    replacement (spec 15.16: the batch code is marked used after the commit marker); where
+    it raises, the journal and every temp file are removed and nothing is replaced."""
     targets, originals = [], []
     for entry in texts:
         path, text = entry[0], entry[1]
@@ -535,18 +548,91 @@ def commit_texts(texts, as_read=False):
             text = re.sub(r"\r?\n", "\r\n", text)
         originals.append(original)
         targets.append((path, real, text))
-    temps, replaced, current = [], [], None
+    if journal is None:
+        temps, replaced, current = [], [], None
+        try:
+            for path, real, text in targets:
+                current = path
+                fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=os.path.dirname(real))
+                temps.append(temp)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(temp, file_mode(real))
+            for (path, real, _text), temp in zip(targets, temps):
+                current = path
+                os.replace(temp, real)
+                replaced.append(real)
+        except OSError as exc:
+            for temp in temps:
+                if os.path.exists(temp):
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+            for (_path, real, _text), original in zip(targets, originals):
+                if real not in replaced:
+                    continue
+                try:
+                    if original is None:
+                        os.unlink(real)
+                    else:
+                        with open(real, "wb") as handle:
+                            handle.write(original)
+                except OSError:
+                    pass
+            raise Refusal("%s: unwritable: %s" % (current, exc))
+        return
+    from . import recover
+    raw_targets = []
+    for path, real, text in targets:
+        raw = text.encode("utf-8")
+        raw_targets.append((path, real, raw, recover.digest(raw)))
+    remove_entries = []
+    for rem in removes:
+        real_rem = os.path.realpath(rem)
+        try:
+            with open(real_rem, "rb") as handle:
+                rem_data = handle.read()
+        except OSError as exc:
+            raise Refusal("%s: unreadable: %s" % (rem, exc))
+        remove_entries.append((rem, real_rem, recover.digest(rem_data)))
+    if not raw_targets and not remove_entries:
+        return
+    real_journal = os.path.realpath(journal)
+    temps, replaced, current, journal_committed = [], [], None, False
     try:
-        for path, real, text in targets:
+        for path, real, raw, _digest in raw_targets:
             current = path
             fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=os.path.dirname(real))
             temps.append(temp)
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-                handle.write(text)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(temp, file_mode(real))
-        for (path, real, _text), temp in zip(targets, temps):
+        current = real_journal
+        file_entries = [(real, temp, digest_hex)
+                        for (_path, real, _raw, digest_hex), temp in zip(raw_targets, temps)]
+        remove_meta = [(real_rem, rem_sha) for _rem, real_rem, rem_sha in remove_entries]
+        jtemp = recover.stage(real_journal, file_entries, remove_meta)
+        temps.append(jtemp)
+        os.replace(jtemp, real_journal)
+        journal_committed = True
+        temps.pop()
+        recover._fsync_folder(os.path.dirname(real_journal))
+        if on_commit is not None:
+            try:
+                on_commit()
+            except BaseException:
+                for temp in temps + [real_journal]:
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+                raise
+        for (path, real, _raw, _digest), temp in zip(raw_targets, temps):
             current = path
             os.replace(temp, real)
             replaced.append(real)
@@ -557,7 +643,7 @@ def commit_texts(texts, as_read=False):
                     os.unlink(temp)
                 except OSError:
                     pass
-        for (_path, real, _text), original in zip(targets, originals):
+        for (_path, real, _raw, _digest), original in zip(raw_targets, originals):
             if real not in replaced:
                 continue
             try:
@@ -568,7 +654,28 @@ def commit_texts(texts, as_read=False):
                         handle.write(original)
             except OSError:
                 pass
+        if journal_committed:
+            try:
+                os.unlink(real_journal)
+            except OSError:
+                pass
         raise Refusal("%s: unwritable: %s" % (current, exc))
+    except BaseException:
+        if not journal_committed:
+            for temp in temps:
+                if os.path.exists(temp):
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+        raise
+    for rem, real_rem, _rem_sha in remove_entries:
+        try:
+            os.remove(real_rem)
+        except OSError as exc:
+            if on_remove_error is not None:
+                on_remove_error(rem, exc)
+    os.remove(real_journal)
 
 
 def write_text(path, text):

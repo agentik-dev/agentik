@@ -43,8 +43,9 @@ class Shape(unittest.TestCase):
                      "respeak-measure.py", "respeak-config.py", "respeak-config.sh",
                      "respeak-check.sh", "respeak-include.py", "py"):
             self.assertTrue(os.path.isfile(os.path.join(PLUGIN, "scripts", name)), name)
-        for name in ("banned-phrases.yaml", "replacements.yaml"):
-            self.assertTrue(os.path.isfile(os.path.join(PLUGIN, "corpus", name)), name)
+        for name in ("core-clarity/banned-phrases.yaml", "agentik-house/banned-phrases.yaml",
+                     "agentik-house/replacements.yaml"):
+            self.assertTrue(os.path.isfile(os.path.join(PLUGIN, "corpus", "packs", name)), name)
 
 
 class Narrator(unittest.TestCase):
@@ -110,10 +111,12 @@ class Narrator(unittest.TestCase):
         path = page.split("Only where the Agent tool is refused", 1)[1].split("**The check.**", 1)[0]
         self.assertEqual(re.findall(r"\((\d)\) ", path), ["1", "2", "3"])
         self.assertIn("in one message, Read the source, the file the contract names", path)
-        for name in ("agents/respeak.md", "config/respeak.config.yaml", "corpus/banned-phrases.yaml",
-                     "corpus/replacements.yaml", "corpus/style/tone-mapping.md"):
+        for name in ("agents/respeak.md", "config/respeak.config.yaml"):
             self.assertIn(name, path)
             self.assertTrue(os.path.isfile(os.path.join(PLUGIN, name)), name)
+        for name in ("style.packs", "corpus/packs/", "banned-phrases.yaml", "suggestions.yaml",
+                     "replacements.yaml", "style/tone-mapping.md"):
+            self.assertIn(name, path)
         for rule in ("read nothing after it", "Write the file once", "one short line",
                      "no second rewrite", "no measure and no verifier"):
             self.assertIn(rule, path)

@@ -17,8 +17,11 @@ import time
 import unittest
 from unittest import mock
 
-from tests.test_s2_intake import LAUNCHER, TWO, Checkout, desk, module, revised
+from tests.test_s2_intake import LAUNCHER, Checkout, desk, module, revised, unanswered
 from tests.test_s4a_allocation_fixture import PROPOSALS
+
+# revision 2 with its answer lines: these tests write the proposals log they name (row sp1 R3)
+TWO = desk(2).decode("utf-8")
 
 ANSWERS = "- P1: taken\n- P2: taken\n"
 R6_1 = ("- R6.1: The desk shall list each open flag and each item waiting for the hold shelf "
@@ -206,6 +209,7 @@ class Line4CutBetweenTheWrites(Closes):
 
     def test_closes_written_before_this_release_never_go_below_the_logs_last_line(self):
         self.taken(desk(1))
+        self.write(self.plog, records())  # the answers name logged proposals (row sp1 R3)
         self.taken(desk(2))
         self.taken(revised(TWO, 3))
         self.write(self.plog, records() + record(3, "remark", [], None, 3))
@@ -217,6 +221,7 @@ class Line4CutBetweenTheWrites(Closes):
 
     def test_a_close_written_late_holds_the_revision_and_the_date_of_one_intake_line(self):
         self.taken(desk(1))
+        self.write(self.plog, records())  # the answers name logged proposals (row sp1 R3)
         self.taken(desk(2), AGENTIK_SPEC_DATE="2026-12-02")
         self.taken(revised(TWO, 3), AGENTIK_SPEC_DATE="2026-12-03")
         self.write(self.plog, records() + record(3, "remark", [], None, 3))
@@ -252,10 +257,11 @@ class TheOutputs(Closes):
 
     def test_a_key_with_no_proposals_log_is_as_before(self):
         self.taken(desk(1))
-        got = json.loads(self.intake(desk(2), "--json", "--dry-run").stdout)
+        two = unanswered(desk(2))  # a key with no proposals log answers nothing (row sp1 R3)
+        got = json.loads(self.intake(two, "--json", "--dry-run").stdout)
         self.assertEqual(sorted(got), ["answered", "copy", "delta", "held", "key", "log", "ok",
                                        "previous", "revision", "schema", "tool", "written"])
-        out = self.taken(desk(2))
+        out = self.taken(two)
         self.assertEqual(out, "reworded: R1.4 R5.2\nreleased: Q2\nunchanged: G1 G2 N1 N2 N3 "
                          "R1.1 R1.2 R1.3 R1.5 R2.1 R2.2 R2.3 R2.4 R2.5 R3.1 R3.2 R3.3 R3.4 "
                          "R3.5 R3.6 R4.1 R4.2 R4.3 R4.4 R5.1 R5.3 R6.1 R6.2 Q1\n"
@@ -384,7 +390,11 @@ class TheLintAndTheIntakeAgree(Closes):
     it, for the lint as for the intake."""
 
     def stray(self):
+        # the stray line names a logged P1 when it is taken in (row sp1 R3); that log is then
+        # gone, so the raise below gives P1 again
+        self.write(self.plog, records())
         self.taken(desk(1).replace(b"## Removed", STRAY, 1))
+        os.remove(self.plog)
         p = self.run_tool("raise", "loans", "--from", "conversion", "--reason", "Two readings.",
                           "--kind", "question", "--against", "R1.2", "--proposed", R1_2_OTHER)
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)

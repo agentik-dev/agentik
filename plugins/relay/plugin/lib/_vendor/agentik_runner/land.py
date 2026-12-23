@@ -133,6 +133,24 @@ minutes. An untracked
 `.venv` symlink at the worktree's top is no dirt either: it stays for the check, and only the link
 goes, after those reads pass, before `worktree remove`, which would refuse it. Publishing is not
 here: that stays with the orchestrator.
+
+Settle (row s2-live-wiring-settle-landing). Before main's first read, `refs` is red where
+`<git-common-dir>/refs`, `refs/heads` or `refs/heads/main` is a symbolic link (R6; read again
+before each settle and before the merge). After the merge file's scan and before `check`, the
+step `settle` runs agentik_core's settle on `<main as read>..<sha>`, main given by its commit
+id, as its own isolated script (this package imports the standard library alone): exit 1 is
+`red settle exit 1`, each `settle: refused:` line in the note; any other exit, or an accept
+naming no tree, is `red settle exit 2` (fail closed); main is unchanged and no check runs (R3).
+Where main moved during the check, settle runs again on the main read after it. After the
+merge, main's tree must be the tree settle screened (`settle: tree <id>`), else `red
+settle-tree exit 1`, the note naming both trees, and this run's merge is taken back by `git
+reset --merge` only where HEAD is still that merge and nothing is staged beyond it (R4). Every
+git call of the landing's, and every script it starts, runs in `sanitized_git_env`'s
+environment, as settle's reads do: GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE naming an empty
+file, so no `refs/replace` entry and no `info/grafts` line stands in for the commit merged or its
+parents (review 1, B2 and note 1), and no GIT_REPLACE_REF_BASE, GIT_OBJECT_DIRECTORY or
+GIT_ALTERNATE_OBJECT_DIRECTORIES (the owner's ruling on update 19, Part 1.2). Nothing writes
+this process's environment: each child's is built from it.
 """
 
 import os
@@ -149,6 +167,7 @@ MAIN_NAME = "main"         # and its short name (F4)
 CUT = 124    # gate.py's code for its wall: SIGTERM to the job's group, SIGKILL at 5 s
 STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 NO_FSMONITOR = ("-c", "core.fsmonitor=false")   # a dirt read trusts no hook (brief 3, R2)
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
 REACHED = "usage"   # the step this run is at, for an error that is no Red
 STANDS = ""         # once main has moved, what any red says beside its line
 LEFT = ""           # what the land line adds when a cut leaves staged paths alone
@@ -168,6 +187,18 @@ SIDECAR = "design/readme/rendered.sha256"
 NICE_FILES = ("NICE_TO_HAVE.md", "history/NICE-overflow.md")
 DERIVED = (MANIFEST,) + STATUS_FILES + (SIDECAR,) + NICE_FILES   # land4 R3's files
 REGULAR = ("100644", "100755")    # the modes the job writes (review 1, F1 to F3)
+# s2-live-wiring-settle-landing R4: every git call of the landing reads objects as they are, as
+# settle reads them: no `refs/replace` entry stands in for the commit merged.
+NO_REPLACE = "GIT_NO_REPLACE_OBJECTS"
+GRAFTS = "GIT_GRAFT_FILE"   # review 1, B2: settle's reads take no grafts, so none of ours do
+REPLACE_BASE = "GIT_REPLACE_REF_BASE"
+# s2-gate-graft-advice R1: git prints its graft advice wherever a graft file opens, /dev/null
+# among them; from 2.46 on GIT_ADVICE=0 quiets it. No object git reads changes, so not PINNED.
+ADVICE = "GIT_ADVICE"
+# Update 19, Part 1.2 (a): the names that point git at other objects or other replace refs.
+SCRUBBED = (REPLACE_BASE, "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+TREE_LINE = "settle: tree "      # settle's line naming the tree it screened (R1)
+REFUSED_LINE = "settle: refused: "
 _ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 LAST_NUMBER = re.compile(r"^(.*?)(0|[1-9][0-9]*)$")     # scripts/stamp's (n621)
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -195,22 +226,56 @@ def at(step):
     REACHED = step
 
 
+def git_config_env(name):
+    """Whether `name` is one of git's inherited config variables (hq ADR 154, ss1 R5)."""
+    return name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS") \
+        or (name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+            and name.rsplit("_", 1)[-1].isascii() and name.rsplit("_", 1)[-1].isdigit())
+
+
+def sanitized_git_env(env, keep=None):
+    """The one git rule of every gate job's children (the owner's ruling on update 19, Part
+    1.2 (a)): `env` less git's inherited config variables (`git_config_env`) and `SCRUBBED`'s
+    names, then `keep`'s pairs (the push barrier's, as its caller reads them: session's
+    `land.barrier_pairs`), with GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null, and
+    GIT_ADVICE=0, since git prints its graft advice wherever a graft file opens, /dev/null
+    among them (s2-gate-graft-advice R1). A new mapping; `env` is never written."""
+    out = {k: v for k, v in env.items() if not git_config_env(k) and k not in SCRUBBED}
+    out.update(keep or {})
+    out[NO_REPLACE] = "1"
+    out[GRAFTS] = os.devnull
+    out[ADVICE] = "0"
+    return out
+
+
+def git_env(env=None):
+    """The environment of a git call of the landing's, or a script it starts:
+    `sanitized_git_env` of `env` (os.environ where None), its git config pairs kept, since a
+    gate job's environment holds the push barrier's alone (`gate.grant_env`), and a caller's
+    `env` was built by the same rule (session's `land.check_env`)."""
+    base = os.environ if env is None else env
+    return sanitized_git_env(base, {k: v for k, v in base.items() if git_config_env(k)})
+
+
 def read(cwd, *args, env=None):
     """A git read: (exit, stdout), its stderr kept out of the way."""
-    p = subprocess.run(("git",) + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
-                       stderr=DEVNULL, universal_newlines=True, env=env)
+    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
+                       stderr=DEVNULL, universal_newlines=True, env=git_env(env))
     return p.returncode, p.stdout.strip()
 
 
 def read_z(cwd, *args):
     """A NUL-separated git read, unquoted and unstripped: (exit, fields)."""
-    p = subprocess.run(("git",) + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
-                       stderr=DEVNULL)
+    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
+                       stderr=DEVNULL, env=git_env())
     return p.returncode, [os.fsdecode(f) for f in p.stdout.split(b"\0") if f]
 
 
 def run(cwd, *argv, env=None):
     """A step: its output on stderr, its exit a plain number (a signal reads 128 + n)."""
+    if argv[:1] == ("git",):
+        argv = ("git",) + GIT_SAFE + argv[1:]
+    env = git_env(env)    # a script started reads objects as git's own calls do (note 1)
     sys.stderr.flush()
     try:
         child = subprocess.Popen(argv, cwd=cwd, stdin=DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
@@ -313,8 +378,8 @@ def worktrees(repo):
     if not os.path.isdir(repo):
         raise Red("repo", note="no such directory: " + repo)
     # -z: each line ends in a NUL and a block in an empty one, so a newline in a path is a path's.
-    p = subprocess.run(("git", "worktree", "list", "--porcelain", "-z"), cwd=repo, stdin=DEVNULL,
-                       stdout=subprocess.PIPE, stderr=DEVNULL)
+    p = subprocess.run(("git",) + GIT_SAFE + ("worktree", "list", "--porcelain", "-z"), cwd=repo,
+                       stdin=DEVNULL, stdout=subprocess.PIPE, stderr=DEVNULL, env=git_env())
     if p.returncode != 0:
         raise Red("repo", note="not a git repo: " + repo)
     blocks, fields = [], {}
@@ -436,6 +501,103 @@ def require_no_overlap(repo, full, branch):
     return ours, tree
 
 
+def require_refs(repo):
+    """R6 (G-B3): no symbolic link at `<git-common-dir>/refs`, `refs/heads` or
+    `refs/heads/main`, where a link would let a ref write land outside the repository; a packed
+    main with no loose file is no link. lstat only."""
+    code, common = read(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code != 0 or not common:
+        raise Red("refs", note="cannot read the common git directory of " + repo)
+    for rel in ("refs", "refs/heads", MAIN):
+        if os.path.islink(os.path.join(common, rel)):
+            raise Red("refs", note="%s in %s is a symbolic link" % (rel, common))
+
+
+def settle_script():
+    """settle.py's path: beside this package in a vendored bundle (`agentik_core` next to
+    `agentik_runner`), else in the source tree (`commons/lib/agentik_core`); None where neither
+    holds it."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for path in (os.path.join(here, "agentik_core", "settle.py"),
+                 os.path.join(os.path.dirname(here), "commons", "lib", "agentik_core",
+                              "settle.py")):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def screen_verdict(repo, tip, base):
+    """settle on `<base>..<tip>` in `repo`, `base` a commit id: (exit, the tree its tree line
+    names or "", its stdout's lines). This package imports the standard library alone, so
+    settle runs as its own script, isolated (-I), its stderr to this run's."""
+    script = settle_script()
+    if not script:
+        return 2, "", ["settle: error: no settle.py beside the runner"]
+    sys.stderr.flush()
+    p = subprocess.run((sys.executable or "/usr/bin/python3", "-I", script, repo, tip,
+                        "--base", base), cwd=repo, stdin=DEVNULL, stdout=subprocess.PIPE,
+                       stderr=sys.stderr, env=git_env())
+    lines = p.stdout.decode("utf-8", "backslashreplace").splitlines()
+    tree = next((ln[len(TREE_LINE):].strip() for ln in lines if ln.startswith(TREE_LINE)), "")
+    return p.returncode, tree, lines
+
+
+def is_oid(text):
+    return isinstance(text, str) and len(text) in (40, 64) and not text.strip("0123456789abcdef")
+
+
+def require_settle(repo, tip, base):
+    """R3: settle's accept of `<base>..<tip>` and the tree it screened. Exit 1 is red `settle`,
+    exit 1, its `settle: refused:` lines the note; anything else that is no accept naming a
+    tree is red `settle`, exit 2 (fail closed)."""
+    require_refs(repo)
+    code, tree, lines = screen_verdict(repo, tip, base)
+    if code == 0 and is_oid(tree):
+        for line in lines:
+            note(line)
+        return tree
+    refused = [ln for ln in lines if ln.startswith(REFUSED_LINE)]
+    if code == 1 and refused:
+        raise Red("settle", 1, "\n".join(refused))
+    shown = "\n".join(lines) or "no output"
+    if code == 0:
+        raise Red("settle", 2, "settle exited 0 and named no tree:\n" + shown)
+    raise Red("settle", 2, "settle exit %d, so nothing is screened (fail closed):\n%s"
+              % (code, shown))
+
+
+def take_back(repo, before, merged):
+    """R4: this run's merge `merged` taken back to `before` as `abort_merge` takes a merge
+    back, and only where HEAD is still that commit with nothing staged beyond it: `git reset
+    --merge`, which keeps a sitting's unstaged edit the merge did not touch. What the note
+    says."""
+    global STANDS
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if read(repo, "rev-parse", "-q", "--verify", "HEAD")[1] != merged:
+        return "HEAD is no longer this run's merge %s, so it is not taken back" % merged
+    code, paths = staged(repo)
+    if code != 0 or paths or merge_head(repo):
+        if paths:
+            leave(paths)
+        return "the index holds more than the merge %s, so it is not taken back" % merged
+    code = run(repo, "git", "reset", "-q", "--merge", before)
+    if code != 0 or read(repo, "rev-parse", "-q", "--verify", "HEAD")[1] != before:
+        return "git reset --merge %s exit %d: the merge %s stands, by hand from here" \
+            % (before, code, merged)
+    STANDS = ""
+    return "this run's merge %s is taken back: main at %s again" % (merged, before)
+
+
+def require_settled_tree(repo, before, merged, screened):
+    """R4: main's new tree, HEAD^{tree} in the main checkout, is the tree settle screened;
+    else this run's merge is taken back and the landing is red `settle-tree`."""
+    code, now = read(repo, "rev-parse", "--verify", "-q", "HEAD^{tree}")
+    if code == 0 and now == screened:
+        return
+    why = "main's new tree %s is not %s, the tree settle screened" % (now or "(unread)", screened)
+    raise Red("settle-tree", 1, why + "; " + take_back(repo, before, merged))
+
+
 def require_main_unmoved(repo, ours, full, branch):
     """Main is still the commit the last merged-tree read began from: anything that took time
     since, the message's scan above all, cannot have slipped a commit under the merge."""
@@ -520,8 +682,9 @@ def nested(blocks, own, tree):
         path = block.get("worktree", "")
         if block is own or not path or not os.path.isdir(path) or not under(path, tree):
             continue
-        p = subprocess.run(("git",) + STATUS, cwd=path, stdin=DEVNULL, stdout=subprocess.PIPE,
-                           stderr=DEVNULL, universal_newlines=True, errors="replace")
+        p = subprocess.run(("git",) + GIT_SAFE + STATUS, cwd=path, stdin=DEVNULL,
+                           stdout=subprocess.PIPE, stderr=DEVNULL, universal_newlines=True,
+                           errors="replace", env=git_env())
         lines = p.stdout.splitlines()
         if p.returncode != 0:
             found.append("%s: its status cannot be read" % path)
@@ -559,9 +722,9 @@ def scan_message(repo, tree, full, ours, merged, message):
         return
     # Its stderr goes to the log: an unset identity or a NUL in the file reads its own reason.
     sys.stderr.flush()
-    p = subprocess.run(("git", "commit-tree", merged, "-p", ours, "-p", full, "-F", message),
-                       cwd=repo, stdin=DEVNULL, stdout=subprocess.PIPE, stderr=sys.stderr,
-                       universal_newlines=True)
+    p = subprocess.run(("git",) + GIT_SAFE + ("commit-tree", merged, "-p", ours, "-p", full, "-F",
+                       message), cwd=repo, stdin=DEVNULL, stdout=subprocess.PIPE, stderr=sys.stderr,
+                       universal_newlines=True, env=git_env())
     code, commit = p.returncode, p.stdout.strip()
     if code != 0 or not commit:
         raise Red("merge-file", note="git commit-tree exit %d: no merge commit to scan; its "
@@ -652,6 +815,7 @@ def merge(repo, full, message):
         _, second = read(repo, "rev-parse", "-q", "--verify", "HEAD^2")
         if head == before or second != full or merge_head(repo):
             raise Red("merge", note="git merge exited 0, and HEAD is no merge commit of " + full)
+        return before, head
     except Exception as err:
         abort_merge(repo, full, before, isinstance(err, Red) and err.step == "cut")
         raise
@@ -664,7 +828,7 @@ def merge(repo, full, message):
 def worktree_dirt(tree, env=None):
     """The worktree's status lines, less an untracked `.venv` symlink at its top, read with
     no fsmonitor, so that a hook that reports no change hides no edit (brief 3, R2)."""
-    code, status = read(tree, *NO_FSMONITOR, *STATUS, env=env)
+    code, status = read(tree, *STATUS, env=env)
     if code != 0:
         raise Red("worktree", note="cannot read the status of " + tree)
     return [line for line in status.splitlines() if line != "?? .venv"]
@@ -684,7 +848,8 @@ def takes_commits(tree, script):
     --commits would exit 2, as a git failure does, so that exit cannot tell them apart."""
     try:
         p = subprocess.run((script, "--help"), cwd=tree, stdin=DEVNULL, stdout=subprocess.PIPE,
-                           stderr=DEVNULL, universal_newlines=True, errors="replace")
+                           stderr=DEVNULL, universal_newlines=True, errors="replace",
+                           env=git_env())
     except OSError:
         return False
     return p.returncode == 0 and "--commits" in p.stdout
@@ -789,8 +954,8 @@ def stamps(tree):
 
 def git_bytes(cwd, *args):
     """A git read as bytes: (exit, stdout)."""
-    p = subprocess.run(("git",) + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
-                       stderr=DEVNULL)
+    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
+                       stderr=DEVNULL, env=git_env())
     return p.returncode, p.stdout
 
 
@@ -1483,7 +1648,7 @@ class PlainChecks:
     and the fresh mark, `PWD` the tree's real path. A consumer with its own check proof passes
     its own object with these four methods."""
 
-    def links(self):
+    def links(self, tree=None):
         return []
 
     def kept(self, root, repo, tree, branch, given, head, ours, main=True):
@@ -1515,6 +1680,8 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
     if not (os.path.isfile(message) and os.access(message, os.R_OK)):
         raise Red("merge-file", note="cannot read " + message)
     require_merge_text(message, branch)
+    at("refs")
+    require_refs(repo)
     at("main")
     require_main(repo)
     at("worktree")
@@ -1544,6 +1711,9 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
     ours, merged = require_no_overlap(repo, full, branch)
     at("merge-file")
     scan_message(repo, tree, full, ours, merged, message)
+    at("settle")
+    note("settle: %s..%s in %s" % (ours, full, repo))
+    screened, settled_on = require_settle(repo, full, ours), ours
 
     at("check")
     global KEPT
@@ -1589,12 +1759,20 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
     at("merge-file")
     require_merge_text(message, branch)
     scan_message(repo, tree, full, ours, merged, message)
+    if ours != settled_on:
+        at("settle")
+        note("settle: main moved during the check; %s..%s in %s" % (ours, full, repo))
+        screened = require_settle(repo, full, ours)
+    at("refs")
+    require_refs(repo)
     at("sha")
     require_main_unmoved(repo, ours, full, branch)
     at("merge")
     note("merge: %s into main in %s" % (full, repo))
-    merge(repo, full, message)
+    before, landed = merge(repo, full, message)
     note(STANDS)
+    at("settle-tree")
+    require_settled_tree(repo, before, landed, screened)
     at("remove")
     drop_venv_link(tree)
     code = run(repo, "git", "worktree", "remove", tree)

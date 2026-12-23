@@ -2,7 +2,8 @@
 
 import json
 
-from . import VERSION
+from . import VERSION, drivers
+from .auggie_meter import FALLBACK, STANDARD, WIDE
 
 __all__ = [
     "auggie_rules_markdown",
@@ -64,7 +65,7 @@ description: Manage Agentik session handoffs, status bar context metering under 
    ```sh
    agentik harness respawn --charter history/sittings/<YYYY-MM-DD>-<n>.md --mode interactive
    ```
-   When no tracked handoff file exists, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral` (`--mode unattended` for autonomous loops).
+   When no tracked handoff file exists, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral` (`--mode unattended` for autonomous loops). A successor started from a handover reads it and executes its `Next act` without waiting for confirmation, pausing only where the handover names an owner's decision that blocks the act.
 """
 
 _CLI_UX_SKILL = """---
@@ -145,7 +146,7 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
                         {
                             "type": "command",
                             "command": "%s hook PreToolUse" % launcher_cmd,
-                            "timeout": 8,
+                            "timeout": drivers.PRE_TOOL_TIMEOUT_SEC,
                         }
                     ],
                 }
@@ -179,7 +180,7 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
 - **Narrative and owner questions.** Write in concise technical prose: conclusion first, active voice, clickable `file://` links, and zero em-dashes. Pose owner questions in project vocabulary, never AI shorthand or bare internal row identifiers; wrap any code or task identifier in backticks after stating its plain meaning.
 - **Decisions, specs, and scope cutoff.** Treat `DECISIONS.md` (rendered into `CLAUDE.md` and `AGENTS.md`) and approved specs as binding, with `%s` as the build cutoff: execute S1 to %s tasks on the active build order (`HANDOFF.md`), and file S4 discoveries in `NICE_TO_HAVE.md` rather than churning on them mid-session.
 - **Autonomous reversible choices.** During unattended sessions, resolve reversible implementation choices autonomously at >= %d%% confidence and log them under `## Decided without asking` or the session handoff; park irreversible or architectural forks in `OPEN-QUESTIONS.md` via `agentik decisions new` and move to the next unblocked task.
-- **Context ceiling and in-tab `RESPAWN`.** Start interactive sessions via `agentik harness session` (configured with `defaults.host` in `~/.config/agentik/config.yaml` or `--host agy|claude`) so the status bar tracks context under the `%s`-token ceiling and `RESPAWN` handoffs re-attach automatically in the same terminal tab on `/exit`. Prepare the handoff at `%s` tokens (`CHECKPOINT`). At `%s` tokens (`RESPAWN`) the `Stop` hook runs one handoff turn: update the session handoff (`history/sittings/<date>-<n>.md`) and run `agentik harness respawn --charter <charter.md>`, or with no tracked handoff write the out-of-tree handoff under `$XDG_STATE_HOME` and run `agentik harness respawn --ephemeral`; never compact.
+- **Context ceiling and in-tab `RESPAWN`.** Start interactive sessions via `agentik harness session` (configured with `defaults.host` in `~/.config/agentik/config.yaml` or `--host agy|claude`) so the status bar tracks context under the `%s`-token ceiling and `RESPAWN` handoffs re-attach automatically in the same terminal tab on `/exit`. Prepare the handoff at `%s` tokens (`CHECKPOINT`). At `%s` tokens (`RESPAWN`) the `Stop` hook runs one handoff turn: update the session handoff (`history/sittings/<date>-<n>.md`) and run `agentik harness respawn --charter <charter.md>`, or with no tracked handoff write the out-of-tree handoff under `$XDG_STATE_HOME` and run `agentik harness respawn --ephemeral`; never compact. A successor started from a handover reads it and executes its `Next act` without waiting for confirmation, pausing only where the handover names an owner's decision that blocks the act.
 - **`/swarm` waves.** Never rotate while workers are live (drain cap `%s` tokens); past `%s` tokens finish, land, and kill the active wave, then hand off to a fresh Coordinator before starting the next wave.
 - **Smooth usage-window pacing.** Follow `agentik harness band` and the status bar: in `paced` (%d%%+ 5h), run 1 serial builder on `%s` with a %ds pause between tasks; in `conserve` (%d%%+ 5h or %d%%+ weekly), pivot to routine well-scoped tasks and `NICE_TO_HAVE.md` items; in `reserve` (%d%%+ 5h or %d%%+ weekly), commit clean state, update the session handoff, and arm `schedule` until `reset_time + %ds`; in `unknown` (no usage figure read), launch no parallel builders, take routine work only, and run `agentik harness band --refresh` before the next task.
 - **CLI surfaces and terminal UX.** When designing, scaffolding, or modifying any CLI command, flag, prompt, table, progress region, or refusal message, load the `cli-ux` skill and conform to the Cross-Project CLI Style Guide (`github.com/agentik-dev/cli-base` for Go, `agentik_term` for Python, `unknown` never exiting `0`, `Visible(Screen) == NO_COLOR`, and unprefixed copy-safe `fix` commands).
@@ -398,12 +399,18 @@ def auggie_rules_markdown(prefs):
     """Compact <2 KB `.augment/rules/agentik.md` rule sheet for the $200/month Auggie tier."""
     models = (prefs.get("models") or {}).get("auggie") or {}
     budget = int(models.get("monthly_budget_usd", 200))
-    ctx = int((prefs.get("context") or {}).get("auggie_ceiling_tokens", 140000))
+    ctx = (prefs.get("context") or {}).get("auggie_ceiling_tokens")
+    limit = (
+        "Use the configured limit of {:,} tokens.".format(ctx)
+        if type(ctx) is int and ctx > 0 else
+        "The model window selects the token limit automatically "
+        "({:,} for 200K, {:,} for 1M, {:,} for an unknown model).".format(STANDARD, WIDE, FALLBACK)
+    )
     return """# Agentik Work Profile (`auggie_work`, $%d/month cap)
 
 - **Credit discipline.** Operate single-threaded with zero unsolicited subagent fan-out. Prefer targeted file reads (`read_file` line ranges and symbol search) over broad directory dumps.
 - **Narrative and vocabulary.** Lead with the conclusion and exact file paths. Never use em-dashes or bare internal row identifiers; follow `.agentik/vocabulary.yaml` when present.
 - **CLI style contract.** Build Go CLIs on `github.com/agentik-dev/cli-base` and Python CLIs on `agentik_term`: `unknown` never exits `0`, `--json` never alters exit codes, `Visible(Screen) == NO_COLOR`, and runnable `fix` commands stand unprefixed on their own lines.
 - **Decisions and scope.** Read `AGENTS.md` / `DECISIONS.md` before changing a decided area. Execute S1-S3 items on `HANDOFF.md` and log S4 ideas in `NICE_TO_HAVE.md`. Never edit `DECISIONS.md`, `CLAUDE.md`, or `AGENTS.md` directly.
-- **Context ceiling.** Keep sittings under `%s` tokens; write a concise handover in `history/sittings/` before starting a fresh session rather than compacting.
-""" % (budget, "{:,}".format(ctx))
+- **Context ceiling.** %s Write a concise handover in `history/sittings/` before starting a fresh session rather than compacting.
+""" % (budget, limit)

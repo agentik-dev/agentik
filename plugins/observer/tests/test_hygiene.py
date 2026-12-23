@@ -19,7 +19,7 @@ REGEXES = ["quuxvill[e]\\.example", "zorbla[x]-ops", "glimmerwic[k]"]
 PRIVATE = ("# the tests' private list: invented terms\n\n"
            "domain\t%s\n   \nprivate\t%s\n  # an indented comment\nperson\t%s\n"
            % tuple(REGEXES))
-GENERIC = ["home", "lan", "sibling", "secret", "email", "renamed"]
+GENERIC = ["home", "lan", "sibling", "secret", "email", "renamed", "account"]
 
 # One fixture per group; each assembled so the literal never sits in this file.
 FIXTURES = {
@@ -269,13 +269,14 @@ class HygieneTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as repo:
             git(repo, "init", "-q")
             Path(repo, "e.md").write_text("mail al" + "ice@" + "example.com\nno at here\n")
+            # 172.32 and 172.15 lie outside RFC 1918: public addresses, each a hit too
             Path(repo, "n.md").write_text(
                 "172." + "20.1.2\n172." + "31.0.1\nnas" + ".local here\n"
-                "172.32.0.1\n172.15.0.1\n~/.local/state\n")
+                "172." + "32.0.1\n172." + "15.0.1\n~/.local/state\n")
             code, d = self.json_in(repo)
             self.assertEqual(code, 1)
             self.assertEqual(lf(d["groups"]["email"]), {"lines": 1, "files": 1})
-            self.assertEqual(lf(d["groups"]["lan"]), {"lines": 3, "files": 1})
+            self.assertEqual(lf(d["groups"]["lan"]), {"lines": 5, "files": 1})
 
     def test_binary_scanned_for_home_over_printable_runs(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -367,7 +368,7 @@ class HygieneTest(unittest.TestCase):
         code, d = self.json_result()
         self.assertEqual(list(d["groups"]), sorted(GENERIC + ["domain", "private", "person"]))
         code, out, err = run(self.repo)
-        groups = [row.split()[0] for row in out.splitlines()[1:10]]
+        groups = [row.split()[0] for row in out.splitlines()[1:11]]
         self.assertEqual(groups, GENERIC + ["domain", "private", "person"])
         for args in ((), ("--json",), ("--require-private",)):
             code, out, err = run(self.repo, *args)

@@ -22,8 +22,8 @@ plugin/agents/*: sibling                          # the agent prompts name the p
 plugin/bin/*: sibling                             # the launcher, agentik-respeak, is named for the plugin
 assets/*: sibling                                 # the icon's file name
 plugin/config/*: sibling                          # the plugin's defaults name it
-plugin/corpus/*: sibling                          # the corpus names the plugin
-plugin/corpus/style/*: sibling                    # the style corpus names the plugin
+plugin/corpus/packs/*/*: sibling                  # each pack's corpus names the plugin
+plugin/corpus/packs/*/style/*: sibling            # each pack's style corpus names the plugin
 docs/*: sibling                                   # the user docs name the plugin
 plugin/docs/*: sibling                            # the plugin's docs name it
 examples/layered/*: sibling                       # the fixture's config is respeak's
@@ -38,6 +38,8 @@ scripts/*: sibling                                # the plugin's name and the pu
 plugin/scripts/*: sibling,email                   # the plugin's name; a comment's SSH URL form
 plugin/skills/*/*: sibling                        # the skills name the plugin
 tests/*: sibling,lan,email                        # fixture addresses at example domains; a `.local(` method
+tests/fixtures/corpus-48k/*: sibling           # the frozen corpus names the plugin
+tests/fixtures/corpus-48k/style/*: sibling     # the frozen style corpus names the plugin
 .hygiene-allow: sibling                           # this file names the plugin
 design/packets/*.md: sibling                      # the packets name the plugin and its public siblings
 design/packets/rows-*.json: sibling               # the rows name the plugin's repo and packets

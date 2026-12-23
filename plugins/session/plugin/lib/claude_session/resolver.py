@@ -59,6 +59,7 @@ import os
 import re
 import stat
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,6 +85,78 @@ GATE_DEFAULTS = {"ntfy_url": None, "ntfy_topic": None, "wall": 5400,
                  "check_age": 21600,
                  # hw8 C3: the cleanups the owner unlocks to run unattended, none as shipped
                  "reclaim_unattended": []}
+COMPONENTS_FILE = "components.tsv"
+COMPONENTS_MAX = 65536
+
+
+def _bad_component_prefix(prefix: str) -> bool:
+    if not prefix or prefix.startswith("/") or os.path.isabs(prefix) or "\\" in prefix:
+        return True
+    if any(ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f or unicodedata.category(c).startswith("C")
+           for c in prefix):
+        return True
+    return any(part in ("", ".", "..") for part in prefix.split("/"))
+
+
+def component_check_links(tree, log=None) -> list[str]:
+    """ss1 R1: `.venv` and `.venv-floor`, then `<prefix>/.venv` and `<prefix>/.venv-floor` for
+    each valid row of `<tree>/components.tsv` in order, read strictly from a regular file of at
+    most 65,536 bytes."""
+    out = list(GATE_DEFAULTS["check_links"])
+    if tree is None:
+        return out
+    path = os.path.join(str(tree), COMPONENTS_FILE)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return out
+    except (OSError, ValueError):
+        if log:
+            log(f"gate: {COMPONENTS_FILE} is not a regular file; the root links stand")
+        return out
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if log:
+                log(f"gate: {COMPONENTS_FILE} is not a regular file; the root links stand")
+            return out
+        chunks, total = [], 0
+        while total <= COMPONENTS_MAX:
+            b = os.read(fd, COMPONENTS_MAX + 1 - total)
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+    except OSError:
+        if log:
+            log(f"gate: {COMPONENTS_FILE} could not be read; the root links stand")
+        return out
+    finally:
+        os.close(fd)
+    if total > COMPONENTS_MAX:
+        if log:
+            log(f"gate: {COMPONENTS_FILE} is over {COMPONENTS_MAX} bytes; the root links stand")
+        return out
+    seen = set(out)
+    text = b"".join(chunks).decode("utf-8", "surrogateescape")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    for lineno, line in enumerate(text.split("\n"), 1):
+        if line.endswith("\r"):
+            line = line[:-1]
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        prefix = fields[1] if len(fields) >= 2 else ""
+        if _bad_component_prefix(prefix):
+            if log:
+                log(f"gate: {COMPONENTS_FILE}: line {lineno}: bad component prefix; row skipped")
+            continue
+        for suffix in (".venv", ".venv-floor"):
+            item = f"{prefix}/{suffix}"
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+    return out
 DEPENDENT = ("respeak", "relay")
 # agentik-r1 §6.3 c6: the relay's section before the rename. A layer's old key is read as
 # `relay`, and `relay` wins over it in one layer, with a warning; the resolved file carries
@@ -147,7 +220,7 @@ FULL_PROFILE = "frontier"
 # respawns) carries the chain's name here; with nothing naming a profile it runs
 # FULL_PROFILE, as before st1, since a launched chain is the sitting discipline.
 CHAIN_VAR = "CLAUDE_SESSION_CHAIN"
-CHAIN_RE = re.compile(r"^(?!\.+\Z)[A-Za-z0-9._-]{1,64}\Z")    # a file name: never . or ..
+CHAIN_RE = cfgmod.CHAIN_RE
 
 # The overlay keeps its pre-profile knob names; these are the ones that differ.
 OVERLAY_RENAMES = {"subagent_model": "subagents"}
@@ -615,19 +688,24 @@ def user_mix(env):
     return ad.get("mix") if isinstance(ad, dict) else None
 
 
-def gate_config(env, log=None) -> dict:
+def gate_config(env, log=None, tree=None) -> dict:
     """The gate section's user layer (design/gate-r1.md ruling 4): the top-level `gate:`
     mapping of the user's profiles.yaml, read alone. A key unset, mistyped or unreadable
     reads as its default (no ntfy, a 5400 s wall); it never raises. `load_ceiling` and
     `max_running` (packet S47) appear only when set well, and the gate holds their defaults,
-    since one follows the core count; a bad one is one line through `log`."""
+    since one follows the core count; a bad one is one line through `log`. With `tree` (ss1 R1),
+    an unset or mistyped `check_links` expands its default from `<tree>/components.tsv`."""
     out = {k: list(v) if isinstance(v, list) else v for k, v in GATE_DEFAULTS.items()}
     try:
         doc = _read(_user_file(env), [])
     except (ResolveError, OSError):
+        if tree is not None:
+            out["check_links"] = component_check_links(tree, log)
         return out
     g = doc.get("gate") if isinstance(doc, dict) else None
     if not isinstance(g, dict):
+        if tree is not None:
+            out["check_links"] = component_check_links(tree, log)
         return out
     for k in ("ntfy_url", "ntfy_topic"):
         v = g.get(k)
@@ -648,7 +726,9 @@ def gate_config(env, log=None) -> dict:
         out["max_running"] = m
     elif "max_running" in g and log:
         log("gate: max_running is no positive whole number; the default stands")
-    _check_keys(g, out, log)
+    user_links = _check_keys(g, out, log)
+    if tree is not None and not user_links:
+        out["check_links"] = component_check_links(tree, log)
     _budget_keys(g, out, log)
     _reclaim_keys(g, out, log)
     return out
@@ -750,14 +830,17 @@ def _check_wall_keys(g: dict, out: dict, log) -> None:
                 f"both defaults stand")
 
 
-def _check_keys(g: dict, out: dict, log) -> None:
+def _check_keys(g: dict, out: dict, log) -> bool:
     """Packet nw5-check-proof R9: `check_drop` and `check_links`, lists of names (brief 2,
     R2: `check_drop`'s may be shell patterns), and `check_age`, positive seconds; a mistyped one reads as its default, one line through
-    `log`."""
+    `log`. Returns whether `check_links` was validly set by the user layer (ss1 R1)."""
+    user_links = False
     for k in ("check_drop", "check_links"):
         v = g.get(k)
         if isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v):
             out[k] = [x.strip() for x in v]
+            if k == "check_links":
+                user_links = True
         elif k in g and log:
             log(f"gate: {k} is no list of names; the default stands")
     a = g.get("check_age")
@@ -765,6 +848,7 @@ def _check_keys(g: dict, out: dict, log) -> None:
         out["check_age"] = a
     elif "check_age" in g and log:
         log("gate: check_age is no positive number of seconds; the default stands")
+    return user_links
 
 
 def _validate(s: dict) -> None:

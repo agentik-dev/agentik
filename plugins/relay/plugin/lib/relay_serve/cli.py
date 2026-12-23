@@ -1,5 +1,6 @@
 """agentik-relay-serve: `serve <checkout> --profile service --foreground`, `ps [--json]`,
-`say <chain> TEXT`, `stop <chain> [--now] [--wait]`, `describe config --json`, `install-cli`.
+`say <chain> TEXT`, `stop <chain> [--now] [--wait]`, `describe config --json`, `doctor [--json]`,
+`install-cli`.
 The Go binary passes the four verbs here unchanged. Standard library only; Python 3.9."""
 
 import errno
@@ -29,7 +30,7 @@ OK, REFUSED = 0, 2
 CODES = {"ended": 10, "crash": 11, "stalled": 12, "input_closed": 13, "spawn": 14}
 USAGE = ("usage: agentik-relay-serve serve <checkout> --profile service --foreground [--chain NAME] "
          "[--prompt TEXT] | ps [--json] | say <chain> TEXT | stop <chain> [--now] [--wait] | "
-         "describe config --json | install-cli [--prefix P] | --version")
+         "describe config --json | doctor [--json] | install-cli [--prefix P] | --version")
 
 
 class Refused(Exception):
@@ -433,6 +434,9 @@ def main(argv=None, env=None, program="claude", effects=None, clock=None, sleep=
                               "error": str(e)}))
             return REFUSED
         return OK
+    if verb == "doctor":
+        from . import doctor
+        return doctor.run(args, env, USAGE)
     if verb == "install-cli":
         import agentik_install
         prefix = args[1] if args[:1] == ["--prefix"] and len(args) == 2 else None

@@ -2,7 +2,7 @@
   "name": "respeak",
   "displayName": "Respeak",
   "description": "Explains agent work in plain language: a translator agent and one skill write it up simply (ELI5), bottom line first (BLUF) or in technical detail.",
-  "version": "0.18.6",
+  "version": "0.19.2",
   "license": "MIT",
   "author": {"name": "Kevin Tegtmeier"},
   "homepage": "https://github.com/agentik-dev/agentik-respeak",

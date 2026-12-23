@@ -66,6 +66,10 @@ DIGEST = re.compile(r"^Digest: sha256-[A-Za-z0-9+/=]+$")
 VARIES = ("at", "ms", "ts", "ended", "resolved_at")
 # The same keys in a file that is not JSON: its lines `key: value`, resolved.yaml's.
 VARIES_LINE = re.compile(r"^(\s*(?:%s):).*$" % "|".join(VARIES), re.M)
+# In a heartbeat alone (a file under a folder named `heartbeats`, or one named `heartbeat.json`),
+# `pid` too: the hook process's id. Any other `pid` is compared.
+HEARTBEAT_VARIES = VARIES + ("pid",)
+HEARTBEAT_VARIES_LINE = re.compile(r"^(\s*(?:%s):).*$" % "|".join(HEARTBEAT_VARIES), re.M)
 
 # The shipped runner (design/04 §2's four lines and the bundle's line, plugin/lib/_vendor/), and the
 # one thing the plugin does not ship: a watch. `dispatch` turns an
@@ -817,13 +821,20 @@ def read_jsonl(path):
     return rows
 
 
-def masked(value, home):
-    """A state value with only what `VARIES` names, and the run's own home, taken out."""
+def masked(value, home, keys=VARIES):
+    """A state value with only what `keys` names, and the run's own home, taken out."""
     if isinstance(value, dict):
-        return {k: "<%s>" % k if k in VARIES else masked(v, home) for k, v in value.items()}
+        return {k: "<%s>" % k if k in keys else masked(v, home, keys) for k, v in value.items()}
     if isinstance(value, list):
-        return [masked(v, home) for v in value]
+        return [masked(v, home, keys) for v in value]
     return value.replace(home, "<HOME>") if isinstance(value, str) else value
+
+
+def heartbeat_file(path, home):
+    """True for a heartbeat: a file under a folder named `heartbeats`, or one named
+    `heartbeat.json`, below the home."""
+    parts = os.path.relpath(path, home).split(os.sep)
+    return parts[-1] == "heartbeat.json" or "heartbeats" in parts[:-1]
 
 
 def state_value(path, home):
@@ -831,20 +842,22 @@ def state_value(path, home):
     that is not JSON or any other file by its text."""
     with open(path, encoding="utf-8", errors="surrogateescape") as fh:
         text = fh.read()
+    keys, by_line = ((HEARTBEAT_VARIES, HEARTBEAT_VARIES_LINE) if heartbeat_file(path, home)
+                     else (VARIES, VARIES_LINE))
     if path.endswith(".jsonl"):
         rows = []
         for line in text.splitlines():
             try:
                 rows.append(json.loads(line))
             except ValueError:
-                rows.append(VARIES_LINE.sub(r"\1 <masked>", line))
-        return masked(rows, home)
+                rows.append(by_line.sub(r"\1 <masked>", line))
+        return masked(rows, home, keys)
     if path.endswith(".json"):
         try:
-            return masked(json.loads(text), home)
+            return masked(json.loads(text), home, keys)
         except ValueError:
             pass
-    return VARIES_LINE.sub(r"\1 <masked>", text).replace(home, "<HOME>")
+    return by_line.sub(r"\1 <masked>", text).replace(home, "<HOME>")
 
 
 ABSENT = object()

@@ -8,7 +8,8 @@ in ROW; no time, path, prompt or tool input (Amendment 1). `exit` is the tool's 
 interpreter teardown is not in it. Lost, and absent rather than wrong: a CLI older than the
 plugin, an argparse refusal before the handler, an interpreter failure, a SIGKILL. A hook cut
 at its wall says so (packet hk1): on SIGTERM its row reads exit 143, and at its own deadline,
-HOOK_DEADLINE, half a second inside the wall, exit 124 and the call passes with no output.
+HOOK_DEADLINE, half a second inside the wall, exit 124: a PreToolUse call is then denied (row
+s2-hook-timeout-fail-closed), and any other event passes with no output.
 `hooks.dispatch` calls `rotate` on every hook: at HOOKS_CAP or more the file becomes
 `hooks.jsonl.1`, replacing the last, so the two hold at most twice the cap plus any line racing
 the rename. `report --hooks` reads both. Nothing that decides reads any of this, and no failure
@@ -27,12 +28,11 @@ import time
 from collections import deque
 from pathlib import Path
 
-from . import config
+from . import config, guardproc, pretool
 from .ledger import _columns
+from .pretool import CUT_DEADLINE, CUT_TERM, HOOK_T0, measured, take_t0  # noqa: F401 - its names
 
 HOOKS = "hooks.jsonl"
-HOOK_T0 = "AGENTIK_SESSION_HOOK_T0"     # the shim's start, in ns: read here and nowhere else
-_T0 = re.compile(r"[0-9]{19}")
 _EVENT = re.compile(r"[A-Za-z]+")
 HOOKS_CAP = 1048576
 # Row hk1-hook-log: what `hooks.dispatch` learns of the call for its row, cleared as each
@@ -41,15 +41,15 @@ HOOKS_CAP = 1048576
 ROW: dict = {}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")     # hooks._SID's shape: the session folders' names
 # Packet hk1 R1: each hook's wall, in seconds, as `plugin/hooks/hooks.json` gives its `timeout`
-# (a test holds the two equal), and the hook's own deadline, half a second inside it.
-HOOK_WALL = {"SessionStart": 10, "PreToolUse": 5, "PostToolUse": 5, "PostToolUseFailure": 5,
-             "PostToolBatch": 5, "UserPromptSubmit": 5, "Stop": 5, "StopFailure": 5,
-             "SessionEnd": 15, "PreCompact": 5, "PostModelSwitch": 5, "InstructionsLoaded": 5,
-             "SubagentStop": 5, "SubagentStart": 5}
-HOOK_MARGIN = 0.5
+# (PreToolUse's is read from it; a test holds the rest equal), and the hook's own deadline, half
+# a second inside it.
+HOOK_WALL = {"SessionStart": 10, "PreToolUse": pretool.declared_wall(), "PostToolUse": 5,
+             "PostToolUseFailure": 5, "PostToolBatch": 5, "UserPromptSubmit": 5, "Stop": 5,
+             "StopFailure": 5, "SessionEnd": 15, "PreCompact": 5, "PostModelSwitch": 5,
+             "InstructionsLoaded": 5, "SubagentStop": 5, "SubagentStart": 5}
+HOOK_MARGIN = pretool.MARGIN
 HOOK_DEADLINE = {e: w - HOOK_MARGIN for e, w in HOOK_WALL.items()}
-CUT_DEADLINE = 124          # the hook's own deadline fired: the row's exit; the hook exits 0
-CUT_TERM = 143              # SIGTERM: the row's exit and the hook's
+PRE_TOOL = pretool.EVENTS
 PROJECT_FILES = ("CLAUDE.md", os.path.join(".claude", "CLAUDE.md"), "CLAUDE.local.md")
 MD_HOPS = 5                 # an import chain's depth, as Claude Code documents it
 MD_MAX_FILES = 64           # a floor past this: the walk stops counting
@@ -72,15 +72,6 @@ def rotate(state) -> None:
         pass
 
 
-def take_t0(env) -> str | None:
-    """The shim's start, out of the environment, so that nothing a hook spawns inherits it and
-    no nested `hook` call writes a row from it. Never raises."""
-    try:
-        return env.pop(HOOK_T0, None)
-    except Exception:       # noqa: BLE001 - a measure never fails a hook
-        return None
-
-
 def exit_status(code) -> int:
     """What Python exits with for `SystemExit(code)`: None is 0, an int is itself, the rest 1
     (and their text on stderr, which is Python's to print)."""
@@ -95,7 +86,9 @@ def _id(v):
 
 def note_call(event, payload) -> None:
     """Row hk1-hook-log: the call's ids, and a PreCompact's trigger with `blocked` false until
-    its block is printed. ROW starts empty; never raises."""
+    its block is printed; a PreToolUse's go to the process that holds its
+    deadline, with its `tool` for a denial alone, never in the row. ROW starts empty; never
+    raises."""
     try:
         ROW.clear()
         ROW["sid"] = _id(payload.get("session_id"))
@@ -104,6 +97,9 @@ def note_call(event, payload) -> None:
         if event == "PreCompact":
             ROW["trigger"] = _id(payload.get("trigger"))
             ROW["blocked"] = False
+        if event in PRE_TOOL:
+            tool = payload.get("tool_name")
+            guardproc.tell({**ROW, "tool": tool[:200] if isinstance(tool, str) else None})
     except Exception:       # noqa: BLE001 - a measure never fails a hook
         pass
 
@@ -134,6 +130,13 @@ def deadline(event) -> float:
     return HOOK_DEADLINE.get(event, HOOK_DEADLINE["PreToolUse"])
 
 
+def remaining(event, t0) -> float:
+    """Seconds from now to the hook's own deadline, above zero. A PreToolUse's runs from the
+    shim's start (`pretool.left`); every other's runs from now."""
+    limit = deadline(event)
+    return pretool.left(limit, t0) if event in PRE_TOOL else max(limit, 0.001)
+
+
 def record_hook(t0, event, code, env, flush=True) -> None:
     """The hook's row, the last thing on its path. Nothing here moves the exit, stdout or stderr,
     or raises; any failure writes nothing and says nothing. No row for a start that is not 19
@@ -144,7 +147,7 @@ def record_hook(t0, event, code, env, flush=True) -> None:
     a link to a file, a FIFO, a directory or an absent state folder write nothing, make nothing.
     A cut hook (hk1) passes `flush=False`: what it had buffered is never printed."""
     try:
-        if not (isinstance(t0, str) and _T0.fullmatch(t0)
+        if not (measured(t0)
                 and isinstance(event, str) and _EVENT.fullmatch(event)
                 and type(code) is int and 0 <= code <= 255):
             return

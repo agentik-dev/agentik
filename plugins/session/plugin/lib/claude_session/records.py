@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-from . import gitinfo
+from . import gitinfo, guardproc
 
 KEY = "agentik.records"
 BOUND = gitinfo._TIMEOUT                  # session's git bound, 5 s
@@ -83,7 +83,8 @@ _CUTS = {getattr(signal, n) for n in ("SIGALRM", "SIGTERM") if hasattr(signal, n
 
 def _start(argv):
     """The child, entered in _LIVE with the cut's signals held, so a cut never meets a child it
-    does not know; OSError as Popen raises it."""
+    does not know; OSError as Popen raises it. In a guard's process (guardproc) it starts in the
+    guard's group, which the hook ends whole, instead of a session of its own."""
     try:
         held = signal.pthread_sigmask(signal.SIG_BLOCK, _CUTS)
     except Exception:                                   # noqa: BLE001 - no mask: as it is
@@ -91,7 +92,7 @@ def _start(argv):
     try:
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                                 errors="replace", start_new_session=True)
+                                 errors="replace", start_new_session=not guardproc.held())
         _LIVE.add(child.pid)
         return child
     finally:
@@ -115,7 +116,10 @@ def _read(folder: str):
         out, err = child.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(child.pid, signal.SIGKILL)
+            if guardproc.held():
+                child.kill()        # what it started ends with the hook's group
+            else:
+                os.killpg(child.pid, signal.SIGKILL)
         except OSError:
             pass
         child.communicate()

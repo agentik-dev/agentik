@@ -364,6 +364,14 @@ class Doctor(Hermetic):
         self.assertTrue(all(line.startswith(("  ✓ ", "  · ")) for line in mark_lines), mark_lines)
         self.assertIn("· ledger", text.getvalue())
 
+    def test_marketplace_remedy_names_root_marketplace(self):
+        want = "claude plugin marketplace add agentik-dev/agentik"
+        self.assertEqual(doctor.MARKETPLACE_HINT, want)
+        status, detail = self.checks()[0]["marketplace"]
+        self.assertEqual(status, "warn")
+        self.assertIn(want, detail)
+        self.assertEqual(doctor.remedy("marketplace", status, detail), want)
+
     def test_a_fail_exits_1(self):
         # d25 + ux15: a failed check exits 1
         with mock.patch.dict(os.environ, self.env, clear=True), \

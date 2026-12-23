@@ -1,5 +1,7 @@
 """Antigravity `ConversationService` client, session spawn, charter respawn, and unified status."""
 
+import contextlib
+import datetime
 import http.client
 import json
 import os
@@ -12,14 +14,18 @@ import time
 import urllib.error
 import urllib.request
 
+from . import drivers
 from .band import (
+    handover_unattached_minutes,
     is_interactive_wrapper,
+    modify_meter,
     patch_meter,
     read_meter,
     session_dir,
     state_dir,
     valid_conversation_id,
 )
+from .term_io import refuse, term_from_args
 from .yaml_lite import find_git_top, is_ignored_workspace_path
 
 __all__ = [
@@ -29,6 +35,7 @@ __all__ = [
     "build_handover_prompt",
     "build_respawn_prompt",
     "call_conversation_service",
+    "cmd_handover",
     "cmd_respawn",
     "cmd_spawn",
     "cmd_status",
@@ -79,6 +86,38 @@ _CHARTER_MODE_RE = re.compile(
     r"^\s*(?:[-*]\s*)?\**\s*mode\s*\**\s*:\s*\**\s*`?(interactive|unattended)\b",
     re.I | re.M,
 )
+
+
+def _utc_iso(ts=None):
+    ep = time.time() if ts is None else float(ts)
+    return datetime.datetime.fromtimestamp(ep, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _has_live_interactive_supervisor(env=None):
+    """True when `AGENTIK_INTERACTIVE_WRAPPER == "1"` and `AGENTIK_SUPERVISOR_PID` is alive."""
+    env = os.environ if env is None else env
+    if str(env.get("AGENTIK_INTERACTIVE_WRAPPER") or "") != "1":
+        return False
+    raw_pid = env.get("AGENTIK_SUPERVISOR_PID")
+    if type(raw_pid) is int:
+        pid = raw_pid
+    elif isinstance(raw_pid, str):
+        s = raw_pid.strip()
+        if not s or not (s.isascii() and s.isdigit()):
+            return False
+        s_nz = s.lstrip("0")
+        if not s_nz or len(s_nz) > 10:
+            return False
+        pid = int(s_nz)
+    else:
+        return False
+    if not (1 < pid < 2 ** 31):
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError, OSError, OverflowError):
+        return False
+    return True
 
 
 def _exc_text(exc):
@@ -151,7 +190,8 @@ def build_respawn_prompt(charter_path, state_path=None):
 
 def build_handover_prompt(mode, charter_path=None, handover_path=None, state_path=None,
                           predecessor_cid=None):
-    """Successor prompt: orient-and-park (`interactive`) or autonomous `Next act` (`unattended`)."""
+    """Successor prompt: summarize, then execute `Next act` unless an owner's decision blocks it
+    (`interactive`), or the autonomous `Next act` (`unattended`)."""
     source = os.path.abspath(charter_path or handover_path or ".")
     pred = str(predecessor_cid or "")
     if mode == "interactive":
@@ -161,8 +201,10 @@ def build_handover_prompt(mode, charter_path=None, handover_path=None, state_pat
         return (
             "Read the predecessor handover at `%s`%s and workspace `AGENTS.md`, run "
             "`agentik harness band`, reply with a concise 3-line readiness summary "
-            "(`Loaded from %s`, current branch/status, next queued step), and stop immediately "
-            "waiting for the owner's instruction. Make zero file edits and start zero helpers."
+            "(`Loaded from %s`, current branch/status, the handover's `Next act`), then execute "
+            "that `Next act` at once without waiting for confirmation. Pause only where the "
+            "handover's `Next act` or `Waits on the owner` names an owner's decision that blocks "
+            "the act, and then say which decision."
             % (source, extra, pred[:8] or "predecessor")
         )
     if charter_path:
@@ -223,7 +265,8 @@ def resolve_respawn_mode(explicit=None, charter_path=None, env=None, meter=None)
     """Resolve `(mode, source)`: flag > `$AGENTIK_SESSION_MODE` > meter > charter > default.
 
     A charter without a declared `Mode:` keeps the pre-0.2.3 autonomous behavior
-    (`unattended`); out-of-tree handovers default to `interactive` (orient-and-park).
+    (`unattended`); out-of-tree handovers default to `interactive` (summarize, then execute
+    `Next act`, pausing only on an owner's decision).
     """
     env = os.environ if env is None else env
     if explicit in RESPAWN_MODES:
@@ -512,7 +555,8 @@ def _unrecorded_successor(cid, env):
 def _fallback_command(repo, mode, source_path, prompt=None):
     """The line that starts a successor by hand when the conversation service is out.
 
-    Interactive: the orient-and-park prompt, so a fresh tab never starts unasked work.
+    Interactive: the interactive successor prompt, which summarizes, then executes the
+    handover's `Next act`, pausing only where an owner's decision blocks it.
     Unattended: `Read <path> and continue`.
     """
     if mode == "interactive" and prompt:
@@ -524,6 +568,17 @@ def _fallback_command(repo, mode, source_path, prompt=None):
 
 def _emit_json(out, doc):
     out.write(json.dumps(doc, indent=2) + "\n")
+
+
+def _auggie_respawn(env):
+    # Even a stale binding must go through the supervisor's publication checks.
+    if env.get("AGENTIK_AUGGIE_LAUNCH"):
+        return True
+    driver = str(env.get("AGENTIK_DRIVER") or "").strip().lower()
+    host = driver or str(env.get("AGENTIK_HOST") or "").strip().lower()
+    if host in ("", "auto"):
+        host = drivers._inferred_driver(env)
+    return host == "auggie"
 
 
 def cmd_respawn(args, out, err):
@@ -543,6 +598,10 @@ def cmd_respawn(args, out, err):
     if (done_flag and src_count > 1) or (not done_flag and src_count != 1):
         err.write("respawn: pass exactly one of --charter FILE, --ephemeral, or --handover FILE\n")
         return 2
+
+    if _auggie_respawn(env):
+        from .auggie_session import record
+        return record(args, env, out, err)
 
     cid = getattr(args, "conversation_id", None) or env.get("ANTIGRAVITY_CONVERSATION_ID") or None
     if cid and not valid_conversation_id(cid):
@@ -597,13 +656,15 @@ def cmd_respawn(args, out, err):
         prior_succ = _unrecorded_successor(cid, env)
         if prior_succ:
             succ_meter = read_meter(prior_succ, env=env) or {}
+            rec_ep = round(time.time(), 3)
             patch_meter(cid, {
                 "handover_state": "completed",
                 "successor_cid": prior_succ,
                 "successor_attached_at": None,
+                "created_at": succ_meter.get("created_at") or _utc_iso(rec_ep),
                 "handover_path": succ_meter.get("handover_path"),
                 "handover_mode": succ_meter.get("session_mode"),
-                "handed_over_at": round(time.time(), 3),
+                "handed_over_at": rec_ep,
                 "fallback_command": None,
                 "handover_error": None,
             }, env=env)
@@ -689,7 +750,9 @@ def cmd_respawn(args, out, err):
         if getattr(args, "archive", False):
             pred_update["annotations"]["archived"] = True
 
-    create_prompt = None if mode == "interactive" else prompt_text
+    live_sup = _has_live_interactive_supervisor(env)
+    defer_prompt = (mode == "interactive") or live_sup
+    create_prompt = None if defer_prompt else prompt_text
     res, failure = create_spawned_conversation(
         prompt_text=create_prompt,
         title=title,
@@ -710,7 +773,7 @@ def cmd_respawn(args, out, err):
         "repo": repo,
         "warnings": warnings,
     }
-    if mode == "interactive":
+    if defer_prompt:
         plan["initial_prompt"] = prompt_text
 
     if args.dry_run:
@@ -755,7 +818,9 @@ def cmd_respawn(args, out, err):
 
     # Order (fix 2): the successor's meter and initial-prompt.txt, then the predecessor's
     # meter, then the tag call. An interrupt before the tag leaves a successor that a retry
-    # finds (`_unrecorded_successor`) and opens with its orient-and-park prompt.
+    # finds (`_unrecorded_successor`) and opens with its prompt, which executes `Next act`.
+    now = round(time.time(), 3)
+    created_iso = _utc_iso(now)
     seeded_ws = "" if is_ignored_workspace_path(repo, env) else repo
     new_meter_fields = {
         "predecessor_cid": cid,
@@ -765,22 +830,23 @@ def cmd_respawn(args, out, err):
         "handover_state": "none",
         "session_mode": mode,
         "tags": ["agentik", "respawn"],
+        "created_at": created_iso,
     }
-    if mode == "interactive":
+    if defer_prompt:
         new_meter_fields["initial_prompt"] = prompt_text
     patch_meter(new_cid, new_meter_fields, env=env)
-    if mode == "interactive":
+    if defer_prompt:
         ip_path = os.path.join(session_dir(new_cid, env), "initial-prompt.txt")
         fd = os.open(ip_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(prompt_text)
         os.chmod(ip_path, 0o600)
-    now = round(time.time(), 3)
     if cid:
         patch_meter(cid, {
             "handover_state": "completed",
             "successor_cid": new_cid,
             "successor_attached_at": None,
+            "created_at": created_iso,
             "handover_path": source_path,
             "handover_mode": mode,
             "handed_over_at": now,
@@ -792,12 +858,13 @@ def cmd_respawn(args, out, err):
         if upd_err:
             warnings.append("could not tag %s handed-over: %s" % (cid, upd_err))
 
-    # The paste line's -i is the very orient-and-park prompt the successor's meter holds.
-    attach_prompt = prompt_text if mode == "interactive" else None
+    # The paste line's -i is the very prompt the successor's meter holds when deferred.
+    attach_prompt = prompt_text if defer_prompt else None
     attach = _attach_command(repo, new_cid, initial_prompt=attach_prompt)
     if args.json:
         doc = dict(plan)
         doc.update({"ok": True, "successor_cid": new_cid, "handover_state": "completed",
+                    "created_at": created_iso,
                     "attach_command": attach, "conversation": conversation})
         _emit_json(out, doc)
         return 0
@@ -814,16 +881,100 @@ def cmd_respawn(args, out, err):
     return 0
 
 
+_HANDOVER_CLEAR_KEYS = (
+    "successor_cid",
+    "successor_attached_at",
+    "created_at",
+    "handover_created_at",
+    "handed_over_at",
+    "handover_requested_at",
+    "handover_path",
+    "handover_mode",
+    "handover_kind",
+    "fallback_command",
+    "handover_error",
+    "stale_wakeup_steps",
+)
+
+
+def cmd_handover(args, out, err):
+    """Explicit Draft 155 CLI verb to clear an abandoned handover pointer (`handover clear <cid>`)."""
+    env = getattr(args, "_env", None)
+    env_map = os.environ if env is None else env
+    t = term_from_args(args, out=out, err=err, env=env_map)
+    as_json = bool(getattr(args, "json", False))
+    if getattr(args, "plain", False) and as_json:
+        return refuse(t, "handover", "--json and --plain name two surfaces: give one")
+
+    cid = str(getattr(args, "conversation_id", None) or "").strip()
+    if not valid_conversation_id(cid) or cid == "local":
+        msg = "conversation id %r is not a safe conversation id" % cid
+        if as_json:
+            t.json({"schema": "agentik.harness.handover/1", "ok": False, "error": msg})
+            return 2
+        return refuse(t, "handover", msg, fix="agentik harness handover clear <conversation_id>")
+
+    had_pointer = [False]
+    prev_succ = [None]
+
+    def _clear(doc):
+        if str(doc.get("handover_state") or "none") != "none" or doc.get("successor_cid"):
+            had_pointer[0] = True
+        prev_succ[0] = doc.get("successor_cid")
+        doc["handover_state"] = "none"
+        for k in _HANDOVER_CLEAR_KEYS:
+            doc.pop(k, None)
+        return doc
+
+    updated = modify_meter(cid, _clear, env=env_map, create=False)
+    sdir = session_dir(cid, env_map)
+    latch_path = os.path.join(sdir, "handover.latch")
+    if os.path.lexists(latch_path):
+        with contextlib.suppress(OSError):
+            os.unlink(latch_path)
+        had_pointer[0] = True
+
+    res = {
+        "schema": "agentik.harness.handover/1",
+        "ok": True,
+        "action": "clear",
+        "conversation_id": cid,
+        "cleared": bool(had_pointer[0] and (updated is not None or not os.path.exists(latch_path))),
+        "previous_successor_cid": prev_succ[0],
+        "handover_state": "none",
+    }
+    if as_json:
+        t.json(res)
+        return 0
+    if res["cleared"]:
+        t.out.write("handover: cleared pointer for %s" % cid)
+    else:
+        t.out.write("handover: no active pointer recorded for %s" % cid)
+    return 0
+
+
 def cmd_status(args, out, err):
     _ = err
-    agy_meters = _local_agy_sessions()
-    live_convs, conv_err = list_conversations(page_size=20)
-    observer = _claude_observer_status()
+    env = getattr(args, "_env", None)
+    agy_meters = _local_agy_sessions(env)
+    unattached = []
+    for m in agy_meters:
+        mins = handover_unattached_minutes(m, env=env)
+        if mins is not None:
+            unattached.append({
+                "conversation_id": m.get("conversation_id"),
+                "successor_cid": m.get("successor_cid"),
+                "created_at": m.get("created_at"),
+                "unattached_minutes": mins,
+            })
+    live_convs, conv_err = list_conversations(page_size=20, env=env)
+    observer = _claude_observer_status(env=env)
     doc = {
         "schema": "agentik.harness.status/1",
         "ok": True,
         "antigravity": {
             "metered_sessions": agy_meters,
+            "unattached_handovers": unattached,
             "live_conversations": (live_convs or {}).get("conversations", []) if live_convs else [],
             "live_note": conv_err,
         },
@@ -844,6 +995,11 @@ def cmd_status(args, out, err):
                 m.get("mark", "OK"),
                 m.get("workspace", ""),
             )
+        )
+    for u in unattached:
+        out.write(
+            "  notice: %s handed over to %s (unattached %dm > 15m; clear via: agentik harness handover clear %s)\n"
+            % (u["conversation_id"], u["successor_cid"], u["unattached_minutes"], u["conversation_id"])
         )
     if live_convs and live_convs.get("conversations"):
         out.write("antigravity live conversations: %d\n" % len(live_convs["conversations"]))

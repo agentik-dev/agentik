@@ -1,0 +1,290 @@
+"""Synthetic measurements through the same commands the three hosts use."""
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+from unittest import mock
+
+from agentik_harness.agy_assets import auggie_rules_markdown
+from agentik_harness.auggie_session import AuggieAdapter
+from agentik_harness.hooks import handle_auggie_hook_event
+from agentik_harness.session_loop import SessionSupervisor
+from agentik_harness.yaml_lite import load_merged_preferences
+from tests.test_harness import HarnessBase
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class MeterTest(HarnessBase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        self.sid = "work.1"
+        self.payload = dict(session_id=self.sid, cwd=self.repo)
+        self.folder = Path(self.home) / ".augment/sessions-v2" / self.repo.replace("/", "-")
+        self.folder.mkdir(parents=True)
+        self.log = self.folder / (self.sid + ".jsonl")
+        self.cache = Path(self.state) / "agentik-harness/statusline/auggie-work.1.json"
+
+    def command(self, payload, *args):
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            rc, out, err = self.run_cli(*args)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(out.splitlines()), 1)
+        return out.rstrip()
+
+    def auggie(self, event="UserPromptSubmit", **fields):
+        return json.loads(self.command(dict(self.payload, **fields), "hook", "--host", "auggie", event))
+
+    def check_line(self, line, tokens, ceiling, pct):
+        self.assertEqual(len(line.splitlines()), 1)
+        self.assertEqual(line.count("[meter:"), 1, line)
+        self.assertIn("[meter: %d / %d (%d%%)]" % (tokens, ceiling, pct), line)
+
+    def test_direct_log_latest_valid_and_payload_priority(self):
+        self.log.write_text('{"usage":{"total_tokens":130000}}\n'
+                            '{"usage":{"input_tokens":2400,"output_tokens":400}}\n'
+                            '{"usage":{"total_tokens":-1}}\nbroken\n')
+        reply = self.auggie()
+        self.check_line(reply["systemMessage"], 2800, 140000, 2)
+        self.assertNotIn("hookSpecificOutput", reply)
+        self.log.write_text('{"usage":{"total_tokens":130000}}\n')
+        for current in ({"usage": {"total_tokens": 0}},
+                        {"context_window": {"current_usage": {"input_tokens": 0}}}):
+            reply = self.auggie(**current)
+            self.check_line(reply["systemMessage"], 0, 140000, 0)
+            self.assertNotIn("hookSpecificOutput", reply)
+        self.log.write_text('{"usage":{"total_tokens":0}}\n')
+        self.check_line(self.auggie()["systemMessage"], 0, 140000, 0)
+
+    def test_percent_is_not_a_count_and_legacy_display_is_not_a_model_id(self):
+        self.write(str(self.cache), json.dumps(dict(self.payload, workspace=self.repo,
+                   model="Claude Sonnet [1m]", estimated_tokens=139999, mark="RESPAWN")))
+        self.log.write_text('{"usage":{"total_tokens":1400}}')
+        reply = self.auggie(context_window={"used_percentage": 99, "context_window_size": 200000})
+        self.check_line(reply["systemMessage"], 1400, 140000, 1)
+        self.assertNotIn("hookSpecificOutput", reply)
+
+    def test_log_errors_no_stale_meter_or_estimate(self):
+        other = self.folder / "other.jsonl"
+        other.write_text('{"usage":{"total_tokens":130000}}\n' + " " * 600000)
+        for data, reason in ((None, "missing"), ("", "empty"), ("broken\n", "invalid")):
+            if data is not None:
+                self.log.write_text(data)
+            self.auggie(usage={"total_tokens": 130000})
+            reply = self.auggie(transcript_path=str(other))
+            line = reply["systemMessage"]
+            self.assertIn(reason, line)
+            self.assertNotIn("[meter:", line)
+            self.assertNotIn("k/", line)
+            self.assertNotIn("hookSpecificOutput", reply)
+            self.assertIsNone(json.loads(self.cache.read_text())["estimated_tokens"])
+
+    def test_invalid_counts_and_tail_boundary(self):
+        for bad in (False, True, None, "130000", -1, 130000.5, float("inf"), 10**350):
+            with self.subTest(bad=bad):
+                self.log.write_text(json.dumps({"usage": {"total_tokens": bad}}))
+                reply = self.auggie(usage={"input_tokens": bad, "output_tokens": 130000})
+                self.assertNotIn("[meter:", reply["systemMessage"])
+                self.assertNotIn("hookSpecificOutput", reply)
+        record = '{"usage":{"total_tokens":130000}}\n'.ljust(262144)
+        self.log.write_text("junk" + record)
+        self.assertNotIn("[meter:", self.auggie()["systemMessage"])
+        self.log.write_text("junk\n" + record)
+        self.check_line(self.auggie()["systemMessage"], 130000, 140000, 93)
+
+    def test_session_path_is_exact(self):
+        other = self.folder / "other.jsonl"
+        other.write_text('{"usage":{"total_tokens":130000}}\n')
+        self.log.symlink_to(other)
+        self.assertNotIn("[meter:", self.auggie()["systemMessage"])
+        self.log.unlink()
+        with mock.patch.dict(os.environ, AUGMENT_SESSION_ID="other"):
+            self.check_line(self.auggie(session_id=None)["systemMessage"], 130000, 140000, 93)
+            self.assertNotIn("[meter:", self.auggie()["systemMessage"])
+        os.mkfifo(self.log)
+        self.assertNotIn("[meter:", self.auggie()["systemMessage"])
+        for sid in ("../other", ".other", None, 123):
+            self.assertNotIn("[meter:", self.auggie(session_id=sid)["systemMessage"])
+
+    def launch(self):
+        adapter = AuggieAdapter([])
+        supervisor = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.prepare(supervisor)
+        os.environ.update(supervisor.child_env())
+        return adapter
+
+    def test_shared_id_helpers_are_isolated_in_both_directions(self):
+        for supervised in (False, True):
+            for child, role in (({"agent_id": "helper"}, "driver"),
+                                ({"parent_session_id": "work.1"}, "driver"),
+                                ({}, "worker"), ({}, "service")):
+                with self.subTest(supervised=supervised, child=child, role=role), mock.patch.dict(os.environ):
+                    if supervised:
+                        self.launch()
+                    self.auggie("SessionStart", model="opus[1m]")
+                    original = self.cache.read_bytes()
+                    with mock.patch.dict(os.environ, AGENTIK_ROLE=role):
+                        reply = self.auggie("Stop", usage={"total_tokens": 170000}, **child)
+                        helper_line = reply["systemMessage"]
+                        self.assertNotIn("hookSpecificOutput", reply)
+                        self.auggie(model="sonnet", **child)
+                    after_helper = self.cache.read_bytes()
+                    reply = self.auggie("Stop", usage={"total_tokens": 170000})
+                    self.check_line(reply["systemMessage"], 170000, 400000, 43)
+                    self.assertNotIn("hookSpecificOutput", reply)
+                    self.assertEqual(after_helper, original)
+                    self.check_line(helper_line, 170000, 140000, 121)
+
+    def test_session_switch_survives_real_status_cache_failure(self):
+        self.launch()
+        self.auggie("SessionStart", model="sonnet")
+        self.assertEqual(json.loads(self.cache.read_text())["model_id"], "sonnet")
+        # A directory at the staging path causes the real cache open to fail.
+        Path(str(self.cache) + ".tmp.%d" % os.getpid()).mkdir()
+        usage = {"total_tokens": 170000}
+        self.check_line(self.auggie(model="opus[1m]", usage=usage)["systemMessage"],
+                        170000, 400000, 43)
+        self.assertEqual(json.loads(self.cache.read_text())["model_id"], "sonnet")
+        reply = self.auggie("Stop", usage=usage)
+        self.assertNotIn("hookSpecificOutput", reply)
+        self.check_line(reply["systemMessage"], 170000, 400000, 43)
+
+    def test_launch_model_requires_matching_workspace_generation_and_session(self):
+        adapter = self.launch()
+        self.auggie("SessionStart", model="sonnet")
+        for fields, env in (({"session_id": "other"}, {}), ({"cwd": self.tmp}, {}),
+                            ({}, {"AGENTIK_LAUNCH_ID": "other"})):
+            with self.subTest(fields=fields, env=env), mock.patch.dict(os.environ, env):
+                self.auggie(model="opus[1m]", **fields)
+        reply = self.auggie("Stop", usage={"total_tokens": 170000})
+        self.check_line(reply["systemMessage"], 170000, 180000, 94)
+        self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
+        self.assertEqual(adapter.successor(os.environ)[2]["model_id"], "sonnet")
+        self.launch()
+        fresh = self.auggie("SessionStart", usage={"total_tokens": 14000})
+        self.check_line(fresh["systemMessage"], 14000, 140000, 10)
+
+    def test_cache_failure_never_drives_supervised_stop(self):
+        adapter = AuggieAdapter([])
+        sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.prepare(sup)
+        env = sup.child_env()
+        self.auggie(usage={"total_tokens": 130000})
+        replace = os.replace
+
+        def fail_cache(src, dst):
+            if Path(dst) == self.cache:
+                raise OSError("cache unavailable")
+            return replace(src, dst)
+
+        with mock.patch("os.replace", fail_cache):
+            for fields in ({}, {"usage": {"total_tokens": 0}}):
+                reply = handle_auggie_hook_event("Stop", dict(self.payload, **fields), env)
+                self.assertNotIn("hookSpecificOutput", reply)
+                self.assertNotIn("RESPAWN", reply["systemMessage"])
+            self.cache.write_text('{"mark":"OK"}')
+            self.log.write_text('{"usage":{"total_tokens":126000}}\n')
+            reply = handle_auggie_hook_event("Stop", self.payload, env)
+            self.check_line(reply["systemMessage"], 126000, 140000, 90)
+            self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
+            again = handle_auggie_hook_event("Stop", self.payload, env)
+            self.assertNotIn("hookSpecificOutput", again)
+            self.check_line(again["systemMessage"], 126000, 140000, 90)
+
+    def test_profile_projection_and_session_model_switch(self):
+        generator = runpy.run_path(str(ROOT / "scripts/project-auggie-windows"))
+        self.assertEqual(generator["render"](), generator["OUTPUT"].read_text())
+        usage = {"total_tokens": 90000}
+        for model, ceiling, pct in (
+            ("Claude Sonnet 4.5", 180000, 50), ("CLAUDE-OPUS-5-5[1M] ", 400000, 23),
+            ("haiku-1m", 180000, 50), ("fable", 400000, 23), ("mythos", 400000, 23),
+            ("notopus[1m]", 140000, 64),
+            ({"id": "opus[1m]", "display_name": "Claude Opus"}, 400000, 23),
+            (None, 400000, 23), ("opus", 180000, 50), (None, 180000, 50),
+            ({"id": "other", "display_name": "Claude Opus [1m]"}, 140000, 64),
+        ):
+            fields = {"model": model} if model else {}
+            self.check_line(self.auggie(usage=usage, **fields)["systemMessage"], 90000, ceiling, pct)
+        self.auggie(modelName="sonnet[1m]")
+        self.check_line(self.auggie(session_id="auggie-" + self.sid, usage=usage)["systemMessage"],
+                        90000, 140000, 64)
+        self.check_line(self.auggie(usage=usage)["systemMessage"], 90000, 400000, 23)
+
+    def test_config_provenance_and_rules(self):
+        key = "context.auggie_ceiling_tokens"
+        user = Path(self.config) / "agentik/preferences.yaml"
+        repo = Path(self.repo) / ".agentik/config.yaml"
+        local = repo.with_name("config.local.yaml")
+        self.write(str(local), "context:\n  checkpoint_pct: 0.4\n  respawn_pct: 0.6\n")
+        self.write(str(user.with_name("config.yaml")), "context:\n  ceiling_tokens: 300000\n")
+        for source, path, value in (("default", None, "auto"), ("user", user, 140000),
+                                    ("repo", repo, 200000), ("local", local, 100000)):
+            if path:
+                self.write(str(path), "context:\n  auggie_ceiling_tokens: %d\n" % value)
+            code, out, err = self.run_cli("config", "harness")
+            self.assertEqual(code, 0, err)
+            row = next(line for line in out.splitlines() if key in line)
+            self.assertIn(str(value), row)
+            self.assertIn(source, row)
+            code, out, err = self.run_cli("config", "harness", "--json")
+            self.assertEqual(code, 0, err)
+            setting = next(s for s in json.loads(out)["settings"] if s["key"] == key)
+            self.assertEqual(setting["source"]["layer"], source)
+            if path:
+                self.assertEqual(Path(setting["source"]["path"]).resolve(), path.resolve())
+            else:
+                self.assertIsNone(setting["source"]["path"])
+            rules = auggie_rules_markdown(load_merged_preferences(cwd=self.repo)[0])
+            self.assertIn(format(value, ",") if path else "model", rules)
+            if source == "user":
+                reply = self.auggie(model="fable", usage={"total_tokens": 84000})
+                self.check_line(reply["systemMessage"], 84000, 140000, 60)
+                self.assertIn("RESPAWN", reply["hookSpecificOutput"]["additionalContext"])
+
+    def test_invalid_override(self):
+        for bad in ("0", "-1", "true", "1.2", '"123"', "null"):
+            self.write(os.path.join(self.repo, ".agentik/config.yaml"),
+                       "context:\n  auggie_ceiling_tokens: %s\n" % bad)
+            reply = self.auggie(model="sonnet", usage={"total_tokens": 90000})
+            self.check_line(reply["systemMessage"], 90000, 180000, 50)
+
+    def test_status_commands_near_checkpoint(self):
+        for host, ceiling in (("claude", 180000), ("agy", 350000), ("auggie", 180000)):
+            for delta in (-1, 0):
+                used = ceiling * 8 // 10 + delta
+                payload = dict(self.payload, model="opus", terminal_width=90, context_window={
+                    "context_window_size": 200000, "current_usage": {"input_tokens": used}})
+                line = self.command(payload, "statusline", "--host", host)
+                self.check_line(line, used, ceiling, 80)
+                self.assertIn("80% " + ("CHECKPOINT" if delta == 0 else "OK"), line)
+
+    def test_agy_turn_uses_exact_fraction_for_mark_and_half_up_for_display(self):
+        log = Path(self.repo) / "transcript.jsonl"
+        payload = dict(conversationId=self.sid, cwd=self.repo, transcriptPath=str(log))
+        for used, pct, mark in ((148750, 43, ""), (279999, 80, ""), (280000, 80, "CHECKPOINT"),
+                                (314999, 90, "CHECKPOINT"), (315000, 90, "RESPAWN")):
+            with self.subTest(used=used):
+                log.write_text(json.dumps(dict(type="PLANNER_RESPONSE", input_tokens=used)))
+                reply = json.loads(self.command(payload, "hook", "--host", "agy", "PreInvocation"))
+                step = reply["injectSteps"][0]["systemMessage"]
+                banner = step["metadata"]["user_markdown"]
+                self.check_line(banner, used, 350000, pct)
+                self.assertIn("(%d%%%s)" % (pct, " [%s]" % mark if mark else ""),
+                              banner.split("[meter:")[0])
+                if used in (280000, 315000):
+                    self.assertIn(mark, step["systemMessage"])
+                else:
+                    self.assertEqual(step["systemMessage"], "")
+
+    def test_agy_turn_banner_is_user_only(self):
+        log = Path(self.repo) / "transcript.jsonl"
+        log.write_text('{"type":"PLANNER_RESPONSE","input_tokens":175000}\n')
+        payload = dict(conversationId=self.sid, cwd=self.repo, transcriptPath=str(log))
+        reply = json.loads(self.command(payload, "hook", "--host", "agy", "PreInvocation"))
+        step = reply["injectSteps"][0]["systemMessage"]
+        self.check_line(step["metadata"]["user_markdown"], 175000, 350000, 50)
+        self.assertEqual(step["systemMessage"], "")

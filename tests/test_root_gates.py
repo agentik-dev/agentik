@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_import import ENV, PY, git
 
@@ -453,6 +454,49 @@ class NarrowExceptionTest(GatesBase):
     def test_a_graft_file_with_main_exits_2_naming_it(self):
         self.graft(self.repo, git(self.repo, "rev-parse", "HEAD"))
         self.assert_exit_2(self.repo, "graft")
+
+    def check_with(self, where, **extra):
+        return subprocess.run([PY, str(GATES), "--check"], cwd=str(where), env=dict(ENV, **extra),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_a_null_graft_file_gives_the_answer_of_a_run_without_it(self):
+        """GIT_GRAFT_FILE=/dev/null holds no graft, and git given it reads no info/grafts: the
+        red answer and the green one are those of a run without it, an info/grafts on disk or
+        not."""
+        for branch, code in (("side", 1), ("main", 0)):
+            git(self.repo, "checkout", "-q", branch)
+            plain = self.check_with(self.repo)
+            self.assertEqual(plain.returncode, code, plain.stdout + plain.stderr)
+            for on_disk in (False, True):
+                with self.subTest(branch=branch, info_grafts=on_disk):
+                    if on_disk:
+                        self.graft(self.repo, git(self.repo, "rev-parse", "HEAD"))
+                        self.assert_exit_2(self.repo, "graft")
+                    out = self.check_with(self.repo, GIT_GRAFT_FILE=os.devnull)
+                    self.assertEqual((out.returncode, out.stdout), (code, plain.stdout),
+                                     out.stderr)
+            (self.repo / ".git" / "info" / "grafts").unlink()
+
+    def test_a_graft_variable_naming_a_real_file_exits_2(self):
+        """Any other file is a graft file still, an empty one too."""
+        for name, text in (("empty", ""),
+                           ("full", git(self.repo, "rev-parse", "HEAD") + "\n")):
+            with self.subTest(name):
+                grafts = self.base / name
+                grafts.write_text(text)
+                out = self.check_with(self.repo, GIT_GRAFT_FILE=str(grafts))
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn("graft file, %s" % grafts, out.stderr)
+
+    def test_the_null_graft_file_is_accepted_by_its_whole_name(self):
+        """A file whose path only starts or ends with the null device's is a graft file. The
+        paths are given as git's answer, since no test can write beside /dev/null."""
+        rg = root_gates()
+        with mock.patch.object(rg.os.path, "lexists", return_value=True):
+            for path, want in ((os.devnull, None), (os.devnull + "2", os.devnull + "2"),
+                               ("/made-up" + os.devnull, "/made-up" + os.devnull)):
+                with self.subTest(path), mock.patch.object(rg, "git", return_value=(0, path)):
+                    self.assertEqual(rg.grafts_file(self.repo), want)
 
     def test_a_head_grafted_parentless_by_a_replace_ref_with_no_main_exits_2(self):
         where = self.clone("replaced", "-b", "side", "--single-branch")
@@ -1055,6 +1099,53 @@ class StructuralTest(unittest.TestCase):
             self.assertEqual(self.run_in(where).returncode, 0)
         self.assertEqual((self.repo / ".claude" / "edit-gates").read_text(),
                          (clone / ".claude" / "edit-gates").read_text())
+
+
+class BackgroundWorkTest(GatesBase):
+    """n130 (ft1 R10): a commit in each kind of scratch repository the root's tests make, the one
+    GatesBase makes, second_repository's, a bare `git init` with the tests' environment and a
+    clone, starts no `git maintenance run --detach`, whose daemon outlives the call and wrote in
+    .git while tearDown's rmtree ran (gate job 7944). The tests' git environment carries the
+    settings, so no test file needs a line of its own."""
+
+    def maintenance_starts(self, kind, act):
+        trace = Path(self._tmp.name).resolve() / ("trace-" + kind.replace(" ", "-"))
+        with mock.patch.dict(ENV, GIT_TRACE2=str(trace)):
+            act()
+        lines = trace.read_text().splitlines() if trace.exists() else []
+        return [line for line in lines if "child_start" in line and "maintenance" in line]
+
+    def test_no_commit_starts_gits_background_work(self):
+        tmp = Path(self._tmp.name).resolve()
+
+        def commit_in(where, name):
+            (where / name).write_text(name + "\n")
+            git(where, "add", "--", name)
+            git(where, "commit", "-q", "-m", name)
+
+        def bare():
+            where = tmp / "bare"
+            where.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(where)], check=True, env=ENV)
+            commit_in(where, "bare.txt")
+
+        def clone():
+            where = tmp / "clone"
+            git(tmp, "clone", "-q", "file://" + str(self.repo), str(where))
+            commit_in(where, "clone.txt")
+
+        def first():
+            self.assertEqual(self.run_gates().returncode, 0)
+            self.commit_all()
+
+        kinds = (("GatesBase", first),
+                 ("second_repository", lambda: second_repository(
+                     self, self.repo, lambda second: (second / "x.txt").write_text("x\n"))),
+                 ("bare git init", bare),
+                 ("clone", clone))
+        for kind, act in kinds:
+            with self.subTest(kind):
+                self.assertEqual(self.maintenance_starts(kind, act), [])
 
 
 PREFERENCE_LINES = ["PREFERENCES.md", "preferences/log.jsonl"]

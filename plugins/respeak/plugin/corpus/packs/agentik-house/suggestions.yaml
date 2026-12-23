@@ -1,0 +1,42 @@
+# Reword questions for the narrator, never counted (design/41).
+
+version: 1
+
+categories:
+  # Evidence: research/sources/ledger-idiom.md.
+  ledger_idiom:
+    note: >
+      A bookkeeping register (held, pays, owes, rides, lands, stays with,
+      reads as, carries) that stands in for a plain verb in agent prose:
+      "the fix rides the next tag", "a review is owed". Each hit asks: can
+      a plain verb say it without losing the meaning, the subject or the
+      precision? Keep the word when it is a term of art, when keep: names
+      its sense, or when unsure.
+    entries:
+      - { pattern: '\b(no longer held|held (by|for|to|until|back))\b', severity: suggest, fix: '"waits for", "is kept back" or "must meet"; name a holder only where the source names one; never "Y holds X"', keep: 'a lock or a runtime hold; custody; an event held; an asset, a title or an office', provenance: owner-preference, exceptions: ['\bheld to (ransom|account)\b'] }
+      - { pattern: '\b(pays|paid)\b', severity: suggest, fix: '"costs": say what it costs', keep: 'money paid to a person or a firm', provenance: owner-preference, exceptions: ['\bpa(ys|id) (attention|off|a visit|tribute)\b', '\b(get|gets|got) paid\b'] }
+      - { pattern: '\b(owes|owed)\b', severity: suggest, fix: '"is still to do", "needs" or "is due"', keep: 'a debt of money or of thanks', provenance: owner-preference }
+      - { pattern: '\b(rides|riding|rode)\b', severity: suggest, fix: '"goes with", "ships in" or "is fixed in"', keep: 'a person or a load on a vehicle or an animal', provenance: owner-preference }
+      - { pattern: '\b(lands|landed)\b', severity: suggest, fix: '"merges", "is merged" or "arrives"', keep: 'an aircraft; a merge, for readers who say it of one', provenance: owner-preference, exceptions: ['\b(ball|bird|cat|joke) (lands|landed)\b'] }
+      - { pattern: '\bstay(s|ed)? with (the|its|their|whoever)\b', severity: suggest, fix: '"belongs to" or "is decided by"; name a decider only where the source names one', keep: 'a guest who stays with a host; a value kept unchanged', provenance: owner-preference }
+      - { pattern: '\breads as\b', severity: suggest, fix: '"counts as", "is taken as" or "shows as"', keep: 'how a text is worded', provenance: owner-preference, exceptions: ['\breads as follows\b', '\breads as (many|much|few|little|long|far)( [a-z]+)? as\b'] }
+      - { pattern: '\bcarries\b', severity: suggest, fix: '"has", "includes" or "brings": name what it holds', keep: 'a message or a payload that contains a field; a load carried', provenance: owner-preference }
+
+  # From warn (design/41 §2 item 8).
+  copula_avoidance:
+    entries:
+      - { pattern: '\b(stands|serves) as\b', severity: suggest, fix: is, keep: 'a role beside what it is' }
+      - { pattern: '\bfunctions as\b', severity: suggest, fix: is / works as, keep: 'a part doing a job it was not built for' }
+      - { pattern: '\boperates as\b', severity: suggest, fix: is / runs as, keep: 'a process run in a mode or as a user' }
+      - { pattern: '\brepresents a\b', severity: suggest, fix: is a, keep: 'a symbol that stands for a thing' }
+      - { pattern: '\brefers to\b', severity: suggest, fix: "in definitions, write 'X is …'", keep: 'a term defined by what it names; a pointer' }
+  vague_association:
+    entries:
+      - { pattern: '\bin connection (with|to)\b', severity: suggest, fix: for / about / over, keep: 'a formal tie: charged in connection with' }
+      - { pattern: '\bin association with\b', severity: suggest, fix: name the relation, keep: 'a formal partnership' }
+      - { pattern: '\bassociated with\b', severity: suggest, fix: used for / part of, keep: 'a statistical association, not a cause' }
+  hedging:
+    entries:
+      - { pattern: '\barguably\b', severity: suggest, fix: say it or give the reason, keep: 'a claim truly open to argument' }
+      - { pattern: '\bsomewhat\b', severity: suggest, fix: give the amount, keep: 'a small degree with no number to give' }
+      - { pattern: '\btend(s)? to\b', severity: suggest, fix: "does it or not? if variable, give the condition", keep: 'a real tendency, with its condition' }

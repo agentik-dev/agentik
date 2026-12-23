@@ -328,7 +328,7 @@ check "notes.TXT is still not Markdown (exit 0)" 0 "$rc"
 # A copy of the plugin with a fixture suggestions.yaml keeps this independent
 # of the shipped one.
 sgroot="$work/plugin-sg"; cp -R "$REPO_ROOT/plugin" "$sgroot"
-cat > "$sgroot/corpus/suggestions.yaml" <<'YAML'
+cat > "$sgroot/corpus/packs/agentik-house/suggestions.yaml" <<'YAML'
 version: 1
 categories:
   ledger_idiom:
@@ -414,7 +414,7 @@ out="$(cd "$sp" && bash "$CHECK")"; rc=$?
 check "n20: no project suggestions.yaml passes (exit 0)" 0 "$rc"
 if printf '%s' "$out" | grep -q 'parked behind'; then fail=$((fail + 1)); echo "FAIL - ...and lists no project candidate (got: $out)"
 else pass=$((pass + 1)); echo "ok   - ...and lists no project candidate"; fi
-cp "$sgroot/corpus/suggestions.yaml" "$sp/.claude/respeak/suggestions.yaml"
+cp "$sgroot/corpus/packs/agentik-house/suggestions.yaml" "$sp/.claude/respeak/suggestions.yaml"
 out="$(cd "$sp" && bash "$CHECK")"; rc=$?
 check "n20: with the project's suggestions.yaml, still a pass (exit 0)" 0 "$rc"
 check_out "...its candidate under the pass line" '         \[ledger_idiom\] parked behind: "The hotfix is parked behind the release manager."' "$out"

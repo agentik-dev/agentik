@@ -27,7 +27,7 @@ class DescriptionGate(unittest.TestCase):
         p = subprocess.run([sys.executable, "-B", SCRIPT, PLUGIN], capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stderr), (0, ""))
         self.assertEqual(p.stdout.splitlines(), ["hidden  skill  include", "189  skill  respeak",
-                                                 "385  agent  respeak", "total 574 of 1024 B"])
+                                                 "386  agent  respeak", "total 575 of 1024 B"])
 
     def test_g2_include_hidden_and_counted_descriptions_non_empty(self):
         head = frontmatter(read(os.path.join(PLUGIN, "skills", "include", "SKILL.md")))

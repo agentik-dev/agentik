@@ -13,12 +13,20 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "lib"))
 
 from claude_session import hooks, lineguard, resolver  # noqa: E402
+
+
+def _lineguard_alone(test):
+    """Row s2-live-wiring-bash-hook (ruling at build 2): a case of lineguard's own scope, where
+    the hook's parser-free checks (`hooks._bash_checks`) refuse by design, is judged with them
+    passing."""
+    return mock.patch.object(hooks, "_bash_checks", lambda payload, env: None)(test)
 
 SID, TUID = "s1", "toolu_1"
 HEAD = "agentik-session: refused by"
@@ -94,6 +102,7 @@ def test_n294_a_helpers_gh_merge_in_an_armed_checkout_is_a_push(box, line):
     assert got == "deny" and "the push rule" in why, line
 
 
+@_lineguard_alone
 @pytest.mark.parametrize("line", GH_PASSES)
 def test_n294_reads_and_lists_pass(box, line):
     assert _run(box, line, box.a, **HELPER)[0] is None, line
@@ -116,6 +125,7 @@ RUN = "agentik session gate run <A> --label r -- /bin/sh -c "
 
 @pytest.mark.parametrize("script", ["'git stash push -m wip && make check'", "'git log --grep=push'",
                                     "'git log --grep=push && make check'"])
+@_lineguard_alone
 def test_n305_a_runs_script_is_judged_as_the_same_sh_c_alone(box, script):
     assert _run(box, RUN + script, box.a, **HELPER)[0] is None
     assert _run(box, "/bin/sh -c " + script, box.a, **HELPER)[0] is None
@@ -231,6 +241,7 @@ def test_f1_unread_text_with_a_repo_flag_reads_loosely(box):
 
 @pytest.mark.parametrize("line", ["gh pr -R o/r view 3", "gh pr --repo o/r list", "gh pr -R merge view 3",
                                   "gh pr merge --help", "gh repo sync -h", "gh pr -R o/r merge -h"])
+@_lineguard_alone
 def test_f1_reads_and_help_pass(box, line):
     assert _run(box, line, box.a, **HELPER)[0] is None, line
 
@@ -258,10 +269,12 @@ def test_f2_gh_api_writes_that_merge_or_move_a_branch(box, line):
                                   "gh api -X POST repos/o/r/issues/3/comments -f body=x",
                                   "gh api graphql -f query='query { viewer { login } }'",
                                   "gh api graphql -f query='mutation { addComment(input: {}) { clientMutationId } }'"])
+@_lineguard_alone
 def test_f2_gh_api_reads_and_other_writes_pass(box, line):
     assert _run(box, line, box.a, **HELPER)[0] is None, line
 
 
+@_lineguard_alone
 @pytest.mark.parametrize("script", ["'git push'", "'make check && git push origin main'"])
 def test_f3_a_runs_script_is_judged_in_the_runs_folder(box, script):
     got, why = _run(box, RUN + script, box.p, **HELPER)
@@ -281,5 +294,6 @@ def test_f4_a_brace_list_or_bare_variable_in_land_is_push(box, tail):
 
 
 @pytest.mark.parametrize("tail", ['land <A> "$X"', "land <A>", "land <A> -- $X", "land <A> '{--push,}'"])
+@_lineguard_alone
 def test_f4_a_quoted_or_plain_land_passes(box, tail):
     assert _run(box, LAND + tail, box.p, **HELPER)[0] is None, tail

@@ -13,10 +13,16 @@ import time
 import unicodedata
 import uuid
 
+from . import drivers
 from .band import state_dir
 from .session_loop import _search_path, resolve_session_host
 from .term_io import refuse, term_from_args
 from .yaml_lite import HOST_CONFIG_CHOICES, load_merged_preferences
+from agentik_core.external_target import (
+    ExternalTargetError,
+    resolve_external_target,
+    verify_external_clean,
+)
 
 __all__ = [
     "EXEC_SCHEMA",
@@ -43,8 +49,11 @@ LABEL_MAX_CHARS = 48
 
 _PARENT_SID_VARS = (
     "AGENTIK_PARENT_SID",
+    "AGENTIK_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "AUGMENT_SESSION_ID",
+    "AUGGIE_SESSION_ID",
 )
 _SHELL_PROGS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _SHELL_VALUED = frozenset({"-o", "+o"})
@@ -330,8 +339,24 @@ def _extract_api_details(text):
     return doc, cost_usd, model, refusals
 
 
-def _build_dispatch(lane, host, prompt, cwd, model, profile, budget_usd, parent_sid, env):
+def _build_dispatch(
+    lane,
+    host,
+    prompt,
+    cwd,
+    model,
+    profile,
+    budget_usd,
+    parent_sid,
+    env,
+    append_system_prompt=None,
+):
     child_env = dict(env)
+    if child_env.get("AGENTIK_AUGGIE_LAUNCH"):
+        # Keep the parent id for accounting, never its interactive launch binding.
+        for name in ("AGENTIK_AUGGIE_LAUNCH", "AGENTIK_LAUNCH_ID", "AGENTIK_SUPERVISOR_PID",
+                     "AGENTIK_INTERACTIVE_WRAPPER", "AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"):
+            child_env.pop(name, None)
     if parent_sid:
         child_env["AGENTIK_PARENT_SID"] = parent_sid
     env_overrides = {}
@@ -355,9 +380,10 @@ def _build_dispatch(lane, host, prompt, cwd, model, profile, budget_usd, parent_
             cwd,
             "--yes",
             "--json",
-            "--",
-            prompt,
         ]
+        if append_system_prompt:
+            cmd_argv.extend(["--append-system-prompt", append_system_prompt])
+        cmd_argv.extend(["--", prompt])
         return cmd_argv, child_env, env_overrides
 
     if lane == "local":
@@ -382,14 +408,21 @@ def _build_dispatch(lane, host, prompt, cwd, model, profile, budget_usd, parent_
             cmd_argv = [claude_bin, "-p", prompt]
         if model:
             cmd_argv.extend(["--model", model])
+        if append_system_prompt:
+            cmd_argv.extend(["--append-system-prompt", append_system_prompt])
         return cmd_argv, child_env, env_overrides
 
     # Subscription lane
+    eff_role = env.get("AGENTIK_ROLE") if env.get("AGENTIK_ROLE") in ("worker", "service") else "worker"
+    if host in drivers.DRIVERS:
+        child_env = drivers.apply_contract(drivers.Contract(host, None, eff_role), child_env)
     if host == "claude":
         claude_bin = _find_binary("claude", env, explicit=env.get("CLAUDE_BIN")) or "claude"
         cmd_argv = [claude_bin, "-p", prompt]
         if model:
             cmd_argv.extend(["--model", model])
+        if append_system_prompt:
+            cmd_argv.extend(["--append-system-prompt", append_system_prompt])
         return cmd_argv, child_env, env_overrides
 
     if host == "auggie":
@@ -397,12 +430,16 @@ def _build_dispatch(lane, host, prompt, cwd, model, profile, budget_usd, parent_
         cmd_argv = [auggie_bin, "--print", prompt]
         if model:
             cmd_argv.extend(["--model", model])
+        if append_system_prompt:
+            cmd_argv.extend(["--append-system-prompt", append_system_prompt])
         return cmd_argv, child_env, env_overrides
 
     agy_bin = _find_binary("agy", env, explicit=env.get("AGY_BIN")) or "agy"
     cmd_argv = [agy_bin, "-p", prompt]
     if model:
         cmd_argv.extend(["-m", model])
+    if append_system_prompt:
+        cmd_argv.extend(["--append-system-prompt", append_system_prompt])
     return cmd_argv, child_env, env_overrides
 
 
@@ -607,7 +644,7 @@ def cmd_exec(args, out, err):
         )
 
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
-    explicit_host = getattr(args, "host", None)
+    explicit_host = getattr(args, "driver", None) or getattr(args, "host", None)
     if lane != "subscription" and explicit_host in SUBSCRIPTION_ONLY_HOSTS:
         return _emit_refusal(
             "%s runs on the subscription lane only (cannot use --lane %s)" % (explicit_host, lane),
@@ -666,6 +703,29 @@ def cmd_exec(args, out, err):
     script = resolve_script(env=env)
     label = default_label(getattr(args, "label", None), script, prompt)
     repo = resolve_repo(cwd)
+    try:
+        ext_target = resolve_external_target(cwd, env=env)
+    except ExternalTargetError as exc:
+        return _emit_refusal(str(exc), as_json=as_json, out=out, err=err, term_obj=t)
+
+    append_system_prompt = None
+    if ext_target is not None:
+        try:
+            clean_res = verify_external_clean(cwd, env=env)
+        except ExternalTargetError as exc:
+            return _emit_refusal(str(exc), as_json=as_json, out=out, err=err, term_obj=t)
+        if not clean_res.clean:
+            return _emit_refusal(
+                "external target %r is not clean: found suite/augment files: %s"
+                % (ext_target.name, ", ".join(clean_res.offending_paths)),
+                as_json=as_json,
+                out=out,
+                err=err,
+                term_obj=t,
+            )
+        if ext_target.prompt_text:
+            append_system_prompt = ext_target.prompt_text
+
     eff_profile = (profile.strip() if profile else DEFAULT_API_PROFILE) if lane == "api" else None
     eff_budget = (
         (budget_usd if budget_usd is not None else DEFAULT_API_BUDGET_USD)
@@ -683,6 +743,7 @@ def cmd_exec(args, out, err):
         budget_usd=eff_budget,
         parent_sid=parent_sid,
         env=env,
+        append_system_prompt=append_system_prompt,
     )
 
     if dry_run:
@@ -705,6 +766,13 @@ def cmd_exec(args, out, err):
             "command": cmd_argv,
             "env_overrides": env_overrides,
         }
+        if ext_target is not None:
+            plan["external_target"] = {
+                "name": ext_target.name,
+                "product_root": ext_target.product_root,
+                "target_dir": ext_target.target_dir,
+                "prompt_path": ext_target.prompt_path,
+            }
         if as_json:
             t.json(plan)
         else:
@@ -714,6 +782,8 @@ def cmd_exec(args, out, err):
             t.out.write("cwd: %s" % cwd)
             if repo:
                 t.out.write("repo: %s" % repo)
+            if ext_target is not None:
+                t.out.write("external_target: %s (%s)" % (ext_target.name, ext_target.target_dir))
             if parent_sid:
                 t.out.write("parent_sid: %s" % parent_sid)
             t.out.write("command: %s" % " ".join(shlex.quote(a) for a in cmd_argv))

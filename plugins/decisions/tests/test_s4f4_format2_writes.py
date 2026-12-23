@@ -111,12 +111,14 @@ class Unchanged(Gate):
         self.assertEqual(found, (self.owner, ""))
         self.assertEqual(self.lines(self.owner), ["~/.claude/CLAUDE.md"])
 
-    def test_unchanged_a_target_outside_home_and_temp_lists_absolute(self):
+    def test_a_target_outside_home_and_temp_is_on_no_list(self):
+        # dc3 R1: the owner's list takes only the user-scoped files, so a file outside the
+        # home folder and any checkout goes on no list, in the temp folder or not
         target = "/spoold-nowhere/DECISIONS.md"
         temp = os.path.realpath(tempfile.gettempdir())
         self.assertFalse(os.path.realpath(target).startswith(temp + os.sep))
-        self.assertEqual(self.gate(target), (self.owner, ""))
-        self.assertEqual(self.lines(self.owner), [target])
+        self.assertEqual(self.gate(target), (None, ""))
+        self.assertFalse(os.path.exists(self.owner))
 
     def test_unchanged_a_render_in_a_temp_checkout_lists_its_files(self):
         repo = self.repo(drafts={})
@@ -187,6 +189,7 @@ class P1Union(Base):
         self.assertEqual(self.accepts(log), [10, 3, 5, 10])
         self.assertIsNone(folded)
         self.assertEqual((code != 0, conflicts), (True, ["CLAUDE.md", "DECISIONS.md"]))
-        # the union writes ADR 10's accept line twice, and the lint names the second
+        # the union writes ADR 10's accept line twice, and the lint names the second (qa3 R6)
         self.assertEqual(lint, ["log.jsonl:4: a second digest line for ADR 10, whose first "
-                                "is line 1"])
+                                "is line 1; the same bytes as line 1, which agentik decisions "
+                                "render --repair removes"])

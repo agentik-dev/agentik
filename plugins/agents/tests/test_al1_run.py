@@ -200,9 +200,9 @@ class TypesTest(unittest.TestCase):
         for name, ty in t.items():
             self.assertEqual(ty.name, name)
             self.assertEqual(ty.tools, ("Read", "Grep", "Glob"))
-        self.assertEqual(t["review"].model, "claude-opus-5-5")     # al16 T1
+        self.assertEqual(t["review"].model, "claude-opus-5-6")     # al16 T1
         self.assertEqual(t["explore"].model, "claude-sonnet-5-5")
-        self.assertEqual(t["analyze"].model, "claude-opus-5-5")
+        self.assertEqual(t["analyze"].model, "claude-opus-5-6")
         self.assertIsNotNone(t["review"].schema)
         self.assertIsNone(t["explore"].schema)
         self.assertIsNone(t["analyze"].schema)
@@ -254,7 +254,7 @@ class ArgvTest(World):
     def test_signature_has_no_pass_through(self):
         params = list(inspect.signature(mod("argv").build).parameters)
         self.assertEqual(params, ["shard", "claude", "dirs", "ceiling_usd", "run_dir",
-                                  "restricted"])
+                                  "restricted", "lane"])
         for extra in ("claude_arg", "out", "phase", "stagger_sec", "model"):
             with self.assertRaises(TypeError):
                 self.build(**{extra: "x"})

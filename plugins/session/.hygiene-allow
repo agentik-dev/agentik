@@ -199,3 +199,17 @@ tests/test_rs2_service_profile.py: sibling
 tests/test_eg5_confirm.py: home
 # eg5-expect-hosts: the fake host's home, one line of 0af2f4601 reworded in 2c1a4e2bb: `HOME = "/Users/tester"`; no real account or machine.
 tests/test_eg2_gates_write.py: home
+# The range scan reads each commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under (hq row hp1 R8).
+(commit identity)/*@users.noreply.github.com: identity
+# row s2-sessionstart-drift-spools: vendored verbatim from commons by make build-plugins;
+# each of these five files already carries a sibling allow row in packages/commons/.hygiene-allow
+plugin/lib/_vendor/agentik_core/ancestry.py: sibling
+plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
+plugin/lib/_vendor/agentik_core/repo_config.py: sibling
+plugin/lib/_vendor/agentik_core/settle.py: sibling
+plugin/lib/_vendor/agentik_core/work_cli.py: sibling
+tests/*: sibling                        # the tests import the package and name respeak
+# d4b5e013a checks the public decisions component and its batchaccept.py owner guard.
+plugin/lib/claude_session/codex_ready.py: sibling
+plugin/lib/claude_session/codex_countdown.py: sibling

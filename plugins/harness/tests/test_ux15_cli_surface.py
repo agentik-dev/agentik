@@ -11,7 +11,6 @@ from unittest import mock
 
 from agentik_harness import VERSION
 from agentik_harness.band import (
-    _discover_auggie_bundle_endpoints,
     _key_shape,
     collect_band_snapshot,
     read_auggie_usage,
@@ -440,103 +439,17 @@ class TestUX15CliSurface(unittest.TestCase):
             with open(os.path.join(aug_home, "session.json"), "w", encoding="utf-8") as fh:
                 json.dump({"tenantURL": "https://t1.api.augmentcode.invalid", "accessToken": "tok_test_123"}, fh)
 
-            # 3. Fake Node package with symlinked auggie_bin + 2-level .js/.mjs/.cjs files
-            pkg_root = os.path.join(tmp, "node_modules", "@augmentcode", "auggie")
-            dist_chunks = os.path.join(pkg_root, "dist", "chunks")
-            bin_dir = os.path.join(tmp, "bin")
-            os.makedirs(dist_chunks, exist_ok=True)
-            os.makedirs(bin_dir, exist_ok=True)
-            with open(os.path.join(pkg_root, "package.json"), "w", encoding="utf-8") as fh:
-                json.dump({"name": "@augmentcode/auggie", "version": "0.0.1"}, fh)
-            entry_js = os.path.join(pkg_root, "augment.mjs")
-            with open(entry_js, "w", encoding="utf-8") as fh:
-                fh.write('#!/usr/bin/env node\nconst p = "/get-models"; const q = "/billing/credits";\n')
-            os.chmod(entry_js, 0o755)
-            with open(os.path.join(dist_chunks, "usage.cjs"), "w", encoding="utf-8") as fh:
-                fh.write('const e1 = "/usage/summary"; const e2 = "get-element"; const e3 = "credit-balance";\n')
-            # Level 3 file should not be walked (beyond 2 levels under pkg_root)
-            deep_dir = os.path.join(dist_chunks, "too", "deep")
-            os.makedirs(deep_dir, exist_ok=True)
-            with open(os.path.join(deep_dir, "ignored.js"), "w", encoding="utf-8") as fh:
-                fh.write('const deepEp = "/billing/too-deep";\n')
-
-            auggie_link = os.path.join(bin_dir, "auggie")
-            os.symlink(entry_js, auggie_link)
-
-            discovered = _discover_auggie_bundle_endpoints(auggie_link)
-            self.assertEqual(discovered, ["billing/credits", "credit-balance", "usage/summary"])
-            self.assertNotIn("get-models", discovered)
-            self.assertNotIn("get-element", discovered)
-            self.assertNotIn("billing/too-deep", discovered)
-
-            # 4. Probing: get-models returns user_tier; POST billing/credits gets 405 -> GET 200 JSON
-            class FakeHTTPResp:
-                def __init__(self, status, body_dict):
-                    self.status = status
-                    self._raw = json.dumps(body_dict).encode("utf-8")
-
-                def read(self, _n=-1):
-                    return self._raw
-
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *a):
-                    return False
-
-            seen_calls = []
-
-            def fake_urlopen(req, timeout=0):
-                seen_calls.append((req.full_url, req.get_method(), timeout))
-                if req.full_url.endswith("/get-models"):
-                    return FakeHTTPResp(200, {"models": [], "user_tier": "pro_tier@ignored!"})
-                if req.full_url.endswith("/billing/credits"):
-                    if req.get_method() == "POST":
-                        return FakeHTTPResp(405, {"error": "method not allowed"})
-                    return FakeHTTPResp(200, {"credits_used": 250, "credits_limit": 1000})
-                return FakeHTTPResp(404, {})
-
-            env_probe = dict(env, AGENTIK_AUGGIE_BIN=auggie_link, AUGMENT_HOME=aug_home)
-            with mock.patch("agentik_harness.band._probe_auggie_cli", return_value=(None, None, [])), \
-                    mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=fake_urlopen):
-                res = read_auggie_usage(refresh=True, env=env_probe, now=1796533900.0)
-
-            self.assertTrue(res["parsed"])
-            self.assertEqual(res["source"], "live")
-            self.assertEqual(res["used_ratio"], 0.25)
-            # '@' in user_tier is rejected by sanitizer; test valid tier below too
-            self.assertIsNone(res["user_tier"])
-
+            # 3. Zero JS bundle or HTTPS scraping: unread quota honestly reports available=False
+            env_probe = dict(env, AGENTIK_AUGGIE_BIN="", AUGMENT_HOME=aug_home)
+            res = read_auggie_usage(refresh=True, env=env_probe, now=1796533900.0)
+            self.assertFalse(res["available"])
+            self.assertFalse(res["parsed"])
+            self.assertIsNone(res["used_ratio"])
             cmds = {a["cmd"]: a for a in res["probe_attempts"]}
-            self.assertIn("bundle:endpoints", cmds)
-            self.assertEqual(
-                cmds["bundle:endpoints"]["key_shape"]["endpoints"],
-                ["billing/credits", "credit-balance", "usage/summary"],
-            )
-            self.assertIn("https:POST /billing/credits", cmds)
-            self.assertIn("https:GET /billing/credits", cmds)
-            self.assertTrue(cmds["https:GET /billing/credits"]["parsed"])
+            self.assertNotIn("bundle:endpoints", cmds)
+            self.assertFalse(any(k.startswith("https:") for k in cmds))
             self.assertNotIn("/opt/secret/workspace/repo", json.dumps(res))
             self.assertIn("<path>", json.dumps(cmds["local:legacy-session-import.json"]["key_shape"]))
-            self.assertTrue(any(
-                u.endswith("/billing/credits") and m == "GET" and t == 2.5
-                for u, m, t in seen_calls
-            ))
-
-            # 5. Valid user_tier from POST /get-models is sanitized to <=24 [A-Za-z0-9_-] chars
-            def fake_urlopen_tier(req, timeout=0):
-                if req.full_url.endswith("/get-models"):
-                    return FakeHTTPResp(200, {"user_tier": "enterprise-plus-2026-tier-extra-long"})
-                return FakeHTTPResp(404, {})
-
-            with mock.patch("agentik_harness.band._probe_auggie_cli", return_value=(None, None, [])), \
-                    mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=fake_urlopen_tier):
-                res_tier = read_auggie_usage(refresh=True, env=env_probe, now=1796533950.0)
-            self.assertEqual(res_tier["user_tier"], "enterprise-plus-2026-tie")
-            self.assertEqual(len(res_tier["user_tier"]), 24)
-            gm_att = [a for a in res_tier["probe_attempts"] if a["cmd"] == "https:POST /get-models"][0]
-            self.assertEqual(gm_att["user_tier"], "enterprise-plus-2026-tie")
-            self.assertEqual(gm_att["key_shape"]["user_tier"], "str")
 
 
 if __name__ == "__main__":

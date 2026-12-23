@@ -370,7 +370,7 @@ class Owner(Base):
         rc, out, _ = self.main("say", "made-hq", "hello from the owner")
         self.assertEqual(rc, 0)
         self.assertIn("no supervisor holds", out)
-        rc, _, err = self.serve(mode="stop-after-1", extra={"STAND_IN_STOP_AFTER": "2"})
+        rc, _, err = self.serve(mode="stop-then-answer", extra={"STAND_IN_STOP_AFTER": "2"})
         self.assertEqual(rc, 0, err)
         [sid] = self.sessions()
         given = [json.loads(x) for x in self.read_child(sid, ".in").splitlines()]

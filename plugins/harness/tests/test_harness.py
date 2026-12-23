@@ -583,13 +583,8 @@ class SyncDualRenderAndPlugTest(HarnessBase):
                 os.path.join(self.plugin_dir, "skills", "unattended", "scripts", "orchestrate.py")
             )
         )
-        auggie_rule_path = os.path.join(self.repo, ".augment", "rules", "agentik.md")
-        self.assertTrue(os.path.isfile(auggie_rule_path))
-        with open(auggie_rule_path, encoding="utf-8") as fh:
-            auggie_rule_text = fh.read()
-        self.assertLess(len(auggie_rule_text.encode("utf-8")), 2048)
-        self.assertIn("cli-base", auggie_rule_text)
-        self.assertNotIn("\u2014", auggie_rule_text)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".augment")))
+        self.assertTrue(os.path.isfile(os.path.join(self.home, ".augment", "settings.json")))
         agents_path = os.path.join(self.repo, "AGENTS.md")
         self.assertTrue(os.path.isfile(agents_path))
         with open(agents_path, encoding="utf-8") as fh:
@@ -700,9 +695,9 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("sample-repo", line)
         self.assertIn("BUSY", line)
         self.assertIn("87k/350k", line)
-        self.assertIn("steady (5h 12% · wk 4%", line)
+        self.assertIn("steady (gemini 5h 12%, 4h00m · 7d 4% used", line)
         self.assertIn("helpers 1/2", line)
-        self.assertIn("decisions 1 open", line)
+        self.assertIn("questions 1 open", line)
         self.assertNotIn("\u2014", line)
 
     def test_sync_agents_md_updates_hygiene_allow_idempotently(self):
@@ -792,7 +787,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             color=False,
             now=1796533200.0,
         )
-        self.assertIn("steady (claude 5h 20% · wk 18% · gemini wk 100%", claude_wide)
+        self.assertIn("steady (claude 5h 20%, 3h00m · 7d 18% used, 5d20h · gemini 7d 100% used", claude_wide)
         meter_c = read_meter("conv-sl-claude")
         self.assertEqual(meter_c["quota_bucket"], "claude")
         self.assertEqual(meter_c["band"], "steady")
@@ -809,8 +804,8 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             color=False,
             now=1796533200.0,
         )
-        self.assertIn("steady (claude 5h 20% · wk 18%,", claude_narrow)
-        self.assertNotIn("gemini wk", claude_narrow)
+        self.assertIn("steady (claude 5h 20%, 3h00m · 7d 18% used,", claude_narrow)
+        self.assertNotIn("gemini 7d", claude_narrow)
 
         gemini_wide = render_statusline(
             {
@@ -824,7 +819,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             color=False,
             now=1796533200.0,
         )
-        self.assertIn("reserve (gemini 5h 100% · wk 100% · claude wk 18%", gemini_wide)
+        self.assertIn("reserve (gemini 5h 100%, 4h00m · 7d 100% used, 6d20h · claude 7d 18% used", gemini_wide)
         meter_g = read_meter("conv-sl-gemini")
         self.assertEqual(meter_g["quota_bucket"], "gemini")
         self.assertEqual(meter_g["band"], "reserve")
@@ -884,7 +879,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertNotIn("\n", line)
         self.assertIn("Agentik · sample-repo · READY · Claude Opus 5.5", line)
         self.assertIn("ctx ████░░░░ 176k/400k (44% OK)", line)
-        self.assertIn("band conserve (wk 88%,", line)
+        self.assertIn("band conserve (7d 88% used, 5d8h)", line)
         self.assertIn("helpers 2", line)
         self.assertNotIn("obs ", line)
         # Never writes Claude sessions into agentik-harness/sessions/
@@ -919,7 +914,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("LIMITED", rl_line)
         self.assertIn("Claude Sonnet 5.5", rl_line)
         self.assertIn("335k/400k (84% CHECKPOINT)", rl_line)
-        self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", rl_line)
+        self.assertIn("band steady (5h 14%, 3h00m · 7d 22% used, 5d0h)", rl_line)
         self.assertIn("obs \u23f81", rl_line)
 
     def test_statusline_auggie_host_and_hooks(self):
@@ -935,7 +930,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         line = render_statusline(aug_payload, color=False, now=1796533200.0)
         self.assertNotIn("\n", line)
         self.assertIn("Agentik · sample-repo · READY · Claude Sonnet 4.5", line)
-        self.assertIn("30k/140k (21% OK)", line)
+        self.assertIn("30k/180k (17% OK)", line)
         self.assertIn("band steady ($30/$200 mo · 15%)", line)
 
         # Auggie UserPromptSubmit hook emits single-line systemMessage and zero model context at OK
@@ -948,10 +943,10 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertNotIn("\n", resp_ok["systemMessage"])
         self.assertNotIn("hookSpecificOutput", resp_ok)
 
-        # Crossing 90% of 140k (126k+) adds RESPAWN additionalContext on UserPromptSubmit
+        # Crossing 90% of Sonnet's 180k (162k+) adds RESPAWN additionalContext on UserPromptSubmit
         resp_rs = handle_auggie_hook_event(
             "UserPromptSubmit",
-            {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 130000}},
+            {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 162000}},
         )
         self.assertIn("RESPAWN", resp_rs["systemMessage"])
         self.assertIn("RESPAWN", resp_rs["hookSpecificOutput"]["additionalContext"])
@@ -1271,7 +1266,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
 
         snap_unk = collect_band_snapshot(cwd=self.repo, refresh=True, env=env_unk, host="auggie")
         aug_unk = snap_unk["auggie_usage"]
-        self.assertTrue(aug_unk["available"])
+        self.assertFalse(aug_unk["available"])
         self.assertFalse(aug_unk["parsed"])
         self.assertIsNone(aug_unk["used_ratio"])
         self.assertEqual(snap_unk["band"]["bucket"], "auggie")
@@ -1297,16 +1292,17 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         for leaked in (secret_tok, secret_mail, secret_org, secret_path):
             self.assertNotIn(leaked, cache_raw)
 
-        # CLI `band --host auggie --json` includes probe_attempts
+        # CLI `band --host auggie --json` includes probe_attempts, available=False, exit 3 for driver
         with mock.patch.dict(os.environ, {"AGENTIK_AUGGIE_BIN": unknown_auggie}):
             rc_b, out_b, err_b = self.run_cli("band", "--host", "auggie", "--refresh", "--json")
-        self.assertEqual(rc_b, 0, err_b)
+        self.assertEqual(rc_b, 3, err_b)
         b_doc = json.loads(out_b)
+        self.assertFalse(b_doc["available"])
         self.assertEqual(len(b_doc["probe_attempts"]), 2)
         self.assertEqual(b_doc["auggie_usage"]["parsed"], False)
         self.assertEqual(b_doc["band"]["bucket"], "auggie")
 
-        # 5. Local $AUGMENT_HOME/*.json records scrubbed filenames + key_shape and parses usage.json
+        # 5. Local $AUGMENT_HOME/*.json records scrubbed filenames + key_shape and parses usage.json (zero network)
         aug_home = os.path.join(self.tmp, "augment-home")
         self.write(
             os.path.join(aug_home, "session.json"),
@@ -1322,8 +1318,8 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             }),
         )
         env_local = dict(os.environ, AGENTIK_AUGGIE_BIN="", AUGMENT_HOME=aug_home)
-        with mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=OSError("offline")):
-            local_res = read_auggie_usage(refresh=True, env=env_local, now=1796533400.0)
+        local_res = read_auggie_usage(refresh=True, env=env_local, now=1796533400.0)
+        self.assertTrue(local_res["available"])
         self.assertTrue(local_res["parsed"])
         self.assertEqual(local_res["source"], "local")
         self.assertEqual(local_res["used_ratio"], 0.95)
@@ -1333,53 +1329,6 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertNotIn(secret_tok, json.dumps(local_res))
         self.assertNotIn(secret_mail, json.dumps(local_res))
         self.assertNotIn("tenant.example.invalid", json.dumps(local_res))
-
-        # 6. HTTPS endpoint probing via $AUGMENT_SESSION_AUTH scrubs portalUrl/tokens/hosts
-        class FakeHTTPResp:
-            def __init__(self, status, body_dict):
-                self.status = status
-                self._raw = json.dumps(body_dict).encode("utf-8")
-
-            def read(self, _n=-1):
-                return self._raw
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        seen_reqs = []
-
-        def fake_urlopen(req, timeout=0):
-            seen_reqs.append((req.full_url, req.get_method(), req.get_header("Authorization"), timeout))
-            if req.full_url.endswith("/get-credit-info"):
-                return FakeHTTPResp(200, {"portalUrl": "https://portal.example.invalid/secret", "creditsUsed": 300, "creditsLimit": 1000})
-            return FakeHTTPResp(404, {})
-
-        env_https = dict(
-            os.environ,
-            AGENTIK_AUGGIE_BIN="",
-            AUGMENT_SESSION_AUTH=json.dumps({
-                "tenantURL": "https://t99.api.augmentcode.invalid",
-                "accessToken": secret_tok,
-            }),
-        )
-        with mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=fake_urlopen):
-            https_res = read_auggie_usage(refresh=True, env=env_https, now=1796533500.0)
-        self.assertTrue(https_res["parsed"])
-        self.assertEqual(https_res["source"], "live")
-        self.assertEqual(https_res["used_ratio"], 0.3)
-        self.assertEqual(seen_reqs[0][0], "https://t99.api.augmentcode.invalid/get-credit-info")
-        self.assertEqual(seen_reqs[0][1], "POST")
-        self.assertEqual(seen_reqs[0][2], "Bearer " + secret_tok)
-        self.assertEqual(seen_reqs[0][3], 3)
-        https_att = [a for a in https_res["probe_attempts"] if a["cmd"] == "https:POST /get-credit-info"][0]
-        self.assertTrue(https_att["key_shape"]["has_portal_url"])
-        dumped_https = json.dumps(https_res)
-        self.assertNotIn("portal.example.invalid", dumped_https)
-        self.assertNotIn("t99.api.augmentcode.invalid", dumped_https)
-        self.assertNotIn(secret_tok, dumped_https)
 
 
 if __name__ == "__main__":

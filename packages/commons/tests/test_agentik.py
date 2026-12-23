@@ -54,7 +54,7 @@ class FrontDoorTest(unittest.TestCase):
         # packet ak2 R2: no agentik-<word> and no agentik-suite on PATH
         # packet sc13-door R4: two lines, the second the clone and its setup
         line = ("agentik: nosuch is not installed, and neither is the agentik suite\n"
-                "next: git clone https://github.com/agentik-dev/agentik-harness && agentik-harness/setup\n")
+                "next: git clone https://github.com/agentik-dev/agentik && agentik/plugins/harness/setup\n")
         for args in (("nosuch",), ("help", "nosuch"), ("nosuch", "--x", "y")):
             self.assertEqual(run(*args), (3, "", line), args)
         # a file that is not executable is not a tool

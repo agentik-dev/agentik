@@ -9,6 +9,7 @@ No test starts the real claude or reads a key: the run cases start the lane's fa
 hand in a temp roots and a stand-in check_dirs. Nothing reads the live state root or user file.
 """
 import hashlib
+import io
 import json
 import os
 import re
@@ -25,6 +26,7 @@ sys.path.insert(0, LIB)
 sys.path.insert(0, HERE)
 from apilane import argv as A  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
+from apilane import config as C  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
 from apilane import messages as M  # noqa: E402
@@ -35,7 +37,7 @@ from apilane import types as _floors  # noqa: E402
 _floors.FLOORS.update(dict.fromkeys(_floors.FLOORS, 0.0))
 import test_al1_run as al1  # noqa: E402
 
-OPUS, SONNET, FABLE = "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"
+OPUS, SONNET, FABLE = "claude-opus-5-6", "claude-sonnet-5-5", "claude-fable-5-2"
 HOOK_AT_PIN = 450       # len(messages.say("hook.on")) at main 94c7c1c, in bytes
 
 
@@ -270,6 +272,97 @@ class FableRunTest(al1.World):
         self.assertEqual((rec["type"], rec["model"]), ("review", FABLE))
         argv = self.wraps[0][0]
         self.assertEqual((flag(argv, "--model"), flag(argv, "--effort")), (FABLE, "medium"))
+
+
+class OpusConfigTest(al1.World):
+    old = "claude-opus-5-5"
+
+    def configure(self, value):
+        os.makedirs(os.path.dirname(self.roots.config), exist_ok=True)
+        with open(self.roots.config, "w") as fh:
+            fh.write("api:\n  enabled: true\n  opus_model: %s\n" % value)
+
+    def cli(self, *words):
+        out, err = io.StringIO(), io.StringIO()
+        rc = CLI.main(list(words), roots=self.roots, stdout=out, stderr=err, parts=object())
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_offline_models_even_when_off_or_invalid(self):
+        prices = al1.load_prices()
+        for setting in (None, "unknown"):
+            if setting:
+                self.configure(setting)
+            rc, out, err = self.cli("api", "models", "--json")
+            self.assertEqual((rc, err), (0, ""))
+            doc = json.loads(out)
+            self.assertEqual(doc["account_availability"], "unknown")
+            self.assertEqual(doc["api.opus_model"], {"default": OPUS, "choices": [OPUS, self.old],
+                                                    "types": ["review", "analyze", "implement", "design"]})
+            self.assertEqual(doc["fable"], {"model": FABLE, "types": doc["api.opus_model"]["types"]})
+            self.assertEqual(doc["sonnet"], {"model": SONNET, "types": ["explore", "mend"]})
+            rc, out, err = self.cli("api", "models")
+            self.assertEqual((rc, err), (0, ""))
+            for model in [*doc["api.opus_model"]["choices"], FABLE, SONNET]:
+                self.assertIn(model, prices)
+                self.assertIn(model, out)
+            for word in ["unknown", "default", "api.opus_model", *T.TYPES]:
+                self.assertIn(word, out)
+            self.assertFalse(os.path.exists(self.roots.state))
+
+    def test_invalid_selection_refuses_before_any_run(self):
+        for bad in ("true", "55", "[]", "{}", "null", "opus", FABLE, SONNET, "claude-opus-5-7",
+                    "claude-opus-5", OPUS + "[1m]", OPUS + "-20261221", '"%s "' % OPUS, "--help"):
+            with self.subTest(bad=bad):
+                self.configure(bad)
+                rc, out, err = self.cli("fanout", "--budget-usd", "1", "--yes", "question")
+                self.assertEqual((rc, out), (2, ""))
+                for word in (self.roots.config, "line 3", "api.opus_model", OPUS, self.old):
+                    self.assertIn(word, err)
+                self.assertFalse(os.path.exists(self.roots.state))
+
+    def test_selection_plan_and_argv(self):
+        import agents_plug
+        with al1.Patched(ANTHROPIC_MODEL=self.old, AGENTIK_OPUS_MODEL=self.old):
+            self.assertEqual(C.lane(self.roots).opus_model, OPUS)
+        for model in (self.old, OPUS):
+            self.configure(model)
+            lane = C.lane(self.roots)
+            row = next(s for s in agents_plug.api_settings(self.roots) if s["key"] == "api.opus_model")
+            self.assertEqual((row["value"], row["default"], row["type"]), (model, OPUS, "string"))
+            self.assertEqual(row["choices"], [OPUS, self.old])
+            self.assertEqual(row["source"], {"layer": "user", "path": self.roots.config, "line": 3})
+            j = J.from_obj(job([{"type": k, "prompt": "q"} for k in ("review", "analyze", "design", "explore")]
+                               + [{"type": "review", "prompt": "q", "fable": True}]))
+            plan = F.plan(j, lane=lane, roots=self.roots, check_dirs=lambda d, home: list(d))
+            self.assertEqual([s["model"] for s in plan["shards"]], [model, model, model, SONNET, FABLE])
+            self.assertEqual(plan["worst_usd"], 1.0)
+            for kind in T.TYPES:
+                for fable in ((False,) if kind in T.NO_FABLE else (False, True)):
+                    s = shard(kind, fable=fable)
+                    args = A.build(s, claude="/opt/x/claude", dirs=["/w"], ceiling_usd=0.5 / 1.35,
+                                   run_dir="/r", lane=lane)
+                    expected = build(s)
+                    if kind not in T.NO_FABLE and not fable:
+                        expected[expected.index("--model") + 1] = model
+                    self.assertEqual(args, expected)
+
+    def test_repeated_turns_keep_model_and_ceiling(self):
+        self.configure(self.old)
+        lane = C.lane(self.roots)
+        self.configure(OPUS)
+        for turn in (1, 2):
+            r = al1.mod("run").run_shard(
+                shard("implement", prompt="fake-mode: cost\nfake-record: %s\n" % self.rec),
+                grant_usd=0.5, fanout="f1", number=1, session="sess-1", roots=self.roots,
+                lane=lane, claude=A.find_claude(self.bin), dirs=[self.work], timeout_sec=30,
+                wrap=self.stand_in, key=self.key, turn=turn)
+            self.assertEqual((r.state, r.model, r.cost_usd), ("ok", self.old, 0.0421))
+            with open(os.path.join(self.roots.state, "runs", "f1-01", "run.json")) as fh:
+                self.assertEqual(json.load(fh)["model"], self.old)
+            with open(self.rec) as fh:
+                args = json.load(fh)["argv"]
+            self.assertEqual(flag(args, "--model"), self.old)
+            self.assertEqual(flag(args, "--max-budget-usd"), "%.4f" % (0.5 / 1.35))
 
 
 # -- T4: the docs ----------------------------------------------------------------------------

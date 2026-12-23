@@ -161,8 +161,8 @@ class FileTest(Base):
                 names.update(a.name.split(".")[0] for a in node.names)
             elif isinstance(node, ast.ImportFrom):
                 names.add(node.module.split(".")[0])
-        stdlib = {"importlib", "inspect", "json", "os", "re", "sys", "time", "traceback",
-                  "types"}
+        stdlib = {"importlib", "inspect", "json", "os", "re", "subprocess", "sys", "time",
+                  "traceback", "types"}
         self.assertLessEqual(names, stdlib)
 
     def test_help_prints_the_usage_and_the_subset(self):

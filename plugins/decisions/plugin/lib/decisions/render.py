@@ -13,7 +13,8 @@ beside its ceiling (`tree.CEILINGS`), and exit 1 over it only under `--ceiling`;
 warns on stderr, its exit unchanged, on a title outside the ten, on a rule word in a
 hand-written line outside the block, and (d38) on a line of the ledger's checkout's
 edit-gates list that reaches outside the checkout or of the owner's list that a checkout's
-or a folder's list owns.
+or a folder's list owns, and (dc3) on a `/` line of the owner's list that lies outside the
+home folder and any checkout, which no verb lists.
 
 The lint runs first in every mode, over the ledger and the OPEN-QUESTIONS.md
 beside it: each problem prints `file:line: message` and the exit is 1. `--lint` stops there,
@@ -62,11 +63,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 from . import questions
 from .ask import LOCK, NEW_WAIT
 from .common import (GIT_TIMEOUT, Refusal, bounded, commit_texts, disk_text, held, keeps_crlf,
-                     on_disk, read_text, records_of, write_text)
+                     on_disk, read_text, records_of, write_text, TEMP_PREFIX)
 from .ledger import (DATE, IN_FORCE, READ_FORMAT, TREE_SESSION, amended, display,
                      final_parenthetical, folded, format_of, is_every, is_tree, lint, load,
                      ordered, parse)
@@ -77,7 +79,8 @@ from .tree import (REPO_VARIABLES, SCOPE_COMMAND, canonical, ceiling_for, first_
 
 __all__ = ["cmd_render", "block", "apply", "tilde", "is_ledger", "block_bytes", "growth",
            "tail_note", "tree_file", "list_gate", "gate_said", "holds_markers", "invited",
-           "hand_said", "companion_agents", "seed_agents_text",
+           "hand_said", "companion_agents", "seed_agents_text", "same_file", "hard_names",
+           "link_again",
            "BEGIN", "END", "TARGET", "AGENTS_TARGET", "GATES"]
 
 BEGIN = "<!-- BEGIN GENERATED: decisions -->"
@@ -86,13 +89,103 @@ TARGET = "CLAUDE.md"
 AGENTS_TARGET = "AGENTS.md"
 
 
-def companion_agents(path, into=None):
+def same_file(first, second):
+    """True when two paths are one file: for a `first` that exists, the same device and
+    inode (a symbolic or a hard link, or another case on a case-insensitive disk); else the
+    same resolved path, as a link to a file not yet written."""
+    if os.path.exists(first):
+        try:
+            return os.path.samefile(first, second)
+        except OSError:
+            return False
+    return os.path.realpath(first) == os.path.realpath(second)
+
+
+def identity(name):
+    """The device, inode, size and modification time in nanoseconds of the name itself, never
+    of what a link names; None where it is absent. The last two tell a save in place. The
+    inode's own change time is no part of it: a replace of the file's other name moves it."""
+    try:
+        found = os.lstat(name)
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
+
+
+def hard_names(path):
+    """The AGENTS.md beside `path` where it is one file with `path` by a hard link: its real
+    path, with its `identity`. Only where `path` is the CLAUDE.md of its folder, in any case
+    where the disk folds it; a write of any other file parts the names, so its header never
+    reaches CLAUDE.md. A write replaces the file at `path`'s real path, so this name would be
+    left on the old one; `link_again` takes it after the write. A symbolic link that spells
+    CLAUDE.md in another case, on a disk that folds it, is no hard link."""
+    if not os.path.exists(path):
+        return {}
+    folder, given = os.path.split(os.path.abspath(path))
+    if given != TARGET and not (_case_blind(folder) and _fold(given, True) == _fold(TARGET, True)):
+        return {}
+    real = os.path.realpath(path)
+    name = os.path.realpath(os.path.join(folder, AGENTS_TARGET))
+    kept = identity(name)
+    if name.casefold() == real.casefold() or kept is None or kept != identity(real):
+        return {}
+    return {name: kept}
+
+
+def link_again(path, names, verb, err):
+    """Make each of `names` (`hard_names`, read before `path` was written) a hard link of the
+    file now at `path`, by one rename each, so no name is ever absent. Return the names that
+    are links of it now. A name that another process has replaced, deleted, turned into a link
+    or saved in place since is left as it is, with a warning on `err`: its identity is read
+    directly before the rename. What is put there between that look and the rename is not told
+    apart, and is replaced."""
+    real, linked = os.path.realpath(path), []
+    for name, kept in names.items():
+        if same_file(name, real):
+            linked.append(name)
+            continue
+        try:
+            fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=os.path.dirname(name))
+            os.close(fd)
+            os.unlink(temp)  # `os.link` takes a free name alone
+            os.link(real, temp)
+            try:
+                ours = identity(name) == kept
+                if ours:
+                    os.replace(temp, name)
+            except OSError:
+                os.unlink(temp)
+                raise
+            if not ours:
+                os.unlink(temp)
+        except OSError as why:
+            ours = identity(name) == kept
+            if ours:
+                raise Refusal("%s: %s is written, and %s, a hard link of it before, could not "
+                              "be linked to it again: %s; it holds the old text"
+                              % (verb, display(path), display(name), why.strerror or why))
+        if ours:
+            linked.append(name)
+        else:
+            err.write("%s: warning: %s is left as it is: it was a hard link of %s, and "
+                      "another process changed it during the write\n"
+                      % (verb, display(name), display(path)))
+    return linked
+
+
+def companion_agents(path, into=None, relinks=False):
     """Return the AGENTS.md path beside `path` when `into` is unset and AGENTS.md exists
-    with GENERATED markers; else None."""
+    with GENERATED markers; else None. An AGENTS.md that is one file with the CLAUDE.md
+    beside it is no companion. `relinks` says the caller keeps a hard link (`link_again`);
+    for one that does not, its write parts the two names, so a hard-linked AGENTS.md stays
+    a companion and neither name is left stale."""
     if into:
         return None
     cand = os.path.join(os.path.dirname(path), AGENTS_TARGET)
     if is_ledger(cand, path) or not os.path.exists(cand):
+        return None
+    claude = os.path.join(os.path.dirname(path), TARGET)
+    if same_file(cand, claude) and (relinks or not hard_names(claude)):
         return None
     try:
         old = read_text(cand)
@@ -145,23 +238,142 @@ def _owners(path):
 
 
 def _below(path, folder):
-    """`path` is strictly below `folder`, by its spelling or by both real paths."""
-    pairs = ((os.path.abspath(path), os.path.abspath(folder)),
-             (os.path.realpath(path), os.path.realpath(folder)))
-    return any(p.startswith(f.rstrip(os.sep) + os.sep) for p, f in pairs)
+    """`path` is strictly below `folder` (`_tail`)."""
+    return _tail(path, folder) is not None
+
+
+def _tail(path, folder):
+    """The names that lead from `folder` down to `path` when `path` is strictly below it
+    (`_match`), else None."""
+    found = _match(path, folder)
+    return None if found is None else found[0]
+
+
+def _match(path, folder):
+    """(names, spelled) when `path` is strictly below `folder`, by its spelling, by both real
+    paths, else by the file system (`_tail_by_file`): the names that lead from `folder` down
+    to `path`, and whether they are `path`'s own spelled names, so each folder they pass is
+    below `folder` too; None when it is not. dc3 R8: an empty `folder`, a home of `/` with
+    its separator stripped, is the root, never the working folder. dc3 R9: strict at the root
+    too, so `/` is not below itself."""
+    folder = folder or os.sep
+    spelled, top = os.path.abspath(path), os.path.abspath(folder)
+    if spelled != top and spelled.startswith(top.rstrip(os.sep) + os.sep):
+        return spelled[len(top.rstrip(os.sep)) + 1:].split(os.sep), True
+    real, real_top = os.path.realpath(spelled), os.path.realpath(top)
+    if real != real_top and real.startswith(real_top.rstrip(os.sep) + os.sep):
+        return real[len(real_top.rstrip(os.sep)) + 1:].split(os.sep), False
+    if os.sep in (top, real_top):
+        return None  # dc3 R9: the root holds every other path by its spelling already
+    place = _place(top)
+    if place[0] is None:
+        return None
+    for n, walked in enumerate((spelled, real)):
+        found = _tail_by_file(walked, place)
+        if found is not None:
+            return found, n == 0
+    return None
+
+
+_PC_CASE_SENSITIVE = 11  # darwin's pathconf name; Python's table lacks it
+
+
+def _identity(path):
+    try:
+        found = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return found.st_dev, found.st_ino
+
+
+def _place(path):
+    """(identity, names) of the absolute `path`: the (device, inode) of its deepest existing
+    folder (or itself), and the names below that folder, none existing."""
+    names = []
+    while True:
+        found = _identity(path)
+        up = os.path.dirname(path)
+        if found is not None or up == path:
+            return found, names[::-1]
+        names.append(os.path.basename(path))
+        path = up
+
+
+def _case_blind(folder):
+    """True where the volume holding the existing `folder` folds letter case, as the session
+    plugin's reader decides it; False where it cannot tell."""
+    if sys.platform == "darwin":
+        try:
+            return os.pathconf(folder, _PC_CASE_SENSITIVE) == 0
+        except (OSError, ValueError):
+            pass
+    probe = folder
+    while True:
+        up, name = os.path.split(probe)
+        other = name.swapcase()
+        if other != name:
+            try:
+                return os.path.samestat(os.lstat(probe), os.lstat(os.path.join(up, other)))
+            except (OSError, ValueError):
+                return False
+        if up == probe:
+            return False
+        probe = up
+
+
+def _fold(name, blind):
+    """`name` in NFC, casefolded where the volume folds case (`blind`)."""
+    name = unicodedata.normalize("NFC", name)
+    return name.casefold() if blind else name
+
+
+def _tail_by_file(path, place):
+    """dc3, the batch read's B1 and B2: the names from the folder `place` (`_place`) down to
+    the absolute `path`, when the file system puts `path` strictly below it; else None. Each
+    existing folder above `path` is matched by (device, inode), so neither letter case on a
+    volume that folds it, nor NFD against NFC, nor the `/System/Volumes/Data` firmlink
+    separates two spellings of one folder. Where the folder does not exist, `path`'s deepest
+    existing folder must be the folder's, and the names below it are compared in NFC, and
+    casefolded where that volume folds case. One stat a folder: O(depth)."""
+    want, rest = place
+    names, here, held = [], path, False
+    while True:
+        found = _identity(here)
+        if found is not None and not held:
+            held = True
+            if rest:  # the folder is absent, so it lies below `here` if anywhere
+                if found != want:
+                    return None
+                blind = _case_blind(here)
+                missing = names[::-1]
+                if len(missing) > len(rest) and [_fold(n, blind) for n in missing[:len(rest)]] \
+                        == [_fold(n, blind) for n in rest]:
+                    return missing[len(rest):]
+                return None
+        if found is not None and found == want and here != path:
+            return names[::-1]
+        up = os.path.dirname(here)
+        if up == here:
+            return None
+        names.append(os.path.basename(here))
+        here = up
 
 
 def _gate_line(target, base=None):
     """(list, line) for `target` by `list_gate`'s layers, or None for an exempt file. d48
     R8: in the folder layer, `base`, a folder above `target`, holds the list and the line
-    is `target` relative to it."""
+    is `target` relative to it. dc3 R1: the owner's list takes only the user-scoped files
+    (hq ADR 124), so a file in no checkout, outside the owner's config folder and
+    `~/.claude`, and not below the home folder, by its spelled or its real path or by the
+    file system (`_tail`: letter case, NFD and the firmlink name one folder), is exempt,
+    wherever the system's temp folder is."""
     home = os.path.expanduser("~").rstrip(os.sep)
     spelled = os.path.abspath(target)
     # d39 R7: the owner's folders are tested on the spelled path first, so the owner's file
     # that is a link into a checkout (a dotfiles one) stays the owner's; the spelled pair
     # alone (r1 F2), so a config folder that links into a checkout does not take a file
     # spelled inside that checkout.
-    owners = (_owner_folder(), os.path.join(home, ".claude"))
+    owners = (_owner_folder(), os.path.join(home or os.sep, ".claude"))  # dc3 R8
     if any(spelled.startswith(os.path.abspath(f).rstrip(os.sep) + os.sep) for f in owners) \
             and not GATE_EXEMPT.intersection(spelled.split(os.sep)[:-1]):
         return os.path.join(_owner_folder(), GATES), (
@@ -180,17 +392,18 @@ def _gate_line(target, base=None):
         return None
     if not _owners(target) and _below(folder, home):
         anchor = os.path.abspath(base) if base is not None else None
-        if anchor is not None and _below(target, anchor):
-            return os.path.join(anchor, ".claude", GATES), "/".join(
-                os.path.relpath(target, anchor).split(os.sep))
+        rel = _tail(target, anchor) if anchor is not None else None
+        if rel is not None:
+            return os.path.join(anchor, ".claude", GATES), "/".join(rel)
         return os.path.join(folder, ".claude", GATES), os.path.basename(target)
-    if not _owners(target) and not _below(target, home) \
-            and _below(real, tempfile.gettempdir()):
-        # s4f4 R1: a file in the system's temp folder, outside the home folder and any
-        # checkout, goes on no list, so a temp ledger leaves no line in the owner's list
+    if not _owners(target) and not _below(target, home):
+        # dc3 R1: an allow list of places, never a deny list of temp roots; this replaces
+        # s4f4 R1's test against the system's temp folder, which a scratch folder under
+        # another temp root passed, so a trial render wrote the owner's live list
         return None
+    rel = _tail(target, home)
     return os.path.join(_owner_folder(), GATES), (
-        "~/" + target[len(home) + 1:] if target.startswith(home + os.sep) else target)
+        "~/" + "/".join(rel) if rel is not None else target)
 
 
 def _spelled(path):
@@ -211,8 +424,10 @@ def list_gate(target, err=None, verb="render", base=None):
     checkout's `.claude/edit-gates`, relative to its top level; else a file under the owner's
     config folder (or `~/.claude`) in the owner's list, as `~/` under the home folder; else
     a file whose folder is below the home folder (a tree folder's) in that folder's
-    `.claude/edit-gates`, by its name; else the owner's list, absolute, except a file in the
-    system's temp folder (s4f4 R1), which goes on no list. Never a file under a
+    `.claude/edit-gates`, by its name; else, for a file directly in the home folder, the
+    owner's list, as `~/`. dc3 R1: the owner's list takes only the user-scoped files (hq ADR
+    124), so a file outside the home folder and every checkout goes on no list, a scratch
+    or temp folder's among them, and nothing is written on `err`. Never a file under a
     `tests`, `testdata` or `fixtures` folder. d48 R8: with `base`, the folder layer's file
     is listed in `base`'s list, relative to `base`; `target` may be a glob, written as
     spelled. Never raises: a list it cannot write is one warning on `err` (r1 F2). Returns
@@ -294,23 +509,38 @@ def _checkout_warning(gates, top, up, n, line, keep):
 
 
 def _lower_layer(line, home):
-    """The checkout or the listed folder below the home folder that owns an owner's line."""
+    """The checkout or the listed folder below the home folder that owns an owner's line.
+    dc3: one `_match` places the line's folder; when it matched by the folder's spelled
+    names, the folders those names pass are below the home folder and the walk up checks
+    them alone, so a deep line costs O(depth); else each step asks `_below` again."""
     full = home + line[1:] if line.startswith("~/") else line
     if not full.startswith("/") or _owners(full):
         return None
     layer, folder = _checkout_top(full), os.path.dirname(full)
-    while layer is None and _below(folder, home):
+    if layer is not None:
+        return layer
+    found = _match(folder, home)
+    steps = len(found[0]) if found is not None and found[1] else 0
+    while found is not None:
         if os.path.isfile(os.path.join(folder, ".claude", GATES)):
-            layer = folder
-        folder = os.path.dirname(folder)
-    return layer
+            return folder
+        up, steps = os.path.dirname(folder), steps - 1
+        if up == folder:
+            return None  # dc3 R9: the walk up ends at the root
+        folder = up
+        if steps <= 0 and (found[1] or not _below(folder, home)):
+            return None
+    return None
 
 
 def gate_warnings(path):
     """d38 R2, for `--lint`: a line of the ledger's checkout's list that is absolute, starts
     with `~` or `..`, or whose first segment names a folder beside the checkout; a `/` or
     `~/` line of the owner's list, outside its config folder, that lies in a checkout or
-    under a folder below the home folder that holds its own list."""
+    under a folder below the home folder that holds its own list. dc3 R4: a `/` line of the
+    owner's list outside its config folder, the home folder and every checkout, which no
+    verb lists, so a line an older version left is found; a line the warning before names
+    gets that one alone."""
     found, top = [], _checkout_top(os.path.abspath(path))
     keep = "a checkout's list holds its own files, relative to its top level"
     if top is not None:
@@ -333,7 +563,26 @@ def gate_warnings(path):
             found.append("%s:%d: `%s` lies under %s, a layer with a list of its own; the "
                          "owner's list holds the user-scoped files" % (real_tilde(owner), n,
                                                                       line, real_tilde(layer)))
+            continue
+        try:
+            stray = _stray(line, home)
+        except (OSError, ValueError):
+            continue  # r1 F1
+        if stray:
+            found.append("%s:%d: `%s` lies outside the home folder and any checkout; no verb "
+                         "lists such a file, and deleting the line lifts its gate"
+                         % (real_tilde(owner), n, line))
     return found
+
+
+def _stray(line, home):
+    """dc3 R4: an owner's `/` line that no verb lists (R1): outside the owner's config folder
+    and `~/.claude`, not below the home folder and in no checkout, by real or spelled path;
+    the folders matched by the file system (`_tail`), so a live line that names a home
+    folder's file in another spelling is never called stray."""
+    if not line.startswith("/") or _owners(line) or _below(line, home):
+        return False
+    return _checkout_top(os.path.realpath(line)) is None and _checkout_top(line) is None
 
 
 def short_tail(text):
@@ -385,14 +634,8 @@ def tilde(path):
 
 
 def is_ledger(target, ledger):
-    """True when `target` is the ledger file: for a target that exists, the same file (a
-    hard link, or another case on a case-insensitive disk); else the same resolved path."""
-    if os.path.exists(target):
-        try:
-            return os.path.samefile(target, ledger)
-        except OSError:
-            return False
-    return os.path.realpath(target) == os.path.realpath(ledger)
+    """True when `target` is the ledger file (`same_file`)."""
+    return same_file(target, ledger)
 
 
 def fold_tails(text):
@@ -764,14 +1007,18 @@ def cmd_tree(args, ledger, path, out, err, ceiling):
     was, crlf = disk_text(target), keeps_crlf(target)
     # s4f2 review r1 B2: by the module's `commit_texts`, which a format-2 `render` joins
     # to the write of its ledger, so a failure at any replace leaves no file written
+    linked = hard_names(target)
     commit_texts([(target, text)])
-    gates = list_gate(target, err)
+    linked = link_again(target, linked, "render", err)
+    gates = [(name, list_gate(name, err)) for name in [target] + linked]
     out.write("render: wrote %s: %s\n" % (display(target), growth(was, text, crlf)))
-    gate_said(out, "render", [(target, gates)])
+    gate_said(out, "render", gates)
     return 0
 
 
 def cmd_render(args, path, out, err):
+    if getattr(args, "repair", False):
+        raise Refusal("render: --repair serves a format-2 ledger (ADR 12); nothing written")
     ledger, problems = lint(path)
     if problems:
         for name, line, message in problems:
@@ -879,7 +1126,7 @@ def render_block(args, ledger, path, out, err):
     new = apply(old, block(ledger, path, target), display(target))
     if args.check:
         rc = check(old, new, ledger, path, target, out, err, ceiling)
-        comp = companion_agents(path, args.into)
+        comp = companion_agents(path, args.into, relinks=True)
         if comp is not None:
             old_a = read_text(comp)
             refuse_another(old_a, comp, path, "render")
@@ -898,8 +1145,9 @@ def render_block(args, ledger, path, out, err):
         notes.append((target, was, new, crlf))
     want_agents = getattr(args, "agents_md", False) and not args.into
     comp = (os.path.join(os.path.dirname(path), AGENTS_TARGET) if want_agents
-            else companion_agents(path, args.into))
-    if comp is not None and not is_ledger(comp, path):
+            else companion_agents(path, args.into, relinks=True))
+    linked = hard_names(target)
+    if comp is not None and not is_ledger(comp, path) and not same_file(comp, target):
         old_a = read_text(comp) if os.path.exists(comp) else ""
         if want_agents and not holds_markers(old_a):
             apply(old_a, "", display(comp))
@@ -925,6 +1173,7 @@ def render_block(args, ledger, path, out, err):
                 notes.append((comp, was_a, new_a, crlf_a))
     if writes:
         commit_texts(writes)
+        linked = link_again(target, linked, "render", err)
     listed = []
     for dest, before, after, crlf_d in notes:
         if after is None:
@@ -932,6 +1181,7 @@ def render_block(args, ledger, path, out, err):
         else:
             out.write("render: wrote %s: %s\n" % (display(dest), growth(before, after, crlf_d)))
         listed.append((dest, list_gate(dest, err)))
+    listed += [(name, list_gate(name, err)) for name in linked]
     gate_said(out, "render", listed)
     return 0
 

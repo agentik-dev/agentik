@@ -2,6 +2,20 @@
 
 Versions follow `.claude-plugin/plugin.json`. Dates are commit dates.
 
+## 0.19.1 (2026-12-15)
+
+- The committed check reads `style.packs` and `style.extra_corpora` from the plugin and the committed project file alone, as it reads `gate.*`. It ignores an inherited `RESPEAK_PACKS`, an ignored local file and the user's `extra_corpora`, and names each dropped key. `respeak-check.sh --packs a,b` changes the packs for one run.
+- A selection that names no pack is exit 2 in the launcher, the measure and the check: `--packs ''`, `--packs ,`, `style.packs: []` or `null` with no extra corpora. Before, the measure read no rules and passed.
+- `respeak-render.sh` loads the selected packs once before its first narrator round. An unknown pack, a selection of no pack or one entry in two packs is exit 2 with no runner started, never a style failure after two rounds.
+
+## 0.19.0 (2026-12-15)
+
+- The corpus is two packs under `plugin/corpus/packs/`. `core-clarity` holds 41 plain-language rules in 5,358 bytes: pleasantries, hedging, self-narration, summary openers, unsourced attribution and knowledge-cutoff disclaimers. `agentik-house` holds every other entry and the other three files. No entry's text changed. Joined in that order, the two packs equal the corpus of 0.18.6, and the measure reports the same hits over them.
+- `style.packs` names the packs to read, in order; the default is `[core-clarity, agentik-house]`, so every render and every check reads what it read before. Only a project file sets it. `style.extra_corpora` lists pack folders read after them; the user's list comes first, then the project's. An entry in two packs stops the measure with exit 2 and names both.
+- `respeak-measure.py` takes `--packs a,b` and `--suggestions <file>`; `--corpus <file>` still reads one file and its sibling. `respeak-check.sh` passes a project's `.claude/respeak/suggestions.yaml` as `--suggestions`, so it replaces the packs' joined file as before.
+- `agentik-respeak render`, `check` and `measure` run the three scripts. Each takes `--packs a,b` in place of `style.packs`.
+- The narrator's description states the default's size: 48,523 bytes.
+
 ## 0.18.5 (2026-12-12)
 
 - `/respeak:include` takes a folder below the git top as its root only where that folder's `.claude/respeak/config.yaml` is a regular file, a link to one included. A dangling link, a folder of that name or a link to a folder is no config: the search goes on to the parent, and with none found the root is the git top.

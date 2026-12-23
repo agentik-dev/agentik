@@ -17,8 +17,9 @@ The working folder is on sys.path, so a step imports the repo's tests.
 The subset: English keywords; Feature (Business Need, Ability), Background, Scenario
 (Example), Scenario Outline (Scenario Template) with one or more Examples (Scenarios)
 tables; tag lines, a comment after a tag; comment lines; description text under a title;
-a data table or a doc string after a step. A cell escapes \|, \\ and \n; a doc string is
-fenced by three double quotes or three backticks and loses up to its fence's indentation;
+a data table or a doc string after a step. A cell escapes \|, \\ and \n, and is trimmed of
+whitespace at its ends but keeps an escaped \n; a doc string is fenced by three double
+quotes or three backticks and loses up to its fence's indentation;
 <name> in an outline's step text, table cells and doc string takes the Examples row's
 value. Every file is read before any step runs, and anything else is refused with
 path:line and exit 2: Rule, Examples outside an outline, a table row with no step, a step
@@ -34,9 +35,13 @@ tags of the feature, the outline and that row's table; a Background is one backg
 element before each scenario. A step no pattern matches is undefined, a step two patterns
 match is ambiguous, and each later step of the scenario is skipped; a cleanup is an after
 hook. A scenario with no step of its own fails; a Background's steps do not count. One
-line a scenario on standard output: <uri>:<line> passed|failed <name>.
+line a scenario on standard output: <uri>:<line> passed|failed <name>, where the name
+escapes each line break (\n, \u2028, ...).
 
 Exit 0 when every scenario passed, 1 when one did not, 2 on a refusal or a usage error.
+A run whose feature files hold no runnable scenario is refused with exit 2 before the steps
+folder is read. Parse and steps run in a child process that writes a completion record as
+its last act, so a step that ends or replaces the process exits 1 instead of 0.
 The runner refuses to run with asserts stripped (python -O or PYTHONOPTIMIZE). A report
 left at --out by an earlier run is removed first, and a --out that cannot be written is
 exit 2 before any step runs. A step that raises fails its scenario, whatever it raises but
@@ -48,6 +53,7 @@ import inspect
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -68,8 +74,17 @@ COMMENT = re.compile(r"\s#")
 SPACE = re.compile(r"\s")
 CELL_ESCAPES = {"|": "|", "\\": "\\", "n": "\n"}
 PARAMETER = re.compile(r"<([^<>]*)>")
+# The characters str.splitlines breaks at; a printed name shows each as its escape.
+LINE_BREAKS = re.compile(r"[\n\x0b\x0c\r\x1c-\x1e\x85\u2028\u2029]")
 NO_TITLE = "The tags here precede no Feature, Scenario or Examples line."
 HOLDS_STEPS = ("background", "scenario", "outline")
+_DONE_ENV = "_GHERKIN_RUN_DONE"
+# The mark _run_in_child puts first in its child's arguments; only a run that carries it acts
+# as the child, and only on a channel that parses and names an open pipe.
+_CHILD_MARK = "--_gherkin-run-child"
+_CHANNEL = re.compile(r"\A([0-9]{1,9}):([0-9a-f]{32})\Z")
+# stat.S_ISFIFO's test, written out: the runner imports only the modules gr1's shape test lists.
+_S_IFMT, _S_IFIFO = 0o170000, 0o010000
 # The after hook a scenario with no step of its own gets, so a report reader fails it too.
 NO_STEP = {"match": {"location": "gherkin-run: no step of its own"},
            "result": {"status": "failed", "duration": 0,
@@ -118,8 +133,20 @@ def _title(line):
     return None, None
 
 
+def _trim(cell):
+    """`cell` without the whitespace at its ends, each line feed kept: in a cell, only an
+    escape makes one."""
+    i, j = 0, len(cell)
+    while i < j and cell[i] != "\n" and cell[i].isspace():
+        i += 1
+    while j > i and cell[j - 1] != "\n" and cell[j - 1].isspace():
+        j -= 1
+    return cell[i:j]
+
+
 def _cells(path, n, line):
-    """The cells of the table row `line`, which starts with `|`, unescaped and trimmed."""
+    """The cells of the table row `line`, which starts with `|`, unescaped and trimmed; an
+    escaped line feed at a cell's end is kept, and one after the last `|` is refused."""
     cells, cell, i = [], "", 1
     while i < len(line):
         ch = line[i]
@@ -128,12 +155,12 @@ def _cells(path, n, line):
             i += 2
             continue
         if ch == "|":
-            cells.append(cell.strip())
+            cells.append(_trim(cell))
             cell = ""
         else:
             cell += ch
         i += 1
-    if cell.strip():
+    if _trim(cell):
         raise Refused(path, n, "The table row does not end with `|`.")
     return cells
 
@@ -398,11 +425,17 @@ def run_feature(feature, uri):
             element["after"] = hooks
         elements.append(element)
         print("%s:%d %s %s" % (uri, one["line"], "passed" if passed else "failed",
-                               one["name"]), flush=True)
+                               _one_line(one["name"])), flush=True)
         ok = ok and passed
     return {"uri": uri, "id": uri, "keyword": feature["keyword"], "name": feature["name"],
             "line": feature["line"], "description": "", "tags": feature["tags"],
             "elements": elements}, ok
+
+
+def _one_line(name):
+    """`name` with each character a line breaks at written as its escape, so a scenario
+    prints one line."""
+    return LINE_BREAKS.sub(lambda m: m.group(0).encode("unicode_escape").decode("ascii"), name)
 
 
 def _usage(why):
@@ -507,16 +540,37 @@ def _load(steps_dir):
     return None
 
 
-def main(argv):
+def _interp_flags():
+    """Interpreter flags forwarded to the child so -I, -E, -s and -B hold there."""
+    flags = []
+    if sys.flags.isolated:
+        flags.append("-I")
+    else:
+        if sys.flags.ignore_environment:
+            flags.append("-E")
+        if sys.flags.no_user_site:
+            flags.append("-s")
+    if sys.flags.dont_write_bytecode:
+        flags.append("-B")
+    if sys.flags.no_site:
+        flags.append("-S")
+    if getattr(sys.flags, "safe_path", False) and not sys.flags.isolated:
+        flags.append("-P")
+    if sys.pycache_prefix:
+        flags.extend(["-X", "pycache_prefix=" + sys.pycache_prefix])
+    return flags
+
+
+def _parse_argv(argv):
+    """Parse CLI arguments: ('help', None), ('usage', why), or ('ok', (steps_dir, given, out, paths))."""
     steps_dir, out, paths, i = "features/steps", None, [], 0
     while i < len(argv):
         arg = argv[i]
         if arg in ("-h", "--help"):
-            print(__doc__.strip())
-            return 0
+            return "help", None
         if arg in ("--steps", "--out"):
             if i + 1 >= len(argv) or not argv[i + 1]:
-                return _usage("%s takes a value" % arg)
+                return "usage", "%s takes a value" % arg
             if arg == "--steps":
                 steps_dir = argv[i + 1]
             else:
@@ -524,14 +578,78 @@ def main(argv):
             i += 2
             continue
         if arg.startswith("-") or not arg:
-            return _usage("unknown argument %r" % arg)
+            return "usage", "unknown argument %r" % arg
         paths.append(arg)
         i += 1
     if not paths:
-        return _usage("no feature file or folder named")
+        return "usage", "no feature file or folder named"
     given = out
     if out:
         out = os.path.abspath(out)
+    return "ok", (steps_dir, given, out, paths)
+
+
+def _run_in_child(argv):
+    """Run parse and steps in a child interpreter and require its completion record (R6)."""
+    r_fd, w_fd = os.pipe()
+    token = os.urandom(16).hex()
+    child_env = dict(os.environ)
+    child_env[_DONE_ENV] = "%d:%s" % (w_fd, token)
+    cmd = ([sys.executable] + _interp_flags() + [os.path.abspath(__file__), _CHILD_MARK]
+           + list(argv))
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(cmd, env=child_env, pass_fds=(w_fd,))
+        finally:
+            os.close(w_fd)
+            w_fd = -1
+        code = proc.wait()
+        os.set_blocking(r_fd, False)
+        chunks = []
+        while True:
+            try:
+                part = os.read(r_fd, 64)
+            except BlockingIOError:
+                break
+            if not part:
+                break
+            chunks.append(part)
+            if sum(len(c) for c in chunks) >= 128:
+                break
+        record = b"".join(chunks).decode("ascii", "replace").strip()
+    except KeyboardInterrupt:
+        if proc is not None:
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        return 130
+    finally:
+        if w_fd >= 0:
+            os.close(w_fd)
+        os.close(r_fd)
+    if record == "%s %d" % (token, code):
+        return code
+    print("gherkin-run: the run ended before its end (exit %d); a step ended the process" % code,
+          file=sys.stderr)
+    return 1
+
+
+def _run_direct(argv):
+    kind, parsed = _parse_argv(argv)
+    if kind == "help":
+        print(__doc__.strip())
+        return 0
+    if kind == "usage":
+        return _usage(parsed)
+    steps_dir, given, out, paths = parsed
+    if out:
         if _an_input(out, paths, steps_dir):
             print("gherkin-run: %s: --out names an input of this run: a named feature file, "
                   "or a .feature or .py file in a named folder or the steps folder" % given,
@@ -573,6 +691,9 @@ def main(argv):
             refused = True
     if refused:
         return 2
+    if not any(feature["scenarios"] for _, feature in features):
+        print("gherkin-run: no scenario to run in %s" % ", ".join(paths), file=sys.stderr)
+        return 2
     if not os.path.isdir(steps_dir):
         print("gherkin-run: %s: the steps folder does not exist" % steps_dir, file=sys.stderr)
         return 2
@@ -594,6 +715,74 @@ def main(argv):
         print("gherkin-run: %s: %s" % (given, problem), file=sys.stderr)
         return 2
     return 0 if ok else 1
+
+
+def _child_channel(channel):
+    """The record's descriptor and token where `channel` parses and names an open pipe, else
+    None."""
+    match = _CHANNEL.match(channel or "")
+    if not match:
+        return None
+    w_fd = int(match.group(1))
+    try:
+        if os.fstat(w_fd).st_mode & _S_IFMT != _S_IFIFO:
+            return None
+    except (OSError, OverflowError):
+        return None
+    return w_fd, match.group(2)
+
+
+def main(argv):
+    channel = os.environ.pop(_DONE_ENV, None)
+    if argv[:1] == [_CHILD_MARK]:
+        argv = argv[1:]
+        if sys.argv[1:2] == [_CHILD_MARK]:
+            del sys.argv[1]
+        found = _child_channel(channel)
+        if found is None:
+            print("gherkin-run: the child's record channel is not an open pipe this run's "
+                  "parent named; run gherkin-run without %s" % _CHILD_MARK, file=sys.stderr)
+            return 2
+        w_fd, token = found
+        os.set_inheritable(w_fd, False)
+        try:
+            code = _run_direct(argv)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            try:
+                os.write(w_fd, ("%s %d\n" % (token, code)).encode("ascii"))
+            except OSError:
+                pass
+            return code
+        finally:
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+    kind, parsed = _parse_argv(argv)
+    if kind == "help":
+        print(__doc__.strip())
+        return 0
+    if kind == "usage":
+        return _usage(parsed)
+    steps_dir, given, out, paths = parsed
+    if out:
+        if _an_input(out, paths, steps_dir):
+            print("gherkin-run: %s: --out names an input of this run: a named feature file, "
+                  "or a .feature or .py file in a named folder or the steps folder" % given,
+                  file=sys.stderr)
+            return 2
+        try:
+            if os.path.lexists(out) and not os.path.isdir(out):
+                os.unlink(out)
+        except OSError as exc:
+            print("gherkin-run: %s: %s" % (given, exc.strerror), file=sys.stderr)
+            return 2
+    if sys.flags.optimize:
+        print("gherkin-run: Python runs with asserts stripped (-O or PYTHONOPTIMIZE), so a "
+              "step's assert would never fail; run it without them.", file=sys.stderr)
+        return 2
+    return _run_in_child(argv)
 
 
 if __name__ == "__main__":

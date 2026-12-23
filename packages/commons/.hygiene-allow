@@ -54,12 +54,24 @@ tests/test_hygiene.py: renamed
 # row mr3e-converge R9: the doc gate's source names the old relay packet stems in its GRANDFATHERED
 # comment, the lint's own word, as every component that held this copy already allows
 scripts/doclint: renamed  # the doc gate's source, copied by the sync
+# the doc gate's test quotes an old packet's command after a backtick, in its whole-suite fixture
+tests/test_doclint.py: renamed
 
 # the guide's alias paragraph lists the old names; the guide names the five tools
 GUIDE.md: renamed,sibling
 
 # the copyright line names its holder
 LICENSE: person
+
+# row s2-prep-repo-config: the strict config reader's known keys include the respeak tool's
+# section key, `respeak:` (ruling R3), which the sibling group reads; the module names it in
+# its key set and docstring, the test in a fixture and its assertion (the coordinator's R11)
+lib/agentik_core/repo_config.py: sibling
+tests/test_repo_config.py: sibling
+
+# row s2-prep-repo-config: this file's own comments name the keys its rows allow, so the comment
+# above spells the section key the sibling group reads (the coordinator's R13)
+.hygiene-allow: sibling
 
 # fk1-sources' first commits wrote the ssh form of the suite's hosting URL, user, host and
 # repo, which the email group reads; a URL's form, no address (the files now split it)
@@ -119,3 +131,32 @@ records: out
 # row mr2-commons: the component test's git fixture sets a made-up committer address under the
 # reserved .invalid domain, which the email group reads; no one's address (the coordinator's ruling)
 tests/test_mr2_component.py: email
+
+# row s2-prep-settle-ancestry R9: the screen's structural names list the ledger file and its log
+# folder, which the sibling group reads as a tool's name; the component's word, no tool named
+lib/agentik_core/settle.py: sibling
+# row s2-prep-settle-ancestry R9: the cutover check's root lookup of ADR 142 names the ledger file
+# and its folder, which the sibling group reads as a tool's name; no tool named
+lib/agentik_core/ancestry.py: sibling
+# row s2-prep-settle-ancestry R9: the screen's fixtures name ledger paths as a ledger is named, and
+# commit as made-up authors at the reserved .invalid domain, which the email group reads
+tests/test_settle.py: sibling,email
+# row s2-prep-settle-ancestry R9: the replay's fixtures name a ledger and its folder, and commit as
+# made-up authors at the reserved .invalid domain, which the email group reads
+tests/test_ancestry.py: sibling,email
+
+# row s2-live-wiring-bash-hook R3: the bash agreement test commits in a scratch repository as a
+# made-up author at the reserved .invalid domain, which the email group reads
+tests/test_s2_sweep_pipes.py: email
+
+# row s2-cli-work-repo-search (I1): Draft 155 checks DECISIONS.md/decisions/ presence and R2
+# preserves backlog-schema parity (agentik.decisions.backlog/1), which the sibling group reads
+lib/agentik_core/repo_cli.py: sibling
+lib/agentik_core/work_cli.py: sibling
+tests/test_i1_work_repo_search.py: sibling
+
+# row s2-cli-work-repo-search-2-b R14: the test names the decisions launcher it puts first on PATH
+tests/test_i1_fix_work_findings.py: sibling
+
+# row s2-statedb-schema-2-c R12: the test puts a fake decisions launcher, by that tool's name, first on PATH
+tests/test_statedb_schema2_reads.py: sibling

@@ -193,11 +193,14 @@ class FullReadTest(SpecRevisionsBase):
 class CheckFormTest(SpecRevisionsBase):
 
     def test_a7_slow_read_returns_inside_the_wall(self):
+        # ft1: the bound is the interpreter's start, its imports and the 1 s wall, which took
+        # 2.4 s under a loaded check (gate job 7898): it is 15 s, and the read's stall 30 s, so
+        # a check that waited for the read still fails it
         ps = self.watcher()
-        self.spec(answer([entry("auth", 3, "/w/req/auth.md")]), sleep=5)
+        self.spec(answer([entry("auth", 3, "/w/req/auth.md")]), sleep=30)
         t0 = time.monotonic()
         rc, out, err = self.check("--ps", ps)
-        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertLess(time.monotonic() - t0, 15.0)
         self.assertEqual(rc, 1, err)
         self.assertEqual(out.splitlines(), ["✗  demo  demo: not running; start it: demo-start"])
         with open(self.pids, encoding="utf-8") as fh:

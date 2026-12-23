@@ -13,7 +13,7 @@ LINK = "Part of [agentik](https://github.com/agentik-dev): what each plugin does
 FENCE = "`" * 3
 
 
-def top(title="# agentik-murmur", block=("claude plugin marketplace add agentik-dev/agentik-commons; "
+def top(title="# agentik-murmur", block=("claude plugin marketplace add agentik-dev/agentik; "
                                          "claude plugin install murmur@agentik", "murmur --version"),
         use="Use it when a sitting needs a quiet word.", lang="sh", link=LINK, extra=(), blocks=1,
         tail="## Why it exists\n\nBecause.\n"):

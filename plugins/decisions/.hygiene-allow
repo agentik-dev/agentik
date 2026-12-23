@@ -38,6 +38,8 @@ README.md: sibling                      # the plugin's name and its install line
 pyproject.toml: sibling                 # the package is named for the plugin
 .claude/respeak/*: sibling              # this repo's own respeak config
 assets/*: sibling                       # the icon's file name
+features/steps/*: sibling               # the steps run the plugin's package and name its fixtures
+features/*.feature: sibling             # the feature files name the plugin's verbs and its spec records
 design/d17-four-verbs.md: sibling       # the design names the plugin
 design/d18-one-flow.md: sibling         # the design names the plugin
 design/d23-backlog-view.md: sibling     # the design names the plugin
@@ -75,6 +77,7 @@ decisions/proposed/*: sibling           # the draft ADRs, the same folder
 SPEC.md: sibling                        # the spec store's view, the statements naming the plugin
 spec/*.md: sibling                      # the spec records of the store
 spec/log.jsonl: sibling                 # the spec store's log
+spec/proposed/*: sibling                # the draft spec records, the same store
 # renamed (agentik-r1 6.1): the declared exceptions, each until r2 clears it
 .python-version: renamed        # c10's fallback, the virtualenv's name before the rename
 Makefile: renamed               # c10's fallback, respeak's virtualenv before the rename

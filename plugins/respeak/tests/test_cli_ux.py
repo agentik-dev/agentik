@@ -172,7 +172,7 @@ class CliUxTests(unittest.TestCase):
 
     def test_visible_screen_equals_no_color_and_violet_unknown(self):
         self._write_claude_stub(
-            market='[{"name":"agentik","source":"github","repo":"agentik-dev/agentik-commons"}]',
+            market='[{"name":"agentik","source":"github","repo":"agentik-dev/agentik"}]',
             plugins="not-json",
         )
         env_screen = self._base_env()

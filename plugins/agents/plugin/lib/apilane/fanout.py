@@ -203,7 +203,7 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=N
         warn.extend(day_warn(job.budget_usd, asked, day_sum, lane.max_day_usd, hard))
     if models is None:
         from apilane import types as _types
-        models = {name: t.model for name, t in _types.TYPES.items()}
+        models = {name: _types.model(name, lane=lane) for name in _types.TYPES}
     worst = pools.BudgetPool(job.budget_usd)
     floors = _floors(job)
     asks = pools.wants(job.max_shard_usd, job.budget_usd, floors)

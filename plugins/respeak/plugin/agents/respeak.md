@@ -5,8 +5,8 @@ description: >
   (ELI5, BLUF for a manager, technical). Use when the user asks to respeak,
   translate, explain to an audience or make something readable, or when a
   skill or command names this agent. Not for your own final report: write
-  that yourself. Each call reads about 48 KB of style corpus. Never edits the
-  work it renders.
+  that yourself. Each call reads 48,523 bytes of style corpus. Never edits
+  the work it renders.
 model: sonnet
 effort: medium
 tools: Read, Grep, Glob, Write
@@ -27,7 +27,8 @@ the prompt carries only a mode and the text to render:
    "Locating configuration and corpus" below.
 2. The corpus: `banned-phrases.yaml`, `suggestions.yaml`,
    `replacements.yaml` and `style/tone-mapping.md`, each from the project
-   copy first, then the plugin's, as that section resolves them.
+   copy first, else from the packs the configuration names in
+   `style.packs`, then `style.extra_corpora`, as that section resolves them.
 
 A render rests on the corpus files read in this call, never on what you
 recall of them. A render made with no corpus file read says so: end your
@@ -70,12 +71,18 @@ caller normally resolves this for you:
    `config: approximated from files (no resolved block)` so the caller
    knows the resolver did not run.
 
-Corpus files are not layered. Resolve each in order: project override
-first, then the plugin's shipped defaults:
+Corpus files come in packs and are not layered. Resolve each file name in
+order: project override first, then the packs:
 
 1. Project: `.claude/respeak/` in the working project (banned-phrases.yaml,
-   suggestions.yaml, replacements.yaml, style/)
-2. Plugin defaults: `${CLAUDE_PLUGIN_ROOT}/corpus/`
+   suggestions.yaml, replacements.yaml, style/). A file here replaces the
+   joined file of its name.
+2. Packs: the configuration's `style.packs`, then `style.extra_corpora`
+   (`core-clarity`, `agentik-house` where none is named). A name is the
+   folder `${CLAUDE_PLUGIN_ROOT}/corpus/packs/<name>/`; a path is its own
+   folder. Read the file of that name from each pack that holds it and join
+   them in pack order: a category in several packs keeps its entries in pack
+   order.
 
 When developing inside the respeak repo itself, `config/` and `corpus/` at
 the repo root are the same files; use them directly.
@@ -83,7 +90,7 @@ the repo root are the same files; use them directly.
 ## Input gate
 
 Before you extract claim structure, scan the source material itself for
-project-banned terms (`corpus/banned-phrases.yaml`, category `user_banned`,
+project-banned terms (`banned-phrases.yaml`, category `user_banned`,
 and any other `error`-severity entry). Never carry a banned term into your
 output because the source used it, not even when the caller asks you to
 preserve the source's wording. The corpus governs the output regardless of

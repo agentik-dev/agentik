@@ -23,6 +23,7 @@ decisions/proposed/*: sibling  # draft ADRs
 SPEC.md: sibling  # the spec store's view, the statements naming sibling tools
 spec/*.md: sibling  # the spec records of the store
 spec/log.jsonl: sibling  # the spec store's log
+spec/proposed/*: sibling  # the draft spec records, the same store
 .gitattributes: sibling  # the log's merge line names its folder
 HANDOFF.md: sibling  # build order naming sibling tools
 Makefile: sibling  # check and install targets
@@ -53,3 +54,17 @@ tests/*: sibling  # unit tests exercising sibling integrations
 # domain in the linked-component test's git fixture, which the email group reads; no one's address,
 # re-spelled since (hq ruling R11)
 tests/test_mr2_linked_component.py: email
+# row cm1-commons-3pkg-gherkin R8: the directory-source marketplace warning message id ends in the
+# word local after a dot, which the lan group reads as an mDNS host; no host is named (hq ruling)
+plugin/lib/agentik_suite/doctor.py: lan
+plugin/lib/agentik_suite/plan.py: lan
+plugin/lib/agentik_term/messages.md: lan
+tests/test_cm1_setup_market.py: lan
+
+# row s2-cli-work-repo-search (I1): vendored agentik_core modules from packages/commons (already
+# allowed under packages/commons/.hygiene-allow)
+plugin/lib/_vendor/agentik_core/ancestry.py: sibling
+plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
+plugin/lib/_vendor/agentik_core/repo_config.py: sibling
+plugin/lib/_vendor/agentik_core/settle.py: sibling
+plugin/lib/_vendor/agentik_core/work_cli.py: sibling

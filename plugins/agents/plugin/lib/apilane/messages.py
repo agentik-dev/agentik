@@ -130,6 +130,7 @@ TEXTS = {
                       "check.wall_sec or --timeout-sec, or raise -j." % DOOR,
     "ends.by.check": "fan-out {id}: ends by {at} at the latest ({rounds} rounds of helpers, each up "
                      "to {helper} s with its check)",
+    "detach.model": "Cannot confirm the planned api.opus_model. Check the user file and plan the job again.",
     "detach.starting": "fan-out {id}: starting",
     "detach.done": "fan-out {id}: detached, pid {pid}, {budget_usd_text} reserved; wait: "
                    "agentik agents fanout wait {id}",
@@ -204,7 +205,7 @@ TEXTS = {
                       "\"agentik agents install-cli\" again." % DOOR,
     "lane.usage": "usage: agentik agents fanout JOB | --budget-usd N [...] PROMPT... [--dry-run] "
                   "[--yes] [--detach] [--json]; agentik agents fanout wait [ID] [--timeout SEC] | "
-                  "status [ID | --all] | stop [ID]; agentik agents api status [--json] | probe | "
+                  "status [ID | --all] | stop [ID]; agentik agents api status [--json] | models [--json] | probe | "
                   "key set [--recipient R] | key remove",
     "off": "%s {verb}: the API lane is off on this machine. To turn it on, add \"api:\" and, "
            "indented under it, \"enabled: true\" to {config}; then %s lists the steps left."

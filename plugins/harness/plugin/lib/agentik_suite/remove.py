@@ -260,8 +260,8 @@ class Remove:
         if not isinstance(entry, dict):
             return None
         source = entry.get("source") if isinstance(entry.get("source"), dict) else {}
-        return source.get("repo") == plan.SOURCE, term.clean(source.get("repo") or source.get("path")
-                                                               or source.get("url") or "?")
+        own = source.get("repo") in (plan.SOURCE,) + plan.FORMER_SOURCES
+        return own, term.clean(source.get("repo") or source.get("path") or source.get("url") or "?")
 
     def suite_listed(self):
         return any(e["plugin"] == SUITE + "@" + plan.MARKETPLACE and (e["scope"] or "user") == "user"

@@ -19,11 +19,13 @@ import unittest
 
 from tests.test_s2_intake import ROOT
 from tests.test_s5a_convert_skill import COMMAND, bullets, commands, frontmatter, problems, read
+from tests.test_sp1_skill_tools import TOOLS as SKILL_TOOLS
 from tests import states_fixture
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "spec", "SKILL.md")
 SKILLS = ("convert", "author", "merge", "spec")
-TOOLS = ["Bash(agentik spec *)", "Bash(agentik-spec *)", "Read", "Grep", "Glob"]
+# row sp1 R4: the verbs the skill runs, never a writing verb it forbids
+TOOLS = SKILL_TOOLS["spec"]
 NEVER = ("A test cites a statement and never a requirement's id.",
          "Never edit `SPEC.md`: it is generated from the records in `spec/`.",
          "Never write a proposal, never reword a statement and never edit a requirements file: "

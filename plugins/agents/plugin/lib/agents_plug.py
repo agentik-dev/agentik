@@ -11,7 +11,7 @@ later row adds lines and no function. A setting's default is read from the scrip
 at run time, by the form it is written in (`env("NAME", "default")` in agentroute,
 `${NAME:-default}` in the shell tools); none is typed here.
 
-The API lane's rows (packet al6): a layer `user`, the lane's config file; its six `api.` keys,
+The API lane's rows (packet al6): a layer `user`, the lane's config file; its `api.` keys,
 each default read from `apilane.config`; and, only while the file says on, five checks named
 `api ...`. The file is edited by hand, so each key's change names it and its block.
 
@@ -28,6 +28,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -119,6 +120,7 @@ SUMMARIES = {
     "route.timeout_s": "The seconds the router waits on a backend before it gives up.",
     "route.state_dir": "The folder that holds the router's pid file and, by default, its request log.",
     "api.enabled": "Whether the API lane is on: its fan-out of read-only agents billed to a key.",
+    "api.opus_model": "The Opus model for review, analyze, implement and design unless a shard requests Fable.",
     "api.max_fanout_usd": "The most one fan-out may spend, in US dollars.",
     "api.max_day_usd": "The most the lane's fan-outs may spend in one day, in US dollars.",
     "api.max_month_usd": "Expected monthly API spend in US dollars; warns on pace, 80%, and 100% without refusing.",
@@ -158,8 +160,14 @@ SUMMARIES = {
 TOOLS = ("agentik-agents", "agentik")
 # The old names are not wanted (packet ia1-new-machine R3): one whose link stands on PATH is a note.
 OLD_NAMES = ("agentroute", "claude-local", "localrig", "claude-agents")
-CHECKS = [{"name": t, "kind": "on_path", "missing": "note", "remedy": REMEDY} for t in TOOLS] + [
+# A link on PATH whose target is gone is a warn (packet ob11-doctor-agents): the two tools' rows,
+# each old name's, and claude-fanout's. claude-fanout gives a row only for a dangling link, with
+# the lane on or off; its fix is install-cli while install-cli's read of the API lane is on, and
+# `rm <path>` while it is off, since install-cli then leaves that path alone (review 1, B1).
+CHECKS = [{"name": t, "kind": "on_path", "missing": "note", "remedy": REMEDY, "dangling": True}
+          for t in TOOLS] + [
     {"name": t, "kind": "old_name"} for t in OLD_NAMES] + [
+    {"name": "claude-fanout", "kind": "dangling"},
     {"name": "claude", "kind": "on_path", "missing": "warn", "remedy": None,
      "why": "the local lane runs it"},
     {"name": "python3", "kind": "python", "floor": (3, 9)},
@@ -509,7 +517,7 @@ def read_backends(row, route, state):
 
 
 API_NOTE = "The file is edited by hand; no verb writes it, and a running fan-out keeps what it read."
-API_TYPES = {"enabled": "boolean", "proxy": "string", "ca_file": "path",
+API_TYPES = {"enabled": "boolean", "opus_model": "string", "proxy": "string", "ca_file": "path",
              "write_repos": "list", "check_wall_sec": "integer", "check_memory_mb": "integer"}   # of absolute paths; the suite's type words
 
 
@@ -566,7 +574,10 @@ def api_settings(roots):
             default, value = list(default), list(value or ())
         line = lines.get("api." + k)
         source = {"layer": "user", "path": path, "line": line} if line is not None else DEFAULT
-        out.append(setting("api." + k, value, default, API_TYPES.get(k, "number"), source, change))
+        row = setting("api." + k, value, default, API_TYPES.get(k, "number"), source, change)
+        if k == "opus_model":
+            row["choices"] = list(lane_config.OPUS_MODELS)
+        out.append(row)
     return out
 
 
@@ -647,7 +658,58 @@ def lane_set_up():
         return False
 
 
+def _first_on_path(name):
+    """The first path at `name` in PATH's absolute entries that is there, a dangling link
+    included (`shutil.which` passes over one); None where no entry holds it."""
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(entry):
+            continue
+        path = os.path.join(entry, name)
+        if os.path.lexists(path):
+            return path
+    return None
+
+
+def _dangling(c, path):
+    """R1's warn where `path` is a link whose target does not exist, else None."""
+    if not path or not os.path.islink(path) or os.path.exists(path):
+        return None
+    try:
+        target = os.readlink(path)
+    except OSError:
+        target = "?"
+    return {"name": c["name"], "status": "warn",
+            "detail": "%s is a link to %s, which does not exist" % (path, target), "remedy": REMEDY}
+
+
+def _fanout_lane_on():
+    """Whether install-cli would write claude-fanout here: its own read of the API lane. Any
+    fault is off, whose fix, rm, works either way."""
+    try:
+        import agents_install
+        with open(os.devnull, "w") as sink:
+            return bool(agents_install.lane_on(sink))
+    except Exception:  # noqa: BLE001  the doctor reports, it does not gate
+        return False
+
+
+def check_dangling(c):
+    """claude-fanout's row: a warn where its link on PATH is dangling, else none. Its fix is
+    install-cli where the lane is on, else `rm <path>`."""
+    path = _first_on_path(c["name"])
+    row = _dangling(c, path)
+    if not row:
+        return []
+    if not _fanout_lane_on():
+        row["remedy"] = "rm %s" % shlex.quote(path)
+    return [row]
+
+
 def check_on_path(c):
+    if c.get("dangling"):
+        row = _dangling(c, _first_on_path(c["name"]))
+        if row:
+            return [row]
     path = shutil.which(c["name"])
     if path:
         return [{"name": c["name"], "status": "ok", "detail": path, "remedy": None}]
@@ -657,9 +719,12 @@ def check_on_path(c):
 
 
 def check_old_name(c):
-    path = shutil.which(c["name"])
+    path = _first_on_path(c["name"])
     if not path or not os.path.islink(path):
         return []
+    row = _dangling(c, path)
+    if row:
+        return [row]
     return [{"name": c["name"], "status": "note",
              "detail": "%s (an old name's link, until 2026-12-31)" % path, "remedy": None}]
 
@@ -761,8 +826,8 @@ def lane_text():
     return lines
 
 
-KINDS = {"on_path": check_on_path, "old_name": check_old_name, "python": check_python,
-         "lane": check_lane}
+KINDS = {"on_path": check_on_path, "old_name": check_old_name, "dangling": check_dangling,
+         "python": check_python, "lane": check_lane}
 
 
 def api_checks(lane=None, roots=None, parts=None):

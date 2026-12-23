@@ -1162,7 +1162,7 @@ hang-up the launcher writes nothing more to the terminal).
 - `agentik session report --chains` lists the chain's restart, stop and
   rejoin lines.
 
-The harness is measured, for this plugin alone (packet S49, Amendment 1). `plugin/hooks/run` is what it was, `exec` included, plus one line: the start, from one `date +%s%N`, exported in `AGENTIK_SESSION_HOOK_T0`, empty if `date` fails. The CLI pops the variable on entering `hook`, so nothing a hook spawns inherits it, and the last thing it does is append one line to `<state>/hooks.jsonl`: `{"event":"PreToolUse","ms":47,"exit":0,"sid":"<session_id>"}`. Since row hk1-hook-log, `sid` is the payload's `session_id` where it is id-shaped (as the session folders name it), else null; a helper's row adds `"agent"`, its `agent_id`; a PreCompact row adds `"trigger"`, the payload's, and `"blocked"`, true where its reply blocked (a cut row reads false, since nothing it buffered is printed). No time, path, prompt or tool input. `exit` is the tool's own, whichever way it left: a Stop that exits 3 reads 3 in the row while the hook still exits 0. `ms` runs from the shim's `date` to just before the append, so it leaves out the shim's start and the interpreter's teardown; on this Mac a real PreToolUse reads 47 ms in the row and takes 61 ms of wall time. The hook's exit, stdout and stderr do not move, and a failure of the measure says nothing. No row, and never a wrong one, for: a CLI older than the plugin, a refusal by the argument parser, an interpreter failure, a SIGKILL, a closed stdout (which exits 120 as it always did), no `date` with `%N`, a start that is not 19 digits or reads ahead of the clock, no state folder, or a file that is a link, a FIFO or not writable. A hook cut at its wall says so (packet hk1): its wall is `hooks.json`'s `timeout` (5 s; SessionStart 10 s, SessionEnd 15 s), and the CLI holds the same figures in `harness.HOOK_WALL`. On SIGTERM the row reads exit 143 and the hook exits 143; at its own deadline, half a second inside the wall, the row reads exit 124 and the hook exits 0 with nothing printed, so the call passes as the engine's cut lets it, and only the row differs. A call with no start in the variable, or one that is not 19 digits (an empty one when `date` fails), arms neither and runs as before. Doctor's `hooks` row, `warn`, appears only while the log, both generations, holds a cut PreToolUse, since a guard that was cut passed its line unread; it reads the account's log, every session's rows: a row names its session's and a helper's ids, and never a time, path, prompt or tool input. Another plugin's hooks are not visible to this one, so the total per tool call is not here. The cost, measured on this Mac by 400 alternating calls with a no-op tool: p50 10.8 ms before, 13.7 ms after, 2.9 ms per hook call, the one `date`; on the real CLI's PreToolUse, 56.1 ms to 60.9 ms (the shim's first form, with its second `date` and its append, cost 8.1 ms and 9.5 ms in the same run). The bound: every hook call lstats the file inside the CLI (10 µs); at 1 MiB or more it becomes `hooks.jsonl.1`, replacing the last, so the two hold at most 2 MiB and any line racing the rename.
+The harness is measured, for this plugin alone (packet S49, Amendment 1). `plugin/hooks/run` is what it was, `exec` included, plus one line: the start, from one `date +%s%N`, exported in `AGENTIK_SESSION_HOOK_T0`, empty if `date` fails. The CLI pops the variable on entering `hook`, so nothing a hook spawns inherits it, and the last thing it does is append one line to `<state>/hooks.jsonl`: `{"event":"PreToolUse","ms":47,"exit":0,"sid":"<session_id>"}`. Since row hk1-hook-log, `sid` is the payload's `session_id` where it is id-shaped (as the session folders name it), else null; a helper's row adds `"agent"`, its `agent_id`; a PreCompact row adds `"trigger"`, the payload's, and `"blocked"`, true where its reply blocked (a cut row reads false, since nothing it buffered is printed). No time, path, prompt or tool input. `exit` is the tool's own, whichever way it left: a Stop that exits 3 reads 3 in the row while the hook still exits 0. `ms` runs from the shim's `date` to just before the append, so it leaves out the shim's start and the interpreter's teardown; on this Mac a real PreToolUse reads 47 ms in the row and takes 61 ms of wall time. The hook's exit, stdout and stderr do not move, and a failure of the measure says nothing. No row, and never a wrong one, for: a CLI older than the plugin, a refusal by the argument parser, an interpreter failure, a SIGKILL, a closed stdout (which exits 120 as it always did), no `date` with `%N`, a start that is not 19 digits or reads ahead of the clock, no state folder, or a file that is a link, a FIFO or not writable. A hook cut at its wall says so (packet hk1): its wall is `hooks.json`'s `timeout` (5 s; SessionStart 10 s, SessionEnd 15 s), and the CLI holds the same figures in `harness.HOOK_WALL`, PreToolUse's read from the plugin's own `hooks.json` (5 s where it cannot be read). On SIGTERM the row reads exit 143 and the hook exits 143; at its own deadline, half a second inside the wall, the row reads exit 124, and what the hook does depends on its event. PreToolUse denies the call, whatever the tool (row s2-hook-timeout-fail-closed): the deny's JSON on stdout, the same reason on stderr, exit 2; nothing turns that off and nothing but the declared `timeout` moves the deadline, which counts from the shim's start. Its guards run in a process of their own, and the one that waits on it answers the host, writes the row and ends that process with what it started; where it ends with no whole answer the call is denied too, and the row reads exit 2. Every other event exits 0 with nothing printed, so it passes as the engine's cut lets it, and only the row differs. A call with no start in the variable, or one that is not 19 digits (an empty one when `date` fails), writes no row and arms neither, but a PreToolUse's deadline, which then counts from its arming. A denied call is retried once; if it repeats, a guard is slow on this machine: `agentik session report --hooks` shows the times. Doctor's `hooks` row, `warn`, appears only while the log, both generations, holds a cut PreToolUse: a 124 is a call denied (passed, in a row written before this one landed), and a 143 one that passed its line unread; it reads the account's log, every session's rows: a row names its session's and a helper's ids, and never a time, path, prompt or tool input. Another plugin's hooks are not visible to this one, so the total per tool call is not here. The cost, measured on this Mac by 400 alternating calls with a no-op tool: p50 10.8 ms before, 13.7 ms after, 2.9 ms per hook call, the one `date`; on the real CLI's PreToolUse, 56.1 ms to 60.9 ms (the shim's first form, with its second `date` and its append, cost 8.1 ms and 9.5 ms in the same run). The bound: every hook call lstats the file inside the CLI (10 µs); at 1 MiB or more it becomes `hooks.jsonl.1`, replacing the last, so the two hold at most 2 MiB and any line racing the rename.
 
 SessionEnd adds three keys to the ledger's row, null when the session has none. `claude_md_bytes` is the on-disk size of each file once by real path, as it stands at the end, in raw bytes: `CLAUDE.md` under `CLAUDE_CONFIG_DIR` or `~/.claude`; `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` in the session's `cwd` and each ancestor; their `@` imports to five hops, relative to the importing file, `~/` or absolute, none in a code span or fence and none that is not text. It does not count managed policy, `.claude/rules/`, a subdirectory's file that loads on demand, auto memory, `--add-dir`, or a plugin's or a hook's context. A file it cannot read is left out and the rest count. It stops at 64 files or 1024 imports, and a file past 1 MiB, or past 2 MiB scanned in all, counts by size and is not scanned; past any of these the figure is a floor. A tree of three 1 MiB files of `@zz ` takes 0.23 s. `rate_limits` is the session's last `measure.json` `rateLimits`, whatever the shape check passes, and `rate_limits_at` is that reading's own `at`, since a reading can be old: nothing refreshes it once the engine stops measuring. `agentik session report --hooks` prints a row per event (count, p50, p95 in whole ms by nearest rank, nonzero exits) over both generations, then, only when a hook was cut, `cut: PreToolUse 1 at the deadline (124), 0 by TERM (143)` by event, then `claude_md_bytes: newest 14203 (abcd1234), p50 13980, max 18020, 41 rows`; `--since` filters the ledger's rows only, since a hook row has no time, and the output says so, and tells `no ledger row since X` from `no row since X carries it`; `--json` gives the same as an object, with `since`, `events_filtered`, `ledger_rows` and `cut` (`{event: {"124": n, "143": n}}`, empty when none); with neither source it exits 2. Packet b1 adds two more, `effort` and `effort_from`: the launch line's `--effort`, read from the nearest `claude` ancestor's argv (`flag`); else `modelSettings.<model>.effortLevel` in the local, project, then user settings, else their top-level `effortLevel` (`settings`); else both null. A value outside `low`, `medium`, `high`, `xhigh`, `max` counts as none, and a mid-session `/effort` is not seen. `report --json` prints each row as written, so a row older than b1 has neither key.
 
@@ -1197,8 +1197,12 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   password). The job runs without them, so a command that needs `GH_TOKEN` fails
   in its own tool's words. Where git's `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_VALUE_<n>` is
   withheld, that pair goes and the rest are renumbered, with `GIT_CONFIG_COUNT` the number
-  left, so an unattended child's push barrier reaches its jobs. A command's own words are
-  kept as typed: put no secret there.
+  left, so an unattended child's push barrier reaches its jobs. Where the withholding would
+  change the barrier the check reads (a count git does not read, beside a pair withheld
+  by its value's shape, or a count of a secret's shape), the entry's counted group is that
+  barrier, read from the caller's environment before anything is withheld, so a queued
+  check refuses the pushes its caller's own check refuses and the caller takes its job's
+  record. A command's own words are kept as typed: put no secret there.
 - `gate show <id>` prints a queued or running entry: every key but `env`, then
   `env_names`, `withheld` (the names taken out, `[]` for an older plugin's entry)
   and `head`, read now in the entry's folder, null where unread. A done job prints
@@ -1244,26 +1248,53 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   <branch>: <text>` or line 2 is not blank; and `red merge-file` with
   hygiene's code when `scripts/hygiene --commits` refuses the merge commit's
   message, made as a dangling commit and scanned as `<sha>..<commit>`.
-- One check proves a landing (packet nw5-check-proof). `agentik session gate run
+- One check proves a landing (packet nw5-check-proof; row ss1). `agentik session gate run
   <worktree> --check` queues the landing's own check in a clean worktree, untracked
   files and skip-worktree or assume-unchanged entries counted (exit 2 and nothing
   queued for a dirty one, or a command after it): `make check` without `GIT_DIR`,
   `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `MAKEFLAGS`, `MFLAGS`, `GNUMAKEFLAGS`, `MAKEFILES`,
-  `MAKELEVEL` or a name a pattern of `gate.check_drop` matches (by default the names
-  that differ by session or by process), its record `<state>/gate/<id>/check.json`,
-  which digests each name that reached the check and holds no value. What an entry
-  withholds is read by neither side of the proof, so a token in the caller voids nothing,
-  nor does a record from before the withholding that digests one. A landing then
+  `MAKELEVEL`, git's inherited config variables (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`,
+  `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`) but the unattended child's push barrier's
+  pairs (`remote.<r>.pushurl` set to empty or to `relay-denies-push`), which it keeps,
+  renumbered from 0 with `GIT_CONFIG_COUNT` their number, so a push inside the check is
+  refused (an empty `pushurl` pair after its remote's last `relay-denies-push` pair is not
+  kept, so a stale empty pair never opens a push), or a name a pattern of `gate.check_drop`
+  matches (by default the names that differ by session or by process), its record
+  `<state>/gate/<id>/check.json`, which records `uid`, the 16-hex SHA-256 digests of the
+  resolved real paths and first version lines of `make`, `git`, `python3` and `go` (`tools`),
+  and the value digests of each environment name that reached the check (holding no path,
+  version or value in clear). Where `gate.check_links` is unset in the user layer, its names
+  are `.venv`, `.venv-floor`, and `<prefix>/.venv` and `<prefix>/.venv-floor` for each valid
+  row of `components.tsv` at the checkout's top; a batch-merge's scratch worktree links only
+  those present in the main checkout whose parent folder exists in the scratch and that git
+  ignores there. What an entry withholds is read by neither side of the proof, so a token in
+  the caller voids nothing, nor does a record from before the withholding that digests one. A
+  record compares the barrier's pairs as any name: a record and a landing that hold the same
+  barrier take the record, one that holds it beside one that does not is refused, and so is a
+  record that digests any other git config variable (`environment: <name> differs`). A landing
+  then
   takes the newest record of the readied head's tree, of a `--check` job or a landing,
   where it is green, clean, not cut, of that head (or one the landing's own commits
   follow), in the branch's own worktree, with main where the landing reads it, the same
-  `gate.check_links` and environment, within `gate.check_age` (six hours), and no newer
+  `gate.check_links`, `uid`, `tools` and environment less `PATH` (older records without `uid`
+  or `tools` compare `PATH` too), within `gate.check_age` (six hours), and no newer
   red `make check` of that tree, red `--check` job of that worktree or red job naming
   the branch: its note
   says `check: kept <id>`, and the land line ends `, check <id>`. Else it runs its own
   through the same function, which keeps its record too. `gate land --fresh` always
   runs its own; `--dry-run` says `check: would take <id> ...` or `check: would run its
   own (<why>)`. `gate publish` is unchanged: a `--check` job proves no push.
+- `agentik session gate run <repo> --no-queue [--json] ...` is the contention probe (hq ADR
+  154), exiting by the first of `2`, `1`, `3`, `0` that holds: `2` on any pre-slot usage
+  refusal (`--no-queue` with `--within`, `--wait` or `--in-job`, the check job's own form, or
+  `--json` without `--no-queue`, among them) even when the slot is busy, before any `make` runs; `3` when any entry of the repo's key is queued or running
+  (checked under `queue.lock`, queueing nothing, reading no stored result, and printing
+  `busy: <n> of this repo's jobs ahead, position <p>; queued nothing` or
+  `{"busy": true, "position": p, "ahead": [ids]}` under `--json`); and on a free slot queueing
+  without taking a kept check or open entry, waiting to the end, printing the result line (with
+  the log tail on a red), and exiting `0` on green or `1` on any non-zero code (`124` and `125`
+  included). `gate land`, `gate train` and `gate batch-merge` also accept `--cpu N`, taking
+  precedence in `job_class` as `gate run --cpu N` does.
 - The Bash tool's background tasks die when their session respawns: list each
   open gate id in the state file's `## Gates` section, and the successor
   re-arms `gate wait <id>` from there.
@@ -1409,17 +1440,35 @@ over the index or removed. After a SIGKILL the copy is the way back.
   path git would not add; a missing or blank message file; an empty check; a
   merge, cherry-pick, revert or rebase under way; a detached HEAD; nothing to
   commit in the named paths; an earlier call's `agentik-commit.index` not put
-  back.
+  back; with a `make` check, a variable git reads an identity from that the
+  gate would withhold from the job, its text reading as a secret's
+  (`GIT_CONFIG_*`, `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `XDG_CONFIG_HOME`, `HOME`,
+  `EMAIL`). That one is refused before anything is queued, the variable named
+  and its value not, since the commit would be made under another identity or
+  other settings: put the setting in a git config file and unset the variable,
+  or, where it is a path, use one that does not read as a secret.
 - The check is one string, split as a shell would but run with no shell. When
-  its first word is `make` or `gmake` it is one gate job in the repo, labelled
-  `commit check` (its code `gate wait --strict`'s, its wait line on stderr),
-  since the gate holds every `make` on the machine; any other check, a
-  `sh -c '...'` wrapper too, runs directly, its output on stderr. A call that
-  leaves the wait with no result (SIGINT, SIGTERM, an error) writes the job's
-  cancel mark, `gate/queue/<id>.cancel`, and says `commit-step: check <id>
-  cut` on stderr; the runner alone acts on it: an entry not started is closed
-  unrun, a running one is cut as the wall cuts, both exit 130, `cut` "caller
-  cut" (fw5, R4).
+  its first word is `make` or `gmake` the whole call, the add, the check and
+  the commit, runs as one gate job in the repo, labelled `commit check`, since
+  the gate holds every `make` on the machine. The caller waits, prints the
+  gate's wait line on stderr and the job's own `commit <repo>: ` line last
+  (`red gate exit <code>` where the job's log holds none). Any other check, a
+  `sh -c '...'` wrapper too, runs directly, its output on stderr.
+- The job outlives its caller. A caller ended in the wait by SIGTERM or SIGHUP
+  says `commit-step: check <id> continues` on stderr, and one killed by SIGKILL
+  says nothing; the job goes on to its commit either way, its result read by
+  `gate status` and `gate wait <id>`. SIGINT, or an error in the wait, cancels
+  it: the call writes the job's cancel mark, `gate/queue/<id>.cancel`, and says
+  `commit-step: check <id> cut` on stderr; the runner alone acts on it: an
+  entry not started is closed unrun, a running one is cut as the wall cuts,
+  both exit 130, `cut` "caller cut" (fw5, R4).
+- The job never waits for `agentik-commit.lock`, since it holds the repo's
+  slot. Where another call holds the lock the job ends with `commit <repo>:
+  red busy exit 123, nothing committed: another call holds <lock>`, in its log
+  alone. Its caller, if still there, waits for the lock outside the gate and
+  queues again, up to the gate's wall from the first such end, then `red lock
+  exit 124`. With the caller gone nothing is queued again: 123 is the result
+  `gate status` shows, and the commit is to be called again.
 - Inside a gate job (`$CLAUDE_SESSION_GATE_JOB` naming an entry of this state
   root), `gate run --wait` on the job's own repo and `gate wait` on a queued id
   of its key exit 2, nothing queued, since that job waits behind its caller

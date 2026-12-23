@@ -12,6 +12,7 @@ import argparse
 import collections
 import datetime
 import difflib
+import fnmatch
 import io
 import json
 import os
@@ -19,7 +20,7 @@ import re
 import subprocess
 import unicodedata
 
-from . import adr, adrlog, lookup, questions
+from . import adr, adrlog, lookup, questions, recover
 from .ask import LOCK, NEW_WAIT
 from .common import GIT_TIMEOUT, Refusal, bounded, commit_texts, held, read_text, records_of
 from .ledger import EVERY_SESSION, HEADING, TREE_SESSION, Area, display, format_of, scalar, where
@@ -236,11 +237,18 @@ def marker_lines(found):
             if line.strip() in (render.BEGIN, render.END)]
 
 
-def problems_of(path, folder, cwd=None):
+def problems_of(path, folder, cwd=None, into=None):
     """R5: the lint of the ADR folder (`adrlog.lint`, I1 to I4), then the question file's
-    own lint where the records keep one, as format 1 reads it; one line each."""
-    problems = list(adrlog.lint(folder))
+    own lint where the records keep one, as format 1 reads it; one line each. qa3 R3: a
+    journal left by a stopped write comes first. qa3-decisions-recovery-2 R3: it is read as
+    `render --repair` with the same `into` would read it."""
+    problems = []
     home = records_of(os.path.dirname(os.path.abspath(path)), "lint")
+    if home is not None:
+        stopped = recover.problem(home, cwd, journal_bounds(path, home, into))
+        if stopped is not None:
+            problems.append(stopped)
+    problems += list(adrlog.lint(folder))
     beside = os.path.join(home, questions.NAME) if home is not None else None
     if beside is not None and os.path.isfile(beside):
         name = display(beside, cwd)
@@ -292,9 +300,139 @@ def stale_of(path):
     return said.getvalue().split("\n")[0]
 
 
+def _sweep_folders(path, home, into=None):
+    """qa3 R4 step 2: every folder a format-2 write of the ledger at `path` writes in."""
+    from . import format2_prefs
+    place = os.path.dirname(os.path.abspath(path))
+    folder = folder_of(path)
+    folders = [place, folder, os.path.join(folder, DRAFTS), os.path.join(folder, ARCHIVE),
+               home, os.path.join(home, os.path.dirname(format2_prefs.LOG))]
+    if into:
+        folders.append(os.path.dirname(os.path.abspath(os.path.expanduser(into))))
+    return folders
+
+
+def _repair_log(folder, journal, out):
+    """qa3 R6 (n297): remove from `decisions/log.jsonl` each line whose bytes equal an
+    earlier line's and whose event carries `adr`, and each blank line, writing by one
+    journaled `commit_texts` with every other line byte for byte. Returns the count
+    removed."""
+    log = os.path.join(folder, adrlog.LOG)
+    if not os.path.isfile(log):
+        return 0
+    try:
+        with open(log, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise Refusal("render --repair: %s: unreadable: %s; nothing written"
+                      % (display(log), exc))
+    cleaned, gone = recover.deduplicated(data)
+    if not gone:
+        return 0
+    try:
+        text = cleaned.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Refusal("render --repair: %s: not UTF-8 (%s); nothing written"
+                      % (display(log), exc))
+    commit_texts([(log, text, True)], journal=journal)
+    for line_no, first in gone:
+        if first is None:
+            out.write("render --repair: removed %s:%d, a blank line\n"
+                      % (adrlog.LOG, line_no))
+        else:
+            out.write("render --repair: removed %s:%d, the same bytes as line %d\n"
+                      % (adrlog.LOG, line_no, first))
+    return len(gone)
+
+
+def _tree_file(path):
+    """qa3-decisions-recovery-2 R1: the real path of the tree's file `render.tree_file` names
+    for the ledger at `path`, where the ledger has a tree section; else None."""
+    from . import render
+    try:
+        view = View(read_text(path), adrlog.fold(folder_of(path)))
+        if not any(a.name.casefold() == TREE_SESSION.casefold() for a in view.areas):
+            return None
+        return os.path.realpath(render.tree_file(view, path)[0])
+    except Exception:  # a ledger whose tree's file cannot be named admits none
+        return None
+
+
+def journal_bounds(path, home, into=None):
+    """qa3-decisions-recovery-2 R1: `recover.Bounds` of the ledger at `path`, its records
+    folder `home` (None where unset), and the file `--into` names on this command line: the
+    files a format-2 write of this ledger makes, each with whether it is edit-gated by its
+    name (hq ADR 144's structural set; a draft and the question file are not)."""
+    from . import format2_prefs, render
+    place = os.path.dirname(os.path.abspath(path))
+    folder = folder_of(path)
+    own = (os.path.basename(path), render.TARGET, render.AGENTS_TARGET)
+    places = [(place, lambda name: name in own, True),
+              (folder, lambda name: name in (adrlog.LOG, ANSWERED)
+               or fnmatch.fnmatchcase(name, "[0-9]*.md"), True),
+              (os.path.join(folder, DRAFTS), lambda name: name.endswith(".md"), False),
+              (os.path.join(folder, ARCHIVE), lambda name: True, True)]
+    if home is not None:
+        prefs, prefs_log = format2_prefs.paths(home)
+        places += [(home, lambda name: name == questions.NAME, False),
+                   (home, lambda name: name == os.path.basename(prefs), True),
+                   (os.path.dirname(prefs_log),
+                    lambda name: name == os.path.basename(prefs_log), True)]
+
+    def files():
+        found = [_tree_file(path)]
+        if into:
+            found.append(os.path.realpath(os.path.abspath(os.path.expanduser(into))))
+        return found
+    return recover.Bounds(path, places, os.path.join(folder, DRAFTS), files)
+
+
+from . import codes  # noqa: E402  qa4 step 3: `render --repair --code`
+
+
+def _confirm(digest, gated):
+    """qa3-decisions-recovery-2 R2: the batch `accept`'s terminal code, asked once before a
+    repair changes an edit-gated file."""
+    from . import batchaccept  # it imports this module
+    batchaccept.repair_challenge(digest, gated)
+
+
+def _repair(args, path, home, out, err):
+    """qa3 R4, R6: complete a stopped write from its journal, remove stray temp files 60 s
+    old or older, deduplicate `decisions/log.jsonl`, then run plain `render` under the same
+    write lock. qa3-decisions-recovery-2 R1: the journal is screened against the files a
+    write of this ledger makes, and a `--into` naming an edit-gates list is refused."""
+    into = getattr(args, "into", None)
+    if into and recover.is_list(into):
+        raise Refusal("render --repair: --into %s is an edit-gates list, which a repair never "
+                      "writes; nothing written" % into)
+    journal = recover.path_of(home)
+    code = getattr(args, "code", None)
+    confirm = _confirm if code is None else (
+        lambda digest, _gated: codes.take("render --repair", digest, code)())
+    named = recover.complete(home, out, journal_bounds(path, home, into), confirm)
+    strays = recover.sweep(_sweep_folders(path, home, getattr(args, "into", None)),
+                           named or (), out)
+    removed_log = _repair_log(folder_of(path), journal, out)
+    if named is None and strays == 0 and removed_log == 0:
+        out.write("render --repair: nothing to repair\n")
+    return _render(args, path, out, err, journal=journal)
+
+
 def cmd_render(args, path, out, err):
     """R5, R6: the lint, then `DECISIONS.md` from the ADR folder, then the block as format 1
-    writes it. A plain run holds the write lock; `--check` and `--lint` write nothing."""
+    writes it. A plain run holds the write lock; `--check` and `--lint` write nothing.
+    qa3 R4: `--repair` completes a stopped write, sweeps strays, cleans the log and renders."""
+    repair = getattr(args, "repair", False)
+    if getattr(args, "code", None) is not None and not repair:
+        raise Refusal("render: --code takes --repair; nothing written")
+    if repair:
+        if getattr(args, "scope", None) == "tree":
+            raise Refusal("render: --repair takes no --scope tree; nothing written")
+        if getattr(args, "draft", None) is not None:
+            raise Refusal("render: --repair takes no --draft %s; nothing written" % args.draft)
+        if getattr(args, "ceiling", False):
+            raise Refusal("render: --repair takes no --ceiling; nothing written")
     if getattr(args, "fold_tails", False):
         raise Refusal("render: --fold-tails rewrites a format-1 ledger's tails, and a format-2 "
                       "ledger has none; nothing written")
@@ -310,8 +448,11 @@ def cmd_render(args, path, out, err):
     if args.check or args.lint:
         return _render(args, path, out, err)
     home = records_of(os.path.dirname(os.path.abspath(path)), "render", write=True)
-    with held(os.path.join(home, LOCK), WAIT, err):
-        return _render(args, path, out, err)
+    if repair:
+        with held(os.path.join(home, LOCK), WAIT, err):
+            return _repair(args, path, home, out, err)
+    with recover.hold(home, LOCK, WAIT, err, "render"):
+        return _render(args, path, out, err, journal=recover.path_of(home))
 
 
 def file_bytes(path):
@@ -322,11 +463,11 @@ def file_bytes(path):
         return 0
 
 
-def _render(args, path, out, err):
+def _render(args, path, out, err, journal=None):
     from . import render  # render imports nothing of this module; read late all the same
     from . import format2_prefs  # it imports this module
     folder = folder_of(path)
-    problems = problems_of(path, folder)
+    problems = problems_of(path, folder, into=getattr(args, "into", None))
     if args.check or args.lint:
         # d55 R5: I6 and the preferences log's events, beside the ledger's own problems
         problems += format2_prefs.problems(path, "render")
@@ -358,12 +499,12 @@ def _render(args, path, out, err):
             texts.append(prefs[:2] + (True,))  # review r1 B1: in LF, as rendered
         if text == view:
             out.write("render: %s is fresh\n" % display(path))
-        return _written(args, View(text, state), path, texts, prefs, out, err)
+        return _written(args, View(text, state), path, texts, prefs, out, err, journal=journal)
     code = render.render_block(args, View(text, state), path, out, err)
     return 1 if stale or code else code
 
 
-def _written(args, ledger, path, texts, prefs, out, err):
+def _written(args, ledger, path, texts, prefs, out, err, journal=None):
     """s4f2 R1: plain `render`'s writes, `texts` and the block, by one `commit_texts`, so
     a refused or failed block leaves no file written. The block's lines are held until
     then and follow the lines of `texts`, as they did when each had its own write."""
@@ -372,14 +513,14 @@ def _written(args, ledger, path, texts, prefs, out, err):
     pending, held_out = list(texts), io.StringIO()
 
     def joined(writes):
-        commit_texts(pending + list(writes))
+        commit_texts(pending + list(writes), journal=journal)
         del pending[:]
     real = render.commit_texts
     render.commit_texts = joined
     try:
         code = render.render_block(args, ledger, path, held_out, err)
         if pending:
-            commit_texts(pending)
+            commit_texts(pending, journal=journal)
     except Exception:
         out.write(held_out.getvalue())  # the lines printed before a refusal, as before
         raise
@@ -1168,9 +1309,22 @@ def slug(title):
 
 
 def _lock(path, verb, err):
-    """The write lock, `.new.lock` in the records folder, as `new` and `render` take it."""
+    """The write lock, `.new.lock` in the records folder, as `new` and `render` take it;
+    qa3 R3 refuses when `.new.journal` is present."""
     home = records_of(os.path.dirname(os.path.abspath(path)), verb, write=True)
-    return held(os.path.join(home, LOCK), WAIT, err)
+    return recover.hold(home, LOCK, WAIT, err, verb)
+
+
+def _journal(path, verb):
+    """qa3 R1: `<records>/.new.journal`, beside the records folder's `.new.lock`."""
+    return recover.path_of(records_of(os.path.dirname(os.path.abspath(path)), verb, write=True))
+
+
+def _warn_unlink(verb, err):
+    """qa3 R2: the `_unlink` warning handler passed to `commit_texts` for a draft removal."""
+    return lambda draft, exc: err.write(
+        "%s: warning: %s is still there (%s); delete it by hand\n"
+        % (verb, display(draft), exc.strerror))
 
 
 def cmd_propose(args, path, out, err):
@@ -1197,7 +1351,7 @@ def cmd_propose(args, path, out, err):
         text = with_after_source(SKELETON % (number, title, area, today(), number, title,
                                              PROSE_PLACEHOLDER), named)
         os.makedirs(place, exist_ok=True)
-        commit_texts([(draft, text)])
+        commit_texts([(draft, text)], journal=_journal(path, "propose"))
     out.write("propose: wrote %s, draft ADR %d; its number is provisional until `accept` or "
               "`reject` logs it\n" % (display(draft), number))
     return 0
@@ -1304,8 +1458,8 @@ def _renumber(number, path, out, err):
         name = os.path.basename(draft)
         moved = os.path.join(os.path.dirname(draft), "%04d%s" % (new, name[len(
             LEADING.match(name).group(1)):]))
-        commit_texts([(moved, text)])
-        _unlink(draft, "propose", err)
+        commit_texts([(moved, text)], journal=_journal(path, "propose"), removes=[draft],
+                     on_remove_error=_warn_unlink("propose", err))
     out.write("propose: draft ADR %d is now ADR %d, at %s\n" % (number, new, display(moved)))
     return 0
 
@@ -1524,9 +1678,9 @@ def cmd_accept(args, path, out, err):
             raise Refusal("accept: %s Nothing written." % " ".join(batch.refusals))
         warnings = preference_warnings(path, _batch_adrs(batch), "accept")
         texts, staged = accepted_texts(path, batch, source, date)
-        commit_texts(texts)
-        for _number, draft, _text, _parsed in batch.items:
-            _unlink(draft, "accept", err)
+        commit_texts(texts, journal=_journal(path, "accept"),
+                     removes=[draft for _number, draft, _text, _parsed in batch.items],
+                     on_remove_error=_warn_unlink("accept", err))
     _said(out, "accept", path, staged)
     recorded(out, batch)
     _warn(err, "accept", warnings)
@@ -1682,8 +1836,9 @@ def cmd_reject(args, path, out, err):
                              list(state.events) + [event])
         staged = _stage(path, read_text(path), after, "reject")
         commit_texts([(os.path.join(folder, os.path.basename(draft)), moved),
-                      _log_text(folder, [event])] + [(d, new) for d, _o, new in staged])
-        _unlink(draft, "reject", err)
+                      _log_text(folder, [event])] + [(d, new) for d, _o, new in staged],
+                     journal=_journal(path, "reject"), removes=[draft],
+                     on_remove_error=_warn_unlink("reject", err))
     _said(out, "reject", path, staged)
     out.write("reject: ADR %d %s is rejected, at %s; its number stays taken\n"
               % (number, parsed.title, display(os.path.join(folder, os.path.basename(draft)))))

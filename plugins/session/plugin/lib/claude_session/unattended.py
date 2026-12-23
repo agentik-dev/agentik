@@ -819,7 +819,7 @@ _RUNS_TEXT = (
 # Fix 1 (review 1 F1): the commit verb's options as `cli.build_parser` gives them (a test holds
 # the two equal), so the reader takes `--check`'s value as the verb's parser takes it: any
 # unambiguous prefix (`--che`, `--chec=T`), the last one given.
-_COMMIT_VALUES = ("--check", "--message-file", "--session")
+_COMMIT_VALUES = ("--check", "--in-job", "--message-file", "--session")
 _COMMIT_FLAGS = (("-A", "--all"), ("-u", "--update"))
 _COMMIT_OPTIONS = _COMMIT_VALUES + tuple(s for f in _COMMIT_FLAGS for s in f)
 _RUNS_OPT = "--check"
@@ -1206,9 +1206,11 @@ def push_deny(env: dict, remotes: list) -> dict:
 
 def child_env(environ: dict, model: str, turns: int, remotes: list) -> dict:
     """The relay child's environment less RELAY_ROW and the depth: no CLAUDE* and no RELAY_*
-    but RELAY_DEVICE_VERBS; the builder profile, its turn cap and model; the push barrier."""
+    but RELAY_DEVICE_VERBS; the builder profile, its turn cap and model; `AGENTIK_CPUS=1` where
+    unset (ss1 R4); the push barrier."""
     out = {k: v for k, v in environ.items() if not k.startswith("CLAUDE") and not (
         k.startswith("RELAY_") and k != "RELAY_DEVICE_VERBS")}
+    out.setdefault("AGENTIK_CPUS", "1")
     out.update({"CLAUDE_SESSION_PROFILE": "builder", "CLAUDE_SESSION_MAX_TURNS": str(turns),
                 "CLAUDE_SESSION_MODEL": model, "RELAY_MEASURE_DEPTH": "1"})
     return push_deny(out, remotes)

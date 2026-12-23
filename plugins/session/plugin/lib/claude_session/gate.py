@@ -107,6 +107,7 @@ IDLE = 60.0
 POLL = 1.0
 GRACE = 5.0
 WAIT_POLL = 5
+WAIT_FIRST, WAIT_GROWTH = 0.1, 1.5      # `wait`'s first sleep, and how much longer each next one is
 KEEP = 14 * 86400
 TAKE = 3
 DONE_SHOWN = 5
@@ -719,7 +720,26 @@ def resolve_caller(args, env) -> str | None:
     return sid if _SID.match(sid) else None
 
 
+CODEX_PREFIX = "codex:"
+
+
+def chain_address(name):
+    """Legacy names address Claude. The Codex prefix cannot occur in a chain name."""
+    return isinstance(name, str) and bool(CHAIN_RE.fullmatch(name.removeprefix(CODEX_PREFIX)))
+
+
+def environment_chain(env, explicit=None):
+    name = explicit or env.get("AGENTIK_CHAIN") or env.get("AGENTIK_CODEX_CHAIN") or env.get(CHAIN_VAR)
+    if not isinstance(name, str) or not CHAIN_RE.fullmatch(name):
+        return None
+    codex = env.get("AGENTIK_CODEX_CHAIN") or env.get("AGENTIK_HOST") == "codex" or (
+        env.get("AGENTIK_CHAIN") and env.get("CODEX_THREAD_ID"))
+    return CODEX_PREFIX + name if codex else name
+
+
 def chain_home(root, name: str) -> Path:
+    if name.startswith(CODEX_PREFIX) and chain_address(name):
+        return Path(root) / "respawn-codex" / name[len(CODEX_PREFIX):]
     return Path(root) / "respawn" / name
 
 
@@ -760,8 +780,8 @@ def predecessor(root, name: str, sid: str) -> str | None:
 def _env_chain(env) -> str | None:
     """The chain's name where the environment is a chain's sitting or its helper: no depth
     mark and no relay row (`state.main_sitting`, its helper's test aside)."""
-    name = str(env.get(CHAIN_VAR) or "")
-    if not CHAIN_RE.match(name):
+    name = environment_chain(env)
+    if not name:
         return None
     return name if statefile.main_sitting({**env, "CLAUDE_SESSION_HELPER": ""}) else None
 
@@ -979,6 +999,26 @@ def split_env(env) -> tuple[dict, list[str]]:
             sorted(str(k) for k in out))
 
 
+def entry_env(env) -> tuple[dict, list[str]]:
+    """ss1-...-3 R1: an entry's `env` and its withheld names, for `enqueue` and `_requeue`.
+    The push barrier is read once, `land.barrier_pairs(env)`, from the environment given,
+    before `split_env` withholds a name by its value's shape. Where `land.barrier_pairs` of
+    `split_env`'s output reads the same barrier, the `env` is that output; where not (a count
+    `GIT_NUMBER` does not read, beside a pair it withholds or a count of a secret's shape),
+    its counted group is replaced by the barrier's: `GIT_CONFIG_COUNT` and every counted pair
+    go, `GIT_CONFIG_PARAMETERS` stays, and the barrier's renumbered pairs come in. So the job's
+    `land.bare_env` reads the barrier its caller's `check_env` reads. The names are
+    `split_env`'s."""
+    from . import land
+    carried = land.barrier_pairs(env)
+    kept, names = split_env(env)
+    if land.barrier_pairs(kept) != carried:
+        kept = {k: v for k, v in kept.items()
+                if k == "GIT_CONFIG_PARAMETERS" or not land.git_config_env(k)}
+        kept.update(carried)
+    return kept, names
+
+
 def _write_entry(root, now, build, unless=None) -> dict:
     """Write the entry `build(id)` makes under flock(gate/queue.lock), the counter taken there,
     and return it; where `unless()`, read under the same lock, gives an entry, that one,
@@ -1014,7 +1054,8 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
     opt-in to one rerun of a load flake, kept as `may_rerun`: no other caller asks for it.
     hw6 B1: the class, `cpu` and `mem_mb` (and `jvm`), after `tree` and `top`, from
     `job_class`. gs1-gate-env, G2: `env` is the caller's less what `withheld` names, and
-    `withheld`, last and only where not empty, the names taken out. hw10 R1: `reclaim`, kept as `true` after them, marks the reclaim job; F1:
+    `withheld`, last and only where not empty, the names taken out; ss1-...-3 R1: both from
+    `entry_env`, so the entry carries the push barrier its caller's check reads. hw10 R1: `reclaim`, kept as `true` after them, marks the reclaim job; F1:
     `unless`, read under the queue's lock, is `_write_entry`'s."""
     real = os.path.realpath(str(repo))
     if not os.path.isdir(real):
@@ -1032,14 +1073,19 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
     key = repo_key(real)                # outside the queue's lock: git may take its time
     top = top_level(real)               # build 2, S3: kept only where it is not `real`
     cls = job_class(root, real, command, classes, cpu, mem_mb, jvm, light)
-    kept, names = split_env(env)
+    kept, names = entry_env(env)
+    address = chain_for(root, env, caller, named)
+    branch = _branch(real) if address else None
+    expected = _head(real) if branch else None
 
     def build(gid):
         entry = {"id": gid, "repo": real, "command": list(command), "env": kept,
                  "locks": [lock_path(p) for p in locks], "wall": wall,
                  "label": label or "", "caller": caller, "queued": now, "key": key,
                  "key_name": os.path.basename(real),
-                 "chain": chain_for(root, env, caller, named)}
+                 "chain": address}
+        if expected:
+            entry.update(branch=branch, expected_sha=expected)
         if _clean_head(tree):
             entry["tree"] = tree
         if top != real:
@@ -1062,16 +1108,17 @@ def _withheld_names(e: dict) -> list[str]:
 def _requeue(root, e: dict, now) -> dict:
     """hw5 F3: the rerun of flake `e`, the same command for the same chain or session, marked
     `rerun_of` its id and `flaked` at `now`. gs1-gate-env, G2: its `env` is withheld from as
-    `enqueue`'s is, since an older plugin's entry may hold a value."""
+    `enqueue`'s is, since an older plugin's entry may hold a value; ss1-...-3 R1: by
+    `entry_env`, so the rerun carries the barrier the entry's `env` holds."""
     def build(gid):
         entry = {k: e.get(k) for k in ENTRY_KEYS}
         entry.update({"id": gid, "queued": now})
-        entry.update({k: e[k] for k in ("tree", "top", *CLASS_KEYS, "jvm", "priority", "light")
+        entry.update({k: e[k] for k in ("tree", "top", "branch", "expected_sha", *CLASS_KEYS, "jvm", "priority", "light")
                       if k in e})
         entry.update({"rerun_of": e["id"], "flaked": now})
         names = set(_withheld_names(e))
         if isinstance(entry["env"], dict):
-            entry["env"], more = split_env(entry["env"])
+            entry["env"], more = entry_env(entry["env"])
             names.update(more)
         if names:
             entry["withheld"] = sorted(names)
@@ -1148,7 +1195,10 @@ def history_class(root, real: str, command) -> dict:
     """hw6 B1: from the last `HISTORY` results of this folder and command, newest first, the
     largest of their CPU seconds over their run time, rounded up, and the largest peak plus a
     quarter; each part only where a result holds it. Fix 1, A3: a check job's or a landing's
-    reads every check job and landing of its repo's key."""
+    reads every check job and landing of its repo's key. ss1 R10: a result whose rounded-up CPU
+    reading equals its own granted `cpu` (a positive whole number) gives no CPU reading, since it
+    says only that the job used all it was given; with no reading left the history gives no `cpu`
+    and the default of 4 applies, `mem_mb` unchanged."""
     rows, key = [], repo_key(real) if _check_like(list(command)) else None
     for n in _result_names(root)[:EST_SCAN]:
         r = _load(result_path(root, n))
@@ -1160,9 +1210,14 @@ def history_class(root, real: str, command) -> dict:
             if len(rows) == HISTORY:
                 break
     out = {}
-    cpu = max((math.ceil(r["cpu_seconds"] / r["seconds"]) for r in rows
-               if _number(r.get("cpu_seconds")) and _number(r.get("seconds"))
-               and r["seconds"] > 0), default=None)
+    cpus = []
+    for r in rows:
+        if _number(r.get("cpu_seconds")) and _number(r.get("seconds")) and r["seconds"] > 0:
+            raw = math.ceil(r["cpu_seconds"] / r["seconds"])
+            if _whole(r.get("cpu")) and raw == r["cpu"]:
+                continue
+            cpus.append(raw)
+    cpu = max(cpus, default=None)
     peak = max((r["peak_mb"] for r in rows if _number(r.get("peak_mb"))), default=None)
     if cpu is not None:
         out["cpu"] = max(1, int(cpu))
@@ -1245,7 +1300,7 @@ def reclaim_enqueue(root, env, now) -> tuple[dict, str]:
     if e is not None:
         return e, "open"
     os.makedirs(root, exist_ok=True)
-    env = {k: v for k, v in (env or {}).items() if k not in (CHAIN_VAR, JOB_MARK)}
+    env = {k: v for k, v in (env or {}).items() if k not in (CHAIN_VAR, "AGENTIK_CHAIN", "AGENTIK_CODEX_CHAIN", JOB_MARK)}
     found = []
 
     def unless():
@@ -1395,6 +1450,28 @@ def position(root, gid: str, alive=_alive, now=None) -> int:
     now = time.time() if now is None else now
     ids = [e["id"] for e in pick_order([e for e in entries(root) if e["id"] not in run], now)]
     return ids.index(gid) + 1 if gid in ids else 0
+
+
+def busy_slot(root, key: str, priority: bool, now: float, alive=_alive) -> dict | None:
+    """ss1 R7 (hq ADR 154): read under `queue.lock` through `enqueue`'s `unless`: where any
+    entry of `key` is queued or running, `{"busy": True, "position": p, "ahead": [ids]}`, `<p>`
+    the place `pick_order` would give an entry of this call's priority queued now; else None."""
+    es = [e for e in entries(root) if not result_path(root, e["id"]).exists()]
+    byid = {e["id"]: e for e in es}
+    run_list = _running_ids(root, alive)
+    run = set(run_list)
+    running_key = [gid for gid in run_list if gid in byid and entry_key(byid[gid]) == key]
+    waiting = [e for e in es if e["id"] not in run]
+    waiting_key = [e["id"] for e in pick_order(waiting, now) if entry_key(e) == key]
+    ahead = running_key + waiting_key
+    if not ahead:
+        return None
+    nxt = 1 + max((_counter(e["id"]) for e in es), default=0)
+    probe_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{nxt}"
+    probe = {"id": probe_id, "key": key, "queued": now,
+             **({"priority": True} if priority else {})}
+    pos = [x["id"] for x in pick_order([*waiting, probe], now)].index(probe_id) + 1
+    return {"busy": True, "position": pos, "ahead": ahead}
 
 
 def _started_at(root, gid: str):
@@ -1829,8 +1906,9 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
               "head": _clean_head(e.get("head")), "key": _str_or_none(e.get("key")),
               **_machine(e), "make_env": make_env(e.get("env"))}
     chain = e.get("chain")
-    if isinstance(chain, str) and CHAIN_RE.match(chain):     # nw2 R1: kept, the pin's keys first
+    if chain_address(chain):     # nw2 R1: kept, the pin's keys first
         result.update({"chain": chain, "label": e.get("label") or ""})
+        result.update({k: e[k] for k in ("branch", "expected_sha") if k in e})
     result.update(_measures(e))                               # hw1 W2: after every pin's key
     if flake is not None:                     # hw5 F3: a red whose second test was asked
         ceiling, along = e.get("ceiling"), e.get("alongside")
@@ -1934,9 +2012,19 @@ def _not_rerun(root, fx: Fx, cfg: dict, e: dict) -> dict | None:
 
 def grant_env(e: dict) -> dict:
     """hw6 B5: the job's environment, its id, and its class as granted: `AGENTIK_CPUS`,
-    `AGENTIK_MEM_MB`, and `GOMAXPROCS` where the job's environment holds none."""
+    `AGENTIK_MEM_MB`, and `GOMAXPROCS` where the job's environment holds none. Row
+    s2-gate-command-env R1: git's inherited config variables go but the push barrier's pairs,
+    by `land.sanitized_git_env`, the rule a check's `land.bare_env` runs `make check` with, so a
+    command job (`-- make check` among them) reads what a `--check` job reads; the entry's `env`
+    holds the barrier its caller read (`entry_env`). The owner's ruling on update 19, Part 1.2
+    (a): the same rule sets GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null (with
+    GIT_ADVICE=0, so the graft advice /dev/null brings stays quiet: s2-gate-graft-advice) and drops
+    GIT_REPLACE_REF_BASE, GIT_OBJECT_DIRECTORY and GIT_ALTERNATE_OBJECT_DIRECTORIES, for every
+    job kind (`--check`, a command, `land`, `batch-merge`, `publish`)."""
+    from . import land
     g = e.get("grant") if _class_ok(e.get("grant")) else entry_class(e)
-    env = {**(e.get("env") or {}), JOB_MARK: e["id"], "AGENTIK_CPUS": str(g["cpu"]),
+    held = e.get("env") or {}
+    env = {**land.sanitized_git_env(held, land.barrier_pairs(held)), JOB_MARK: e["id"], "AGENTIK_CPUS": str(g["cpu"]),
            "AGENTIK_MEM_MB": str(g["mem_mb"])}
     env.setdefault("GOMAXPROCS", str(g["cpu"]))
     return env
@@ -2760,16 +2848,19 @@ def followed(root, gid: str) -> str:
     return gid
 
 
-def wait(root, gid: str, poll=WAIT_POLL, timeout=None, sleep=None, clock=None, spawn=None,
-         alive=_alive, follow: bool = False) -> tuple[int, dict | None]:
+def wait(root, gid: str, poll=None, timeout=None, sleep=None, clock=None, spawn=None,
+         alive=_alive, follow: bool = False, observe: bool = False) -> tuple[int, dict | None]:
     """(0, result) once result.json is there; (2, None) for an id neither queued nor
-    done; (1, None) past `timeout` seconds. Spawns `serve` at the first poll, and again
+    done; (1, None) past `timeout` seconds. Unless observing, spawns `serve` at the first poll, and again
     only when runner.json names no live pid. `follow` (hw5 F3, `gate wait`): a load flake's
-    wait is its rerun's, and the flake's own result once its rerun is taken out."""
+    wait is its rerun's, and the flake's own result once its rerun is taken out. With no `poll`
+    it sleeps `WAIT_FIRST` after the first look, then `WAIT_GROWTH` times longer each time, at
+    most `WAIT_POLL`, and spawns again only `WAIT_POLL` or more after its last spawn, since a
+    runner still writing its name is not yet a live pid; a given `poll` is a fixed interval."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     if not isinstance(gid, str) or not ID.match(gid):
         return 2, None
-    t0, first = clock(), True
+    t0, spawned, nap = clock(), None, WAIT_FIRST if poll is None else poll
     while True:
         cur = followed(root, gid) if follow else gid
         r = _load(result_path(root, cur))
@@ -2780,13 +2871,17 @@ def wait(root, gid: str, poll=WAIT_POLL, timeout=None, sleep=None, clock=None, s
             if r is None and cur != gid:                # the rerun taken out: the flake's
                 r = _load(result_path(root, gid))
             return (0, resolved(root, r)) if r is not None else (2, None)
-        if first or not alive((runner_info(root) or {}).get("pid")):
-            (spawn or spawn_serve)(root)
-            first = False
+        if not observe and (spawned is None or not alive((runner_info(root) or {}).get("pid"))):
+            now = clock()
+            if spawned is None or poll is not None or now - spawned >= WAIT_POLL:
+                spawned = now
+                (spawn or spawn_serve)(root)
         left = None if timeout is None else timeout - (clock() - t0)
         if left is not None and left <= 0:
             return 1, None
-        sleep(poll if left is None else min(poll, left))
+        sleep(nap if left is None else min(nap, left))
+        if poll is None:
+            nap = min(nap * WAIT_GROWTH, WAIT_POLL)
 
 
 def drop(root, gid: str, fx: Fx | None = None, alive=_alive) -> tuple[int, str]:
@@ -2958,7 +3053,8 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
         return branch == tree["branch"] and res.get("key") == tree["key"]
     for n in names:
         res = _load(result_path(root, n))
-        if res is None:
+        if res is None or res.get("id") != n or type(res.get("exit")) is not int \
+                or not 0 <= res["exit"] <= 255:
             continue
         item = {**{k: res.get(k) for k in DONE_KEYS}, "head": _clean_head(res.get("head")),
                 "land": land_branch(res.get("command"))}
@@ -2973,6 +3069,12 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
             continue
         if mine(res.get("repo")) or landed(res, item["land"]):
             done.append(item)
+    # _finish publishes a result before removing its entry and refreshing runner.json.
+    # Show it once, after calculating waits. Strict machine counts keep both active lists.
+    if not strict:
+        finished = {x["id"] for x in done}
+        running = [x for x in running if x["id"] not in finished]
+        queued = [x for x in queued if x["id"] not in finished]
     runner = {"pid": live.get("pid"), "since": live.get("since")} if live else None
     st = {"running": running, "queued": queued, "done": done, "runner": runner}
     if want is None:
@@ -3160,7 +3262,7 @@ def inbox_write(root, sid: str, result: dict) -> Path | None:
     if not ID.match(str(result.get("id"))):
         return None
     chain = result.get("chain")
-    if "chain" in result and not (isinstance(chain, str) and CHAIN_RE.match(chain)):
+    if "chain" in result and not chain_address(chain):
         return None
     if "chain" not in result and (not isinstance(sid, str) or not _SID.match(sid)):
         return None

@@ -246,7 +246,7 @@ class Row3Doctor(Home):
         rows = {c["name"]: c for c in got["checks"]}
         self.assertEqual(rows["marketplace"]["status"], "warn")
         self.assertEqual(rows["marketplace"]["remedy"],
-                         "claude plugin marketplace add agentik-dev/agentik-commons")
+                         "claude plugin marketplace add agentik-dev/agentik")
         self.assertEqual(rows["plugin"]["status"], "warn")
         self.assertEqual(rows["plugin"]["remedy"], "claude plugin install spec@agentik")
         self.assertIn("may not list it yet", rows["plugin"]["detail"])

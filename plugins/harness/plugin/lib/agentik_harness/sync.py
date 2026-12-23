@@ -2,6 +2,7 @@
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -10,18 +11,26 @@ import stat
 
 from agentik_term import term
 
-from .agy_assets import auggie_command_files, auggie_rules_markdown, render_agy_plugin_files
+from .agy_assets import render_agy_plugin_files
+from .band import state_dir
 from .decisions_bridge import sync_agents_md
+from .drivers import _check_doc_depth, compile_auggie_settings
 from .term_io import refuse, term_from_args
-from .yaml_lite import find_git_top, find_ledger_top, load_merged_preferences
+from .yaml_lite import find_ledger_top, load_merged_preferences
 
 __all__ = [
+    "SyncSettingsError",
     "cmd_sync",
     "default_agy_plugin_dir",
     "default_auggie_settings_path",
     "default_claude_settings_path",
+    "merge_auggie_settings",
     "sync_targets",
 ]
+
+
+class SyncSettingsError(ValueError):
+    """Raised when a user-level settings JSON file is malformed or structurally invalid."""
 
 DEFAULT_LAUNCHER = "~/.local/bin/agentik-harness"
 DEFAULT_REFRESH_INTERVAL = 60      # statusLine.refreshInterval, seconds (row hb1 R2)
@@ -92,24 +101,42 @@ def _write_if_changed(path, content, dry_run=False):
 
 
 @contextlib.contextmanager
-def _settings_lock(path, dry_run=False):
-    """Hold an exclusive advisory lock (`flock`) on the folder a settings file is replaced in, so
-    two syncs never interleave their read and their write (row hb1 L2). The folder, not a lock
-    file beside the settings, so that nothing new appears in the host's folder. A dry run reads
-    only and takes none; a folder not there yet is not locked."""
-    fd = None
+def _settings_lock(path, dry_run=False, env=None):
+    """Hold an exclusive advisory `flock` on an out-of-tree lock file under `state_dir(env)/locks`
+    and, when the target's parent directory already exists, on that directory fd as well.
+
+    Serializes concurrent user-home settings merges even before `~/.augment` or `~/.claude` exists,
+    honors folder-level advisory locks (row hb1 L2), and writes zero lock files inside host folders.
+    """
+    out_fd = None
+    dir_fd = None
     if not dry_run:
         try:
-            fd = os.open(os.path.dirname(os.path.realpath(path)) or ".", os.O_RDONLY)
+            locks_dir = os.path.join(state_dir(env), "locks")
+            os.makedirs(locks_dir, mode=0o700, exist_ok=True)
+            key = hashlib.sha256(os.path.realpath(path).encode("utf-8")).hexdigest()[:16]
+            lpath = os.path.join(locks_dir, "sync-%s.lock" % key)
+            out_fd = os.open(lpath, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError:
-            fd = None
+            out_fd = None
+        try:
+            dir_fd = os.open(os.path.dirname(os.path.realpath(path)) or ".", os.O_RDONLY)
+        except OSError:
+            dir_fd = None
     try:
-        if fd is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        if out_fd is not None:
+            fcntl.flock(out_fd, fcntl.LOCK_EX)
+        if dir_fd is not None:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
         yield
     finally:
-        if fd is not None:
-            os.close(fd)
+        for fd in (dir_fd, out_fd):
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
 
 
 _LEGACY_AGENTIK_TOKENS = (
@@ -209,7 +236,7 @@ def _user_refresh_interval(val):
 
 def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, force=False, env=None):
     """Ensure Claude Code `settings.json` configures the unified single-line `statusLine`."""
-    with _settings_lock(settings_path, dry_run=dry_run):
+    with _settings_lock(settings_path, dry_run=dry_run, env=env):
         return _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, env)
 
 
@@ -262,99 +289,62 @@ def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, 
     return _write_if_changed(settings_path, text, dry_run=dry_run)
 
 
-def _upsert_auggie_event_hook(event_list, cmd_str, matcher=None):
-    cleaned = []
-    for item in event_list if isinstance(event_list, list) else []:
-        if not isinstance(item, dict):
-            cleaned.append(item)
-            continue
-        inner = item.get("hooks")
-        if isinstance(inner, list):
-            kept = [
-                h for h in inner
-                if not (isinstance(h, dict) and _is_agentik_command(h.get("command")))
-            ]
-            if kept:
-                copy_item = dict(item)
-                copy_item["hooks"] = kept
-                cleaned.append(copy_item)
-        elif not _is_agentik_command(item.get("command")):
-            cleaned.append(item)
+def _reject_json_constant(val):
+    raise ValueError("invalid JSON constant %s" % val)
 
-    entry = {
-        "hooks": [
-            {
-                "type": "command",
-                "command": cmd_str,
-                "timeout": 8000,
-            }
-        ]
-    }
-    if matcher is not None:
-        entry = {"matcher": matcher, "hooks": entry["hooks"]}
-    cleaned.append(entry)
-    return cleaned
+
+def merge_auggie_settings(doc, launcher):
+    """Compile and merge user-level Auggie settings via `drivers.compile_auggie_settings`."""
+    return compile_auggie_settings(doc, launcher)
 
 
 def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, env=None):
-    """Configure Auggie `settings.json` with lifecycle guards (no unsupported `statusLine` key)."""
-    with _settings_lock(settings_path, dry_run=dry_run):
+    """Configure Auggie `settings.json` under an out-of-tree lock via `drivers.compile_auggie_settings`."""
+    with _settings_lock(settings_path, dry_run=dry_run, env=env):
         return _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env)
 
 
 def _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env):
     resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
-    doc = {}
-    if os.path.isfile(settings_path):
+    doc = None
+    if os.path.lexists(settings_path):
+        if os.path.isdir(settings_path):
+            raise SyncSettingsError("%s: settings path is a directory" % settings_path)
         try:
             with open(settings_path, encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if not isinstance(loaded, dict):
-                return "unreadable"
-            doc = loaded
-        except (OSError, ValueError, RecursionError):  # deep nesting raises (row hb1 L5)
-            return "unreadable"
+                raw = fh.read()
+            doc = json.loads(raw, parse_constant=_reject_json_constant)
+            _check_doc_depth(doc)
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise SyncSettingsError("%s: malformed Auggie settings JSON (%s)" % (settings_path, exc)) from None
 
     try:
-        updated = json.loads(json.dumps(doc))
-    except RecursionError:  # a file deeper than the encoder goes (row hb1 L5)
-        return "unreadable"
-    cur_sl = updated.get("statusLine")
-    if (
-        (isinstance(cur_sl, dict) and "agentik-harness" in str(cur_sl.get("command") or ""))
-        or (isinstance(cur_sl, str) and "agentik-harness" in cur_sl)
-    ):
-        updated.pop("statusLine", None)
+        updated = merge_auggie_settings(doc, resolved_cmd)
+        text = json.dumps(updated, indent=2, allow_nan=False) + "\n"
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise SyncSettingsError("%s: invalid Auggie settings document (%s)" % (settings_path, exc)) from None
 
-    hooks = updated.get("hooks")
-    if not isinstance(hooks, dict):
-        hooks = {}
-    for ev in ("SessionStart", "UserPromptSubmit", "Stop"):
-        hooks[ev] = _upsert_auggie_event_hook(
-            hooks.get(ev), "%s hook --host auggie %s" % (resolved_cmd, ev)
-        )
-    hooks["PreToolUse"] = _upsert_auggie_event_hook(
-        hooks.get("PreToolUse"),
-        "%s hook --host auggie PreToolUse" % resolved_cmd,
-        matcher=".*",
-    )
-    updated["hooks"] = hooks
-
-    if updated == doc and os.path.isfile(settings_path):
+    if doc is not None and updated == doc:
         return "fresh"
-    try:
-        text = json.dumps(updated, indent=2) + "\n"
-    except RecursionError:
-        return "unreadable"
     return _write_if_changed(settings_path, text, dry_run=dry_run)
 
 
-def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None, force=False):
+def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None, force=False, driver=None,
+                 instructions=False):
     env = os.environ if env is None else env
+    eff_host = driver if driver is not None else host
     repos = [os.path.abspath(r) for r in (repos or [os.getcwd()])]
+    if eff_host == "codex":
+        from . import codex
+        try:
+            return codex.sync(env, repos, dry_run, instructions)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise SyncSettingsError(str(exc)) from exc
+    if instructions:
+        raise SyncSettingsError("--instructions requires --host codex")
     primary_cwd = repos[0] if repos else os.getcwd()
     prefs, layers = load_merged_preferences(cwd=primary_cwd, env=env)
-    hosts = ("agy", "claude", "auggie") if host == "all" else (host,)
+    hosts = ("agy", "claude", "auggie") if eff_host == "all" else (eff_host,)
     actions = []
 
     if "agy" in hosts:
@@ -378,17 +368,7 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
         aug_settings = default_auggie_settings_path(env)
         aug_st = _sync_auggie_settings(aug_settings, dry_run=dry_run, env=env)
         actions.append({"host": "auggie", "target": aug_settings, "status": aug_st})
-        rule_text = auggie_rules_markdown(prefs)
-        commands = auggie_command_files(prefs)
         for r in repos:
-            top = find_git_top(r) or r
-            dst = os.path.join(top, ".augment", "rules", "agentik.md")
-            st = _write_if_changed(dst, rule_text, dry_run=dry_run)
-            actions.append({"host": "auggie", "target": dst, "status": st})
-            for name, text in sorted(commands.items()):
-                cdst = os.path.join(top, ".augment", "commands", name)
-                cst = _write_if_changed(cdst, text, dry_run=dry_run)
-                actions.append({"host": "auggie", "target": cdst, "status": cst})
             ltop = find_ledger_top(r) or r
             if os.path.isfile(os.path.join(ltop, "DECISIONS.md")):
                 res = sync_agents_md(ltop, dry_run=dry_run)
@@ -401,7 +381,7 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
     if "claude" in hosts:
         home = env.get("HOME") or os.path.expanduser("~")
         csettings = default_claude_settings_path(env)
-        if host == "claude" or os.path.isdir(os.path.dirname(csettings)):
+        if eff_host == "claude" or os.path.isdir(os.path.dirname(csettings)):
             cst = _sync_claude_statusline(csettings, dry_run=dry_run, force=force, env=env)
             actions.append({"host": "claude", "target": csettings, "status": cst})
         inst_path = os.path.join(home, ".claude", "plugins", "installed_plugins.json")
@@ -413,7 +393,7 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
 
     return {
         "ok": True,
-        "host": host,
+        "host": eff_host,
         "dry_run": bool(dry_run),
         "layers": [ly["path"] for ly in layers if ly["present"] and ly["path"]],
         "actions": actions,
@@ -436,20 +416,29 @@ _SYNC_STATE = {
 def cmd_sync(args, out, err):
     env = getattr(args, "_env", None)
     t = term_from_args(args, out=out, err=err, env=env)
-    if getattr(args, "plain", False) and getattr(args, "json", False):
+    as_json = bool(getattr(args, "json", False))
+    if getattr(args, "plain", False) and as_json:
         return refuse(t, "sync", "--json and --plain name two surfaces: give one")
     check = bool(getattr(args, "check", False))
-    res = sync_targets(
-        host=args.host,
-        repos=args.repos,
-        plugin_dir=args.plugin_dir,
-        dry_run=args.dry_run or check,
-        env=env,
-        force=getattr(args, "force", False),
-    )
+    target_host = getattr(args, "driver", None) or getattr(args, "host", "all") or "all"
+    try:
+        res = sync_targets(
+            host=target_host,
+            repos=args.repos,
+            instructions=getattr(args, "instructions", False),
+            plugin_dir=args.plugin_dir,
+            dry_run=args.dry_run or check,
+            env=env,
+            force=getattr(args, "force", False),
+        )
+    except SyncSettingsError as exc:
+        if as_json:
+            t.json({"ok": False, "host": target_host, "error": str(exc)})
+            return 2
+        return refuse(t, "sync", str(exc))
     actions = res["actions"]
     states = [_sync_state(a["status"], check) for a in actions]
-    if args.json:
+    if as_json:
         t.json(res)
         return term.grade_exit(states)  # review 1 F2: --json never changes the exit code
     if not actions:
@@ -459,6 +448,11 @@ def cmd_sync(args, out, err):
     for act, st in zip(actions, states):
         rows.append((st, [term.name(act["host"]), term.path(act["target"]), act["status"]], None))
     t.table(rows)
+    if target_host == "codex":
+        for action in actions:
+            if action.get("diff"):
+                out.write(action["diff"])
+        out.write(res["sandbox"] + "\n")
     return term.grade_exit(states)
 
 

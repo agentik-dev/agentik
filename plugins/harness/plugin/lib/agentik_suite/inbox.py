@@ -51,6 +51,14 @@ ANSWER = "answer"  # the first noun that makes `inbox` the answer's front door (
 WRITER = "reply"  # the verb the writer lists in its describe and runs (R4, R6)
 SENDER = "line"  # the verb the sender lists in its describe (row in5c-answer-line R4)
 SENTENCE = "question %s holds text on its answer line"  # the pointer's text, sent, never shown (R5)
+# row s2-live-wiring-reply-tty R5 (review 1 N4): the decisions plugin's session test, its markers,
+# its agents' variable families and process names, copied, since no plugin imports another's module
+MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
+FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")
+# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")
+PS = "/bin/ps"  # by full path: no PATH entry chooses it
 
 
 def _answer_fault(o, nouns):
@@ -599,6 +607,8 @@ def _answer(cmd, nouns):
         raise Refusal("no_writer", "err.inbox.answer.writer", cmd.say("update"), tool="agentik-" + found["tool"])
     if not (o["yes"] or o["dry_run"]) and not (os.isatty(0) and os.isatty(2)):
         raise Refusal("no_terminal", "err.inbox.answer.tty", cmd.say("help", "inbox"))
+    if o["yes"] and not o["dry_run"]:  # s2-live-wiring-reply-tty R5, before the writer starts
+        _at_terminal(cmd)
     exe = os.path.join(os.getcwd(), found["exe"])  # joined, never normalised (review 2 F1)
     # the value rides its flag as one word, so one that opens with `-` is never the writer's option (N1)
     argv = [exe, WRITER, n, "--pick=" + o["pick_label"] if o["say"] is None else "--say=" + o["say"]]
@@ -613,6 +623,190 @@ def _answer(cmd, nouns):
         said = t.text("inbox.answer.unsent", name=os.path.basename(real) or real, why=why)
         t.table([("warn", [said + " " + t.text("inbox.answer.still", n=n)], None)], err=True, indent=0)
     return code
+
+
+# s1-codex-owner-confirm R4: the session's and the decisions plugin's rule for an interpreter's
+# script (gatesconfirm's eg5 R22, R25, R27), copied, since no plugin imports another's module;
+# R2's test holds the three copies one rule. send.py imports this one.
+def _base(command):
+    """A process's command as one name: its base name, a login shell's `-` dropped, folded."""
+    return os.path.basename(command.strip()).lstrip("-").casefold()
+
+
+def _interpreter(command):
+    found = _base(command)
+    return found in ("node", "bun", "deno") or found.startswith("python")
+
+
+def _scripts(words):
+    """The words of an interpreter's command line that are no option, each by its base name,
+    folded, read up to and with the first word no option comes right before; the module of
+    `-m` ends the reading, and after `--` every word is read."""
+    rest, out, after_option = words[1:], [], False
+    for i, word in enumerate(rest):
+        if word == "--":
+            return out + [_base(x) for x in rest[i + 1:]]
+        if word == "-m":
+            return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
+        if word.startswith("-"):
+            after_option = True
+            continue
+        out.append(_base(word))
+        if not after_option:
+            break
+        after_option = False
+    return out
+
+
+def hosted(words, interpreter=None):
+    """The agent an interpreter hosts (`node .../codex`), by its script's name or any word of
+    its own options, or None. `interpreter` says whether the process is an interpreter;
+    else its first word does."""
+    if not words:
+        return None
+    if not (_interpreter(words[0]) if interpreter is None else interpreter):
+        return None
+    return next((name for name in _scripts(words) if name in AGENTS), None)
+
+
+
+def argv_of(pid):
+    """R6 of s1-codex-owner-confirm: process `pid`'s argv as the kernel holds it, by `sysctl`
+    `KERN_PROCARGS2` on macOS and `/proc/<pid>/cmdline` on Linux, each word whole, never `ps`'s
+    text joined on spaces; None where it cannot be read (another user's process, one ended)."""
+    import sys
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        import ctypes
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            most, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+            if libc.sysctl((ctypes.c_int * 2)(1, 8), ctypes.c_uint(2), ctypes.byref(most),
+                           ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or most.value < 8:
+                return None                                         # CTL_KERN, KERN_ARGMAX
+            buf, size = ctypes.create_string_buffer(most.value), ctypes.c_size_t(most.value)
+            if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), ctypes.c_uint(3), buf,
+                           ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                return None                                         # KERN_PROCARGS2
+        except (OSError, AttributeError, ValueError, TypeError, OverflowError):
+            return None
+        raw = buf.raw[:size.value]
+        count = int.from_bytes(raw[:4], sys.byteorder) if len(raw) >= 4 else 0
+        end = raw.find(b"\0", 4)                                    # after the executable's path
+        if count < 1 or end < 0:
+            return None
+        words = raw[end:].lstrip(b"\0").split(b"\0")[:count]
+        if len(words) < count:
+            return None
+    else:
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            return None
+        if not raw:
+            return None                                             # a kernel thread, a zombie
+        words = (raw[:-1] if raw.endswith(b"\0") else raw).split(b"\0")
+    return [word.decode("utf-8", "surrogateescape") for word in words]
+
+
+def _own(pid, command, args):
+    """R6: the names process `pid` goes by, from its `ps` row (`ucomm`, `args`): its command and
+    its first word by base name, as before, and the agent an interpreter hosts, read from the
+    argv the kernel holds (`argv_of`), never from `args` split on spaces; None where an
+    interpreter's argv cannot be read or its first word names no interpreter (build 4, review 3
+    F1: an empty argv[0] shifts the words the kernel holds, so the reading fails closed)."""
+    words = args.split()
+    own = {os.path.basename(command)} | {os.path.basename(word) for word in words[:1]}
+    if _interpreter(command) or any(_interpreter(word) for word in words[:1]):
+        whole = argv_of(pid)
+        if not whole or not _interpreter(whole[0]):
+            return None
+        agent = hosted(whole, True)
+        if agent:
+            own.add(agent)
+    return own - {""}
+
+
+PS_ROWS = ("-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "ucomm=", "-o", "args=")  # R4
+
+
+def ancestry(listing, pid):
+    """R4: the names of process `pid` and its ancestors up to pid 1 in a `ps` listing of PS_ROWS,
+    as the session's check reads them: each one's command, its first word and the agent an
+    interpreter hosts (`codex exec` and `node <dir>/codex` both name `codex`, the script read
+    whole by `argv_of`, R6); None where the listing does not hold `pid` or an interpreter's argv
+    cannot be read."""
+    rows = {}
+    for line in listing.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+            rows[int(parts[0])] = (int(parts[1]), parts[2], parts[3] if len(parts) > 3 else "")
+    if pid not in rows:
+        return None
+    names, seen = [], set()
+    while pid in rows and pid not in seen:
+        seen.add(pid)
+        parent, command, args = rows[pid]
+        own = _own(pid, command, args)                    # R6: an interpreter's argv, whole
+        if own is None:
+            return None
+        names.extend(sorted(own))
+        pid = parent
+    return names
+
+
+def _ancestors():
+    """The names of this process and its ancestors up to pid 1, by one `ps` (`ancestry`); None
+    where the listing cannot be read or does not hold this process."""
+    try:
+        found = subprocess.run([PS, *PS_ROWS], capture_output=True, timeout=WALL,
+                               stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if found.returncode != 0:
+        return None
+    return ancestry(found.stdout.decode("utf-8", "replace"), os.getpid())
+
+
+def _open_tty():
+    """The terminal device, opened without becoming the controlling one; OSError where none."""
+    return os.fdopen(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY), "r+b", buffering=0)
+
+
+# R5: the lookups, each replaced by a test
+HOST = {"ancestors": _ancestors, "tty": _open_tty}
+
+
+def _at_terminal(cmd):
+    """R5: a Refusal, exit 2, where `--yes` would write from inside an agent's session (one of
+    MARKERS or a variable of FAMILIES in the environment, or one of AGENTS this process or above
+    it, or a listing that cannot say) or where `/dev/tty` does not open; the device opened is
+    closed at once."""
+    key = next((k for k in sorted(cmd.env) if k not in OWNER_NAMES
+                and (k in MARKERS or k.startswith(FAMILIES))), None)
+    if key is not None:
+        why = "the environment holds %s" % key
+    else:
+        names = HOST["ancestors"]()
+        if names is None:
+            why = "this process's ancestors cannot be read"
+        else:
+            # a name as the decisions plugin folds it: a login shell's `-` dropped, any case
+            agent = next((b for b in map(_base, names) if b in AGENTS), None)
+            why = None if agent is None else "an ancestor process is `%s`" % agent
+    if why is not None:
+        raise cmd.Refusal("inside_session", "err.inbox.answer.inside", None, why=why)
+    try:
+        handle = HOST["tty"]()
+    except OSError as exc:
+        raise cmd.Refusal("no_tty", "err.inbox.answer.notty", None, why=exc.strerror or str(exc))
+    handle.close()
 
 
 def _write(cmd, argv, path):

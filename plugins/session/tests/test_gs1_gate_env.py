@@ -9,11 +9,14 @@ import os
 
 import pytest
 
+from agentik_runner.land import GRAFTS, NO_REPLACE
 from claude_session import cli, gate, land, resolver, unattended
 
 from test_gate import World
 from test_nw5_check_proof import box, git, run                  # noqa: F401  (box: the fixture)
 from test_sq4_tree_proof import forward, pub, publish_, pushed   # noqa: F401  (pub: the fixture)
+from test_ss1_check_reuse import (COLOR, DENY, EMPTY, GH_REMOTE, SECRET_COUNTS, SK_REMOTE, TOKEN,
+                                  _barrier, _group)
 
 A40 = "Aa1" * 13 + "Z"
 GHP = "gh" + "p_" + A40
@@ -118,7 +121,9 @@ def test_g2_an_entry_and_its_requeue_hold_no_value(tmp_path):
     on2 = entry(w.root, r["id"])
     assert on2["env"] == on["env"] and on2["withheld"] == NAMES
     assert held_nowhere(tmp_path) >= 3
-    assert set(gate.grant_env(on)) == {"PATH", *STAY, gate.JOB_MARK, *gate.GRANT_ENV}
+    assert set(gate.grant_env(on)) == {"PATH", *STAY, gate.JOB_MARK, *gate.GRANT_ENV,
+                                       NO_REPLACE, GRAFTS,  # update 19 Part 1.2 (a)
+                                       "GIT_ADVICE"}  # s2-gate-graft-advice R1
 
 
 def test_g2_an_entry_with_nothing_withheld_keeps_the_pins_keys(tmp_path):
@@ -445,11 +450,18 @@ def test_f1_a_job_that_runs_git_is_green(counted):
     held_nowhere(counted.root, (GHP, HEADER[1]))
 
 
-def test_f1_a_check_is_queued_and_green(counted):
+BARRIER = group(("remote.origin.pushurl", ""), ("remote.origin.pushurl", "relay-denies-push"))
+
+
+def test_f1_a_check_is_queued_and_green(counted, monkeypatch):
+    for k, v in unattended.push_deny(group(PLAIN, HEADER), ["origin"]).items():
+        monkeypatch.setenv(k, v)
     rec = counted.record(counted.check())
     assert (rec["exit"], rec["clean"]) == (0, True)
-    assert {k: v for k, v in rec["env"].items() if k in group(PLAIN, PLAIN)} \
-        == {k: digest(v) for k, v in group(PLAIN).items()}
+    # ss1-...-2 R1: the entry renumbers once (the token's pair goes), the check once more (the
+    # plain pair goes): the barrier's two pairs alone, from 0, digested.
+    assert {k: v for k, v in rec["env"].items() if land.git_config_env(k)} \
+        == {k: digest(v) for k, v in BARRIER.items()}
     held_nowhere(counted.root, (GHP, HEADER[1]))
 
 
@@ -476,17 +488,26 @@ def test_r1_the_proof_reads_the_group_as_the_job_did(box, monkeypatch):
 
     def void(name):
         return None, "environment: GIT_CONFIG_%s differs" % name
-    assert caller(HEADER) == (gid, "") and caller(PLAIN) == void("COUNT")
-    rec(PLAIN)                                          # as the job of each caller here had it
-    assert caller(PLAIN, HEADER) == caller(HEADER, PLAIN) == caller(PLAIN) == (gid, "")
-    assert caller(HEADER, ("color.ui", "always")) == void("VALUE_0")
+    assert caller(HEADER) == caller(PLAIN) == caller(PLAIN, HEADER) == (gid, "")
+    rec(PLAIN)                                          # old record digesting git config: refused
+    assert caller(PLAIN) == caller(HEADER, PLAIN) == caller() == void("COUNT")
+    rec(HEADER, PLAIN)
+    assert caller(HEADER, PLAIN) == void("COUNT")
+    rec(HEADER)
     assert caller(HEADER) == void("COUNT")
-    rec(HEADER, PLAIN)                                  # from before the change, the same group
-    assert caller(HEADER, PLAIN) == (gid, "")
-    assert caller(HEADER, ("color.ui", "always")) == void("COUNT")
-    assert caller(PLAIN, HEADER) == void("COUNT")
-    rec(HEADER)                                         # whole or not at all
-    assert caller(HEADER) == (gid, "") and caller(HEADER, PLAIN) == void("KEY_0")
+
+    # ss1-...-2 R2: the barrier's pairs compare as any name.
+    def barred(*pairs):
+        for k in group(*[PLAIN] * 4):
+            monkeypatch.delenv(k, raising=False)
+        for k, v in unattended.push_deny(group(*pairs) if pairs else {}, ["origin"]).items():
+            monkeypatch.setenv(k, v)
+        return land.kept_for_run(box.root, str(box.tree))
+    box.rewrite(gid, env={**bare, **{k: digest(v) for k, v in BARRIER.items()}})
+    assert barred() == barred(PLAIN, HEADER) == barred(HEADER) == (gid, "")
+    assert caller() == caller(PLAIN) == void("COUNT")        # the record barred, the caller not
+    box.rewrite(gid, env=bare)
+    assert barred() == barred(PLAIN) == void("COUNT")        # the caller barred, the record not
 
 
 REMOTES = ["xox" + "o-hugs-and-kisses", "gh" + "o_streams.and_more_here",
@@ -535,6 +556,225 @@ def test_r2f1_a_token_as_the_value_under_the_barriers_key_is_withheld():
             == (group(PLAIN), names_of(0))
     plain = group(("remote.made.pushurl", "/made/up"))
     assert gate.split_env(plain) == (plain, [])
+
+
+# ---- ss1-gate-links-reuse-noqueue-3, R1 and R2: the entry carries its caller's barrier -------
+
+def gitgroup(env):
+    return {k: v for k, v in env.items() if land.git_config_env(k)}
+
+
+# R1's five inputs (review 3, B1), its reproduction 1, and the contrast: (caller, remotes).
+CARRIED = {
+    "long-count-two-remotes": (unattended.push_deny(_group(COLOR, count="12345678901"),
+                                                    ["origin", GH_REMOTE]), ["origin", GH_REMOTE]),
+    "sk-remote-alone": (unattended.push_deny({"GIT_CONFIG_COUNT": "9999999999"}, [SK_REMOTE]),
+                        [SK_REMOTE]),
+    "ten-digit-count-two-remotes": (unattended.push_deny({"GIT_CONFIG_COUNT": "9999999997"},
+                                                         ["origin", GH_REMOTE]),
+                                    ["origin", GH_REMOTE]),
+    "token-count": (_group(EMPTY, DENY, count=SECRET_COUNTS[0]), ["origin"]),
+    "url-count": (_group(EMPTY, DENY, count=SECRET_COUNTS[2]), ["origin"]),
+    "contrast-4x": (_group(EMPTY, DENY, count="4x"), ["origin"]),
+    # ss1-...-3 R3 (review 3, section S): a stale empty pair of the remote after its barrier.
+    "stale-empty-pair-4x": ({**_group(*_barrier(GH_REMOTE), count="4x"),
+                             "GIT_CONFIG_KEY_10000000000": f"remote.{GH_REMOTE}.pushurl",
+                             "GIT_CONFIG_VALUE_10000000000": ""}, [GH_REMOTE]),
+}
+REPRODUCTION_1 = unattended.push_deny(_group(COLOR, count="12345678901"), ["origin"])
+
+
+@pytest.mark.parametrize("case", [*CARRIED, "reproduction-1"])
+def test_r1_an_entry_and_its_rerun_carry_the_callers_barrier(tmp_path, case):
+    """ss1-...-3 R1: `enqueue` and `_requeue` read the barrier from the environment they are
+    given, before `split_env` withholds, so the job's `barrier_pairs` reads the caller's."""
+    caller, remotes = CARRIED.get(case, (REPRODUCTION_1, ["origin"]))
+    want = land.barrier_pairs(caller)
+    assert want == _group(*_barrier(*remotes))
+    w = World(tmp_path)
+    on = entry(w.root, put(w, {"PATH": "/bin", **caller})["id"])
+    assert land.barrier_pairs(on["env"]) == want
+    assert on.get("withheld", []) == gate.split_env({"PATH": "/bin", **caller})[1]
+    again = entry(w.root, gate._requeue(w.root, on, 50.0)["id"])
+    assert land.barrier_pairs(again["env"]) == want
+    held_nowhere(tmp_path, tuple(SECRET_COUNTS))
+
+
+def check_group(monkeypatch, env, tree):
+    """The git group `check_env` reads in `tree` where this process's git config variables are
+    `env`'s alone: what a caller under `env`, or a job whose entry's `env` it is, runs with."""
+    for k in [k for k in os.environ if land.git_config_env(k)]:
+        monkeypatch.delenv(k)
+    for k, v in env.items():
+        if land.git_config_env(k):
+            monkeypatch.setenv(k, v)
+    return gitgroup(land.check_env(str(tree), ()))
+
+
+FIVE = [c for c in CARRIED if c not in ("contrast-4x", "stale-empty-pair-4x")]
+
+
+@pytest.mark.parametrize("case", FIVE)
+def test_r8_an_older_entrys_rerun_carries_the_callers_barrier(tmp_path, monkeypatch, case):
+    """ss1-...-3 R8 (review 1, N1): an entry from before gs1-gate-env holds its caller's
+    environment as given; `_requeue` passes it through `entry_env`, so the rerun's job reads
+    the caller's barrier group, where `split_env` alone would lose it."""
+    caller, remotes = CARRIED[case]
+    w = World(tmp_path)
+    e = put(w, {"PATH": "/bin"})
+    e["env"] = {"PATH": "/bin", **caller}                       # as an older plugin wrote it
+    (gate._queue(w.root) / f"{e['id']}.json").write_text(json.dumps(e))
+    on = entry(w.root, e["id"])
+    assert "withheld" not in on and on["env"] == {"PATH": "/bin", **caller}
+    own = check_group(monkeypatch, caller, tmp_path)
+    assert own == _group(*_barrier(*remotes))
+    assert land.barrier_pairs(gate.split_env(on["env"])[0]) != own   # what the test tells apart
+    again = entry(w.root, gate._requeue(w.root, on, 50.0)["id"])
+    assert again["rerun_of"] == on["id"]
+    assert check_group(monkeypatch, again["env"], tmp_path) == own
+    text = (gate._queue(w.root) / f"{again['id']}.json").read_text()
+    assert not [v for v in SECRET_COUNTS if v in text or digest(v) in text]
+
+
+def _random_env(rng):
+    remotes = ["origin", "fork", GH_REMOTE, SK_REMOTE]
+    pairs = [*_barrier(*remotes), COLOR, TOKEN, ("REMOTE.origin.PushURL", "")]
+    counts = [None, "0", "2", "4", "7", "13", " +4", "010", "4x", "", "9999999999",
+              "12345678901", "00000000002", *SECRET_COUNTS]
+    numbers = [str(n) for n in range(13)] + ["9999999999", "10000000000", "12345678901"]
+    env = {"PATH": "/bin"}
+    count = rng.choice(counts)
+    if count is not None:
+        env["GIT_CONFIG_COUNT"] = count
+    for n in rng.sample(numbers, rng.randint(0, 8)):
+        k, v = rng.choice(pairs)
+        half = rng.random()
+        if half > 0.1:
+            env[f"GIT_CONFIG_KEY_{n}"] = k
+        if half < 0.9 or half > 0.95:
+            env[f"GIT_CONFIG_VALUE_{n}"] = v
+    if rng.random() < 0.2:
+        env["GIT_CONFIG_PARAMETERS"] = "'core.autocrlf=true'"
+    return env
+
+
+def test_r1_what_holds_for_every_environment():
+    """ss1-...-3 R1, "What holds", over 3,000 seeded environments: the entry's barrier is the
+    caller's, `barrier_pairs` of its own output is that output, nothing but the barrier's keys
+    and values enters through it, no token's value is in the entry, and where the two readings
+    agree the entry's `env` is `split_env`'s output."""
+    import random
+    rng, differ = random.Random(20261216), 0
+    for _ in range(3000):
+        env = _random_env(rng)
+        kept, names = gate.split_env(env)
+        got, got_names = gate.entry_env(env)
+        carried = land.barrier_pairs(env)
+        assert land.barrier_pairs(got) == carried, env
+        assert land.barrier_pairs(carried) == carried, env
+        assert got_names == names, env
+        for k, v in carried.items():
+            if k.startswith("GIT_CONFIG_KEY_"):
+                assert gate.PUSHURL.fullmatch(v), env
+            elif k.startswith("GIT_CONFIG_VALUE_"):
+                assert v in ("", unattended.DENIED_PUSH_URL), env
+        for k, v in got.items():
+            assert TOKEN[1] not in v and SECRET_COUNTS[0] not in v, env
+            assert kept.get(k) == v or carried.get(k) == v, (k, env)
+        if land.barrier_pairs(kept) == carried:
+            assert got == kept, env
+        else:
+            differ += 1
+            assert gitgroup(got) == {**carried, **({"GIT_CONFIG_PARAMETERS": kept[
+                "GIT_CONFIG_PARAMETERS"]} if "GIT_CONFIG_PARAMETERS" in kept else {})}, env
+    assert differ > 100
+
+
+def pushing_make(box, monkeypatch, remotes):
+    """A `make` first on `PATH` that answers `--version`, writes its environment, pushes to
+    each remote, each a bare repository under the test's temp folder, writes each push's exit
+    and stderr, and exits 0; the bare repositories, in `remotes`' order."""
+    o, bins, bares, lines = box.out, box.tmp / "bin-push", [], []
+    bins.mkdir()
+    for i, r in enumerate(remotes):
+        bare = box.tmp / f"bare-{i}.git"
+        git(box.tmp, "init", "-q", "--bare", str(bare))
+        git(box.path, "remote", "add", r, str(bare))
+        bares.append(bare)
+        lines.append(f"git push '{r}' HEAD:refs/heads/probe > {o}/push.{i}.out 2> {o}/push.{i}.err"
+                     f"\necho $? > {o}/push.{i}.exit\n")
+    make = bins / "make"
+    make.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "GNU Make 4.99-fixture"; '
+                    f'exit 0; fi\necho run >> {o}/count\n/usr/bin/env > {o}/make.env\n'
+                    + "".join(lines) + "exit 0\n")
+    make.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bins}:{os.environ['PATH']}")
+    return bares
+
+
+def pushes(box, bares):
+    """Each push's (exit, whether its stderr names the refused URL, whether a ref was made)."""
+    import subprocess
+    o, denied = box.out, unattended.DENIED_PUSH_URL
+    env = {k: v for k, v in os.environ.items() if not land.git_config_env(k)}
+
+    def refs(bare):
+        p = subprocess.run(["git", "--git-dir", str(bare), "for-each-ref"], env=env, text=True,
+                           capture_output=True, check=True)
+        return bool(p.stdout.strip())
+    return [(int((o / f"push.{i}.exit").read_text()), denied in (o / f"push.{i}.err").read_text(),
+             refs(bare)) for i, bare in enumerate(bares)]
+
+
+@pytest.mark.parametrize("case", list(CARRIED))
+def test_r1r2_a_queued_check_refuses_the_callers_pushes_and_the_caller_takes_it(
+        box, monkeypatch, case):
+    """ss1-...-3 R1, R2: `gate run <worktree> --check --fresh` under each of review 3's B1
+    inputs: `make check`'s git group is the caller's own `check_env`'s, every push under the
+    barrier is refused with no ref made, the caller takes its job's record, and a second
+    `gate run --check` prints `kept <id>` and queues nothing."""
+    caller, remotes = CARRIED[case]
+    bares = pushing_make(box, monkeypatch, remotes)
+    for k, v in caller.items():
+        monkeypatch.setenv(k, v)
+    own = gitgroup(land.check_env(str(box.tree), ()))
+    gid = box.check()
+    seen = dict(ln.split("=", 1) for ln in (box.out / "make.env").read_text().splitlines()
+                if "=" in ln)
+    got = {"group": gitgroup(seen),
+           "refused": [(x != 0, named, made) for x, named, made in pushes(box, bares)],
+           "kept": land.kept_for_run(box.root, str(box.tree))}
+    assert got == {"group": own, "refused": [(True, True, False)] * len(bares),
+                   "kept": (gid, "")}, (case, pushes(box, bares))
+    assert own == _group(*_barrier(*remotes))
+    runs = (box.out / "count").read_text()
+    rc, out, err = run("gate", "run", str(box.tree), "--check")
+    assert (rc, out.split()[:2]) == (0, ["kept", gid]), err
+    assert (box.out / "count").read_text() == runs
+    held_nowhere(box.root, tuple(SECRET_COUNTS))
+
+
+def test_r9_a_caller_under_another_barrier_or_none_is_refused_the_record(box, monkeypatch):
+    """ss1-...-3 R9 (review 1, N7), a pin: after a queued check under a carried barrier is
+    green and kept for its caller, a caller under another barrier and a caller under none
+    are each refused its record, by the first git config name that differs."""
+    caller, remotes = CARRIED["token-count"]
+    own = check_group(monkeypatch, caller, box.tree)
+    assert own == _group(*_barrier(*remotes))
+    gid = box.check()
+    assert land.kept_for_run(box.root, str(box.tree)) == (gid, "")
+    others = {"another-remote": (_group(*_barrier(GH_REMOTE)), "GIT_CONFIG_KEY_0"),
+              "two-remotes": (CARRIED["long-count-two-remotes"][0], "GIT_CONFIG_COUNT"),
+              "none": ({}, "GIT_CONFIG_COUNT")}
+    got, want = {}, {}
+    for name, (env, first) in others.items():
+        now = check_group(monkeypatch, env, box.tree)
+        assert first == next(k for k in sorted({*own, *now}) if own.get(k) != now.get(k))
+        got[name] = land.kept_for_run(box.root, str(box.tree))
+        want[name] = (None, f"environment: {first} differs")
+    assert got == want
+    check_group(monkeypatch, caller, box.tree)                  # the caller again takes it
+    assert land.kept_for_run(box.root, str(box.tree)) == (gid, "")
 
 
 @pytest.mark.parametrize("value", [

@@ -666,16 +666,16 @@ def test_f6_a_close_cut_between_its_renames_is_a_request_not_closed(two, capsys,
     alpha, beta = two
     put(alpha, beta, ID, from_, age=9 * DAY)
     (abox(alpha) / f"{ID}.opened").touch()
-    real = os.rename
+    real = os.link
 
     def cut(a, b, **kw):
         if Path(b).parent.name == lines.CLOSED:
-            raise OSError(5, "cut")
+            raise KeyboardInterrupt
         return real(a, b, **kw)
-    monkeypatch.setattr(os, "rename", cut)
-    with pytest.raises(OSError):
+    monkeypatch.setattr(os, "link", cut)
+    with pytest.raises(KeyboardInterrupt):
         lines.close(state(), str(alpha.resolve()), ID, "done")
-    monkeypatch.setattr(os, "rename", real)
+    monkeypatch.setattr(os, "link", real)
     assert (abox(alpha) / lines.CLOSING / f"{ID}.json").exists()
     for argv in ((), ("--all",)):
         (r,) = rows(capsys, *argv)

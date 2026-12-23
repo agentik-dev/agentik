@@ -44,7 +44,7 @@ run_install() { # $1 = marketplace list JSON, $2 = plugin list JSON, $3 = the CL
     make -s -C "$REPO_ROOT" install PYTHON="$py" CLAUDE="${3:-$work/bin/claude}" > "$work/out" 2>&1
 }
 calls() { grep -v -e '^plugin marketplace list --json$' -e '^plugin list --json$' "$work/log" | tr '\n' ';'; }
-AGENTIK='[{"name":"other","source":"directory","path":"/elsewhere"},{"name":"agentik","source":"github","repo":"agentik-dev/agentik-commons"}]'
+AGENTIK='[{"name":"other","source":"directory","path":"/elsewhere"},{"name":"agentik","source":"github","repo":"agentik-dev/agentik"}]'
 
 # 1. agentik known, the plugin absent: install it, add nothing.
 run_install "$AGENTIK" '[{"id":"other@agentik","version":"1.0.0"}]'; rc=$?
@@ -60,7 +60,7 @@ check "listed: update respeak@agentik" "plugin update respeak@agentik;" "$(calls
 run_install '[{"name":"other","source":"directory","path":"/elsewhere"}]'; rc=$?
 check "unknown: exit 2" 2 "$rc"
 check "unknown: nothing but the list ran" "" "$(calls)"
-check "unknown: prints the marketplace line" 1 "$(grep -c '^  claude plugin marketplace add agentik-dev/agentik-commons$' "$work/out")"
+check "unknown: prints the marketplace line" 1 "$(grep -c '^  claude plugin marketplace add agentik-dev/agentik$' "$work/out")"
 
 # 4. No claude CLI at CLAUDE: exit 2, name it, run nothing.
 run_install '[]' '[]' "$work/bin/no-such-claude"; rc=$?

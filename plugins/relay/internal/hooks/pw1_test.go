@@ -130,7 +130,7 @@ func TestPW1_1_AdversaryHeldFromTheHome(t *testing.T) {
 	for _, typ := range pw1Types {
 		for _, id := range []string{"a1b2c3d4", ""} {
 			for where, e := range map[string]func(string) string{"outside a row": env, "in a row": pw1In(env)} {
-				in := map[string]any{"file_path": base + "/home/notes.md", "content": "x"}
+				in := map[string]any{"file_path": base + "/home/alice", "content": "x"}
 				if got := pw1Says(t, e, "Write", in, id, typ); got != "helper-write" {
 					t.Errorf("%s, agent_id %q, agent_type %q = %q, want helper-write", where, id, typ, got)
 				}
@@ -309,7 +309,7 @@ func TestPW1_4_RootsThatDoNotCount(t *testing.T) {
 		{"unset, the home /tmp itself", "/tmp", "", "/tmp/pw1-none", "helper-write"},
 	}
 	if _, err := os.Stat(base + "/HOME"); err == nil { // a file system that folds case
-		rows = append(rows, row{"the home in another case", home, base + "/HOME", base + "/HOME/new", "helper-write"})
+		rows = append(rows, row{"the home in another case", home, base + "/HOME", base + "/HOME/bob", "helper-write"})
 	}
 	// macOS's data volume holds the home under its own name, which no link
 	// leads to. The path is in the made-up home, and nothing is written there.
@@ -345,7 +345,7 @@ func TestPW1_5_OthersAndEachTool(t *testing.T) {
 		}
 		return kv[k]
 	}
-	good, bad, git := base+"/t/new", base+"/home/new", base+"/t/.git/config"
+	good, bad, git := base+"/t/new", base+"/home/bob", base+"/t/.git/config"
 	for _, typ := range pw1Others {
 		for _, id := range []string{"a1b2c3d4", ""} {
 			for _, tool := range []string{"Write", "Edit", "MultiEdit", "NotebookEdit"} {

@@ -1,7 +1,7 @@
 ---
 name: convert
 description: Convert one requirements key's newest delta to spec statements, deferrals and proposals; use after an intake, or when status reads an id owed.
-allowed-tools: Bash(agentik spec *), Bash(agentik-spec *), Bash(agentik decisions *), Read, Grep, Glob
+allowed-tools: Bash(agentik spec statements *), Bash(agentik-spec statements *), Bash(agentik spec status *), Bash(agentik-spec status *), Bash(agentik spec intake *), Bash(agentik-spec intake *), Bash(agentik spec raise *), Bash(agentik-spec raise *), Bash(agentik spec allocation *), Bash(agentik-spec allocation *), Bash(agentik spec propose *), Bash(agentik-spec propose *), Bash(agentik spec accept *), Bash(agentik-spec accept *), Bash(agentik decisions propose *), Read, Grep, Glob
 ---
 
 # Convert a requirements delta

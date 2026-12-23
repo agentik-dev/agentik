@@ -1,7 +1,7 @@
 # respeak configuration — the exposed influence surface.
 # v1: applies research/synthesis/config-critique.md (evidence citations there).
 # Contract: every parameter maps to observable writing behavior
-# (corpus/style/tone-mapping.md); a knob with no behavioral mapping is
+# (corpus/packs/agentik-house/style/tone-mapping.md); a knob with no behavioral mapping is
 # decoration and gets removed.
 #
 # This file is the LOWEST layer of a layered configuration (docs/config-layers.md).
@@ -181,9 +181,10 @@ modes:
     output_glob: "out/technical/**/*.md"
 
 style:
-  banned_phrases: corpus/banned-phrases.yaml
-  replacements: corpus/replacements.yaml
-  rules: corpus/style/
+  # The corpus packs, joined in order (plugin/corpus/packs/<name>/), then
+  # extra_corpora: pack folders a user or a project adds after them.
+  packs: [core-clarity, agentik-house]
+  extra_corpora: []
   no_pleasantries: true
   no_self_narration: true
   person: second     # plainlanguage #14

@@ -742,7 +742,7 @@ class TestSuggestSeverity(unittest.TestCase):
         against the same corpus alone (the children's CPU time, so a loaded
         machine slows both alike)."""
         import resource, shutil
-        shipped = os.path.join(HERE, "..", "plugin", "corpus", "banned-phrases.yaml")
+        shipped = os.path.join(HERE, "..", "plugin", "corpus", "packs", "agentik-house", "banned-phrases.yaml")
         alone = os.path.join(self.bare, "shipped.yaml")
         shutil.copyfile(shipped, alone)
         p = self.doc("The session pays for it. " * 25000 + "\n")
@@ -761,7 +761,7 @@ class TestSuggestSeverity(unittest.TestCase):
         time: each hit's window and exception search are bounded around the
         hit, not the whole block (children's CPU, as above)."""
         import resource, shutil
-        shipped = os.path.join(HERE, "..", "plugin", "corpus", "banned-phrases.yaml")
+        shipped = os.path.join(HERE, "..", "plugin", "corpus", "packs", "agentik-house", "banned-phrases.yaml")
         alone = os.path.join(self.bare, "shipped.yaml")
         shutil.copyfile(shipped, alone)
         rows = ["| item | cost | note |", "|---|---|---|"]
