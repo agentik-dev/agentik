@@ -858,7 +858,9 @@ class ReadHookTest(unittest.TestCase):
     # Brief 14: the folder a .git file or link names, held by what it is and not by how it
     # is written (review 10 F1), and a search from above it, which passes without it (F2).
 
-    def git_ws(self, name, gitdir, common=None, link=False):
+    def git_ws(self, name, gitdir, common=None, link=False, said=None):
+        """A made-up workspace whose .git names the folder gitdir, as a file or as a link,
+        in the words said where they are not the folder's own."""
         ws = os.path.join(self.tmp, name)
         store = os.path.join(ws, gitdir)
         for rel in ("plain.txt", "src/a.py"):
@@ -873,7 +875,7 @@ class ReadHookTest(unittest.TestCase):
         if link:
             os.symlink(gitdir, os.path.join(ws, ".git"))
         else:
-            put(os.path.join(ws, ".git"), "gitdir: ./%s\n" % gitdir)
+            put(os.path.join(ws, ".git"), "gitdir: ./%s\n" % (said or gitdir))
         return ws, dirs
 
     def ask(self, ws, tool, ti):
@@ -916,6 +918,16 @@ class ReadHookTest(unittest.TestCase):
                         self.assertEqual(self.ask(ws, tool, {"pattern": "*", "path": ".git"})[0], "deny")
             with self.subTest(ws=name, row="an ordinary file is read"):
                 self.assertEqual(self.ask(ws, "Read", {"file_path": "src/a.py"})[0], "pass")
+        # by what the file is: a second name of the config, which no spelling rule knows
+        ws, dirs = self.git_ws("twin", ".bare")
+        os.link(os.path.join(dirs[0], "config"), os.path.join(ws, "src", "twin.txt"))
+        self.each_tool_denied(ws, "src/twin.txt", row="a second name of the config")
+        # by the folded text: another spelling is refused where no such file is there, as it
+        # is on a file system that does not fold
+        ws, dirs = self.git_ws("gone", ".bare")
+        os.remove(os.path.join(dirs[0], "config"))
+        for target in (".bare/CONFIG", ".BARE/config"):
+            self.each_tool_denied(ws, target, row="no such file")
 
     def test_v2_a_search_from_above_a_git_folder_passes_without_its_files(self):
         names, folders = hook_constant("NAMES"), hook_constant("FOLDERS")
@@ -926,8 +938,15 @@ class ReadHookTest(unittest.TestCase):
                 ("side", "store/wt", "../common", False, (None, "store", "Store")),
                 ("odd", "my store,{x}/w\u00e9 [t]", "../c d", False, (None, "my store,{x}")),
                 ("tail", "store/wt ", None, False, (None, "store")),  # git keeps the blank
-                ("link", "store/repo", None, True, (None, "store"))):
-            ws, dirs = self.git_ws(name, gitdir, common, link)
+                ("link", "store/repo", None, True, (None, "store")),
+                # the .git file writes the folder otherwise than its folder lists it
+                ("fold", ("stra\u00dfe/\u212aeep", "STRASSE/keep"), None, False, (None, "strasse", "stra\u00dfe"))):
+            gitdir, said = gitdir if isinstance(gitdir, tuple) else (gitdir, None)
+            ws, dirs = self.git_ws(name, gitdir, common, link, said)
+            if said and not os.path.exists(os.path.join(ws, said, "config")):
+                with self.subTest(ws=name):
+                    self.skipTest("this file system does not open %r as %r" % (gitdir, said))
+                continue
             top = os.path.realpath(ws)
             secret = [os.path.join(os.path.realpath(d), n) for d in dirs for n in ("config", "credentials")]
             for start in starts:
