@@ -727,10 +727,12 @@ class Update:
         path = os.path.join(self.env.get("UV_TOOL_DIR") or os.path.join(data, "uv", "tools"),
                             "agentik-observer", "uv-receipt.toml")
         text = (agentik_install.read_regular(path) or b"").decode("utf-8", "replace")
-        row = re.search(r'\{[^{}]*\bname\s*=\s*"agentik-observer"[^{}]*\}', text.split("entrypoints")[0])
-        said = receipt_row(row.group(0)) if row else None
+        text = "\n".join(x for x in text.splitlines() if not x.lstrip().startswith("#"))  # R52: no comment
+        rows = re.findall(r'\{[^{}]*\bname\s*=\s*"agentik-observer"[^{}]*\}', text.split("entrypoints")[0])
+        said = receipt_row(rows[0]) if len(rows) == 1 else None  # R52: the one row that carries the name
+        row = said is not None
         if said is None:  # R35: a row read only in part is no release
-            row, said = None, {}
+            said = {}
         local = said.get("directory") or said.get("editable") or said.get("path")
         release = row and not local
         if said.get("git") or said.get("url"):
