@@ -17,6 +17,7 @@ import time
 import unittest
 from unittest import mock
 
+from tests._timing import scaled
 from tests.test_s2_intake import LAUNCHER, Checkout, desk, module, revised, unanswered
 from tests.test_s4a_allocation_fixture import PROPOSALS
 
@@ -286,8 +287,8 @@ class ThePlaces(Closes):
         p = subprocess.run([LAUNCHER, "intake", "requirements/loans.md"] + list(more),
                            cwd=self.repo, env=dict(self.env, AGENTIK_SPEC_DATE="2026-12-02"),
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=10)
-        self.assertLess(time.monotonic() - start, 10)
+                           stderr=subprocess.PIPE, timeout=scaled(10))
+        self.assertLess(time.monotonic() - start, scaled(10))
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertEqual(len(p.stderr.splitlines()), 1, p.stderr)
         return p

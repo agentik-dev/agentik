@@ -18,6 +18,7 @@ from spec import record as adr
 from spec import speclog as adrlog
 from spec.store import Refusal
 from spec import store
+from tests._timing import scaled
 from tests.sb2_fixture import Hermetic, run
 from tests.sb2_fixture import snapshot
 from tests.sb2_fixture import S91, make
@@ -639,7 +640,7 @@ class Bound(Base):
         elapsed = time.monotonic() - started
         self.assertEqual(code, 0, err)
         self.assertEqual(len(out.splitlines()), 400)
-        self.assertLess(elapsed, 5.0)
+        self.assertLess(elapsed, scaled(5.0))
 
 
 class Readme(unittest.TestCase):
