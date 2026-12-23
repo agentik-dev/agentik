@@ -34,6 +34,8 @@ sys.dont_write_bytecode = True
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
+from _timing import scaled  # noqa: E402
+
 # item 11's line as design/21 §10 A2-12 amends it (packet al7, R8), 450 bytes
 ITEM11 = ('api lane: on. Fan read-only work out to key-billed agents; the skill agents:api-lane says how. '
           '"agentik agents fanout plan JOB" shows the plan for free; "agentik agents fanout JOB --detach --yes" '
@@ -289,10 +291,10 @@ class SpellingTest(Home):
                 make()
                 t = time.monotonic()
                 got, _ = self.answer()
-                self.assertLess(time.monotonic() - t, 1)
+                self.assertLess(time.monotonic() - t, scaled(1))
                 self.assertEqual(got, "refused")
                 _, took = self.sh("apilane_wants_start")
-                self.assertLess(took, 1)
+                self.assertLess(took, scaled(1))
                 self.clear()
 
     def test_no_home(self):
