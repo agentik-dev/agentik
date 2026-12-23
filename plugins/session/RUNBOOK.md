@@ -353,7 +353,9 @@ code. Its first line says how many lines follow: set the terminal to keep at lea
 the first changes are gone when you scroll up. The checks before the code are those above. The
 terminal is judged again just before the code is made and again after your answer, and what was
 typed before the code is dropped. Then the branch, the manifest, every file and every draft are
-read again: one difference and nothing is written.
+read again: one difference and nothing is written. A detached HEAD is shown with its commit, and
+there another commit is a difference too. Where git gives no answer, at the preview or at either
+reading, nothing is shown for approval and nothing is written.
 
 - What a batch takes: files of one checkout, on its volume, reached through no link, each named by
   a list or lying in a folder a list names (`spec/*` takes `spec/proposed/x.md`), with the rules of
@@ -370,9 +372,10 @@ read again: one difference and nothing is written.
   replaced and exits 1 with each file's state. Before it says that it wrote, every file is read
   once more: one that no longer holds its draft, or that has a second name (a hard link), is such
   an error. A state is what is at the file's path at that moment; where the file's folder or the
-  checkout's was moved or replaced, the line says that and gives no state. A kill, a power loss,
-  or a put-back that fails (a folder made read-only) can leave some files written and others not;
-  each then holds its old text or its approved draft.
+  checkout's was moved or replaced, the line says that and gives no state. Where a put-back
+  replaced text that was neither the draft nor the old text, a second line for the file says so:
+  that text is lost. A kill, a power loss, or a put-back that fails (a folder made read-only) can
+  leave some files written and others not; each then holds its old text or its approved draft.
 - After such a stop, the next run names any copy left in the checkout's top folder and refuses:
   names that start with `.gates-batch-` are kept for these copies. Remove those files, preview
   again and type a new code: the

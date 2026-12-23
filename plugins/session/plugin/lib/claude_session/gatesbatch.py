@@ -377,12 +377,12 @@ def _fill(e: Entry, top: str, real: str, top_fd: int, env) -> str | None:
     for p in e.folder + [e.name]:
         at = f"{at}/{p}"
         if os.path.islink(at):
-            return f"it is reached through a symbolic link ({at})"
+            return f"it is reached through a symbolic link ({shown_name(at)})"
     if gatelists._is_list(t, env):
         return "it is a list of gated files, which `gates write` writes by itself"
     tops = gatelists._walk(os.path.dirname(t), {}, gatelists._case_blind(t))
     if not tops or tops[0] != top:
-        return f"its checkout is {tops[0] if tops else 'none'}, not top"
+        return f"its checkout is {shown_name(tops[0]) if tops else 'none'}, not top"
     depth, fd = 0, os.dup(top_fd)
     try:
         for p in e.folder:
@@ -481,10 +481,9 @@ def counted(rows: list, after: int, width: int = WIDTH) -> list:
                 width) + rows
 
 
-def changes(batch: Batch, branch: str, width: int = WIDTH) -> list:
-    """Every diff of the batch, in one run."""
-    lines = [f"== {files_word(len(batch.entries))} for {shown_name(batch.top)}, "
-             f"branch {shown(branch)}",
+def changes(batch: Batch, where: str, width: int = WIDTH) -> list:
+    """Every diff of the batch, in one run; `where` is `where_of`'s text."""
+    lines = [f"== {files_word(len(batch.entries))} for {shown_name(batch.top)}, {where}",
              f"== real path: {shown_name(batch.real)}",
              "== \\\\ is one backslash; \\x, \\u and \\U with hex digits stand for one hidden "
              "character",
@@ -497,10 +496,10 @@ def changes(batch: Batch, branch: str, width: int = WIDTH) -> list:
     return [row for line in lines for row in wrap(line, width)]
 
 
-def table(batch: Batch, branch: str, width: int = WIDTH) -> list:
+def table(batch: Batch, where: str, width: int = WIDTH) -> list:
     """One line a file, under its folder; a note that does not fit beside its file is on the row
     below it."""
-    lines = ["", f"== The files, in {shown_name(batch.top)}, branch {shown(branch)}:"]
+    lines = ["", f"== The files, in {shown_name(batch.top)}, {where}:"]
     if any(e.note for e in batch.entries):
         lines.append("== After | is the session's own note; this tool does not check it.")
     numbered = enumerate(batch.entries, 1)
@@ -537,10 +536,10 @@ def window(term):
     return (size.columns, size.lines) if size.columns > 0 and size.lines > 0 else None
 
 
-def screen(batch: Batch, branch: str, size) -> str:
+def screen(batch: Batch, where: str, size) -> str:
     """What the owner is shown before the code is asked."""
     width = max(size[0], 40) if size else WIDTH
-    listed = table(batch, branch, width)
+    listed = table(batch, where, width)
     # The code's line in the rows it takes, with the code as the owner types it there.
     blank = "X" * gatesconfirm.CODE_LEN
     asks = len(wrap(gatesconfirm.code_line(files_word(len(batch.todo)), blank) + blank, width))
@@ -551,7 +550,7 @@ def screen(batch: Batch, branch: str, size) -> str:
     elif need > size[1]:
         listed += wrap(f"== The list is {need} lines and this window shows {size[1]}: scroll up "
                        "to read it all.", width)
-    return "\n".join(counted(changes(batch, branch, width) + listed, asks, width)) + "\n"
+    return "\n".join(counted(changes(batch, where, width) + listed, asks, width)) + "\n"
 
 
 def write_all(term, data: bytes) -> None:
@@ -905,21 +904,45 @@ class Writer:
 # ---- the record -----------------------------------------------------------------------------
 
 def head_of(top: str) -> tuple:
-    """`(branch, commit)` of the checkout; `unknown` where git does not say."""
+    """`(branch, commit)` of the checkout: `branch` is None on a detached HEAD, `commit` is None on
+    a branch that has none yet. Refused where git does not answer."""
     git = gatesconfirm._git_bin()
+    unread = Refused("git could not be read, so the branch is not known", "preview again")
 
     def ask(*words):
+        """What git prints, or None where it exits 1, its answer for "there is none"."""
         try:
             r = subprocess.run([git, "-C", top, *words], env=gatesconfirm._git_env(top),
                                stdin=subprocess.DEVNULL, capture_output=True,
                                timeout=gatesconfirm.WALL)
         except (OSError, subprocess.SubprocessError):
-            return None
-        return r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else None
+            raise unread
+        said = r.stdout.decode("utf-8", "replace").strip()
+        if r.returncode not in (0, 1) or (r.returncode == 0 and not said):
+            raise unread
+        return said if r.returncode == 0 else None
     if git is None:
-        return "unknown", "unknown"
-    return (ask("symbolic-ref", "-q", "--short", "HEAD") or "unknown",
-            ask("rev-parse", "-q", "--verify", "HEAD") or "unknown")
+        raise unread
+    branch = ask("symbolic-ref", "-q", "--short", "HEAD")
+    commit = ask("rev-parse", "-q", "--verify", "HEAD")
+    if branch is None and commit is None:
+        raise unread
+    return branch, commit
+
+
+def where_of(head: tuple) -> str:
+    """`head_of`'s answer as it is shown."""
+    return f"a detached HEAD at {head[1]}" if head[0] is None else f"branch {shown(head[0])}"
+
+
+def moved(was: tuple, now: tuple) -> str | None:
+    """Why the approval does not hold for the checkout as it stands `now`, or None. A new commit
+    on the branch that was shown is taken; on a detached HEAD the commit is what was shown."""
+    if where_of(was) == where_of(now):
+        return None
+    if None in (was[0], now[0]):
+        return f"the checkout was on {where_of(was)} and is now on {where_of(now)}"
+    return f"the branch was {shown(was[0])} and is now {shown(now[0])}"
 
 
 def write_record(batch: Batch, head: tuple, device, env) -> str:
@@ -967,12 +990,12 @@ def gates_batch(manifest: str, expect, env, cwd: str, out, err, ancestors=None, 
             raise Refused("every file is already as drafted")
         if any(e.was is None for e in batch.todo) and _exclusive() is None:
             raise Refused("this system has no rename that keeps an existing file")
+        head = head_of(batch.top)
     except Refused as e:
         return refuse(e.why)
-    head = head_of(batch.top)
     count = files_word(len(batch.todo))
     if expect is None:
-        rows = changes(batch, head[0]) + table(batch, head[0])
+        rows = changes(batch, where_of(head)) + table(batch, where_of(head))
         out.write("\n".join(counted(rows, 4)) + "\n\n")          # the empty line and these three
         out.write(f"hash: {batch.hash}\n"
                   f"on the owner's yes: agentik session gates batch {shlex.quote(m)} --expect "
@@ -984,15 +1007,15 @@ def gates_batch(manifest: str, expect, env, cwd: str, out, err, ancestors=None, 
 
     def show(term) -> None:
         seen["device"] = gatesconfirm.terminal_name(term, dict(gatesconfirm.HOST, **(host or {})))
-        write_all(term, screen(batch, head[0], window(term)).encode("utf-8"))
+        write_all(term, screen(batch, where_of(head), window(term)).encode("utf-8"))
     if not gatesconfirm.confirm(m, [], None, env, err, SAY, ancestors, tty, host,
                                 f"{SAY}{count} to write in {shown_name(batch.top)}\n", show, count):
         return 1
-    now = head_of(batch.top)
-    if now[0] != head[0]:
-        return refuse((f"the branch was {shown(head[0])} and is now {shown(now[0])}",
-                       "preview again"))
     try:
+        now = head_of(batch.top)
+        why = moved(head, now)
+        if why:
+            raise Refused(why, "preview again")
         if prepare(m, env).hash != batch.hash:
             raise Refused("a file, a draft or the manifest changed while the code was asked",
                           "preview again")
