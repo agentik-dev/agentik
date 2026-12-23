@@ -182,8 +182,7 @@ class DoclintTest(unittest.TestCase):
         code, lines = self.acceptance(
             "`make check; echo $?` reads 0; `go test ./... 2>&1 \\| tail -1` reads ok; "
             "`.venv/bin/python -m pytest -q` passes; `pytest -x` too; "
-            # split, since the hygiene scan reads the verb after a backtick as the tool's old name
-            "`" "relay plan x.md` and `cd a && make -C . test`")
+            "`relay plan x.md` and `cd a && make -C . test`")
         self.assertEqual(code, 2)
         self.assertEqual([l.rsplit(": ", 1)[1] for l in lines],
                          ["make check", "go test ./... 2>&1", ".venv/bin/python -m pytest -q",
