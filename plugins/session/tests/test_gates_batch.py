@@ -77,7 +77,7 @@ class Box:
         (self.top / "b").mkdir()
         for name, (text, mode) in OLD.items():
             self.put(name, text, mode)
-        _git(self.top, "init", "-q")
+        _git(self.top, "init", "-q", "--template=")
         _git(self.top, "add", ".")
         _git(self.top, "commit", "-q", "-m", "the start")
 
@@ -154,6 +154,7 @@ def b(tmp_path, monkeypatch, started):
     box = Box(Path(os.path.realpath(tmp_path)))
     shutil.copytree(started, box.top)
     monkeypatch.setenv("HOME", str(box.home))
+    monkeypatch.setattr(gb, "head_of", lambda top: ("main", "0" * 40))   # git is asked below, once
     box.write()
     return box
 
@@ -560,7 +561,7 @@ def test_the_table_of_twenty_files_fits_one_window(b, note):
     text = "\n".join(rows)
     assert "escaped" not in text and "non-ASCII" not in text and "-0" not in text
     assert ("session's own note" in text) == bool(note) and text.count(note or "| ") == 20 * bool(note)
-    assert sum(r.startswith("   | ") for r in rows) == bool(note)     # the longest name's alone
+    assert sum(r.startswith("   | ") for r in rows) == 2 * bool(note)     # the two long names'
     last = gb.screen(batch, "main", (100, 40)).splitlines()[-1]
     assert not last.startswith("==")
     code = f"To write {gb.files_word(20)}, type the code ABCDEF and press return (anything else writes nothing): "
@@ -850,7 +851,11 @@ def test_no_backup_or_second_name_is_on_the_disk_during_the_write(b, monkeypatch
 
 # ---- G7: the record ------------------------------------------------------------------------------
 
-def test_the_record_of_an_approval(b):
+HEAD_OF = gb.head_of
+
+
+def test_the_record_of_an_approval(b, monkeypatch):
+    monkeypatch.setattr(gb, "head_of", HEAD_OF)
     h, tty = b.hash(), Tty()
     rc, out, _ = b.run(h, tty)
     assert rc == 0
@@ -859,7 +864,8 @@ def test_the_record_of_an_approval(b):
     assert re.fullmatch(r"\d{8}T\d{6}Z-" + h[:12] + r"\.json", path.name)
     doc = json.loads(path.read_text())
     assert doc["hash"] == h and doc["top"] == doc["real_top"] == str(b.top)
-    assert doc["branch"] == "main" and re.fullmatch("[0-9a-f]{40}", doc["head"])
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=b.top, capture_output=True, text=True)
+    assert doc["branch"] == "main" and doc["head"] == head.stdout.strip() != ""
     assert doc["terminal"] == "ttys009" and doc["version"]
     assert [f["file"] for f in doc["files"]] == FILES
     import hashlib

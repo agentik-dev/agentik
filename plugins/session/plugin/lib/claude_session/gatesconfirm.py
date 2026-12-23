@@ -730,6 +730,25 @@ def terminal_refusal(term, host: dict) -> str | None:
     return None
 
 
+def terminal_name(term, host: dict) -> str | None:
+    """The device of the open terminal, `/dev/tty` read from this process's row as above."""
+    dev = host["device"](term)
+    if dev in (None, "", "tty"):
+        dev = next((_dev(t) for pid, _pp, t, _c in host["procs"]() or ()
+                    if pid == os.getpid()), None)
+    return dev
+
+
+def _forget_typed(term) -> None:
+    """Discards what was typed before the code is shown; a terminal that cannot do it keeps a
+    text that is not the code, which writes nothing."""
+    import termios
+    try:
+        termios.tcflush(term.fileno(), termios.TCIFLUSH)
+    except (termios.error, OSError, AttributeError, ValueError):
+        pass
+
+
 def _listed(gone: list, failed) -> str:
     rows = [f"  - `{visible(p)}`{w}\n" for p, w in map(_of, gone)]
     if failed is not None:
@@ -761,12 +780,15 @@ NO_LIST_ASKS = ("asks: the file is gated and is no list, so the write asks for a
 
 
 def confirm(t: str, gone: list, failed, env, err, say: str, ancestors=None, tty=None,
-            host=None, head=None) -> bool:
+            host=None, head=None, show=None, what="it") -> bool:
     """R2, R5; eg5 R1, R7: True where the owner typed the code at the terminal; else the
     refusal is written to `err` and False. Before a code is made: an agent's variable or
     ancestor refuses before the terminal is opened (1); then the terminal's device, an agent
     attached to it (2), and whether it is a person's terminal session (3). `head` names what
-    is written, a list's removed patterns by default."""
+    is written, a list's removed patterns by default. `show(term)`, a batch's, writes its own
+    text to a terminal that passed; the terminal is then judged again just before the code is
+    made and again after the answer, since a person reads for minutes with the code in view.
+    `what` names what the code is for."""
     ancestors = ancestor_names if ancestors is None else ancestors
     tty = open_tty if tty is None else tty
     hk = dict(HOST, **(host or {}))
@@ -789,14 +811,24 @@ def confirm(t: str, gone: list, failed, env, err, say: str, ancestors=None, tty=
     try:
         with term:
             why = terminal_refusal(term, hk)
+            asked = head
+            if why is None and show is not None:
+                show(term)
+                why, asked = terminal_refusal(term, hk), ""
+                _forget_typed(term)
             if why is not None:
                 err.write(f"{head}{rule}, and {why}: run the line in a terminal of your own; "
                           "nothing written\n")
                 return False
             code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
-            term.write((f"{head}To write it, type the code {code} and press return "
+            term.write((f"{asked}To write {what}, type the code {code} and press return "
                         "(anything else writes nothing): ").encode("utf-8", "replace"))
             answer = term.readline(ANSWER_CAP)
+            why = terminal_refusal(term, hk) if show is not None else None
+            if why is not None:
+                err.write(f"{head}{rule}, and {why}: run the line in a terminal of your own; "
+                          "nothing written\n")
+                return False
     except OSError as e:
         err.write(f"{say}the terminal could not be read ({e.strerror or e}); nothing written\n")
         return False
