@@ -1045,25 +1045,6 @@ class Update:
             return None
         return found
 
-    def _commit_content(self, top, folder):
-        """_content's shape for what the commit at HEAD of `top` holds below `folder`; None where
-        git cannot say."""
-        rel = os.path.relpath(os.path.realpath(folder), os.path.realpath(top)).replace(os.sep, "/")
-        text = self._git(top, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
-        if text is None or rel.startswith(".."):
-            return None
-        found, head = {}, "" if rel == "." else rel + "/"
-        for row in text.split("\0"):
-            meta, _, path = row.partition("\t")
-            parts = meta.split()
-            if len(parts) != 3 or not path.startswith(head):
-                continue
-            path = path[len(head):]
-            if "__pycache__" in path.split("/") or path.endswith(".pyc") or path.rpartition("/")[2] == ".DS_Store":
-                continue
-            found[path] = (parts[0], parts[2])
-        return found
-
     def own(self):
         """(the identity of the repository this command runs from, its plugin's folder there)."""
         lib = getattr(self.cmd, "lib", None)
@@ -1084,9 +1065,8 @@ class Update:
         if now != head:  # R51: a repository with no commit, then and now, has no HEAD that moved
             return "ancestry: refused: moved: %s: its HEAD is %s, and %s was judged" % (
                 top, (now or "unreadable")[:12], (head or "nothing")[:12])
-        if folder is not None:  # as at the verdict, or else the commit judged itself (R41)
+        if folder is not None:  # as at the verdict; a folder with no fingerprint is never passed (R53)
             now, was = self._content(folder), then.get(folder)
-            was = was if folder in then else self._commit_content(top, folder)
             if now is None or was is None or now != was:
                 return "ancestry: refused: not-as-judged: %s: %s was changed after the verdict" % (top, folder)
         return None

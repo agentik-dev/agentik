@@ -1265,6 +1265,8 @@ class UpdateAncestry(SuitePlaneBase):
                  ("an untracked file outside the plugin's folder, appended to", "notes.txt",
                   "echo x >> '@M@/notes.txt'", 0),
                  ("a file of the plugin's folder, edited", "notes.txt", "echo 'a = 2' >> '@M@/session/lib/a.py'", 1),
+                 ("a file of the plugin's folder, its mode changed", "notes.txt",        # N5
+                  "chmod +x '@M@/session/lib/a.py'", 1),
                  ("a FIFO in the plugin's folder", "session/pipe", None, 0),
                  ("a FIFO in the plugin's folder, replaced by a file", "session/pipe", fifo, 1))
         for k, (name, rel, act, code) in enumerate(cases):
@@ -1376,6 +1378,31 @@ class UpdateAncestry(SuitePlaneBase):
                 self.assertEqual((rc, len(said(err))), (0, 1) if finding is None else (1, 1), out + err)
                 self.assertIn(UNCHECKED if finding is None else "ancestry: refused: " + finding, said(err)[0])
                 self.assertIn(receipt if finding else "agentik-observer", said(err)[0])
+
+    # ---- review 4: the three live mutants (R53; N5 is a case of the healthy folder marketplace)
+
+    def test_the_launchers_version_holds_where_no_other_record_does(self):
+        versions = os.path.join(self.home, "versions.json")                           # N4
+        self.write(versions, {KEY: "1.0.0"})
+        self.github()
+        rc, out, err = self.update("--yes")
+        self.assertEqual((rc, self.session_placed()), (0, True), out + err)
+        self.write(versions, {KEY: "0.9.0"})
+        for journal in (True, False):  # the host holds 0.9.0 after the first; then the journal goes
+            rc, out, err = self.update("--yes")
+            self.assertEqual((rc, self.session_placed()), (1, True), out + err)
+            self.assertIn("ancestry: refused: version-down: %s: 0.9.0 is lower than 1.0.0" % KEY, err)
+            for path in (self.state, os.path.join(self.home, ".local", "state")):
+                shutil.rmtree(path, True)
+
+    def test_a_folder_with_no_fingerprint_is_never_passed(self):
+        from agentik_suite import update                                              # N7
+        top = self.plain("no-fingerprint")
+        one = update.Update.__new__(update.Update)
+        one.env = self.make_env()
+        one.bound = {"k": (top, one._head(top), {})}
+        self.assertEqual((len(one.bound["k"][1]), one.shifted("k")), (40, None))
+        self.assertIn("ancestry: refused: not-as-judged: " + top, one.shifted("k", top) or "")
 
 
 if __name__ == "__main__":
