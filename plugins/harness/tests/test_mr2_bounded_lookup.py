@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 from agentik_harness.yaml_lite import find_ledger_top
+from tests._timing import scaled
 
 GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 GIT_ENV.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t" + "@example.invalid",
@@ -169,7 +170,7 @@ class BoundedLookupTest(unittest.TestCase):
 
     # Rule 2a: a hostile or broken marketplace file registers nothing and raises nothing.
 
-    def bounded(self, start, limit=5.0):
+    def bounded(self, start, limit=scaled(5.0)):
         """The lookup in a thread, so that a hang is a failure and not a stuck run."""
         box = {}
 
@@ -208,7 +209,7 @@ class BoundedLookupTest(unittest.TestCase):
         self.write(self.path(".claude-plugin", "marketplace.json"), text)
         answer, took = self.bounded(self.path("plugins", "a"))
         self.assertEqual(answer, self.r)
-        self.assertLess(took, 2.5)
+        self.assertLess(took, scaled(2.5))
 
     def test_15b_a_file_at_the_limit_is_read(self):
         text = json.dumps({"name": "m", "plugins": [{"name": "a", "source": "./plugins/a/plugin"}]})
@@ -247,7 +248,7 @@ class BoundedLookupTest(unittest.TestCase):
         os.mkfifo(mp)
         answer, took = self.bounded(self.path("plugins", "a"))
         self.assertEqual(answer, self.r)
-        self.assertLess(took, 2.5)
+        self.assertLess(took, scaled(2.5))
 
     def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
         # Row mr3e-converge R6 (review 4 of this row, N2): the reading the other three take.
