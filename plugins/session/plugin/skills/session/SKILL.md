@@ -184,7 +184,9 @@ handoff.
 a checkout's `.claude/edit-gates` or the user's `edit-gates` (and of either list) is refused in
 every mode. Do not write the file another way: make the change through the
 `decisions:instruct` skill, which writes it with `agentik session gates write` on the
-owner's yes. `agentik session gates` lists what is gated here. A list file's draft holds only
+owner's yes. `agentik session gates` lists what is gated here. For several gated files of one
+checkout, `agentik session gates batch <manifest> --preview` (`--help` shows the manifest) gives
+the one `--expect` line the owner runs in a terminal of their own, for one code. A list file's draft holds only
 blank lines, `#` comments and normalized relative paths and globs (the user's list, where it
 is no checkout's or folder's list: absolute lines and lines under the home folder alone); a line starting `!`, `/` or
 `~`, a `..`, `.` or empty part, a control character or byte-order mark, a draft not UTF-8, and
