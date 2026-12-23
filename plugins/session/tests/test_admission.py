@@ -11,10 +11,10 @@ import re
 import signal
 import stat
 import sys
-import time
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -207,10 +207,12 @@ def test_f4_stdin_that_is_not_utf8_exits_2_and_writes_nothing(state):
     assert _files(state) == before
 
 def test_a_held_lock_exits_3_within_3_s_and_writes_nothing(state, monkeypatch):
-    """The wait is the product's own 2 s, inside the 3 s; the test's is short, so the 3 s hold
-    on a loaded machine too. A wait with no deadline is ended by the alarm, as a red."""
+    """The wait is the product's own 2 s, inside the 3 s, on a clock that only the product's own
+    sleep moves: a wait of twice the limit is red, and a loaded machine adds nothing. A wait with
+    no deadline is ended by the alarm, as a red."""
     assert admission.LOCK_WAIT_S == 2.0
-    monkeypatch.setattr(admission, "LOCK_WAIT_S", 0.3)
+    slept = []
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append)
     assert run({"kind": "start", "interactive": True})[0] == 0
     before = (adir(state) / "ledger.jsonl").read_text()
     lock = adir(state) / "ledger.lock"
@@ -219,14 +221,14 @@ def test_a_held_lock_exits_3_within_3_s_and_writes_nothing(state, monkeypatch):
     signal.alarm(int(scaled(30)))
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        t0 = time.monotonic()
+        monkeypatch.setattr(admission, "time", clock)
         rc, _, err = run({"kind": "end"})
-        took = time.monotonic() - t0
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, was)
         os.close(fd)
-    assert rc == 3 and took < 3.0, (rc, took, err)
+    took = clock.monotonic()
+    assert rc == 3 and admission.LOCK_WAIT_S <= took < 3.0, (rc, took, err)
     assert len(err.strip().splitlines()) == 1
     assert (adir(state) / "ledger.jsonl").read_text() == before
 
