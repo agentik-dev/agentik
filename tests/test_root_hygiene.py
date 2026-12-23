@@ -219,6 +219,22 @@ class RangeTest(RootHygieneBase):
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn("%s  main.md  identity  1" % sha[:12], out.stdout.splitlines())
 
+    def assert_component_file_is_red(self, name):
+        """A term in a component's file of that name, written in a merge: the merge is red."""
+        path = "plugins/one/" + name
+        sha = self.conflict({"main.md": "one of both\n", path: "ask %s\n" % TERM})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.last(out), "commits: 4 scanned, 1 with a hit: %s" % sha[:12])
+
+    def test_a_merges_component_file_named_as_the_identity_row_is_red(self):
+        """The component's read drops its rows of that path, so the scratch commit's row stays."""
+        self.assert_component_file_is_red("(commit identity)")
+
+    def test_a_merges_component_file_named_as_the_message_row_is_red(self):
+        """As the identity row's name: the component's read drops the message row's path too."""
+        self.assert_component_file_is_red("(commit message)")
+
     def test_a_merge_that_brings_its_parents_lines_alone_is_clean(self):
         git(self.mono, "checkout", "-q", "-b", "side")
         side = commit(self.mono, {"side.md": "ask %s\n" % TERM}, "a side hit")
