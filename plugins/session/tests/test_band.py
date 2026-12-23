@@ -105,7 +105,7 @@ def test_no_five_hour_reading_is_the_week_s_entry(rows):
     """Packet S51 ruling 1: no fresh five-hour reading keeps `_band_none`'s week, here none."""
     assert admission.band(rows, NOW, rules.admission({}), tz=UTC) == {
         "P": None, "peak": None, "room": None, "P7": None, "ceiling_7d": 97, "resetsAt": None,
-        "until": None, "bound": "seven_day", "running": 0,
+        "until": None, "bound": "seven_day", "running": 0, "week_read_at": None,
         "mode": "observe", "at": iso(NOW), "window": "five_hour", "slot": None}
 
 
@@ -136,7 +136,7 @@ def test_record_rewrites_band_json_atomically_and_0600():
     f = band_file()                    # no schedule's key (packet rm-busy-hours R1)
     assert f == {
         "P": None, "peak": None, "room": None, "P7": None, "ceiling_7d": 97, "resetsAt": None,
-        "until": None, "bound": "seven_day", "running": 0,
+        "until": None, "bound": "seven_day", "running": 0, "week_read_at": None,
         "mode": "observe", "at": iso(at(12)), "window": "five_hour", "slot": None,
         "sessions": {}}                # row hb1 L16: the map in every band, here naming none
     ino =(adir() / "band.json").stat().st_ino
