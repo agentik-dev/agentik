@@ -10,6 +10,7 @@ stop, so "nothing written" is: nothing but what the same interpreter writes for 
 """
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+CODEX = ROOT.parent / "harness" / "plugin" / "lib" / "agentik_harness" / "codex.py"
 FLOOR = "/usr/bin/python3"
 WALL = 600                  # seconds: the copy's declared timeout, far past any run here
 GATED = "GATED.md"
@@ -96,6 +98,23 @@ class Box:
         return subprocess.run([str(self.plugin / "hooks" / "run"), event], text=True,
                               input=json.dumps(payload), capture_output=True, cwd=self.repo,
                               env=self.env(**extra), timeout=WALL)
+
+    def codex(self, event, tool="Bash", given=None, **extra):
+        """The hook as the Codex host starts it: the command text harness renders, by a shell."""
+        text = runpy.run_path(str(CODEX))["command"](self.plugin / "bin" / "agentik-session", event)
+        return self.start(["/bin/sh", "-c", text], event, tool, given or {"command": "true"}, **extra)
+
+    def launch(self, words, tool, given, **extra):
+        """A PreToolUse hook by the plugin's launcher, `words` its command line."""
+        return self.start([str(self.plugin / "bin" / "agentik-session"), *words], "PreToolUse",
+                          tool, given, **extra)
+
+    def start(self, argv, event, tool, given, **extra):
+        payload = {"session_id": "sess-cold", "cwd": str(self.repo), "hook_event_name": event}
+        if event != "SessionStart":
+            payload.update(tool_name=tool, tool_use_id="t1", tool_input=given)
+        return subprocess.run(argv, text=True, input=json.dumps(payload), capture_output=True,
+                              cwd=self.repo, env=self.env(**extra), timeout=WALL)
 
     def cached(self, cache=None):
         """{path under the cache folder: (bytes, mtime)} of every file there."""
@@ -193,3 +212,59 @@ def test_a3_the_trace_sees_a_write_and_a_python_child(box):
     box.log.unlink()
     box.hook("PreToolUse", "Bash", {"command": "true"}, FIXTURE_LOG=str(box.log), FIXTURE_CHILD="1")
     assert len(pythons(box.traced()["started"])) == 1
+
+
+ALLOWED = ("Bash", {"command": "true"})
+EDIT = ("Edit", CALLS["edit of a gated file"][1])
+PATCH = ("apply_patch", {"command": "*** Begin Patch\n*** Update File: %s\n@@\n-x\n+y\n"
+                                    "*** End Patch" % GATED})
+# The other command lines of a PreToolUse hook, each with a call the guards deny and what an
+# allowed call prints. The first is the text harness renders for the Codex host.
+RENDERED = "the Codex host's"
+LINES = {
+    RENDERED: (PATCH, ""),
+    "hook --host codex PreToolUse": (PATCH, ""),
+    "hook --host=codex PreToolUse": (PATCH, ""),
+    "hook --host claude PreToolUse": (EDIT, "{}\n"),
+    "hook pre-tool-use": (EDIT, "{}\n"),
+}
+
+
+@pytest.mark.parametrize("py", sorted({FLOOR, sys.executable}))
+@pytest.mark.parametrize("line", sorted(LINES))
+def test_a7_a8_every_command_line_of_a_cold_pretooluse_writes_no_bytecode(box, line, py):
+    denied, nothing = LINES[line]
+    for call in (ALLOWED, denied):
+        shutil.rmtree(box.cache, ignore_errors=True)
+        if line == RENDERED:
+            r = box.codex("PreToolUse", *call, AGENTIK_PYTHON=py)
+        else:
+            r = box.launch(line.split(), *call, AGENTIK_PYTHON=py)
+        assert (r.returncode, r.stderr) == (0, "")
+        if call is ALLOWED:
+            assert r.stdout == nothing
+        else:
+            hso = json.loads(r.stdout)["hookSpecificOutput"]
+            assert hso["permissionDecision"] == "deny"
+            assert CALLS["edit of a gated file"][2] in hso["permissionDecisionReason"]
+        assert set(box.cached()) - box.startup(py) == set()
+
+
+def test_a7_no_python_process_of_a_codex_pretooluse_writes_bytecode(box):
+    for call in (ALLOWED, PATCH):
+        shutil.rmtree(box.cache, ignore_errors=True)
+        box.codex("PreToolUse", *call, FIXTURE_LOG=str(box.log))
+        got = box.traced()
+        assert len({pid for pid, _ in got["import"]}) == 2, "the runner's process and its guard"
+        assert got["wrote"] == []
+        assert pythons(got["started"]) == []
+        box.log.unlink()
+
+
+@pytest.mark.parametrize("event", ["SessionStart", "PostToolUse"])
+def test_a9_another_codex_event_warms_the_cache_and_a_pretooluse_leaves_it_as_it_is(box, event):
+    assert box.codex(event).returncode == 0
+    warm = box.cached()
+    assert of_the_plugin(warm)
+    assert box.codex("PreToolUse").returncode == 0
+    assert box.cached() == warm
