@@ -12,6 +12,7 @@ from unittest import mock
 
 from agentik_harness.cli import HARNESS_ONLY_SUMMARIES, HARNESS_ONLY_VERBS
 from agentik_harness.exec_run import RUN_SCHEMA, _script_from_cmd, runs_dir
+from tests._timing import scaled
 from tests.test_harness import HarnessBase
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -447,12 +448,12 @@ class ExecRunTest(HarnessBase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        deadline = time.time() + 5.0
+        deadline = time.time() + scaled(5.0)
         while not os.path.exists(ready_file) and time.time() < deadline:
             time.sleep(0.05)
         self.assertTrue(os.path.exists(ready_file), "child did not start in time")
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=5.0)
+        proc.wait(timeout=scaled(5.0))
         if proc.stdout:
             proc.stdout.close()
         if proc.stderr:

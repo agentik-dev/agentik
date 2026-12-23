@@ -24,6 +24,7 @@ from agentik_harness.session_loop import (
     strip_pinning_flags,
 )
 from agentik_harness.statusline import render_statusline
+from tests._timing import scaled
 from tests.test_harness import SAMPLE_USAGE, HarnessBase
 
 FAKE_AGY = r'''#!%(python)s
@@ -172,13 +173,13 @@ class SessionLoopTest(HarnessBase):
 
     def test_auto_rotate_terminates_quiet_child_and_hops(self):
         self.set_plan([
-            {"cid": "conv-a", "successor": "conv-b", "sleep": 30},
+            {"cid": "conv-a", "successor": "conv-b", "sleep": scaled(30)},
             {"cid": "conv-b"},
         ])
         s = self.sup(["--model", "pro"], auto_rotate=True, quiet_seconds=0.2)
         start = time.time()
         self.assertEqual(s.run(), 0)
-        self.assertLess(time.time() - start, 15)
+        self.assertLess(time.time() - start, scaled(15))
         self.assertEqual([c["argv"] for c in self.calls()], [["--model", "pro"], ["--model", "pro", "-r", "conv-b"]])
 
     def test_auto_rotate_waits_for_idle_and_no_pending_approval(self):
@@ -196,14 +197,14 @@ class SessionLoopTest(HarnessBase):
 
     def test_auto_rotate_floor_parks_a_successor_until_manual_exit(self):
         self.set_plan([
-            {"cid": "conv-a", "successor": "conv-b", "sleep": 30},
+            {"cid": "conv-a", "successor": "conv-b", "sleep": scaled(30)},
             {"cid": "conv-b", "successor": "conv-c", "sleep": 1.0},
             {"cid": "conv-c"},
         ])
         s = self.sup([], auto_rotate=True, quiet_seconds=0.05, floor_seconds=600)
         start = time.time()
         self.assertEqual(s.run(), 0)
-        self.assertLess(time.time() - start, 15)
+        self.assertLess(time.time() - start, scaled(15))
         # The first conversation rotates freely; its successor re-hit the handover
         # inside the floor, so it parked and only its own clean exit hopped on.
         self.assertIn("auto-rotate stopped: the successor hit its handover inside the 600 s floor",
@@ -212,14 +213,14 @@ class SessionLoopTest(HarnessBase):
 
     def test_floor_lifts_after_three_owner_turns(self):
         self.set_plan([
-            {"cid": "conv-a", "successor": "conv-b", "sleep": 30},
-            {"cid": "conv-b", "successor": "conv-c", "sleep": 30, "meter": {"user_turns": 3}},
+            {"cid": "conv-a", "successor": "conv-b", "sleep": scaled(30)},
+            {"cid": "conv-b", "successor": "conv-c", "sleep": scaled(30), "meter": {"user_turns": 3}},
             {"cid": "conv-c"},
         ])
         s = self.sup([], auto_rotate=True, quiet_seconds=0.05, floor_seconds=600)
         start = time.time()
         self.assertEqual(s.run(), 0)
-        self.assertLess(time.time() - start, 15)
+        self.assertLess(time.time() - start, scaled(15))
         self.assertNotIn("floor", self.err.getvalue())
         self.assertEqual(len(self.calls()), 3)
 
@@ -691,7 +692,7 @@ class SessionLoopTest(HarnessBase):
             "    with mock.patch.object(cc, 'call_conversation_service', fake_ls):\n"
             "        assert cli_main(['respawn', '--charter', %r, '--mode', 'unattended'], out=io.StringIO(), err=io.StringIO()) == 0\n"
             "    handle_hook_event('Stop', {'conversationId': cid, 'cwd': %r, 'continuationActive': True}, host='agy')\n"
-            "    time.sleep(30)\n"
+            "    time.sleep(%r)\n"
             "sys.exit(0)\n"
             % (
                 sys.executable,
@@ -700,6 +701,7 @@ class SessionLoopTest(HarnessBase):
                 self.repo,
                 charter,
                 self.repo,
+                scaled(30),
             ),
         )
         os.chmod(hook_agy, 0o755)
@@ -716,7 +718,7 @@ class SessionLoopTest(HarnessBase):
         )
         t0 = time.time()
         self.assertEqual(sup.run(), 0)
-        self.assertLess(time.time() - t0, 10.0)
+        self.assertLess(time.time() - t0, scaled(10.0))
         calls = self.calls()
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["argv"], ["--dangerously-skip-permissions"])
