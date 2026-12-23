@@ -1,6 +1,6 @@
-"""Row cn1-consult-inprocess-m2, R1 to R9: each test names its ruling by the word its `-k`
+"""Row cn1-consult-inprocess-m2, R1 to R9 and R11: each test names its ruling by the word its `-k`
 selects (inprocess_guard, inprocess_verdict, inprocess_raises, inprocess_prints, inprocess_loads,
-inprocess_returns, spec_kind).
+inprocess_keeps, inprocess_returns, spec_kind).
 
 The five script checkers run in check's own process from the plugin's copies under
 `checkers/`; a guard on `subprocess.Popen` holds that none of them starts as a child. Each
@@ -295,6 +295,62 @@ class LoadPrints(Base):
         for checker_id in ("hygiene", "description-bytes"):
             for stream in ("stdout", "stderr"):
                 self.quiet(tops, checker_id, stream)
+
+
+class LoadKeeps(Base):
+    """R11: a checker called through its `main` that keeps a stream from its load gives, for
+    every repository of a run, the rows it gives when it reads `sys.stdout` at call time."""
+
+    NOISE = LoadPrints.NOISE
+    reports = LoadPrints.reports
+    # the checker's own main, its output printed once it ends to the streams `to` and `error`
+    PRINTS = ("\nimport contextlib as _contextlib\nimport io as _io\nimport sys as _sys\n"
+              "_own = main\n\n\ndef main(argv, to=%s, error=%s):\n"
+              "    said, told = _io.StringIO(), _io.StringIO()\n"
+              "    with _contextlib.redirect_stdout(said), _contextlib.redirect_stderr(told):\n"
+              "        code = _own(argv)\n"
+              "    print(said.getvalue(), end='', file=to or _sys.stdout, flush=True)\n"
+              "    print(told.getvalue(), end='', file=error or _sys.stderr, flush=True)\n"
+              "    return code\n")
+    # the checker's own main after one warning (beside a finding, a fail row as any line is), by a handler made at load (%s) or in the call
+    WARNS = ("\nimport logging as _logging\n_own = main\n_kept = %s\n\n\ndef main(argv):\n"
+             "    log = _logging.Logger('planted')\n"
+             "    log.addHandler(_kept or _logging.StreamHandler())\n"
+             "    log.warning('CALL-WARNING')\n    return _own(argv)\n")
+    FINDING = {"hygiene": {"notes.txt": "the host is %s\n" % ADDRESS},
+               "description-bytes": {"plugin/commands/paint.md": "---\nallowed-tools: Bash\n---\n"}}
+
+    def kept(self, checker_id, at_load, at_call, statuses):
+        """The reports of a clean repository and one with a finding, in one run, of the checker
+        with `at_load` and with `at_call` planted: equal, and of `statuses` by the repository."""
+        tops = [self.repo(checker_id + "-clean"),
+                self.repo(checker_id + "-finding",
+                          files=dict(CLEAN, **self.FINDING[checker_id]))]
+        want = self.reports(tops, checker_id, None, at_call)
+        got = self.reports(tops, checker_id, None, at_load)
+        rows, want_rows = [rows_of(json.loads(r[0][1]), checker_id) for r in (got, want)]
+        for top, status in zip(tops, statuses):
+            with self.subTest(repo=os.path.basename(top)):
+                expected = [r for r in want_rows if r["repo"] == top]
+                self.assertEqual([r["status"] for r in expected], status, expected)
+                self.assertEqual([r for r in rows if r["repo"] == top], expected)
+        for (code, text), (want_code, want_text), form in zip(got, want, ("json", "text")):
+            with self.subTest(checker=checker_id, form=form):
+                self.assertEqual(text, want_text)
+                self.assertEqual(code, want_code)
+
+    def test_inprocess_keeps_stdout_of_hygiene_from_its_load(self):
+        self.kept("hygiene", self.PRINTS % ("_sys.stdout", "_sys.stderr"),
+                  self.PRINTS % (None, None), [["ok"], ["fail"]])
+
+    def test_inprocess_keeps_stdout_of_description_bytes_from_its_load(self):
+        self.kept("description-bytes", self.PRINTS % ("_sys.stdout", "_sys.stderr"),
+                  self.PRINTS % (None, None), [["ok"], ["fail"]])
+
+    def test_inprocess_keeps_a_logging_handler_from_its_load(self):
+        for checker_id in ("hygiene", "description-bytes"):
+            self.kept(checker_id, self.WARNS % "_logging.StreamHandler()", self.WARNS % None,
+                      [["warn"], ["fail", "fail"]])
 
 
 class Returns(Base):
