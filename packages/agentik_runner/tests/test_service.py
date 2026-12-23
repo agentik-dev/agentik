@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agentik_runner import service as sv  # noqa: E402
 from agentik_runner import stream_host as sh  # noqa: E402
 from agentik_runner.stream_host import ServiceConfig  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.join(HERE, "fixtures", "stream_host")
@@ -835,8 +836,8 @@ class RecordKindTest(Base):
                 opened, done, timed_out = [], threading.Event(), []
 
                 def release():
-                    # its own time limit: past 5 s, a blocked open of the FIFO is released and the test fails
-                    if not done.wait(5.0):
+                    # its own time limit: past it, a blocked open of the FIFO is released and the test fails
+                    if not done.wait(scaled(scaled(5.0))):
                         timed_out.append(1)
                         while not done.is_set() and kind.endswith("fifo"):
                             for flags in (os.O_RDONLY | os.O_NONBLOCK, os.O_WRONLY | os.O_NONBLOCK):
@@ -870,7 +871,7 @@ class RecordKindTest(Base):
                         out = svc.run()
                 finally:
                     done.set()
-                    watchdog.join(10)
+                    watchdog.join(scaled(10))
                 self.assertEqual(timed_out, [])
                 self.assertEqual(out, sv.Outcome("done", None))
                 self.assertEqual(fx.children, [])
@@ -939,9 +940,10 @@ class CutLineTest(Base):
         self.assertEqual(svc._starts(fx.t)[0], 1)
 
 
-def gone(pid, wait=3.0, kill=os.kill):
-    """Whether the process (or, with os.killpg, the group) is gone, looked at once at least."""
-    end = time.time() + wait
+def gone(pid, wait=scaled(3.0), kill=os.kill):
+    """Whether the process (or, with os.killpg, the group) is gone, looked at once at least; `wait`
+    is multiplied by the tests' time factor."""
+    end = time.time() + scaled(wait)
     while True:
         try:
             kill(pid, 0)
@@ -952,7 +954,7 @@ def gone(pid, wait=3.0, kill=os.kill):
         time.sleep(0.02)
 
 
-def group_gone(pgid, wait=3.0):
+def group_gone(pgid, wait=scaled(3.0)):
     return gone(pgid, wait, os.killpg)
 
 
