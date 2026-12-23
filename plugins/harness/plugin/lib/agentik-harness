@@ -1,4 +1,5 @@
 import os, sys, time; began = time.monotonic()      # a PreToolUse hook's deadline counts from here
+if sys.argv[1:2] == ["hook"] and "PreToolUse" in sys.argv[2:]: sys.dont_write_bytecode = True  # a cold cache can take most of the deadline to write; the forked guard inherits this
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from agentik_harness import pretool; pretool.main(began)      # such a hook goes no further
 from agentik_harness.cli import main
