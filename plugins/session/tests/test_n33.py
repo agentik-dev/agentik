@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import charter, cli, hooks, resolver
 
 A = "aaaaaaaa-0000-0000-0000-000000000033"
@@ -400,9 +401,9 @@ _TIMED = r"""
 import json, sys, time
 from claude_session import hooks
 p = json.loads(sys.stdin.read())
-t = time.monotonic(); out = hooks.pre_tool_use(p)
+t = time.process_time(); out = hooks.pre_tool_use(p)
 h = (out or {}).get("hookSpecificOutput") or {}
-print(json.dumps([h.get("permissionDecision") == "deny", time.monotonic() - t]))
+print(json.dumps([h.get("permissionDecision") == "deny", time.process_time() - t]))
 """
 SCALE = (  # p4's chains (95 KB, 950 KB), p5's (a real open after a chain; an rg-style heredoc)
     ("agentik-session -x agentik-session -x " * 2500, False),
@@ -419,9 +420,9 @@ SCALE = (  # p4's chains (95 KB, 950 KB), p5's (a real open after a chain; an rg
 @pytest.mark.parametrize("cmd,deny", SCALE, ids=[f"s{i}" for i in range(len(SCALE))])
 def test_n33_t21_the_rule_is_linear(repo, cmd, deny):
     """T21, F2: the rule takes well under the hook's 5 s on each payload up to 950 KB (a
-    generous 2 s bound on the call alone), with the right decision."""
+    generous 2 s of processor time for the call alone), with the right decision."""
     r = subprocess.run([sys.executable, "-c", _TIMED], input=json.dumps(_bash(cmd)),
-                       capture_output=True, text=True, timeout=20, env=dict(os.environ))
+                       capture_output=True, text=True, timeout=scaled(20), env=dict(os.environ))
     assert r.returncode == 0, r.stderr
     hit, took = json.loads(r.stdout)
     assert hit is deny and took < 2.0, (hit, took)

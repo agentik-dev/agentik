@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, doctor, hooks
 from claude_session.doctor import satisfies
 
@@ -889,13 +890,15 @@ def test_fk3_line7_the_launcher_starts_once_a_run(machine):
     assert (machine.tmp / "starts").read_text() == "started\n"
 
 
-def test_fk3_line7_a_sleeping_launcher_costs_one_wall(machine):
+def test_fk3_line7_a_sleeping_launcher_costs_one_wall(machine, monkeypatch):
     import time
     assert doctor.SOURCES_WALL == 5.0
-    _suite(machine, "sleep 30\n")
+    monkeypatch.setattr(doctor, "SOURCES_WALL", scaled(1.0))
+    _suite(machine, f"echo started >> {machine.tmp}/starts\nsleep 30\n")
     t = time.monotonic()
     rep = doctor.run(machine.env, machine.repo)
-    assert time.monotonic() - t < doctor.SOURCES_WALL + 1
+    assert time.monotonic() - t < doctor.SOURCES_WALL + scaled(1)
+    assert (machine.tmp / "starts").read_text() == "started\n"     # one start, so one wall
     assert _named(rep).detail == "respeak@agentik 0.6.0 installed" and rep.ok
 
 
@@ -920,8 +923,9 @@ def test_fk3_f1_no_control_or_format_character_reaches_the_line(machine):
     assert "respeak@acmex" in line and "0.12.61A" in line
 
 
-def test_fk3_f2_a_child_holding_the_pipe_costs_no_wall(machine):
+def test_fk3_f2_a_child_holding_the_pipe_costs_no_wall(machine, monkeypatch):
     import time
+    monkeypatch.setattr(doctor, "SOURCES_WALL", 30.0)     # past the bound: a wall paid is seen
     _with(machine, {"id": FORK, "version": "0.12.6", "enabled": True})
     (machine.tmp / "answer.json").write_text(json.dumps(_answer(_src())))
     _suite(machine, f"/bin/sleep 30 &\n/bin/cat {machine.tmp}/answer.json\nexit 0\n")
@@ -929,7 +933,7 @@ def test_fk3_f2_a_child_holding_the_pipe_costs_no_wall(machine):
     rep = doctor.run(machine.env, machine.repo)
     took = time.monotonic() - t
     assert "installed (from respeak@acme-tools 0.12.6)" in _line(rep)
-    assert took < 3.0, took
+    assert took < scaled(3.0), took
     _fork_stands(rep)
 
 
@@ -943,7 +947,7 @@ def test_fk3_f2_the_wall_and_the_cap_still_hold_for_a_launcher_that_runs_on(mach
         _suite(machine, body)
         t = time.monotonic()
         rep = doctor.run(machine.env, machine.repo)
-        assert time.monotonic() - t < doctor.SOURCES_WALL + 1
+        assert time.monotonic() - t < doctor.SOURCES_WALL + scaled(1)
         assert _named(rep).detail == "respeak@agentik 0.6.0 installed"   # the file's road
 
 

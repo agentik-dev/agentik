@@ -287,14 +287,21 @@ def test_su4_4_two_thousand_folders_under_a_second(root, monkeypatch):
         (d / "activity.json").write_bytes(old)
         (d / "meter.json").write_text("{not read}")
     three(root, now)
-    seen = []
+    seen, calls = [], []
     real = hooks._load_json
     monkeypatch.setattr(hooks, "_load_json", lambda p: seen.append(p.parent.name) or real(p))
-    t0 = time.monotonic()
-    rows = hooks.sittings(dict(os.environ), now)
-    took = time.monotonic() - t0
+    with monkeypatch.context() as counted:
+        for name in ("open", "stat", "lstat", "fstat"):
+            counted.setattr(os, name, lambda at, *a, _name=name, _real=getattr(os, name), **k:
+                            calls.append((_name, str(at))) or _real(at, *a, **k))
+        rows = hooks.sittings(dict(os.environ), now)
     assert [r["session_id"] for r in rows] == ["su4-newest", "su4-fresh", "su4-broken"]
-    assert took < 1.0, took
+    # what kept it under a second: an old folder costs one open and one fstat, whatever the load
+    old = [(n, at) for n, at in calls if "su4-old-" in at]
+    assert sorted(old) == [("open", str(base / f"su4-old-{i:04d}" / "activity.json"))
+                           for i in range(2000)]
+    fstats = sum(n == "fstat" for n, _ in calls)
+    assert fstats < 2000 + 100, fstats
     assert not [n for n in seen if n.startswith("su4-old")]
 
 

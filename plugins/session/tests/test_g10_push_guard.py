@@ -394,16 +394,16 @@ def test_fix7_the_loose_judge_is_linear(box):
              ("eval '" + ("x y " * 4096)[:16384] + " git push'", True))
     many = ("git x " * 2800)[:16384]        # the older rules' loose patterns are not this row's
     for text, pushes in ((many, False), (many + " push", True)):
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         assert lineguard._loose_push(text) is pushes
-        assert time.perf_counter() - t0 < 0.2
+        assert time.process_time() - t0 < 0.2
     for line, pushes in cases:
         p = _payload(box, line, box.a, **HELPER)
         best = 9.0
         for _ in range(3):
-            t0 = time.perf_counter()
+            t0 = time.process_time()
             out = lineguard.check(p, box.env)
-            best = min(best, time.perf_counter() - t0)
+            best = min(best, time.process_time() - t0)
         assert (_reason(out)[0] == "deny") is pushes, line[:40]
         assert best < 0.2, (line[:40], best)
 

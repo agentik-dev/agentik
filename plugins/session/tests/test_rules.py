@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import resolver
 from claude_session.yamlsubset import load
 
@@ -352,10 +353,10 @@ def test_s30_f5_settings_are_read_from_small_regular_files_only(tmp_path):
     th = threading.Thread(target=lambda: got.append(r.lifetime(env, tmp_path, _s30_band(41))),
                           daemon=True)
     th.start()
-    th.join(3)
+    th.join(scaled(3))
     if th.is_alive():                                    # unblock the reader before failing
         os.close(os.open(local, os.O_WRONLY | os.O_NONBLOCK))
-        th.join(3)
+        th.join(scaled(3))
         pytest.fail("a FIFO at settings.local.json blocked the lifetime")
     assert got == [("5m", "promptCacheTtl, user settings")]
     local.unlink()

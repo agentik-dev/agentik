@@ -221,6 +221,8 @@ def test_a_git_that_sleeps_is_broken_timeout_within_six_seconds(tmp_path, monkey
         pids.append(p.pid)
         return p
     monkeypatch.setattr(records.subprocess, "Popen", counted)
+    assert records.BOUND == 5              # the product's; a short one here leaves room under load
+    monkeypatch.setattr(records, "BOUND", 1)
     t = time.monotonic()
     a = records.answer(str(c))
     assert time.monotonic() - t < 6

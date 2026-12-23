@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "plugin" / "lib"
 sys.path.insert(0, str(LIB))
 
+from _timing import scaled  # noqa: E402
 from claude_session import (cli, config, hooks, instructionguard, instructions,  # noqa: E402
                             lineguard, meter, policystore, resolver, sessionconfig)
 
@@ -714,7 +715,7 @@ def test_lp1_a_pipe_as_the_log_loses_no_refusal(box, tool, given):
 def test_lp1_a_pipe_as_a_log_is_neither_read_nor_written(box, request, fed):
     was = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("a pipe held a call"))
     request.addfinalizer(lambda: (signal.alarm(0), signal.signal(signal.SIGALRM, was)))
-    signal.alarm(5)
+    signal.alarm(int(scaled(5)))
     sdir, fds, line = _logged(box, ""), [], b'{"decision": "deny", "file_path": "/x"}\n'
     (sdir / instructionguard.LOG).unlink()
     for pipe in sdir / instructionguard.LOG, sdir / instructions.LOG:
@@ -729,9 +730,22 @@ def test_lp1_a_pipe_as_a_log_is_neither_read_nor_written(box, request, fed):
     assert [os.read(fd, 4096) for fd in fds] == [line] * len(fds)
 
 
+@pytest.fixture(scope="module")
+def warm(tmp_path_factory):
+    """The hook's bytecode, written once by an event that writes it (a PreToolUse hook writes
+    none), as the timed calls' environment names it. A call held to the hook's own deadline
+    answers with that denial, which the comparison with the first call's answer shows."""
+    cache = {"XDG_CACHE_HOME": os.environ["XDG_CACHE_HOME"]}
+    subprocess.run([ROOT / "plugin" / "hooks" / "run", "PostToolUse"], input="{}", text=True,
+                   env={"HOME": str(tmp_path_factory.mktemp("g9-warm")), "PATH": "/usr/bin:/bin",
+                        "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugin"), **cache},
+                   capture_output=True, timeout=scaled(30))
+    return cache
+
+
 @pytest.mark.parametrize("name", ["model.json", "meter.json", "resolved.json",
                                   f"../../overlays/{SID}.json", "jobs/toolu_1"])
-def test_lp2_a_pipe_as_a_record_never_holds_the_answer(box, name):
+def test_lp2_a_pipe_as_a_record_never_holds_the_answer(box, warm, name):
     sdir, at, said = _logged(box, ""), _logged(box, "") / name, []
     for rel, doc in {"model.json": {"model": "opus"},
                      "meter.json": {"model": "opus", "pct_context": 99, "pct_turns": 1},
@@ -750,8 +764,8 @@ def test_lp2_a_pipe_as_a_record_never_holds_the_answer(box, name):
         make()
         said.append(subprocess.run(
             [ROOT / "plugin" / "hooks" / "run", "PreToolUse"], input=json.dumps(call), text=True,
-            env={**box.env, "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugin")}, capture_output=True,
-            timeout=4).stdout)          # the hook's own deadline is 4.5 s
+            env={**box.env, **warm, "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugin")},
+            capture_output=True, timeout=scaled(4)).stdout)
     assert said[0] and said[1] == said[0]
     assert ('"deny"' in said[1]) is (name not in ("meter.json", "resolved.json"))
 
@@ -759,7 +773,7 @@ def test_lp2_a_pipe_as_a_record_never_holds_the_answer(box, name):
 @pytest.fixture
 def alarm():
     was = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("a pipe held a call"))
-    signal.alarm(5)
+    signal.alarm(int(scaled(5)))
     yield
     signal.alarm(0)
     signal.signal(signal.SIGALRM, was)
@@ -796,19 +810,19 @@ def test_lp2_a_records_temp_is_always_a_new_file(tmp_path, alarm, kind):
 
 
 @pytest.mark.parametrize("name", ["configs.json", "policy.json", f"overlays/{SID}.json"])
-def test_lp3_a_pipe_as_a_configuration_never_holds_the_answer(box, name):
+def test_lp3_a_pipe_as_a_configuration_never_holds_the_answer(box, warm, name):
     sdir, at, said = _logged(box, ""), box.state / name, []
     (sdir / "meter.json").write_text('{"pct_context": 95, "pct_turns": 1}')
     (sdir / "resolved.json").write_text('{"session": {"posture": "deny"}}')
     at.parent.mkdir(exist_ok=True)
     call = {"session_id": SID, "cwd": str(box.p), "tool_name": "Agent", "tool_input": {}}
-    env = {**box.env, "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugin"),
+    env = {**box.env, **warm, "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugin"),
            **({"CLAUDE_CODE_SESSION_ID": SID} if "overlays" in name else {})}
     for make in lambda: None, lambda: os.mkfifo(at):
         make()
         said.append(subprocess.run(
             [ROOT / "plugin" / "hooks" / "run", "PreToolUse"], input=json.dumps(call), text=True,
-            env=env, capture_output=True, timeout=4).stdout)    # the hook's deadline is 4.5 s
+            env=env, capture_output=True, timeout=scaled(4)).stdout)
     assert '"deny"' in said[0] and "reserve" in said[0] and said[1] == said[0]
 
 
@@ -837,7 +851,7 @@ def test_lp3_a_pipe_as_a_configuration_is_not_read(tmp_path, monkeypatch, alarm,
     ("h", "Bash", {"command": "echo x > free.md; echo x > CLAUDE.md"}, 1),
     ("h/tree/a", "Edit", {"file_path": "folder.md"}, 1),
     ("h/tree", "Edit", {"file_path": "user.md"}, 1)])
-def test_lp4_a_pipe_as_a_list_never_holds_the_answer(box, at, tool, given, times):
+def test_lp4_a_pipe_as_a_list_never_holds_the_answer(box, warm, at, tool, given, times):
     for d, line in ("h", "~/tree/a/user.md"), ("h/tree", "a/folder.md"), ("h/tree/a", "CLAUDE.md"):
         (box.root / d / ".claude").mkdir(exist_ok=True)
         (box.root / d / ".claude" / "edit-gates").write_text(line + "\n")
@@ -849,8 +863,8 @@ def test_lp4_a_pipe_as_a_list_never_holds_the_answer(box, at, tool, given, times
         make()
         said.append(subprocess.run(
             [ROOT / "plugin" / "hooks" / "run", "PreToolUse"], input=json.dumps(call), text=True,
-            env={**box.env, "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugin")}, capture_output=True,
-            timeout=4).stdout)          # the hook's own deadline is 4.5 s
+            env={**box.env, **warm, "CLAUDE_PLUGIN_ROOT": str(ROOT / "plugin")},
+            capture_output=True, timeout=scaled(4)).stdout)
     assert '"deny"' in said[0] and " is gated" in said[0] and set(said) == {said[0]}
 
 

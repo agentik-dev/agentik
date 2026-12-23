@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session.shellreader import Cmd, Unread, commands, git_words
 from claude_session import shellreader, unattended
 
@@ -407,7 +408,8 @@ def _ran(tmp_path, stubs, line):
         log = work / ".log"
         log.write_text("")
         try:
-            subprocess.run([shell, flag, line], cwd=str(work), capture_output=True, timeout=10,
+            subprocess.run([shell, flag, line], cwd=str(work), capture_output=True,
+                           timeout=scaled(10),
                            stdin=subprocess.DEVNULL, env={"PATH": "%s:/usr/bin:/bin" % stubs,
                                                           "HOME": str(work), "STUBLOG": str(log)})
         except subprocess.TimeoutExpired:

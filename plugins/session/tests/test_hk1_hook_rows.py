@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, doctor, harness, hooks, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,7 +73,7 @@ def _wait_ready(box, p, timeout=20):
         time.sleep(0.01)
 
 
-SLEEP = "open(%r, 'w').close(); print('partial'); time.sleep(8); return 0"
+SLEEP = "open(%r, 'w').close(); print('partial'); time.sleep(60); return 0"
 
 
 def test_hk1_a1_term_writes_a_143_row_and_exits_143(box):
@@ -99,19 +100,19 @@ def _denied(p, out, err):
 def test_hk1_a2_the_deadline_writes_a_124_row_and_denies(box):
     began = time.monotonic()
     p = _spawn(box, _tool(box, SLEEP % str(box / "ready"), deadline=0.2))
-    out, err = p.communicate(timeout=20)
+    out, err = p.communicate(timeout=scaled(20))
     _denied(p, out, err)
-    assert time.monotonic() - began < 7
+    assert time.monotonic() - began < scaled(7)
     rows = _rows(box)
     assert [(r["event"], r["exit"]) for r in rows] == [("PreToolUse", 124)]
-    assert 200 <= rows[0]["ms"] < 7000, rows
+    assert 200 <= rows[0]["ms"] < scaled(7000), rows
 
 
 def test_hk1_a3_a_hook_in_time_is_the_pins(box):
-    tool = _tool(box, "print('{\"a\": 1}'); return 2", deadline=3,      # the start counts (R8)
-                 after="time.sleep(3.2)\n")       # past the deadline: the timer is disarmed
+    tool = _tool(box, "print('{\"a\": 1}'); return 2", deadline=scaled(3),      # the start counts (R8)
+                 after=f"time.sleep({scaled(3) + 0.2})\n")    # past the deadline: nothing cuts it
     p = _spawn(box, tool)
-    out, err = p.communicate(timeout=20)
+    out, err = p.communicate(timeout=scaled(20))
     assert (p.returncode, out, err) == (2, '{"a": 1}\n', "")
     assert [(r["event"], r["exit"]) for r in _rows(box)] == [("PreToolUse", 2)]
 

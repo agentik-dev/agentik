@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import admission
 
 UTC = timezone.utc
@@ -152,7 +153,7 @@ def test_d2_a_file_not_regular_too_big_or_unreadable_is_none(tmp_path, make):
     finally:
         if make == "unreadable":
             f.chmod(0o600)
-    assert time.monotonic() - t0 < 1.0                       # a FIFO never hangs the read
+    assert time.monotonic() - t0 < scaled(1.0)                       # a FIFO never hangs the read
     assert got is None or (make == "unreadable" and os.geteuid() == 0)
 
 

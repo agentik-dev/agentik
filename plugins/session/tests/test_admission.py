@@ -9,7 +9,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
@@ -18,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_session import cli, config
+from claude_session import admission, cli, config
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOKS_DIR = ROOT / "plugin" / "hooks"
@@ -205,23 +204,24 @@ def test_f4_stdin_that_is_not_utf8_exits_2_and_writes_nothing(state):
     assert (rc, out.getvalue()) == (2, "") and err.getvalue().startswith("agentik-session: ")
     assert _files(state) == before
 
-def test_a_held_lock_exits_3_within_3_s_and_writes_nothing(state):
+def test_a_held_lock_exits_3_within_3_s_and_writes_nothing(state, monkeypatch):
+    """The wait is the product's own 2 s, inside the 3 s; the test's is short, so the 3 s hold
+    on a loaded machine too."""
+    assert admission.LOCK_WAIT_S == 2.0
+    monkeypatch.setattr(admission, "LOCK_WAIT_S", 0.3)
     assert run({"kind": "start", "interactive": True})[0] == 0
     before = (adir(state) / "ledger.jsonl").read_text()
     lock = adir(state) / "ledger.lock"
     fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         t0 = time.monotonic()
-        p = subprocess.run([sys.executable, "-B", "-m", "claude_session", "admission", "record",
-                            "--session", SID], input=json.dumps({"kind": "end"}), text=True,
-                           capture_output=True, cwd=ROOT, env=env, timeout=30)
+        rc, _, err = run({"kind": "end"})
         took = time.monotonic() - t0
     finally:
         os.close(fd)
-    assert p.returncode == 3 and took < 3.0, (p.returncode, took, p.stderr)
-    assert len(p.stderr.strip().splitlines()) == 1
+    assert rc == 3 and took < 3.0, (rc, took, err)
+    assert len(err.strip().splitlines()) == 1
     assert (adir(state) / "ledger.jsonl").read_text() == before
 
 

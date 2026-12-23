@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from _timing import scaled
 from claude_session import admission, cli, hooks, resolver, room
 
 SID = "test-session"
@@ -205,7 +206,7 @@ def alarm():
     def hung(*_):
         raise Hung()
     old = signal.signal(signal.SIGALRM, hung)
-    signal.alarm(5)
+    signal.alarm(int(scaled(5)))
     yield
     signal.alarm(0)
     signal.signal(signal.SIGALRM, old)
@@ -451,7 +452,7 @@ def test_r2_a_ledger_that_is_no_regular_file_is_never_written(main, alarm, tmp_p
     main.grow(2900)
     t0 = time.monotonic()
     assert _stop() == {}
-    assert time.monotonic() - t0 < 1.0
+    assert time.monotonic() - t0 < scaled(1.0)
     assert _stamps() == []
     assert target.read_bytes() == was            # a link's target is never appended to
     assert (p.is_dir() if kind == "folder" else

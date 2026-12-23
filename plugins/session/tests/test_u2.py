@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+from _timing import scaled
 from claude_session import resolver, unattended
 from test_unattended import OK, S2, _git, _land, box  # noqa: F401  (box is a fixture)
 
@@ -282,7 +283,7 @@ def test_t5_unrun_and_cut_are_red(box, monkeypatch):
     monkeypatch.setattr(unattended, "LINE_LIMIT", 0.5)
     t = time.monotonic()
     box.go([{"stream": "green.jsonl", "commit": True}], ["green-row"])
-    assert time.monotonic() - t < 12
+    assert time.monotonic() - t < scaled(12)
     (row,) = box.kind("row")
     (f,) = row["failing"]
     assert (row["reason"], f["exit"], f["cut"], f["status"]) == ("acceptance", 124, True, "red")

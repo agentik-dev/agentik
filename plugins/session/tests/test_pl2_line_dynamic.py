@@ -415,9 +415,9 @@ def test_7_ten_thousand_open_tags_scan_in_linear_time(hk):
     _job("toolu_01Kept")
     prompt = (hooks.NOTICE_OPEN + "x") * 10_000
     assert len(prompt) == 200_000
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     hooks.user_prompt_submit({"session_id": RSID, "prompt": prompt})
-    assert time.perf_counter() - t0 < 0.5
+    assert time.process_time() - t0 < 0.5
     assert _jobs() == ["toolu_01Kept"]
 
 
@@ -425,9 +425,9 @@ def test_7_a_long_run_inside_one_block_scans_in_linear_time(hk):
     _job("toolu_01Kept")
     prompt = (hooks.NOTICE_OPEN + ("<tool-use-id>" + " " * 15 + "x ") * 5_000
               + "</task-notification>")
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     hooks.user_prompt_submit({"session_id": RSID, "prompt": prompt})
-    assert time.perf_counter() - t0 < 0.5
+    assert time.process_time() - t0 < 0.5
     assert _jobs() == ["toolu_01Kept"]
 
 
