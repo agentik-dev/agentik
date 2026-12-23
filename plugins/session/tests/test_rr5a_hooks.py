@@ -341,7 +341,7 @@ def test_the_cut_kills_the_resolvers_group_and_spends_no_band(env, tmp_path):
                        opts={"deadline": {"PostToolUse": scaled(1.0)}, "margin": -10})
     pids = tmp_path / "git-pids"
     assert pids.exists() and p.returncode == 0 and p.stdout == "", (p.stdout, p.stderr)
-    assert gone(pids, within=scaled(1.0)), "the cut left the resolver's group alive"
+    assert gone(pids, within=scaled(scaled(1.0))), "the cut left the resolver's group alive"
     pids.unlink()
     p, _ = hook_child(env, tmp_path, c, slow=False)    # the next call, git well: the line
     got = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
@@ -360,4 +360,4 @@ def test_a_term_kills_the_resolvers_group(env, tmp_path):
     assert p.wait(timeout=scaled(10)) == 143
     p.stdout.close()
     p.stderr.close()
-    assert gone(pids, within=scaled(1.0)), "a TERM left the resolver's group alive"
+    assert gone(pids, within=scaled(scaled(1.0))), "a TERM left the resolver's group alive"

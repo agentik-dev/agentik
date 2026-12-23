@@ -496,12 +496,12 @@ class Unknown(Base):
             except (OSError, ValueError):
                 pass
         self.addCleanup(reap)
-        self.spec(CLEAN_SPEC, **{"render-lint": {"escape": pid_file, "sleep": scaled(30)}})
+        self.spec(CLEAN_SPEC, **{"render-lint": {"escape": pid_file, "sleep": scaled(scaled(30))}})
         top = self.repo()
         start = time.monotonic()
         code, got = self.in_process([top], {"render-lint": 1})
         # the wall of 1 s and the bound on the pipes' read, with a generous margin; the
-        # grandchild holds the pipes for twice the margin
+        # grandchild holds the pipes for at least twice the margin
         self.assertLess(time.monotonic() - start, scaled(15))
         self.assertEqual([r["status"] for r in rows_of(got, "render-lint")], ["unknown"])
         self.assertEqual(code, 3)

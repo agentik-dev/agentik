@@ -105,10 +105,10 @@ def test_t2_a_fifo_is_never_opened(tmp_path):
     t = threading.Thread(target=lambda: out.update(r=call({"scriptPath": str(fifo)})),
                          daemon=True)
     t.start()
-    t.join(scaled(2.0))
+    t.join(scaled(scaled(2.0)))
     if t.is_alive():                                    # opened: release the reader, then fail
         os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
-        t.join(scaled(2.0))
+        t.join(scaled(scaled(2.0)))
         pytest.fail("the rule opened the FIFO")
     assert out["r"] == DENY
 

@@ -94,7 +94,7 @@ class BoundedTest(unittest.TestCase):
             tmp_path = Path(tmp)
             # ADV10-1: the relay SIGKILLs the verify line's group; the suite under it must die too.
             pidfile, lock = tmp_path / "suite", tmp_path / ".check.lock"
-            inner = "echo $$ > %s; exec sleep 30" % pidfile
+            inner = "echo $$ > %s; exec sleep 120" % pidfile
             line = "%s %s --lock %s --wall 600 -- sh -c %s; true" % (
                 shlex.quote(sys.executable), shlex.quote(str(SCRIPT)), shlex.quote(str(lock)),
                 shlex.quote(inner))
@@ -135,7 +135,7 @@ class BoundedTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             lock = tmp_path / ".check.lock"
-            holder = start("--lock", str(lock), "--", "sleep", "30")
+            holder = start("--lock", str(lock), "--", "sleep", "120")
             try:
                 assert wait_for(lambda: lock.exists() and lock.read_text().strip() and not lock_free(lock), scaled(10))
                 # the owner line only feeds the message: an ancient start changes nothing
@@ -166,7 +166,7 @@ class BoundedTest(unittest.TestCase):
                     lock = tmp_path / ".check.lock"
                     holder = None
                     if reason == "lock":
-                        holder = start("--lock", str(lock), "--", "sleep", "30")
+                        holder = start("--lock", str(lock), "--", "sleep", "120")
                         assert wait_for(lambda: lock.exists() and not lock_free(lock), scaled(10))
                         p, code = run("--lock", str(lock), "--", "true"), 2
                     elif reason == "load":
@@ -215,7 +215,7 @@ class BoundedTest(unittest.TestCase):
                        env={"BOUNDED_LOADAVG": "0"}).returncode == 3
             # d12: the handler never waits under the main thread's waitpid lock; 128+15, no traceback
             pidfile = tmp_path / "pid"
-            p = start("--", "sh", "-c", 'echo $$ > "$0"; exec sleep 30', str(pidfile))
+            p = start("--", "sh", "-c", 'echo $$ > "$0"; exec sleep 120', str(pidfile))
             assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), scaled(scaled(5)))
             child = int(pidfile.read_text())
             p.send_signal(signal.SIGTERM)

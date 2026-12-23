@@ -940,7 +940,7 @@ class CutLineTest(Base):
         self.assertEqual(svc._starts(fx.t)[0], 1)
 
 
-def gone(pid, wait=scaled(3.0), kill=os.kill):
+def gone(pid, wait=3.0, kill=os.kill):
     """Whether the process (or, with os.killpg, the group) is gone, looked at once at least; `wait`
     is multiplied by the tests' time factor."""
     end = time.time() + scaled(wait)
@@ -954,7 +954,7 @@ def gone(pid, wait=scaled(3.0), kill=os.kill):
         time.sleep(0.02)
 
 
-def group_gone(pgid, wait=scaled(3.0)):
+def group_gone(pgid, wait=3.0):
     return gone(pgid, wait, os.killpg)
 
 

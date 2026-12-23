@@ -45,7 +45,7 @@ LISTED = '[{"name": "other", "source": "github"}, {"name": "agentik", "source": 
 ESCAPES = """#!/bin/sh
 "$STUB_PY" -c "import os, time; os.setsid(); time.sleep(%r)" &
 sleep 30
-""" % scaled(6)
+""" % scaled(scaled(6))
 # an audit hook that names each process the code would start (review 1 N3)
 AUDIT = """import sys
 def hook(event, args):

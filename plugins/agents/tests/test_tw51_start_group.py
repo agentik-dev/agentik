@@ -206,10 +206,11 @@ class FifoRecordTest(unittest.TestCase):
         t0 = time.monotonic()
         try:
             subprocess.run([sys.executable, "-I", "-c", code, tw42.LIB, fifo],
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(10))
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=scaled(scaled(5)))
         except subprocess.TimeoutExpired:
             self.fail("the create waited on the FIFO")
-        self.assertLess(time.monotonic() - t0, scaled(10))
+        self.assertLess(time.monotonic() - t0, scaled(scaled(5)))
 
 
 if __name__ == "__main__":

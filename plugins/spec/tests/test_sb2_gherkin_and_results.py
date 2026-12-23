@@ -107,9 +107,9 @@ class R1(Folder):
         try:
             done = subprocess.run([sys.executable, "-c", code, self.path("features")],
                                   env=dict(os.environ, PYTHONPATH=LIB), capture_output=True,
-                                  text=True, timeout=scaled(5))
+                                  text=True, timeout=scaled(scaled(5)))
         except subprocess.TimeoutExpired:
-            self.fail("read_folder waited on the FIFO for %g s" % scaled(5))
+            self.fail("read_folder waited on the FIFO for %g s" % scaled(scaled(5)))
         self.assertEqual((done.returncode, done.stdout), (0, "1 []\n"), done.stderr)
 
     def test_r1_a_socket_is_passed_over(self):

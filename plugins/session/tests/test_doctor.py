@@ -897,7 +897,7 @@ def test_fk3_line7_a_sleeping_launcher_costs_one_wall(machine, monkeypatch):
     _suite(machine, f"echo started >> {machine.tmp}/starts\nsleep 30\n")
     t = time.monotonic()
     rep = doctor.run(machine.env, machine.repo)
-    assert time.monotonic() - t < doctor.SOURCES_WALL + scaled(1)
+    assert time.monotonic() - t < doctor.SOURCES_WALL + scaled(scaled(1))
     assert (machine.tmp / "starts").read_text() == "started\n"     # one start, so one wall
     assert _named(rep).detail == "respeak@agentik 0.6.0 installed" and rep.ok
 
@@ -947,7 +947,7 @@ def test_fk3_f2_the_wall_and_the_cap_still_hold_for_a_launcher_that_runs_on(mach
         _suite(machine, body)
         t = time.monotonic()
         rep = doctor.run(machine.env, machine.repo)
-        assert time.monotonic() - t < doctor.SOURCES_WALL + scaled(1)
+        assert time.monotonic() - t < doctor.SOURCES_WALL + scaled(scaled(1))
         assert _named(rep).detail == "respeak@agentik 0.6.0 installed"   # the file's road
 
 

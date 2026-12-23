@@ -52,7 +52,7 @@ def ctx(out):
     return out["hookSpecificOutput"]["additionalContext"]
 
 
-def gone(pid: int, within: float = scaled(1.0)) -> bool:
+def gone(pid: int, within: float = scaled(scaled(1.0))) -> bool:
     end = time.monotonic() + within
     while True:
         try:

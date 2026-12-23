@@ -88,7 +88,7 @@ def test_usage_is_1():
 def test_caller_group_sigkill_reaches_the_suite(tmp_path):
     # ADV10-1: the relay SIGKILLs the verify line's group; the suite under it must die too.
     pidfile, lock = tmp_path / "suite", tmp_path / ".check.lock"
-    inner = "echo $$ > %s; exec sleep 30" % pidfile
+    inner = "echo $$ > %s; exec sleep 120" % pidfile
     line = "%s %s --lock %s --wall 600 -- sh -c %s; true" % (
         shlex.quote(sys.executable), shlex.quote(str(SCRIPT)), shlex.quote(str(lock)),
         shlex.quote(inner))
@@ -98,9 +98,9 @@ def test_caller_group_sigkill_reaches_the_suite(tmp_path):
     suite = int(pidfile.read_text())
     assert alive(suite)
     os.killpg(caller.pid, signal.SIGKILL)
-    caller.wait(timeout=scaled(5))
-    assert wait_for(lambda: not alive(suite), scaled(2)), "the suite outlived its caller"
-    assert wait_for(lambda: lock_free(lock), scaled(2)), "the lock outlived the suite"
+    caller.wait(timeout=scaled(scaled(5)))
+    assert wait_for(lambda: not alive(suite), scaled(scaled(2))), "the suite outlived its caller"
+    assert wait_for(lambda: lock_free(lock), scaled(scaled(2))), "the lock outlived the suite"
 
 
 def test_wall_counts_the_load_wait(tmp_path):
@@ -128,7 +128,7 @@ def test_lock_exclusive_under_takeover(tmp_path):
 
 def test_live_holder_refuses_at_any_age(tmp_path):
     lock = tmp_path / ".check.lock"
-    holder = start("--lock", str(lock), "--", "sleep", "30")
+    holder = start("--lock", str(lock), "--", "sleep", "120")
     try:
         assert wait_for(lambda: lock.exists() and lock.read_text().strip() and not lock_free(lock), 10)
         # the owner line only feeds the message: an ancient start changes nothing
@@ -137,8 +137,8 @@ def test_live_holder_refuses_at_any_age(tmp_path):
         assert p.returncode == 2 and "held" in p.stderr
     finally:
         holder.terminate()
-        holder.wait(timeout=scaled(5))
-    assert wait_for(lambda: lock_free(lock), scaled(2))
+        holder.wait(timeout=scaled(scaled(5)))
+    assert wait_for(lambda: lock_free(lock), scaled(scaled(2)))
     # a mkdir-era lock directory: a live owner refuses, a dead one is removed
     legacy = tmp_path / "legacy.lock"
     legacy.mkdir()

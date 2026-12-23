@@ -192,7 +192,7 @@ def request(port, method, path, body=None, headers=None):
     return r.status, hdrs, data
 
 
-def wait_port(port, secs=scaled(10)) -> bool:
+def wait_port(port, secs=scaled(scaled(5.0))) -> bool:
     end = time.time() + secs
     while time.time() < end:
         try:

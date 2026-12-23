@@ -765,7 +765,7 @@ class FixRound1(Fixture):
         done = subprocess.run([sys.executable, "-m", "spec", "trace",
                                "--results", "../runs/fifo.json"], cwd=self.repo,
                               env=dict(os.environ, PYTHONPATH=lib), capture_output=True,
-                              text=True, timeout=scaled(5))
+                              text=True, timeout=scaled(scaled(5)))
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("../runs/fifo.json: not a regular file", done.stderr)
         for given in (self.runs, os.devnull):

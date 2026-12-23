@@ -272,8 +272,8 @@ class Hung(Parallel):
         return found
 
     def alive(self):
-        """The runs still alive scaled(scaled(3)) s after make ended at most."""
-        deadline = time.monotonic() + scaled(scaled(3))
+        """The runs still alive `scaled(3)` s after make ended at most."""
+        deadline = time.monotonic() + scaled(3)
         while True:
             left = []
             for run, (pid, _) in sorted(self.runs().items()):

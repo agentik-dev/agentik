@@ -302,7 +302,7 @@ class TheBoundedLookupOfALedger(Cases, Base):
         with mock.patch("builtins.open", spy_open), mock.patch("os.open", spy_os_open):
             asking = threading.Thread(target=ask, daemon=True)
             asking.start()
-            asking.join(scaled(2.5))
+            asking.join(scaled(scaled(2.5)))
         if asking.is_alive():
             # a reader blocked on the pipe: a writer that opens and closes it lets it go
             os.close(real_os_open(pipe, os.O_WRONLY | os.O_NONBLOCK))

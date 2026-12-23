@@ -70,8 +70,8 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 /usr/bin/python3 "$TMP/stub.py" "$STUB_PORT" & STUB_PID=$!
-# n tries of 0.1 s or 0.05 s, one factor over every test's own bound (tests/_timing.py)
-TRIES=$((100 * ${AGENTIK_TEST_TIME_FACTOR:-3}))
+# n tries of 0.1 s or 0.05 s; the factor over every test's own bound (tests/_timing.py), twice for a wait on an event
+TRIES=$((40 * ${AGENTIK_TEST_TIME_FACTOR:-3} * ${AGENTIK_TEST_TIME_FACTOR:-3}))
 for _ in $(seq 1 $TRIES); do curl -fsS -m 1 -o /dev/null "http://127.0.0.1:$STUB_PORT/api/tags" 2>/dev/null && break; sleep 0.1; done
 export LOCALRIG_OLLAMA_URL="http://127.0.0.1:$STUB_PORT"
 

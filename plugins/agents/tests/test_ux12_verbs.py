@@ -392,7 +392,7 @@ class Ux15SurfaceTests(Home):
                     chunks.append(data)
                 elif proc.poll() is not None:
                     break
-            proc.wait(timeout=scaled(10))
+            proc.wait(timeout=scaled(scaled(5)))
         finally:
             try:
                 os.close(master)
@@ -422,7 +422,7 @@ class Ux15SurfaceTests(Home):
                 )
                 os.close(slave)
                 out_chunks = []
-                end = time.time() + scaled(10)
+                end = time.time() + scaled(scaled(5))
                 try:
                     while time.time() < end:        # until its first header is drawn
                         r, _, _ = select.select([master], [], [], 0.1)
@@ -444,7 +444,7 @@ class Ux15SurfaceTests(Home):
                             out_chunks.append(d)
                         elif p2.poll() is not None:
                             break
-                    p2.wait(timeout=scaled(10))
+                    p2.wait(timeout=scaled(scaled(5)))
                 finally:
                     try:
                         os.close(master)

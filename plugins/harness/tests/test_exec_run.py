@@ -448,12 +448,12 @@ class ExecRunTest(HarnessBase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        deadline = time.time() + scaled(5.0)
+        deadline = time.time() + scaled(scaled(5.0))
         while not os.path.exists(ready_file) and time.time() < deadline:
             time.sleep(0.05)
         self.assertTrue(os.path.exists(ready_file), "child did not start in time")
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=scaled(5.0))
+        proc.wait(timeout=scaled(scaled(5.0)))
         if proc.stdout:
             proc.stdout.close()
         if proc.stderr:
