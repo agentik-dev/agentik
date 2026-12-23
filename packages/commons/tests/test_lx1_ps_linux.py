@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_agentik_install import load_module  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 SAID = "error: unsupported option (BSD syntax)"
 REFUSE = '#!/bin/sh\necho "$*" >> %s\ncase "$*" in *E*) echo "%s" >&2; echo >&2; echo " usage" >&2; exit 1 ;; esac\n'
@@ -101,7 +102,12 @@ class Module(unittest.TestCase):
                                 stdin=subprocess.DEVNULL)
         self.addCleanup(live.wait)
         self.addCleanup(live.kill)
-        time.sleep(0.2)
+        # until the exec, `ps` shows this process's own words for it, without the tree's path
+        deadline = time.monotonic() + scaled(10)
+        while str(tree) not in subprocess.run(["/bin/ps", "-ww", "-p", str(live.pid), "-o", "args="],
+                                              capture_output=True, text=True).stdout:
+            self.assertLess(time.monotonic(), deadline, "ps never showed the live process")
+            time.sleep(0.02)
         code, lines = self.mod.prune(self.share, "new", keep=1, ps=ps)
         self.assertEqual(code, 0, lines)
         self.assertEqual(self.names(), ["b", "new"], lines)

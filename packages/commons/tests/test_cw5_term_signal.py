@@ -18,6 +18,7 @@ process. Run as `python3 tests/test_cw5_term_signal.py [Class]`. Stdlib, 3.9.
 """
 import io
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -32,7 +33,10 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 LIB = os.path.join(os.path.dirname(HERE), "lib")
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
+if os.path.dirname(HERE) not in sys.path:
+    sys.path.insert(0, os.path.dirname(HERE))
 from agentik_term import term  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 PY = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else sys.executable
 SIGTSTP = getattr(signal, "SIGTSTP", None)
@@ -338,23 +342,40 @@ class DefaultEndTest(_Signals):
 
     def _ends_within_a_second(self, code, ready):
         """Start `code`, wait for its `ready` line on stderr, send one SIGTERM, and give it 1 s
-        unread. Returns (rc or "alive after 1 s", stdout, stderr); a child still alive is
-        killed by its pid."""
-        p = subprocess.Popen([PY, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (at factor 1) unread. Returns (rc or "alive after N s", stdout, stderr); a child still
+        alive is killed by its pid."""
+        limit = scaled(1)
+        read_end, write_end = os.pipe()     # this process keeps the write end, to see it full
+        self.addCleanup(os.close, read_end)
+        try:
+            p = subprocess.Popen([PY, "-c", code], stdout=write_end, stderr=subprocess.PIPE)
+        except BaseException:
+            os.close(write_end)
+            raise
         try:
             line = p.stderr.readline()
             if ready == b"READY\n":
-                time.sleep(0.3)     # nobody reads: the child blocks inside a frame's write
+                # nobody reads: once the pipe is full the child is blocked inside a frame's write
+                deadline = time.monotonic() + scaled(10)
+                while line == ready and select.select([], [write_end], [], 0)[1]:
+                    self.assertLess(time.monotonic(), deadline, "the pipe never filled")
+                    time.sleep(0.01)
             if line == ready:
                 p.send_signal(signal.SIGTERM)
             try:
-                rc = p.wait(timeout=1)
+                rc = p.wait(timeout=limit)
             except subprocess.TimeoutExpired:
-                rc = "alive after 1 s"
+                rc = "alive after %g s" % limit
         finally:
+            os.close(write_end)
             if p.poll() is None:
                 p.kill()
-        out, err = p.communicate(timeout=30)
+            p.wait()
+        # the child has ended and both write ends are closed: each read ends at the end of file
+        with os.fdopen(os.dup(read_end), "rb") as fh:
+            out = fh.read()
+        with p.stderr:
+            err = p.stderr.read()
         return rc, out.decode("utf-8", "replace"), (line + err).decode("utf-8", "replace")
 
     def _child(self, sigs=(), stall=False, desc=1):
@@ -395,9 +416,9 @@ class DefaultEndTest(_Signals):
             if line == b"READY\n":
                 p.send_signal(signal.SIGTERM)
             try:
-                rc = p.wait(timeout=1)
+                rc = p.wait(timeout=scaled(1))
             except subprocess.TimeoutExpired:
-                rc = "alive after 1 s"
+                rc = "alive after %g s" % scaled(1)
         finally:
             if p.poll() is None:
                 p.kill()

@@ -10,6 +10,8 @@ import time
 import unittest
 from pathlib import Path
 
+from tests._timing import scaled
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts" / "gherkin-run"
 
@@ -195,13 +197,13 @@ def spawn_holder(ctx):
             "    Given a step leaves a process holding open descriptors\n",
         )
         t0 = time.monotonic()
-        p = self.run_tool("features", timeout=10)
+        p = self.run_tool("features", timeout=scaled(scaled(10)))
         elapsed = time.monotonic() - t0
         pid_file = Path(self.top, "holder.pid")
         if pid_file.exists():
             self._pids.append(int(pid_file.read_text(encoding="utf-8").strip()))
         self.assertEqual((p.returncode, p.stderr), (0, ""))
-        self.assertLess(elapsed, 5.0, f"run waited on holder process ({elapsed:.2f}s)")
+        self.assertLess(elapsed, scaled(5.0), f"run waited on holder process ({elapsed:.2f}s)")
         self.assertEqual(p.stdout.splitlines(), ["features/hold.feature:2 passed leaves sleeper"])
 
     def test_holder_process_with_early_exit_does_not_hang(self):
@@ -234,13 +236,13 @@ def spawn_and_exit(ctx):
             "    Given a step spawns a sleeper and exits early\n",
         )
         t0 = time.monotonic()
-        p = self.run_tool("features", timeout=10)
+        p = self.run_tool("features", timeout=scaled(scaled(10)))
         elapsed = time.monotonic() - t0
         pid_file = Path(self.top, "holder2.pid")
         if pid_file.exists():
             self._pids.append(int(pid_file.read_text(encoding="utf-8").strip()))
         self.assertEqual(p.returncode, 1, (p.stdout, p.stderr))
-        self.assertLess(elapsed, 5.0, f"run waited on holder process ({elapsed:.2f}s)")
+        self.assertLess(elapsed, scaled(5.0), f"run waited on holder process ({elapsed:.2f}s)")
         self.assertIn(
             "gherkin-run: the run ended before its end (exit 0); a step ended the process",
             p.stderr,
@@ -300,7 +302,7 @@ def spawn_and_exit(ctx):
             '@step(r"a slow step")\n'
             "def slow(ctx):\n"
             '    open("child.pid", "w", encoding="utf-8").write(str(os.getpid()))\n'
-            "    time.sleep(15)\n",
+            "    time.sleep(120)\n",
         )
         self.write(
             "features/slow.feature",
@@ -318,16 +320,23 @@ def spawn_and_exit(ctx):
             start_new_session=True,
         )
         pid_path = Path(self.top, "child.pid")
-        for _ in range(100):
-            if pid_path.exists() and pid_path.read_text(encoding="utf-8").strip():
-                break
+        deadline = time.monotonic() + scaled(scaled(2))
+        while not (pid_path.exists() and pid_path.read_text(encoding="utf-8").strip()):
+            self.assertLess(time.monotonic(), deadline, "child step never started")
             time.sleep(0.02)
-        self.assertTrue(pid_path.exists(), "child step never started")
         child_pid = int(pid_path.read_text(encoding="utf-8").strip())
         self._pids.append(child_pid)
-        time.sleep(0.05)
+        # the child is in its step's sleep and the parent in its wait: `ps` shows both asleep
+        while True:
+            states = subprocess.run(
+                ["ps", "-o", "stat=", "-p", "%d,%d" % (proc.pid, child_pid)],
+                capture_output=True, text=True).stdout.split()
+            if len(states) == 2 and all(s[0] in "SI" for s in states):
+                break
+            self.assertLess(time.monotonic(), deadline, "not both asleep: %s" % states)
+            time.sleep(0.02)
         os.killpg(proc.pid, signal.SIGINT)
-        _, err = proc.communicate(timeout=5)
+        _, err = proc.communicate(timeout=scaled(scaled(5)))
         self.assertNotEqual(proc.returncode, 0)
         self.assertLessEqual(err.count("Traceback (most recent call last):"), 1, err)
         with self.assertRaises(OSError):

@@ -21,6 +21,7 @@ if str(ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT / "lib"))
 
 from agentik_core import repo_config, spools  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 
 class _Stalled(BaseException):
@@ -171,7 +172,7 @@ class TestIngestSpools(unittest.TestCase):
             raise _Stalled()
 
         old = signal.signal(signal.SIGALRM, _stalled)
-        signal.alarm(2)
+        signal.alarm(int(scaled(scaled(2))))
         try:
             ingested = spools.ingest_spools(
                 str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
