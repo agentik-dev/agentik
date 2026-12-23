@@ -82,13 +82,87 @@ def test_6_finds_it():
 """
 
 
-def test_a_test_that_leaves_sigterm_changed_changes_no_later_test(tmp_path):
-    """Under this suite's conftest, in one process of its own and in the file's order."""
-    (tmp_path / "test_leaves.py").write_text(LEAVES)
+# The same where what a test finds is a handler: it is put back, and not the default.
+FINDS_A_HANDLER = """
+import signal
+
+
+def handler(*_):
+    pass
+
+
+signal.signal(signal.SIGTERM, handler)
+
+
+def test_1_leaves_it_ignored():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+
+def test_2_finds_the_handler():
+    assert signal.getsignal(signal.SIGTERM) is handler
+
+
+def test_3_leaves_the_default():
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+def test_4_finds_the_handler():
+    assert signal.getsignal(signal.SIGTERM) is handler
+"""
+
+# A handler that was not set from Python reads as None, which `signal.signal` refuses. The read
+# is stood in for here, before the conftest's fixture of each test; `real` still tells the truth.
+FINDS_NONE = """
+import signal
+
+import pytest
+
+real = signal.getsignal
+
+
+def handler(*_):
+    pass
+
+
+@pytest.fixture(scope="module", autouse=True)
+def reads_none():
+    signal.getsignal = lambda _: None
+    yield
+    signal.getsignal = real
+
+
+def test_1_reads_none_and_leaves_a_handler():
+    assert signal.getsignal(signal.SIGTERM) is None
+    signal.signal(signal.SIGTERM, handler)
+
+
+def test_2_finds_nothing_was_set_back():
+    assert real(signal.SIGTERM) is handler
+"""
+
+
+def under_this_conftest(tmp_path, text):
+    """`text` as a test file, under this suite's conftest, in one process of its own and in the
+    file's order."""
+    (tmp_path / "test_leaves.py").write_text(text)
     path = os.pathsep.join([str(ROOT / "tests"), os.environ["PYTHONPATH"]])
-    r = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "conftest",
          "--rootdir", str(tmp_path), "test_leaves.py"],
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": path}, capture_output=True, text=True,
         timeout=120)
+
+
+def test_a_test_that_leaves_sigterm_changed_changes_no_later_test(tmp_path):
+    r = under_this_conftest(tmp_path, LEAVES)
     assert r.returncode == 0 and "6 passed" in r.stdout, r.stdout[-2000:] + r.stderr[-2000:]
+
+
+def test_a_test_that_finds_a_sigterm_handler_leaves_that_handler(tmp_path):
+    r = under_this_conftest(tmp_path, FINDS_A_HANDLER)
+    assert r.returncode == 0 and "4 passed" in r.stdout, r.stdout[-2000:] + r.stderr[-2000:]
+
+
+def test_a_sigterm_handler_that_reads_as_none_is_no_error(tmp_path):
+    r = under_this_conftest(tmp_path, FINDS_NONE)
+    assert r.returncode == 0 and "2 passed" in r.stdout, r.stdout[-2000:] + r.stderr[-2000:]
