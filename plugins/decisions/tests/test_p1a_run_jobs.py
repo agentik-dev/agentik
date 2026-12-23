@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 
+from tests._timing import scaled
 from tests.hermetic import REPO, Hermetic
 
 RUN = os.path.join(REPO, "tests", "run.py")
@@ -43,7 +44,7 @@ HANG = ("import os\nimport sys\nimport time\nimport unittest\n\n\n"
         "        sys.stdout.flush()\n        sys.stderr.flush()\n"
         "        open(os.path.join(os.environ['P1A_MARKS'], '%s-%d' % (__name__, os.getpid())),\n"
         "             'w').close()\n"
-        "        time.sleep(40)\n")
+        "        time.sleep(120)\n")
 
 # the parent with INT at its default, as a terminal starts it, though this suite may run
 # under a recipe's `&`, which ignores INT
@@ -190,14 +191,14 @@ class Jobs(Hermetic):
                     cwd=self.root, env=dict(os.environ, P1A_MARKS=self.marks),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                     start_new_session=True)
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + scaled(30)
                 while len(os.listdir(self.marks)) < 2 and proc.poll() is None:
                     self.assertLess(time.monotonic(), deadline, "the modules never started")
                     time.sleep(0.05)
                 started = time.monotonic()
                 os.kill(proc.pid, sig)
-                out, err = proc.communicate(timeout=30)
-                self.assertLess(time.monotonic() - started, 20)
+                out, err = proc.communicate(timeout=scaled(30))
+                self.assertLess(time.monotonic() - started, scaled(20))
                 self.assertEqual(proc.returncode, -sig, out + err)
                 for module in ("fake.test_hang_a", "fake.test_hang_b"):
                     self.assertIn("partial out %s\n" % module, out)

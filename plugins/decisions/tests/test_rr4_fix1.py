@@ -11,6 +11,7 @@ from unittest import mock
 import decisions
 from decisions import common
 from tests import test_rr4_records as rr4
+from tests._timing import scaled
 from tests.test_new import PARTS
 from tests import test_rw2b_close as rw2b
 from tests.test_rr4_records import KEY, NICE, Records, git, read, write
@@ -32,24 +33,25 @@ class Bounded(FakeGit):
 
     def hung(self, *argv):
         pids = os.path.join(self.tmp, "pids")
-        body = ('for a in "$@"; do [ "$a" = worktree ] && echo $$ >> %s && exec sleep 8; done'
+        body = ('for a in "$@"; do [ "$a" = worktree ] && echo $$ >> %s && exec sleep 60; done'
                 % pids)
-        with self.fake(body), mock.patch.object(common, "GIT_TIMEOUT", 1):
+        limit = int(scaled(1))      # the calls before `worktree` answer inside it
+        with self.fake(body), mock.patch.object(common, "GIT_TIMEOUT", limit):
             start = time.monotonic()
             code, out, err = self.run_cli(*argv)
             took = time.monotonic() - start
-        self.assertLess(took, 5, err)
+        self.assertLess(took, scaled(5), err)
         self.assertEqual(code, 2, out + err)
-        self.assertIn("did not say within 1 s", err)
+        self.assertIn("did not say within %d s" % limit, err)
         for pid in read(pids).split():
-            for _ in range(50):
+            deadline = time.monotonic() + scaled(1)
+            while True:
                 try:
                     os.kill(int(pid), 0)
                 except ProcessLookupError:
                     break
+                self.assertLess(time.monotonic(), deadline, "git %s outlived the call" % pid)
                 time.sleep(0.02)
-            else:
-                self.fail("git %s outlived the call" % pid)
 
     def test_a_read_past_the_bound_refuses(self):
         self.out()

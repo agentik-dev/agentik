@@ -17,6 +17,7 @@ from unittest import mock
 
 import decisions
 from decisions import backlog, common, expire, questions_read, rows as rows_module
+from tests._timing import scaled
 from tests.hermetic import Hermetic
 from tests.test_d39_backlog_check import QUESTIONS
 from tests.test_rr4_records import KEY, NICE, git, write
@@ -24,7 +25,8 @@ from tests.test_rw2_rows import Rows
 from tests.test_rw2b_close import Depot
 
 NAMES = ("plum-1", "plum-2", "plum-3", "plum-4", "plum-5", "plum-6")
-SLOW = "import time\ntime.sleep(0.3)\n" + common._CHILD
+# six one by one take six times this, over the bound below at any factor
+SLOW = "import time\ntime.sleep(%r)\n" % scaled(scaled(0.3)) + common._CHILD
 
 
 def unprimed():
@@ -102,7 +104,7 @@ class Prime(Many):
             code, slow, err = self.run_cli("backlog", "--json", *self.repos)
             took = time.monotonic() - start
         self.assertEqual(code, 0, err)
-        self.assertLess(took, 1.0)
+        self.assertLess(took, scaled(scaled(1.0)))
         self.assertEqual(slow, plain)
 
     def test_one_hung_child_reads_timeout_and_none_is_left(self):
@@ -114,7 +116,9 @@ class Prime(Many):
         want = {k: common._resolved(k) for k in keys}
         common.records_reset()
         self.addCleanup(common.records_reset)
-        with mock.patch.object(common, "_CHILD", hung), mock.patch.object(common, "GIT_TIMEOUT", 2):
+        limit = int(scaled(2))      # the five others answer inside it
+        with mock.patch.object(common, "_CHILD", hung), \
+                mock.patch.object(common, "GIT_TIMEOUT", limit):
             start = time.monotonic()
             common.records_prime(self.repos)
             took = time.monotonic() - start
@@ -125,9 +129,9 @@ class Prime(Many):
                 else:
                     self.assertEqual(got, want[key])
             code, out, err = self.run_cli("backlog", "--json", *self.repos)
-        self.assertLess(took, 3.0)
+        self.assertLess(took, scaled(3.0))
         self.assertEqual(code, 2, out + err)
-        self.assertIn("did not say within 2 s where %s" % keys[2], err)
+        self.assertIn("did not say within %d s where %s" % (limit, keys[2]), err)
         with open(pids, encoding="utf-8") as handle:
             found = handle.read().split()
         self.assertEqual(len(found), 2, found)
