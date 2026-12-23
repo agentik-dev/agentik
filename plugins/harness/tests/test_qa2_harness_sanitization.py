@@ -473,7 +473,7 @@ class SyncStatusLineTest(unittest.TestCase):
         "~/.local/bin/agentik-harness statusline --host claude",
         "agentik-harness statusline",
         "/opt/bin/" + "claude-" + "session statusline",
-        "/opt/bin/" + "claude-" + "code-session statusline --x",
+        "/opt/bin/" + "claude-" + "code-session statusline --host claude",
         "agentik harness statusline --host claude",
         "/usr/local/bin/agentik harness statusline",
         "python3 -m claude_session.statusline",
@@ -489,6 +489,12 @@ class SyncStatusLineTest(unittest.TestCase):
         "bash ${CLAUDE_PLUGIN_ROOT}/run.sh",
         "bash /opt/x/hooks/band-statusline.sh",
         "bash ${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh --more",
+        "/opt/bin/" + "claude-" + "code-session statusline --x",
+        "agentik-harness statusline 2>/dev/null",
+        "agentik-harness statusline --host claude mine",
+        "agentik-harness statusline --host",
+        "agentik harness statusline mine",
+        "python3 -m claude_session.statusline mine",
         "agentik-harness status",
         "agentik statusline",
         "python3 -m claude_session.other",
@@ -557,9 +563,27 @@ class SyncStatusLineTest(unittest.TestCase):
             got, line = self.sync({"type": "command", "command": cmd}, force=True)
             self.assertEqual((got, line["command"]), ("wrote", self.want), cmd)
         # an operator inside quotes is a word, and a redirection is no list
-        for cmd in ("agentik-harness statusline --host 'a;b'", "agentik-harness statusline 2>/dev/null"):
+        for cmd in ("agentik-harness statusline --host 'a;b'",):
             got, line = self.sync({"type": "command", "command": cmd})
             self.assertEqual((got, line["command"]), ("wrote", self.want), cmd)
+
+    def test_r14_a_second_program_is_the_users(self):
+        launchers = ("agentik-harness statusline", "agentik harness statusline",
+                     "/opt/bin/" + "claude-" + "session statusline",
+                     "python3 -m claude_session.statusline")
+        tails = ("\n/usr/local/bin/mine", " --host claude\n/usr/local/bin/mine", " --host\nmine",
+                 ' --host "$(/usr/local/bin/mine)"', " --host $(mine)", " $(mine)",
+                 " --host `mine`", ' --host "`/usr/local/bin/mine`"', " `mine`",
+                 " --host <(mine)", " <(mine)", " --host claude <(mine)", " --host >(mine)")
+        for cmd in [a + b for a in launchers for b in tails] + [
+                "$(mine)/agentik-harness statusline", "`mine`/agentik-harness statusline",
+                "bash $(mine)${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh",
+                "bash\n${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh"]:
+            with self.subTest(cmd=cmd):
+                got, line = self.sync({"type": "command", "command": cmd})
+                self.assertEqual((got, line), ("preserved_custom", {"type": "command", "command": cmd}))
+                got, line = self.sync({"type": "command", "command": cmd}, force=True)
+                self.assertEqual((got, line["command"]), ("wrote", self.want))
 
     def test_r13_null_is_not_an_object(self):
         got, line = self.sync(None)
