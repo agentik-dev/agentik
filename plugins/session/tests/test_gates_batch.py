@@ -478,7 +478,8 @@ def test_every_code_point_comes_back():
         assert not re.search("[\x00-\x1f\x7f-\x9f]", s)
 
 
-@pytest.mark.parametrize("n", [0x34F, 0x115F, 0x180B, 0x2800, 0x3164, 0xFE0F, 0xFFA0, 0xE0100])
+@pytest.mark.parametrize("n", [0x34F, 0x115F, 0x180B, 0x2800, 0x3164, 0xFE0F, 0xFFA0, 0xE0100,
+                               0x1D159, 0x16FE4, 0x13441, 0x13442])
 def test_a_letter_or_symbol_that_shows_as_nothing_is_written_in_hex(n):
     assert gb.shown(chr(n) + "x") in ("\\u%04xx" % n, "\\U%08xx" % n)
 
@@ -510,13 +511,13 @@ def test_every_change_is_shown_before_the_code_in_one_run(b):
     before = tty.text[:tty.text.index("type the code")]
     for row in ("-one", "+one, new", "+and more", "+three", "+four\n+four"):
         assert f"\n{row}\n" in before
-    table = tty.text[tty.text.index("== To write in"):]
+    table = tty.text[tty.text.index("== The files, in"):]
     assert not re.search("^[+-]", table, re.M)           # nothing but the table above the code
     assert table.rstrip("\n").splitlines()[-1].startswith("To write 4 files, type the code ")
 
 
 def test_a_draft_cannot_start_a_row_of_the_screen(b):
-    text = "== To write in /x\n" + "To write 1 file, type the code " * 20 + "\n"
+    text = "== The files, in /x, branch main:\n" + "To write 1 file, type the code " * 20 + "\n"
     b.write({"b/x.md": text})
     out = b.run()[1].splitlines()
     at = next(i for i, r in enumerate(out) if r.startswith("== 1 of 1"))
@@ -562,7 +563,7 @@ def test_the_table_of_twenty_files_fits_one_window(b, note):
     for e in batch.entries:                              # each name whole, under its folder
         at = next(i for i, r in enumerate(rows) if e.name in r.split())
         above = [r for r in rows[:at] if r and not r.startswith((" ", "=")) and not r[0].isdigit()]
-        assert above[-1].split(" (")[0] == ("/".join(e.folder) + "/" if e.folder else "top folder")
+        assert above[-1].split(" (")[0] == (f"in {'/'.join(e.folder)}/" if e.folder else "top folder")
     text = "\n".join(rows)
     assert "escaped" not in text and "non-ASCII" not in text and "-0" not in text
     assert ("session's own note" in text) == bool(note) and text.count(note or "| ") == 20 * bool(note)
@@ -595,7 +596,7 @@ def test_flags_and_notes(b):
 def test_a_new_folder_and_a_last_line_with_no_end_are_said(b):
     b.write({"c/d/four.md": "four"})
     out = b.run()[1]
-    assert "\nc/d/ (new folder)\n" in out and "\n+four\n\\ No newline at end of file\n" in out
+    assert "\nin c/d/ (new folder)\n" in out and "\n+four\n\\ No newline at end of file\n" in out
 
 
 # ---- G5, G6: the write ---------------------------------------------------------------------------
@@ -799,7 +800,7 @@ STOP_CHILD = r"""
 import json, os, signal, sys
 a = json.loads(sys.argv[1])
 sys.path[:0] = a["path"]
-from claude_session import gatesbatch as gb
+from claude_session import gatesbatch as gb, plug
 from test_gates_batch import Tty, fake_host
 real, calls = gb.place, []
 def place(*args):
@@ -808,8 +809,9 @@ def place(*args):
     if len(calls) == a["k"] + 1:
         os.kill(os.getpid(), a["signal"])
 gb.place = place
-sys.exit(gb.gates_batch(a["manifest"], a["expect"], a["env"], a["cwd"], sys.stdout, sys.stderr,
-                        ancestors=lambda: [], tty=Tty(), host=fake_host()))
+sys.exit(gb.gates_batch(a["manifest"], a["expect"], a["env"], a["cwd"],
+                        plug.PlainOut(sys.stdout), sys.stderr, ancestors=lambda: [], tty=Tty(),
+                        host=fake_host()))
 """
 
 
@@ -836,7 +838,9 @@ def test_a_kill_after_a_rename_leaves_whole_files_and_the_next_run_says_so(b, k)
     assert len(left) == 3 - k
     if left:
         err = b.refused(*left)
-        assert "a stopped batch left" in err
+        for n in left:
+            assert (f"{b.top / n}: this name is kept for a batch's staged copy; remove the file "
+                    "before the next run\n") in err
         rc, _, again = b.run(h, _no_ask)
         assert rc == 1 and left[0] in again
         for n in left:
@@ -848,10 +852,11 @@ def test_a_kill_after_a_rename_leaves_whole_files_and_the_next_run_says_so(b, k)
     written(b)
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT])
 def test_a_signal_during_the_write_waits_for_its_end(b, sig):
+    """The lines it printed reach a pipe before the signal ends it."""
     p = _stopped(b, 1, sig)
-    assert "wrote 4 files" in p.stdout or p.returncode == -sig, p.stderr
+    assert "wrote 4 files" in p.stdout and "\nrecord: " in p.stdout, (p.returncode, p.stderr)
     written(b)
     assert len(list((b.state / "agentik-session" / "gates").iterdir())) == 1
 
@@ -869,6 +874,381 @@ def test_no_backup_or_second_name_is_on_the_disk_during_the_write(b, monkeypatch
     for k in range(4):
         _at(monkeypatch, k, look)
     assert b.run(b.hash(), Tty())[0] == 0 and seen
+
+
+# ---- review 1: each file's state by its path, one name a file, the last look ---------------------
+
+def _line(err, name):
+    return re.search(f"^  {re.escape(name)}: (.*)$", err, re.M).group(1)
+
+
+def _elsewhere(b, folder):
+    """`folder` moved aside, and a link to a folder that holds other text in its place."""
+    away = b.tmp / "away"
+    away.mkdir()
+    for n in ("one.md", "two.md"):
+        (away / n).write_text("NOT SHOWN\n")
+    (b.top / folder).rename(b.tmp / "moved")
+    (b.top / folder).symlink_to(away)
+    return away
+
+
+def test_a_state_is_not_read_in_a_folder_that_was_moved(b, monkeypatch):
+    """The batch stops for another reason, so no other line speaks of `a/`."""
+    def act(*_):
+        _elsewhere(b, "a")
+        (b.top / "b/three.md").write_text("mine\n")
+    _at(monkeypatch, 2, act)
+    err = _stops(b, "stopped at b/three.md: a file has appeared there")
+    assert _line(err, "a/one.md") == _line(err, "a/two.md") == "its folder was replaced"
+    assert _line(err, "b/three.md") == "holds other text"
+    assert _line(err, "c/d/four.md") == "as before"
+    for n in ("a/one.md", "a/two.md"):
+        assert (b.top / n).read_text() == "NOT SHOWN\n"                       # not written through
+        assert (b.tmp / "moved" / Path(n).name).read_text() == OLD[n][0]
+
+
+def test_a_folder_that_was_moved_away_is_said(b, monkeypatch):
+    def act(*_):
+        (b.top / "a").rename(b.tmp / "moved")
+        (b.top / "b/three.md").write_text("mine\n")
+    _at(monkeypatch, 2, act)
+    err = _stops(b)
+    assert _line(err, "a/one.md") == _line(err, "a/two.md") == "its folder is gone"
+
+
+@pytest.mark.parametrize("k", [0, 2])
+def test_top_replaced_by_a_copy_names_no_state_and_each_copy_left(b, monkeypatch, k):
+    old = b.tmp / "oldtop"
+
+    def act(*_):
+        b.top.rename(old)
+        shutil.copytree(old, b.top)
+    _at(monkeypatch, k, act)
+    before = b.tree()
+    err = _stops(b, "the checkout's folder was replaced")
+    for n in NEW:
+        assert _line(err, n) == "the checkout's folder was replaced"
+    left = [n for n in os.listdir(b.top) if n.startswith(gb.STAGED)]
+    assert len(left) == 4 - k
+    for n in left:
+        assert f"{b.top / n}: this name is kept for a batch's staged copy" in err
+    shutil.rmtree(b.top)
+    old.rename(b.top)
+    assert b.tree() == before                                # the checkout itself is as it was
+
+
+def test_a_copy_that_cannot_be_removed_is_named(b, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("root writes in it")
+    _at(monkeypatch, 0, lambda *_: b.top.chmod(0o555))
+    try:
+        err = _stops(b, "Permission denied")
+    finally:
+        b.top.chmod(0o755)
+    left = [n for n in os.listdir(b.top) if n.startswith(gb.STAGED)]
+    assert len(left) == 4
+    for n in left:
+        assert err.count(f"{b.top / n}: this name is kept") == 1
+    assert err.count(": as before\n") == 4
+
+
+def test_a_copy_left_where_top_cannot_be_read_is_named(b, monkeypatch):
+    """`top` is gone from its path, and its folder, wherever it is, still holds the copies."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes in it")
+    old = b.tmp / "oldtop"
+
+    def act(*_):
+        b.top.rename(old)
+        old.chmod(0o555)
+    _at(monkeypatch, 0, act)
+    try:
+        err = _stops(b)
+    finally:
+        old.chmod(0o755)
+    for n in NEW:
+        assert _line(err, n) == "the checkout's folder is gone"
+    left = [n for n in os.listdir(old) if n.startswith(gb.STAGED)]
+    assert len(left) == 4
+    for n in left:
+        assert f"  {n}: this staged copy may be left; remove it before the next run\n" in err
+
+
+def test_a_changed_mode_is_not_called_other_text(b, monkeypatch):
+    _at(monkeypatch, 1, lambda *_: (b.top / "a/two.md").chmod(0o600))
+    err = _stops(b, "it changed")
+    assert _line(err, "a/two.md") == "holds its old text with another mode"
+
+
+@K
+def test_a_second_name_made_beside_the_rename_puts_all_back(b, monkeypatch, k):
+    _at(monkeypatch, k, lambda _n, _fd, staged: os.link(b.top / staged, b.tmp / "second"), "place")
+    before = b.tree()
+    _stops(b, f"stopped at {FILES[k]}: it has a second name (a hard link)")
+    assert b.tree() == before
+    assert (b.tmp / "second").stat().st_nlink == 1           # no gated file is under it
+
+
+@pytest.mark.parametrize("which", [0, 1, 2, 3])
+@pytest.mark.parametrize("how", ["text", "mode", "gone", "second name", "folder"])
+def test_a_file_changed_before_the_batch_ends_stops_it(b, monkeypatch, which, how):
+    """Each file is read once more after the last rename; `which` is changed just before that."""
+    p, real = b.top / FILES[which], gb.Writer._one
+
+    def one(self, e, name):
+        real(self, e, name)
+        if FILES.index(e.file) == 3:
+            if how == "text":
+                p.write_text("NOT SHOWN\n")
+            elif how == "mode":
+                p.chmod(0o777)
+            elif how == "gone":
+                p.unlink()
+            elif how == "second name":
+                os.link(p, b.tmp / "second")
+            else:
+                p.parent.rename(b.tmp / "moved")
+                shutil.copytree(b.tmp / "moved", p.parent)
+    monkeypatch.setattr(gb.Writer, "_one", one)
+    before = b.tree()
+    err = _stops(b, f"stopped at {FILES[0 if (how, which) == ('folder', 1) else which]}: ")
+    if how == "folder":
+        assert _line(err, FILES[which]) == "its folder was replaced"
+        assert _line(err, FILES[0 if which > 1 else 2]) == "as before"
+    else:
+        assert b.tree() == before and err.count(": as before") == 4
+
+
+def test_a_file_already_as_drafted_is_in_the_last_look(b, monkeypatch):
+    b.put("b/three.md", NEW["b/three.md"])
+    _at(monkeypatch, 3, lambda *_: (b.top / "b/three.md").write_text("mine\n"))
+    err = _stops(b, "stopped at b/three.md: it does not hold its draft")
+    assert _line(err, "b/three.md") == "holds other text" and err.count(": as before") == 3
+
+
+# ---- review 1: the put-back, attacked ------------------------------------------------------------
+
+def _back(monkeypatch, at_fail=lambda: None, staged=None, beside=None):
+    """The last rename fails; then the put-back runs, with `staged(name)` after each copy it
+    makes and `beside(name, target)` just before each of its renames."""
+    real_place, real_stage, failed = gb.place, gb.Writer.stage, []
+
+    def place(top_fd, name, fd, target, new):
+        if target == "four.md" and not failed:
+            failed.append(1)
+            at_fail()
+            raise OSError(5, "Input/output error")
+        if failed and beside:
+            beside(name, target)
+        return real_place(top_fd, name, fd, target, new)
+
+    def stage(self, data, mode):
+        name = real_stage(self, data, mode)
+        if failed and staged:
+            staged(name)
+        return name
+    monkeypatch.setattr(gb, "place", place)
+    monkeypatch.setattr(gb.Writer, "stage", stage)
+
+
+def test_a_put_back_copy_that_was_edited_is_not_used(b, monkeypatch):
+    _back(monkeypatch, staged=lambda n: (b.top / n).write_text("NOT SHOWN\n"))
+    err = _stops(b)
+    for n in ("a/one.md", "a/two.md"):
+        assert _line(err, n) == ("holds its approved draft; not put back (its staged copy was "
+                                 "changed)")
+        assert (b.top / n).read_text() == NEW[n]
+    assert _line(err, "b/three.md") == _line(err, "c/d/four.md") == "as before"
+    assert not [n for n in os.listdir(b.top) if n.startswith(gb.STAGED)]
+
+
+def test_a_put_back_copy_edited_beside_its_rename_is_said(b, monkeypatch):
+    _back(monkeypatch, beside=lambda n, _t: (b.top / n).write_text("NOT SHOWN\n"))
+    err = _stops(b)
+    for n in ("a/one.md", "a/two.md"):
+        assert _line(err, n) == ("holds other text; not put back (it does not hold its old text "
+                                 "after the write)")
+
+
+def test_a_second_name_on_a_file_put_back_is_said(b, monkeypatch):
+    def beside(name, target):
+        if target == "one.md":
+            os.link(b.top / name, b.tmp / "second")
+    _back(monkeypatch, beside=beside)
+    err = _stops(b)
+    assert _line(err, "a/one.md") == "as before, but it has a second name (a hard link)"
+    assert _line(err, "a/two.md") == "as before"
+
+
+def test_a_put_back_into_a_folder_replaced_meanwhile_is_said(b, monkeypatch):
+    _back(monkeypatch, at_fail=lambda: _elsewhere(b, "a"))
+    err = _stops(b, "stopped at c/d/four.md: Input/output error")
+    assert _line(err, "a/one.md") == _line(err, "a/two.md") == "its folder was replaced"
+    assert (b.tmp / "away/one.md").read_text() == "NOT SHOWN\n"
+    assert (b.tmp / "moved/one.md").read_text() == OLD["a/one.md"][0]
+
+
+def test_another_file_at_a_new_files_place_is_not_removed(b, monkeypatch):
+    p = b.top / "b/three.md"
+
+    def other():
+        p.unlink()
+        p.write_text("a person's own\n")
+    _back(monkeypatch, at_fail=other)
+    err = _stops(b)
+    assert p.read_text() == "a person's own\n"
+    assert _line(err, "b/three.md") == ("holds other text; not put back (another file took its "
+                                        "place)")
+
+
+def test_top_replaced_by_one_that_holds_the_same_folders_stops_the_write(b, monkeypatch):
+    """Each folder is the one held; `top` alone is another."""
+    old = b.tmp / "oldtop"
+
+    def act(*_):
+        b.top.rename(old)
+        b.top.mkdir()
+        for n in os.listdir(old):
+            if not n.startswith(gb.STAGED):
+                (old / n).rename(b.top / n)
+    _at(monkeypatch, 1, act)
+    before = b.tree()
+    err = _stops(b, "stopped at a/two.md: the checkout's folder was replaced")
+    assert _line(err, "a/one.md") == "the checkout's folder was replaced"
+    assert "\n  c/: this new folder is left (" in err       # in the `top` that is at the path now
+    assert {n: v for n, v in b.tree().items() if n not in ("c", "c/d")} == before
+
+
+@K
+def test_a_folder_replaced_before_the_look_stops_the_write_before_its_rename(b, monkeypatch, k):
+    done, real = [], gb.place
+
+    def place(top_fd, staged, fd, name, new):
+        done.append(name)
+        return real(top_fd, staged, fd, name, new)
+    monkeypatch.setattr(gb, "place", place)
+    _at(monkeypatch, k, lambda *_: shutil.copytree(
+        (b.top / FILES[k]).parent.rename(b.tmp / "moved"), (b.top / FILES[k]).parent))
+    _stops(b, f"stopped at {FILES[k]}: its folder was replaced")
+    assert Path(FILES[k]).name not in done                   # not placed, so not put back
+
+
+def test_a_folder_the_batch_did_not_make_is_not_removed(b, monkeypatch):
+    def other():
+        (b.top / "c").rename(b.tmp / "c-old")
+        (b.top / "c" / "d").mkdir(parents=True)
+    _back(monkeypatch, at_fail=other)
+    err = _stops(b)
+    assert (b.top / "c" / "d").is_dir()
+    assert "\n  c/: another folder is in its place\n" in err
+    assert "\n  c/d/: another folder is in its place\n" in err
+    assert _line(err, "c/d/four.md") == "its folder was replaced"
+
+
+def test_a_made_folder_that_is_gone_is_said(b, monkeypatch):
+    _back(monkeypatch, at_fail=lambda: (b.top / "c").rename(b.tmp / "c-old"))
+    err = _stops(b)
+    assert "\n  c/: gone\n" in err and "\n  c/d/: gone\n" in err
+
+
+def test_a_folder_on_another_volume_is_refused(b, monkeypatch):
+    """No second volume is on a test machine, so the folder's device number is made up."""
+    real, ino = os.fstat, (b.top / "b").stat().st_ino
+
+    def fstat(fd):
+        st = real(fd)
+        if st.st_ino != ino:
+            return st
+        return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1, *st[3:]))
+    monkeypatch.setattr(os, "fstat", fstat)
+    b.refused("b/three.md: it is on another volume than top")
+
+
+# ---- review 1: the branch, the count of lines, names ---------------------------------------------
+
+def test_a_branch_changed_while_the_code_is_asked_writes_nothing(b, monkeypatch):
+    monkeypatch.setattr(gb, "head_of", HEAD_OF)
+    h, before = b.hash(), b.tree()
+    tty = Tty(then=lambda: _git(b.top, "checkout", "-q", "-b", "other"))
+    rc, out, err = b.run(h, tty)
+    assert rc == 1 and out == "" and "branch main" in tty.text
+    assert "nothing written:\n  the branch was main and is now other\n" in err
+    assert b.tree() == before and not b.state.exists()
+
+
+@pytest.mark.parametrize("size", [(100, 40), (80, 30), (44, 30), None])
+def test_the_first_line_counts_the_lines_that_follow(b, size):
+    batch = gb.prepare(str(b.manifest), b.env)
+    text = gb.screen(batch, "main", size) + gatesconfirm.code_line("4 files", "ABC234")
+    rows = [r for line in text.splitlines()
+            for r in gb.wrap(line, size[0] if size else gb.WIDTH)]
+    n = int(re.match(r"== (\d+) lines follow", rows[0]).group(1))
+    first = 2 if rows[1].startswith("~ ") else 1
+    assert n == len(rows) - first
+
+
+def test_the_previews_first_line_counts_its_lines(b):
+    rows = b.run()[1].splitlines()
+    assert rows[0] == f"== {len(rows) - 1} lines follow: set the terminal to keep them all"
+
+
+@pytest.mark.parametrize("wide", [100, 80, 60, 44])
+def test_the_windows_count_takes_the_codes_line_as_its_rows(b, wide):
+    batch = gb.prepare(str(b.manifest), b.env)
+    code = gatesconfirm.code_line(gb.files_word(4), "ABC234") + "ABC234"       # and the answer
+    need = len(gb.table(batch, "main", wide)) + len(gb.wrap(code, wide))
+    assert need > len(gb.table(batch, "main", wide)) + (wide < 94)
+    assert "scroll up" not in gb.screen(batch, "main", (wide, need))
+    last = gb.screen(batch, "main", (wide, need - 1)).replace("\n~ ", "").splitlines()[-1]
+    assert last == (f"== The list is {need} lines and this window shows {need - 1}: scroll up "
+                    "to read it all.")
+
+
+def _table(b, files, notes=()):
+    (b.top / ".claude" / "edit-gates").write_text("**/SPEC.md\n**/DOCS.md\n**/*.x.md\n")
+    b.write(files, notes)
+    batch = gb.prepare(str(b.manifest), b.env)
+    return gb.table(gb.Batch("/work/shop", "/work/shop", batch.entries), "main", 100)
+
+
+def test_a_folders_name_cannot_pass_for_the_end_of_the_line_above(b):
+    """Review 1's two batches, whose tables were the same."""
+    note = "\U000e0001" * 9 + "abcde"
+    one = _table(b, {"a/DOCS.md": "x\n", "a/SPEC.md": "y\n"}, [("a/DOCS.md", note + "docs/")])
+    two = _table(b, {"a/DOCS.md": "x\n", "~ docs/SPEC.md": "y\n"}, [("a/DOCS.md", note)])
+    assert one != two and "~ docs/" in one and "~ docs/" not in two
+    assert "in ~ docs/ (new folder)" in two
+
+
+def test_no_folders_name_starts_a_row(b):
+    code = gatesconfirm.code_line("1 file", "ABCDEF")
+    names = ["== The size of this window is not known: scroll up", "~ goes on", code, "top folder",
+             " 9 zz.md  already as drafted", "== The files, in x"]
+    rows = _table(b, dict({f"{n}/SPEC.md": "x\n" for n in names}, **{"SPEC.md": "y\n"}))
+    heads = [r for r in rows[2:] if not re.match(r"[ 1-7]\d? ", r) and not r.startswith("~ ")]
+    assert len(heads) == 7 and heads.count("top folder") == 1
+    assert sum(r.startswith("in ") for r in heads) == 6
+    for n in names[:2] + names[3:4]:
+        assert f"in {n}/ (new folder)" in rows
+
+
+def test_a_run_of_spaces_in_a_name_is_in_hex(b):
+    """So a name cannot hold what looks like its own columns or a note."""
+    name = "a.x.md  new  +1  | fine.x.md"
+    rows = _table(b, {f"b  c/{name}": "x\n"})
+    assert "in b\\x20\\x20c/ (new folder)" in rows
+    assert " 1 a.x.md\\x20\\x20new\\x20\\x20+1\\x20\\x20| fine.x.md  new  +1" in rows
+    assert decoded(gb.shown_name("a  b   c ")) == "a  b   c " and "  " not in gb.shown_name("a   b")
+    assert gb.shown_name("a b") == "a b" and gb.shown("a  b") == "a  b"
+    assert "b\\x20\\x20c/a.x.md" in b.run()[1]                 # the heading of its change too
+
+
+def test_a_doubled_backslash_is_not_counted_as_escaped(b):
+    b.write({"a/one.md": "one\nsame\n\\x41 \\u0041 \\\\x41\n"})
+    batch = gb.prepare(str(b.manifest), b.env)
+    assert batch.entries[0].escaped == 0
+    assert "escaped" not in "\n".join(gb.table(batch, "main", 100))
 
 
 # ---- G7: the record ------------------------------------------------------------------------------
