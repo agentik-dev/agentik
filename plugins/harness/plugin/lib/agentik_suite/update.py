@@ -754,7 +754,7 @@ class Update:
         no record of its origin; `released` and `free` hold what its record calls a release."""
         tops = {}
 
-        def add(path, record, exact=False, checkout=False, folder=None, market=False):
+        def add(path, record, exact=False, checkout=False, folders=(), market=False):
             top, why = self.here(path, exact, checkout)
             if why:
                 if record:
@@ -763,7 +763,7 @@ class Update:
             key = checkouts.repo_key(top) or top
             tops.setdefault(key, top)
             if market:
-                self.tied.setdefault(key, []).extend([folder] if folder else [])
+                self.tied.setdefault(key, []).extend(folders)
 
         if self.has_claude:
             self.marketplaces(add)
@@ -847,7 +847,9 @@ class Update:
             for path in paths:
                 add(path, page, exact=True, market=True)
             whole = any(not isinstance(src, dict) for src in listed.values())  # served from the folder itself
-            add(folder, record if whole or not paths else None, market=True, folder=folder if whole else None)
+            taken = [page] + [os.path.realpath(os.path.join(folder, src))  # R49: what an install takes, no more
+                              for src in listed.values() if isinstance(src, str) and src]
+            add(folder, record if whole or not paths else None, market=True, folders=taken if whole else ())
             for i in mine:
                 src = listed.get(i.partition("@")[0], False)
                 path, release = origin(src)
@@ -1001,12 +1003,15 @@ class Update:
         return p.stdout.decode("utf-8", "surrogateescape") if p and p.returncode == 0 else None
 
     def _content(self, folder):
-        """{path below `folder`: (mode, git's blob id)} of each file an install takes from it, read
-        from its bytes and mode on disk (`__pycache__`, `*.pyc` and `.DS_Store` aside, as agentik_install leaves them); None where one cannot be
-        read. Marks in the index, ignored and untracked files count as any other (R41)."""
+        """{path below `folder`: (mode, git's blob id)} of each file an install takes from it (or of
+        `folder`, where it is one file), read from its bytes and mode on disk (`__pycache__`, `*.pyc`
+        and `.DS_Store` aside, as agentik_install leaves them). Marks in the index, ignored and
+        untracked files count as any other (R41). A file whose bytes cannot be read (a FIFO, a
+        socket, a device, one that cannot be opened) has its kind and mode and no blob (R49)."""
         found = {}
         try:
-            for at, dirs, files in os.walk(folder):
+            one = os.path.lexists(folder) and not os.path.isdir(folder)
+            for at, dirs, files in [("", [], [folder])] if one else os.walk(folder):
                 links = [d for d in dirs if os.path.islink(os.path.join(at, d))]
                 dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git") and d not in links)
                 for name in files + links:
@@ -1016,13 +1021,18 @@ class Update:
                     st = os.lstat(path)
                     if stat.S_ISLNK(st.st_mode):
                         mode, data = "120000", os.fsencode(os.readlink(path))
-                    elif stat.S_ISREG(st.st_mode):
-                        mode = "100755" if st.st_mode & 0o111 else "100644"
-                        with open(path, "rb") as fh:
-                            data = fh.read()
                     else:
-                        return None
-                    blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+                        mode, data = "100755" if st.st_mode & 0o111 else "100644", None
+                        try:
+                            if stat.S_ISREG(st.st_mode):
+                                with open(path, "rb") as fh:
+                                    data = fh.read()
+                        except OSError:
+                            pass
+                    if data is None:
+                        mode, blob = "%06o" % st.st_mode, None
+                    else:
+                        blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
                     found[os.path.relpath(path, folder).replace(os.sep, "/")] = (mode, blob)
         except (OSError, ValueError):
             return None
