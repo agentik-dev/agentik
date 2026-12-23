@@ -631,7 +631,8 @@ class Writer:
         self.batch, self.mark = batch, secrets.token_hex(4)
         self.top = None
         self.staged, self.folders, self.made, self.placed = {}, {}, [], []
-        self.number, self.at, self.faults = itertools.count(1), None, {}
+        self.number, self.at = itertools.count(1), None
+        self.faults, self.lost = {}, {}
 
     def run(self) -> str | None:
         try:
@@ -716,15 +717,16 @@ class Writer:
 
     def _holds(self, e: Entry, want, what: str, one_name: bool = True) -> None:
         """Refused unless the file, read by its path, is `want`, `(bytes, mode)` or None for no
-        file, under one name."""
+        file, under one name. No reason speaks of a write where the file was already as drafted."""
         fd = self.again(e)
         try:
             got, names = look(fd, e.name)
         finally:
             os.close(fd)
         if got != want:
-            raise Refused(f"it does not hold {what} after the write" if want else
-                          "a file has appeared there")
+            raise Refused("a file has appeared there" if want is None else
+                          "it has another mode" if got and got[0] == want[0] else
+                          f"it does not hold {what}" + ("" if e.done else " after the write"))
         if one_name and names != 1:
             raise Refused(SECOND)
 
@@ -756,13 +758,18 @@ class Writer:
                 if e.was is not None:
                     name = self.stage(*e.was)
                     self._check_staged(name, *e.was)
+                    lost = self._other(fd, e)
                     place(self.top, name, fd, e.name, False)
                     del self.staged[name]
                 else:
                     st = os.stat(e.name, dir_fd=fd, follow_symlinks=False)
                     if (st.st_dev, st.st_ino) != ident:
                         raise Refused("another file took its place")
+                    lost = self._other(fd, e)
                     os.unlink(e.name, dir_fd=fd)
+                if lost:
+                    self.lost[e] = lost + (" and was replaced by the old text" if e.was else
+                                           " and was removed")
                 self._holds(e, e.was, "its old text")
             except (OSError, Refused) as err:
                 self.faults[e] = getattr(err, "strerror", None) or str(err)
@@ -780,6 +787,24 @@ class Writer:
                     os.close(up)
             except OSError as err:
                 self.faults[key] = err.strerror or str(err)
+
+    def _other(self, fd: int, e: Entry) -> str | None:
+        """What a put-back is about to replace, where that is neither the draft nor the old text."""
+        try:
+            got = read_at(fd, e.name)
+            if got is None or got[0] in (e.new, (e.was or (None,))[0]):
+                return None
+            what = "other text was there"
+        except OSError as err:
+            what = "other text was there" if err.errno == errno.EFBIG else \
+                "what was there could not be read"
+        try:
+            os.close(self.again(e))
+        except Refused:                                # the path is another folder's now
+            what = "in the folder that was moved, " + what
+        except OSError:
+            pass
+        return what
 
     @staticmethod
     def _made_at(up: int, parts, ident) -> bool:
@@ -814,18 +839,19 @@ class Writer:
             if fault and fault != state and not state.startswith("as before"):
                 state += f"; not put back ({fault})"
             lines.append(f"{shown_name(e.file)}: {state}")
+            if e in self.lost:
+                lines.append(f"{shown_name(e.file)}: {self.lost[e]}")
         try:
             top = os.open(self.batch.real, DIR)
         except OSError:
-            top, left = None, []
+            left = []
         else:
-            left = left_over(top)
-        try:
-            lines += [f"{shown_name('/'.join(key))}/: {self._folder_left(top, key, ident)}"
-                      for key, ident in reversed(self.made) if key in self.faults]
-        finally:
-            if top is not None:
+            try:
+                left = left_over(top)
+            finally:
                 os.close(top)
+        lines += [f"{shown_name('/'.join(key))}/: {self._folder_left(key, ident)}"
+                  for key, ident in reversed(self.made) if key in self.faults]
         lines += [kept_name(f"{self.batch.top}/{n}") for n in left]
         lines += [f"{n}: this staged copy may be left; remove it before the next run"
                   for n in self.staged if n not in left]
@@ -846,7 +872,8 @@ class Writer:
         elif got is None:
             state = "gone"
         elif got[0] == e.new:
-            state = "holds its approved draft"
+            state = "holds its approved draft" + (
+                "" if got[1] == e.mode else " with another mode")
         elif e.was and got[0] == e.was[0]:
             state = "holds its old text with another mode"
         else:
@@ -854,16 +881,25 @@ class Writer:
         wrote = any(e is p for p, _ in self.placed)
         return state + (f", but {SECOND}" if wrote and names != 1 else "")
 
-    def _folder_left(self, top, key: tuple, ident) -> str:
-        """What is at the path of a folder the batch made and did not take back."""
+    def _folder_left(self, key: tuple, ident) -> str:
+        """What is at the path of a folder the batch made and did not take back. It is said to be
+        left only where the batch's own folder is seen there."""
+        what = "the checkout's folder"
         try:
-            if top is not None and not self._made_at(top, key, ident):
+            top = os.open(self.batch.real, DIR)
+            try:
+                what = "it"
+                if self._made_at(top, key, ident):
+                    return f"this new folder is left ({self.faults[key]})"
                 return "another folder is in its place"
-        except FileNotFoundError:
-            return "gone"
-        except OSError:
-            pass
-        return f"this new folder is left ({self.faults[key]})"
+            finally:
+                os.close(top)
+        except OSError as err:
+            if err.errno == errno.ENOENT:
+                return "gone" if what == "it" else f"{what} is gone"
+            if err.errno in (errno.ENOTDIR, errno.ELOOP):
+                return f"{what} was replaced"
+            return f"not known ({err.strerror or err})"
 
 
 # ---- the record -----------------------------------------------------------------------------
