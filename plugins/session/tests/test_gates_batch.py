@@ -1318,14 +1318,17 @@ def _no_git(b, monkeypatch, how):
         monkeypatch.setattr(gatesconfirm, "_git_bin", lambda: None)
     elif how == "late":
         monkeypatch.setattr(gb.subprocess, "run", late)
-    else:                                                # HEAD is a commit for the first call alone
+    else:                                                # one of the two calls fails alone
         real = subprocess.run
+        verb, code = {"no commit": ("rev-parse", 1), "branch fails": ("symbolic-ref", 128),
+                      "commit fails": ("rev-parse", 128)}[how]
         monkeypatch.setattr(gb.subprocess, "run", lambda cmd, **k: real(
-            cmd if "symbolic-ref" in cmd else ["/usr/bin/false"], **k))
+            ["/bin/sh", "-c", f"exit {code}"] if verb in cmd else cmd, **k))
 
 
 @pytest.mark.parametrize("when", ["preview", "display", "answer"])
-@pytest.mark.parametrize("how", ["config", "ref", "no git", "late", "no commit"])
+@pytest.mark.parametrize("how", ["config", "ref", "no git", "late", "no commit", "branch fails",
+                                 "commit fails"])
 def test_where_git_does_not_answer_nothing_is_written(b, monkeypatch, how, when):
     if how == "no commit":
         _git(b.top, "checkout", "-q", "--detach")
