@@ -521,7 +521,7 @@ def test_fl1_the_mark_names_the_floors_wait_while_it_holds(until, sid, cli_env, 
         {"session": sid, "settle": 60, "hold_max": 0, "floor_until": until}))
     at = _hm(MARKED + 120) if (until, sid) == (MARKED + 60.5, SID) else None
     assert _mark() == (LAUNCHER if not at else f"{LAUNCHER[:50]} at about {at}, when it is old "
-                       "enough (respawn.floor): do not exit before then")
+                       "enough (respawn.floor), and then too if it exits sooner")
     _ledger(_spawn(SID, "a1", "build nw6", MARKED - 60))
     _open("a1", "toolu_01", MARKED - 50)
     assert _mark() == AT174_MARK + (f"; and not before about {at} (respawn.floor): do not exit "

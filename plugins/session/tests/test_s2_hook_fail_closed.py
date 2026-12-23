@@ -22,7 +22,8 @@ LIB = ROOT / "plugin" / "lib"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
-from claude_session import hooks, instructionguard, lineguard, resolver, store  # noqa: E402
+from claude_session import (gatelists, hooks, instructionguard, lineguard, resolver,  # noqa: E402
+                            store)
 
 SHIM = ROOT / "plugin" / "hooks" / "run"
 FOUR = ("Bash", "Edit", "Write", "MultiEdit")
@@ -279,18 +280,19 @@ class B1InnerFaultDeniesTest(unittest.TestCase):
     def test_b1_instructionguard_inner_fault_denies(self):
         """p3: `_places_git` raising inside `check`'s own try (`gated` forced), and `_target`
         and `_bash_gated` raising, on each of the four tools; g2b's `open` row is kept."""
-        with mock.patch.object(instructionguard, "gated", lambda *a, **k: True):
+        with mock.patch.object(gatelists, "gated", lambda *a, **k: True):    # where file_check reads it
             got, reason = decision(self.box.run("Write"))
             self.assertEqual(got, "deny")                   # the control: a gated target
             self.assertIn("is gated", reason)
-            with mock.patch.object(instructionguard, "_places_git", shadow):
+            with mock.patch.object(gatelists, "_places_git", shadow):
                 self.assertNamed(self.box.run("Write"), "Write", "instructionguard.check",
                                  "NameError")
         self.assertEqual([(r["decision"], r["why"]) for r in self.log()][-1],
                          ("open", "NameError"))
-        for tool, attr in (("Edit", "_target"), ("Write", "_target"),
-                           ("MultiEdit", "_target"), ("Bash", "_bash_gated")):
-            with self.subTest(tool=tool), mock.patch.object(instructionguard, attr, shadow):
+        for tool, mod, attr in (("Edit", gatelists, "_target"), ("Write", gatelists, "_target"),
+                                ("MultiEdit", gatelists, "_target"),
+                                ("Bash", instructionguard, "_bash_gated")):
+            with self.subTest(tool=tool), mock.patch.object(mod, attr, shadow):
                 n = len(self.log())
                 self.assertNamed(self.box.run(tool), tool, "instructionguard.check",
                                  "NameError")
@@ -301,7 +303,7 @@ class B1InnerFaultDeniesTest(unittest.TestCase):
         p = self.box.payload("Read")
         p["tool_name"], p["tool_input"] = "NotebookEdit", {
             "notebook_path": os.path.join(self.box.cwd, "n.ipynb"), "new_source": "x"}
-        with mock.patch.object(instructionguard, "_target", shadow):
+        with mock.patch.object(gatelists, "_target", shadow):
             self.assertEqual(hooks.pre_tool_use(p, self.box.env), {})
             self.assertEqual(self.log()[-1]["decision"], "open")
         self.refuse()

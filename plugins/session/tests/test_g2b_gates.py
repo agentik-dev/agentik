@@ -16,14 +16,15 @@ from pathlib import Path
 
 import pytest
 
-from claude_session import cli, doctor, hooks, instructionguard, instructions, resolver, shellreader
+from claude_session import (cli, doctor, gatelists, hooks, instructionguard, instructions,
+                            resolver, shellreader)
 from test_doctor import machine  # noqa: F401  (the fixture)
 
 ROOT = Path(__file__).resolve().parents[1]
 # g7: the gate's code is the guard and the reader it imports; each source scan reads both
 # g8: and the stray-write refusals (no `ask`, no knob, no process)
 GUARD_SRC = [ROOT / "plugin" / "lib" / "claude_session" / f
-             for f in ("instructionguard.py", "shellreader.py", "lineguard.py")]
+             for f in ("instructionguard.py", "gatelists.py", "shellreader.py", "lineguard.py")]
 SKILL = "decision" "s:instruct"            # spelled in two pieces for the hygiene scan
 SID = "g2b-sess-0001"
 TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -332,6 +333,7 @@ def test_5_an_exception_opens_with_one_line_and_past_the_gate_denies(box, monkey
     def boom(*a, **k):
         raise RuntimeError("inside the gate")
     monkeypatch.setattr(instructionguard, "gated", boom)
+    monkeypatch.setattr(gatelists, "gated", boom)     # a file tool's call reads it there (s2)
     pay = (_payload("Edit", box.repo / "CLAUDE.md") if tool == "Edit"
            else _bash("echo x >> CLAUDE.md", box.repo))
     d, reason = _decision(hooks.pre_tool_use(pay, box.env))

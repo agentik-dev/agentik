@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_session import hooks, instructionguard, resolver
+from claude_session import gatelists, hooks, instructionguard, resolver
 from test_g2b_gates import REASON, SID, _bash, _cli, _decision, _hash, _log, _payload
 
 FOLDER_LIST = ("# the edit gates for every repo under this folder\nCLAUDE.md\n*/CLAUDE.md\n"
@@ -394,6 +394,7 @@ def test_9_an_exception_in_the_folder_walk_denies_named(fb, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("inside the walk")
     monkeypatch.setattr(instructionguard, "folder_lists", boom)
+    monkeypatch.setattr(gatelists, "folder_lists", boom)       # the walk `gated` takes (s2)
     h = hooks.pre_tool_use(_payload("Edit", fb.member / "CLAUDE.md"), fb.env)["hookSpecificOutput"]
     assert h["permissionDecision"] == "deny"
     assert h["permissionDecisionReason"].startswith(
