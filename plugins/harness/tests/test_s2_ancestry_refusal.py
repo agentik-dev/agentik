@@ -1339,9 +1339,9 @@ class UpdateAncestry(SuitePlaneBase):
                 plugin = os.path.join(above, "plugin")
                 shutil.copytree(os.path.dirname(os.path.dirname(self.launcher)), plugin)
                 subprocess.run(["git", "init", "-q", "-b", "main", above], env=self.git_env, check=True)
-                reads = os.path.join(self.tmp, "reads-%d" % k)
+                reads = os.path.join(self.tmp, "reads-%d" % k)  # HEAD's third reading is step 4's
                 self.make_stub("git", "#!/bin/sh\ncase \" $* \" in *\" rev-parse --verify --quiet HEAD \"*)\n"
-                                      "  echo >> '%s'\n  if [ $(wc -l < '%s') -eq 2 ]; then\n  %s\n  fi;;\nesac\n"
+                                      "  echo >> '%s'\n  if [ $(wc -l < '%s') -eq 3 ]; then\n  %s\n  fi;;\nesac\n"
                                       "exec /usr/bin/git \"$@\"\n" % (reads, reads, (act or ":").replace("@P@", plugin)))
                 rc, out, err = self.run_exec(os.path.join(plugin, "bin", "agentik-harness"),
                                              "update", "--host", "agy", "--yes")
@@ -1349,6 +1349,7 @@ class UpdateAncestry(SuitePlaneBase):
                 if act:
                     self.assertIn("ancestry: refused: not-as-judged: " + above, err)
                 else:
+                    self.assertEqual(Path(reads).read_text().count("\n"), 3)
                     os.unlink(os.path.join(self.bindir, "agentik-harness"))
 
     # ---- review 4: a receipt is read whole, its comments aside, and names the observer once (R52)

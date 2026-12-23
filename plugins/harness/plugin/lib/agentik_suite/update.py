@@ -1079,7 +1079,7 @@ class Update:
             return None
         top, head, then = self.bound[key]
         now = self._head(top)
-        if now is None or now != head:
+        if now != head:  # R51: a repository with no commit, then and now, has no HEAD that moved
             return "ancestry: refused: moved: %s: its HEAD is %s, and %s was judged" % (
                 top, (now or "unreadable")[:12], (head or "nothing")[:12])
         if folder is not None:  # as at the verdict, or else the commit judged itself (R41)
