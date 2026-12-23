@@ -9,7 +9,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
