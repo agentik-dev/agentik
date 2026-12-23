@@ -174,12 +174,16 @@ _STATUSLINE_SCRIPT = "/hooks/band-statusline.sh"
 
 
 _SHELL_PUNCTUATION = frozenset("();<>|&")
+_SHELL_SUBSTITUTIONS = ("$(", "`", "<(", ">(")  # each runs a program inside a word (R14)
 
 
 def _has_list_operator(cmd_str):
-    """Whether shlex, splitting shell punctuation out, reads a list or pipe operator (`&&`, `||`,
-    `|`, `;`, `&`) in `cmd_str` (row qa2-harness-sanitization R11). A redirection's `>&`, `<&`
-    or `&>` is no list; an operator inside quotes is a word. Raises ValueError as shlex does."""
+    """Whether `cmd_str` holds a newline (R14) or shlex, splitting shell punctuation out, reads a
+    list or pipe operator (`&&`, `||`, `|`, `;`, `&`) in it (row qa2-harness-sanitization R11). A
+    redirection's `>&`, `<&` or `&>` is no list. A quoted or escaped word that is an operator
+    alone (`'&&'`) reads as the operator, so the line is kept. Raises ValueError as shlex does."""
+    if "\n" in cmd_str:
+        return True
     lex = shlex.shlex(cmd_str, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     lex.commenters = ""
@@ -197,9 +201,11 @@ def _is_agentik_statusline(cmd_str):
     qa2-harness-sanitization R7, SPEC 5.4): `agentik-harness` or one of the session component's
     two earlier launcher names (_STATUSLINE_LAUNCHERS) then `statusline`;
     `agentik harness statusline`; a python then
-    `-m claude_session.statusline`; `bash` or `sh` then one word naming CLAUDE_PLUGIN_ROOT and
+    `-m claude_session.statusline`; each of these with at most `--host <h>` after it (R14);
+    `bash` or `sh` then one word naming CLAUDE_PLUGIN_ROOT and
     ending in `/hooks/band-statusline.sh`. Any other command is the user's own, and so is a
-    shell list or pipeline whatever its first words (R11)."""
+    shell list or pipeline whatever its first words (R11), and one with a word that substitutes
+    a program's output (_SHELL_SUBSTITUTIONS, R14)."""
     if not isinstance(cmd_str, str):
         return False
     try:
@@ -208,15 +214,16 @@ def _is_agentik_statusline(cmd_str):
             return False
     except ValueError:
         return False
-    if not words:
+    if not words or any(sub in word for word in words for sub in _SHELL_SUBSTITUTIONS):
         return False
     base, rest = os.path.basename(words[0]), words[1:]
+    form = rest[:-2] if len(rest) > 2 and rest[-2] == "--host" else rest
     if base in _STATUSLINE_LAUNCHERS:
-        return rest[:1] == ["statusline"]
+        return form == ["statusline"]
     if base == "agentik":
-        return rest[:2] == ["harness", "statusline"]
+        return form == ["harness", "statusline"]
     if base.startswith("python"):
-        return rest[:2] == ["-m", "claude_session.statusline"]
+        return form == ["-m", "claude_session.statusline"]
     if base in ("bash", "sh"):
         return (len(rest) == 1 and "CLAUDE_PLUGIN_ROOT" in rest[0]
                 and rest[0].endswith(_STATUSLINE_SCRIPT))

@@ -562,7 +562,8 @@ class SyncStatusLineTest(unittest.TestCase):
             self.assertEqual((got, line), ("preserved_custom", {"type": "command", "command": cmd}), cmd)
             got, line = self.sync({"type": "command", "command": cmd}, force=True)
             self.assertEqual((got, line["command"]), ("wrote", self.want), cmd)
-        # an operator inside quotes is a word, and a redirection is no list
+        # an operator character inside a longer quoted word is no list; a quoted word that is an
+        # operator alone reads as the operator, and the line is kept
         for cmd in ("agentik-harness statusline --host 'a;b'",):
             got, line = self.sync({"type": "command", "command": cmd})
             self.assertEqual((got, line["command"]), ("wrote", self.want), cmd)
