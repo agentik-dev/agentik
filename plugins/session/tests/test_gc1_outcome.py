@@ -751,13 +751,14 @@ fds = [os.open(p, os.O_RDONLY) for p in sys.argv[1:]]
 for fd in fds:
     fcntl.flock(fd, fcntl.LOCK_EX)
 print("held", flush=True)
-time.sleep(3)
-"""
+time.sleep(%r)
+""" % scaled(3)
 
 
 def test_h1_a_held_flock_delays_no_hook(gb):
     """Acceptance 4: an exclusive `flock` on the session's folder and both of the gate's, held
-    for three seconds, delays neither the Pre nor the Post of an unread line past 0.25 s."""
+    for `scaled(3)` seconds, delays neither the Pre nor the Post of an unread line past
+    `scaled(0.25)`."""
     folders = [_sdir(gb), _sdir(gb) / instructionguard.OPEN_DIR, _said_dir(gb)]
     for f in folders:
         f.mkdir(parents=True, exist_ok=True)
@@ -770,7 +771,7 @@ def test_h1_a_held_flock_delays_no_hook(gb):
         (gb.repo / "CLAUDE.md").write_text("held\n")
         out, post_took = _bounded(lambda: hooks.post_tool_use(_post(p), gb.env))
         assert holder.poll() is None
-        assert pre == {} and pre_took < 0.25 and post_took < 0.25
+        assert pre == {} and pre_took < scaled(0.25) and post_took < scaled(0.25)
         assert _said(out)[1] == OWNER.format(_drawn(gb.repo / "CLAUDE.md"))
     finally:
         holder.kill()

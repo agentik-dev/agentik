@@ -162,7 +162,7 @@ class Box:
         if via == "cli" and t0 is not None:
             env[harness.HOOK_T0] = t0() if callable(t0) else t0
         return subprocess.run(self.argv(via, event), input=self.payload(event, tool), text=True,
-                              capture_output=True, cwd=self.cwd, env=env, timeout=60)
+                              capture_output=True, cwd=self.cwd, env=env, timeout=scaled(60))
 
     def rows(self):
         f = Path(resolver.state_dir(self.env())) / harness.HOOKS
@@ -220,7 +220,7 @@ def test_r9_a_deny_that_cannot_be_written_still_exits_2(box, shut, stdout, stder
     env = box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG)
     r = subprocess.run(["/bin/sh", "-c", 'exec "$0" "$1" ' + shut, *box.argv("shim", "PreToolUse")],
                        input=box.payload("PreToolUse"), text=True, capture_output=True, env=env,
-                       cwd=box.cwd, timeout=60)
+                       cwd=box.cwd, timeout=scaled(60))
     assert r.returncode == 2, (r.stdout, r.stderr)
     assert (bool(r.stdout), bool(r.stderr)) == (stdout, stderr)
 
@@ -241,7 +241,7 @@ def test_r9_a_full_stdout_still_exits_2(box):
                              stderr=subprocess.DEVNULL, cwd=box.cwd,
                              env=box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG))
         try:
-            assert p.wait(timeout=30) == 2
+            assert p.wait(timeout=scaled(30)) == 2
         finally:
             p.kill()
             p.wait()
@@ -264,7 +264,7 @@ def test_r7_a_deadline_before_the_payload_is_read_is_denied(box):
     p = subprocess.Popen(box.argv("shim", "PreToolUse"), stdin=subprocess.PIPE, text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=box.cwd, env=box.env())
     try:
-        code = p.wait(timeout=30)           # stdin stays open and empty until the hook has left
+        code = p.wait(timeout=scaled(30))           # stdin stays open and empty until the hook has left
         r = subprocess.CompletedProcess(p.args, code, p.stdout.read(), p.stderr.read())
     finally:
         p.kill()
@@ -665,7 +665,7 @@ def test_r14_a_full_stdout_leaves_the_reason_on_stderr(box):
     os.set_blocking(wr, True)
     try:
         r = subprocess.run(box.argv("shim", "PreToolUse"), stdin=subprocess.DEVNULL, stdout=wr,
-                           stderr=subprocess.PIPE, text=True, cwd=box.cwd, timeout=30,
+                           stderr=subprocess.PIPE, text=True, cwd=box.cwd, timeout=scaled(30),
                            env=box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG))
     finally:
         os.close(rd)

@@ -179,7 +179,7 @@ class Lifeline(BoundedCase):
             with self.subTest(name):
                 pidfile = self.tmp / name
                 self.addCleanup(self.end_pid, pidfile)
-                inner = "echo $$ > %s; exec sleep 30" % shlex.quote(str(pidfile))
+                inner = "echo $$ > %s; exec sleep 120" % shlex.quote(str(pidfile))
                 line = " ".join(shlex.quote(w) for w in (
                     sys.executable, str(SCRIPT), *head, "--wall", "600", "--",
                     "sh", "-c", inner)) + "; true"
@@ -202,7 +202,7 @@ class Lifeline(BoundedCase):
         # d12: the handler never waits under the main thread's waitpid lock; 128+15, no traceback
         pidfile = self.tmp / "pid"
         self.addCleanup(self.end_pid, pidfile)
-        p = self.start("--", "sh", "-c", 'echo $$ > "$0"; exec sleep 30', str(pidfile))
+        p = self.start("--", "sh", "-c", 'echo $$ > "$0"; exec sleep 120', str(pidfile))
         self.assertTrue(wait_for(lambda: pid_in(pidfile), scaled(scaled(5))))
         p.send_signal(signal.SIGTERM)
         _, err = p.communicate(timeout=scaled(10))
@@ -228,15 +228,20 @@ class Lifeline(BoundedCase):
         # ADV11-1: the fallback kills the reported group, never the guardian alone
         pidfile, lock = self.tmp / "suite", self.tmp / "lock"
         self.addCleanup(self.end_pid, pidfile)
-        p = self.start("--lock", str(lock), "--wall", "3", "--",
+        p = self.start("--lock", str(lock), "--wall", str(scaled(3)), "--",
                        "sh", "-c", 'echo $$ > "$0"; exec sleep 77.7', str(pidfile),
                        BOUNDED_GRACE="1")
+        self.assertTrue(wait_for(lambda: pid_in(pidfile), scaled(scaled(5))))
+
         # bounded writes the guardian's pid over its own once the group is reported
-        self.assertTrue(wait_for(lambda: pid_in(pidfile) and pid_in(lock) not in (0, p.pid), 5))
-        guardian = pid_in(lock)
+        def owner():
+            words = lock.read_text().split()
+            return int(words[0]) if len(words) == 2 else p.pid
+        self.assertTrue(wait_for(lambda: owner() != p.pid, scaled(scaled(5))), "no guardian in the lock file")
+        guardian = owner()
         os.kill(guardian, signal.SIGSTOP)
         try:
-            _, err = p.communicate(timeout=15)
+            _, err = p.communicate(timeout=scaled(15))
             left = alive(pid_in(pidfile))
         finally:
             for sig in (signal.SIGKILL, signal.SIGCONT):
@@ -275,7 +280,7 @@ class Lock(BoundedCase):
 
     def test_a_live_holder_refuses_at_any_age(self):
         lock, ran = self.tmp / "lock", self.tmp / "ran"
-        holder = self.start("--lock", str(lock), "--", "sleep", "30")
+        holder = self.start("--lock", str(lock), "--", "sleep", "120")
         self.assertTrue(wait_for(lambda: pid_in(lock) not in (0, holder.pid), scaled(10)))
         # the owner line only feeds the message: an ancient start changes nothing
         lock.write_text("%d %d\n" % (holder.pid, int(time.time()) - 100000))

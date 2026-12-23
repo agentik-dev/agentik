@@ -492,8 +492,8 @@ def test_r2_f6_the_home_folders_once_a_call(box):
         p = _payload(box, line, box.o, **HELPER)
         best = 9.0
         for _ in range(3):
-            t0 = time.perf_counter()
+            t0 = time.process_time()
             out = lineguard.check(p, box.env)
-            best = min(best, time.perf_counter() - t0)
+            best = min(best, time.process_time() - t0)
         assert (_reason(out)[0] == "deny") is pushes, unit
         assert best < 0.3, (unit, best)

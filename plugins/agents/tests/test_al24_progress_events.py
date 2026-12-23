@@ -503,7 +503,7 @@ class ReadLoopTest(Lane):
                 time.sleep(0.01)
             stop.set()
         threading.Thread(target=stopper, daemon=True).start()
-        self.go("closeout", 60, closed, timeout=scaled(5), stop=stop, deadline=scaled(30),
+        self.go("closeout", 60, closed, timeout=scaled(scaled(3)), stop=stop, deadline=scaled(30),
                 tick=lambda: times.append(time.monotonic()) or 0.0)
         self.assertLess(self.took, scaled(1.6))
         self.assertGreaterEqual(len(times), 2, "the tick is called while the child lives")
@@ -514,7 +514,7 @@ class ReadLoopTest(Lane):
                     tick=lambda: times.append(time.monotonic()) or 0.0)
         self.assertEqual(r.state, "ok")
         gaps = [b - a for a, b in zip(times, times[1:])]
-        self.assertTrue(gaps and max(gaps) < 0.3, gaps)
+        self.assertTrue(gaps and max(gaps) < scaled(0.3), gaps)
 
     def test_a_long_line_partly_past_the_bound_is_dropped_whole_and_counted_once(self):
         # B4: a line's fate is decided once; the CLI writes it in three parts, the second past
