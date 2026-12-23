@@ -478,6 +478,11 @@ def test_every_code_point_comes_back():
         assert not re.search("[\x00-\x1f\x7f-\x9f]", s)
 
 
+@pytest.mark.parametrize("n", [0x34F, 0x115F, 0x180B, 0x2800, 0x3164, 0xFE0F, 0xFFA0, 0xE0100])
+def test_a_letter_or_symbol_that_shows_as_nothing_is_written_in_hex(n):
+    assert gb.shown(chr(n) + "x") in ("\\u%04xx" % n, "\\U%08xx" % n)
+
+
 def test_random_lines_come_back():
     rng = random.Random(233)
     chars = "\\\\\\xuU0129af \t\r\x1b\u202e\u200b\u00a0\u3164\ue000\U000e0001é漢"
@@ -723,6 +728,23 @@ def test_a_folder_replaced_by_a_link_puts_all_back(b, monkeypatch, k, where):
         assert {n: v for n, v in after.items() if n not in ("c", "c/d")} == before
     else:
         assert after == before
+
+
+@pytest.mark.parametrize("k", [0, 2])
+def test_a_folder_replaced_by_one_that_holds_the_draft_puts_all_back(b, monkeypatch, k):
+    folder, name = b.top / Path(FILES[k]).parent, Path(FILES[k]).name
+    moved = b.tmp / "moved"
+
+    def swap(*_):
+        folder.rename(moved)
+        b.put(FILES[k], NEW[FILES[k]], OLD.get(FILES[k], ("", 0o644))[1])
+    _at(monkeypatch, k, swap, "place")
+    before = b.tree()
+    _stops(b, "its folder was replaced")
+    (folder / name).unlink()
+    folder.rmdir()
+    moved.rename(folder)
+    assert b.tree() == before
 
 
 @pytest.mark.parametrize("k", [2, 3])
