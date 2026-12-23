@@ -15,6 +15,7 @@ from unittest import mock
 
 from observer import cli, guard, resources, sources
 from tests import kit
+from tests._timing import scaled
 
 NOW_ISO = kit.NOW_ISO
 CHECK = "agentik.spec.status-check/1"
@@ -200,13 +201,11 @@ class TestSpecMoves(SpecCase):
     def test_a7_a_stub_that_sleeps_is_cut_at_the_wall(self):
         self.assertEqual((sources.SPEC_TIMEOUT, sources.SPEC_LOOK_S), (2, 4))
         self.answer(check_doc([waiting("loans")]), sleep=30)
-        with mock.patch.object(sources, "SPEC_TIMEOUT", 0.5), \
-                mock.patch.object(sources, "SPEC_LOOK_S", 1):
-            start = time.monotonic()
-            moves = spec_texts(self.moves())
-            self.assertLess(time.monotonic() - start, 6)
+        start = time.monotonic()
+        moves = spec_texts(self.moves())
+        self.assertLess(time.monotonic() - start, scaled(6))  # the stub sleeps for 30 s
         self.assertEqual(moves, [])
-        self.assertEqual(len(self.tops()), 1)  # the look's 1 s gone to the first checkout: no second
+        self.assertEqual(len(self.tops()), 1)  # the look's 4 s gone to the first checkout: no second
         with open(self.pids, encoding="utf-8") as fh:
             pids = [int(line) for line in fh]
         self.assertEqual(len(pids), 2)

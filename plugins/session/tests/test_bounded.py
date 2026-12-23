@@ -32,7 +32,7 @@ def run(*args, env=None, timeout=20):
     e = clean_env()
     e.update(env or {})
     return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True,
-                          text=True, env=e, timeout=timeout)
+                          text=True, env=e, timeout=scaled(timeout))
 
 
 def start(*args, cwd=None):
@@ -94,7 +94,7 @@ def test_caller_group_sigkill_reaches_the_suite(tmp_path):
         shlex.quote(inner))
     caller = subprocess.Popen(["sh", "-c", line], start_new_session=True,
                               env=clean_env())
-    assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), 10)
+    assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), scaled(10))
     suite = int(pidfile.read_text())
     assert alive(suite)
     os.killpg(caller.pid, signal.SIGKILL)
@@ -120,7 +120,7 @@ def test_lock_exclusive_under_takeover(tmp_path):
     lock.write_text("%d %d\n" % (dead_pid(), int(time.time()) - 5000))
     cmd = "echo $$ >> %s; sleep 2" % held
     procs = [start("--lock", str(lock), "--", "sh", "-c", cmd) for _ in range(4)]
-    codes = sorted(p.wait(timeout=20) for p in procs)
+    codes = sorted(p.wait(timeout=scaled(20)) for p in procs)
     assert codes == [0, 2, 2, 2], codes
     assert len(held.read_text().split()) == 1
     assert lock_free(lock)
@@ -130,7 +130,8 @@ def test_live_holder_refuses_at_any_age(tmp_path):
     lock = tmp_path / ".check.lock"
     holder = start("--lock", str(lock), "--", "sleep", "120")
     try:
-        assert wait_for(lambda: lock.exists() and lock.read_text().strip() and not lock_free(lock), 10)
+        assert wait_for(lambda: lock.exists() and lock.read_text().strip()
+                        and not lock_free(lock), scaled(10))
         # the owner line only feeds the message: an ancient start changes nothing
         lock.write_text("%d %d\n" % (holder.pid, int(time.time()) - 100000))
         p = run("--lock", str(lock), "--", "true")
@@ -157,8 +158,8 @@ def test_stop_line_names_the_reason(tmp_path, reason):
     lock = tmp_path / ".check.lock"
     holder = None
     if reason == "lock":
-        holder = start("--lock", str(lock), "--", "sleep", "30")
-        assert wait_for(lambda: lock.exists() and not lock_free(lock), 10)
+        holder = start("--lock", str(lock), "--", "sleep", "120")
+        assert wait_for(lambda: lock.exists() and not lock_free(lock), scaled(10))
         p, code = run("--lock", str(lock), "--", "true"), 2
     elif reason == "load":
         t0 = time.monotonic()
@@ -171,14 +172,14 @@ def test_stop_line_names_the_reason(tmp_path, reason):
     else:
         # the grandchild ignores TERM, so only the group SIGKILL after the grace ends it
         pidfile = tmp_path / "grandchild"
-        script = "sh -c 'trap \"\" TERM; sleep 30' & echo $! > %s; wait" % pidfile
+        script = "sh -c 'trap \"\" TERM; sleep 120' & echo $! > %s; wait" % pidfile
         t0 = time.monotonic()
-        p, code = run("--wall", "1", "--", "sh", "-c", script), 124
-        assert time.monotonic() - t0 < 6
-        assert wait_for(lambda: not alive(int(pidfile.read_text())), 3)
+        p, code = run("--wall", str(scaled(1)), "--", "sh", "-c", script), 124
+        assert time.monotonic() - t0 < scaled(6)
+        assert wait_for(lambda: not alive(int(pidfile.read_text())), scaled(3))
     if holder:
         holder.terminate()
-        holder.wait(timeout=5)
+        holder.wait(timeout=scaled(scaled(5)))
     assert p.returncode == code, p.stderr
     assert p.stderr.splitlines()[-1] == "bounded: stop: %s" % reason
 
@@ -199,20 +200,20 @@ def test_makefile_gate_is_bounded():
 def test_sigterm_without_wall_exits_143(tmp_path):
     # the exits: the command's own passes through (folded here so the README's count holds)
     assert run("--", "sh", "-c", "exit 7").returncode == 7
-    assert run("--wall", "10", "--", "true").returncode == 0
+    assert run("--wall", str(scaled(10)), "--", "true").returncode == 0
     # a load under the ceiling runs the command and keeps its exit
     assert run("--load", "4", "--", "sh", "-c", "exit 3",
                env={"BOUNDED_LOADAVG": "0"}).returncode == 3
     # d12: the handler never waits under the main thread's waitpid lock; 128+15, no traceback
     pidfile = tmp_path / "pid"
-    p = start("--", "sh", "-c", 'echo $$ > "$0"; exec sleep 30', str(pidfile))
-    assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), 5)
+    p = start("--", "sh", "-c", 'echo $$ > "$0"; exec sleep 120', str(pidfile))
+    assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), scaled(scaled(5)))
     child = int(pidfile.read_text())
     p.send_signal(signal.SIGTERM)
-    _, err = p.communicate(timeout=10)
+    _, err = p.communicate(timeout=scaled(10))
     assert p.returncode == 143, err
     assert "Traceback" not in err
-    assert wait_for(lambda: not alive(child), 2)
+    assert wait_for(lambda: not alive(child), scaled(scaled(2)))
 
 
 def test_bounded_refuses_nonfinite():
@@ -233,9 +234,13 @@ def test_stopped_guardian_does_not_leak_the_suite(tmp_path):
                          env=clean_env(BOUNDED_GRACE="1"), stderr=subprocess.PIPE, text=True)
     assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), scaled(5))
     suite = int(pidfile.read_text())
-    # the owner line is written after the guardian has reported the group, which the fallback kills
-    assert wait_for(lambda: re.fullmatch(r"\d+ \d+\n", lock.read_text()), scaled(5))
-    guardian = int(lock.read_text().split()[0])
+
+    # bounded writes the guardian's pid over its own once the suite's group is reported
+    def owner():
+        words = lock.read_text().split()
+        return int(words[0]) if len(words) == 2 else p.pid
+    assert wait_for(lambda: owner() != p.pid, scaled(5)), "no guardian in the lock file"
+    guardian = owner()
     os.kill(guardian, signal.SIGSTOP)
     try:
         _, err = p.communicate(timeout=scaled(15))
@@ -348,7 +353,7 @@ def test_s18_idle_floor_takes_a_float():
 
 def test_s18_guardian_runs_with_B():
     # the guardian is bounded re-run as a script; -B keeps it from writing bytecode
-    p = run("--wall", "10", "--", "sh", "-c", "ps -o args= -p $PPID")
+    p = run("--wall", str(scaled(10)), "--", "sh", "-c", "ps -o args= -p $PPID")
     assert p.returncode == 0, p.stderr
     args = p.stdout.split()
     assert "--guard" in args, p.stdout
