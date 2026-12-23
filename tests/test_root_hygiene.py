@@ -197,6 +197,28 @@ class RangeTest(RootHygieneBase):
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn("%s  (commit identity)  person  1" % sha[:12], out.stdout.splitlines())
 
+    def private_identity_term(self):
+        """A made-up term of a private group that has the name of the scanner's identity group."""
+        with open(str(self.tmp / "private.tsv"), "a") as f:
+            f.write("identity\tquuxfam\n")
+        return "quuxfam"
+
+    def test_a_private_group_named_identity_in_a_file_named_as_its_row_is_still_read(self):
+        """Such a term shares its path and group with the scratch commit's own row: the row is
+        both, the term's line and the identity's, and it stays."""
+        term = self.private_identity_term()
+        sha = self.conflict({"main.md": "one of both\n", "(commit identity)": "ask %s\n" % term})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%s  (commit identity)  identity  2" % sha[:12], out.stdout.splitlines())
+
+    def test_a_private_group_named_identity_in_a_merges_plain_file_is_still_read(self):
+        """The scratch commit's own row is left out by its path too, never by its group alone."""
+        sha = self.conflict({"main.md": "ask %s\n" % self.private_identity_term()})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%s  main.md  identity  1" % sha[:12], out.stdout.splitlines())
+
     def test_a_merge_that_brings_its_parents_lines_alone_is_clean(self):
         git(self.mono, "checkout", "-q", "-b", "side")
         side = commit(self.mono, {"side.md": "ask %s\n" % TERM}, "a side hit")
