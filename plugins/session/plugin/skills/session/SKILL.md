@@ -145,7 +145,7 @@ Two lines arrive as hook context; act on them, do not argue with them:
   names the copy: read it first, then the charter's Next act. Its last line says whether a launcher restarts the session; without one,
   print your start line and stop. When the restart does not come,
   `agentik session status` names the hold, `respawn held: <reason> since <HH:MM>`:
-  a `floor` (an exit before it lifts ends the chain) or a `cap` lifts with time, a `not-main` (a mark no foreground close
+  a `floor` (an exit 0 before it lifts waits for it) or a `cap` lifts with time, a `not-main` (a mark no foreground close
   confirmed, said once it stood `settle`) when the close runs again in the foreground,
   a `not-respawn` when the charter opens on
   `RESPAWN` again and the verb runs again; otherwise exit, and the chain stops.

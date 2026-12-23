@@ -89,9 +89,9 @@ The launcher never opens a transcript and never stats one.
 |---|---|
 | no confirmed marker under `U` | stops (`no-marker`), with the child's status as its own |
 | a marker, and the launcher ended the child | rechecks (b) and (c), then restarts after the grace |
-| a marker, and the child exited 0 on its own (the owner's `/exit`) | runs checks (a) to (e), then restarts or stops |
+| a marker, and the child exited 0 on its own (the owner's `/exit`) | runs checks (a) to (e), then restarts or stops; where (e) alone fails, waits out the rest of the floor, runs them again and restarts; no helper's record and no draft is read, since both hold only the launcher's own end of a live sitting (§3.3) |
 | a marker, and the child ended non-zero or by a signal the launcher did not send | stops (`crash`) with the child's status, never restarting |
-| a check held at the marker or before the signal | stops with that check's reason |
+| a check other than (e) held at the marker or before the signal | stops with that check's reason, as the last poll saw it: it is at most one poll old, and a stop file that a person touched is meant |
 | the launcher took SIGHUP or SIGTERM | stops (`hangup`, `terminated`) |
 
 The checks bind the marker to this sitting (F2):
@@ -112,7 +112,7 @@ The checks bind the marker to this sitting (F2):
   - *How it counts.* The count comes from the ledger's restart lines for that chain.
   - *Why twelve.* On the measured night the sittings ran 3 h 34 min (20:30 to 00:04), 1 h 33 min (01:57 to 03:30) and 1 h 41 min (06:31 to 08:12). Once the gaps are gone, a busy orchestrator could restart up to about fifteen times a day. Twelve covers a night and most of a day before the owner's word is needed again. A slow runaway costs at most twelve sittings, and the floor catches a fast one. Since S48 the default is 20, the owner's answer after two launchers ran `--cap 20` and both chains were relaunched past 12 in a day; a slow runaway now costs at most twenty sittings, and a layer or `--cap` sets it lower. A cap of 0 means the chain never restarts, so `run` is then a plain wrapper.
   - *It fails closed (N6).* An unreadable ledger (any error but its absence) holds the chain at `cap`. A line that fails to parse but holds the chain's quoted name counts as a restart. The count is never below the launcher's own tally of the restarts it made in the past 24 h, so a deleted or truncated ledger never resets it. The restart line is written before the successor starts. If the write fails, no successor starts, the chain stops at `cap`, and the write's error is printed.
-- **Floor** (default 600 s). A sitting that reaches RESPAWN in under ten minutes has done no work. The launcher holds such a sitting until it is `floor` seconds old, so a fault loop restarts at most once a `floor` and is held at the cap. A hold is re-checked every poll and said in `held.json`; S37.
+- **Floor** (default 600 s). A sitting that reaches RESPAWN in under ten minutes has done no work. The launcher holds such a sitting until it is `floor` seconds old, so a fault loop restarts at most once a `floor` and is held at the cap. A hold is re-checked every poll and said in `held.json`; S37. A sitting that exits 0 on its own inside the hold is restarted once the floor has passed: the grace's line says when, and its Ctrl-C, signals and stop file end the chain until then.
 - **Stop file.** `<state>/respawn/STOP` ends every chain, and `<state>/respawn/<chain>/STOP` ends one. A stop file counts only when its mtime is at or after the chain's start. So `touch` is the whole verb, a stale file is harmless, and a chain started afterwards ignores it. The launcher never deletes a stop file. A fresh stop file means the launcher does not end the current sitting. The sitting runs on as it does today, and when it exits the chain stops.
 
 ### §3.6 The ledger
@@ -139,7 +139,7 @@ The launcher is the shell's foreground job. Its child runs in the launcher's own
 - **It never runs print mode.** `-p` is in the forbidden family (§3.1), so Claude Code 2.1.292's change (6 October 2026: a one-shot `claude -p` run now waits for its background commands rather than stopping them about 5 seconds after the final result; the changelog) does not touch the launcher. It touches the relay's `-p` children, whose design lives in the relay's repository.
 - **It never poses as a relay sitting.** It never sets `CLAUDE_SESSION_DEPTH` or `RELAY_ROW`.
 - **It restarts only on a confirmed RESPAWN.** It never restarts a sitting whose marker is missing or unconfirmed by the main thread, or whose Next act no longer opens on RESPAWN at decision time, or whose charter was not touched in this sitting.
-- **It never restarts after a crash.** That covers a non-zero exit or a signal it did not send, and also a hang-up, and the case where the stop file, the cap or the floor holds.
+- **It never restarts after a crash.** That covers a non-zero exit or a signal it did not send, and also a hang-up, and the case where the stop file or the cap holds; the floor delays a restart and never drops one.
 - **It ends only a sitting it will restart.** It never ends a sitting while the main thread's turn is open. It never loops faster than the floor, and never restarts more often than the cap in 24 h.
 - **It never leaves the owner's terminal.** It never runs headless (`-p`), never detaches (no `nohup`, tmux or launchd), and never schedules. The rule is this launcher's: a service session, a headless process that a supervisor holds outside any terminal, is not started by this launcher.
 - **It never reads content.** It never reads or stats a transcript, never edits a charter, never commits, and never deletes a stop file.
@@ -197,7 +197,7 @@ Each criterion is one or more named tests on the fake `claude` (conventions §4)
    - when a Stop is followed within `settle` by a UserPromptSubmit or a PreToolUse.
 
    It signals within `settle` plus one poll after a Stop with nothing after it. Hook payloads with `agent_id` write no stamp. The Stop hook always exits 0 with empty stdout.
-10. **A held guard ends nothing, and is checked again before the signal.** With a fresh per-chain STOP, a fresh global STOP, the cap reached, or a sitting younger than the floor, the fake receives no signal. At its own exit the chain stops with `stop-file`, `cap` or `floor`. A STOP touched during the settle prevents the signal. A STOP older than the chain's start is ignored, and every STOP still exists after the run.
+10. **A held guard ends nothing, and is checked again before the signal.** With a fresh per-chain STOP, a fresh global STOP, the cap reached, or a sitting younger than the floor, the fake receives no signal. At its own exit the chain stops with `stop-file` or `cap`; under the floor it restarts once the floor has passed. A STOP touched during the settle prevents the signal. A STOP older than the chain's start is ignored, and every STOP still exists after the run.
 11. **The cap counts the ledger, and fails closed.**
     - With cap 2 and two restart lines for this chain inside the past 24 h, plus one older line and two lines for another chain, the next sitting is held at `cap`.
     - With cap 0 the chain never restarts.
@@ -238,7 +238,7 @@ These are measured on the installed `claude` by an attended sitting or by the ow
 - **C1. Who ends the sitting.** The launcher sends SIGTERM to its own child, because a sitting cannot leave the interactive session itself. It does so only after the main thread's turn has ended and nothing has started since (§3.3).
 - **C2. How a RESPAWN exit is detected.** By a marker that `checkpoint --respawn` writes after checking the Next act. The main thread's PostToolUse confirms it, and it is keyed by the session id the launcher minted. The charter must be touched in this sitting, and the launcher reads the Next act again before signalling. It never parses a transcript (§3.2, §3.4).
 - **C3. The cap.** It is 20 per chain in any rolling 24 h (12 until S48), counted from the ledger and failing closed. A calendar day would allow twice the cap across midnight (§3.5).
-- **C4. The floor holds rather than delays.** A sitting that reaches RESPAWN in under 600 s ends the chain at its exit (§3.5). Since S37 the hold is re-checked every poll, so the floor delays the restart until the sitting is `floor` seconds old rather than ending the chain, and the cap bounds a fault loop.
+- **C4. The floor delays.** A sitting that reaches RESPAWN in under 600 s and exits 0 on its own is restarted once it would have been 600 s old (§3.5; until row s2-run-restart-sends-prompt its exit ended the chain). Since S37 the hold is re-checked every poll, so the floor delays the restart until the sitting is `floor` seconds old rather than ending the chain, and the cap bounds a fault loop.
 - **C5. The stop file.** There is a global path and a per-chain path. A stop file counts by its mtime against the chain's start and is never deleted (§3.5).
 - **C6. Degrade to today.** Any check that holds the sitting leaves it open for the owner, as it is today, and the launcher ends only a sitting it will restart (§3.3).
 - **C7. The grace.** 10 s of grace before each restart, in which Ctrl-C ends the chain (§3.4).
@@ -256,3 +256,4 @@ These are measured on the installed `claude` by an attended sitting or by the ow
 - 2026-11-20, packet rc2 (rc1's two wish-list leads): §3.3 step 2, an unconfirmed marker of the sitting is held `not-main` after `settle`; §3.9, a main-thread background job is recorded and a RESPAWN close is refused once while one is not known to have ended.
 - 2026-11-20, packet rc3 (pl2 review 1's L1, L2, L11): §3.3, the PostToolUse line for a close run from a script and its three forms, the chained CHECKPOINT line making room for the short one.
 - 2026-12-12, packet rs2-service-profile (hq design/53 §7): §3.8, the terminal rule is said to be this launcher's, and a service session a supervisor holds is not started by it.
+- 2026-12-18, row s2-run-restart-sends-prompt (two chains ended at the floor after a RESPAWN close, and one restarted with no prompt): §3.4, §3.5, §3.8, criterion 10 and C4, a sitting that exits 0 on its own under the floor is restarted once the floor has passed, checks (a) to (e) judged again first and neither a helper's record nor a draft holding it; and where `run` left `run.prompt` out because the repo had no charter folder, each restart looks again and sends it once the folder is there.
