@@ -349,9 +349,11 @@ s2-gates-batch-approval). A session writes the manifest, an ordinary JSON file:
 optional. With `--preview` (the default) it prints every change, a table of the files and a
 SHA-256 over all of it, opens no terminal and writes nothing. You run the `--expect <hash>` line
 it prints in a terminal of your own: the same is shown there, the table last, directly above one
-code. The checks before the code are those above. The terminal is judged again just before the
-code is made and again after your answer, and what was typed before the code is dropped. Then the
-manifest, every file and every draft are read again: one difference and nothing is written.
+code. Its first line says how many lines follow: set the terminal to keep at least that many, or
+the first changes are gone when you scroll up. The checks before the code are those above. The
+terminal is judged again just before the code is made and again after your answer, and what was
+typed before the code is dropped. Then the branch, the manifest, every file and every draft are
+read again: one difference and nothing is written.
 
 - What a batch takes: files of one checkout, on its volume, reached through no link, each named by
   a list or lying in a folder a list names (`spec/*` takes `spec/proposed/x.md`), with the rules of
@@ -359,15 +361,21 @@ manifest, every file and every draft are read again: one difference and nothing 
   a file and 256 KiB of diff text; a file and a draft are UTF-8. Every reason is named at once.
 - How text is shown: a backslash is doubled, and a character that would not show (a control, a
   bidirectional or zero-width mark, a space that is no plain one, a space at a line's end) is
-  written in hex, `\x09`, `\u202e`. A long line goes on in rows that start with `~ `. The table
+  written in hex, `\x09`, `\u202e`; so is a run of spaces in a file's or folder's name. A long
+  line goes on in rows that start with `~ `, and no other row starts so: a folder's row in the
+  table starts with `in`. The table
   flags the lines that hold such a character (`escaped 2`) or any letter outside ASCII
   (`non-ASCII 3`), since two letters can still look alike.
 - What it promises: each file is written whole or not at all, and an error puts back what was
-  replaced and exits 1 with each file's state. A kill, a power loss, or a put-back that fails (a
-  folder made read-only) can leave some files written and others not; each then holds its old text
-  or its approved draft.
-- After such a stop, the next run names any copy left in the checkout's top folder
-  (`.gates-batch-...`) and refuses. Remove those copies, preview again and type a new code: the
+  replaced and exits 1 with each file's state. Before it says that it wrote, every file is read
+  once more: one that no longer holds its draft, or that has a second name (a hard link), is such
+  an error. A state is what is at the file's path at that moment; where the file's folder or the
+  checkout's was moved or replaced, the line says that and gives no state. A kill, a power loss,
+  or a put-back that fails (a folder made read-only) can leave some files written and others not;
+  each then holds its old text or its approved draft.
+- After such a stop, the next run names any copy left in the checkout's top folder and refuses:
+  names that start with `.gates-batch-` are kept for these copies. Remove those files, preview
+  again and type a new code: the
   files that already hold their drafts are listed as `already as drafted`, and the rest are
   written.
 - Each approval leaves a file, mode 0600, in the state folder's `gates/`: when, where, the hash
@@ -375,7 +383,8 @@ manifest, every file and every draft are read again: one difference and nothing 
   write one, so it proves nothing. Where it cannot be written, a warning says so and the files stay.
 - Open to a hostile process of the same user, beside the cases above: a change made in the moment
   between a check and its rename and undone before the read after it, a write through a handle
-  opened earlier on a staged copy, and a direct write after the batch.
+  opened earlier on a staged copy, and a direct write or a hard link made after a file's last
+  read.
 
 The gate reads a top's patterns as the union of its list on disk and the list
 `refs/heads/main:.claude/edit-gates` holds, read from the repository's common directory's object

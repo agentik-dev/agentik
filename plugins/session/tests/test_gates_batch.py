@@ -563,7 +563,8 @@ def test_the_table_of_twenty_files_fits_one_window(b, note):
     for e in batch.entries:                              # each name whole, under its folder
         at = next(i for i, r in enumerate(rows) if e.name in r.split())
         above = [r for r in rows[:at] if r and not r.startswith((" ", "=")) and not r[0].isdigit()]
-        assert above[-1].split(" (")[0] == (f"in {'/'.join(e.folder)}/" if e.folder else "top folder")
+        assert above[-1].split(" (")[0] == (f"in {'/'.join(e.folder)}/" if e.folder
+                                            else "top folder")
     text = "\n".join(rows)
     assert "escaped" not in text and "non-ASCII" not in text and "-0" not in text
     assert ("session's own note" in text) == bool(note) and text.count(note or "| ") == 20 * bool(note)
