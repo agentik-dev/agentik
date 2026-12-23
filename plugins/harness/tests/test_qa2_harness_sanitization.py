@@ -379,6 +379,17 @@ class UsageUnreadTest(HarnessBase):
         self.assertIn("band unknown", line)
         self.assertIn(("unknown", term.TokenWarn), calls)
 
+    def test_r6_antigravity_line_shows_the_figures_read_beside_an_unknown_band(self):
+        for weekly in ({"remaining_fraction": None}, {"remaining_fraction": "bad"}):
+            line, calls = self.tones({"conversation_id": "c-agy", "cwd": self.repo, "quota": {
+                "gemini-5h": {"remaining_fraction": 1.0}, "gemini-weekly": weekly}}, host="agy")
+            self.assertIn("band unknown (gemini 5h 0% · 7d ?)", line)
+            self.assertIn(("unknown", term.TokenWarn), calls)
+        line, _ = self.tones({"conversation_id": "c-agy", "cwd": self.repo, "quota": {
+            "gemini-5h": {"remaining_fraction": None}}}, host="agy")
+        self.assertIn("band unknown ", line)
+        self.assertNotIn("5h", line)
+
     def test_r6_auggie_line_reads_unknown_in_the_warning_tone(self):
         line, calls = self.tones({"session_id": "aug-qa2", "cwd": self.repo, "client": "auggie",
                                   "model": "Claude Sonnet 4.5"}, host="auggie")

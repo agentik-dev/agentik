@@ -20,6 +20,7 @@ from .band import (
     COMPACTION_DROP_CEILING,
     COMPACTION_PREV_FLOOR,
     SEVEN_DAYS_SECONDS,
+    USAGE_GROUPS,
     _count_open_gates,
     _count_open_questions,
     _estimate_transcript_tokens,
@@ -729,9 +730,13 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
         state_lbl, state_tok = "READY", term.TokenOK
 
     bname = band_info["band"]
-    buckets = band_info.get("buckets") or {}
+    # One malformed group leaves the band unknown (qa2-harness-sanitization R5); the figures the
+    # other groups do give still show beside it.
+    read = {"claude" if k.startswith("3p-") else "gemini" for k in USAGE_GROUPS
+            if _agy_used(groups.get(k) or {}) is not None}
+    buckets = band_info.get("buckets") or read
     quota_txt = ""
-    if band_info.get("source_available"):
+    if band_info.get("source_available") or read:
         # Pacing can fall back to the other family. Keep the explicit model on screen.
         model = model_id or raw_model_str or model_display
         active = bucket_for_model(model) if model else band_info["bucket"]
