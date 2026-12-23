@@ -1,0 +1,1865 @@
+"""Row s2-codex-respawn: `agentik session run --host codex`, a Codex sitting that restarts
+from its charter (K1 to K5), and the band (K7 a, b). No test starts a real `codex`: a stub
+of this file's own, first on a made-up PATH under a made-up CODEX_HOME, writes a record of
+the form 0.179.0 writes (made-up lines, one of each kind the reader takes) and acts as the
+case needs. Every test runs under its own temp home, state root and repo (`crate`).
+"""
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "plugin" / "lib"), str(ROOT / "plugin" / "lib" / "_vendor")]
+
+from claude_session import codex_chain, codex_record, ledger  # noqa: E402
+
+BARE = "/usr/bin:/bin"
+MODEL = "made-up-model"
+NOW = time.time()
+
+
+def _iso(t):
+    """Milliseconds, as Codex writes its times."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int((t % 1) * 1000)
+
+
+# One made-up line of each kind the reader takes (Step 0's sample, never a real line).
+def meta_line(sid, cwd, t):
+    return {"timestamp": _iso(t), "type": "session_meta",
+            "payload": {"id": sid, "timestamp": _iso(t), "cwd": str(cwd),
+                        "originator": "codex_cli_rs", "cli_version": "0.179.0",
+                        "source": "cli", "model_provider": "openai"}}
+
+
+def turn_context(t):
+    return {"timestamp": _iso(t), "type": "turn_context",
+            "payload": {"turn_id": "turn-1", "cwd": "/made/up", "model": MODEL,
+                        "effort": "high"}}
+
+
+def task_started(t):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "turn-1",
+                        "model_context_window": 200000}}
+
+
+def token_count(t, tokens=50000, limits=True):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "token_count",
+                        "info": {"total_token_usage": {"total_tokens": tokens * 3},
+                                 "last_token_usage": {"input_tokens": tokens - 1000,
+                                                      "output_tokens": 1000,
+                                                      "total_tokens": tokens},
+                                 "model_context_window": 200000},
+                        "rate_limits": ({"limit_id": "codex",
+                                         "primary": {"used_percent": 12.0,
+                                                     "window_minutes": 300,
+                                                     "resets_at": int(t) + 3600},
+                                         "secondary": {"used_percent": 34.0,
+                                                       "window_minutes": 10080,
+                                                       "resets_at": int(t) + 3 * 86400},
+                                         "plan_type": "made-up"} if limits else None)}}
+
+
+def user_message(t, text):
+    """The person's prompt as Codex's own event (codex-rs protocol `EventMsg::UserMessage`,
+    `{type: user_message, message}`); the launcher's start prompt is the first."""
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "user_message", "message": text, "images": []}}
+
+
+def task_complete(t):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "turn-1",
+                        "last_agent_message": "made-up"}}
+
+
+NOTE = "history/sittings/2026-12-20-1.md"
+
+
+def checkpoint():
+    from claude_session import cli
+    assert os.environ["AGENTIK_HOST"] == "codex"
+    assert os.environ["AGENTIK_CHAIN"] == os.environ["AGENTIK_CODEX_CHAIN"]
+    assert int(os.environ["AGENTIK_CHAIN_GEN"]) > 0
+    with open(NOTE, "a") as f:
+        f.write("Generation " + os.environ["AGENTIK_CHAIN_GEN"] + "\n")
+    assert cli.main(["checkpoint", "--commit", NOTE]) == 0
+
+
+STUB = r'''#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message, checkpoint
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+n = 1 + sum(1 for l in (log.read_text().splitlines() if log.exists() else []) if l.startswith("start"))
+mark("start %d %s" % (n, json.dumps(sys.argv[1:])))
+plan = os.environ.get("STUB_PLAN", "respawn").split(",")
+act = plan[min(n - 1, len(plan) - 1)]
+if os.environ.get("STUB_STOP"):
+    pathlib.Path(os.environ["STUB_STOP"]).write_text("")
+def on_int(s, f):
+    mark("INT")
+    if not act.startswith("stubborn"):
+        sys.exit(0)
+def on_term(s, f):
+    mark("TERM")
+    if act != "stubborn2":
+        sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+signal.signal(signal.SIGTERM, on_term)
+now = time.time()
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+paths = {}
+def write(sid, lines, raw=""):
+    p = paths.setdefault(sid, d / ("rollout-%s-%s.jsonl" % (time.strftime("%Y-%m-%dT%H-%M-%S"), sid)))
+    with open(p, "a") as f:
+        f.write(raw + "".join(json.dumps(l) + "\n" for l in lines))
+    return p
+sid = "stub-%d-%d" % (os.getpid(), n)
+if act == "crash":
+    sys.exit(3)
+if act != "norecord":
+    write(sid, [meta_line(sid, os.getcwd(), now), user_message(now, sys.argv[-1]),
+                turn_context(now), task_started(now), token_count(now)])
+if act == "two":
+    write(sid + "-b", [meta_line(sid + "-b", os.getcwd(), now), user_message(now, sys.argv[-1])])
+if act == "unread":
+    write(sid, [], raw="not json\n")
+def charter(next_act):
+    c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+    (c / "2026-12-20-1.md").write_text(
+        "# Sitting 2026-12-20-1: stub\n\n## Next act\n%s\n" % next_act)
+if act in ("respawn", "stubborn", "stubborn2", "midturn"):
+    charter("RESPAWN: go on")
+    checkpoint()
+    if act == "midturn":
+        time.sleep(1.0)
+        mark("turn-end")
+elif act == "plain":
+    charter("Build the next item.")
+if act != "norecord":
+    write(sid, [task_complete(time.time())])
+if act == "two":
+    log.with_suffix(".ready").touch()
+if act == "quit":
+    sys.exit(0)
+end = time.time() + float(os.environ.get("STUB_WAIT", "4"))
+while time.time() < end:
+    time.sleep(0.05)
+mark("exit")
+sys.exit(0)
+'''
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    home, stubs, state = tmp_path / "home", tmp_path / "stubs", tmp_path / "state"
+    for d in (home, stubs, state):
+        d.mkdir()
+    crate = tmp_path / "crate"
+    crate.mkdir()
+    subprocess.run(["git", "init", "-q", str(crate)], check=True, capture_output=True)
+    stub = stubs / "codex"
+    stub.write_text(STUB.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    stub.chmod(0o755)
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(state), "CODEX_HOME": str(home / ".codex"),
+           "PATH": f"{stubs}{os.pathsep}{BARE}", "STUB_LOG": str(tmp_path / "stub.log"),
+           "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep
+           + str(ROOT / "plugin" / "lib" / "_vendor"),
+           "PYTHONDONTWRITEBYTECODE": "1", "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+    env.update(GIT_AUTHOR_NAME="Tester", GIT_COMMITTER_NAME="Tester",
+               GIT_AUTHOR_EMAIL="demo-author", GIT_COMMITTER_EMAIL="demo-author")
+    from claude_session import resolver
+    state = resolver.state_dir(env)
+    state.mkdir()
+    monkeypatch.chdir(crate)
+    return {"env": env, "crate": crate, "state": state, "tmp": tmp_path, "home": home,
+            "log": tmp_path / "stub.log", "stubs": stubs}
+
+
+class Fx(codex_chain.Effects):
+    def __init__(self, env):
+        self.env, self.said = env, []
+
+    def spawn(self, argv, env):
+        proc = super().spawn(argv, env)
+        if env.get("STUB_PLAN") != "two":
+            return proc
+        # The first observation must see both closed records, even on a slow start.
+        ready = Path(env["STUB_LOG"]).with_suffix(".ready")
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if time.monotonic() >= deadline:
+                proc.kill()
+                proc.wait(timeout=5)
+                pytest.fail("Codex stub did not finish both records within 10 seconds")
+            try:
+                rc = proc.wait(timeout=0.02)
+            except subprocess.TimeoutExpired:
+                continue
+            pytest.fail(f"Codex stub exited with {rc} before both records were ready")
+        return proc
+
+    def environ(self):
+        return dict(self.env)
+
+    def say(self, line):
+        self.said.append(line)
+
+    def tty_save(self):
+        return None
+
+
+def _chain(box, plan, wait=4, name="crate-none-codex", **kw):
+    env = {**box["env"], "STUB_PLAN": plan, "STUB_WAIT": str(wait), **kw.pop("env", {})}
+    fx = Fx(env)
+    g = {"cap": 40, "floor": 0, "settle": 0, **kw.pop("guards", {})}
+    c = codex_chain.Chain(name, kw.pop("args", []), "made-up start prompt", box["state"], fx, g,
+                          cwd=box["crate"], poll=0.1, grace=kw.pop("grace", 2),
+                          kill_grace=kw.pop("kill_grace", 2),
+                          record_wait=kw.pop("record_wait", 5))
+    rc = c.run()
+    log = box["log"].read_text().splitlines() if box["log"].exists() else []
+    return rc, fx.said, log, c
+
+
+def _stops(box):
+    return [l for l in ledger.read_chains(box["state"]) if l.get("kind") == "stop"]
+
+
+def _starts(log):
+    return [l for l in log if l.startswith("start")]
+
+
+# ---- K2, K3: the record, the restart and its rows -----------------------------------------
+
+def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "respawn,quit")
+    assert len(_starts(log)) == 2 and "INT" in log, log
+    assert json.loads((c.home / "launch.json").read_text())["gen"] == 2
+    doc = json.loads((c.home / "handoff-gen-1.json").read_text())
+    assert doc["gen"] == 1 and doc["charter_path"] == NOTE and doc["pending_gate_jobs"] == []
+    assert c.restarts == 1
+    stop = _stops(box)[-1]
+    assert stop["reason"] == "quit" and stop["restarts"] == 1
+    assert any("the chain stopped (quit" in l for l in said), said
+
+
+def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box, monkeypatch):
+    box["env"]["CLAUDE_PROJECT_DIR"] = str(box["tmp"] / "other")
+    spawn = Fx.spawn
+
+    def checked(self, argv, env):
+        assert "CLAUDE_PROJECT_DIR" not in env
+        return spawn(self, argv, env)
+
+    monkeypatch.setattr(Fx, "spawn", checked)
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert starts[0][:-1] == starts[1][:-1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
+    assert "$AGENTIK_HANDOFF" in starts[1][-1] and starts[1][-1].endswith(c.tag)
+    assert "agentik session line inbox" in starts[1][-1] and "--after" in starts[1][-1]
+    assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
+    assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
+
+
+def test_k3_respawn_written_mid_turn_waits_for_the_turn_to_end(box):
+    rc, said, log, c = _chain(box, "midturn,quit")
+    assert "turn-end" in log and "INT" in log
+    assert log.index("turn-end") < log.index("INT"), log
+
+
+def test_k3_a_charter_not_respawn_does_not_restart(box):
+    rc, said, log, c = _chain(box, "plain", wait=1.0)
+    assert len(_starts(log)) == 1 and "INT" not in log
+    assert _stops(box)[-1]["reason"] == "quit"
+
+
+def test_k3_a_respawn_older_than_the_start_does_not_restart(box):
+    p = box["crate"] / "history" / "sittings"
+    p.mkdir(parents=True)
+    f = p / "2026-12-20-1.md"
+    f.write_text("# Sitting 2026-12-20-1: old\n\n## Next act\nRESPAWN: old\n")
+    os.utime(f, (NOW - 600, NOW - 600))
+    rc, said, log, c = _chain(box, "end-only", wait=1.0)
+    assert len(_starts(log)) == 1 and "INT" not in log
+
+
+def test_k3_quit_by_the_person_ends_the_chain_with_its_reason(box):
+    rc, said, log, c = _chain(box, "quit")
+    assert len(_starts(log)) == 1 and rc == 0
+    assert _stops(box)[-1]["reason"] == "quit"
+    assert any("Codex was quit" in l for l in said)
+
+
+def test_k3_a_crash_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "crash")
+    assert rc == 3 and _stops(box)[-1]["reason"] == "crash"
+    assert any("exit 3" in l for l in said)
+
+
+def test_k3_the_cap_holds_the_restart(box):
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, guards={"cap": 1})
+    assert len(_starts(log)) == 2 and log.count("INT") == 1, log
+    assert _stops(box)[-1]["reason"] == "cap"
+
+
+def test_k3_the_floor_holds_the_restart(box):
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, guards={"floor": 600})
+    assert len(_starts(log)) == 1 and "INT" not in log
+
+
+def test_k3_a_stop_file_holds_the_restart(box):
+    stop = box["state"] / "respawn-codex" / "crate-none-codex" / "STOP"
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, env={"STUB_STOP": str(stop)})
+    assert len(_starts(log)) == 1 and "INT" not in log
+    assert _stops(box)[-1]["reason"] == "stop-file"
+
+
+def test_k3_r3_an_interrupt_then_term(box):
+    rc, said, log, c = _chain(box, "stubborn,quit", grace=0.5)
+    assert log.index("INT") < log.index("TERM") and len(_starts(log)) == 2, log
+
+
+def test_k3_r3_kill_last(box):
+    rc, said, log, c = _chain(box, "stubborn2,quit", grace=0.3, kill_grace=0.3)
+    two = next(i for i, l in enumerate(log) if l.startswith("start 2 "))
+    assert "INT" in log and "TERM" in log and "exit" not in log[:two]
+    assert len(_starts(log)) == 2
+
+
+def test_k2_an_older_codex_of_the_same_folder_is_not_taken(box):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True)
+    other = d / "rollout-older-made-up-0001.jsonl"
+    other.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0001", box["crate"], NOW - 3600), task_started(NOW - 3600),
+        task_complete(NOW - 3500))))
+    rc, said, log, c = _chain(box, "end-only", wait=1.0)
+    assert "INT" not in log and len(_starts(log)) == 1
+
+
+def test_k2_r6_two_records_after_the_start_take_none_and_say_so_after_the_bound(box):
+    rc, said, log, c = _chain(box, "two", wait=1.5, record_wait=0.5)
+    assert "INT" not in log and len(_starts(log)) == 1
+    assert any("cannot tell which is its own" in l and "until one alone does" in l
+               for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_r6_two_records_inside_the_bound_say_nothing_yet(box):
+    rc, said, log, c = _chain(box, "two", wait=0.5, record_wait=5)
+    assert "INT" not in log
+    assert not any("cannot tell which is its own" in l for l in said), said
+
+
+def test_k2_no_record_within_the_bound(box):
+    rc, said, log, c = _chain(box, "norecord", wait=1.5, record_wait=0.5)
+    assert any("no Codex record of this folder appeared" in l for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_an_unread_line_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "unread", wait=1.0)
+    assert "INT" not in log
+    assert any("is not JSON" in l for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_the_reader_takes_turns_counts_and_limits(tmp_path):
+    p = tmp_path / "rollout-x-made-up-0002.jsonl"
+    p.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0002", tmp_path, NOW), turn_context(NOW), task_started(NOW),
+        token_count(NOW, 170000))))
+    r = codex_record.Reader(p).read()
+    assert r.turn_open and r.pct() == 85.0 and r.model == MODEL and r.window == 200000
+    with open(p, "a") as f:
+        f.write(json.dumps(task_complete(NOW)) + "\n" + '{"partial": ')
+    r.read()
+    assert not r.turn_open and r.turns_ended == 1
+
+
+def test_k2_a_first_line_of_another_form_is_unread(tmp_path):
+    p = tmp_path / "rollout-x.jsonl"
+    p.write_text(json.dumps({"type": "something_else", "payload": {}}) + "\n")
+    with pytest.raises(codex_record.Unread):
+        codex_record.meta(p)
+
+
+# ---- K5: a home of its own ------------------------------------------------------------------
+
+def test_k5_the_lock_is_the_codex_chains_own(box):
+    claude_home = box["state"] / "respawn" / "crate-none-codex"
+    claude_home.mkdir(parents=True)
+    held = os.open(claude_home / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)       # a Claude chain of the same name
+    try:
+        rc, said, log, c = _chain(box, "quit")
+        assert len(_starts(log)) == 1
+    finally:
+        os.close(held)
+    own = box["state"] / "respawn-codex" / "crate-none-codex"
+    assert (own / "start.json").exists() and (own / "launcher.json").exists()
+    assert json.loads((own / "start.json").read_text())["host"] == "codex"
+    held = os.open(own / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        rc, said, log, c = _chain(box, "quit")
+        assert rc == 2 and any("already runs" in l for l in said)
+    finally:
+        os.close(held)
+
+
+# ---- K7 (a): the band before each start and in the stop line ----------------------------------
+
+def test_k7a_the_band_before_each_start_and_in_the_stop_line(box):
+    rc, said, log, c = _chain(box, "respawn,quit")
+    bands = [l for l in said if l.startswith("band: crate")]
+    assert len(bands) == 2, said
+    assert f"band: crate · {MODEL} · 5h 12% (resets" in said[-2], said
+    assert "week 34% (resets" in said[-2]
+
+
+def test_k7_a_use_not_in_the_record_is_unknown():
+    assert codex_record.band("/made/up/crate", None, None).endswith(
+        "crate · model unknown · 5h unknown · week unknown")
+    w = {"primary": {"used_percent": 0.0, "window_minutes": 10080, "resets_at": None},
+         "secondary": None}
+    assert codex_record.band("/made/up/crate", "m", w).endswith("5h unknown · week 0%")
+
+
+# ---- K1: the command line ---------------------------------------------------------------------
+
+def _run(box, *argv, env=None):
+    p = subprocess.run([sys.executable, "-m", "claude_session", *argv], cwd=box["crate"],
+                       env={**box["env"], **(env or {})}, capture_output=True, text=True,
+                       timeout=60, stdin=subprocess.DEVNULL)
+    return p.returncode, p.stdout, p.stderr
+
+
+def test_k1_dry_run_prints_the_first_start(box):
+    rc, out, err = _run(box, "run", "--host", "codex", "--profile", "frontier", "-n",
+                        "--", "-m", "made-up")
+    assert rc == 0, err
+    import shlex
+    words = shlex.split(out.strip())
+    assert words[0] == "CLAUDE_SESSION_PROFILE=frontier"
+    assert words[1] == "AGENTIK_CODEX_CHAIN=crate-frontier-codex"
+    assert words[2] == str(box["stubs"] / "codex") and words[3:9] == AUTO           # B6
+    assert words[9:12] == ["-m", "made-up", "--"]
+    assert words[12].startswith("Read the newest charter")
+    assert "agentik session status --host codex" in words[12] and len(words) == 13
+
+
+def test_k1_a_subcommand_is_refused(box):
+    rc, out, err = _run(box, "run", "--host", "codex", "-n", "--", "resume")
+    assert rc == 2 and "reads as a Codex subcommand" in err
+
+
+def test_k1_at_no_terminal_it_is_refused(box):
+    rc, out, err = _run(box, "run", "--host", "codex")
+    assert rc == 2 and "not a terminal" in err
+
+
+def test_k1_refusals_of_where_it_runs(box):
+    env = box["env"]
+    assert "no `codex` on PATH" in codex_chain.refusal([], {**env, "PATH": BARE})
+    for mark in ("CODEX_THREAD_ID", "CODEX_SANDBOX", "CLAUDECODE", "CLAUDE_SESSION_CHAIN",
+                 "AGENTIK_CODEX_CHAIN"):
+        assert "inside an agent's session" in codex_chain.refusal([], {**env, mark: "1"}), mark
+    assert codex_chain.refusal([], env) is None
+    kid = codex_chain.child_env({**env, "CODEX_THREAD_ID": "x", "CLAUDECODE": "1"}, "c")
+    assert "CODEX_THREAD_ID" not in kid and "CLAUDECODE" not in kid
+    assert kid["CODEX_HOME"] == env["CODEX_HOME"] and kid["AGENTIK_CODEX_CHAIN"] == "c"
+
+
+# ---- K4, K7 (b): status ---------------------------------------------------------------------------
+
+def _record(box, tokens, limits=True, tid="made-up-thread-0003"):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"rollout-2026-12-20T00-00-00-{tid}.jsonl").write_text("".join(
+        json.dumps(l) + "\n" for l in (meta_line(tid, box["crate"], NOW), turn_context(NOW),
+                                       task_started(NOW), token_count(NOW, tokens, limits))))
+    return {"CODEX_THREAD_ID": tid}
+
+
+def test_k4_status_inside_codex_prints_the_band_first_then_the_context(box):
+    rc, out, err = _run(box, "status", env=_record(box, 50000))
+    lines = out.splitlines()
+    assert rc == 0, err
+    assert lines[0].startswith(f"band: crate · {MODEL} · 5h 12%")
+    assert lines[1] == "context: 25% (50000/200000) · zone clear"
+    assert not any(l.startswith(("CHECKPOINT", "EXIT")) for l in lines)
+
+
+def test_k4_checkpoint_at_the_profiles_threshold(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 170000))
+    assert "CHECKPOINT: 85% context (170000/200000)" in out and "EXIT" not in out
+    assert "Next act that opens RESPAWN:" in out
+
+
+def test_k4_exit_past_the_line(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 190000))
+    assert "CHECKPOINT: 95%" in out and "\nEXIT: land the act in flight" in out
+
+
+def test_k4_no_limits_read_unknown(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 1000, limits=False))
+    assert "5h unknown · week unknown" in out.splitlines()[0]
+
+
+def test_k4_no_record_is_said(box):
+    rc, out, err = _run(box, "status", "--host", "codex")
+    assert rc == 1 and "no Codex record" in err
+
+
+
+# ---- K7 (c): the band in Codex's own footer -----------------------------------------------------
+
+SNAPSHOT = {"account": {"rate_limits": [{"limit_id": "codex", "limit_name": None,
+                                         "primary_limit": {"used_percent": 20.0,
+                                                           "window_minutes": 300,
+                                                           "resets_at": None},
+                                         "secondary_limit": {"used_percent": 61.0,
+                                                             "window_minutes": 10080,
+                                                             "resets_at": None}}]},
+            "app": {"cli_version": "0.179.0", "display_mode": "standard"},
+            "config": {"statusline_items": []},
+            "thread": {"id": "made-up", "name": None, "agent": {"state": "ready"},
+                       "model": {"display_name": MODEL, "provider": "openai"},
+                       "workspace": {"cwd": "/made/up/crate"},
+                       "usage": {"context": {"used_percentage": 42.4}}}}
+
+
+def test_k7c_the_provider_answers_codex_with_the_band(box):
+    reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/read",
+             "params": {"uri": "ui://agentik-session/band",
+                        "_meta": {"com.openai/codex-statusline-state": SNAPSHOT}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/read",
+             "params": {"uri": "ui://agentik-session/band", "_meta": {}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "no/such"}]
+    p = subprocess.run([sys.executable, "-m", "claude_session", "codex-statusline"],
+                       cwd=box["crate"], env=box["env"], capture_output=True, text=True,
+                       timeout=30, input="".join(json.dumps(r) + "\n" for r in reqs))
+    out = [json.loads(l) for l in p.stdout.splitlines()]
+    assert [o["id"] for o in out] == [1, 2, 3, 4, 5], p.stderr
+    tool = out[1]["result"]["tools"][0]
+    assert tool["_meta"]["openai/ui"]["entrypoints"] == [
+        {"type": "statusline", "resourceUri": "ui://agentik-session/band"}]
+    tree = json.loads(out[2]["result"]["contents"][0]["text"])
+    assert [item["children"][0] for item in tree["children"]] == [
+        "ctx 42%", "5h 20% used", "7d 61% used", "crate", MODEL]
+    bare = json.loads(out[3]["result"]["contents"][0]["text"])
+    assert [item["children"][0] for item in bare["children"]] == [
+        "ctx unknown", "7d unknown", "project unknown", "model unknown"]
+    assert [item["props"]["color"] for item in tree["children"]] == [
+        "primary", "primary", "green", "primary", "primary"]
+    assert all(item["props"]["color"] == "primary" for item in bare["children"])
+    assert out[4]["error"]["code"] == -32601
+
+
+# ---- Review 1's findings, each the reviewer's probe made a test (brief 2, G1 to G5) ---------
+
+LATE = r"""#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message, checkpoint
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+def on_int(s, f):
+    mark("INT before its own turn ended")
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+mark("start")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
+now = time.time()
+time.sleep(2.0)
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+p = d / ("rollout-late-own-%d.jsonl" % os.getpid())
+with open(p, "a") as f:
+    for l in (meta_line("own-%d" % os.getpid(), os.getcwd(), now), user_message(now, sys.argv[-1]),
+              turn_context(now), task_started(now), token_count(now)):
+        f.write(json.dumps(l) + "\n")
+mark("own-open")
+time.sleep(1.5)
+with open(p, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("own-end")
+signal.signal(signal.SIGINT, lambda s, f: (mark("INT after the turn"), sys.exit(0)))
+time.sleep(2.0)
+mark("exit")
+"""
+
+
+class OtherFirst(Fx):
+    """Another Codex of the same folder, begun `before` seconds ahead of the chain's first
+    child (milliseconds, as Codex writes them), whose turn has ended."""
+
+    def __init__(self, env, crate, before=1.0):
+        super().__init__(env)
+        self.crate, self.n, self.before = crate, 0, before
+
+    def spawn(self, argv, env):
+        self.n += 1
+        if self.n == 1:
+            t = time.time() - self.before
+            d = Path(env["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "rollout-other-made-up-0002.jsonl").write_text("".join(
+                json.dumps(l) + "\n" for l in (meta_line("made-up-0002", self.crate, t),
+                                               task_started(t), task_complete(t + 0.2))))
+        return super().spawn(argv, env)
+
+
+def test_g1_r6_a_codex_begun_a_second_before_the_child_is_not_taken(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(LATE.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    stub.chmod(0o755)
+    fx = OtherFirst({**box["env"]}, box["crate"])
+    c = codex_chain.Chain("crate-none-codex", [], "made-up start prompt", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "INT before its own turn ended" not in log, log
+    assert "INT after the turn" in log, log            # its own record is then taken
+
+
+def _meta_at(tmp_path, stamp):
+    d = tmp_path / "sessions" / "2026" / "12" / "20"
+    d.mkdir(parents=True, exist_ok=True)
+    m = meta_line("made-up-0004", tmp_path, 0)
+    m["payload"]["timestamp"] = m["timestamp"] = stamp
+    p = d / "rollout-made-up-0004.jsonl"
+    p.write_text(json.dumps(m) + "\n")
+    return p
+
+
+@pytest.mark.parametrize("stamp,since,taken", [
+    ("2026-12-20T10:00:00Z", "2026-12-20T10:00:00.700Z", True),       # seconds: the same second
+    ("2026-12-20T09:59:59Z", "2026-12-20T10:00:00.700Z", False),
+    ("2026-12-20T10:00:00.699Z", "2026-12-20T10:00:00.700Z", False),  # milliseconds
+    ("2026-12-20T10:00:00.700Z", "2026-12-20T10:00:00.700Z", True),
+    ("2026-12-20T10:00:00.700400Z", "2026-12-20T10:00:00.700500Z", False),  # microseconds
+])
+def test_g1_r6_a_records_start_is_compared_at_its_own_precision(tmp_path, stamp, since, taken):
+    _meta_at(tmp_path, stamp)
+    at = codex_record._epoch(since)
+    got = codex_record.started_here(tmp_path / "sessions", tmp_path, at)
+    assert bool(got) is taken, (stamp, since, got)
+
+
+def test_g3_r7_an_unreadable_ledger_holds_the_restart_as_cap(box):
+    ledger.append_chain(box["state"], {"kind": "restart", "chain": "codex:crate-none-codex",
+                                       "seq": 1, "from_session": None, "to_session": None,
+                                       "profile": None, "repo": "crate", "charter": "",
+                                       "sitting_seconds": 1, "ended_by": "launcher",
+                                       "restarts_24h": 1, "cap": 5, "model": None})
+    with open(ledger.path(box["state"]), "ab") as f:
+        f.write(b"\xff\xfe not utf-8\n")
+    with pytest.raises(ledger.LedgerError):
+        ledger.restarts_in(box["state"], "codex:crate-none-codex", time.time())
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, guards={"cap": 5})
+    assert len(_starts(log)) == 1 and "INT" not in log, ("restarted past the cap", log)
+    assert any("cap" in l for l in said), said
+
+
+def _claude_restart(box, name):
+    ledger.append_chain(box["state"], {"kind": "restart", "chain": name, "seq": 1,
+                                       "from_session": None, "to_session": None,
+                                       "profile": None, "repo": "crate", "charter": "",
+                                       "sitting_seconds": 1, "ended_by": "launcher",
+                                       "restarts_24h": 1, "cap": 1, "model": None})
+
+
+def test_g4_r8_a_claude_chains_lines_never_count_for_a_codex_chain_of_its_name(box):
+    _claude_restart(box, "X")
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, name="X", guards={"cap": 1})
+    assert len(_starts(log)) == 2, ("the Claude chain's restart held the Codex chain's", said)
+
+
+def test_g4_r8_a_codex_chains_lines_never_count_for_a_claude_chain_of_its_name(box):
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, name="X", guards={"cap": 1})
+    assert len(_starts(log)) == 2
+    now = time.time()
+    assert ledger.restarts_in(box["state"], "X", now) == 0          # what the Claude chain counts
+    rows = [r for r in ledger.read_chains(box["state"]) if r.get("chain") == "X"]
+    assert rows == [], rows                                         # nor its stop line to rejoin
+
+
+@pytest.mark.parametrize("tokens,want", [
+    (160000, ["CHECKPOINT"]), (159999, []),
+    (180000, ["CHECKPOINT", "EXIT"]), (179999, ["CHECKPOINT"]),
+])
+def test_g5_checkpoint_and_exit_compare_the_unrounded_share(box, tokens, want):
+    env = {**box["env"], **_record(box, tokens)}
+    lines, code = codex_chain.status_lines(env, str(box["crate"]), 0.8)
+    kinds = [k for k in ("CHECKPOINT", "EXIT") if any(l.startswith(k) for l in lines)]
+    assert code == 0 and kinds == want, lines
+
+
+# ---- Review 2's findings, each the reviewer's probe made a test (brief 3, B1 to B4) ---------
+
+@pytest.mark.parametrize("reset", [10 ** 20, 1766300000000, -5, "soon", float("inf"),
+                                   float("nan"), [1]])
+def test_b1_a_reset_out_of_range_reads_unknown(reset):
+    w = {"primary": {"used_percent": 12.0, "window_minutes": 300, "resets_at": reset},
+         "secondary": {"used_percent": 34.0, "window_minutes": 10080, "resets_at": reset}}
+    assert codex_record.band("/made/up/crate", "m", w, NOW).endswith(
+        "5h 12% (resets unknown) · week 34% (resets unknown)")
+
+
+def test_b1_the_launchers_band_and_status_survive_a_reset_out_of_range(box):
+    fx = Fx({**box["env"]})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx, {}, cwd=box["crate"])
+    c.env = fx.environ()
+    c.limits = {"primary": {"used_percent": 1.0, "window_minutes": 300, "resets_at": 1e20}}
+    assert "5h 1% (resets unknown)" in c._band()
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True)
+    tc = token_count(NOW)
+    tc["payload"]["rate_limits"]["secondary"]["resets_at"] = 10 ** 20
+    (d / "rollout-x-made-up-0009.jsonl").write_text("".join(
+        json.dumps(l) + "\n" for l in (meta_line("made-up-0009", box["crate"], NOW),
+                                       task_started(NOW), tc)))
+    lines, code = codex_chain.status_lines({**box["env"], "CODEX_THREAD_ID": "made-up-0009"},
+                                          box["crate"], 0.8)
+    assert code == 0 and "week 34% (resets unknown)" in lines[0], lines
+
+
+def _serve(text):
+    import io
+    from claude_session import codex_statusline
+    out = io.StringIO()
+    assert codex_statusline.serve(io.BytesIO(text.encode()), out) == 0
+    return [json.loads(l) for l in out.getvalue().splitlines()]
+
+
+PING = '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+
+
+def test_b1_the_provider_answers_after_a_reset_out_of_range():
+    snap = {"account": {"rate_limits": [{"secondary_limit": {
+        "used_percent": 20, "window_minutes": 10080, "resets_at": 10 ** 20}}]}}
+    out = _serve(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                             "params": {"uri": "ui://agentik-session/band",
+                                        "_meta": {"com.openai/codex-statusline-state": snap}}})
+                 + "\n" + PING)
+    assert [o["id"] for o in out] == [1, 2] and out[1]["result"] == {}, out
+    assert "7d 20% used (resets unknown)" in out[0]["result"]["contents"][0]["text"]
+
+
+def test_b1_the_provider_answers_after_json_nested_past_the_recursion_limit():
+    deep = '{"jsonrpc":"2.0","id":1,"method":"ping","params":' + "[" * 50000 + "]" * 50000 + "}"
+    out = _serve(deep + "\n" + PING)
+    assert out[-1] == {"jsonrpc": "2.0", "id": 2, "result": {}}, out
+    assert "error" in out[0], out
+
+
+def test_b1_an_error_inside_a_method_is_answered_with_its_id(monkeypatch):
+    from claude_session import codex_statusline
+    monkeypatch.setattr(codex_statusline, "respond",
+                        lambda m, p: (_ for _ in ()).throw(RuntimeError("made-up")))
+    out = _serve('{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
+    assert out == [{"jsonrpc": "2.0", "id": 7,
+                    "error": {"code": -32603, "message": "Internal error"}}], out
+
+
+class OtherAfter(OtherFirst):
+    """Review 2's p2: another Codex of the folder, begun just after the launch, whose turn
+    has ended and whose record is written before the chain's own child's (LATE, 2 s)."""
+
+    def spawn(self, argv, env):
+        self.n += 1
+        if self.n == 1:
+            t = time.time()
+            d = Path(env["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "rollout-other-made-up-0003.jsonl").write_text("".join(
+                json.dumps(l) + "\n" for l in (meta_line("made-up-0003", self.crate, t),
+                                               user_message(t, "another person's prompt"),
+                                               task_started(t), task_complete(t + 0.2))))
+        return Fx.spawn(self, argv, env)
+
+
+def test_b2_another_codex_begun_after_the_launch_is_not_the_childs(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(LATE.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = OtherAfter({**box["env"]}, box["crate"])
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "INT before its own turn ended" not in log, log
+    assert "INT after the turn" in log, log            # the child's own record is taken
+
+
+def test_b2_the_tag_is_read_from_the_first_user_message(tmp_path):
+    tag = "[agentik chain x 00ff00ff00ff00ff]"
+    p = tmp_path / "rollout-x.jsonl"
+    p.write_text(json.dumps(meta_line("made-up-0005", tmp_path, NOW)) + "\n")
+    assert codex_record.tagged(p, tag) is None                       # no prompt yet
+    with open(p, "a") as f:
+        f.write(json.dumps(user_message(NOW, "go on " + tag)) + "\n")
+    assert codex_record.tagged(p, tag) is True
+    q = tmp_path / "rollout-y.jsonl"
+    q.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0006", tmp_path, NOW), user_message(NOW, "a person's prompt"),
+        user_message(NOW, "later, quoting " + tag))))
+    assert codex_record.tagged(q, tag) is False                      # only the first counts
+
+
+NEWTHREAD = r"""#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message, checkpoint
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+n = 1 + sum(1 for l in (log.read_text().splitlines() if log.exists() else []) if l.startswith("start"))
+mark("start %d" % n)
+signal.signal(signal.SIGINT, lambda s, f: (mark("INT"), sys.exit(0)))
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+now = time.time()
+with open(d / ("rollout-a-%d-%d.jsonl" % (os.getpid(), n)), "a") as f:
+    for l in (meta_line("a-%d" % n, os.getcwd(), now), user_message(now, sys.argv[-1]),
+              turn_context(now), task_started(now), token_count(now), task_complete(now + 0.1)):
+        f.write(json.dumps(l) + "\n")
+if n > 1:
+    sys.exit(0)
+time.sleep(0.5)
+b = d / ("rollout-b-%d.jsonl" % os.getpid())        # a second thread of this folder, turn open
+t = time.time()
+with open(b, "a") as f:
+    for l in (meta_line("b", os.getcwd(), t), user_message(t, "a new thread"), turn_context(t),
+              task_started(t), token_count(t)):
+        f.write(json.dumps(l) + "\n")
+mark("B open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
+time.sleep(2.0)
+with open(b, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("B end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def test_b3_a_second_record_with_its_turn_open_holds_the_restart(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(NEWTHREAD.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"]})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "B open" in log and "INT" in log and log.index("B end") < log.index("INT"), log
+    assert len(_starts(log)) == 2, log                  # the restart follows once B's turn ends
+    held = [l for l in fx.said if "has its turn open" in l]
+    assert len(held) == 1, fx.said                      # said once
+
+
+def test_b4_status_resolves_host_before_formatting(box):
+    env = {**_record(box, 50000), "CLAUDE_CODE_SESSION_ID": "other-session"}
+    _record(box, 170000, tid="other-thread-0002")
+    for flags in ([], ["--host", "codex"]):
+        rc, out, err = _run(box, "status", "--json", *flags, env=env)
+        assert rc == 0, (out, err)
+        doc = json.loads(out)
+        assert doc["host"] == "codex" and doc["thread_id"] == env["CODEX_THREAD_ID"]
+        assert doc["context"] == 50000 and doc["window"] == 200000
+    rc, out, err = _run(box, "status", "--host", "claude", "--json", env=env)
+    assert rc == 2 and "no meter" in err
+    # Both session types use the same state root, and a Codex call also writes activity.
+    for host, sid in (("claude", "other-session"), ("codex", env["CODEX_THREAD_ID"])):
+        call = {"tool_name": "Bash", "tool_input": {"command": "pwd"},
+                "cwd": str(box["crate"]), "session_id": sid}
+        p = subprocess.run([sys.executable, "-m", "claude_session", "hook", "--host", host,
+                            "PreToolUse"], text=True, input=json.dumps(call), capture_output=True,
+                           env={**box["env"], **env}, cwd=box["crate"])
+        assert p.returncode == 0, (p.stdout, p.stderr)
+    expected = {"claude": ["other-session"], "codex": [env["CODEX_THREAD_ID"], "other-thread-0002"]}
+    for hosts in (["claude"], ["codex"], ["claude", "codex"]):
+        flags = ["--host", hosts[0]] if len(hosts) == 1 else []
+        rc, out, err = _run(box, "status", "--all", "--json", *flags, env=env)
+        assert rc == 0, (out, err)
+        rows = json.loads(out)["sittings"]
+        assert sorted((r.get("host", "claude"), r["session_id"]) for r in rows) == sorted(
+            (host, sid) for host in hosts for sid in expected[host])
+    rc, out, err = _run(box, "status", "--all", env=env)
+    assert rc == 0 and "codex" in out.lower()
+
+
+@pytest.mark.parametrize("env", [{"CODEX_THREAD_ID": "missing-thread"}, {"AGENTIK_CODEX_CHAIN": "demo"}])
+def test_unavailable_thread_never_borrows_another(box, env):
+    _record(box, 50000)
+    rc, out, err = _run(box, "status", "--json", env=env)
+    assert rc == 1 and json.loads(out)["available"] is False, (out, err)
+
+
+@pytest.mark.parametrize("n,check,stop", [
+    (206719, False, False), (206720, True, False), (232559, True, False), (232560, True, True)])
+def test_live_window_thresholds(box, n, check, stop):
+    env = _record(box, n)
+    p = codex_record.by_thread(codex_record.sessions(box["env"]), env["CODEX_THREAD_ID"])
+    p.write_text(p.read_text().replace('"model_context_window": 200000', '"model_context_window": 258400'))
+    rc, out, err = _run(box, "status", "--json", env=env)
+    assert rc == 0, (out, err)
+    doc = json.loads(out)
+    assert (doc["checkpoint_tokens"], doc["exit_tokens"]) == (206720, 232560)
+    assert doc["checkpoint"] is check and doc["exit"] is stop
+    rc, out, err = _run(box, "status", env=env)
+    assert ("CHECKPOINT:" in out) is check and ("EXIT:" in out) is stop
+
+
+def test_limits_need_positive_evidence():
+    week = {"window_minutes": 10080, "used_percent": 5}
+    assert codex_record.five_hour({"primary": week}) == "unknown"
+    assert codex_record.five_hour({"primary": {"window_minutes": 300, "unlimited": True}}) == "absent"
+
+
+# ---- The owner's B6: Codex starts in Auto-review mode by default -----------------------------
+
+AUTO = ["--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+        "-c", "approvals_reviewer=auto_review"]
+
+
+def test_b6_each_start_carries_auto_review_before_the_persons_options(box):
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert len(starts) == 2, log
+    assert starts[0][:len(AUTO)] == AUTO and starts[0][len(AUTO):len(AUTO) + 3] == [
+        "-m", "made-up", "--"], starts
+    assert starts[1][:len(AUTO) + 3] == starts[0][:len(AUTO) + 3], starts   # the restart's too
+    assert not any("deferred" in l or "Auto-review" in l for l in said), said
+
+
+@pytest.mark.parametrize("opts", [
+    ["-s", "read-only"], ["--sandbox", "danger-full-access"], ["--sandbox=read-only"],
+    ["-a", "never"], ["--ask-for-approval", "untrusted"], ["--ask-for-approval=never"],
+    ["-c", "approvals_reviewer=user"], ["--config", "approvals_reviewer=user"],
+    ["--config=approvals_reviewer=user"], ["-c", "sandbox_mode=read-only"],
+    ["-c", "approval_policy=never"], ["-c", " approval_policy = \"never\""],
+    ["--dangerously-bypass-approvals-and-sandbox"], ["--yolo"],
+])
+def test_b6_an_option_of_the_persons_own_suppresses_all_three(box, opts):
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up", *opts])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert len(starts) == 2, log
+    for st in starts:
+        assert st[:-1] == ["-m", "made-up", *opts, "--"], st
+    told = [l for l in said if "Auto-review" in l]
+    assert len(told) == 1 and opts[0].split("=")[0] in told[0], said
+
+
+def test_b6_another_config_key_keeps_auto_review(box):
+    rc, said, log, c = _chain(box, "quit", args=["-c", "model_reasoning_effort=high"])
+    st = json.loads(_starts(log)[0].split(" ", 2)[2])
+    assert st[:len(AUTO)] == AUTO and st[len(AUTO):len(AUTO) + 2] == [
+        "-c", "model_reasoning_effort=high"], st
+
+
+# ---- build 4, C1 (review 3, F1): a resumed older thread of this folder, mid-turn ----------
+
+RESUMED = NEWTHREAD.split("time.sleep(0.5)\n")[0] + r"""time.sleep(0.5)
+old = pathlib.Path(os.environ["OLD_RECORD"])      # /resume: the old thread's file, appended
+with open(old, "a") as f:
+    t = time.time()
+    for l in (user_message(t, "resumed"), turn_context(t), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+mark("old open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
+time.sleep(2.0)
+with open(old, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("old end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def _old_record(folder, cwd, t0, sid="made-up-0010", open_turn=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    p = folder / f"rollout-old-{sid}.jsonl"
+    lines = [meta_line(sid, cwd, t0), user_message(t0, "an hour ago"), task_started(t0)]
+    if not open_turn:
+        lines.append(task_complete(t0 + 1))
+    p.write_text("".join(json.dumps(l) + "\n" for l in lines))
+    return p
+
+
+def test_c1_a_resumed_older_thread_mid_turn_holds_the_restart(box):
+    """Review 3's probe r3c: the old thread's turn, resumed after the start, ends before the
+    interrupt, and the restart follows."""
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    old = _old_record(d, box["crate"], time.time() - 3600)
+    (box["stubs"] / "codex").write_text(
+        RESUMED.replace("{python}", sys.executable)
+        .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"], "OLD_RECORD": str(old)})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "old end" in log and "INT" in log and log.index("old end") < log.index("INT"), log
+    assert len(_starts(log)) == 2, log
+    held = [l for l in fx.said if "begun before this start" in l and str(old) in l]
+    assert len(held) == 1, fx.said
+
+
+def _here(tmp_path):
+    root = tmp_path / "sessions"
+    day = root / time.strftime("%Y/%m/%d")
+    day.mkdir(parents=True)
+    here = tmp_path / "here"
+    here.mkdir()
+    since = time.time()
+    own = day / "rollout-own.jsonl"
+    own.write_text(json.dumps(meta_line("own", here, since)) + "\n")
+    return root, day, here, since, own
+
+
+def test_c1_an_older_thread_of_an_earlier_day_written_since_the_start_holds(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    back = root / time.strftime("%Y/%m/%d", time.localtime(since - 5 * 86400))
+    old = _old_record(back, here, since - 5 * 86400, open_turn=True)
+    why = codex_record.other_open(root, here, since, own)
+    assert why is not None and str(old) in why and "turn open" in why, why
+
+
+def test_c1_an_older_thread_open_but_not_written_since_the_start_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    old = _old_record(day, here, since - 3600, open_turn=True)
+    os.utime(old, (since - 1, since - 1))          # inside the files' slack, before the start
+    assert codex_record.other_open(root, here, since, own) is None
+
+
+def test_c1_an_older_thread_whose_newest_line_is_after_the_start_holds(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    old = _old_record(day, here, since - 3600, open_turn=True)
+    with open(old, "a") as f:
+        f.write(json.dumps(token_count(since + 0.5)) + "\n")
+    os.utime(old, (since - 1, since - 1))          # the file's time says before; its line, after
+    assert codex_record.other_open(root, here, since, own) is not None
+
+
+def test_c1_an_older_thread_of_another_folder_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _old_record(day, elsewhere, since - 3600, open_turn=True)
+    assert codex_record.other_open(root, here, since, own) is None
+
+
+# ---- build 4, C2 (review 3, F2): an unread record holds only where it may be this folder's --
+
+def _first_line_cut(cwd, t):
+    """A session_meta line Codex has begun to write: no newline yet, so it does not read."""
+    return json.dumps(meta_line("made-up-0011", cwd, t))[:-20]
+
+
+def test_c2_another_folders_record_whose_first_line_does_not_read_does_not_hold(tmp_path):
+    """Review 3's probe: another folder's record, its first line over the reader's cap."""
+    root, day, here, since, own = _here(tmp_path)
+    big = meta_line("made-up-0012", tmp_path / "elsewhere", since - 3600)
+    big["payload"]["instructions"] = "y" * (1 << 20)
+    (day / "rollout-elsewhere-big.jsonl").write_text(json.dumps(big) + "\n")
+    (day / "rollout-elsewhere-cut.jsonl").write_text(_first_line_cut(tmp_path / "elsewhere",
+                                                                      since))
+    assert codex_record.other_open(root, here, since, own, settle=60) is None
+
+
+def test_c2_another_folders_empty_record_does_not_hold_past_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    (day / "rollout-starting-elsewhere.jsonl").write_text("")
+    assert codex_record.other_open(root, here, since, own, now=time.time() + 61,
+                                   settle=60) is None
+
+
+def test_c2_an_empty_record_from_before_the_start_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    e = day / "rollout-empty-before.jsonl"
+    e.write_text("")
+    os.utime(e, (since - 1, since - 1))
+    assert codex_record.other_open(root, here, since, own, settle=60) is None
+
+
+def test_c2_a_fresh_empty_record_holds_then_stops_after_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    e = day / "rollout-starting.jsonl"
+    e.write_text("")
+    why = codex_record.other_open(root, here, since, own, now=time.time(), settle=60)
+    assert why is not None and str(e) in why and "may be this folder's" in why, why
+    assert "begun at or after this start" not in why, why
+    assert codex_record.other_open(root, here, since, own, now=time.time() + 61,
+                                   settle=60) is None
+
+
+def test_c2_an_unread_record_of_this_folder_holds_past_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    cut = day / "rollout-cut-here.jsonl"
+    cut.write_text(_first_line_cut(here, since))
+    why = codex_record.other_open(root, here, since, own, now=time.time() + 61, settle=60)
+    assert why is not None and str(cut) in why and "of this folder" in why, why
+
+
+TWOHOLDS = NEWTHREAD.split("time.sleep(0.5)\n")[0] + r"""time.sleep(0.5)
+b = d / ("rollout-b-%d.jsonl" % os.getpid())        # a new thread of this folder, turn open
+old = pathlib.Path(os.environ["OLD_RECORD"])        # and a resumed older one, turn open
+t = time.time()
+with open(b, "a") as f:
+    for l in (meta_line("b", os.getcwd(), t), user_message(t, "a new thread"), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+with open(old, "a") as f:
+    for l in (user_message(t, "resumed"), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+mark("both open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
+time.sleep(1.5)
+with open(b, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("B end")
+time.sleep(1.5)
+with open(old, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("old end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def test_c2_two_holds_in_turn_print_two_lines(box):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    old = _old_record(d, box["crate"], time.time() - 3600)
+    (box["stubs"] / "codex").write_text(
+        TWOHOLDS.replace("{python}", sys.executable)
+        .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"], "OLD_RECORD": str(old)})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "old end" in log and "INT" in log and log.index("old end") < log.index("INT"), log
+    held = [l for l in fx.said if "has its turn open" in l]
+    assert len(held) == 2 and "rollout-b-" in held[0] and str(old) in held[1], fx.said
+
+
+def test_checkpoint_generation_commit_and_edits(box):
+    _, _, _, c = _chain(box, "quit")
+    env = {"AGENTIK_HOST": "codex", "AGENTIK_CHAIN": c.name, "AGENTIK_CHAIN_GEN": "1"}
+    p = Path(NOTE)
+    p.parent.mkdir(parents=True)
+    p.write_text("## Next act\nRESPAWN: ready\n")
+    args = ["checkpoint", "--commit", NOTE, "--respawn", "--charter", NOTE]
+    from claude_session import gate
+    repo = box["tmp"] / "other"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "--allow-empty", "-qm", "initial"], check=True)
+    active = gate.enqueue(box["state"], repo, ["true"], env, [], 10, "active", None, NOW)
+    gate.enqueue(box["state"], repo, ["true"], {"CLAUDE_SESSION_CHAIN": c.name},
+                 [], 10, "other", None, NOW)
+    target = c.home / "handoff-gen-1.json"
+    assert _run(box, *args, env={**env, "AGENTIK_CHAIN_GEN": "0"})[0] != 0
+    assert not target.exists()
+    Path("excluded").write_text("unrelated")
+    subprocess.run(["git", "add", "excluded"], check=True)
+    hook = Path(".git/hooks/pre-commit")
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o700)
+    assert _run(box, *args, env=env)[0] != 0 and not target.exists()
+    hook.unlink()
+    rc, out, err = _run(box, *args, env=env)
+    assert rc == 0, (out, err)
+    assert subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"]).decode().strip() == NOTE
+    doc = json.loads(target.read_text())
+    assert [j["job_id"] for j in doc["pending_gate_jobs"]] == [active["id"]]
+    p.with_name("2026-12-20-99.md").write_text("## Next act\nRESPAWN: unrelated\n")
+    assert codex_chain.verified(c.home, 1, c.cwd) == doc
+    for field, bad in (("gen", 2), ("commit_sha", "0"*40), ("blob_sha", "0"*40),
+                       ("pending_gate_jobs", [{}]), ("charter_path", "../" + NOTE)):
+        target.write_text(json.dumps({**doc, field: bad}))
+        with pytest.raises(ValueError):
+            codex_chain.verified(c.home, 1, c.cwd)
+    target.write_text(json.dumps(doc))
+    p.write_text("## Next act\nRESPAWN: edited\n")
+    with pytest.raises(ValueError):
+        codex_chain.verified(c.home, 1, c.cwd)
+    _, _, _, c = _chain(box, "quit")
+    with pytest.raises(ValueError):
+        codex_chain.verified(c.home, 1, c.cwd)
+
+
+def test_cross_host_job_handoff_and_inspection(box):
+    from claude_session import gate
+    _, _, _, c = _chain(box, "quit")
+    env = {"AGENTIK_HOST": "codex", "AGENTIK_CHAIN": c.name, "AGENTIK_CHAIN_GEN": "1"}
+    repo = box["tmp"] / "component"
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    repo.mkdir()
+    git("init", "-q")
+    git("checkout", "-qb", "topic")
+    git("commit", "--allow-empty", "-qm", "first")
+    sha = git("rev-parse", "HEAD")
+    job = gate.enqueue(box["state"], repo, ["true"], {"CLAUDE_SESSION_CHAIN": c.name},
+                       [], 30, "work", None, NOW)
+    gid = job["id"]
+    p = Path(NOTE)
+    p.parent.mkdir(parents=True)
+    p.write_text("## Next act\nRESPAWN: land topic " + sha[:9] + "\nVerify install\n")
+    rc, out, err = _run(box, "checkpoint", "--commit", NOTE, "--pending-gate", gid, env=env)
+    assert rc == 0, (out, err)
+    target = c.home / "handoff-gen-1.json"
+    saved = json.loads(target.read_text())
+    assert saved["pending_gate_jobs"] == [{"job_id": gid, "repo": str(repo), "branch": "topic",
+                                           "expected_sha": sha}]
+    env = {"AGENTIK_HANDOFF": str(target)}
+
+    def inspect():
+        rc, out, err = _run(box, "resume", "--inspect", "--json", env=env)
+        assert rc == 0, (out, err)
+        doc = json.loads(out)
+        assert len(doc["jobs"]) == 1
+        return doc, doc["jobs"][0]
+
+    assert inspect()[1]["state"] == "queued"
+    result = gate.result_path(box["state"], gid)
+    result.parent.mkdir(parents=True)
+    def finish(exit_code, head):
+        result.write_text(json.dumps({"id": gid, "repo": str(repo), "head": head,
+                                      "exit": exit_code, "ended": NOW, "chain": c.name}))
+    finish(1, sha)
+    assert inspect()[1]["state"] == "failed"
+    finish(0, "0"*40)
+    assert inspect()[1]["state"] == "mismatch"
+    finish(0, sha)
+    assert inspect()[1]["state"] == "passed"
+    passed = json.loads(result.read_text())
+    result.write_text(json.dumps(dict(passed, dirty={"start": 2, "end": 0})))
+    doc, report = inspect()
+    assert report["state"] == "passed" and report["clean_check"] is False
+    assert doc["next_act"].startswith("Reconcile") and "dirty" in doc["next_act"]
+    result.write_text(json.dumps(dict(passed, dirty={"start": 0, "end": 0})))
+    assert inspect()[1]["clean_check"] is True
+    git("commit", "--allow-empty", "-qm", "second")
+    assert inspect()[1]["moved"]
+    git("update-ref", "refs/remotes/origin/main", sha)
+    doc, report = inspect()
+    assert report["on_origin_main"] is True and doc["next_act"] == "Verify install"
+    assert target.read_bytes() and not gate.chain_inbox(box["state"], c.name).exists()
+
+
+def test_codex_guard_paths_and_outputs(box, monkeypatch):
+    from claude_session import codex_hooks as ch, hooks
+    cwd = box["crate"]
+    (cwd / ".claude").mkdir(exist_ok=True)
+    (cwd / ".claude" / "edit-gates").write_text("AGENTS.md\n")
+    (cwd / "alias").symlink_to(cwd / "AGENTS.md")
+    env = {**box["env"], "CODEX_THREAD_ID": "thread-2"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    event = "PreToolUse"
+
+    def pre(body):
+        return ch.handle(event, {"cwd": str(cwd), "tool_name": "apply_patch",
+                                 "tool_input": {"command": "*** Begin Patch\n" + body +
+                                                "\n*** End Patch"}}, env)
+
+    for body in ["*** Add File: AGENTS.md\n+x", "*** Update File: foo\n*** Move to: alias\n-x\n+y",
+                 "*** Delete File: " + str(cwd / "AGENTS.md"), "*** Update File: x\noops",
+                 "*** Unknown: x", "*** Delete File: x\n*** Move to: y", "*** Add File: "]:
+        assert pre(body)["hookSpecificOutput"]["permissionDecision"] == "deny", body
+    assert ch.paths("*** Begin Patch\n*** Add File: x\n+one\n*** Update File: y\n"
+                    "*** Move to: z\n@@\n-old\n+new\n*** Delete File: w\n*** End Patch") == [
+                        "x", "y", "z", "w"]
+    assert ch.output(event, {"hookSpecificOutput": {"permissionDecision": "allow",
+                                                     "updatedInput": {}, "other": 1}}) == {}
+    asked = ch.output(event, {"hookSpecificOutput": {"permissionDecision": "ask",
+                                                     "permissionDecisionReason": "why"}})
+    assert "why" in str(asked) and "permissionDecision" not in str(asked)
+    assert ch.handle("PreCompact", {"trigger": "auto"}, env)["continue"] is False
+    assert ch.observed(env)["thread_id"] == "thread-2"
+    assert ch.observed({**env, "CODEX_THREAD_ID": "other"}) == {}
+    monkeypatch.setitem(hooks.HANDLERS, event, lambda p: 1 / 0)
+    assert pre("*** Delete File: x")["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_codex_hook_meter_and_denial(box):
+    env = {**box["env"], **_record(box, 164000)}
+    (box["crate"] / "CLAUDE.md").write_text("36. **Commits.** Commit by explicit path.\n")
+    args = ["hook", "--host", "codex", "PreToolUse"]
+    call = {"tool_name": "Bash", "tool_input": {"command": "git add -A"},
+            "cwd": str(box["crate"]), "session_id": env["CODEX_THREAD_ID"]}
+    p = subprocess.run([sys.executable, "-m", "claude_session", *args], text=True,
+                       input=json.dumps(call), capture_output=True, env=env, cwd=box["crate"])
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "CHECKPOINT" in p.stdout
+    path = box["state"] / "sessions" / env["CODEX_THREAD_ID"] / "meter.json"
+    assert json.loads(path.read_text())["pct_context"] == 82
+
+
+def test_codex_process_cleanup(box, monkeypatch):
+    from unittest.mock import Mock
+    from claude_session import codex_process as cp
+    helper = Mock()
+    monkeypatch.setattr(cp.sys, "platform", "darwin")
+    popen = Mock(return_value=helper)
+    monkeypatch.setattr(cp.subprocess, "Popen", popen)
+    with pytest.raises(RuntimeError):
+        with cp.awake():
+            raise RuntimeError("cut")
+    assert popen.call_args[0][0][:2] == ["/usr/bin/caffeinate", "-i"]
+    helper.terminate.assert_called_once()
+    helper.wait.assert_called_once()
+    fx = codex_chain.Effects()
+    fx.log = box["tmp"] / "chain.log"
+    fx.say("hold")
+    assert "hold" in fx.log.read_text()
+    c = codex_chain.Chain("demo", [], "start", box["state"], fx, {}, cwd=box["crate"])
+    old = c._trap()
+    try:
+        assert signal.getsignal(signal.SIGTTOU) == signal.SIG_IGN
+    finally:
+        c._untrap(old)
+
+
+def test_codex_forced_screen_restoration(monkeypatch):
+    from claude_session import codex_process as cp
+    writes = []
+    monkeypatch.setattr(cp.os, "isatty", lambda fd: True)
+    monkeypatch.setattr(cp.os, "write", lambda fd, data: writes.append(data))
+    cp.restore_screen()
+    assert b"\x1b[?1049l" in b"".join(writes)
+
+
+def test_codex_read_only_preflight(box, monkeypatch):
+    from claude_session import codex_ready as ready
+    env = box["env"]
+    folder = Path(env["CODEX_HOME"])
+    folder.mkdir()
+    (folder / "config.toml").write_text("[features]\nhooks = false\n")
+    monkeypatch.setattr(ready, "configured", lambda env: (True, True))
+    monkeypatch.setattr(ready, "owner_confirmation", lambda env: True)
+    monkeypatch.setattr(ready, "version", lambda env: True)
+    monkeypatch.setattr(ready, "loadable", lambda env: True)
+    doc = ready.doctor(env, box["crate"])
+    assert doc["configured"] and not doc["loadable"] and not doc["observed"]
+    assert not doc["ok"] and not doc["prelaunch"]
+    (folder / "config.toml").write_text("[features]\nhooks = true\n")
+    monkeypatch.setattr(ready, "policy_active", lambda env: True)
+    doc = ready.doctor(env, box["crate"])
+    assert doc["prelaunch"] and doc["loadable"] and not doc["observed"]
+    assert not (box["home"] / ".local").exists()
+    monkeypatch.setattr(ready, "owner_confirmation", lambda env: False)
+    assert not ready.doctor(env, box["crate"])["prelaunch"]
+    assert ready.options([], doc)[:4] == ["--sandbox", "workspace-write",
+                                          "--ask-for-approval", "never"]
+    for option in ["--yolo", "--dangerously-bypass-hook-trust", "--add-dir", "-c",
+                   "--profile", "--config=features.hooks=false", "-aon-request"]:
+        with pytest.raises(ValueError):
+            ready.options([option], doc)
+
+
+def test_codex_diagnose_refuses_without_config_and_writes_nothing(box):
+    before = list(box["state"].rglob("*"))
+    for args in (["doctor", "--host", "codex", "--json"],
+                 ["run", "--host", "codex", "--unattended", "--diagnose"]):
+        rc, out, err = _run(box, *args)
+        assert rc == 1 and json.loads(out)["ok"] is False, (rc, out, err)
+    assert not box["log"].exists()
+    assert list(box["state"].rglob("*")) == before
+
+
+def test_codex_unattended_probe_only_once(box, monkeypatch):
+    from claude_session import codex_hooks as ch, codex_ready as ready, hooks
+    env = {**box["env"], **_record(box, 50000), "AGENTIK_CHAIN": "isolated",
+           "AGENTIK_CHAIN_GEN": "1", "AGENTIK_CODEX_WORK": "isolated task"}
+    monkeypatch.setitem(hooks.HANDLERS, "PreToolUse", lambda p: {})
+    pre = {"cwd": str(box["crate"]), "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+    assert "deny" in str(ch.handle("PreToolUse", pre, env))
+    assert not ready.observed(env, 0)
+    pre["tool_input"]["command"] = ready.PROBE
+    response = ch.handle("PreToolUse", pre, env)
+    assert "isolated task" in str(response)
+    assert ready.observed(env, 0)
+    assert not ready.observed(dict(env, AGENTIK_CHAIN_GEN="2"), 0)
+    assert not ready.observed(env, time.time() + 1)
+    assert not ch.handle("PreToolUse", pre, env)
+
+
+def test_codex_first_turn_guard_deadline(box, monkeypatch):
+    from claude_session import codex_ready as ready
+    monkeypatch.setattr(ready, "doctor", lambda env, cwd: {"prelaunch": True, "roots": []})
+    fx = Fx({**box["env"], "STUB_PLAN": "plain"})
+    c = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True,
+                          record_wait=1, poll=0.1)
+    assert c.run() == 1
+    log = box["log"].read_text()
+    assert "private task" not in log and "never" in log and "TERM" in log
+    assert any("no verified guard" in line for line in fx.said)
+
+
+def test_codex_installed_guard_files_and_policy(box):
+    from claude_session import codex_ready as ready
+    local = box["home"] / ".local/bin"
+    local.mkdir(parents=True)
+    env = dict(box["env"], PATH=str(local) + ":" + box["env"]["PATH"])
+    for plugin, files in ready.OWNER_FILES.items():
+        launcher = local / ("agentik-" + plugin)
+        source = ROOT.parent / plugin / "plugin/lib"
+        if not source.is_dir():
+            pytest.skip("this fixture requires the suite checkout")
+        tree = box["tmp"] / plugin
+        names = list(files)
+        if plugin == "session":
+            names.extend("claude_session/" + f for f in ("codex_hooks.py", "codex_ready.py", "cli.py"))
+        for relative in names:
+            dest = tree / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes((source / relative).read_bytes())
+        launcher.write_text("#!/bin/sh\nTREE='" + str(tree) + "'\nexit 1\n")
+        launcher.chmod(0o755)
+    assert ready.owner_confirmation(env)
+    (box["tmp"] / "harness/agentik_suite/send.py").write_text("# older\n")
+    assert not ready.owner_confirmation(env)
+    current = Path(env["CODEX_HOME"])
+    stub = local / "agentik-harness"
+    fresh = [{"target": str(current / rel), "status": "fresh"}
+             for rel in ("hooks.json", "rules/agentik.rules")]
+    status = {"host": "codex", "ok": True, "actions": fresh, "dry_run": True}
+    stub.write_text("#!/bin/sh\necho '" + json.dumps(status) + "'\n")
+    assert ready.configured(env) == (True, True)
+    stub = box["stubs"] / "codex"
+    stub.write_text("#!/bin/sh\necho '{\"decision\":\"forbidden\"}'\n")
+    assert ready.policy_active(env)
+    stub.write_text("#!/bin/sh\necho '{\"decision\":\"allow\"}'\n")
+    assert not ready.policy_active(env)
+
+
+def test_codex_excludes_nested_and_detached_worktrees(box):
+    from claude_session import codex_ready as ready
+    main = box["tmp"] / "product"
+    env = box["env"]
+    def git(*words):
+        subprocess.check_call(["git", "-C", str(main), *words], env=env)
+    main.mkdir()
+    git("init", "-q")
+    git("commit", "--allow-empty", "-qm", "fixture")
+    child = main / ".claude/worktrees/topic"
+    check = main / ".claude/worktrees/publish-check-fixture"
+    git("worktree", "add", "-qb", "topic", str(child))
+    git("worktree", "add", "-q", "--detach", str(check))
+    (box["crate"] / "suite.json").write_text(json.dumps({"repos": [{"name": "product"}]}))
+    roots = {Path(row) for row in ready.roots(env, box["crate"])}
+    assert child.resolve() in roots and check.resolve() not in roots and main.resolve() not in roots
+    assert not any(a in b.parents for a in roots for b in roots)
+
+
+def test_codex_doctor_loads_installed_adapter_without_writes(box, monkeypatch):
+    import shutil
+    from claude_session import codex_ready as ready, install, SEMVER
+    env = dict(box["env"], AGENTIK_PYTHON=sys.executable)
+    for key in ("owner_confirmation", "policy_active", "version"):
+        monkeypatch.setattr(ready, key, lambda env: True)
+    monkeypatch.setattr(ready, "configured", lambda env: (True, True))
+    launcher = box["home"] / ".local/bin/agentik-session"
+    launcher.parent.mkdir(parents=True)
+    tree = box["home"] / ".local/share/agentik-session/fixture"
+    shutil.copytree(ROOT / "plugin/lib", tree, ignore=shutil.ignore_patterns("__pycache__"))
+    launcher.write_text(install.launcher_text(tree, SEMVER))
+    launcher.chmod(0o755)
+    before = list(box["home"].rglob("*"))
+    doc = ready.doctor(env, box["crate"])
+    assert doc["prelaunch"] and doc["loadable"] and not doc["observed"], doc
+    assert list(box["home"].rglob("*")) == before
+    for entry in ("agentik-session", "claude_session/codex_record.py"):
+        target = tree / entry
+        target.rename(tree / "saved")
+        doc = ready.doctor(env, box["crate"])
+        assert not doc["loadable"] and not doc["prelaunch"] and not doc["ok"], doc
+        (tree / "saved").rename(target)
+
+
+def test_codex_named_landing_and_follow_up_without_pending_job(box):
+    from claude_session import resume
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True, env=box["env"]).strip()
+    git("commit", "--allow-empty", "-qm", "first")
+    git("branch", "finished")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = git("rev-parse", "--short", "HEAD")
+    def next_act(action, jobs=()):
+        return resume._next("## Next act\nRESPAWN: " + action + "\nNext item\n", jobs, box["crate"])
+    assert next_act("land finished") == "Next item"
+    assert next_act("land " + sha + " and verify installation") == "verify installation"
+    assert next_act("land finished, then verify installation.") == "verify installation."
+    assert next_act("land unknown").startswith("Reconcile")
+    assert next_act("land unfinished").startswith("Reconcile")
+    assert next_act("land finished and land unknown").startswith("Reconcile")
+    evidence = dict(job_id="demo", branch="finish", expected_sha="a"*40, moved=True,
+                    on_origin_main=True, state="passed")
+    assert next_act("land finish-extra", [evidence]).startswith("Reconcile")
+    assert next_act("verify installation then land finished").startswith("verify installation")
+
+
+def test_codex_wait_chain_releases_power_on_interrupt(box, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from claude_session import cli, codex_process as cp, gate
+    helper = Mock()
+    monkeypatch.setattr(cp.sys, "platform", "darwin")
+    popen = Mock(return_value=helper)
+    monkeypatch.setattr(cp.subprocess, "Popen", popen)
+    env = dict(box["env"], AGENTIK_CHAIN="fixture", CODEX_THREAD_ID="thread")
+    monkeypatch.setattr(gate, "chain_taker", lambda root, env, sid: gate.environment_chain(env))
+
+    def wait(root, name, sid, timeout):
+        assert sid == "thread" and name == "codex:fixture"
+        assert popen.called and not helper.terminate.called
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gate, "wait_chain", wait)
+    args = SimpleNamespace(id=None, strict=False, json=False, timeout=5)
+    with pytest.raises(KeyboardInterrupt):
+        cli._gate_wait_chain(box["state"], args, env)
+    helper.terminate.assert_called_once()
+    helper.wait.assert_called_once()
+
+
+@pytest.mark.skipif(not Path("/bin/zsh").exists(), reason="requires interactive zsh")
+@pytest.mark.parametrize("finish", ["interrupt", "terminate"])
+def test_codex_zsh_job_control(box, finish):
+    """A real controlling terminal, a disposable shell and a foreground TUI surrogate."""
+    import pty
+    import select
+    import shlex
+
+    stub = box["stubs"] / "codex"
+    stub.write_text("#!" + sys.executable + "\n" + r'''
+import os, signal
+
+def report(what):
+    print(what, os.getpid(), os.getppid(), os.tcgetpgrp(0) == os.getpgrp(), flush=True)
+
+signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGCONT, lambda *_: report("continued"))
+report("started")
+while True:
+    if input() == "pause":
+        os.kill(0, signal.SIGTSTP)
+''')
+    env = {**box["env"], "ZDOTDIR": str(box["home"]), "PS1": "ready%# ",
+           "TERM": "dumb", "HISTFILE": "/dev/null"}
+    shell, master = pty.fork()
+    if shell == 0:
+        os.execve("/bin/zsh", ["zsh", "-fi"], env)
+    buf = bytearray()
+
+    def expect(pattern):
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            match = re.search(pattern, buf)
+            if match:
+                groups = match.groups()
+                del buf[:match.end()]
+                return groups
+            if select.select([master], [], [], 0.1)[0]:
+                block = os.read(master, 4096)
+                if not block:
+                    break
+                buf.extend(block)
+        pytest.fail("missing %r in %r" % (pattern, bytes(buf)[-600:]))
+
+    prompt = rb"ready[%#] "
+    child = None
+    try:
+        expect(prompt)
+        cmd = shlex.join([sys.executable, "-m", "claude_session", "run", "--host", "codex"])
+        os.write(master, (cmd + "\n").encode())
+        pid, parent = expect(rb"started (\d+) (\d+) True")
+        child = int(pid)
+        for suspend in (b"\x1a", b"pause\n"):
+            os.write(master, suspend)
+            expect(prompt)
+            os.write(master, b"fg\n")
+            assert expect(rb"continued (\d+) (\d+) True") == (pid, parent)
+        if finish == "interrupt":
+            os.write(master, b"\x03")
+        else:
+            os.kill(int(parent), signal.SIGTERM)
+        expect(prompt)
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        child = None
+    finally:
+        if child:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        os.close(master)
+        try:
+            os.kill(shell, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(shell, 0)
+
+
+def test_codex_suspend_does_not_expire_record_watchdog(box, monkeypatch):
+    from unittest.mock import Mock
+    fx = Mock()
+    fx.wait.side_effect = [codex_chain._STOPPED, None, 0]
+    fx.now.side_effect = [10, 130, 131]
+    c = codex_chain.Chain("fixture", [], "work", box["state"], fx, {}, record_wait=5)
+    find = Mock(return_value=(None, False))
+    monkeypatch.setattr(c, "_find", find)
+    assert c._watch(Mock(), 9) == (0, None, None, None)
+    find.assert_called_once_with(9)
+    fx.suspend.assert_called_once()
+    fx.send.assert_not_called()
+
+
+def _footer(snapshot, now=NOW):
+    from claude_session import codex_statusline
+    tree = codex_statusline.render(snapshot, now)
+    assert tree["props"]["wrap"] == "wrap" and tree["props"]["rowGap"] == 0
+    return [(n["children"][0], n["props"].get("color")) for n in tree["children"]]
+
+
+@pytest.mark.parametrize("used,word,color", [
+    (19, "19% used", "green"), (80, "80% used", "green"), (80.5, "81% used", "yellow"),
+    (81, "81% used", "yellow"), (94, "94% used", "yellow"), (94.5, "95% used", "red"),
+    (95, "95% used", "red"), (103, "103% used", "red"), (0, "0% used", "green"),
+    (-1, "unknown", None), (True, "unknown", None), ("81", "unknown", None),
+    (float("inf"), "unknown", None), (float("nan"), "unknown", None)])
+def test_footer_consumption(used, word, color):
+    week = {"window_minutes": 10080, "used_percent": used}
+    limit = {"limit_id": "codex", "primary_limit": week}
+    other = {"limit_id": "other", "primary_limit": {**week, "used_percent": 77}}
+    snapshot = {"account": {"rate_limits": [other, limit]}}
+    assert _footer(snapshot)[1] == ("7d " + word, color or "primary")
+    assert not any(word.startswith("5h") for word, _ in _footer(snapshot))
+    assert _footer({"account": {"rate_limits": [other]}})[1] == ("7d unknown", "primary")
+
+
+def test_footer_windows():
+    limit = {"limit_id": "codex", "secondary_limit": {"window_minutes": 300, "unlimited": True},
+             "primary_limit": {"window_minutes": 10080, "used_percent": 19, "resets_at": NOW + 60}}
+    snapshot = {"account": {"rate_limits": [limit]}}
+    reset = time.strftime("%a %H:%M", time.localtime(NOW + 60))
+    for five in ({"unlimited": True, "used_percent": 0}, {}, {"used_percent": -1},
+                 {"used_percent": True}, {"used_percent": "0"}):
+        limit["secondary_limit"] = {"window_minutes": 300, **five}
+        assert _footer(snapshot)[1] == (f"7d 19% used (resets {reset})", "green")
+    limit["secondary_limit"] = {"window_minutes": 300, "used_percent": 50, "resets_at": NOW + 30}
+    assert _footer(snapshot)[1][0] == "5h 50% used (resets " + time.strftime(
+        "%H:%M", time.localtime(NOW + 30)) + ")"
+
+
+def test_footer_context(monkeypatch, tmp_path):
+    from claude_session import cli
+    ctx = {}
+    snapshot = {"thread": {"workspace": {"cwd": str(tmp_path)}, "usage": {"context": ctx}}}
+    monkeypatch.setattr(cli, "_codex_session", lambda *a: {"checkpoint_at": 0.8})
+    for count, pct, warning in [(0, 0, ""), (158605, 61, ""), (206719, 80, ""),
+                                (206720, 80, " CHECKPOINT"), (232559, 90, " CHECKPOINT"),
+                                (232560, 90, " EXIT")]:
+        ctx.update(used_tokens=count, context_window_size=258400, used_percentage=22)
+        assert _footer(snapshot)[0][0] == f"ctx {pct}%{warning} ({count / 1000:.1f}K/258.4K)"
+    ctx.update(used_tokens=158605)
+    monkeypatch.setattr(cli, "_codex_session", lambda *a: {"checkpoint_at": 0.6})
+    assert _footer(snapshot)[0][0] == "ctx 61% CHECKPOINT (158.6K/258.4K)"
+    ctx.clear()
+    ctx.update(used_percentage=42.5)
+    assert _footer(snapshot)[0][0] == "ctx 43%"
+    for bad in (None, -1, True, float("nan"), "0"):
+        ctx.update(used_percentage=bad, used_tokens=bad, context_window_size=100)
+        assert _footer(snapshot)[0] == ("ctx unknown", "primary")
+
+
+@pytest.mark.parametrize("finish", ["task_complete", "turn_aborted"])
+def test_footer_supervisor(box, monkeypatch, finish):
+    from unittest.mock import Mock
+    from claude_session import store
+    monkeypatch.setenv("XDG_STATE_HOME", box["env"]["XDG_STATE_HOME"])
+    fx = Mock()
+    c = codex_chain.Chain("fixture", [], "work", box["state"], fx,
+                          lambda: c.g, cwd=box["crate"])
+    c.env, c.gen, c.started = box["env"], 1, NOW
+    c.home.mkdir(parents=True)
+    launch = {"gen": 1, "cwd": c.cwd, "started": NOW}
+    path = c.home / "launch.json"
+    path.write_text(json.dumps(launch))
+    day = codex_record.sessions(c.env) / time.strftime("%Y/%m/%d", time.localtime(NOW))
+    own = _old_record(day, c.cwd, NOW)
+    worker = _old_record(day, c.cwd, NOW, "worker-0001", open_turn=True)
+    thread = {"id": "made-up-0010", "workspace": {"cwd": c.cwd}}
+    snap = {"thread": thread}
+    monkeypatch.setattr(c, "_find", lambda start: (codex_record.Reader(own), False))
+    proof = {"charter_path": NOTE}
+    verify = Mock(return_value=proof)
+    monkeypatch.setattr(codex_chain, "verified", verify)
+    monkeypatch.setattr(c, "_capped", lambda now: False)
+    clock = [NOW + 1]
+    fx.now.side_effect = lambda: clock[0]
+
+    def check(seconds, expected=None, color=None):
+        clock[0] = NOW + seconds
+        actual = [item for item in _footer(snap, clock[0]) if item[0].startswith("respawn")]
+        assert actual == ([(expected, color)] if expected else [])
+
+    def ticks():
+        c.g.update(floor=0, settle=60)
+        yield None
+        check(1, "respawn in 1:00", "yellow")
+        check(1.01, "respawn in 1:00", "yellow")
+        thread["id"] = "foreign-0001"
+        check(1)
+        thread["id"] = "made-up-0010"
+        thread["workspace"]["cwd"] = "/wrong"
+        check(1)
+        thread["workspace"]["cwd"] = c.cwd
+        path.write_text(json.dumps({**launch, "gen": 2}))
+        check(1)
+        path.write_text(json.dumps(launch))
+        check(20)
+        for tick, shown, color in [(50, "0:11", "yellow"), (51, "0:10", "red"), (60, "0:01", "red")]:
+            clock[0] = NOW + tick
+            yield None
+            check(tick, "respawn in " + shown, color)
+        check(61, "respawn in 0:00", "red")
+        yield None
+        check(61, "respawn held: another turn", "yellow")
+        with own.open("a") as f:
+            f.write(json.dumps(task_started(NOW + 62)) + "\n")
+        clock[0] = NOW + 62
+        yield None
+        check(62)
+        with own.open("a") as f:
+            f.write(json.dumps(task_complete(NOW + 63)) + "\n")
+        clock[0] = NOW + 63
+        yield None
+        check(63, "respawn in 1:00", "yellow")
+        c.g.update(floor=3664)
+        yield None
+        check(63, "respawn in 1:00:01", "yellow")
+        yield codex_chain._STOPPED
+        check(63)
+        c.g.update(floor=0, settle=0)
+        (c.home / "STOP").touch()
+        yield None
+        check(63, "respawn held: stop file", "yellow")
+        (c.home / "STOP").unlink()
+        monkeypatch.setattr(c, "_capped", lambda now: True)
+        yield None
+        check(63, "respawn held: restart cap", "yellow")
+        monkeypatch.setattr(c, "_capped", lambda now: False)
+        verify.side_effect = ValueError("changed")
+        yield None
+        check(63)
+        verify.side_effect = None
+        yield None
+        check(63, "respawn held: another turn", "yellow")
+        with worker.open("a") as f:
+            f.write(json.dumps({"type": "event_msg", "payload": {"type": finish}}) + "\n")
+        c.g.update(settle=60)
+        broken = Mock(side_effect=OSError("full"))
+        monkeypatch.setattr(store, "_write_private", broken)
+        yield None
+        broken.assert_called_once()
+        check(63)
+        c.g.update(settle=0)
+        yield None
+        check(63)
+        yield 0
+
+    fx.wait.side_effect = ticks()
+    proc = Mock()
+    assert c._watch(proc, NOW)[1] == "launcher"
+    fx.send.assert_called_once_with(proc, signal.SIGINT)
+
+
+def test_footer_stdio_thread_and_notice_validation(box, monkeypatch):
+    from claude_session import codex_countdown
+    monkeypatch.setenv("XDG_STATE_HOME", box["env"]["XDG_STATE_HOME"])
+    now = time.time()
+    cwd = str(box["crate"])
+    thread = {**SNAPSHOT["thread"], "workspace": {"cwd": cwd}, "id": "thread-0001",
+              "usage": {"context": {"used_tokens": 158605, "context_window_size": 258400}}}
+    launch = box["state"] / "respawn-codex" / "fixture" / "launch.json"
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps({"gen": 2, "started": now, "cwd": cwd}))
+    notice = codex_countdown.Notice(box["state"], "fixture", cwd)
+    notice.show(thread["id"], 2, now, now, now + 60)
+    assert notice.path.stat().st_mode & 0o777 == 0o600
+    states = [thread, {**thread, "id": "other-0001"}, {**thread, "agent": {"state": "working"}}]
+    account = {"rate_limits": [{"limit_id": "codex", "secondary_limit": {
+        "window_minutes": 10080, "used_percent": 19}}]}
+    params = [{"uri": "ui://agentik-session/band",
+               "_meta": {"com.openai/codex-statusline-state": {"account": account, "thread": th}}}
+              for th in states]
+    calls = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": "resources/read",
+                                "params": p}) + "\n" for i, p in enumerate(params))
+    result = subprocess.run([sys.executable, "-m", "claude_session", "codex-statusline"],
+                            env=box["env"], capture_output=True, text=True, check=True,
+                            input=calls, timeout=10)
+    first, other, resumed = [json.loads(json.loads(line)["result"]["contents"][0]["text"])
+                             for line in result.stdout.splitlines()]
+    assert first["children"][0]["children"][0].startswith("respawn in ")
+    assert first["children"][0]["props"]["color"] == "yellow"
+    assert first["children"][1:] == other["children"] == resumed["children"]
+    assert other["children"][0]["children"] == ["ctx 61% (158.6K/258.4K)"]
+    assert other["children"][1]["children"] == ["7d 19% used"]
+    assert [n["props"]["color"] for n in other["children"]] == [
+        "primary", "green", "primary", "primary"]
+    doc = json.loads(notice.path.read_text())
+    for bad in ({"gen": True}, {"at": now + 1}, {"deadline": "soon"}, {"hold": "unknown"},
+                {"chain": ".."}, {"started": now - 1}, {"thread": "other-0001"}):
+        notice.path.write_text(json.dumps({**doc, **bad}))
+        assert _footer({"thread": thread}, now)[0][0].startswith("ctx ")
+    for raw in ("{", " " * 65537 + json.dumps(doc)):
+        notice.path.write_text(raw)
+        assert _footer({"thread": thread}, now)[0][0].startswith("ctx ")

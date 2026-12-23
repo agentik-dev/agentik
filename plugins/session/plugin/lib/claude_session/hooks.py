@@ -454,6 +454,8 @@ def sittings(env, now: float) -> list:
     found = []
     for sid in names:
         a = _small_json(base / sid / ACTIVITY)
+        if a and a.get("host") == "codex":
+            continue  # Its rollout, not the shared activity stamp, supplies this row.
         at = _pct(a.get("at")) if a else None
         if at is not None and abs(now - at) <= OPEN_S:
             found.append((at, sid))
@@ -611,6 +613,8 @@ def _stamp(payload: dict, env, name: str, body: dict) -> None:
     try:
         sdir = _session_dir(payload.get("session_id"), env, fallback=False)
         if sdir is not None:
+            if name == ACTIVITY and payload.get("_agentik_host") == "codex":
+                body = dict(body, host="codex")
             store._write_private(sdir / name, json.dumps(body))
     except Exception:                                   # noqa: BLE001
         pass
@@ -3212,6 +3216,11 @@ def _with_gate(out: dict, event: str, lines: list[str]) -> dict:
 LINE_SHARE = 256                        # lines.SHARE: a hook's bytes kept for its line (R4)
 
 
+def _line_payload(payload: dict) -> dict:
+    """The Codex adapter marks its payload. Plain hook dispatch always selects Claude."""
+    return payload if payload.get("_agentik_host") == "codex" else dict(payload, _agentik_host="claude")
+
+
 def _line_take(payload: dict, env, start: bool = False, out: dict | None = None) -> str | None:
     """One line for this session, or None: on PostToolUse only while the handler's own
     output leaves the line its share (`out`). Never raises."""
@@ -3220,6 +3229,7 @@ def _line_take(payload: dict, env, start: bool = False, out: dict | None = None)
             return None
         from . import lines
         root = resolver.state_dir(env)
+        payload = _line_payload(payload)
         line = lines.take(root, payload, env, start=start)
         return line if line is not None else _line_count(root, payload, env)
     except Exception:                                   # noqa: BLE001 - never a failed hook
@@ -3252,7 +3262,7 @@ def _standing(payload: dict, env, act: str) -> None:
     SessionStart and removed (`forget`) at SessionEnd. Never raises."""
     try:
         from . import standing
-        getattr(standing, act)(resolver.state_dir(env), payload, env)
+        getattr(standing, act)(resolver.state_dir(env), _line_payload(payload), env)
     except Exception:                                   # noqa: BLE001 - never a failed hook
         pass
 
@@ -4430,7 +4440,11 @@ def post_tool_use(payload: dict, env=None) -> dict:
     env = os.environ if env is None else env
     _write_heartbeat(payload, env, "PostToolUse")
     waiting = instructionguard.post(payload, env)     # held on disk first (brief 3 H1)
-    out = _with_changed(payload, env, _post_tool_use(payload, env), waiting)
+    out = _post_tool_use(payload, env)
+    if payload.get("_agentik_host") == "codex":
+        # Codex discards post-tool context. Leave notices for UserPromptSubmit.
+        return out
+    out = _with_changed(payload, env, out, waiting)
     return _with_gate(out, "PostToolUse", _gate_lines(payload, env, "PostToolUse", out, False,
                                                       line=_line_take(payload, env, out=out)))
 

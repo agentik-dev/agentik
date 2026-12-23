@@ -192,6 +192,9 @@ REGULAR = ("100644", "100755")    # the modes the job writes (review 1, F1 to F3
 NO_REPLACE = "GIT_NO_REPLACE_OBJECTS"
 GRAFTS = "GIT_GRAFT_FILE"   # review 1, B2: settle's reads take no grafts, so none of ours do
 REPLACE_BASE = "GIT_REPLACE_REF_BASE"
+# s2-gate-graft-advice R1: git prints its graft advice wherever a graft file opens, /dev/null
+# among them; from 2.46 on GIT_ADVICE=0 quiets it. No object git reads changes, so not PINNED.
+ADVICE = "GIT_ADVICE"
 # Update 19, Part 1.2 (a): the names that point git at other objects or other replace refs.
 SCRUBBED = (REPLACE_BASE, "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
 TREE_LINE = "settle: tree "      # settle's line naming the tree it screened (R1)
@@ -234,12 +237,14 @@ def sanitized_git_env(env, keep=None):
     """The one git rule of every gate job's children (the owner's ruling on update 19, Part
     1.2 (a)): `env` less git's inherited config variables (`git_config_env`) and `SCRUBBED`'s
     names, then `keep`'s pairs (the push barrier's, as its caller reads them: session's
-    `land.barrier_pairs`), with GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null. A new
-    mapping; `env` is never written."""
+    `land.barrier_pairs`), with GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null, and
+    GIT_ADVICE=0, since git prints its graft advice wherever a graft file opens, /dev/null
+    among them (s2-gate-graft-advice R1). A new mapping; `env` is never written."""
     out = {k: v for k, v in env.items() if not git_config_env(k) and k not in SCRUBBED}
     out.update(keep or {})
     out[NO_REPLACE] = "1"
     out[GRAFTS] = os.devnull
+    out[ADVICE] = "0"
     return out
 
 

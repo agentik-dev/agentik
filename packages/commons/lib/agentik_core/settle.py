@@ -228,6 +228,9 @@ def scrubbed_env(base=None):
         # --no-replace-objects does not switch off $GIT_DIR/info/grafts, which can make the
         # branch an ancestor of main and so empty the range; this does
         "GIT_GRAFT_FILE": "/dev/null",
+        # which prints git's graft advice on every read; from 2.46 on this quiets it
+        # (s2-gate-graft-advice R9)
+        "GIT_ADVICE": "0",
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_TERMINAL_PROMPT": "0",
         "LC_ALL": "C",
@@ -266,12 +269,21 @@ def run_git(repo, args, env, stdin=None, ok=(0,), attr_source=None, trace=None, 
         raise GitError("git %s: %s" % (args[0], exc))
     if ok is not None and out.returncode not in ok:
         raise GitError("git %s exited %d: %s" % (" ".join(args[:3]), out.returncode,
-                                                 _decode(out.stderr).strip()[:300]))
+                                                 _reason(out.stderr).strip()[:300]))
     return out.returncode, out.stdout
 
 
 def _decode(b):
     return b.decode("utf-8", "surrogateescape")
+
+
+def _reason(err):
+    """git's stderr less its advice, the lines that open `hint:`, before any cut: a git older
+    than 2.46 prints the graft advice under scrubbed_env() (s2-gate-graft-advice R9). Where
+    nothing else is left, the stderr as it came."""
+    text = _decode(err)
+    return "".join(ln for ln in text.splitlines(True) if not ln.startswith("hint:")).strip() \
+        or text
 
 
 # ---- the pattern grammar (the session gate's) -------------------------------------------------

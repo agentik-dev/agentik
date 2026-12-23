@@ -3,16 +3,21 @@ row's state cell against git, read with `git -C` and never written; `--write` mo
 `building` row out to the done file. R7: the owner's file linked into a checkout stays the
 owner's. Every repo, HANDOFF and list is made here under the temp home, with made-up names."""
 
+import atexit
 import io
 import json
 import os
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
+import unittest
+from unittest import mock
 
 import decisions
 from decisions.render import GATES
-from tests.hermetic import Hermetic
+from tests.hermetic import REPO, Hermetic
 from tests.test_d38_gate_layers import Home, lines
 from tests.test_render import MARKED
 
@@ -29,7 +34,9 @@ def git(repo, *argv):
     env = dict(os.environ, GIT_AUTHOR_DATE=DATE + " 12:00:00 +0000",
                GIT_COMMITTER_DATE=DATE + " 12:00:00 +0000")
     done = subprocess.run([GIT, "-C", repo, "-c", "user.name=f", "-c", "user.email=f",
-                           "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"]
+                           "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false",
+                           # no detached `git maintenance` in .git while a copy of it is made
+                           "-c", "maintenance.auto=false"]
                           + list(argv), env=env, capture_output=True, text=True, check=True)
     return done.stdout.strip()
 
@@ -54,28 +61,63 @@ def branch(repo, name, merge=None, delete=False):
     return tip, git(repo, "rev-parse", "HEAD")
 
 
+_PLANTED = {}   # the classes whose plant() built it: (its folder, plant's facts, its fault)
+
+
+def planted(cls):
+    """(folder, facts) of cls's repositories, built by cls.plant once a process in a folder of
+    their own, which goes when the process ends. A build that failed is not kept and not tried
+    again: each test that needs it is an error with the first fault."""
+    key = tuple(c for c in cls.__mro__ if "plant" in vars(c))
+    if key not in _PLANTED:
+        folder = tempfile.mkdtemp(prefix="decisions-orchard-")
+        atexit.register(shutil.rmtree, folder, True)
+        try:
+            _PLANTED[key] = (folder, cls.plant(folder), None)
+        except Exception as fault:
+            shutil.rmtree(folder, True)
+            _PLANTED[key] = (None, None, "%s: %s" % (type(fault).__name__, fault))
+    folder, facts, fault = _PLANTED[key]
+    if fault is not None:
+        raise RuntimeError("the repositories of %s were not built: %s" % (key[0].__name__, fault))
+    return folder, facts
+
+
 class Orchard(Hermetic):
-    """An hq checkout holding HANDOFF.md, and one member, `pear`, with its branches."""
+    """An hq checkout holding HANDOFF.md, and one member, `pear`, with its branches. plant()
+    builds the two once a process; each test works on its own copy of them, under self.tmp."""
+
+    @classmethod
+    def plant(cls, tmp):
+        """Builds the repositories in tmp, under the first test's hermetic home. What it returns
+        becomes each test's attributes: commits' ids, which every copy shares, never a path."""
+        hq, pear = os.path.join(tmp, "orchard-hq"), os.path.join(tmp, "pear")
+        for repo in (hq, pear):
+            os.makedirs(repo)
+            git(repo, "init", "-q")
+        facts = {"hq_plain": commit(hq, "start.txt")}
+        commit(pear, "start.txt")
+        branch(pear, "p1-live")
+        _, facts["p2_merge"] = branch(pear, "p2-done", merge="Merge p2-done: the drain")
+        branch(pear, "g2")
+        branch(pear, "g2b-edit-gates", merge="Merge g2b-edit-gates: the gates")
+        _, facts["p5_merge"] = branch(pear, "p5-quiet", merge="Fold the orchard work")
+        branch(pear, "p6-gone", merge="Fold more", delete=True)
+        facts["side"], _ = branch(pear, "side")
+        facts["pear_plain"] = commit(pear, "plain.txt")
+        return facts
 
     def setUp(self):
         super().setUp()
+        folder, facts = planted(type(self))
         self.tmp = tempfile.mkdtemp(prefix="decisions-d39-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        shutil.copytree(folder, self.tmp, symlinks=True, dirs_exist_ok=True)
+        for name in os.listdir(folder):   # a copy's files are new inodes to its index
+            git(os.path.join(self.tmp, name), "update-index", "-q", "--refresh")
+        vars(self).update(facts)
         self.hq = os.path.join(self.tmp, "orchard-hq")
         self.pear = os.path.join(self.tmp, "pear")
-        for repo in (self.hq, self.pear):
-            os.makedirs(repo)
-            git(repo, "init", "-q")
-        self.hq_plain = commit(self.hq, "start.txt")
-        commit(self.pear, "start.txt")
-        branch(self.pear, "p1-live")
-        _, self.p2_merge = branch(self.pear, "p2-done", merge="Merge p2-done: the drain")
-        branch(self.pear, "g2")
-        branch(self.pear, "g2b-edit-gates", merge="Merge g2b-edit-gates: the gates")
-        _, self.p5_merge = branch(self.pear, "p5-quiet", merge="Fold the orchard work")
-        branch(self.pear, "p6-gone", merge="Fold more", delete=True)
-        self.side, _ = branch(self.pear, "side")
-        self.pear_plain = commit(self.pear, "plain.txt")
         self.handoff = os.path.join(self.hq, "HANDOFF.md")
         self.done = os.path.join(self.hq, "history", "handoff-done.md")
         self.put(os.path.join(self.hq, "OPEN-QUESTIONS.md"), QUESTIONS)
@@ -114,6 +156,189 @@ class Orchard(Hermetic):
             with open(path, "rb") as handle:
                 found.append(handle.read())
         return found
+
+
+def files_of(folder):
+    """{path under folder: (its mode, its inode, its links, its bytes)}, a folder's bytes None."""
+    found = {}
+    for top, dirs, names in os.walk(folder):
+        for name in dirs + names:
+            path = os.path.join(top, name)
+            info, data = os.lstat(path), None
+            if stat.S_ISREG(info.st_mode):
+                with open(path, "rb") as handle:
+                    data = handle.read()
+            found[os.path.relpath(path, folder)] = (info.st_mode, info.st_ino, info.st_nlink, data)
+    return found
+
+
+class Copies(unittest.TestCase):
+    """The orchard is planted once a process, and each test works on a whole copy of its own:
+    what a build gives, with no way back to the template or to another test."""
+
+    def run_tests(self, *cases):
+        result = unittest.TestResult()
+        for base, body in cases:
+            type("Probe", (base,), {"runTest": body})().run(result)
+        return result
+
+    def green(self, *cases):
+        result = self.run_tests(*cases)
+        self.assertEqual([text for _, text in result.errors + result.failures], [])
+        self.assertEqual(result.testsRun, len(cases))
+
+    def counted(self, base=Orchard, extra=None):
+        """A class of `base` with a template of its own, and the folders it was planted in."""
+        built = []
+
+        class Counted(base):
+            @classmethod
+            def plant(cls, tmp):
+                built.append(tmp)
+                facts = super().plant(tmp)
+                if extra is not None:
+                    extra(tmp)
+                return facts
+        return Counted, built
+
+    def test_one_build_serves_every_test_a_whole_copy(self):
+        base, built = self.counted()
+        seen = []
+        self.green(*[(base, lambda test: seen.append((test.tmp, files_of(test.tmp))))] * 3)
+        self.assertEqual(len(built), 1)
+        held = files_of(built[0])
+        inodes = {row[1] for row in held.values()}
+        self.assertTrue(inodes)
+        for tmp, mine in seen:
+            self.assertNotEqual(tmp, built[0])
+            self.assertEqual(set(mine) - {os.path.join("orchard-hq", "OPEN-QUESTIONS.md")},
+                             set(held))   # that file is each setUp's own
+            self.assertFalse({row[1] for row in mine.values()} & inodes)
+            for path, (mode, _, links, _) in mine.items():
+                self.assertFalse(stat.S_ISLNK(mode), path)
+                self.assertTrue(stat.S_ISDIR(mode) or links == 1, path)
+                self.assertNotIn("alternates", path)
+
+    def test_a_class_that_adds_a_repository_has_its_own_template(self):
+        def plum(tmp):
+            os.makedirs(os.path.join(tmp, "plum"))
+            git(os.path.join(tmp, "plum"), "init", "-q")
+        parent, planted = self.counted()
+        child, added = self.counted(parent, plum)
+
+        def body(names):
+            return lambda test: self.assertEqual(sorted(os.listdir(test.tmp)), names)
+        two, three = body(["orchard-hq", "pear"]), body(["orchard-hq", "pear", "plum"])
+        self.green((child, three), (parent, two), (child, three), (parent, two))
+        self.assertEqual((len(planted), len(added)), (2, 1))
+
+    def test_a_copy_is_what_the_build_gave_and_needs_no_home(self):
+        """The first test's hermetic home is gone when the second runs, on the same template."""
+        base, built = self.counted()
+        homes = []
+
+        def body(test):
+            homes.append(os.environ["HOME"])
+            self.assertFalse(os.path.exists(homes[0]) and len(homes) > 1)
+            mine, held = files_of(test.tmp), files_of(built[0])
+            os.unlink(os.path.join(test.hq, "OPEN-QUESTIONS.md"))   # each setUp's own file
+            for repo in (test.hq, test.pear):
+                source = os.path.join(built[0], os.path.basename(repo))
+                # diff-files first: status would refresh the index it reads
+                self.assertEqual(git(repo, "diff-files"), "", repo)
+                self.assertEqual(git(repo, "status", "--porcelain"), "", repo)
+                for ask in (("fsck", "--no-progress"), ("show-ref", "--head"),
+                            ("config", "--local", "--list"), ("symbolic-ref", "HEAD"),
+                            ("ls-files", "--stage"), ("reflog", "--all")):
+                    self.assertEqual(git(repo, *ask), git(source, *ask), ask)
+            del mine[os.path.join("orchard-hq", "OPEN-QUESTIONS.md")]
+            self.assertEqual({k: v[0] for k, v in mine.items()},
+                             {k: v[0] for k, v in held.items()})
+            told = [os.path.basename(built[0]).encode(),
+                    os.path.basename(os.path.dirname(homes[0])).encode()]
+            for path, row in held.items():
+                data = mine[path][3] or b""
+                if os.path.basename(path) != "index":   # its stat data is the copy's own
+                    self.assertEqual(data, row[3] or b"", path)
+                for name in told:
+                    self.assertNotIn(name, data, path)
+            self.assertNotIn(os.path.basename(built[0]), repr(vars(test)))
+            commit(test.pear, "more.txt")
+            self.assertEqual(git(test.pear, "log", "-1", "--format=%s"), "add more.txt")
+        self.green((base, body), (base, body))
+        self.assertEqual((len(built), len(set(homes))), (1, 2))
+        self.assertFalse([home for home in homes if os.path.exists(home)])
+
+    def test_a_test_that_wrecks_its_copy_leaves_the_template(self):
+        base, built = self.counted()
+        before = []
+
+        def wreck(test):
+            before.append(files_of(built[0]))
+            for repo in (test.hq, test.pear):
+                git(repo, "branch", "keep")
+                commit(repo, "new.txt")
+                git(repo, "commit", "-q", "--amend", "-m", "history rewritten")
+                git(repo, "checkout", "-q", "--detach")
+                git(repo, "update-ref", "-d", "refs/heads/main")
+                git(repo, "reflog", "expire", "--expire=now", "--all")
+                git(repo, "gc", "-q", "--prune=now")
+            for path, row in files_of(test.tmp).items():
+                if row[3] is not None:
+                    os.chmod(os.path.join(test.tmp, path), 0o600)
+                    with open(os.path.join(test.tmp, path), "r+b") as handle:   # in place
+                        handle.write(b"wrecked")
+        self.green((base, wreck))
+        self.assertEqual(files_of(built[0]), before[0])
+
+    def test_a_build_that_fails_is_an_error_in_every_test(self):
+        def frost(tmp):
+            if len(built) == 1:
+                raise ValueError("the frost took the pears")
+        base, built = self.counted(extra=frost)
+        ran = []
+        with tempfile.TemporaryDirectory() as folder, mock.patch("tempfile.tempdir", folder):
+            result = self.run_tests(*[(base, lambda test: ran.append(test))] * 3)
+            self.assertEqual(os.listdir(folder), [])
+        self.assertEqual((len(result.errors), result.failures, ran), (3, [], []))
+        for _, text in result.errors:
+            self.assertIn("the frost took the pears", text)
+        self.assertEqual(len(built), 1)
+
+    def test_nothing_is_left_when_the_process_ends(self):
+        script = """if True:
+            import unittest
+            from tests.test_d39_backlog_check import Orchard
+            class Green(Orchard):
+                def test(self): pass
+            class Red(Orchard):
+                def test(self): self.fail("red")
+            class Unbuilt(Orchard):
+                @classmethod
+                def plant(cls, tmp):
+                    super().plant(tmp)
+                    raise ValueError("no build")
+                def test(self): pass
+            class Stopped(Orchard):
+                def test(self): raise KeyboardInterrupt
+            unittest.main()
+        """
+        path = os.pathsep.join([REPO, os.path.join(REPO, "plugin", "lib")])
+        for names, told in ((["Green"], "OK"),
+                            (["Green", "Red", "Unbuilt"], "FAILED (failures=1, errors=1)"),
+                            (["Green", "Stopped"], "KeyboardInterrupt")):
+            with self.subTest(names), tempfile.TemporaryDirectory() as folder:
+                env = {"PATH": os.environ["PATH"], "HOME": folder, "TMPDIR": folder,
+                       "PYTHONPATH": path, "PYTHONDONTWRITEBYTECODE": "1"}
+                out = subprocess.run([sys.executable, "-c", script] + names, env=env, cwd=REPO,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertIn(told, out.stderr)
+                self.assertEqual(out.returncode == 0, told == "OK", out.stderr)
+                left = os.listdir(folder)
+                if "Stopped" in names:   # an interrupted test's own folders stay, as they did
+                    left = [n for n in left if not n.startswith(("decisions-d39-",
+                                                                 "decisions-hermetic-"))]
+                self.assertEqual(left, [])
 
 
 class Reds(Orchard):

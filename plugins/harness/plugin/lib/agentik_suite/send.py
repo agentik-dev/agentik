@@ -29,7 +29,7 @@ import subprocess
 import time
 import unicodedata
 
-from . import term
+from . import inbox, term
 
 HOST = "github.com"
 CEILING = 4096  # bytes of a draft
@@ -264,24 +264,23 @@ def _shown_lines(data):
     return lines
 
 
-def _claude_above(env):
-    """Whether a process named claude is this one or among its ancestors, by one `ps` from PATH.
-    A listing that cannot be read, or that does not hold this process, refuses."""
-    code, out, _err, _state = _run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="], env)
-    parent, name = {}, {}
-    for row in out.decode("utf-8", "replace").splitlines() if code == 0 else ():
-        parts = row.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            parent[int(parts[0])], name[int(parts[0])] = int(parts[1]), parts[2].strip()
-    pid, seen = os.getpid(), set()
-    if pid not in parent:
+def _agent_variable(env):
+    """The first name in env that marks an agent's session, by the inbox's table (one of MARKERS,
+    or a name of FAMILIES that is not one of OWNER_NAMES); None where there is none."""
+    return next((k for k in sorted(env) if k not in inbox.OWNER_NAMES
+                 and (k in inbox.MARKERS or k.startswith(inbox.FAMILIES))), None)
+
+
+def _agent_above(env):
+    """Whether a process named as one of the inbox's AGENTS is this one or among its ancestors, by
+    one `ps` from PATH read by the inbox's `ancestry` (R4 of s1-codex-owner-confirm: a command, its
+    first word and an interpreter's script, each by its base name, a login shell's `-` dropped,
+    any case). A listing that cannot be read, or that does not hold this process, refuses."""
+    code, out, _err, _state = _run(["ps", *inbox.PS_ROWS], env)
+    names = inbox.ancestry(out.decode("utf-8", "replace"), os.getpid()) if code == 0 else None
+    if names is None:
         raise Refusal(2, "err.issue.send.ps")
-    while pid in parent and pid not in seen:
-        seen.add(pid)
-        if os.path.basename(name[pid]) == "claude":
-            return True
-        pid = parent[pid]
-    return False
+    return any(inbox._base(n) in inbox.AGENTS for n in names)
 
 
 def _rows(text, cols):
@@ -424,16 +423,17 @@ def _screen(fd, data, lines, repo, login, notes_, env, t):
 def approve(data, repo, login, notes, env, t):
     """Approved when a person read the exact bytes on the terminal device and typed `send`; None
     for any other answer, an end of input or an interrupt, the draft kept. A Refusal, exit 2,
-    when the device does not open, CLAUDECODE is in env, or a claude process is above this one.
+    when the device does not open, env marks an agent's session, or an agent's process is above
+    this one (the inbox's table, R1 of s1-codex-owner-confirm).
     `notes` are (message id, values) lines shown under the bytes."""
     try:
         fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
     except OSError:
         raise Refusal(2, "err.issue.send.tty")
     try:
-        if "CLAUDECODE" in env:
+        if _agent_variable(env) is not None:
             raise Refusal(2, "err.issue.send.inside")
-        if _claude_above(env):
+        if _agent_above(env):
             raise Refusal(2, "err.issue.send.parent")
         lines = _shown_lines(data)
         return _screen(fd, data, lines, repo, login, notes, env, t)

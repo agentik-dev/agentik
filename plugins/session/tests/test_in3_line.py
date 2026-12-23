@@ -582,8 +582,8 @@ def inside_load(monkeypatch, step):
     """Run `step` once, inside the first `_load` of the next call, after the real read."""
     real, fired = lines._load, []
 
-    def load(p):
-        got = real(p)
+    def load(p, **kwargs):
+        got = real(p, **kwargs)
         if not fired:
             fired.append(None)
             fired[0] = step()

@@ -6,7 +6,8 @@ runs when a process of the reader's uid has its `match` as the head of its comma
 found past an interpreter, a shell or `env`, by basename or a link's target), and its beat file,
 when it names one, is within its `fresh_s`. The check reads no cache, starts `ps` and, where the
 finder gives a file that runs for `spec`, that file's `status --check --json` beside it under the
-same wall, and says nothing when every watcher runs and no requirements revision waits for its
+same wall (each found through an absolute PATH entry or a plugin root alone: the session's start
+hook runs the check in any folder), and says nothing when every watcher runs and no requirements revision waits for its
 intake (packet hr1-spec-revisions R4 to R7). The spec read runs no `describe`; a read that fails
 says nothing and leaves the exit code the watchers'.
 """
@@ -19,7 +20,7 @@ import shutil
 import signal
 import time
 
-from . import plan, settings, term, tools
+from . import plan, settings, sources, term, tools
 
 PS = "/bin/ps"
 PS_ARGS = ("-axo", "pid,ppid,uid,etime,command")
@@ -141,12 +142,14 @@ def clean(text, cap=TEXT_MAX):
     return CONTROL.sub("", text).strip()[:cap]
 
 
-def spec_file(cmd):
-    """The file the finder says runs for `spec`, or None; it starts no process (R4)."""
+def spec_file(cmd, env):
+    """The file the finder says runs for `spec` under `env`, or None; it starts no process (R4). A
+    plugin root that is no absolute path gives a file of the working folder, so it gives none."""
     own = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
     if own == SPEC:
         return None
-    return tools.exes(own, cmd._on_path(), cmd.env, cmd.cwd).get(SPEC)
+    exe = tools.exes(own, cmd._on_path(env), env, cmd.cwd).get(SPEC)
+    return exe if exe and os.path.isabs(exe) else None
 
 
 def revisions(answer):
@@ -478,15 +481,16 @@ def _status(cmd, nouns):
         raise Refusal("bad_file", "err.status.file", None, fault=fault)
     procs, bad, rev = None, None, None
     fetch = bool(watchers) and text is None
-    spec = spec_file(cmd)
+    env = sources.absolute(cmd.env)  # every program the check starts is found, and runs, under it
+    spec = spec_file(cmd, env)
     if spec is not None:  # beside ps, under its wall (R4); with no file for spec, the pin's path
-        got, rev = reads(cmd.env, spec, fetch)
+        got, rev = reads(env, spec, fetch)
         text = got if fetch else text
     elif fetch:
-        text = listing(cmd.env)
+        text = listing(env)
     if watchers:
         if fetch and text is not None and not holds_self(rows(text)):
-            text, bad = None, ps_argv(cmd.env)[0]
+            text, bad = None, ps_argv(env)[0]
         procs = rows(text) if text is not None else None
     found = [check(w, procs, now, cmd.env, os.getuid()) for w in watchers]
     shown = [r for r in found if r["state"] != "running"]

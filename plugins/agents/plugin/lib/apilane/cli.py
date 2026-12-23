@@ -3,12 +3,12 @@
     fanout JOB | <the short form> [--dry-run] [--yes] [--detach] [--json]
     fanout wait [ID] [--timeout SEC] [--json] | fanout status [ID | --all] [--json] | fanout stop [ID]
     fanout diff [ID] [--json] | fanout watch [ID] [--since N] [--json]
-    api status [--json] | api probe | api key set [--recipient R] | api key remove
+    api status [--json] | api models [--json] | api probe | api key set [--recipient R] | api key remove
 
 and three the dispatcher alone calls: `unwalled` (exit 2 with one line where the file says on or
 is refused, 0 in silence where it says off), `help-lines` and `doctor-block` (printed only while
-the file says on). Off, every verb prints one line on stderr and exits 2; where no wall is proved
-every verb refuses with the platform's line. `wait`, `status`, `stop` (packet al7) and `diff` (al19
+the file says on). Offline model discovery needs no account or configuration. The lane must be enabled
+and its wall proved to run a job. `wait`, `status`, `stop` (packet al7) and `diff` (al19
 D1) are answered
 before the file is read, since they spend and start nothing. Every other row is reached through one `parts`
 object, imported here when none is handed in.
@@ -128,6 +128,28 @@ def session_id(env=None):
     return "none"
 
 
+def api_models(as_json):
+    """List the locally supported models without touching account state or the API."""
+    from apilane import types as t
+    opus = [name for name, spec in t.TYPES.items() if spec.model == t.OPUS]
+    sonnet = [name for name, spec in t.TYPES.items() if spec.model == t.SONNET]
+    fable = [name for name in t.TYPES if name not in t.NO_FABLE]
+    if as_json:
+        return json.dumps({
+            "schema": "agentik.api.models/1", "account_availability": "unknown",
+            "api.opus_model": {"default": t.OPUS, "choices": t.OPUS_MODELS, "types": opus},
+            "sonnet": {"model": t.SONNET, "types": sonnet},
+            "fable": {"model": t.FABLE, "types": fable},
+        })
+    return "\n".join([
+        "Locally supported models. Account availability is unknown.",
+        "Set api.opus_model in ~/.config/agentik/agents/config.yaml for " + ", ".join(opus) + ".",
+        *["  " + model + (" (default)" if model == t.OPUS else "") for model in t.OPUS_MODELS],
+        "These types always use %s — %s." % (t.SONNET, ", ".join(sonnet)),
+        'With "fable": true, %s use %s instead.' % (", ".join(fable), t.FABLE),
+    ])
+
+
 def verb_words(argv):
     words = [argv[0]]
     if argv[0] == "api" and len(argv) > 1 and argv[1] in ("status", "probe", "key"):
@@ -197,7 +219,9 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         return 2
     verb, quiet = argv[0], argv[0] in ("help-lines", "doctor-block")
     if verb == "api" and argv[1:] in (["--help"], ["-h"], ["help"]):
-        api_help = "usage: agentik agents api status [--json] | probe | key set [--recipient R] | key remove"
+        api_help = ("usage: agentik agents api status [--json] | models [--json] | probe | "
+                    "key set [--recipient R] | key remove\n"
+                    "Use api models to list supported api.opus_model values offline.")
         if isinstance(stdout, Shut):
             err(api_help)
         elif agents_cli is not None and t is not None:
@@ -205,6 +229,9 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
                                   tool_name="agentik agents api", out=stdout)
         else:
             stdout.write(api_help + "\n")
+        return 0
+    if argv in (["api", "models"], ["api", "models", "--json"]):
+        stdout.write(api_models("--json" in argv) + "\n")
         return 0
     if argv[:1] == ["fanout"]:     # al26 R2: text, read with the lane off
         i = next((k for k, a in enumerate(argv[1:], 1) if a != "--json"), None)
@@ -656,15 +683,24 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         if stdin.readline().strip().lower() not in ("y", "yes"):
             err(messages.say("no.answer"))
             return 1
+    from apilane.types import OPUS_MODELS
+    opus = next((s["model"] for s in plan.get("shards", []) if s.get("model") in OPUS_MODELS), None)
     if detach:
         return detach_run(job, roots, stdout, err, as_json, child, parts.started,
-                          notes=_fanout.notices(plan))
+                          notes=_fanout.notices(plan), opus=opus)
     runs.sweep(roots, alive=parts.alive)
     # the run's folder by one exclusive mkdir, as --detach takes it, unless this is the detached
     # child of the folder's maker (its stdout is the folder's log.txt): one run a folder (R1-F2, F3)
     made = None
     if not runs.adopted(roots, job.id, stdout):
         made = runs.make(roots, job.id, alive=parts.alive)[1]
+    elif opus is not None:
+        # The parent writes its choice before it sends the job on stdin. Only the user
+        # file selects a model. A different or unverifiable parent plan cannot spend.
+        record = runs.read(roots, job.id, own=True) or {}
+        if (record.get("child") or {}).get("opus_model") != opus:
+            err(messages.say("detach.model"))
+            return 2
     try:
         runs.claim(roots, job.id, os.getpid(), parts.started)   # seen before it spends (R2-F1)
         return _foreground(job, roots, lane, parts, stdout, err, as_json)
@@ -869,10 +905,11 @@ def _text(path):
         return ""
 
 
-def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None):
+def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None, opus=None):
     """--detach: start `fanout - --yes` in a session of its own, then poll, never signal, until
     its start.json holds its pid (0), it is gone (1 reserved, else its own exit), or 120 s (124).
-    It records its child's pid and start time in child.json, and removes only the folder it made
+    It records the child's pid, start time and any planned Opus version in child.json.
+    It removes only the folder it made
     while that holds no start.json (R1-F2, F4). Its --json line carries `notes`, the plan's notices
     (review 1 F4); the child, run with --yes, prints them to its log and marks the month's. It
     carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64). Under
@@ -899,8 +936,10 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
         raise
     os.close(fd)
     try:
-        runs.write(roots, job.id, "child.json", {"pid": kid.pid,
-                                                "pid_started": (started or proc.started)(kid.pid)})
+        record = {"pid": kid.pid, "pid_started": (started or proc.started)(kid.pid)}
+        if opus is not None:
+            record["opus_model"] = opus
+        runs.write(roots, job.id, "child.json", record)
     except runs.RunError:
         pass
     try:

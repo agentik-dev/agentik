@@ -6,12 +6,14 @@ COMPONENTS := $(shell awk -F'\t' '$$1 ~ /^[a-z]/ && NF == 3 {print $$1}' compone
 # The root's proofs, then the check of each component the branch changed (scripts/check-affected).
 check:
 	$(PY) scripts/import --verify
-	$(PY) -m unittest discover -s tests
+	$(PY) scripts/root-tests
 	$(MAKE) --no-print-directory root-lints
 	$(PY) scripts/check-affected --run
 
+# The root's tests, each file in a process of its own, at most 4 at once (AGENTIK_CPUS); red unless
+# each test that discover finds in tests/ ran once.
 test:
-	$(PY) -m unittest discover -s tests
+	$(PY) scripts/root-tests
 
 # The root's own files: the edit-gate list is current and holds every active line of main's
 # (scripts/root-gates); each plugin's _vendor/ is the build of its sources (scripts/build-plugins);

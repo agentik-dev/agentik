@@ -35,6 +35,7 @@ __all__ = [
     "extract_launch_id",
     "extract_parent_cid",
     "format_band_markdown",
+    "format_meter",
     "handover_unattached_minutes",
     "is_interactive_wrapper",
     "modify_meter",
@@ -1341,7 +1342,7 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         transcript_path and os.path.isfile(transcript_path) and os.path.getsize(transcript_path) > 0
     )
     tokens = _estimate_transcript_tokens(transcript_path)
-    ratio = round(tokens / float(ceiling), 4) if ceiling > 0 else 0.0
+    ratio = tokens / float(ceiling) if ceiling > 0 else 0.0
     if ratio >= rs_pct:
         mark = "RESPAWN"
     elif ratio >= cp_pct:
@@ -1356,7 +1357,7 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         "model": model_name,
         "estimated_tokens": tokens,
         "ceiling_tokens": ceiling,
-        "ratio": ratio,
+        "ratio": round(ratio, 4),
         "mark": mark,
         "band": band_name or (band_info or {}).get("band"),
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1470,25 +1471,33 @@ def _count_open_questions(cwd):
 def _count_open_gates(env=None):
     env = os.environ if env is None else env
     home = env.get("HOME") or os.path.expanduser("~")
-    xdg = env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
-    for folder in ("agentik-session", "claude-code-session"):
-        gdir = os.path.join(xdg, folder, "gate")
-        if not os.path.isdir(gdir):
-            continue
-        open_count = 0
-        try:
-            for entry in os.listdir(gdir):
-                jdir = os.path.join(gdir, entry)
-                if not os.path.isdir(jdir):
+    xdg = env.get("XDG_STATE_HOME")
+    base = os.path.expanduser(xdg) if xdg else os.path.join(home, ".local", "state")
+    # Match Session's state_dir even before the first gate creates its queue.
+    root = os.path.join(base, "agentik-session")
+    legacy = os.path.join(base, "claude-code-session")
+    if not os.path.exists(root) and os.path.exists(legacy):
+        root = legacy
+    # Session gate.entries keeps both queued and running jobs here until completion.
+    queue = os.path.join(root, "gate", "queue")
+    open_count = 0
+    try:
+        with os.scandir(queue) as entries:
+            for entry in entries:
+                if not re.fullmatch(r"\d{8}-\d{6}-[1-9]\d{0,11}\.json", entry.name):
                     continue
-                if os.path.isfile(os.path.join(jdir, "job.json")) and not os.path.isfile(
-                    os.path.join(jdir, "result.json")
-                ):
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    with open(entry.path, encoding="utf-8") as fh:
+                        job = json.load(fh)
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if isinstance(job, dict) and job.get("id") == entry.name[:-5]:
                     open_count += 1
-        except OSError:
-            pass
-        return open_count
-    return 0
+    except OSError:
+        pass
+    return open_count
 
 
 def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcript_path=None,
@@ -1517,7 +1526,13 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     else:
         raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     auggie_usage = read_auggie_usage(refresh=refresh, ttl_seconds=ttl, env=env)
-    meter = read_meter(conversation_id=conversation_id, env=env)
+    # Explicit conversation and transcript arguments belong to Antigravity hooks.
+    agy_hook = bool(conversation_id or transcript_path)
+    if active_host == "auggie" and not agy_hook:
+        from .auggie_session import band_context
+        meter = band_context((find_git_top(clean_ws) or clean_ws) if clean_ws else "", env)
+    else:
+        meter = read_meter(conversation_id=conversation_id, env=env)
     eff_parent = (
         parent_cid
         or meter_text((meter or {}).get("parent_cid"))
@@ -1578,6 +1593,7 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         }
     return {
         "schema": "agentik.harness.band/1",
+        **({"context_host": "agy"} if agy_hook else {}),
         "ok": True,
         "available": bool(band_info.get("source_available")),
         "host": active_host or "auto",
@@ -1589,6 +1605,16 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         "open_gates": _count_open_gates(env=env),
         "open_questions": _count_open_questions(clean_ws) if clean_ws else 0,
     }
+
+
+def _meter_percent(tokens, ceiling):
+    """Round the exact ratio half up, independently of threshold decisions."""
+    return (200 * tokens + ceiling) // (2 * ceiling)
+
+
+def format_meter(tokens, ceiling):
+    pct = _meter_percent(tokens, ceiling)
+    return "[meter: %d / %d (%d%%)]" % (tokens, ceiling, pct)
 
 
 def format_band_markdown(snap):
@@ -1629,27 +1655,45 @@ def format_band_markdown(snap):
         quota_part = aug_part
     else:
         quota_part = "usage unprobed"
+    context_host = snap.get("context_host", snap.get("host"))
+    context = _auggie_context(c, markdown=True) if context_host == "auggie" else _context_markdown(c)
+    return (
+        "**Agentik** · band `%s` (%s) · ctx %s · gate `%d open` · decisions `%d open`"
+        % (b["band"], quota_part, context, snap.get("open_gates", 0), snap.get("open_questions", 0))
+    )
+
+
+def _auggie_context(c, markdown=False):
+    """Use compact thousands only where they preserve the hook's exact counts."""
+    if c.get("estimated_tokens") is None:
+        return c["reason"]
+
+    tokens, ceiling, mark = c["estimated_tokens"], c["ceiling_tokens"], c["mark"]
+    if tokens % 1000 == ceiling % 1000 == 0:
+        usage = "%dk/%dk" % (tokens // 1000, ceiling // 1000)
+    else:
+        usage = "%d/%d" % (tokens, ceiling)
+    pct = _meter_percent(tokens, ceiling)
+    if markdown:
+        return "`%s` (%d%%%s)" % (usage, pct, "" if mark == "OK" else " [%s]" % mark)
+    return "%s (%d%% %s)" % (usage, pct, mark)
+
+
+def _context_markdown(c):
     ctx_k = int(round(meter_number(c.get("estimated_tokens", 0)) / 1000.0))
     ceil_k = int(round(meter_number(c.get("ceiling_tokens", 350000), 350000) / 1000.0))
-    pct_f = meter_number(c.get("ratio", 0.0), 0.0) * 100
-    pct = int(round(pct_f)) if math.isfinite(pct_f) else 0  # a finite ratio too large to scale
+    tokens = meter_number(c.get("estimated_tokens"), None)
+    ceiling = meter_number(c.get("ceiling_tokens"), None)
+    if tokens is not None and tokens >= 0 and ceiling is not None and int(ceiling) > 0:
+        pct = _meter_percent(int(tokens), int(ceiling))
+    else:
+        pct_f = meter_number(c.get("ratio", 0.0), 0.0) * 100
+        pct = int(round(pct_f)) if math.isfinite(pct_f) else 0
     mark = c.get("mark", "OK")
     if not isinstance(mark, str):
         mark = "OK"
     mark_str = "" if mark == "OK" else " [%s]" % mark
-    return (
-        "**Agentik** · band `%s` (%s) · ctx `%dk/%dk` (%d%%%s) · gate `%d open` · decisions `%d open`"
-        % (
-            b["band"],
-            quota_part,
-            ctx_k,
-            ceil_k,
-            pct,
-            mark_str,
-            snap.get("open_gates", 0),
-            snap.get("open_questions", 0),
-        )
-    )
+    return "`%dk/%dk` (%d%%%s)" % (ctx_k, ceil_k, pct, mark_str)
 
 
 def cmd_band(args, out, err):
@@ -1713,16 +1757,20 @@ def cmd_band(args, out, err):
     c = snap["context"]
     grade_map = {"steady": "healthy", "paced": "degraded", "conserve": "degraded", "reserve": "unhealthy"}
     grade = grade_map.get(b["band"], "unknown")
-    ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
-    ceil_k = int(round(c.get("ceiling_tokens", 350000) / 1000.0))
-    pct = int(round(c.get("ratio", 0.0) * 100))
+    if snap["host"] == "auggie":
+        context = _auggie_context(c)
+    else:
+        ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
+        ceil_k = int(round(c.get("ceiling_tokens", 350000) / 1000.0))
+        pct = int(round(c.get("ratio", 0.0) * 100))
+        context = "%dk/%dk (%d%% %s)" % (ctx_k, ceil_k, pct, c.get("mark", "OK"))
     rows = [
         {"state": "ok" if b["band"] == "steady" else ("fail" if b["band"] == "reserve" else "warn"),
          "label": "band",
          "finding": "%s (%s)" % (b["band"], b.get("bucket") or "auto")},
         {"state": "ok" if c.get("mark") == "OK" else ("fail" if c.get("mark") == "RESPAWN" else "warn"),
          "label": "context",
-         "finding": "%dk/%dk (%d%% %s)" % (ctx_k, ceil_k, pct, c.get("mark", "OK"))},
+         "finding": context},
         {"state": "ok", "label": "gate", "finding": "%d open" % snap.get("open_gates", 0)},
         {"state": "ok", "label": "decisions", "finding": "%d open" % snap.get("open_questions", 0)},
     ]

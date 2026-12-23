@@ -1,0 +1,261 @@
+"""Read a committed handoff and check outstanding gate work without claiming its inbox."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from . import charter, config, gate
+
+HOME = "respawn-codex"
+
+
+def home(state, name: str) -> Path | None:
+    if not (isinstance(name, str) and config.CHAIN_RE.match(name)):
+        return None
+    return Path(state) / HOME / name
+
+
+def _git(cwd, *args) -> str:
+    try:
+        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
+                                       timeout=5).decode().rstrip("\n")
+    except subprocess.SubprocessError as e:
+        raise ValueError(f"cannot verify the committed charter ({e})") from e
+
+
+def _note(cwd, launch, rel):
+    if not isinstance(rel, str) or not isinstance(launch.get("charter_dir"), str):
+        raise ValueError("missing charter path")
+    path = Path(cwd).resolve() / rel
+    if (not charter.NAME.fullmatch(path.name) or path.parent != Path(cwd).resolve() / launch["charter_dir"]
+            or path.resolve() != path or not path.is_file()
+            or path.relative_to(Path(cwd).resolve()).as_posix() != rel):
+        raise ValueError("name a repository-relative charter in the launch directory")
+    raw, _ = charter._read_regular(path)
+    line = charter.next_act_line(raw.decode("utf-8"))
+    if not line or not charter.RESPAWN.match(line):
+        raise ValueError("the charter's Next act must open RESPAWN")
+    return raw
+
+
+def _proof(cwd, launch, rel, sha):
+    raw = _note(cwd, launch, rel)
+    prefix, head, blob = _git(cwd, "rev-parse", "--show-prefix", "HEAD", f"HEAD:{rel}").splitlines()
+    if prefix or not sha or sha != head:
+        raise ValueError("the checkpoint commit is not HEAD at the repository root")
+    if not _git(cwd, "diff-tree", "--root", "-r", "--name-only", head, "--", rel):
+        raise ValueError("the checkpoint did not commit a charter change")
+    # Hash exactly the bytes whose marker was read, including Git's blob header.
+    digest = hashlib.sha256 if len(blob) == 64 else hashlib.sha1
+    if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob:
+        raise ValueError("the charter differs from its committed blob")
+    return blob, raw
+
+
+def validate(jobs):
+    if not isinstance(jobs, list):
+        raise ValueError("missing pending_gate_jobs")
+    for job in jobs:
+        if not (isinstance(job, dict) and isinstance(job.get("job_id"), str)
+                and gate.ID.fullmatch(job["job_id"]) and gate._clean_head(job.get("expected_sha"))
+                and isinstance(job.get("repo"), str) and os.path.isabs(job["repo"])
+                and isinstance(job.get("branch"), str) and job["branch"]):
+            raise ValueError("invalid pending gate job")
+    return jobs
+
+
+def capture(root, env, requested=(), inherited=()):
+    """Take the queued identities before committing. A completion racing the commit
+    stays identifiable by ID. Carried identities never get rebound to a newer HEAD."""
+    name = gate.environment_chain(env)
+    jobs = {j["job_id"]: j for j in validate(list(inherited))}
+    ids = list(requested)
+    if name:
+        ids.extend(e["id"] for e in gate.entries(root, strict=True) if e.get("chain") == name)
+    for gid in dict.fromkeys(ids):
+        if gid in jobs:
+            continue
+        record = gate.show(root, gid)
+        if not record or record.get("id") != gid or not isinstance(record.get("repo"), str):
+            raise ValueError(f"gate job {gid} unavailable")
+        repo = record["repo"]
+        jobs[gid] = {"job_id": gid, "repo": repo, "branch": record.get("branch") or gate._branch(repo),
+                     "expected_sha": record.get("expected_sha") or record.get("head")}
+    return validate(list(jobs.values()))
+
+
+def _ancestor(repo, sha):
+    """Check the local remote-tracking ref only. Missing history is unknown."""
+    try:
+        p = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha,
+                            "refs/remotes/origin/main"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
+                           env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.returncode == 0 if p.returncode in (0, 1) else None
+
+
+def _observe(root, job, running):
+    gid, repo, sha = job["job_id"], job["repo"], job["expected_sha"]
+    current = gate.followed(root, gid)
+    record = gate.show(root, current)
+    head, landed = [], None
+    try:
+        # These two local reads are independent. Keep both bounded and reap on a timeout.
+        with subprocess.Popen(["git", "-C", repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                              stderr=subprocess.DEVNULL, env={k: v for k, v in os.environ.items()
+                                                              if not k.startswith("GIT_")}) as proc:
+            try:
+                landed = _ancestor(repo, sha)
+                output, _ = proc.communicate(timeout=3)
+                if proc.returncode == 0:
+                    head = output.splitlines()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    evidence = {**job, "state": "unavailable", "on_origin_main": landed,
+                "moved": head != [sha, job["branch"]], "clean_check": None}
+    if current != gid:
+        evidence["rerun"] = current
+    if not record:
+        return evidence
+    if (record.get("id") != current or record.get("repo") != repo
+            or record.get("branch", job["branch"]) != job["branch"]
+            or record.get("expected_sha", sha) != sha):
+        evidence["state"] = "mismatch"
+    elif "exit" in record:
+        code = record["exit"]
+        if record.get("head") != sha or type(code) is not int:
+            evidence["state"] = "mismatch"
+        else:
+            evidence.update(state="passed" if code == 0 else "failed", exit=code)
+            dirty = record.get("dirty")
+            if isinstance(dirty, dict):
+                counts = [dirty.get(k) for k in ("start", "end")]
+                if any(type(n) is int and n > 0 for n in counts):
+                    evidence["clean_check"] = False
+                elif all(type(n) is int and n == 0 for n in counts):
+                    evidence["clean_check"] = True
+    else:
+        evidence["state"] = "running" if current in running else "queued"
+    return evidence
+
+
+_SHA = re.compile(r"[0-9a-f]{7,40}")
+_LAND = re.compile(r"^(?:[-*]\s+|[0-9]+\.\s+)?(?:land|merge|push|publish)\b\s*", re.I)
+_TARGET = re.compile(r"[\w][\w./-]*")
+_THEN = re.compile(r"\s*(?:[,;.] +(?:and +|then +)?| +(?:and +(?:then +)?|then +))", re.I)
+
+
+def _completed(target, jobs, cwd):
+    """Return True only for the exact target. Do not infer landing proof from exit 0."""
+    names = target.rstrip(".").replace("`", "").split()
+    if not names or len(names) > 2 or any(not _TARGET.fullmatch(n) for n in names):
+        return None
+    name = names[0]
+    sha = names[-1] if _SHA.fullmatch(names[-1]) else None
+    if len(names) == 2 and not sha:
+        return None
+    matches = [j for j in jobs if name in (j["job_id"], j["branch"])
+               or (name == sha and j["expected_sha"].startswith(sha))]
+    if matches:
+        if len(matches) != 1:
+            return None
+        job = matches[0]
+        if sha and not job["expected_sha"].startswith(sha):
+            return None
+        if job["on_origin_main"] is True and (sha or not job["moved"]):
+            return True
+        if job.get("clean_check") is False:
+            return "dirty"
+        if (job["state"] == "passed" and not job["moved"] and job.get("clean_check") is True
+                and job["on_origin_main"] is False):
+            return False
+        return None
+    # Once a job has left the queue, only local branch refs and commit IDs can settle it.
+    if ".." in name or gate.ID.fullmatch(name):
+        return None
+    ref = name if name == sha else "refs/heads/" + name
+    if len(names) == 2:
+        try:
+            head = _git(cwd, "rev-parse", "--verify", ref)
+        except (OSError, ValueError):
+            return None
+        if not head.startswith(sha):
+            return None
+    return True if _ancestor(cwd, ref) is True else None
+
+
+def _next(text, jobs, cwd):
+    lines = iter(text.splitlines())
+    for line in lines:
+        if line.rstrip() == charter.NEXT_ACT:
+            break
+    for line in lines:
+        if line.startswith("## "):
+            break
+        action = re.sub(r"^RESPAWN\b[:.]?\s*", "", line.strip())
+        if not action or action.lower().startswith("- [x]"):
+            continue
+        while action:
+            verb = _LAND.match(action)
+            if not verb:
+                return action
+            pieces = _THEN.split(action[verb.end():], maxsplit=1)
+            result = _completed(pieces[0], jobs, cwd)
+            if result is False:
+                return action
+            if result is not True:
+                detail = "dirty check" if result == "dirty" else "branch and gate evidence"
+                return f"Reconcile {detail} before proceeding with {action}"
+            action = pieces[1].strip() if len(pieces) == 2 else ""
+    return None
+
+
+def inspect(env, cwd, handoff=None, requested=()):
+    root = config.state_dir(env)
+    source = handoff or env.get("AGENTIK_HANDOFF")
+    inherited = []
+    if source:
+        path = Path(source)
+        data = gate._load(path, strict=True) or {}
+        gen = data.get("gen")
+        rel = data.get("charter_path")
+        if (type(gen) is not int or gen < 1 or path.name != f"handoff-gen-{gen}.json"
+                or not isinstance(rel, str)):
+            raise ValueError("invalid handoff")
+        if not handoff and env.get("AGENTIK_CHAIN_GEN"):
+            folder = home(root, env.get("AGENTIK_CHAIN"))
+            if not folder or path.parent != folder or gen + 1 != int(env["AGENTIK_CHAIN_GEN"]):
+                raise ValueError("this handoff does not precede the current launch")
+        note = Path(cwd) / rel
+        blob, raw = _proof(cwd, {"charter_dir": str(Path(rel).parent)}, rel, data.get("commit_sha"))
+        if blob != data.get("blob_sha"):
+            raise ValueError("wrong charter blob")
+        text = raw.decode()
+        inherited = validate(data.get("pending_gate_jobs"))
+    else:
+        note = charter.newest(Path(cwd) / charter.DEFAULT_DIR)
+        text = charter._read_regular(note)[0].decode() if note else ""
+    identities = capture(root, env, requested, inherited)
+    running = set(gate._running_ids(root))
+    jobs = [_observe(root, j, running) for j in identities]
+    return {"chain": gate.environment_chain(env), "charter_path": str(note) if note else None,
+            "next_act": _next(text, jobs, cwd), "jobs": jobs}
+
+
+def lines(doc):
+    yield "next    " + (doc["next_act"] or "no unfinished instruction")
+    for j in doc["jobs"]:
+        flags = (" · moved" if j["moved"] else "") + (" · on origin/main" if j["on_origin_main"] else "")
+        if j.get("clean_check") is False:
+            flags += " · dirty check"
+        yield f"gate    {j['job_id']} {j['branch']} {j['expected_sha'][:9]} {j['state']}{flags}"

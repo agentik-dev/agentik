@@ -239,10 +239,10 @@ class SweepGuardPropertyTest(unittest.TestCase):
         self.assertGreaterEqual(checked, 500)
 
     def test_r6_runs_well_under_three_seconds(self):
-        t0 = time.monotonic()
+        t0 = time.process_time()   # not the load's nor another process's
         self.test_r6_quoted_messages_pass_and_mirrors_refuse()
         self.test_r6_heredoc_bodies_pass_and_mirrors_refuse()
-        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertLess(time.process_time() - t0, 3.0)
 
 
 if __name__ == "__main__":

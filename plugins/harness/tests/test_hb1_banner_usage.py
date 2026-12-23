@@ -68,72 +68,72 @@ class FreshestUsageTest(HarnessBase):
     def test_idle_session_lower_payload_loses_to_band_for_same_reset(self):
         self.write_band(self.band_entry())
         line = self.render()
-        self.assertIn("(5h 40% · wk 30%,", line)
+        self.assertIn("(5h 40%, 3h00m · 7d 30% used,", line)
 
     def test_a_different_reset_keeps_the_payload_figure(self):
         # The payload is in a new five-hour window; band.json still holds the old one's 90%.
         self.write_band(self.band_entry(P=90.0, resets=NOW - 60))
         line = self.render(five=(5, FIVE_RESET + 7200))
-        self.assertIn("(5h 5% ·", line)
-        self.assertIn(", 5h00m)", line)
+        self.assertIn("(5h 5%,", line)
+        self.assertIn(", 5h00m ·", line)
         # Review 1 F1 (R4): a band reset that differs from the payload's never replaces the
         # payload's figure, even a later one, since it may be another login's window.
         self.write_band(self.band_entry(P=10.0, resets=FIVE_RESET + 3600, P7=4.0, week=WEEK_RESET + 7 * 86400))
         line = self.render(five=(70, NOW - 1800), week=(95, NOW - 600))
-        self.assertIn("(5h 70% · wk 95%,", line)
+        self.assertIn("(5h 70%, now · 7d 95% used,", line)
 
     def test_band_of_another_login_single_form_does_not_override(self):
         # Review 1 F1, probe c01: band.json holds login A alone (no `accounts` map); the
         # session's payload is login B's, whose resets differ from A's.
         self.write_band(self.band_entry(P=80.0, resets=FIVE_RESET + 3600, P7=60.0, week=WEEK_RESET + 2 * 86400))
-        self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("band steady (5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_band_after_a_login_switch_does_not_override(self):
         # Review 1 F1, probe c02: `sessions` still maps the session to A after /login to B.
         a = self.band_entry(P=80.0, resets=FIVE_RESET + 3600, P7=60.0, week=WEEK_RESET + 2 * 86400)
         self.write_band(dict(a, accounts={"A": a}, sessions={SID: "A"}))
-        self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("band steady (5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_five_hour_override_needs_the_same_week_reset(self):
         # Two logins may share a five-hour reset (both on the hour); the seven-day reset is the
         # writer's account key, so a different one keeps the payload's five-hour figure too.
         self.write_band(self.band_entry(P=80.0, resets=FIVE_RESET, P7=60.0, week=WEEK_RESET + 2 * 86400))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
         # With no seven-day reset in the band, nothing ties it to this login (landing L3).
         entry = self.band_entry(P=80.0, resets=FIVE_RESET, P7=None)
         entry["week_resets"] = None
         self.write_band(entry)
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_stale_band_is_ignored(self):
         self.write_band(self.band_entry(at=NOW - 16 * 60))
         line = self.render()
-        self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", line)
+        self.assertIn("band steady (5h 14%, 3h00m · 7d 22% used, 5d0h)", line)
         # No `at` at all is no proof of freshness either.
         entry = self.band_entry()
         del entry["at"]
         self.write_band(entry)
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_no_band_leaves_todays_behaviour(self):
         line = self.render()
-        self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", line)
+        self.assertIn("band steady (5h 14%, 3h00m · 7d 22% used, 5d0h)", line)
 
     def test_band_of_another_login_does_not_override(self):
         other = self.band_entry(P=80.0, P7=60.0)
         mine = self.band_entry(P=20.0, P7=25.0)
         self.write_band(dict(other, accounts={"a": other, "b": mine}, sessions={SID: "b"}))
-        self.assertIn("(5h 20% · wk 25%,", self.render())
+        self.assertIn("(5h 20%, 3h00m · 7d 25% used,", self.render())
         # The session is not in `sessions`: the top level may be another login's, so no override.
         self.write_band(dict(other, accounts={"a": other, "b": mine}, sessions={"cc-other": "a"}))
-        self.assertIn("(5h 14% · wk 22%,", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used,", self.render())
 
     def test_band_still_fills_a_window_the_payload_lacks(self):
         # Landing L12: band.json ties the entry to this session, as only a tied entry fills.
         entry = self.band_entry(P=40.0, P7=30.0)
         self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
         line = self.render(rate_limits=False)
-        self.assertIn("(5h 40% · wk 30%,", line)
+        self.assertIn("(5h 40%, 3h00m · 7d 30% used,", line)
 
     def test_resets_within_60_seconds_are_one_window(self):
         # Review 1 F3: 30 s apart either way is the same window, so the larger band figure
@@ -141,37 +141,38 @@ class FreshestUsageTest(HarnessBase):
         for delta in (-30, 30):
             with self.subTest(delta=delta):
                 self.write_band(self.band_entry(P=40.0, resets=FIVE_RESET + delta, P7=None))
-                self.assertIn("(5h 40% · wk 22%,", self.render())
+                reset = "2h59m" if delta < 0 else "3h00m"
+                self.assertIn("(5h 40%, " + reset + " · 7d 22% used,", self.render())
         for delta in (-90, 90):
             with self.subTest(delta=delta):
                 self.write_band(self.band_entry(P=40.0, resets=FIVE_RESET + delta, P7=None))
-                self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+                self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_corrupt_band_numbers_are_no_figure_and_never_raise(self):
         # Review 1 F2 (probes c03 to c06) and N1, N2: a number of band.json that is not finite
         # and in range is no figure. The intact entry below would replace both windows.
         huge = 10 ** 400
         cases = [
-            (dict(at="9" * 400), "(5h 14% · wk 22%, 3h00m)"),
-            (dict(at=huge), "(5h 14% · wk 22%, 3h00m)"),
-            (dict(at=float("nan")), "(5h 14% · wk 22%, 3h00m)"),
-            (dict(at=float("-inf")), "(5h 14% · wk 22%, 3h00m)"),
-            (dict(at="²"), "(5h 14% · wk 22%, 3h00m)"),
-            (dict(at=True), "(5h 14% · wk 22%, 3h00m)"),
-            (dict(at=_iso(NOW + 365 * 86400)), "(5h 14% · wk 22%, 3h00m)"),
-            (dict(P=huge), "(5h 14% · wk 30%, 3h00m)"),
-            (dict(P=float("nan")), "(5h 14% · wk 30%, 3h00m)"),
-            (dict(P=float("inf")), "(5h 14% · wk 30%, 3h00m)"),
-            (dict(P=-5.0), "(5h 14% · wk 30%, 3h00m)"),
-            (dict(P7=huge), "(5h 40% · wk 22%, 3h00m)"),
-            (dict(P7=float("nan")), "(5h 40% · wk 22%, 3h00m)"),
-            (dict(resetsAt=huge), "(5h 14% · wk 30%, 3h00m)"),
-            (dict(resetsAt="9" * 400), "(5h 14% · wk 30%, 3h00m)"),
-            (dict(resetsAt=float("inf")), "(5h 14% · wk 30%, 3h00m)"),
-            (dict(resetsAt="9999-12-31T23:59:59-23:59"), "(5h 14% · wk 30%, 3h00m)"),
+            (dict(at="9" * 400), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(at=huge), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(at=float("nan")), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(at=float("-inf")), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(at="²"), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(at=True), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(at=_iso(NOW + 365 * 86400)), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(P=huge), "(5h 14%, 3h00m · 7d 30% used, 5d0h)"),
+            (dict(P=float("nan")), "(5h 14%, 3h00m · 7d 30% used, 5d0h)"),
+            (dict(P=float("inf")), "(5h 14%, 3h00m · 7d 30% used, 5d0h)"),
+            (dict(P=-5.0), "(5h 14%, 3h00m · 7d 30% used, 5d0h)"),
+            (dict(P7=huge), "(5h 40%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(P7=float("nan")), "(5h 40%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(resetsAt=huge), "(5h 14%, 3h00m · 7d 30% used, 5d0h)"),
+            (dict(resetsAt="9" * 400), "(5h 14%, 3h00m · 7d 30% used, 5d0h)"),
+            (dict(resetsAt=float("inf")), "(5h 14%, 3h00m · 7d 30% used, 5d0h)"),
+            (dict(resetsAt="9999-12-31T23:59:59-23:59"), "(5h 14%, 3h00m · 7d 30% used, 5d0h)"),
             # A seven-day reset that is no figure ties the entry to no login (landing L3).
-            (dict(week_resets=huge), "(5h 14% · wk 22%, 3h00m)"),
-            (dict(week_resets="9" * 400), "(5h 14% · wk 22%, 3h00m)"),
+            (dict(week_resets=huge), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
+            (dict(week_resets="9" * 400), "(5h 14%, 3h00m · 7d 22% used, 5d0h)"),
         ]
         for fields, want in cases:
             with self.subTest(fields=str(fields)[:40]):
@@ -196,7 +197,7 @@ class FreshestUsageTest(HarnessBase):
                 self.assertIn("band ", self.render(rate_limits=False))
         adir = os.path.join(self.state, "-".join(("claude", "code", "session")), "admission")
         self.write(os.path.join(adir, "band.json"), "[" * 100000 + "]" * 100000)
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
 
 class SyncRefreshIntervalTest(HarnessBase):

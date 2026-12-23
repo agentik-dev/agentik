@@ -115,7 +115,7 @@ unlink-retired:
 # The first pass on $(PY) runs as two halves side by side (tw18): in one row it outgrew the 840 s
 # wall. The halves are balanced by each file's time in check 20261209-231028-6554; each file
 # already runs beside its own copy in the floor's pass, so a half can run beside the other. A new
-# test file joins the lighter half and the floor's list.
+# test file joins the lighter half and the floor's list, or tests/test_make_lists.py is red.
 TESTS_A := tests/test-bare-machine.py tests/test_al2_wall.py tests/test_al9a_wall.py \
   tests/test_al9b_implement.py tests/test_al4_off_golden.py tests/test_al6_join.py \
   tests/test_ag1_old_names.py tests/test_ux12_verbs.py tests/test_al19_mend_and_wall.py \
@@ -125,7 +125,8 @@ TESTS_A := tests/test-bare-machine.py tests/test_al2_wall.py tests/test_al9a_wal
   tests/test_tw8_live_status.py tests/test_tw13_progress_resume.py tests/test_tw17_stop_window.py \
   tests/test_tw14_screen.py tests/test_mc2_macos_hardening.py \
   tests/test_tw22_stop_run.py tests/test_tw20_write_screen.py tests/test_tw21_resume_records.py \
-  tests/test_tw26_run_watch.py tests/test_tw27_messages.py
+  tests/test_tw26_run_watch.py tests/test_tw27_messages.py \
+  tests/test_n114_exclude_info.py tests/test_ob11_dangling_links.py tests/test_make_lists.py
 TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py tests/test_al1_run.py \
   tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_linux.py \
   tests/test_al3_fanout.py tests/test_al4_report.py tests/test_al7_detach.py \
@@ -163,7 +164,10 @@ TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py t
   tests/test_tw53_attr_screen.py \
   tests/test_tw49_unmark_sweep.py
 # The 3.9 floor's pass runs as the same two halves (test-route.py with the first).
-FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py tests/test_al2_wall.py \
+# Run the large file, pipe and stream fixtures early here to reduce contention
+# with the same tests late in the primary interpreter's first half.
+FLOOR_TESTS := tests/test-route.py tests/test_tw2_checktool.py tests/test_tw3_run_reader.py \
+  tests/test_tw13_progress_resume.py tests/test-plug.py tests/test_al1_run.py tests/test_al2_wall.py \
   tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_wall.py tests/test_al9a_linux.py \
   tests/test_al9b_implement.py tests/test_al3_fanout.py tests/test_al4_report.py \
   tests/test_al4_off_golden.py tests/test_al6_join.py tests/test_al7_detach.py \
@@ -174,9 +178,8 @@ FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py test
   tests/test_lv2_lane_validate_wide.py tests/test_al23_overlap_trial.py tests/test_al22_check_tool.py \
   tests/test_al24_progress_events.py tests/test_al25_checkpoint_resume.py \
   tests/test_al26_harness_surface.py tests/test_al27_check_no_start.py tests/test_al28_check_start.py tests/test_tw4_stop_plan.py \
-  tests/test_tw3_run_reader.py tests/test_tw2_checktool.py tests/test_tw6_trial.py \
-  tests/test_tw7_resume.py tests/test_tw8_live_status.py tests/test_tw10_wording.py \
-  tests/test_tw12_check.py tests/test_tw13_progress_resume.py tests/test_tw11_trial_write.py \
+  tests/test_tw6_trial.py tests/test_tw7_resume.py tests/test_tw8_live_status.py \
+  tests/test_tw10_wording.py tests/test_tw12_check.py tests/test_tw11_trial_write.py \
   tests/test_tw16_resume_next.py tests/test_tw17_stop_window.py \
   tests/test_tw14_screen.py tests/test_tw15_trial_union.py tests/test_tw19_merge_gaps.py \
   tests/test_mc2_macos_hardening.py tests/test_tw22_stop_run.py tests/test_tw20_write_screen.py \
@@ -206,7 +209,8 @@ FLOOR_TESTS := tests/test-route.py tests/test-plug.py tests/test_al1_run.py test
   tests/test_tw48_left_words.py \
   tests/test_tw50_write_fifo.py \
   tests/test_tw53_attr_screen.py \
-  tests/test_tw49_unmark_sweep.py
+  tests/test_tw49_unmark_sweep.py \
+  tests/test_n114_exclude_info.py tests/test_ob11_dangling_links.py tests/test_make_lists.py
 FLOOR_A := $(filter tests/test-route.py $(TESTS_A),$(FLOOR_TESTS))
 FLOOR_B := $(filter-out $(FLOOR_A),$(FLOOR_TESTS))
 

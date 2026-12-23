@@ -11,7 +11,7 @@ later row adds lines and no function. A setting's default is read from the scrip
 at run time, by the form it is written in (`env("NAME", "default")` in agentroute,
 `${NAME:-default}` in the shell tools); none is typed here.
 
-The API lane's rows (packet al6): a layer `user`, the lane's config file; its six `api.` keys,
+The API lane's rows (packet al6): a layer `user`, the lane's config file; its `api.` keys,
 each default read from `apilane.config`; and, only while the file says on, five checks named
 `api ...`. The file is edited by hand, so each key's change names it and its block.
 
@@ -120,6 +120,7 @@ SUMMARIES = {
     "route.timeout_s": "The seconds the router waits on a backend before it gives up.",
     "route.state_dir": "The folder that holds the router's pid file and, by default, its request log.",
     "api.enabled": "Whether the API lane is on: its fan-out of read-only agents billed to a key.",
+    "api.opus_model": "The Opus model for review, analyze, implement and design unless a shard requests Fable.",
     "api.max_fanout_usd": "The most one fan-out may spend, in US dollars.",
     "api.max_day_usd": "The most the lane's fan-outs may spend in one day, in US dollars.",
     "api.max_month_usd": "Expected monthly API spend in US dollars; warns on pace, 80%, and 100% without refusing.",
@@ -516,7 +517,7 @@ def read_backends(row, route, state):
 
 
 API_NOTE = "The file is edited by hand; no verb writes it, and a running fan-out keeps what it read."
-API_TYPES = {"enabled": "boolean", "proxy": "string", "ca_file": "path",
+API_TYPES = {"enabled": "boolean", "opus_model": "string", "proxy": "string", "ca_file": "path",
              "write_repos": "list", "check_wall_sec": "integer", "check_memory_mb": "integer"}   # of absolute paths; the suite's type words
 
 
@@ -573,7 +574,10 @@ def api_settings(roots):
             default, value = list(default), list(value or ())
         line = lines.get("api." + k)
         source = {"layer": "user", "path": path, "line": line} if line is not None else DEFAULT
-        out.append(setting("api." + k, value, default, API_TYPES.get(k, "number"), source, change))
+        row = setting("api." + k, value, default, API_TYPES.get(k, "number"), source, change)
+        if k == "opus_model":
+            row["choices"] = list(lane_config.OPUS_MODELS)
+        out.append(row)
     return out
 
 

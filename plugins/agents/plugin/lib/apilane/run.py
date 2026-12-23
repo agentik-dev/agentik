@@ -206,7 +206,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     if t is None:
         raise ValueError("type: not one of %s" % ", ".join(sorted(_types.TYPES)))
     dirs = list(dirs)
-    model = _types.model(t.name, getattr(shard, "fable", False) is True)    # al16 T3
+    model = _types.model(t.name, getattr(shard, "fable", False), lane=lane)
     run_id = "%s-%02d" % (fanout, number)
     runs = os.path.join(roots.state, "runs")
     run_dir = os.path.join(runs, run_id)
@@ -214,7 +214,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
               os.path.join(run_dir, "config")):
         _mkdir(d)
     cmd = _argv.build(shard, claude=claude, dirs=dirs, ceiling_usd=grant_usd / OVERSHOOT_FACTOR,
-                      run_dir=run_dir, restricted=restricted)
+                      run_dir=run_dir, restricted=restricted, lane=lane)
     if mcp is not None:     # al22: the check tool's server and name, spliced as given
         cmd = _argv.with_tool(cmd, mcp)
     if keep_session or resume is not None:

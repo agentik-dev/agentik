@@ -465,7 +465,8 @@ def build_parser():
     subs = parser.add_subparsers(dest="verb", metavar="<verb>")
 
     p_sync = subs.add_parser("sync", help=HARNESS_ONLY_SUMMARIES["sync"])
-    _add_driver_flag(p_sync, choices=("agy", "claude", "auggie", "all"), default="all")
+    _add_driver_flag(p_sync, choices=("agy", "claude", "auggie", "codex", "all"), default="all")
+    p_sync.add_argument("--instructions", action="store_true")
     p_sync.add_argument("--plugin-dir", default=None, help="override Antigravity plugin destination")
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.add_argument("--check", action="store_true",
@@ -476,7 +477,12 @@ def build_parser():
 
     # `quota` (design/48 section 1.1, row mh1b R1) is the standard term for `band`: one flag set.
     for band_verb in ("band", "quota"):
-        p_band = subs.add_parser(band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb])
+        p_band = subs.add_parser(
+            band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb],
+            description="Show credit usage and context. Auggie displays the current session's "
+                        "latest matching hook measurement for up to 180 seconds. Missing or stale "
+                        "context shows a reason. Credit availability determines the exit status.",
+        )
         p_band.add_argument("--repo", default=None)
         p_band.add_argument("--model", default=None)
         _add_driver_flag(p_band, choices=("auto", "agy", "claude", "auggie"), default=None)
@@ -641,6 +647,8 @@ def build_parser():
         "--harness-help", action="help",
         help="show wrapper options and exit (pass -- --help for the host CLI's own help)",
     )
+    p_sess.add_argument("--handover", "--charter", metavar="FILE",
+                        help="start fresh Auggie work from a handover's Next act")
     p_sess.add_argument("--auto-rotate", action="store_true",
                         help="also switch hands-free after the handover sits idle (default: "
                              "context.auto_rotate_tui)")
@@ -854,7 +862,7 @@ def _insert_passthrough_separator(argv):
     """
     sess_own = (
         {"--auto-rotate", "--headless", "--exec", "--harness-help", "--park", "-h", "--help"},
-        {"--driver", "--host", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
+        {"--driver", "--host", "--handover", "--charter", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
     )
     own = {
         "session": sess_own,

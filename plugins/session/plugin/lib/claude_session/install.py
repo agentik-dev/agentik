@@ -58,6 +58,10 @@ refuse() {   # the path that is gone, then this launcher's own arguments
         echo "agentik-session: $gone is gone; run /session:install-cli" >&2
         exit 3
     fi
+    if [ "$2" = --host ] && [ "$3" = codex ]; then
+        echo "agentik-session: Codex hook unavailable, restore the installed CLI" >&2
+        exit 2
+    fi
     state="${XDG_STATE_HOME:-$HOME/.local/state}"
     dir="$state/agentik-session"
     [ -e "$dir" ] || [ ! -e "$state/__OLD_APP__" ] || dir="$state/__OLD_APP__"

@@ -153,6 +153,12 @@ def cmd_hook(args) -> int:
     one, once, never none.
     Packet rr5a, review 1's F1: the records resolver asked inside the hook ends its child by the
     hook's own deadline less its margin, and a cut kills any child still alive."""
+    if getattr(args, "host", None) == "codex":
+        from . import codex_hooks
+        if args.event == "PreToolUse" and not guardproc.held():
+            return pretool.run(lambda: codex_hooks.dispatch(args.event), harness.take_t0(os.environ),
+                               harness.deadline(args.event), args.event)
+        return codex_hooks.dispatch(args.event)
     if args.event == "capture":     # hw4 P6: a verb, not an event: no hook row
         return cmd_capture(args)
     t0 = harness.take_t0(os.environ)
@@ -428,6 +434,11 @@ def _fmt_value(v):
 
 
 def cmd_doctor(args) -> int:
+    if getattr(args, "host", None) == "codex":
+        from . import codex_ready
+        doc = codex_ready.doctor(os.environ, os.getcwd())
+        print(plug.dumps(doc) if args.json else "\n".join(f"{k}: {v}" for k, v in doc.items()))
+        return 0 if doc["ok"] else 1
     t = _ux_term(args)
     try:
         rep = doctor.run()
@@ -569,6 +580,19 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+def cmd_resume(args) -> int:
+    from . import gate, resume
+    try:
+        doc = resume.inspect(os.environ, os.getcwd(), args.handoff, args.pending_gate)
+    except (gate.GateError, OSError, ValueError, RuntimeError) as e:
+        if args.json:
+            print(plug.dumps({"ok": False, "error": str(e)}))
+            return 1
+        _die(f"resume: {e}")
+    print(plug.dumps({"ok": True, **doc}) if args.json else "\n".join(resume.lines(doc)))
+    return 0
+
+
 def cmd_status(args) -> int:
     """The session's meter: one line, or meter.json with --json; then the band, the spend mix
     and the admission's mode, which the prompt line no longer says (pl1 R3), and last, in a
@@ -576,15 +600,32 @@ def cmd_status(args) -> int:
     each helper out with its expected end (nw4 R10). `--all` (packet su4, R3): every open
     sitting, one line each, or `agentik.session.sittings/1`."""
     env = os.environ
+    host = getattr(args, "host", None)
+    if getattr(args, "all", False):
+        from . import codex_chain
+        now = time.time()
+        rows = [] if host == "codex" else hooks.sittings(env, now)
+        if host != "claude":
+            rows.extend(codex_chain.sittings(env, now))
+            rows.sort(key=lambda r: r["at"], reverse=True)
+        if args.json:
+            print(plug.dumps(plug.envelope("sittings", {"sittings": rows})))
+        elif rows:
+            for row in rows:
+                prefix = "codex " if row.get("host") == "codex" else ""
+                print(prefix + hooks.sittings_lines([row])[0])
+        else:
+            print("no open sitting")
+        return 0
+    if host == "codex" or (host is None and (env.get("CODEX_THREAD_ID")
+                                              or env.get("AGENTIK_CODEX_CHAIN"))):
+        if getattr(args, "transcript", None):
+            _die("status --transcript needs --host claude", 2)
+        return _status_codex(args)
 
     def warned(sdir) -> dict:              # pf1 F3: the resolved file's warning, where set
         w = hooks._regular_json(sdir / "resolved.json").get("profile_warning")   # in READERS
         return {"profile_warning": w} if isinstance(w, str) and w else {}
-    if getattr(args, "all", False):        # packet su4, R3: every open sitting, a read
-        rows = hooks.sittings(env, time.time())
-        print(plug.dumps(plug.envelope("sittings", {"sittings": rows})) if args.json
-              else "\n".join(hooks.sittings_lines(rows)))
-        return 0
     state = resolver.state_dir(env)
     if args.transcript:
         stem = os.path.splitext(os.path.basename(args.transcript))[0]
@@ -2001,12 +2042,13 @@ def _named(path: str, paths) -> bool:
     return False
 
 
-def _commit_one(workdir: str, paths: list, msg: str) -> None:
+def _commit_one(workdir: str, paths: list, msg: str) -> str | None:
     """fw5 R3: the named paths alone, through `commit`'s core with no check (its witness, its
     lock, `commit --only`), so another writer's staged or edited file stays out."""
     from . import commit as core
     try:
-        code = core.commit_paths(workdir, paths, msg, os.environ)
+        got = []
+        code = core.commit_paths(workdir, paths, msg, os.environ, got)
     except core.Nothing:
         print("nothing to commit")
     except core.Refused as err:
@@ -2014,6 +2056,7 @@ def _commit_one(workdir: str, paths: list, msg: str) -> None:
     else:
         if code != 0:
             _die(f"commit failed: exit {code}; nothing recorded")
+        return got[0] if got else None
 
 
 def _under(full: str, top: str) -> bool:
@@ -2081,7 +2124,7 @@ def _charter_reds(workdir: str, a, theirs: list, hold: str, rel: list) -> list:
     return out
 
 
-def _commit_named(workdir: str, paths: list, msg: str, given=None) -> None:
+def _commit_named(workdir: str, paths: list, msg: str, given=None) -> str | None:
     """Packet rr5b R1 to R5. `own`, `unset` and `broken` (and `out` with no record path named):
     the pin, `_commit_one`. In `out` each path is sorted by its real path: under the work tree
     the call stands in, the clone's; under the records folder, a record; under neither, the
@@ -2182,6 +2225,33 @@ def cmd_checkpoint(args) -> int:
     if getattr(args, "waiting_owner", False) and args.respawn:
         _die("checkpoint --waiting-owner marks a pause for the owner and is never a RESPAWN "
              "close; drop one of the two flags", 2)
+    if (os.environ.get("AGENTIK_HOST") == "codex" or os.environ.get("AGENTIK_CODEX_CHAIN")
+            or os.environ.get("CODEX_THREAD_ID")):
+        from . import codex_chain
+        if not args.commit or args.state or args.waiting_owner:
+            _die("Codex checkpoint needs --commit FILE --respawn --charter FILE", 2)
+
+        def commit():
+            return _commit_named(os.getcwd(), paths, args.message or "checkpoint", args.message)
+
+        rel = args.charter
+        if not rel and os.environ.get("AGENTIK_CHAIN_GEN"):
+            candidates = [p for p in paths if charter.NAME.fullmatch(os.path.basename(p))]
+            if len(candidates) == 1:
+                rel = candidates[0]
+        if not args.respawn and not rel:
+            if getattr(args, "pending_gate", ()):
+                _die("checkpoint --pending-gate needs a Codex charter", 2)
+            commit()
+        else:
+            try:
+                codex_chain.checkpoint(os.environ, os.getcwd(), paths, rel, commit,
+                                       getattr(args, "pending_gate", ()))
+            except (ValueError, RuntimeError, OSError) as e:
+                _die(f"Codex checkpoint: {e}", 2)
+        return 0
+    if getattr(args, "pending_gate", ()):
+        _die("use resume --inspect --pending-gate ID to inspect a job outside a Codex checkpoint", 2)
     mark = _respawn_check(args)
     cfg, _ = sessionconfig.effective()
     workdir = os.getcwd()
@@ -2425,12 +2495,123 @@ def _rejoin(args) -> int:
                        unsent=unsent, look=lambda: _charter_folder_now(cwd)).run()
 
 
+def _codex_session(cwd, env) -> dict:
+    """The resolved session section a Codex chain reads, as its chain resolves it."""
+    from . import chain
+    return resolver.resolve(cwd, chain._GUARD_SESSION, env,
+                            profile=env.get("CLAUDE_SESSION_PROFILE") or None, overlay={},
+                            chain=True).sections["session"]
+
+
+def _run_codex(args) -> int:
+    """`agentik session run --host codex` (row s2-codex-respawn K1, K5): start `codex` with
+    the profile's start prompt, and restart it at each RESPAWN charter. Every refusal before
+    the first start exits 2 with one line."""
+    from . import chain, codex_chain
+    if getattr(args, "rejoin", None) is not None:
+        _die(f"{RUN}: --rejoin is not made for a Codex chain", 2)
+    env = dict(os.environ)
+    prof = getattr(args, "profile", None)
+    if prof is not None:
+        if not prof:
+            _die(f"{RUN}: --profile takes a profile's name", 2)
+        env["CLAUDE_SESSION_PROFILE"] = prof
+    flags = {k: _respawn_flag(k, getattr(args, k)) for k in resolver.RESPAWN_KEYS
+             if getattr(args, k, None) is not None}
+    dry = getattr(args, "dry_run", False)
+    cwd = os.getcwd()
+    given = list(args.claude_args)
+    unattended = getattr(args, "unattended", False)
+    if getattr(args, "diagnose", False):
+        from . import codex_ready
+        doc = codex_ready.doctor(env, cwd)
+        if given and unattended:
+            doc["errors"].append("unattended Codex does not accept host overrides")
+            doc.update(ok=False, prelaunch=False)
+        print(plug.dumps(doc))
+        return 0 if doc["ok"] else 1
+    if unattended and given:
+        _die("unattended Codex does not accept host overrides", 2)
+    why = codex_chain.refusal(given, env, where=False)
+    if why:
+        _die(f"{RUN}: {why}", 2)
+    if not dry and not chain.on_tty():
+        _die(f"{RUN}: stdin or stdout is not a terminal; run it at a terminal", 2)
+    why = codex_chain.refusal(given, env, where=not dry)
+    if why:
+        _die(f"{RUN}: {why}", 2)
+    name = args.chain if args.chain is not None else codex_chain.default_name(cwd, env)
+    if not hooks.CHAIN_RE.match(name):
+        _die(f"{RUN}: chain name {name[:80]!r} refused; use 1 to 64 characters of "
+             "A-Z a-z 0-9 . _ -", 2)
+    try:
+        chain.guards(cwd, env, flags)
+        sect = _codex_session(cwd, env)
+    except resolver.ResolveError as e:
+        _die(f"{RUN}: {e}", 2)
+    text = codex_chain.prompt(sect["run"]["prompt"])
+    if "\0" in text or len(text) > codex_chain.PROMPT_MAX:
+        _die(f"{RUN}: run.prompt is longer than {codex_chain.PROMPT_MAX} characters or holds "
+             "a NUL", 2)
+    d = (sect.get("charter") or {}).get("dir") or "history/sittings"
+    if dry:
+        import shutil
+        program = shutil.which("codex", path=env.get("PATH")) or "codex"
+        if unattended:
+            from . import codex_ready
+            try:
+                options = codex_ready.options(given, codex_ready.doctor(env, cwd))
+            except ValueError as e:
+                _die(str(e), 2)
+            print(shlex.join(codex_chain.command(program, options, codex_ready.START)))
+            return 0
+        print(codex_chain.dry_line(program, given, text, env, name))
+        return 0
+    if env.get("CLAUDE_SESSION_PROFILE"):
+        os.environ["CLAUDE_SESSION_PROFILE"] = env["CLAUDE_SESSION_PROFILE"]
+    return codex_chain.Chain(name, given, text, resolver.state_dir(env), codex_chain.Effects(),
+                             lambda: chain.run_guards(cwd, env, flags), cwd=cwd,
+                             charter_dir=d, flags=flags, unattended=unattended,
+                             argv=["agentik", "session", *args.raw_argv]).run()
+
+
+def cmd_codex_statusline(args) -> int:
+    """`agentik session codex-statusline` (row s2-codex-respawn K7 c)."""
+    from . import codex_statusline
+    return codex_statusline.serve()
+
+
+def _status_codex(args) -> int:
+    """`agentik session status --host codex` (row s2-codex-respawn K4, K7 b)."""
+    from . import codex_chain
+    env = dict(os.environ)
+    cwd = os.getcwd()
+    try:
+        cp = float(_codex_session(cwd, env).get("checkpoint_at") or 0.8)
+    except resolver.ResolveError:
+        cp = 0.8
+    doc, lines, code = codex_chain.status(env, cwd, cp)
+    if args.json:
+        print(plug.dumps({**plug.envelope("meter", doc), "ok": code == 0}))
+    else:
+        from . import line_inbox
+        count = line_inbox.summary(env, cwd, env.get("CODEX_THREAD_ID"))
+        if count:
+            lines.append(count)
+        print("\n".join(lines), file=sys.stdout if code == 0 else sys.stderr)
+    return code
+
+
 def cmd_run(args, extra_env=None) -> int:
     """`agentik session run`: start claude, and restart it at each confirmed RESPAWN
     close (respawn-r1 §3). Every refusal before the first start exits 2 with one line.
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
     every start carries; None, as `run` itself passes, changes nothing."""
     from . import chain
+    if getattr(args, "host", None) == "codex":          # row s2-codex-respawn K1
+        return _run_codex(args)
+    if getattr(args, "unattended", False) or getattr(args, "diagnose", False):
+        _die("--unattended and --diagnose require --host codex", 2)
     if getattr(args, "rejoin", None) is not None:
         return _rejoin(args)
     env = dict(os.environ)
@@ -2624,7 +2805,7 @@ def _lines_open(root, sid, env) -> str | None:
     """Packet lr3-standing A4: the count of this checkout's box, as the hook says it, or None."""
     from . import lines
     try:
-        t = lines.own_checkout(lines.here(env))
+        t = lines.own_checkout(lines.here(env, host="claude"))
         return lines.count_line(lines.open_here(root, t, sid)) if t else None
     except (OSError, ValueError):
         return None
@@ -2686,17 +2867,19 @@ def _line_wait(root, env) -> int:
 
 
 def cmd_line(args) -> int:
-    """`agentik session line send|list|show|close|wait` (packet in3-line): a pointer under the
-    state root, never a file of a checkout. This checkout is `CLAUDE_PROJECT_DIR`'s, else
-    the shell's. `send --text` (packet in5t-line-text) reads neither: a text line names no
-    sender, so it is sent the same from any folder. A refusal is exit 2 with its reason."""
+    """`agentik session line send|list|inbox|show|close|wait` (packet in3-line): a pointer under the
+    state root, never a file of a checkout. Codex uses the shell's working directory.
+    Claude prefers its project directory. `send --text` (packet in5t-line-text) reads neither:
+    a text line names no sender and works from any folder. A refusal is exit 2 with its reason."""
     from . import lines
     env = os.environ
     root = resolver.state_dir(env)
     verb = args.line_verb
     text = getattr(args, "text", None) if verb == "send" else None
     start = None if text is not None else lines.here(env)   # in5t R2: a text names no sender
-    by = env.get("CLAUDE_CODE_SESSION_ID")                  # ln1 L1: kept, never printed
+    # Keep one private sender identity across send, inbox, show and close, even
+    # when the Codex process inherited the outer session's environment.
+    by = env.get("CODEX_THREAD_ID") or env.get("CLAUDE_CODE_SESSION_ID")
     try:
         if verb == "wait":
             return _line_wait(root, env)
@@ -2710,12 +2893,16 @@ def cmd_line(args) -> int:
                 lines.send_text(root, args.checkout, text, by=by, wrote=wrote)
             return 0
         if verb == "show":
-            lines.mark_opened(root, args.id, lines.own_checkout(start), by)    # lr3 A3
+            fault = lines.mark_opened(root, args.id, lines.own_checkout(start), by)
             got = lines.show(root, args.id)
             if got is None:
                 raise lines.Refused(f"line show: no line {args.id[:40]!r}")
             got.get("pointer", {}).pop("by", None)
             print(json.dumps(got, indent=2))
+            if fault and got["state"] != "opened":
+                _line_said(lambda: f"line show: receipt not recorded ({fault}). "
+                           f"Retry with permission to write session state: {lines.SHOW} {args.id}")
+                return 1
             return 0
         sweep = verb == "list" and args.stranded
         if verb == "list" and not sweep and (args.all or args.older is not None):
@@ -2723,6 +2910,9 @@ def cmd_line(args) -> int:
         here = lines.own_checkout(start)
         if here is None and not (sweep and args.all):
             raise lines.Refused(lines._clean(f"line {verb}: {start} is in no checkout"))
+        if verb == "inbox":
+            from . import line_inbox
+            return line_inbox.run(root, here, env, by, args.after, args.timeout)
         if sweep:
             return _line_stranded(root, here, args)
         if verb == "close":
@@ -2784,7 +2974,7 @@ def cmd_gate(args) -> int:
             _die(f"gate wait: this is gate job {own['id'][:40]}; {args.id[:40]} is queued on its "
                  "own repo and waits behind it until the wall cuts it: wait from outside the "
                  "job", 2)
-        return _gate_wait(root, args.id, args.timeout, args.json, args.strict)
+        return _gate_wait(root, args.id, args.timeout, args.json, args.strict, observe=True)
     if verb == "land":
         return _gate_land(root, args, env)
     if verb == "train":                                   # sq2a-train
@@ -2809,19 +2999,17 @@ def cmd_gate(args) -> int:
                                      else [], root, env.get(gate.JOB_MARK))
         return publish.main(list(args.repos), root, env, dry=args.dry_run, install=args.install)
     if verb == "status" and args.chain is not None:
-        name = args.chain or str(env.get(hooks.CHAIN_VAR) or "")
-        if not hooks.CHAIN_RE.match(name):
-            _die("gate status --chain: no chain is named, and $CLAUDE_SESSION_CHAIN names none",
+        name = gate.environment_chain(env, args.chain)
+        if not name:
+            _die("gate status --chain: no chain is named, and the environment names none",
                  2)
         if args.json:                                  # rs2-service-profile R10: reads only
             print(json.dumps(gate.chain_status(root, name, time.time()), allow_nan=False),
                   flush=True)
             return 0
-        gate.spawn_serve(root)
         print("\n".join(gate.chain_status_lines(root, name, time.time())))
         return 0
     if verb == "status":
-        gate.spawn_serve(root)
         st = gate.status(root, time.time(), repo=getattr(args, "repo", None),
                          largest=_disk_largest(env, root))      # hw6 fix 1, F1 and F4
         est = gate.entry_estimates(root)
@@ -3369,12 +3557,15 @@ def _gate_wait_chain(root, args, env) -> int:
     from . import gate
     if args.id is not None or args.json or args.strict:
         _die("gate wait --chain takes no id, --json or --strict", 2)
-    name = str(env.get(hooks.CHAIN_VAR) or "")
-    sid = env.get("CLAUDE_CODE_SESSION_ID") or ""
+    name = gate.environment_chain(env)
+    sid = env.get("CODEX_THREAD_ID" if (name or "").startswith(gate.CODEX_PREFIX)
+                  else "CLAUDE_CODE_SESSION_ID") or ""
     if gate.chain_taker(root, env, sid) != name or not name:
         _die("gate wait --chain: this session is not its chain's sitting; wait by id: "
              "agentik session gate wait <id>", 2)
-    rc, n = gate.wait_chain(root, name, sid, timeout=args.timeout)
+    from . import codex_process
+    with codex_process.awake(name.startswith(gate.CODEX_PREFIX)):
+        rc, n = gate.wait_chain(root, name, sid, timeout=args.timeout)
     if rc == 2:
         _die(f"gate wait --chain: chain {name} has no open job and no line", 2)
     if rc == 1 and gate.sitting_closed(root, sid):      # brief 2, R4: a line may wait
@@ -3387,9 +3578,12 @@ def _gate_wait_chain(root, args, env) -> int:
     return 0
 
 
-def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False) -> int:
+def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False, *, observe=False) -> int:
     from . import gate
-    rc, result = gate.wait(root, gid, timeout=timeout, follow=True)      # hw5 F3
+    from . import codex_process
+    with codex_process.awake(bool(os.environ.get("CODEX_THREAD_ID") or
+                                  os.environ.get("AGENTIK_CODEX_CHAIN"))):
+        rc, result = gate.wait(root, gid, timeout=timeout, follow=True, observe=observe)
     if rc == 2:
         _die(f"gate wait: no gate {gid[:40]!r} under {gate.gate_dir(root)}; "
              "agentik session gate status lists them", 2)
@@ -3597,6 +3791,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr = sub.add_parser("doctor", help="check the tool, the plugin and its dependencies")
     dr.add_argument("--json", action="store_true")
     dr.add_argument("--all", action="store_true", help="show passing checks too")
+    dr.add_argument("--host", choices=("claude", "codex"))
     dr.set_defaults(func=cmd_doctor)
 
     ds = sub.add_parser("describe", description="The reads the agentik suite takes: "
@@ -3680,10 +3875,22 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --respawn, optional: the sitting's state for its successor "
                          "(a title line, then ## Helpers, ## Gates, ## Last acts and ## Read "
                          "first, under 8192 bytes), checked, then copied to the chain home")
+    cp.add_argument("--pending-gate", action="append", default=[], metavar="ID",
+                    help="carry this gate job by ID in the Codex handoff (repeatable)")
     cp.set_defaults(func=cmd_checkpoint)
+
+    rs = sub.add_parser("resume", help="inspect the next action and gate jobs without writing")
+    rs.add_argument("--inspect", action="store_true", required=True)
+    rs.add_argument("--json", action="store_true")
+    rs.add_argument("--handoff", metavar="FILE", help="a committed Codex handoff from another chain")
+    rs.add_argument("--pending-gate", action="append", default=[], metavar="ID")
+    rs.set_defaults(func=cmd_resume)
 
     sm = sub.add_parser("status", help="this session's meter: context, turns, zone")
     sm.add_argument("--json", action="store_true", help="print meter.json")
+    sm.add_argument("--host", choices=("claude", "codex"),
+                    help="codex: the Codex session's band, context and lines, from its "
+                         "record (the default inside Codex, where CODEX_THREAD_ID is set)")
     one = sm.add_mutually_exclusive_group()
     one.add_argument("--transcript", metavar="PATH",
                      help="parse this transcript once; write nothing")
@@ -3790,6 +3997,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "pin and exit 0, 1 on a mismatch or none found, 2 on no session")
     sr.set_defaults(func=cmd_security_review)
 
+    cs = sub.add_parser("codex-statusline", help="a Codex status line provider (a stdio MCP "
+                        "server): the band in Codex's footer; add it to ~/.codex/config.toml "
+                        "and pick it in /statusline")
+    cs.set_defaults(func=cmd_codex_statusline)
+
     rn = sub.add_parser("run", help="start claude, and restart it at each RESPAWN "
                                      "close (the chain); `akt` is `run` with its words as "
                                      "claude's")
@@ -3799,6 +4011,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="alone: resume the sitting a closed window left, under its chain's "
                          "saved start (default: the chain of this folder that stopped last, "
                          "within 24 h)")
+    rn.add_argument("--unattended", action="store_true",
+                    help="require verified Codex guards and disable prompts")
+    rn.add_argument("--diagnose", action="store_true",
+                    help="print read-only Codex readiness checks, without launching")
+    rn.add_argument("--host", choices=("claude", "codex"),
+                    help="codex: start `codex` and restart it at each RESPAWN charter "
+                         "(the arguments after -- are codex's options)")
     rn.add_argument("--chain", metavar="NAME",
                     help="the chain's name (default: <cwd name>-<profile or none>)")
     rn.add_argument("--profile", metavar="NAME",
@@ -3947,16 +4166,16 @@ def build_parser() -> argparse.ArgumentParser:
     gs.add_argument("--json", action="store_true")
     gs.add_argument("--chain", nargs="?", const="", metavar="NAME",
                     help="the chain's open jobs and its results of the last 24 hours "
-                         "(default: $CLAUDE_SESSION_CHAIN)")
+                         "(default: $AGENTIK_CHAIN, $AGENTIK_CODEX_CHAIN, $CLAUDE_SESSION_CHAIN)")
     gs.add_argument("--repo", type=_nonempty_path, metavar="PATH",
                     help="list this folder's jobs and every result kept for it, newest first")
-    gv = gsub.add_parser("serve")     # internal: the runner that run, wait and status spawn
+    gv = gsub.add_parser("serve")     # internal: the runner started at submission
     gv.add_argument("--root", help=argparse.SUPPRESS)
     gt.set_defaults(func=cmd_gate)
 
     ln = sub.add_parser("line", help="a line between sittings: send a file's pointer, or one "
                                       "line of text, to a checkout; list, show, close")
-    lsub = ln.add_subparsers(dest="line_verb", required=True, metavar="send|list|show|close")
+    lsub = ln.add_subparsers(dest="line_verb", required=True, metavar="send|list|inbox|show|close")
     ls_ = lsub.add_parser("send", help="send a file of this checkout, or one line of text, "
                                        "to another checkout's sitting; print the line's id")
     ls_.add_argument("checkout", help="the checkout's top level the line is addressed to")
@@ -3980,6 +4199,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --stranded, longer than this is too long: 90m, 12h, 3d "
                          "(default: 1d)")
     ll.add_argument("--all", action="store_true", help="with --stranded, every box")
+    li = lsub.add_parser("inbox", help="read incoming IDs and states, optionally until changed",
+                         description="Print a read-only inbox snapshot and cursor. Exit 0 for a "
+                                     "snapshot or change, 1 for timeout, 2 for error.")
+    li.add_argument("--after", metavar="CURSOR", help="return when the printed cursor changes")
+    li.add_argument("--timeout", type=int, metavar="SECONDS",
+                    help="with --after, poll for 1 to 3600 seconds (default 60)")
     lw = lsub.add_parser("show", help="one line's pointer whole")
     lw.add_argument("id")
     lc = lsub.add_parser("close", help="close a line addressed to this checkout and send one "
@@ -4052,6 +4277,7 @@ def build_parser() -> argparse.ArgumentParser:
         "payloads (1 to 5, 1 by default; PostToolUse a Bash call's alone), whole, under this "
         "session's state folder in captures/; `hook capture --show` lists them. A capture "
         "changes nothing the hook prints or decides.")
+    hk.add_argument("--host", choices=("claude", "codex"))
     hk.add_argument("event", choices=sorted(hooks.HANDLERS) + ["capture"],
                     help="the event, or `capture`")
     hk.add_argument("target", nargs="?", choices=sorted(set(hooks.CAPTURE_EVENTS.values())),

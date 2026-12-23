@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentik-decisions"
-version = "0.55.8"
+version = "0.55.10"
 description = "Keeps a repo's decisions in one DECISIONS.md: show, find and add entries, ask the owner and record answers, and render them into each CLAUDE.md; the file stays in the repo, the plugin holds no data."
 requires-python = ">=3.9"
 dependencies = []

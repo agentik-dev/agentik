@@ -104,6 +104,15 @@ def _seen(c):
             "root": c["root"]}
 
 
+def absolute(env):
+    """`env` with PATH's absolute entries alone, for a verb no person typed (`status --check`, which
+    a session's start hook runs): an empty or a relative entry names the working folder, whose
+    files are any checkout's. None left, or no PATH, is the system's own default, since an empty
+    PATH is one empty entry."""
+    kept = [e for e in env.get("PATH", "").split(os.pathsep) if os.path.isabs(e)]
+    return dict(env, PATH=os.pathsep.join(kept) or os.defpath)
+
+
 def _executable(path):
     return os.path.isfile(path) and os.access(path, os.X_OK)  # a stat, never an open
 

@@ -38,7 +38,7 @@ __all__ = [
     "compile_auggie_settings",
 ]
 
-DRIVERS = ("claude", "auggie", "agy")
+DRIVERS = ("claude", "auggie", "agy", "codex")
 ROLES = ("driver", "worker", "service")
 VARS = ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE")
 AUGGIE_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse")
@@ -55,11 +55,13 @@ _SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 
 # The host variables the suite reads today, by driver, and the ones that carry its session id.
 _HOST_VARS = {
+    "codex": ("CODEX_THREAD_ID",),
     "claude": ("CLAUDE_CODE_SESSION_ID", "CLAUDECODE"),
     "auggie": ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"),
     "agy": ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS"),
 }
 _HOST_SESSION_VARS = {
+    "codex": ("CODEX_THREAD_ID",),
     "claude": ("CLAUDE_CODE_SESSION_ID",),
     "auggie": ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"),
     "agy": ("ANTIGRAVITY_CONVERSATION_ID",),
@@ -149,6 +151,18 @@ def read_contract(env=None):
     if role is not None and value is None:
         raise ContractError("AGENTIK_ROLE: requires an explicit AGENTIK_DRIVER")
     return Contract(driver, _session_id(env, driver), role)
+
+
+def auggie_native_id(payload, env):
+    """The literal session id for a log lookup, before any cache-safe hashing."""
+    for key in _PAYLOAD_ID_FIELDS:
+        if payload.get(key) not in (None, ""):
+            return payload[key]
+    if env.get("AGENTIK_DRIVER") == "auggie" and env.get("AGENTIK_SESSION_ID"):
+        return env["AGENTIK_SESSION_ID"]
+    if env.get("AGENTIK_DRIVER") in (None, "", "auggie"):
+        return env.get("AUGMENT_SESSION_ID") or env.get("AUGGIE_SESSION_ID")
+    return None
 
 
 def contract_for_hook(host, payload, env=None):

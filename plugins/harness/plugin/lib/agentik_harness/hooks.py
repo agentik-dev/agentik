@@ -34,6 +34,7 @@ from .band import (
     extract_launch_id,
     extract_parent_cid,
     format_band_markdown,
+    format_meter,
     handover_unattached_minutes,
     is_interactive_wrapper,
     meter_number,
@@ -45,7 +46,6 @@ from .band import (
     read_meter,
     resolve_agy_next_move,
     session_dir,
-    state_dir,
     transcript_parent_cid,
     valid_conversation_id,
 )
@@ -57,7 +57,7 @@ from .conversations_client import (
 )
 from .decisions_bridge import is_gated_path
 from .session_loop import bind_launch
-from .statusline import render_statusline
+from .statusline import statusline_with_state
 from .vocabulary import check_files, check_text, discover_vocabulary, load_vocabulary_spec
 from .yaml_lite import load_merged_preferences, resolve_clean_workspace
 
@@ -72,7 +72,6 @@ __all__ = [
 ]
 
 OWNER_DOC_NAMES = frozenset({"OPEN-QUESTIONS.md", "HANDOFF.md", "NICE_TO_HAVE.md", "README.md"})
-_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _CHARTER_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d+)(?:-([A-Za-z0-9_.-]+))?\.md$")
 _SUITE_RUNNER_RE = re.compile(
     r"^\s*(?:make\s+(?:check|test)\b|pytest\b|python3?\s+-m\s+(?:pytest|unittest)\b|go\s+test\b)"
@@ -182,6 +181,18 @@ def _live_chains(repo):
     except (OSError, UnicodeDecodeError):
         return set()
     return chains
+
+
+def has_charter(repo):
+    """Whether the workspace contains a charter, independent of its live status."""
+    if not repo:
+        return False
+    try:
+        with os.scandir(os.path.join(repo, "history", "sittings")) as entries:
+            return any(_CHARTER_RE.fullmatch(e.name) and e.is_file(follow_symlinks=False)
+                       for e in entries)
+    except OSError:
+        return False
 
 
 def resolve_handover_target(repo, meter=None):
@@ -727,6 +738,10 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
     banner = format_band_markdown(snap)
     band_info = snap["band"]
     ctx_info = snap["context"]
+    tokens = int(meter_number(ctx_info.get("estimated_tokens")))
+    ceiling = int(meter_number(ctx_info.get("ceiling_tokens")))
+    if tokens >= 0 and ceiling > 0:
+        banner += " · " + format_meter(tokens, ceiling)
     band_name = band_info["band"]
     mark_name = ctx_info.get("mark", "OK")
     prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
@@ -1273,6 +1288,10 @@ def handle_auggie_hook_event(event, payload, env=None):
     payload = dict(payload or {})
     cwd = _resolve_hook_workspace(payload, env=env) or (payload.get("cwd") or os.getcwd())
 
+    if event == "PreToolUse" and env.get("AGENTIK_AUGGIE_LAUNCH"):
+        from .auggie_session import observe
+        observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env, cwd)
+
     if event == "PreToolUse":
         tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
@@ -1308,45 +1327,33 @@ def handle_auggie_hook_event(event, payload, env=None):
 
     if event in ("SessionStart", "UserPromptSubmit", "PreInvocation", "Stop"):
         payload.setdefault("hook_event_name", event)
-        line = render_statusline(payload, color=True, host="auggie", env=env)
+        line, reading = statusline_with_state(payload, color=True, host="auggie", env=env)
         contract = _hook_contract("auggie", payload, env=env)
-        sid = str(
-            contract.session_id
-            or env.get("AUGMENT_SESSION_ID")
-            or os.path.basename(cwd.rstrip(os.sep))
-            or "default"
-        )
-        safe_sid = (
-            contract.session_id
-            if contract.session_id
-            else (_SAFE_ID_RE.sub("_", sid)[:96] or "default")
-        )
-        cache_name = ("%s.json" % safe_sid) if safe_sid.startswith("auggie-") else ("auggie-%s.json" % safe_sid)
-        cpath = os.path.join(state_dir(env), "statusline", cache_name)
+        mark = reading["mark"]
         notice = ""
-        if os.path.isfile(cpath):
-            try:
-                with open(cpath, encoding="utf-8") as fh:
-                    cdoc = json.load(fh)
-                mark = cdoc.get("mark", "OK")
-                tok_k = int(round((cdoc.get("estimated_tokens") or 0) / 1000.0))
-                ceil_k = int(round((cdoc.get("ceiling_tokens") or 140000) / 1000.0))
-                if mark == "RESPAWN":
-                    notice = (
-                        "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
-                        "Write a concise sitting handover in history/sittings/ and start a fresh session rather than compacting."
-                        % (tok_k, ceil_k)
-                    )
-                elif mark == "CHECKPOINT" and event in ("SessionStart", "UserPromptSubmit"):
-                    notice = (
-                        "Agentik context meter reached CHECKPOINT (%dk/%dk tokens). "
-                        "Finish the current unit cleanly and prepare handover before %dk."
-                        % (tok_k, ceil_k, int(round(ceil_k * 0.9)))
-                    )
-            except (OSError, ValueError):
-                pass
+        if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "UserPromptSubmit"):
+            tok_k = round(reading["tokens"] / 1000)
+            ceil_k = round(reading["ceiling"] / 1000)
+            if mark == "RESPAWN":
+                notice = (
+                    "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
+                    "Write a concise sitting handover in history/sittings/ and start a fresh session rather than compacting."
+                    % (tok_k, ceil_k)
+                )
+            else:
+                notice = (
+                    "Agentik context meter reached CHECKPOINT (%dk/%dk tokens). "
+                    "Finish the current unit cleanly and prepare handover before %dk."
+                    % (tok_k, ceil_k, round(reading["ceiling"] * reading["respawn_pct"] / 1000))
+                )
         resp = {"systemMessage": line, "continue": True}
-        if notice and event in ("SessionStart", "UserPromptSubmit"):
+        if env.get("AGENTIK_AUGGIE_LAUNCH"):
+            from .auggie_session import observe
+            extra = observe(event, payload, contract.session_id, mark, env, reading["workspace"])
+            if "systemMessage" in extra:
+                extra["systemMessage"] = line + " · " + extra["systemMessage"]
+            resp.update(extra)
+        if notice:
             resp["hookSpecificOutput"] = {
                 "hookEventName": event,
                 "additionalContext": notice,

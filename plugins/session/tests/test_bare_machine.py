@@ -133,7 +133,7 @@ def test_the_bare_machine_proof_on_the_moved_tree(tmp_path):
 def test_the_shipped_runner_is_five_lines_and_the_archive_keeps_the_bits(box):
     # design/04 §2's four lines and the bundle's one (row mr3-build): lib/_vendor/ after lib/.
     lines = (box.plugin / "lib" / "agentik-session").read_text().splitlines()
-    assert len(lines) == 5 and "from claude_session.cli import main" in lines
+    assert len(lines) == 5 and "from claude_session.entry import main" in lines
     assert lines[2].startswith('sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))'), lines
     for rel in ("hooks/run", "bin/agentik-session", "bin/agentik", "scripts/record"):
         assert (box.plugin / rel).stat().st_mode & stat.S_IXUSR, rel
@@ -524,7 +524,7 @@ def _modules():
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
-        "fill", "lines", "waiter")}
+        "fill", "lines", "line_inbox", "waiter")}
 
 
 def _state_env(d):
@@ -555,6 +555,8 @@ def _holder(m, d):
 
 
 READERS = {
+    ("line_inbox", "_read"): ("message.json", {"id": "0123456789ab"},
+                             lambda m, d: m["line_inbox"]._read(d / "message.json")),
     ("admission", "_rows"): ("l.jsonl", {"ts": NOW_TS, "kind": "spawn"},
                              lambda m, d: m["admission"]._rows(d / "l.jsonl")),
     ("admission", "_dated"): ("l.jsonl", {"ts": NOW_TS},
@@ -663,7 +665,8 @@ READERS = {
 }
 # What reads JSON that is not this tool's state between versions, or reads it by name in a verb
 # the test above drives: a stdin, a transcript, Claude Code's files, this package's manifest.
-NOT_STATE = {("__init__", "_pin"), ("admission", "decode"), ("chain", "file_checks"), ("cli", "_coerce"),
+NOT_STATE = {("codex_ready", "configured"), ("codex_ready", "policy_active"),
+             ("codex_ready", "settings"), ("codex_hooks", "dispatch"), ("__init__", "_pin"), ("admission", "decode"), ("chain", "file_checks"), ("cli", "_coerce"),
              ("doctor", "_plugin_list"), ("doctor", "_check_plugin"), ("doctor", "_check_meter_hook"),
              ("doctor", "hooks_of"), ("hooks", "_with_gate"), ("hooks", "dispatch"), ("hooks", "_confirm"),
              ("ledger", "read_chains"), ("ledger", "restarts_in"), ("meter", "_scan"), ("unattended", "_parse"),
@@ -675,6 +678,11 @@ NOT_STATE = {("__init__", "_pin"), ("admission", "decode"), ("chain", "file_chec
              ("hooks", "_with_changed"),            # gc1 R3: a copy of the output, no state
              ("records", "_read"),                  # rr5a R2: the resolver child's answer, no state
              ("admission", "_api_count"),           # al5-band: the API lane's record, not this tool's
+             ("codex_record", "meta"),              # s2-codex-respawn: Codex's own record, not this tool's
+             ("codex_record", "read"),              # and its lines, read by Reader.read
+             ("codex_record", "tagged"),            # and its first prompt, for the chain's tag (B2)
+             ("codex_record", "_cwd_hint"),         # and its first line's folder, unparsed (C2)
+             ("codex_statusline", "serve"),         # s2-codex-respawn: Codex's JSON-RPC requests on stdin, no state file
              ("admission", "spend_part"),           # sb1-band-dollars: the lane's spend.json, not this tool's
              ("schedule", "_rows"),                 # sq3 S5: another tool's printed rows, no state
              ("security", "_line_model"),           # sr1b G2: a helper's transcript line, no state

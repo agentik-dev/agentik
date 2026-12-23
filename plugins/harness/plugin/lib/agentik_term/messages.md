@@ -973,8 +973,8 @@ The picker's fixed words (row sc12-picker); a refusal's `!` is the writer's mark
 - `issue.send.web.nogh`: gh is not on PATH, so the issue goes by the browser.
 - `issue.send.web.noaccount`: gh holds no github.com account, so the issue goes by the browser.
 - `err.issue.send.tty`: send needs a terminal; this process has none, so send from your own terminal
-- `err.issue.send.inside`: send files nothing from inside Claude Code; send from your own terminal
-- `err.issue.send.parent`: send files nothing from a process Claude Code started; use your terminal
+- `err.issue.send.inside`: send files nothing from inside an agent's session; send from your own terminal
+- `err.issue.send.parent`: send files nothing from a process an agent's session started; use your terminal
 - `err.issue.send.ps`: send cannot read the process list, so it cannot tell what started it
 - `err.issue.send.as`: gh holds `{count}` accounts: pass --as LOGIN, or gh auth switch --user LOGIN
 - `err.issue.send.inactive`: `{login}` is not gh's active account; run gh auth switch --user `{login}`

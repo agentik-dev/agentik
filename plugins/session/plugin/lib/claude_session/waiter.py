@@ -60,6 +60,8 @@ def wait(root, payload: dict, env, every=EVERY, clock=time.time, sleep=time.slee
     if not isinstance(sid, str) or not standing._SID.match(sid):
         return 0
     there = alive(env) if there is None else there
+    # This waiter runs only from Claude's hooks, even inside an inherited Codex environment.
+    payload = dict(payload, _agentik_host="claude")
     t = lines.taker(payload, env)
     if t is None or not on(t, sid, env, *_launch(env)):
         return 0

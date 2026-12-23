@@ -3,11 +3,11 @@ commons
 runner	commons
 session	commons,runner
 relay	commons,runner
-decisions	commons
-spec	commons
-agents	commons
-consult	commons
-observer	commons
+decisions
+spec
+agents
+consult
+observer
 harness	commons
-respeak	commons
+respeak
 site	commons,respeak
