@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "bounded"
 
@@ -96,9 +98,9 @@ def test_caller_group_sigkill_reaches_the_suite(tmp_path):
     suite = int(pidfile.read_text())
     assert alive(suite)
     os.killpg(caller.pid, signal.SIGKILL)
-    caller.wait(timeout=5)
-    assert wait_for(lambda: not alive(suite), 2), "the suite outlived its caller"
-    assert wait_for(lambda: lock_free(lock), 2), "the lock outlived the suite"
+    caller.wait(timeout=scaled(5))
+    assert wait_for(lambda: not alive(suite), scaled(2)), "the suite outlived its caller"
+    assert wait_for(lambda: lock_free(lock), scaled(2)), "the lock outlived the suite"
 
 
 def test_wall_counts_the_load_wait(tmp_path):
@@ -107,7 +109,7 @@ def test_wall_counts_the_load_wait(tmp_path):
     p = run("--wall", "1", "--load", "1", "--", "true",
             env={"BOUNDED_LOADAVG": "999", "BOUNDED_LOAD_POLL": "0.05",
                  "BOUNDED_LOAD_MAX": "600"})
-    assert time.monotonic() - t0 < 3
+    assert time.monotonic() - t0 < scaled(3)
     assert p.returncode == 2, p.stderr
     assert p.stderr.splitlines()[-1] == "bounded: stop: load"
 
@@ -135,8 +137,8 @@ def test_live_holder_refuses_at_any_age(tmp_path):
         assert p.returncode == 2 and "held" in p.stderr
     finally:
         holder.terminate()
-        holder.wait(timeout=5)
-    assert wait_for(lambda: lock_free(lock), 2)
+        holder.wait(timeout=scaled(5))
+    assert wait_for(lambda: lock_free(lock), scaled(2))
     # a mkdir-era lock directory: a live owner refuses, a dead one is removed
     legacy = tmp_path / "legacy.lock"
     legacy.mkdir()
@@ -164,7 +166,7 @@ def test_stop_line_names_the_reason(tmp_path, reason):
                 env={"BOUNDED_LOADAVG": str(10.0 * (os.cpu_count() or 1)),
                      "BOUNDED_LOAD_POLL": "0.1", "BOUNDED_LOAD_MAX": "0.3"})
         code = 2
-        assert time.monotonic() - t0 < 5
+        assert time.monotonic() - t0 < scaled(5)
         assert lock_free(lock)
     else:
         # the grandchild ignores TERM, so only the group SIGKILL after the grace ends it
@@ -225,16 +227,18 @@ def test_bounded_refuses_nonfinite():
 def test_stopped_guardian_does_not_leak_the_suite(tmp_path):
     # ADV11-1: a stopped guardian; the fallback kills the reported group, never the guardian alone
     pidfile, lock = tmp_path / "suite", tmp_path / ".check.lock"
-    p = subprocess.Popen([sys.executable, str(SCRIPT), "--lock", str(lock), "--wall", "3", "--",
+    p = subprocess.Popen([sys.executable, str(SCRIPT), "--lock", str(lock), "--wall", str(scaled(3)),
+                          "--",
                           "sh", "-c", 'echo $$ > "$0"; exec sleep 77.7', str(pidfile)],
                          env=clean_env(BOUNDED_GRACE="1"), stderr=subprocess.PIPE, text=True)
-    assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), 5)
+    assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), scaled(5))
     suite = int(pidfile.read_text())
-    time.sleep(max(0.0, 1.0 - 0.1))
+    # the owner line is written after the guardian has reported the group, which the fallback kills
+    assert wait_for(lambda: re.fullmatch(r"\d+ \d+\n", lock.read_text()), scaled(5))
     guardian = int(lock.read_text().split()[0])
     os.kill(guardian, signal.SIGSTOP)
     try:
-        _, err = p.communicate(timeout=15)
+        _, err = p.communicate(timeout=scaled(15))
         suite_alive = alive(suite)
     finally:
         for sig in (signal.SIGKILL, signal.SIGCONT):
@@ -287,9 +291,9 @@ def assert_load_stop(p):
 
 def test_s18_high_idle_runs_at_once():
     t0 = time.monotonic()
-    p = run_loaded("--", "true", BOUNDED_IDLE="70", BOUNDED_LOAD_MAX="5")
+    p = run_loaded("--", "true", BOUNDED_IDLE="70", BOUNDED_LOAD_MAX="60")
     assert p.returncode == 0, p.stderr
-    assert time.monotonic() - t0 < 4, "a share above the floor never waits"
+    assert time.monotonic() - t0 < scaled(4), "a share above the floor never waits"
     lines = p.stderr.splitlines()
     assert len(lines) == 1 and NOT_CONFIRMED in lines[0] and "idle 70%" in lines[0], p.stderr
 

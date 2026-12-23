@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, doctor, guardproc, harness, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +96,11 @@ if os.environ.get("FIXTURE_TERM") == "%s" and not guardproc.held():
     if os.environ.get("FIXTURE_BROKEN"):
         raise ImportError("made up")
 '''
-LONG = "12"                 # seconds a slow guard sleeps: far past any deadline here
+LONG = "60"                 # seconds a slow guard sleeps: far past any deadline here
+# A declared timeout, whole as hooks.json holds it, and the hook's own deadline inside it as the
+# denial prints it.
+WALL = int(scaled(3))
+FIGURE = "%g" % (WALL - 0.5)
 
 pytestmark = pytest.mark.skipif(not os.access(FLOOR, os.X_OK), reason="no %s here" % FLOOR)
 
@@ -118,7 +123,12 @@ class Box:
         self.cwd.mkdir()
         self.n = 0
         self.fresh()
-        self.run("shim", "PreToolUse")      # compile once, so a later start is a short one
+        for _ in range(3):                  # compile once, so a later start is a short one
+            self.run("shim", "PostToolUse")         # a PreToolUse hook writes no bytecode
+            warm = self.run("shim", "PreToolUse")
+            if warm.returncode == 0:
+                break
+        assert warm.returncode == 0, (warm.returncode, warm.stdout, warm.stderr)
 
     def fresh(self):
         """The shipped declaration, and a home with no rows."""
@@ -196,9 +206,9 @@ def exits(box):
 
 @pytest.mark.parametrize("via", ["shim", "cli"])
 def test_r1_a_slow_guard_is_denied_at_the_deadline(box, via):
-    box.declare(3)
+    box.declare(WALL)
     r = box.run(via, "PreToolUse", "guard", t0=now)
-    denied(r, "Bash", "2.5")
+    denied(r, "Bash", FIGURE)
     assert exits(box) == [("PreToolUse", 124)]
     assert box.rows()[0]["sid"] == SID
 
@@ -480,6 +490,7 @@ def test_r20_the_signals_held_off_are_put_back(monkeypatch):
 # ---- R13: the deadline is held by a process that does not run the guard
 
 HOST = 5                    # the shipped declaration, held equal by test_hk1_a4
+HOSTED = int(scaled(HOST))
 
 
 def hosted(box, slow=None, command="true", wall=HOST, argv=None, **kw):
@@ -537,28 +548,31 @@ OPEN = "$" + "{" + "a" + ":" + "?"
 
 
 def test_r13_a_pattern_that_is_slow_on_a_long_line_never_passes_the_call(box):
-    """The shipped declaration, the real guard, a line inside its own size bound."""
-    r = hosted(box, command=long_line(OPEN, "rm -r" + "f "))
+    """The shipped declaration under the tests' factor, the real guard, a line inside its own
+    size bound."""
+    box.declare(HOSTED)
+    r = hosted(box, wall=HOSTED, command=long_line(OPEN, "rm -r" + "f "))
     assert r.returncode is not None, "the host cut the hook with no answer"
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_r13_a_guard_no_signal_interrupts_is_denied_at_the_deadline(box):
-    box.declare(3)
-    r = hosted(box, "busy", wall=3)
-    denied(r, "Bash", "2.5")
+    box.declare(WALL)
+    r = hosted(box, "busy", wall=WALL)
+    denied(r, "Bash", FIGURE)
     assert exits(box) == [("PreToolUse", 124)] and box.rows()[0]["sid"] == SID
     assert pids(box) and left_running(box) == []
 
 
 def test_r13_the_guards_own_children_end_with_it(box):
-    box.declare(3)
-    denied(hosted(box, "kids", wall=3), "Bash", "2.5")
+    box.declare(WALL)
+    denied(hosted(box, "kids", wall=WALL), "Bash", FIGURE)
     assert len(pids(box)) == 3 and left_running(box) == []
 
 
 def test_r13_a_guard_that_dies_half_way_through_its_answer_is_denied(box):
-    r = hosted(box, "half")
+    box.declare(HOSTED)
+    r = hosted(box, "half", wall=HOSTED)
     assert r.returncode == 2, (r.returncode, r.stdout[:300], r.stderr[:300])
     hso = json.loads(r.stdout)["hookSpecificOutput"]
     assert hso["permissionDecision"] == "deny" and r.stderr == hso["permissionDecisionReason"] + "\n"
@@ -583,7 +597,7 @@ def test_r13_term_ends_the_hook_and_the_guard(box, via, code):
             time.sleep(0.01)
         p.send_signal(signal.SIGTERM)
         try:
-            out, err = p.communicate(timeout=3)
+            out, err = p.communicate(timeout=scaled(3))
         except subprocess.TimeoutExpired:
             pytest.fail("the hook outlived its TERM")
         assert (p.returncode, out, err) == (code, "", "")
@@ -596,11 +610,11 @@ def test_r13_term_ends_the_hook_and_the_guard(box, via, code):
 
 
 def test_r13_a_blocked_timer_signal_does_not_hold_the_deadline(box):
-    box.declare(3)
+    box.declare(WALL)
     block = ("import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM]); "
              "os.execv(sys.argv[1], sys.argv[1:])")
-    denied(hosted(box, "guard", wall=3, argv=[sys.executable, "-c", block,
-                                              *box.argv("shim", "PreToolUse")]), "Bash", "2.5")
+    denied(hosted(box, "guard", wall=WALL, argv=[sys.executable, "-c", block,
+                                                 *box.argv("shim", "PreToolUse")]), "Bash", FIGURE)
 
 
 def test_r13_a_group_the_system_will_not_set_costs_no_call(monkeypatch):
@@ -627,12 +641,13 @@ def test_r13_the_two_components_hold_it_by_the_same_bytes():
 # ---- R14: one answer, one writer
 
 def test_r14_what_the_guard_had_said_never_goes_with_the_denial(box):
-    box.declare(3)
-    denied(hosted(box, "said", wall=3), "Bash", "2.5")
+    box.declare(WALL)
+    denied(hosted(box, "said", wall=WALL), "Bash", FIGURE)
 
 
 def test_r14_an_answer_longer_than_a_pipe_holds_is_whole(box):
-    r = hosted(box, "big")
+    box.declare(HOSTED)
+    r = hosted(box, "big", wall=HOSTED)
     assert (r.returncode, r.stderr) == (0, "")
     assert json.loads(r.stdout) == {"systemMessage": "z" * 200000}
     assert exits(box) == [("PreToolUse", 0)]

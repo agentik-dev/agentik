@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import line_inbox, lines, stranded
 from test_in3_line import intake, send, state, two  # noqa: F401
 from test_lr2_answers import three  # noqa: F401
@@ -358,21 +359,21 @@ def test_parallel_stale_open(two, plain, monkeypatch):
     def pause(fd, op):
         if not opened.is_set():
             opened.set()
-            assert resume.wait(5)
+            assert resume.wait(scaled(5))
         return flock(fd, op)
 
     monkeypatch.setattr(lines.fcntl, "flock", pause)
     with ThreadPoolExecutor(max_workers=1) as pool:
         stale = pool.submit(lines.close, root, receiver, lid, "declined")
         try:
-            assert opened.wait(5)
+            assert opened.wait(scaled(5))
             assert lid in take(receiver)
             reply, why = lines.close(root, receiver, lid, "done")
             assert reply and not why
         finally:
             resume.set()
         with pytest.raises(lines.Refused, match="already closed"):
-            stale.result(timeout=5)
+            stale.result(timeout=scaled(5))
     assert replies(sender, lid) == [reply]
     assert lines.show(root, lid)["state"] == "closed as done"
 

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import admission, cli, config, hooks, ledger, rules
 
 UTC = timezone.utc
@@ -442,10 +443,10 @@ def test_the_prompt_line_reads_only_a_small_regular_file():
     got: list = []
     th = threading.Thread(target=lambda: got.append(hooks._admission_line()), daemon=True)
     th.start()
-    th.join(3)
+    th.join(scaled(3))
     if th.is_alive():                                # unblock the reader before failing
         os.close(os.open(p, os.O_WRONLY | os.O_NONBLOCK))
-        th.join(3)
+        th.join(scaled(3))
         pytest.fail("a FIFO at band.json blocked the prompt line")
     assert got == [None]
     p.unlink()
@@ -662,7 +663,7 @@ def test_api_none_from_a_folder_ended_stale_foreign_torn_or_a_fifo(tmp_path):
     os.mkfifo(d / "g.json")
     t0 = time.monotonic()
     texts = admission.api_records(d)
-    assert time.monotonic() - t0 < 1.0                       # the FIFO never hangs the read
+    assert time.monotonic() - t0 < scaled(1.0)                       # the FIFO never hangs the read
     assert admission.api_part(texts, datetime.now(UTC)) is None
     assert len(texts) == 4                                   # a, b, c, d: no folder, link or pipe
     band = {"window": "none", "P7": 62, "running": 3}

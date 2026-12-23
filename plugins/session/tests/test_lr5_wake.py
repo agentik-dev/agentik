@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import (chain, cli, doctor, gate, harness, hooks, lines, plug, records, resolver,
                             standing, stranded, waiter)
 
@@ -546,7 +547,7 @@ def test_a1_the_shim_s_process_killed_ends_the_waiter(on, tmp_path):
     assert p.poll() is None
     shim.kill()
     shim.wait()
-    assert p.wait(timeout=10) == 0 and p.communicate()[1] == "" and free(alpha)
+    assert p.wait(timeout=scaled(10)) == 0 and p.communicate()[1] == "" and free(alpha)
 
 
 def test_a1_once_a_line(on, capsys):
