@@ -14,6 +14,7 @@ import time
 import decisions
 import decisions.rows as rows_module
 from decisions.rows import KEYS
+from tests._timing import scaled
 from tests.test_d39_backlog_check import GIT, commit, git
 from tests.test_rw2_rows import Rows
 
@@ -458,13 +459,13 @@ class H3(Burst):
         self.two()
         tool = os.path.join(self.bin, "agentik-session")
         self.put(tool, "#!/usr/bin/python3\nimport os, sys, time\n"
-                       "if os.fork() == 0:\n    os.setsid()\n    time.sleep(8)\n"
+                       "if os.fork() == 0:\n    os.setsid()\n    time.sleep(60)\n"
                        "    os._exit(0)\ntime.sleep(30)\n")
         os.chmod(tool, 0o755)
         self.patch_bound(0.5)
         start = time.time()
         code, out, err = self.rows("--lines")
-        self.assertLess(time.time() - start, 3, "the probe outlived its bound")
+        self.assertLess(time.time() - start, scaled(3), "the probe outlived its bound")
         self.assertEqual((code, out), (0, "".join(l + FLAGS + "\n" for l in self.landings())),
                          err)
 

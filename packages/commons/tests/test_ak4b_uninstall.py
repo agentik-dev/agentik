@@ -18,6 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_agentik_install import APPLE_PY, Base, load_module  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 LIVE = os.path.realpath(os.path.expanduser("~"))
 
@@ -384,11 +385,11 @@ class Uninstall(Base):
         with mock.patch.object(fcntl, "flock", flock):
             t = threading.Thread(target=waiter, daemon=True)
             t.start()
-            self.assertTrue(waiting.wait(10))
+            self.assertTrue(waiting.wait(scaled(10)))
             time.sleep(0.3)
             os.unlink(os.path.join(share, ".lock"))    # what uninstall does under its lock
             first.close()
-            t.join(10)
+            t.join(scaled(10))
         self.assertFalse(t.is_alive())
         try:
             third = self.mod._lock(share, wait=False)

@@ -25,6 +25,7 @@ if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
 from agentik_core import state_db, work_cli  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 FIXTURE = ROOT / "tests" / "fixtures" / "state_db_schema1.py"
 NOW = 1765620000.0                      # 2025-12-13T10:00:00Z
@@ -270,7 +271,7 @@ class TestR15Fixed(TestR2Ddl):
 FAKE_GIT = """#!/bin/sh
 case "$FAKE_GIT" in
   exit1) echo "fatal: made-up failure" >&2; exit 1;;
-  sleep) exec sleep 5;;
+  sleep) exec sleep 60;;
   bytes) printf '/made-up/\\377bad\\n'; exit 0;;
   nul) printf '/made-up/a\\000b\\n'; exit 0;;
   notrepo) echo "fatal: not a git repository (or any of the parent directories): .git" >&2
@@ -357,7 +358,7 @@ class TestR4Unreadable(Base):
             t0 = time.monotonic()
             with self.assertRaises(state_db.RepoUnreadable):
                 state_db.repo_identity(str(a), env=self.fake("sleep"))
-            self.assertLess(time.monotonic() - t0, 4)
+            self.assertLess(time.monotonic() - t0, scaled(4))
         empty = self.tmp / "empty"
         empty.mkdir()
         with self.assertRaises(state_db.RepoUnreadable):
@@ -951,16 +952,16 @@ class TestR7R8Migration(Base):
         b = self.tmp / "slowbin"
         b.mkdir()
         log = self.tmp / "slow.log"
-        (b / "git").write_text("#!/bin/sh\necho call >> '%s'\nexec sleep 8\n" % log)
+        (b / "git").write_text("#!/bin/sh\necho call >> '%s'\nexec sleep 60\n" % log)
         (b / "git").chmod(0o755)
         os.environ["PATH"] = str(b) + os.pathsep + BASE_PATH
-        with mock.patch.object(state_db, "MIGRATE_BUDGET", 1.0), \
-                mock.patch.object(state_db, "IDENTITY_TIMEOUT", 3):
+        with mock.patch.object(state_db, "MIGRATE_BUDGET", scaled(1.0)), \
+                mock.patch.object(state_db, "IDENTITY_TIMEOUT", scaled(3)):
             t0 = time.monotonic()
             c = self.open()
             spent = time.monotonic() - t0
         self.assertEqual(state_db.schema_version(c), 2)
-        self.assertLess(spent, 1.5)
+        self.assertLess(spent, scaled(1.5))
         self.assertEqual(log.read_text().splitlines(), ["call"])
         self.assertEqual({v[1] for v in self.names().values()}, {"unknown"})
 
