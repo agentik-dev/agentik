@@ -2,18 +2,24 @@ package gate
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/agentik-dev/agentik-relay/internal/effects"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
-// ar94Bound is the hang guard over a cut call (AR78's 30 s, ar94Guard):
+// ar94Bound is the hang guard over a cut call (AR78's 30 s through
+// testtime.Scaled, ar94Guard):
 // the cut is proved by its outcome (ar94Absent), never by the call's wall,
 // which holds the fresh tree's git beside the line (AR35's ruling 2).
-const ar94Bound = 30 * time.Second
+var ar94Bound = testtime.Scaled(30 * time.Second)
 
 // ar94Guard runs call in a goroutine and waits at most ar94Bound for it
 // (AR78's device): a call that blocks fails the test naming the guard, not
@@ -44,14 +50,29 @@ func (g ar94SlowClone) Clone(dir, path string, refs ...effects.Ref) error {
 	return g.OSGit.Clone(dir, path, refs...)
 }
 
-// ar94Absent fails when path exists 4 s after back, the cut call's return.
-// The cut line `sleep 3 && touch <path>` began before back, so a shell the
-// cut left alive has touched path by back plus 3 s; 1 s is the margin.
-// The mark proves the kill came before the sleep's end, so a cut up to 2 s
-// late passes: the cut's timeliness is the shell's claim (effects.Cut).
+// ar94Line is the line a cut must end: its shell writes its pid to
+// <path>.pid, sleeps 3 s (testtime.Scaled), then touches path.
+func ar94Line(path string) string {
+	return fmt.Sprintf("echo $$ > '%s.pid'; sleep %g && touch '%s'", path, testtime.Scaled(3*time.Second).Seconds(), path)
+}
+
+// ar94Absent fails when the shell of ar94Line(path) outlives back, the cut
+// call's return, or path exists once that shell is gone: a shell that is
+// gone touches nothing later, so no wait for the sleep's end is needed.
+// Where the cut came before the pid was written, the wait is the old one:
+// the line began before back, so a shell left alive has touched path by
+// back plus its sleep; 1 s more is the margin.
+// The mark proves the kill came before the sleep's end, so a late cut
+// passes: the cut's timeliness is the shell's claim (effects.Cut).
 func ar94Absent(t *testing.T, path string, back time.Time) {
 	t.Helper()
-	time.Sleep(time.Until(back.Add(4 * time.Second)))
+	end := back.Add(testtime.Scaled(4 * time.Second))
+	for ; time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		b, _ := os.ReadFile(path + ".pid")
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 1 && errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			break
+		}
+	}
 	if _, err := os.Stat(path); err == nil {
 		t.Fatalf("%s was touched: the cut left the line's shell alive", path)
 	} else if !errors.Is(err, fs.ErrNotExist) {

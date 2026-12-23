@@ -19,9 +19,9 @@ import (
 func TestAR59_2_GateUsesLimit(t *testing.T) { ar59GateCut(t, 0) }
 
 // ar59GateCut is TestAR59_2_GateUsesLimit's body over a git whose Clone
-// sleeps slow (ar94SlowClone): `sleep 3 && touch <mark>` under 1 s is red,
+// sleeps slow (ar94SlowClone): ar94Line, a sleep then a mark, under 1 s is red,
 // exit 124, Cut 1, VerifySeconds 1, and its mark never lands (ar94Absent),
-// the call under ar94Guard's 30 s hang guard (AR94); with no limit,
+// the call under ar94Guard's hang guard (AR94); with no limit,
 // `sleep 3` is green, VerifySeconds 900.
 func ar59GateCut(t *testing.T, slow time.Duration) {
 	t.Helper()
@@ -35,7 +35,7 @@ func ar59GateCut(t *testing.T, slow time.Duration) {
 	var g relay.Gate
 	var err error
 	took, back := ar94Guard(t, "the cut gate", func() {
-		res, _, g, err = Run(fx, st, p, nil, seen, Verify{Name: fmt.Sprintf("sleep 3 && touch '%s'", mark), Limit: time.Second})
+		res, _, g, err = Run(fx, st, p, nil, seen, Verify{Name: ar94Line(mark), Limit: time.Second})
 	})
 	if err != nil || res != relay.RedResult || g.Verify == nil || g.Verify.Status != relay.CheckRed ||
 		g.Verify.Cut != 1 || g.Verify.BranchExit != 124 || g.VerifySeconds != 1 {
@@ -123,8 +123,8 @@ func TestAR59_3_MergeNamesCut(t *testing.T) { ar59MergeCut(t, 0) }
 
 // ar59MergeCut is TestAR59_3_MergeNamesCut's body over a git whose Clone
 // sleeps slow (ar94SlowClone), Gather's too: the merge's verify line
-// `sleep 3 && touch <mark>` under the gate's 1 s is refused verify-cut, and
-// its mark never lands (ar94Absent), the call under ar94Guard's 30 s hang
+// (ar94Line, a sleep then a mark) under the gate's 1 s is refused verify-cut, and
+// its mark never lands (ar94Absent), the call under ar94Guard's hang
 // guard (AR94).
 func ar59MergeCut(t *testing.T, slow time.Duration) {
 	t.Helper()
@@ -142,7 +142,7 @@ func ar59MergeCut(t *testing.T, slow time.Duration) {
 	mark := filepath.Join(t.TempDir(), "mark")
 	var err error
 	took, back := ar94Guard(t, "the cut merge", func() {
-		_, err = MergeIfGreen(fx, w.root, green, "a1", fmt.Sprintf("sleep 3 && touch '%s'", mark), nil)
+		_, err = MergeIfGreen(fx, w.root, green, "a1", ar94Line(mark), nil)
 	})
 	if err == nil || !strings.Contains(err.Error(), `merge a1: verify cut at 1 s, last ""`) {
 		t.Fatalf("MergeIfGreen = %v, want the cut named", err)
