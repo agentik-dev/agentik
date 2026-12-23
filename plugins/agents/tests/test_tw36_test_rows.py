@@ -10,14 +10,16 @@ lane's own body run by this interpreter's system twin, every folder a throwaway.
 """
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
-import time
+import types
 import unittest
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al22_check_tool as al22  # noqa: E402  (its server body)
 import test_tw2_checktool as tw2  # noqa: E402  (the server spoken to over its pipes)
 from apilane import messages as M  # noqa: E402
@@ -30,15 +32,27 @@ class HearTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="tw36-server-")
         self.addCleanup(shutil.rmtree, self.dir, True)
-        self.srv = tw2.Server(self, CT.config(python=PY, tool_dir=self.dir, shown=["make test"],
-                                              cap_sec=5))
+        self.conf = CT.config(python=PY, tool_dir=self.dir, shown=["make test"], cap_sec=5)
+        self.srv = tw2.Server(self, self.conf)
 
     def test_two_lines_in_one_write_are_both_heard(self):
-        self.srv.raw(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
-                     b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
-        time.sleep(0.5)     # both answers in the pipe before the first read, as one write
-        self.assertEqual(self.srv.hear(sec=2)["id"], 1)
-        self.assertEqual(self.srv.hear(sec=2)["id"], 2)
+        pings = (b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+                 b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+        # both answers of a server that has ended, in a file: the first read takes the two
+        s, both = self.conf["mcpServers"]["lane"], os.path.join(self.dir, "both")
+        with open(both, "wb") as fh:
+            subprocess.run([s["command"]] + s["args"], input=pings, stdout=fh, env={}, check=True,
+                           timeout=scaled(10))
+        with open(both, "rb") as fh:
+            held = tw2.Server.__new__(tw2.Server)
+            held.proc, held.buf = types.SimpleNamespace(stdout=fh), b""
+            self.assertEqual(held.hear(sec=scaled(10))["id"], 1)
+            self.assertIn(b"\n", held.buf)      # the second line, read with the first
+            self.assertEqual(held.hear(sec=scaled(10))["id"], 2)
+            self.assertEqual(held.buf, b"")
+        self.srv.raw(pings)     # and over the live server's pipe
+        self.assertEqual(self.srv.hear(sec=scaled(10))["id"], 1)
+        self.assertEqual(self.srv.hear(sec=scaled(10))["id"], 2)
         self.assertTrue(self.srv.quiet(0.2))
         self.srv.say({"jsonrpc": "2.0", "id": 3, "method": "ping"})
         self.assertEqual(self.srv.hear(), {"jsonrpc": "2.0", "id": 3, "result": {}})

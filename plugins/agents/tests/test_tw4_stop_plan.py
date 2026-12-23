@@ -20,6 +20,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al24_progress_events as al24  # noqa: E402  (its stand-in CLI's scripted stream)
 import test_al26_harness_surface as al26  # noqa: E402  (its writers' world, the verbs)
 import test_al21b_check_step as al21b  # noqa: E402
@@ -36,10 +37,16 @@ REPO = os.path.dirname(HERE)
 class TurnTest(al24.Stream):
     def test_a_timeout_after_the_result_line_books_the_billed_figure(self):
         # ft1: the stand-in's start must reach its result line before the deadline; it took
-        # past 1 s under a loaded check (gate job 7946), so the deadline is 10 s and the stall
-        # after the result line 60 s, the group ended at the deadline either way
-        seen = []
-        r = self.turn([al24.result(), "sleep 60"], timeout=10, note=lambda **f: seen.append(f))
+        # past 1 s under a loaded check (gate job 7946), so the turn's clock stands still until
+        # that line is read, then is past the 10 s deadline, inside the 60 s stall
+        seen, start = [], time.monotonic()
+
+        def now():
+            return time.monotonic() + 11 if any("billed" in f for f in seen) else start
+        clock = pytypes.SimpleNamespace(**dict(vars(time), monotonic=now))
+        with mock.patch.object(al24.RUN, "time", clock):
+            r = self.turn([al24.result(), "sleep 60"], timeout=10,
+                          note=lambda **f: seen.append(f))
         self.assertEqual((r.state, r.cost_usd, r.estimated), ("timeout", 0.0421, False))
         self.assertIn({"billed": 0.0421}, seen)
 

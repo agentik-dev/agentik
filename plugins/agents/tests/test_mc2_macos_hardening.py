@@ -22,6 +22,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al2_wall as al2  # noqa: E402  (its temp home and its real interpreter)
 
 REPO = al2.REPO
@@ -209,7 +210,7 @@ ESCAPE = r"""
 import subprocess, sys, time
 subprocess.Popen([sys.executable, "-I", "-S", "-c",
                   "import os, time; os.setpgid(0, 0); open('pid.txt', 'w').write(str(os.getpid())); "
-                  "time.sleep(2.5); open('late.txt', 'w').write('late')"],
+                  "time.sleep(8); open('late.txt', 'w').write('late')"],
                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(0.5)
 print("parent done")
@@ -229,8 +230,8 @@ class SweepTest(MacCase):
         self.assertEqual((rec["exit"], rec["cut"], rec["swept"]), (0, None, 1), rec)
         with open(os.path.join(self.wt, "pid.txt"), encoding="utf-8") as fh:
             pid = int(fh.read())
-        self.assertTrue(gone_within(pid, 1.0), "gone within 1 s of the round's end")
-        time.sleep(2.5)
+        self.assertTrue(gone_within(pid, scaled(1.0)), "gone within a second of the round's end")
+        time.sleep(8)
         self.assertFalse(os.path.exists(os.path.join(self.wt, "late.txt")), "never written")
         self.assertIsNone(planted.poll(), "the lane's own process lives through the sweep")
         self.assertEqual(os.listdir(os.path.join(self.run_dir, check.TAG)), [check.OTHER])

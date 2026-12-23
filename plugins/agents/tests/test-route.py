@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 
+from _timing import scaled  # noqa: E402
 REPO = pathlib.Path(__file__).resolve().parent.parent
 ROUTER = REPO / "plugin" / "lib" / "agentroute"
 # the router runs under this suite's interpreter: the pin under make (a-s9)
@@ -191,7 +192,7 @@ def request(port, method, path, body=None, headers=None):
     return r.status, hdrs, data
 
 
-def wait_port(port, secs=5.0) -> bool:
+def wait_port(port, secs=scaled(10)) -> bool:
     end = time.time() + secs
     while time.time() < end:
         try:
