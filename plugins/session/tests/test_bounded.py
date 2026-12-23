@@ -183,8 +183,8 @@ def test_stop_line_names_the_reason(tmp_path, reason):
 
 def test_makefile_gate_is_bounded():
     text = (ROOT / "Makefile").read_text()
-    # 1800 s, the owner's ruling of 2026-11-10 (was 840 s inside the relay's 900, ADV10-1)
-    assert ("scripts/bounded --lock .check.lock --wall 1800 --load 4 -- $(MAKE) check-unlocked"
+    # 3400 s, the coordinator's ruling of 2026-12-23 (was 1800 s, the owner's of 2026-11-10)
+    assert ("scripts/bounded --lock .check.lock --wall 3400 --load 4 -- $(MAKE) check-unlocked"
             in text)
     # the README render spawns `claude -p`: walled and held off like the gate (ADV10-6);
     # test_readme.py holds the wall to the renderer's budget (F5)

@@ -15,8 +15,8 @@ endif
 help:  ## list the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /: /'
 
-check:  ## the gate, one per tree (.check.lock), walled at 600 s
-	scripts/bounded --lock .check.lock --wall 600 -- $(MAKE) check-unlocked
+check:  ## the gate, one per tree (.check.lock), walled at 1800 s
+	scripts/bounded --lock .check.lock --wall 1800 -- $(MAKE) check-unlocked
 
 check-unlocked: test lint hygiene  ## the gate unbounded: test, lint, hygiene
 

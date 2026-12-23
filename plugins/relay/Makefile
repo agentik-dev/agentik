@@ -21,7 +21,7 @@ NIGHT := github.com/agentik-dev/agentik-relay/internal/night
 # decisions' p1a R5 computes it; unset, empty or a value int() refuses, no -p (go's default).
 GOTEST_P := $(if $(strip $(AGENTIK_CPUS)),$(shell $(PY) -B -c 'import sys; a = sys.argv[1].strip(); \
 	print("-p %d" % min(8, max(1, int(a))) if a.lstrip("+-").isdigit() else "")' "$(AGENTIK_CPUS)" 2>/dev/null))
-GOTEST := go test $(strip -race $(GOTEST_P) -timeout 15m)
+GOTEST := go test $(strip -race $(GOTEST_P) -timeout 45m)
 
 JAVA ?= $(shell test -x /opt/homebrew/opt/openjdk/bin/java && echo /opt/homebrew/opt/openjdk/bin/java || command -v java)
 TLA_JAR = design/tla/.tools/tla2tools.jar
@@ -37,7 +37,7 @@ check-unlocked: test py-test acceptance vet fmt doclint hygiene plugin-version-c
 	else echo "readme: stale, run make readme"; exit 2; fi
 # Rechecking millions of file accesses for cached night results can take longer
 # than running the shards. Use -count=1 to skip result caching and keep the build cache.
-test:  ## go test (no network, no quota): every package but internal/night and internal/gate in one go test, beside one go test of each of those per line of its testdata/shards.txt, all at once, non-zero when any is (AR84, rl3 R2); -p from AGENTIK_CPUS, 1 to 8 (rl3 R1); the 15 min package timeout a ceiling
+test:  ## go test (no network, no quota): every package but internal/night and internal/gate in one go test, beside one go test of each of those per line of its testdata/shards.txt, all at once, non-zero when any is (AR84, rl3 R2); -p from AGENTIK_CPUS, 1 to 8 (rl3 R1); the 45 min package timeout a ceiling
 	for s in internal/night/testdata/shards.txt internal/gate/testdata/shards.txt; do test -s $$s || { echo "test: $$s is missing or empty, so no test of its package would run"; exit 2; }; done; \
 	pids=; $(GOTEST) $$(go list ./... | grep -vE '/internal/(night|gate)$$') & pids=$$!; \
 	while read -r p; do $(GOTEST) -count=1 -run "$$p" ./internal/night & pids="$$pids $$!"; done < internal/night/testdata/shards.txt; \

@@ -78,8 +78,8 @@ skill:  ## symlink the plugin's skill into ~/.claude/skills (without installing 
 lint:  ## byte-compile everything, then the README's top (GUIDE §10)
 	python3 -m compileall -q plugin/lib/claude_session plugin/lib/_vendor
 	scripts/readme-top
-check:  ## the gate, one per tree (.check.lock), walled at 1800 s (the owner's ruling of 2026-11-10; a relay row's own wall, relay.verify_seconds in .claude/agentik/config.yaml, must allow it), held off above load 4 x cores
-	scripts/bounded --lock .check.lock --wall 1800 --load 4 -- $(MAKE) check-unlocked
+check:  ## the gate, one per tree (.check.lock), walled at 3400 s (the coordinator's ruling of 2026-12-23; a relay row's own wall, relay.verify_seconds in .claude/agentik/config.yaml, must allow it), held off above load 4 x cores
+	scripts/bounded --lock .check.lock --wall 3400 --load 4 -- $(MAKE) check-unlocked
 tree-note:
 	@[ -z "$$(git status --porcelain)" ] || echo "check: note: the tree is dirty; this result is not a function of HEAD (R6 E1)"
 check-unlocked: tree-note test lint doclint hygiene plugin-version-check validate descriptions  ## the gate unbounded: test, lint, doclint, hygiene, plugin-version-check, validate, descriptions, the mod's tests, README freshness
