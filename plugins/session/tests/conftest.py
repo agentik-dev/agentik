@@ -15,6 +15,7 @@ needs a role, a configuration, a helper mark, a depth or a turn cap sets its own
 import atexit
 import os
 import shutil
+import signal
 import sys
 import tempfile
 from pathlib import Path
@@ -98,7 +99,18 @@ def sentinel_state_root():
 
 
 @pytest.fixture(autouse=True)
-def temp_state_roots(tmp_path_factory, monkeypatch):
+def sigterm_as_found():
+    """Per test: SIGTERM's disposition is put back as the test found it, whichever function set
+    it (row s2aa-gate-checkout, P4-25). `land.check_commit`, `land.check_main` and
+    `publish.check_job` set it for a job's process, which ends there; a test that runs one in
+    this process would else leave it so for every later test here and the children it starts."""
+    was = signal.getsignal(signal.SIGTERM)
+    yield
+    signal.signal(signal.SIGTERM, was)
+
+
+@pytest.fixture(autouse=True)
+def temp_state_roots(sigterm_as_found, tmp_path_factory, monkeypatch):  # the restore comes last
     """Per test: `HOME` and `XDG_STATE_HOME` at fresh temp roots, `config.STATE_DIR` on
     the same root. A test that needs a narrower root still sets its own."""
     from claude_session import config
