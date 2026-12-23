@@ -219,6 +219,18 @@ func TestAR58_6_RereadRefusesRowOnly(t *testing.T) {
 	}
 }
 
+// TestAR58_7_SetupStartsNoMaintenance: a commit in newWorld's repo, by any
+// git with any environment, leaves no maintenance running beside the test.
+func TestAR58_7_SetupStartsNoMaintenance(t *testing.T) {
+	w := newWorld(t)
+	os.WriteFile(filepath.Join(w.root, "b.txt"), []byte("b\n"), 0o644)
+	gitIn(t, w.root, "add", "b.txt")
+	t.Setenv("GIT_TRACE", "1")
+	if out := gitIn(t, w.root, "commit", "-qm", "b"); !strings.Contains(out, "git commit") || strings.Contains(out, "maintenance") {
+		t.Fatalf("the commit's trace, want one with no maintenance:\n%s", out)
+	}
+}
+
 // TestAR58_7_GreenUnmergedRefusedAlone (AR58 fix round, ruling 9, F2): a
 // build row left green and unmerged by an earlier night, its branch in
 // git, is refused alone at the next orchestrated night's plan; that night
