@@ -234,7 +234,13 @@ def _named(rel, line):
 def _unmatched(line):
     """True where `line` holds a class with a reversed range, such as `[w-2]`, that Python 3.9's
     fnmatch raises on and a later one reads as matching nothing: read by its classes here, so
-    every Python reads the line alike (R13)."""
+    every Python reads the line alike (R13). It is read as written and case folded, as `_named` and
+    `_named_own` match it: `[Z-a]` is reversed in the second alone (R17)."""
+    return _reversed(line) or _reversed(line.casefold())
+
+
+def _reversed(line):
+    """True where a class of `line`, as it stands, holds a reversed range."""
     i, n = 0, len(line)
     while i < n:
         i = line.find("[", i)

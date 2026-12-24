@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import shlex
 import stat
 
@@ -175,8 +174,13 @@ _STATUSLINE_SCRIPT = "/hooks/band-statusline.sh"
 
 
 _WORD_PUNCTUATION = frozenset("_./-+:@,~ ")  # with letters and digits, all a word may hold (R21)
-# One naming of the variable in the script's word, the braces or the bare name (R22)
-_PLUGIN_ROOT_NAMING = re.compile(r"\$(?:\{CLAUDE_PLUGIN_ROOT\}|CLAUDE_PLUGIN_ROOT(?![A-Za-z0-9_]))")
+# The script's word: the variable, in braces or bare, then _STATUSLINE_SCRIPT, and no path of the
+# user's beside them (R24); {the word as shlex gives it: its spellings, unquoted or in double
+# quotes, the variable alone or the whole}, since a shell expands no variable in single quotes or
+# after a backslash (R25)
+_SCRIPT_WORDS = {var + _STATUSLINE_SCRIPT: tuple(form % (var, _STATUSLINE_SCRIPT)
+                                                 for form in ('%s%s', '"%s%s"', '"%s"%s'))
+                 for var in ("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PLUGIN_ROOT")}
 
 
 def _is_plain_word(word):
@@ -192,10 +196,10 @@ def _is_agentik_statusline(cmd_str):
     two earlier launcher names (_STATUSLINE_LAUNCHERS) then `statusline`;
     `agentik harness statusline`; a python then
     `-m claude_session.statusline`; each of these with at most `--host <h>` after it (R14);
-    `bash` or `sh` then one word naming the variable CLAUDE_PLUGIN_ROOT and ending in
-    `/hooks/band-statusline.sh`. Any other command is the user's own, and so is one of two lines
-    (R14) or with a word that is not plain (_is_plain_word, R21); the script's word is read
-    without its one naming of the variable (R22)."""
+    `bash` or `sh` then one word, the variable CLAUDE_PLUGIN_ROOT followed by
+    `/hooks/band-statusline.sh`, as the shell expands it (_SCRIPT_WORDS, R24, R25). Any other
+    command is the user's own, and so is one of two lines (R14) or with another word that is not
+    plain (_is_plain_word, R21)."""
     # shlex splits at a newline, a list to the shell, and at a return, a character of its word
     if not isinstance(cmd_str, str) or "\n" in cmd_str or "\r" in cmd_str:
         return False
@@ -207,10 +211,8 @@ def _is_agentik_statusline(cmd_str):
         return False
     base, rest = os.path.basename(words[0]), words[1:]
     if base in ("bash", "sh"):
-        if len(rest) != 1 or not rest[0].endswith(_STATUSLINE_SCRIPT):
-            return False
-        path, named = _PLUGIN_ROOT_NAMING.subn("", rest[0], count=1)
-        return named == 1 and _is_plain_word(words[0]) and _is_plain_word(path)
+        return (len(rest) == 1 and _is_plain_word(words[0])
+                and cmd_str.split()[-1] in _SCRIPT_WORDS.get(rest[0], ()))
     if not all(map(_is_plain_word, words)):
         return False
     form = rest[:-2] if len(rest) > 2 and rest[-2] == "--host" else rest

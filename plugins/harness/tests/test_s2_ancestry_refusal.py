@@ -1268,7 +1268,11 @@ class UpdateAncestry(SuitePlaneBase):
                  ("a file of the plugin's folder, its mode changed", "notes.txt",        # N5
                   "chmod +x '@M@/session/lib/a.py'", 1),
                  ("a FIFO in the plugin's folder", "session/pipe", None, 0),
-                 ("a FIFO in the plugin's folder, replaced by a file", "session/pipe", fifo, 1))
+                 ("a FIFO in the plugin's folder, replaced by a file", "session/pipe", fifo, 1),
+                 ("a FIFO in the plugin's folder, its mode changed", "session/pipe",       # review 5's M1
+                  "chmod 600 '@M@/session/pipe'", 1),
+                 ("the catalogue file, a field that is no source", "notes.txt",            # review 5's M4
+                  "cd '@M@/.claude-plugin'; sed 's/Made up/Made over/' marketplace.json > new; mv new marketplace.json", 1))
         for k, (name, rel, act, code) in enumerate(cases):
             with self.subTest(case=name):
                 if "000" in name and not os.geteuid():
@@ -1296,7 +1300,8 @@ class UpdateAncestry(SuitePlaneBase):
     def test_a_copy_that_step_1_brings_to_the_judged_catalogue_is_installed_from(self):
         local = {"source": "git-subdir", "url": "file:///no/such/made-up", "path": "p"}
         for k, case in enumerate(("the judged commit's catalogue", "a local source that is no repository",
-                                  "a repository the guard refuses", "a catalogue that is neither")):
+                                  "a repository the guard refuses", "a catalogue that is neither",
+                                  "outside the copy, a folder that is not there")):           # review 5's M2
             with self.subTest(case=case):
                 shutil.rmtree(self.plugins, True)
                 rel, refused = ".claude-plugin/marketplace.json", os.path.join(self.tmp, "refused-%d" % k)
@@ -1311,7 +1316,8 @@ class UpdateAncestry(SuitePlaneBase):
                     self.imported()               # the import's own catalogue: both inside it
                 else:                             # no import, which the guard passes whatever it lists
                     self.top = self.plain("served-%d" % k)
-                    judged["plugins"].append({"name": "made-up", "source": local})
+                    judged["plugins"].append({"name": "made-up", "source":
+                                              "../made-up-gone" if "outside" in case else local})
                     self.commit({rel: json.dumps(judged)}, "a catalogue that names a local source")
                 page = os.path.join(self.copy_of(), rel)
                 self.write(page, dict(judged, plugins=judged["plugins"][:1]))
@@ -1328,7 +1334,8 @@ class UpdateAncestry(SuitePlaneBase):
                     self.assertEqual((rc, self.calls()), (1, self.BOTH[:1]), out + err)
                     self.assertIn("ancestry: refused: " + {
                         "a local": "local-source: /no/such/made-up", "a repos": "root-ledger: DECISIONS.md",
-                        "a catal": "not-as-judged: " + page}[case[:7]], err)
+                        "a catal": "not-as-judged: " + page, "outside": "local-source: " + os.path.realpath(
+                            os.path.join(self.copy_of(), "..", "made-up-gone"))}[case[:7]], err)
                 os.unlink(os.path.join(self.home, "claude_calls.log"))
 
     # ---- review 4: a repository with no commit has no HEAD to move (R51)
@@ -1354,6 +1361,88 @@ class UpdateAncestry(SuitePlaneBase):
                     self.assertEqual(Path(reads).read_text().count("\n"), 3)
                     os.unlink(os.path.join(self.bindir, "agentik-harness"))
 
+    def test_a_repository_that_gains_its_first_commit_after_the_verdict_is_not_installed(self):
+        for k, code in enumerate((0, 1)):                                              # review 5's M3
+            with self.subTest(commits=bool(code)):
+                m = self.market_repo(60 + k)
+                shutil.rmtree(os.path.join(m, ".git"))
+                subprocess.run(["git", "init", "-q", "-b", "main", m], env=self.git_env, check=True)
+                self.claude("marketplace update", "/usr/bin/git -C '%s' -c user.name=Test -c user.email=test"
+                            "@example.invalid commit -q --allow-empty -m first" % m if code else ":")
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, self.calls()[:2]), (1, self.BOTH[:1]) if code else (0, self.BOTH), out + err)
+                if code:
+                    self.assertIn("ancestry: refused: moved: %s: its HEAD is " % m, err)
+                    self.assertIn("nothing was judged", err)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
+
+    # ---- review 5: a link is resolved and where it leads is bound (B1); the pluginRoot folder (B2)
+
+    def linked(self, k, plant):
+        """market_repo with the shell lines `plant` run in its folder before the update."""
+        m = self.market_repo(k)
+        subprocess.run(["/bin/sh", "-c", plant], cwd=m, check=True)
+        return m
+
+    def test_a_folder_reached_through_a_link_is_bound(self):
+        two = "cp -R session real-a; cp -R session real-b; echo 'b = 1' >> real-b/lib/a.py; rm -r session; "
+        away = os.path.join(self.tmp, "away")
+        cases = (("the entry's folder is a link, left alone", two + "ln -s real-a session", ":", 0),
+                 ("the entry's folder is a link, retargeted", two + "ln -s real-a session", "ln -sfn real-b session", 1),
+                 ("the link's target, edited", two + "ln -s real-a session", "echo 'a = 2' >> real-a/lib/a.py", 1),
+                 ("a link to a link, the second retargeted", two + "ln -s real-a hop; ln -s hop session",
+                  "ln -sfn real-b hop", 1),
+                 ("a link inside to a folder beside it, left alone",
+                  "mkdir shared; echo x > shared/s.py; ln -s ../shared session/shared", "echo x > notes.txt", 0),
+                 ("a link inside to a folder beside it, its file edited",
+                  "mkdir shared; echo x > shared/s.py; ln -s ../shared session/shared", "echo y >> shared/s.py", 1),
+                 ("a link inside to a file outside the marketplace, edited",
+                  "mkdir -p '%s'; echo x > '%s/f.py'; ln -s '%s/f.py' session/f.py" % (away, away, away),
+                  "echo y >> '%s/f.py'" % away, 1),
+                 ("a link to a file that a folder's walk leaves out, edited",
+                  "echo x > session/lib/a.pyc; ln -s lib/a.pyc session/run", "echo y >> session/lib/a.pyc", 1),
+                 ("a link that led nowhere, its target made", "ln -s ../late session/late", "echo y > late", 1),
+                 ("links that lead to one another", "ln -s ../session session/up; ln -s round session/round", ":", 0),
+                 ("the catalogue file is a link, its target edited",
+                  "mv .claude-plugin/marketplace.json catalogue.json; "
+                  "ln -s ../catalogue.json .claude-plugin/marketplace.json",
+                  "sed 's/Made up/Made over/' catalogue.json > new; mv new catalogue.json", 1))
+        for k, (name, plant, act, code) in enumerate(cases):
+            with self.subTest(case=name):
+                m = self.linked(70 + k, plant)
+                self.claude("marketplace update", "cd '%s'; %s" % (m, act))
+                rc, out, err = self.answered("--yes")
+                self.assertEqual((rc, self.calls()[:2]), (1, self.BOTH[:1]) if code else (0, self.BOTH), out + err)
+                if code:
+                    self.assertIn("ancestry: refused: not-as-judged: " + m, err)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
+
+    def test_the_plugin_root_folder_is_bound(self):
+        page = os.path.join(".claude-plugin", "marketplace.json")
+        plant = "mkdir plugins; mv session plugins/session"
+        cases = (("nothing", "./plugins", ":", None),
+                 ("a file outside it", "./plugins", "echo x > notes.txt", None),
+                 ("the plugin's file, edited", "./plugins", "echo 'a = 2' >> plugins/session/lib/a.py", "not-as-judged: "),
+                 ("a file beside the plugin's folder", "plugins", "echo x > plugins/shared.py", "not-as-judged: "),
+                 ("a folder outside the marketplace", "../elsewhere", ":", "no-record: "),
+                 ("no string", 7, ":", "no-record: "))
+        for k, (name, root, act, finding) in enumerate(cases):
+            with self.subTest(case=name):
+                m = self.linked(90 + k, plant)
+                self.write(os.path.join(m, page), {
+                    "name": "agentik", "metadata": {"pluginRoot": root},
+                    "plugins": [{"name": n, "source": n} for n, _ in COMPONENTS]})
+                self.claude("marketplace update", "cd '%s'; %s" % (m, act))
+                rc, out, err = self.update("--yes")
+                calls = self.calls()
+                if finding is None:
+                    self.assertEqual((rc, calls[:2]), (0, self.BOTH), out + err)
+                else:
+                    self.assertEqual((rc, calls), (1, self.BOTH[:1] if "not" in finding else []), out + err)
+                    self.assertIn("ancestry: refused: " + finding + m, err)
+                if calls:
+                    os.unlink(os.path.join(self.home, "claude_calls.log"))
+
     # ---- review 4: a receipt is read whole, its comments aside, and names the observer once (R52)
 
     def test_a_receipt_with_a_comment_or_two_rows_of_the_name_is_read_whole(self):
@@ -1378,6 +1467,68 @@ class UpdateAncestry(SuitePlaneBase):
                 self.assertEqual((rc, len(said(err))), (0, 1) if finding is None else (1, 1), out + err)
                 self.assertIn(UNCHECKED if finding is None else "ancestry: refused: " + finding, said(err)[0])
                 self.assertIn(receipt if finding else "agentik-observer", said(err)[0])
+
+    # ---- review 5: the receipt is read by a TOML reader (B3, R57)
+
+    def test_a_receipt_is_read_as_toml(self):
+        from agentik_suite import update
+        row, local = '{ name = "agentik-observer"%s }', ', directory = "/made/{up}"'
+        up = {"name": "agentik-observer", "directory": "/made/{up}"}
+        plain, tool = {"name": "agentik-observer"}, "[tool]\n"
+        after = 'entrypoints = [\n    { name = "o", install-path = "/b/o", from = "agentik-observer" },\n]\n\n' \
+                '[tool.options]\nexclude-newer = "2026-01-01T00:00:00Z"\nindex = [{ url = "u", default = true }]\n'
+        read = (("braces, then a comment (c9)", "requirements = [%s] # was %s\n" % (row % local, row % ""), up),
+                ("a quoted key, then a comment (c10)",
+                 'requirements = [{ "name" = "agentik-observer", \'directory\' = \'/made/{up}\' }] # %s\n' % (row % ""), up),
+                ("braces alone (c11)", "requirements = [%s]\n" % (row % local), up),
+                ("a comment that names a local row (c8)", "requirements = [%s] # %s\n" % (row % "", row % local), plain),
+                ("rows over lines", "requirements = [ # made up\n  %s, # one\n  { name = 'other' },\n]\n" % (row % ""), plain),
+                ("a hash in a string", "requirements = [%s]\n" % (row % ', directory = "/made/#up"'),
+                 dict(up, directory="/made/#up")))
+        refused = (("a multi-line string that holds a row (c12)",
+                    'note = """\n%s"""\nrequirements = [%s]\n' % (row % "", row % local)),
+                   ("two rows of the name", "requirements = [%s, %s]\n" % (row % "", row % local)),
+                   ("a key twice", "requirements = [%s]\n" % (row % ', name = "x"')),
+                   ("the list twice", "requirements = [%s]\nrequirements = []\n" % (row % "")),
+                   ("a value that is no string", "requirements = [%s]\n" % (row % ", directory = 7")),
+                   ("two sources", "requirements = [%s]\n" % (row % (local + ', url = "https://x.invalid/a"'))),
+                   ("no end", "requirements = [%s\n" % (row % "")),
+                   ("words after a value", "requirements = [%s] x\n" % (row % "")),
+                   ("a header into the row", "requirements = [%s]\n[tool.requirements]\nx = 1\n" % (row % "")),
+                   ("a header that adds a row", 'requirements = [%s]\n[[tool.requirements]]\nname = "x"\n' % (row % "")),
+                   ("an inline table added to", "requirements = [%s]\nx = { y = 1 }\nx.z = 1\n" % (row % "")),
+                   ("rows under headers", '[[tool.requirements]]\nname = "agentik-observer"\n'),
+                   ("another table", "[other]\nrequirements = [%s]\n" % (row % "")),
+                   ("too deep", "requirements = %s\n" % ("[" * 100000)))
+        for name, text, want in read:
+            with self.subTest(receipt=name):
+                self.assertEqual(update.receipt_row(tool + text + after), want)
+                self.assertEqual(update.receipt_row((tool + text + after).replace("\n", "\r\n")), want)
+        for name, text in refused:
+            with self.subTest(receipt=name):
+                self.assertIsNone(update.receipt_row(tool + text + after))
+        try:
+            import tomllib
+        except ImportError:                     # 3.9: the reader is held to the library under 3.12
+            return
+        for name, text, _ in read:
+            with self.subTest(library=name):
+                def plainly(v):
+                    return {k: plainly(x) for k, x in v.items()} if isinstance(v, dict) else \
+                        [plainly(x) for x in v] if isinstance(v, list) else v if isinstance(v, str) else (
+                            {True: "true", False: "false"}[v],)
+                self.assertEqual(update.Toml(tool + text + after).read(), plainly(tomllib.loads(tool + text + after)))
+
+    def test_a_local_receipt_beside_a_comment_is_refused(self):
+        self.make_stub("uv", "#!/bin/sh\necho \"uv $*\" >> \"$HOME/installed-from.log\"\n")
+        self.make_stub("agentik-observer")
+        self.make_stub("agy")
+        receipt = os.path.join(self.home, ".local", "share", "uv", "tools", "agentik-observer", "uv-receipt.toml")
+        for name in ("name", '"name"'):
+            with self.subTest(key=name):
+                self.write(receipt, '[tool]\nrequirements = [{ %s = "agentik-observer", directory = "/made/{up}" }] '
+                                    '# was { name = "agentik-observer" }\n' % name)
+                self.assertRefusedOrigin(receipt, "/made/{up}", host="agy", AGENTIK_SKIP_SOURCE_PULL="")
 
     # ---- review 4: the three live mutants (R53; N5 is a case of the healthy folder marketplace)
 
