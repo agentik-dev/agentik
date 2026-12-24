@@ -3025,6 +3025,36 @@ class S1Final(Waits):
         self.assertEqual((rec["tokens"], end["shards"][0]["tokens"], end["tokens"]), (want,) * 3)
         self.assertNotIn("were not written", text)
 
+    def test_two_helpers_the_first_with_no_counts(self):
+        """V2's N3: with one helper a job has no sum whatever the lane does. Here nothing more is
+        written to the first one's run.json once its last write failed, as on a full disk, so that
+        record keeps the sum of its first turn alone; the second helper's counts are whole."""
+        run, runs, failed = mod("run"), mod("fanout")._Run, []
+        real, rewrite = run._write_json, runs._rewrite_run
+
+        def write(path, rec):
+            if path.endswith("f-01/run.json") and rec.get("ended") and len(rec["tokens_by_turn"]) == 2:
+                failed.append(rec["tokens"]["input"])
+                raise run.marked(OSError(28, "made up"))
+            real(path, rec)
+
+        def full(state, name, change):
+            return None if failed and name == "f-01" else rewrite(state, name, change)
+        obj = self.box("implement", "implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
+            [[["write", ["one.txt", "1\n"]], said(), result()], [said("m2", 30, 5), result()]],
+            [[["write", ["two.txt", "2\n"]], said("m1", 7, 1), result()]]])
+        with mock.patch.object(run, "_write_json", write), \
+                mock.patch.object(runs, "_rewrite_run", full):
+            _rc, out, err = self.go(obj)
+        self.settled()
+        self.assertEqual(failed, [40])
+        self.assertEqual(self.read("runs/f-01/run.json")["tokens"], self.FIRST)
+        end, second = self.read("fanouts/f/fanout.json"), dict(self.FIRST, input=7, output=1)
+        self.assertEqual([s["tokens"] for s in end["shards"]], [None, second])
+        self.assertIsNone(end["tokens"])
+        self.assertEqual([x for x in (out + err).splitlines() if "token counts" in x], [self.NONE])
+        self.assertEqual([h["tokens"] for h in self.status("f")["helpers"]], [None, second])
+
     def test_a_later_turn_whose_write_fails(self):
         """The first turn's counts alone would be too few, in either record."""
         rec, end, text, _ = self.stopped(self.writing_job(), turn=2, last="fails")
