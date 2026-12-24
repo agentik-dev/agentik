@@ -314,6 +314,123 @@ class RangeTest(RootHygieneBase):
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertEqual(self.last(out), "commits: 4 scanned, 1 with a hit: %s" % sha[:12])
 
+    def users_attributes_file_holds(self, rule):
+        """git reads the user's own attributes file though no global config is read: here one of
+        a HOME made for the test, never the machine's."""
+        home = self.tmp / "attributes-home"
+        (home / ".config" / "git").mkdir(parents=True)
+        (home / ".config" / "git" / "attributes").write_text(rule + "\n")
+        self.env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"))
+
+    def assert_changed_bytes_are_red(self, text):
+        """A merge that writes `text` in note.txt, whose bytes the scratch commit changes so that
+        the term is not read: the merge is not clean."""
+        sha = self.conflict({"main.md": "one of both\n", "note.txt": text})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertNotIn("note.txt", out.stdout)
+        self.assertEqual(self.last(out), "commits: 4 scanned, 1 with a hit: %s" % sha[:12])
+
+    def test_a_merges_file_the_users_ident_attribute_rewrites_is_red(self):
+        self.users_attributes_file_holds("note.txt ident")
+        self.assert_changed_bytes_are_red("$Id: %s $\n" % TERM)
+
+    def test_a_merges_file_the_users_encoding_attribute_rewrites_is_red(self):
+        self.users_attributes_file_holds("note.txt working-tree-encoding=UTF-16LE")
+        self.assert_changed_bytes_are_red("ask %s\n" % TERM)
+
+    def test_a_merges_file_the_scratch_commit_holds_with_other_bytes_is_red(self):
+        """A stand-in git, first on PATH, gives one path of the scratch index another blob before
+        the content's commit: no cause is named, and the path is there."""
+        folder = self.tmp / "other-bytes-git"
+        folder.mkdir()
+        fake, changed = folder / "git", folder / "changed"
+        real = shutil.which("git")
+        fake.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in *'commit -q --allow-empty --no-verify -m merge content')\n"
+            "  blob=$(echo fine | '%s' hash-object -w --stdin) &&\n"
+            "  '%s' update-index --cacheinfo \"100644,$blob,note.txt\" &&\n"
+            "  echo note.txt >> '%s' ;;\n"
+            "esac\n"
+            "exec '%s' \"$@\"\n" % (real, real, changed, real))
+        fake.chmod(0o755)
+        self.env["PATH"] = str(folder) + os.pathsep + self.env.get("PATH", "")
+        self.assert_changed_bytes_are_red("ask %s\n" % TERM)
+        self.assertEqual(changed.read_text(), "note.txt\n")
+
+    def crafted(self, folders, name, text, **files):
+        """A merge whose tree, made by `git mktree`, holds the file `name` under `folders`, names
+        git's own add refuses; the scan's temporary folders go in one of the test's own."""
+        self.conflict(dict({"main.md": "one of both\n"}, **files))
+
+        def made(*args, data):
+            return subprocess.run(["git", *args], cwd=str(self.mono), env=ENV, input=data,
+                                  text=True, stdout=subprocess.PIPE, check=True).stdout.strip()
+        entry = "100644 blob %s\t%s\n" % (made("hash-object", "-w", "--stdin", data=text), name)
+        for folder in reversed(folders):
+            entry = "040000 tree %s\t%s\n" % (made("mktree", data=entry), folder)
+        tree = made("mktree", data=git(self.mono, "ls-tree", "HEAD") + "\n" + entry)
+        parents = git(self.mono, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+        sha = made("commit-tree", tree, *(a for p in parents for a in ("-p", p)), data="crafted\n")
+        git(self.mono, "update-ref", "HEAD", sha)
+        held = git(self.mono, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+        self.assertIn("/".join(folders + [name]), held)
+        scratch = self.tmp / "scans"
+        scratch.mkdir()
+        self.env["TMPDIR"] = str(scratch)
+        return sha, scratch
+
+    def assert_refused(self, sha, scratch, path):
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(sorted(p.name for p in scratch.iterdir()), [])
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("the merge %s holds %r" % (sha[:12], path), out.stderr)
+
+    def assert_no_filter_runs(self, folder):
+        """The content's `<folder>/config` names a filter whose command makes a marker file, and
+        its `.gitattributes` sets that filter on a file: the scan refuses and runs nothing."""
+        marker = self.tmp / "the-filter-ran"
+        sha, scratch = self.crafted(
+            [folder], "config", '[filter "made"]\n\tclean = "touch \'%s\'; cat"\n' % marker,
+            **{"note.txt": "fine\n", ".gitattributes": "note.txt filter=made\n"})
+        try:
+            self.assert_refused(sha, scratch, folder + "/config")
+        finally:
+            self.assertFalse(marker.exists(), "a command of the merge's content ran")
+
+    def test_a_merges_own_git_config_runs_no_command(self):
+        self.assert_no_filter_runs(".git")
+
+    def test_a_merges_own_git_config_in_capitals_runs_no_command(self):
+        """A volume that folds case takes `.GIT` for the scratch repository's own folder."""
+        self.assert_no_filter_runs(".GIT")
+
+    def test_a_merges_path_with_two_dots_writes_nothing_above_the_scratch_folder(self):
+        sha, scratch = self.crafted(["..", ".."], "escaped.txt", "fine\n")
+        self.assert_refused(sha, scratch, "../../escaped.txt")
+
+    def test_each_path_outside_the_scratch_folder_or_in_its_git_folder_is_refused(self):
+        """The refusal comes before the scratch repository is made; a name that only looks like
+        one of them is read."""
+        rh = root_hygiene()
+        rh.scan_commit = lambda ctx, repo, sha, merge: []
+        top = self.tmp / "contents"
+        refused = [str(top / "absolute.txt"), "a//b", "a/", "./a", "a/./b", "../a", "a/../../b",
+                   ".git/x", ".Git/x", "a/.git/x", ".g\u200cit/x", ".git\ufeff/x", ".git./x",
+                   ".git /x", "git~1/x", "GIT~1/x", ".git::$INDEX_ALLOCATION/x"]
+        for n, path in enumerate(refused):
+            tmp = top / str(n)
+            tmp.mkdir(parents=True)
+            with self.subTest(path=path):
+                with self.assertRaises(rh.Failure):
+                    rh.scan_merge_content(None, "0" * 40, {"b.txt": (b"b\n", True),
+                                                           path: (b"a\n", True)}, str(tmp))
+                self.assertEqual(sorted(p.name for p in tmp.iterdir()), [])
+        self.assertFalse((top / "absolute.txt").exists())
+        fine = [".gitignore", ".github/x", "x.git/config", "git/x", "...", "a..b", "git~2", "a:b"]
+        rh.scan_merge_content(None, "0" * 40, {p: (b"a\n", True) for p in fine}, str(top))
+
     def test_a_merge_that_brings_its_parents_lines_alone_is_clean(self):
         git(self.mono, "checkout", "-q", "-b", "side")
         side = commit(self.mono, {"side.md": "ask %s\n" % TERM}, "a side hit")
