@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // ar48Run is one run of a copy of scripts/bounded above its load line: the
@@ -65,7 +67,7 @@ func ar48Env(path string, env ...string) []string {
 }
 
 // ar48Bounded runs a copy of scripts/bounded as `--load 4 -- sh -c ...`
-// under a 10 s bound. The load is always fake and far above any machine's
+// under a 10 s bound (testtime.Scaled). The load is always fake and far above any machine's
 // line (BOUNDED_LOADAVG=100000), and a fake `top` that leaves a marker is
 // first on PATH: no AR48 run reads the real load or runs the real `top`.
 // env adds to that.
@@ -75,7 +77,7 @@ func ar48Bounded(t *testing.T, py string, env ...string) ar48Run {
 	dir := t.TempDir()
 	ran, top := filepath.Join(dir, "ran"), filepath.Join(dir, "top-ran")
 	bin := ar48FakeTop(t, "echo 'CPU usage: 1.00% user, 1.00% sys, 98.00% idle'")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testtime.Scaled(10*time.Second))
 	defer cancel()
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, py, "-B", script, "--load", "4", "--",
@@ -251,7 +253,7 @@ func ar48Calls(t *testing.T, py, path string, env []string, calls []ar48Call) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testtime.Scaled(10*time.Second))
 	defer cancel()
 	cmd := exec.CommandContext(ctx, py, "-B", "-c", ar48Driver, script)
 	cmd.Env = ar48Env(path, env...)
@@ -342,7 +344,7 @@ func TestAR48_4_ParseIdle(t *testing.T) {
 		script := filepath.Join(copyIn(t, "../..", "scripts/bounded"), "scripts", "bounded")
 		marker := filepath.Join(t.TempDir(), "top-args")
 		bin := ar48FakeTop(t, "exec /bin/sleep 2")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testtime.Scaled(10*time.Second))
 		defer cancel()
 		var stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, py, "-B", "-c", ar48Signal, script)
@@ -351,7 +353,7 @@ func TestAR48_4_ParseIdle(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		for start := time.Now(); time.Since(start) < 5*time.Second; time.Sleep(20 * time.Millisecond) {
+		for start := time.Now(); time.Since(start) < testtime.Scaled(5*time.Second); time.Sleep(20 * time.Millisecond) {
 			if _, err := os.Stat(marker); err == nil {
 				break
 			}
@@ -439,8 +441,12 @@ type ar48FixRun struct {
 	topPid int
 }
 
+// ar48Secs is d through testtime.Scaled in seconds, as sleep and bounded
+// read them.
+func ar48Secs(d time.Duration) string { return fmt.Sprintf("%g", testtime.Scaled(d).Seconds()) }
+
 // ar48FixBounded runs bounded's main through ar48FixMain under a 10 s
-// bound, as `<head> --load 4 -- /bin/sh -c ...`, with the fake `top` the
+// bound (testtime.Scaled), as `<head> --load 4 -- /bin/sh -c ...`, with the fake `top` the
 // only thing on PATH: the real reader, never the real `top` or load.
 func ar48FixBounded(t *testing.T, py string, c ar48Fix) ar48FixRun {
 	t.Helper()
@@ -453,7 +459,7 @@ func ar48FixBounded(t *testing.T, py string, c ar48Fix) ar48FixRun {
 		pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
 		return pid
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testtime.Scaled(10*time.Second))
 	defer cancel()
 	var stderr bytes.Buffer
 	argv := append([]string{"-c", ar48FixMain, script}, c.head...)
@@ -466,7 +472,7 @@ func ar48FixBounded(t *testing.T, py string, c ar48Fix) ar48FixRun {
 		t.Fatal(err)
 	}
 	if c.term {
-		for time.Since(start) < 5*time.Second && topPid() == 0 {
+		for time.Since(start) < testtime.Scaled(5*time.Second) && topPid() == 0 {
 			time.Sleep(20 * time.Millisecond)
 		}
 		if topPid() == 0 {
@@ -505,19 +511,21 @@ func ar48AsMain(t *testing.T, what string, r ar48FixRun, bound time.Duration) {
 }
 
 // TestAR48Fix_SlowTopUnderWall (AR48 ruling 6, B1): the idle read is held
-// by the wall. A `top` that takes 3 s to say the CPU is idle, under a wall
-// of 0.3 s, is no reading: bounded stops `load` at the wall as it did.
+// by the wall. A `top` that takes 10 s to say the CPU is idle, under a wall
+// of 0.3 s, is no reading: bounded stops `load` at the wall as it did. The
+// three times here go through testtime.Scaled, the wall too: `top` must have
+// started inside it.
 func TestAR48Fix_SlowTopUnderWall(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("the reader runs `top` on darwin only")
 	}
 	r := ar48FixBounded(t, boundedPython(t), ar48Fix{
-		top:  "/bin/sleep 3\necho 'CPU usage: 1.00% user, 1.00% sys, 98.00% idle'",
-		head: []string{"--wall", "0.3"},
+		top:  "/bin/sleep " + ar48Secs(10*time.Second) + "\necho 'CPU usage: 1.00% user, 1.00% sys, 98.00% idle'",
+		head: []string{"--wall", ar48Secs(300 * time.Millisecond)},
 	})
-	ar48AsMain(t, "a 3 s top under a 0.3 s wall", r, 2500*time.Millisecond)
+	ar48AsMain(t, "a slow top under a short wall", r, testtime.Scaled(2500*time.Millisecond))
 	if r.topPid == 0 {
-		t.Error("a 3 s top under a 0.3 s wall: `top` never ran, so the read was not cut short")
+		t.Error("a slow top under a short wall: `top` never ran, so the read was not cut short")
 	}
 }
 
@@ -529,12 +537,12 @@ func TestAR48Fix_HungTopAtLimit(t *testing.T) {
 		t.Skip("the reader runs `top` on darwin only")
 	}
 	r := ar48FixBounded(t, boundedPython(t), ar48Fix{
-		top: "exec /bin/sleep 15",
-		env: []string{"BOUNDED_LOAD_MAX=0.3"},
+		top: "exec /bin/sleep " + ar48Secs(15*time.Second),
+		env: []string{"BOUNDED_LOAD_MAX=" + ar48Secs(300*time.Millisecond)},
 	})
-	ar48AsMain(t, "a hung top at a 0.3 s limit", r, 4*time.Second)
+	ar48AsMain(t, "a hung top at a short limit", r, testtime.Scaled(4*time.Second))
 	if r.topPid == 0 {
-		t.Error("a hung top at a 0.3 s limit: `top` never ran, so the read was not cut short")
+		t.Error("a hung top at a short limit: `top` never ran, so the read was not cut short")
 	}
 }
 
@@ -542,13 +550,16 @@ func TestAR48Fix_HungTopAtLimit(t *testing.T) {
 // out of its poll's sleep, so the load is sampled when it was before the
 // idle key. With a 1 s `top` and a 1 s poll, a load that is under its line
 // from 0.4 s to 1.8 s is seen by the second sample, and the command runs.
+// Every time goes through testtime.Scaled, so the slack about the sample
+// grows with them; a dip counted in reads would not see the poll's sleep.
 func TestAR48Fix_LoadDipsDuringRead(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("the reader runs `top` on darwin only")
 	}
 	r := ar48FixBounded(t, boundedPython(t), ar48Fix{
-		top: "/bin/sleep 1\necho 'CPU usage: 90.00% user, 5.00% sys, 5.00% idle'",
-		env: []string{"AR48_DIP=0.4,1.8", "BOUNDED_LOAD_POLL=1", "BOUNDED_LOAD_MAX=2.5"},
+		top: "/bin/sleep " + ar48Secs(time.Second) + "\necho 'CPU usage: 90.00% user, 5.00% sys, 5.00% idle'",
+		env: []string{"AR48_DIP=" + ar48Secs(400*time.Millisecond) + "," + ar48Secs(1800*time.Millisecond),
+			"BOUNDED_LOAD_POLL=" + ar48Secs(time.Second), "BOUNDED_LOAD_MAX=" + ar48Secs(2500*time.Millisecond)},
 	})
 	if !r.ran || r.code != ar48Exit || strings.Contains(r.stderr, "stop:") {
 		t.Errorf("a load that dips during the read: ran %v, exit %d, stderr %q; want the command run at the second sample, its exit %d and no stop line", r.ran, r.code, r.stderr, ar48Exit)
@@ -594,12 +605,12 @@ func TestAR48Fix_TermKillsTop(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("the reader runs `top` on darwin only")
 	}
-	r := ar48FixBounded(t, boundedPython(t), ar48Fix{top: "exec /bin/sleep 5", term: true})
+	r := ar48FixBounded(t, boundedPython(t), ar48Fix{top: "exec /bin/sleep " + ar48Secs(5*time.Second), term: true})
 	if r.code != 128+int(syscall.SIGTERM) || r.stderr != "" || r.ran {
 		t.Errorf("a TERM during the read: ran %v, exit %d, stderr %q; want exit 143 and nothing on stderr", r.ran, r.code, r.stderr)
 	}
 	gone := false
-	for start := time.Now(); time.Since(start) < 2*time.Second && !gone; time.Sleep(20 * time.Millisecond) {
+	for start := time.Now(); time.Since(start) < testtime.Scaled(2*time.Second) && !gone; time.Sleep(20 * time.Millisecond) {
 		gone = errors.Is(syscall.Kill(r.topPid, 0), syscall.ESRCH)
 	}
 	if !gone {
@@ -653,7 +664,7 @@ func TestAR48Fix_GroupKillTakesTop(t *testing.T) {
 		t.Fatal(err)
 	}
 	bounded := cmd.Process.Pid
-	for start := time.Now(); time.Since(start) < 5*time.Second && topPid() == 0; {
+	for start := time.Now(); time.Since(start) < testtime.Scaled(5*time.Second) && topPid() == 0; {
 		time.Sleep(20 * time.Millisecond)
 	}
 	top := topPid()
@@ -665,7 +676,7 @@ func TestAR48Fix_GroupKillTakesTop(t *testing.T) {
 	syscall.Kill(-bounded, syscall.SIGKILL) // the group this test made, bounded's own
 	cmd.Wait()
 	gone := false
-	for start := time.Now(); time.Since(start) < 2*time.Second && !gone; time.Sleep(20 * time.Millisecond) {
+	for start := time.Now(); time.Since(start) < testtime.Scaled(2*time.Second) && !gone; time.Sleep(20 * time.Millisecond) {
 		gone = errors.Is(syscall.Kill(top, 0), syscall.ESRCH)
 	}
 	if !gone {
@@ -705,7 +716,7 @@ func TestAR48Fix_PollNotPositive(t *testing.T) {
 		script := filepath.Join(copyIn(t, "../..", "scripts/bounded"), "scripts", "bounded")
 		dir := t.TempDir()
 		turnsFile := filepath.Join(dir, "turns")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testtime.Scaled(10*time.Second))
 		var stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, py, "-B", "-c", ar48TurnsMain, script, "--load", "4", "--", "/bin/sh", "-c", "exit 0")
 		cmd.Env = ar48Env(ar48FakeTop(t, "exit 1"), "AR48_TOP_MARKER="+filepath.Join(dir, "top-args"), "AR48_TURNS="+turnsFile,

@@ -40,6 +40,8 @@ class Fixture(unittest.TestCase):
         self.repo = os.path.join(self.d, "repo")
         os.makedirs(self.repo)
         g(self.repo, "init", "-q", "-b", "main")
+        g(self.repo, "config", "maintenance.auto", "false")
+        g(self.repo, "config", "gc.auto", "0")
         g(self.repo, "config", "user.email", "made-up@localhost")
         g(self.repo, "config", "user.name", "A")
 

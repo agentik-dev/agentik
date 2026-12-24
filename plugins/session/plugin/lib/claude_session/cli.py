@@ -2954,7 +2954,8 @@ def cmd_gate(args) -> int:
     `publish` pushes main's proven head in this process (packet land5-publish, publish.py);
     `show` prints one entry, the names and no value of its environment (gs1-gate-env);
     `status --repo PATH` lists that folder's jobs and every result kept for it, each with its
-    head, a read that exits 0 (packet rw3-gate-repo); `serve` is the runner, internal."""
+    head, a read that exits 0 (packet rw3-gate-repo); `import-results` writes the kept results
+    into the machine's store (hq ADR 138); `serve` is the runner, internal."""
     from pathlib import Path
     from . import gate
     env = os.environ
@@ -2984,6 +2985,8 @@ def cmd_gate(args) -> int:
         if rc == 2:
             _die(text, 2)
         print(text, flush=True)
+        if rc == 0:
+            _store_failed_of(root, text)
         return rc
     if verb == "show":                                    # gs1-gate-env, G4
         doc = gate.show(root, args.id)
@@ -2991,6 +2994,14 @@ def cmd_gate(args) -> int:
             _die(f"gate show: no gate {args.id[:40]!r} under {gate.gate_dir(root)}; "
                  "agentik session gate status lists them", 2)
         print(json.dumps(doc, indent=2), flush=True)
+        return 0
+    if verb == "import-results" and args.check:           # s2-gate-import-drift R3, R5
+        return _gate_import_check(root, env)
+    if verb == "import-results":                          # hq ADR 138
+        try:
+            print(f"imported {gate.import_results(root, env)}", flush=True)
+        except gate.GateError as err:
+            _die(f"gate import-results: {err}", 2)
         return 0
     if verb == "publish":
         from . import publish
@@ -3007,7 +3018,10 @@ def cmd_gate(args) -> int:
             print(json.dumps(gate.chain_status(root, name, time.time()), allow_nan=False),
                   flush=True)
             return 0
-        print("\n".join(gate.chain_status_lines(root, name, time.time())))
+        lines = gate.chain_status_lines(root, name, time.time())
+        print("\n".join(lines), flush=True)
+        for line in lines:
+            _store_failed_of(root, line)
         return 0
     if verb == "status":
         st = gate.status(root, time.time(), repo=getattr(args, "repo", None),
@@ -3018,6 +3032,9 @@ def cmd_gate(args) -> int:
             t.json(plug.envelope("gate", {**st, "est": est}))
         else:
             print("\n".join(gate.render_status(st, est, root=root, term_inst=t)))
+            drift = gate.drift_status_line(root, env)     # s2-gate-import-drift R1, R4
+            if drift is not None:
+                print(drift, flush=True)
         return 0
     command = list(args.command)
     if command[:1] == ["--"]:
@@ -3125,9 +3142,10 @@ def cmd_gate(args) -> int:
             print(json.dumps({"busy": False, **result}), flush=True)
         else:
             print(gate.wait_line(result), flush=True)
-            if code != 0:
-                for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
-                    print(ln)
+        gate.say_store_failed(result)
+        if code != 0 and not args.json:
+            for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
+                print(ln)
         return 0 if code == 0 else 1
     if within is not None:
         return _gate_within_wait(root, e, within)
@@ -3191,6 +3209,32 @@ def _gate_within(args) -> int | None:
     return int(raw)
 
 
+def _store_failed_of(root, line: str) -> None:
+    """s2-gate-import-drift R11: `gate.say_store_failed` for the job a printed result line
+    names, `gate <id> <repo>: ...`: a dropped rerun's line is its first's."""
+    from . import gate
+    words = line.split(" ", 2)
+    if words[0] == "gate" and len(words) == 3 and gate.ID.match(words[1]):
+        gate.say_store_failed(gate._load(gate.result_path(root, words[1])))
+
+
+def _gate_import_check(root, env) -> int:
+    """`gate import-results --check` (R3, R5, R7): writes nothing; a line for the jobs with no
+    row, one for those whose row differs and one for those no import can prove, and 1 for any;
+    `not imported 0` and 0 at none; 2 with no store, or one that cannot be read in its limit."""
+    from . import gate
+    got = gate.store_compare(root, env)
+    if got is None:
+        _die(f"gate import-results --check: no store at {gate.store_path(env)}; "
+             "`agentik work import-rows` makes it", 2)
+    found, why = got
+    if why is not None:
+        _die(f"gate import-results --check: {gate.drift_line(None, why)}", 2)
+    lines = gate.compare_lines(*found)
+    print("\n".join(lines) or "not imported 0", flush=True)
+    return 1 if lines else 0
+
+
 def _gate_within_wait(root, e: dict, within: int) -> int:
     """hw1 W1: wait at most `within` seconds, as `gate wait` polls; the result's line, the log's
     last lines on a red, and the job's code; else the queued line, and 75."""
@@ -3210,6 +3254,7 @@ def _gate_within_wait(root, e: dict, within: int) -> int:
               flush=True)
         return gate.QUEUED
     print(gate.wait_line(result), flush=True)
+    gate.say_store_failed(result)
     if gate.strict_code(result) != 0:
         for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
             print(ln)
@@ -3228,6 +3273,7 @@ def _gate_kept(root, repo) -> bool:
         return False
     print(f"kept {gid}", flush=True)
     print(gate.wait_line(result), flush=True)
+    gate.say_store_failed(result)
     return True
 
 
@@ -3235,18 +3281,24 @@ def _gate_check(root, args, env, command):
     """`gate run <worktree> --check` (packet nw5-check-proof R3): the job's command, the
     in-job form, or a refusal, exit 2 and nothing queued: a command after it, a folder that is
     not there, a tree whose status is not empty, untracked files counted, read as the landing
-    reads its worktree. `--in-job` is the job: the one function there, only inside a job."""
+    reads its worktree, or a `gate.checkout` at main that no reader takes. Where that key is
+    `commit` the job's command also holds the head and the common directory (`land.queued_form`).
+    `--in-job` is the job: the one function there, only inside a job."""
     from . import gate, land
     if args.in_job and not args.check:
         _die("gate run: --in-job is the --check job's own form", 2)
-    if command:
+    if command and not args.in_job:
         _die("gate run --check runs make check itself: no command after it", 2)
     if args.in_job:
         mark = env.get(gate.JOB_MARK) or ""
         if not gate.ID.match(mark):
             _die("gate run --check --in-job runs only inside a gate job, which sets "
                  f"{gate.JOB_MARK}; queue it: agentik session gate run <worktree> --check", 2)
-        return land.check_main([args.repo], root, mark)
+        words = [args.repo, *command]
+        if gate.check_worktree([*gate.self_argv(), *gate.CHECK_JOB, *words]) is None:
+            _die("gate run --check --in-job takes one word or three: the worktree, and with it "
+                 "the commit's full sha and the repository's common directory", 2)
+        return land.check_main(words, root, mark)
     if not os.path.isdir(args.repo):
         _die(f"gate run --check: no such directory: {args.repo}", 2)
     real = os.path.realpath(args.repo)
@@ -3264,7 +3316,11 @@ def _gate_check(root, args, env, command):
         _die(f"gate run --check: {real} is not clean, so its check proves no tree "
              f"({len(marks)} index entries marked skip-worktree or assume-unchanged; "
              f"the first: {marks[0][:80]})", 2)
-    return [*gate.self_argv(), *gate.CHECK_JOB, real]
+    try:
+        form = land.queued_form(real)
+    except land.Red as red:
+        _die(f"gate run --check: {red.note}", 2)
+    return [*gate.self_argv(), *gate.CHECK_JOB, real, *form]
 
 
 def _own_entry(root, env) -> dict | None:
@@ -3422,6 +3478,7 @@ def _gate_land(root, args, env) -> int:
     if rc != 0 or result is None:
         _die(f"gate land: {e['id']} has no result under {gate.gate_dir(root)}", 1)
     print(gate.wait_line(result), file=sys.stderr, flush=True)
+    gate.say_store_failed(result)
     code = gate.strict_code(result)
     line = gate.last_line(result.get("log"), e["id"], f"land {name}: ") or ""
     if line.startswith(f"land {name}: ok "):
@@ -3513,6 +3570,7 @@ def _gate_train(root, args, env) -> int:
     if rc != 0 or result is None:
         _die(f"gate train: {e['id']} has no result under {gate.gate_dir(root)}", 1)
     print(gate.wait_line(result), file=sys.stderr, flush=True)
+    gate.say_store_failed(result)
     code = gate.strict_code(result)
     lines = train.log_lines(result.get("log"), e["id"], name)
     for line in lines:
@@ -3590,7 +3648,8 @@ def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False, *, 
     if rc == 1:
         _die(f"gate wait: {gid} is still queued or running after {timeout:g} s; "
              "agentik session gate status shows it", 1)
-    print(json.dumps(result, indent=2) if as_json else gate.wait_line(result))
+    print(json.dumps(result, indent=2) if as_json else gate.wait_line(result), flush=True)
+    gate.say_store_failed(result)
     # Packet FW2 R1: wait's own 2 and 1 print nothing on stdout, so a line there marks the
     # code as the job's.
     return gate.strict_code(result) if strict else 0
@@ -4038,7 +4097,7 @@ def build_parser() -> argparse.ArgumentParser:
                                       "--push, push main's head a gate result proves green")
     gsub = gt.add_subparsers(dest="gate_verb", required=True,
                              metavar="run|drop|show|wait|status|land|train|batch-merge|"
-                                     "publish")
+                                     "publish|import-results")
     gr = gsub.add_parser("run", help="queue a gate command in a repo and print its id")
     gr.add_argument("repo", help="the repo the command runs in")
     gr.add_argument("--session", metavar="SID",
@@ -4169,6 +4228,14 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default: $AGENTIK_CHAIN, $AGENTIK_CODEX_CHAIN, $CLAUDE_SESSION_CHAIN)")
     gs.add_argument("--repo", type=_nonempty_path, metavar="PATH",
                     help="list this folder's jobs and every result kept for it, newest first")
+    gi = gsub.add_parser("import-results", help="write each kept result.json into the machine's "
+                                           "store (state.db) and print how many; run again it "
+                                           "changes no row; with no store, exit 2")
+    gi.add_argument("--check", action="store_true",
+                    help="write nothing: count the finished jobs not in the store, and name "
+                         "those whose repository, head or exit differs from their row and those "
+                         "whose result.json cannot be compared; exit 1 where any is, 0 at none, "
+                         "2 with no store or one that cannot be read")
     gv = gsub.add_parser("serve")     # internal: the runner started at submission
     gv.add_argument("--root", help=argparse.SUPPRESS)
     gt.set_defaults(func=cmd_gate)

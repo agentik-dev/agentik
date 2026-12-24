@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from agentik_runner.land import GRAFTS, NO_REPLACE
 from claude_session import gate, hooks
 
@@ -511,7 +512,7 @@ def test_a_dead_child_runner_reads_as_dead_not_as_its_zombie():
     # F2: a runner the waiter spawned is its child; dead, it is a zombie that kill(0)
     # still finds, so _alive reaps it to tell.
     p = subprocess.Popen(["sh", "-c", "exit 0"])
-    deadline = time.time() + 5
+    deadline = time.time() + scaled(5)
     while gate._alive(p.pid) and time.time() < deadline:
         time.sleep(0.05)
     assert gate._alive(p.pid) is False

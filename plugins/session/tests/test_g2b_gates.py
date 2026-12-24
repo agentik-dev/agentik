@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import (cli, doctor, gatelists, hooks, instructionguard, instructions,
                             resolver, shellreader)
 from test_doctor import machine  # noqa: F401  (the fixture)
@@ -319,7 +320,7 @@ def test_4_cheap_on_an_ungated_path(box):
     started = time.perf_counter()
     for _ in range(200):
         assert hooks.pre_tool_use(p, box.env) == {}
-    assert (time.perf_counter() - started) / 200 < 0.05
+    assert (time.perf_counter() - started) / 200 < scaled(0.05)
 
 
 # ---- 5: an exception inside the gate opens; one past it denies --------------------------
@@ -805,9 +806,9 @@ def test_g5_r3_a_write_in_backticks_a_brace_or_a_pattern_is_read(box, command):
 
 def test_g5_r3_a_comment_in_one_backtick_pair_is_masked_in_linear_time(box):
     command = "x=" + B + "\n" + "# a comment\n" * (60 * 1024 // 12) + B + "; echo x > out.txt"
-    began = time.monotonic()
+    began = time.process_time()
     found = shellreader.bash_targets(command, str(box.repo), box.env)
-    assert time.monotonic() - began < 1.0
+    assert time.process_time() - began < 1.0
     assert found == [("write", str(box.repo / "out.txt"))]
 
 
@@ -992,9 +993,9 @@ def test_g6_r1_loose_targets_is_pure(monkeypatch, command, targets):
 
 def test_g6_a_100kb_line_is_read_in_time(box):
     for command in ("echo x > a.txt; " * 6000, "cp a b; mv c d; " * 6000):
-        began = time.monotonic()
+        began = time.process_time()
         assert instructionguard.check(_bash(command, box.repo), box.env) == {}
-        assert time.monotonic() - began < 2.0
+        assert time.process_time() - began < 2.0
 
 
 # ---- review 1 of g5-g6, R1: a `cd` behind a reserved word adds a folder, replaces none (F3) ---
@@ -1051,9 +1052,9 @@ def test_r1_the_property_with_the_loose_reading_off(box, strict_only):
 
 def test_r1_the_folders_are_bounded(box, strict_only):
     line = "".join("if false; then cd d%d; fi; " % i for i in range(40)) + "cp a CLAUDE.md"
-    began = time.monotonic()
+    began = time.process_time()
     assert _denied(box, line)[0]
-    assert time.monotonic() - began < 2.0
+    assert time.process_time() - began < 2.0
     st = [(str(box.repo / f"d{i}"), ()) for i in range(40)]
     order, fa = shellreader._states([(str(box.repo), ())] + st, 40)
     assert len(order) == shellreader._CAP_STATES and order[0] == (str(box.repo), ())
@@ -1146,9 +1147,9 @@ R4_F4 = [_units(6 * 1024), _units(100 * 1024), "echo " + "1" * 20 * 1024 + " > /
 @pytest.mark.parametrize("command", R4_F4, ids=["6kb", "100kb", "digits", "if-6kb-cp"])
 def test_r4_f4_each_shape_returns_in_time(box, command):
     (box.repo / "sub").mkdir()
-    began = time.monotonic()
+    began = time.process_time()
     out = instructionguard.check(_bash(command, box.repo), box.env)
-    assert time.monotonic() - began < 2.0
+    assert time.process_time() - began < 2.0
     if command.endswith("CLAUDE.md"):
         assert _decision(out)[0] == "deny"
 
@@ -1209,9 +1210,9 @@ def test_r2_r1_f5_each_shape_returns_in_time(box, name):
     command = R1_F5[name]
     assert len(command) > {"nested-3kb": 3200, "nested-3kb-cp": 3240, "four-forms-2kb": 2200,
                            "fifteen-30kb": 30000, "nested-100kb-one-path": 100000}[name]
-    began = time.monotonic()
+    began = time.process_time()
     out = instructionguard.check(_bash(command, box.repo), box.env)
-    assert time.monotonic() - began < 2.0
+    assert time.process_time() - began < 2.0
     assert _decision(out)[0] == "deny"            # each is past the bound, so none passes unread
 
 

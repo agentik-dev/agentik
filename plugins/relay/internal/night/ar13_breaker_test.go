@@ -10,6 +10,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/queue"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // flipLoad reads 1 over one core until high is set, then 99: the plan
@@ -59,7 +60,7 @@ func TestAR13_5_StopEndsBreakerWait(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for i := 0; i < 1000 && !breakerOpen(w.ledger); i++ {
+				for end := time.Now().Add(testtime.Scaled(10 * time.Second)); time.Now().Before(end) && !breakerOpen(w.ledger); {
 					time.Sleep(10 * time.Millisecond)
 				}
 				night.WriteControl(effects.OSFS{}, night.ControlPath(o.State, "2026-09-22-1"), line)
@@ -69,8 +70,8 @@ func TestAR13_5_StopEndsBreakerWait(t *testing.T) {
 			var n *night.Night
 			select {
 			case n = <-done:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the night still waits on the breaker 10 s after the owner's " + line)
+			case <-time.After(testtime.Scaled(10 * time.Second)):
+				t.Fatalf("the night still waits on the breaker %s after the owner's %s", testtime.Scaled(10*time.Second), line)
 			}
 			wg.Wait()
 			if n.State != want.night || states(n) != want.row || count(w.ledger.Written(), "spawn") != 0 {

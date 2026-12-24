@@ -97,6 +97,7 @@ func fixture(t *testing.T) *fx {
 	// binary resolves agentik-session on PATH, the account's (AR80).
 	must(t, os.WriteFile(filepath.Join(f.Home, ".config", "agentik", "relay", "config.yaml"), []byte(e2eConfig), 0o644))
 	f.git(t, "init", "-q", "-b", "main")
+	quietGit(t, f.Root)
 	must(t, os.WriteFile(filepath.Join(f.Root, "Makefile"), []byte("check: ; @test ! -e history/sessions/NEXT\n"), 0o644))
 	must(t, os.WriteFile(filepath.Join(f.Root, ".gitignore"), []byte(".claude/\n"), 0o644))
 	must(t, os.MkdirAll(filepath.Join(f.Root, "design", "packets"), 0o755))

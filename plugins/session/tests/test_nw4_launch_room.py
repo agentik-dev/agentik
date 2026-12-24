@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from _timing import scaled
 from claude_session import admission, cli, hooks, resolver, room
 
 SID = "test-session"
@@ -359,7 +360,7 @@ def at_once():
     def hung(*_):
         raise _Hung("the read blocked")
     old = signal.signal(signal.SIGALRM, hung)
-    signal.setitimer(signal.ITIMER_REAL, 3.0)
+    signal.setitimer(signal.ITIMER_REAL, scaled(3.0))
     yield
     signal.setitimer(signal.ITIMER_REAL, 0)
     signal.signal(signal.SIGALRM, old)

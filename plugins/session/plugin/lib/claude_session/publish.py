@@ -86,6 +86,33 @@ S's check is queued again. `--dry-run` queues nothing: `red proof exit 1`, the n
 giving the line that makes one, `agentik session gate run <repo> -- make check` on a clean
 main, none of those four names set.
 
+Where S itself holds `gate.checkout: commit` in `.claude/agentik/config.yaml` (row
+s2aa-gate-checkout; `land.commit_form`, read from S's own blob), a push is proved by a check in a
+checkout the gate made and by nothing less: `proof` takes a landing, a batch-merge or a check
+record of `checkout.form` 1, and no other `make check`, neither a bare one's result nor a record
+made in a worktree. Such a record's environment is compared with what a checkout would be given
+now (`land.commit_env`), less `PWD`, and its virtualenvs' digests, as `links`, are not compared;
+its folder is never read, so one that is gone moves nothing. `check_job` then runs
+`land.check_commit`: S in a checkout under the gate's cache, main pinned at S, the virtualenvs
+that the checkout's `components.tsv` names copied from the main checkout, which the record names
+as its `worktree`; nothing is made under `.claude/worktrees/`. An open `gate run --check` job of S
+is the line's too, and a red one's, and the line that makes a proof by hand is `agentik session
+gate run <repo> --check`. A key at S that is refused queues nothing, `red proof exit 2`, and
+`proof` then takes what it takes with the key on. Without the key all is as above, the names of
+the virtualenvs read from the worktree that `check_job` made, and a record of a checkout proves
+nothing.
+
+Where S's `make check` selects components (item 1.4b; `land.components_of`), a proof also covers
+every unpublished commit: each component changed over R to S, or that depends on one, not those
+over S's first parent alone; every component where R is unknown, unreadable, absent or no ancestor
+of S (`land.published`). What the landing, the batch-merge or the check completed is in its record
+(`land.COVERAGE`; a landing's that took a kept check, in the record its line names), and one that
+is short of what S needs is no proof, `<id> is not taken: <why>` in a note: a second landing on an
+unpublished first is held for a check of both. A proof from before the record said so is taken
+where what it compared selects every component. `check_job`, and `gate run <repo> --check` by hand,
+check those components with the key on and off; a bare `make check` of main compares main with
+itself, so it proves nothing there.
+
 `main` again: a tracked file of the working tree that differs from S, read before the scans and
 after them, since the tree's scan would read another tree. `hygiene`, by land's roads (packet
 lh1-land-hygiene): a repo with no `scripts/hygiene` and no `hygiene:` or `hygiene-range:` line in
@@ -264,6 +291,26 @@ def train_proves(doc, repo, name, s):
     return at == head
 
 
+def strict_form(repo, s):
+    """(whether a check of S is one in a checkout of the commit, "" or why S's key is refused):
+    S's own `gate.checkout`. A refused key is the stricter form: no other check proves S."""
+    from agentik_runner.checkout import CheckoutError
+    try:
+        return land.commit_form(repo, s), ""
+    except CheckoutError as err:
+        return True, err.note
+
+
+def by_hand(repo, form, s):
+    """The command whose green proves a clean main, by the form of S's check. A bare `make check`
+    of main compares main with itself, so it checks no component where S selects them."""
+    try:
+        form = form or land.components_of(repo, s) is not None
+    except ValueError:
+        form = True
+    return "agentik session gate run %s %s" % (repo, "--check" if form else "-- make check")
+
+
 def check_proves(doc, repo, s):
     """A check's result proves S: see the docstring's `proof`."""
     dirty = doc.get("dirty")
@@ -289,7 +336,8 @@ def main_red(root, gid, repo, s, want):
     exit is not 0, of a `make check` or of a `--check` job in any folder, whose own `tree` is
     S's (build 3, S2: so its head need be no object here) or on a head whose tree, read in this
     checkout, is S's (so S itself, or another head of its tree in a third worktree); its id,
-    or None."""
+    or None. The head of a check in a checkout is the sha its command names, which a result
+    written for a runner that died lacks."""
     for n, doc in results(root):
         if not land._newer(n, gid):
             break
@@ -298,6 +346,8 @@ def main_red(root, gid, repo, s, want):
         command, head = doc.get("command"), doc.get("head")
         if not (is_check_command(command) or gate.check_worktree(command)):
             continue
+        commit = gate.commit_check(command)
+        head = commit[1] if commit else head
         if doc.get("tree") == want or (isinstance(head, str) and head
                                         and _tree(repo, head) == want):
             return n
@@ -323,10 +373,40 @@ def same_line(repo, head, s):
     return lines[0] == lines[1] and tree is not None and _tree(repo, head) == tree
 
 
-def record_proves(root, repo, s):
-    """A check record of S's tree proves S: see the docstring's `proof`. Its note's text, or
-    None; a read that fails is no proof."""
+KEPT = re.compile(r", check (\d{8}-\d{6}-[1-9]\d{0,11})\Z")     # the last words of a landing's line
+
+
+def covers(repo, s, gid, rec):
+    """Whether `rec`, job `gid`'s green record or result, completes every component that is
+    unpublished at S (`land.uncovered`); a note where it does not."""
+    why = land.uncovered(repo, s, rec, land.published(repo, s)[0])
+    if why:
+        note("proof: %s is not taken: %s" % (gid, why))
+    return not why
+
+
+def landed(root, gid, doc, prefix, s):
+    """What says which components the landing or batch-merge `gid` checked: its result, else its own
+    check's record, else the kept check's that its line, opened by `prefix`, names; where none is
+    kept, main as the result has it and S."""
+    if land.coverage(doc) != {}:
+        return doc
+    named = KEPT.search(gate.last_line(doc["log"], gid, prefix) or "")
+    for at in (gid, named and named.group(1)):
+        path = land.check_path(root, at)
+        rec = land._regular_record(path) if path is not None else None
+        if isinstance(rec, dict):
+            return rec
+    return {"main": doc.get("head"), "head": s}
+
+
+def record_proves(root, repo, s, form=False):
+    """A check record of S's tree proves S: see the docstring's `proof`. With `form`, only one of
+    a check in a checkout (`land.FORM`); without, none of those. Its note's text, or None; a
+    read that fails is no proof."""
+    import functools
     import time
+    from agentik_runner import checkout
     try:
         want = _tree(repo, s)
         key = gate.repo_key(repo)
@@ -335,6 +415,12 @@ def record_proves(root, repo, s):
         if found is None:
             return None
         gid, rec = found
+        if (land._form_venvs(rec) is None) if form else ("checkout" in rec):
+            return None
+        why = land.empty_base(repo, dict(rec, id=gid)) if form else ""
+        if why:                                         # P4-3
+            note("proof: " + why)
+            return None
         drop, _, age = land.check_config()
         head, ended, where, env = (rec.get(k) for k in ("head", "ended", "worktree", "env"))
         now = time.time()
@@ -355,11 +441,16 @@ def record_proves(root, repo, s):
         # The hardening round, B1: update 19 Part 1.2 (b) holds here as at the kept check.
         if land.substituted(gid, env, repo):
             return None
-        if land.env_differs(env, land.env_digest(land.check_env(where, drop)),
-                            land.held_digest()) is not None:
+        # No checkout's environment is read from `where`, which may be gone.
+        now_env = land.commit_digest(land.commit_env(
+            functools.partial(checkout.environment_now, repo), drop)) if form \
+            else land.env_digest(land.check_env(where, drop))
+        if land.env_differs(env, now_env, land.held_digest()) is not None:
             return None
         if land.newer_red(root, gid, key, where, want, gate._branch(where) or "") \
                 or main_red(root, gid, repo, s, want):
+            return None
+        if not covers(repo, s, gid, rec):
             return None
         return ("the check record %s of main's tree, main's head %s" % (
             gid, "its checked head" if head == s else "of its checked head's tree and parents"))
@@ -368,23 +459,32 @@ def record_proves(root, repo, s):
 
 
 def proof(root, repo, name, s):
-    """What proves S, as a note's text, or None."""
+    """What proves S, as a note's text, or None. Where S's check is one in a checkout, a bare
+    `make check` proves nothing (design/62, F3)."""
+    form = strict_form(repo, s)[0]
     code, out = land.read(repo, "rev-list", "--parents", "-n", "1", s)
     parents = out.split()[1:] if code == 0 else []
     for gid, doc in results(root):
-        if train_proves(doc, repo, name, s):
+        if train_proves(doc, repo, name, s) \
+                and covers(repo, s, gid, landed(root, gid, doc, "train %s: " % name, s)):
             return "the train %s, main's head its last merge" % gid
-        if landing_proves(doc, repo, name, s, parents):
+        if landing_proves(doc, repo, name, s, parents) \
+                and covers(repo, s, gid, landed(root, gid, doc, "land %s: " % name, s)):
             return "the landing %s, main's head its merge" % gid
-        if check_proves(doc, repo, s):
+        if not form and check_proves(doc, repo, s) and covers(repo, s, gid, doc):
             return "the check %s on %s" % (gid, s)
-    return record_proves(root, repo, s)
+    return record_proves(root, repo, s, form)
 
 
-def _job_of(command, repo, s):
-    """Whether `command` is publish's check of `s` in `repo` (R2)."""
+def _job_of(command, repo, s, common=None):
+    """Whether `command` is publish's check of `s` in `repo` (R2), or, with `common`, the
+    repository's common directory, given where S's check is one in a checkout, a `gate run
+    --check` job of `s`, whose record proves S as well."""
     got = gate.publish_check(command)
-    return got is not None and got[1] == s and _same(got[0], repo)
+    if got is not None:
+        return got[1] == s and _same(got[0], repo)
+    got = gate.commit_check(command) if common else None
+    return got is not None and got[1] == s and _same(got[2], common)
 
 
 # Review 1, F1: a job's exit that says make never ran or did not finish: the wall's cut, a
@@ -392,6 +492,15 @@ def _job_of(command, repo, s):
 # n561: and make itself killed by SIGKILL or SIGTERM (`land.run`'s 128 + n), as an OOM kill or a
 # hand's `kill` leaves it, with no cut.
 UNRUN = frozenset((124, 125, 126, 127, 130, 137, 143))
+
+
+def _empty(root, repo, gid):
+    """P4-3: whether job `gid` kept a record of `land.FORM` that compares its head with nothing,
+    and so clears no red."""
+    path = land.check_path(root, gid)
+    rec = land._regular_record(path) if path is not None else None
+    return isinstance(rec, dict) and land._form_venvs(rec) is not None \
+        and bool(land.empty_base(repo, dict(rec, id=gid)))
 
 
 def ran_red(root, gid, doc):
@@ -417,18 +526,23 @@ def queue_check(repo, name, s, root):
     repo and S is the line's, not a second; where the newest such job is a check that ran and
     failed (`ran_red`, review 1 F1), `red proof`, nothing queued, so a red is never run again
     by a loop of publishes; a job dropped, cut or never run is no verdict, and S's check is
-    queued again."""
+    queued again. A key at S that is refused queues nothing (P2-1)."""
     import time
-    e = next((e for e in gate.entries(root) if _job_of(e.get("command"), repo, s)
+    form, refused = strict_form(repo, s)
+    if refused:
+        raise land.Red("proof", 2, refused)
+    common = land.common_dir(repo) if form else None
+    e = next((e for e in gate.entries(root) if _job_of(e.get("command"), repo, s, common)
               and not gate.result_path(root, e["id"]).exists()), None)
     if e is None:
-        last = next(((n, d) for n, d in results(root) if _job_of(d.get("command"), repo, s)),
-                    None)
+        last = next(((n, d) for n, d in results(root)
+                     if _job_of(d.get("command"), repo, s, common)
+                     and not (form and _empty(root, repo, n))), None)
         if last is not None and ran_red(root, *last):
             raise land.Red("proof", note="the check %s of %s is red (exit %s); its log: %s; "
-                           "on a clean main: agentik session gate run %s -- make check"
+                           "on a clean main: %s"
                            % (last[0], s, last[1].get("exit"),
-                              gate.entry_dir(root, last[0]) / "log", repo))
+                              gate.entry_dir(root, last[0]) / "log", by_hand(repo, form, s)))
         env = {k: v for k, v in os.environ.items() if k not in gate.MAKE_ENV}
         cfg = gate._config(env)
         sid = env.get("CLAUDE_CODE_SESSION_ID") or ""
@@ -440,20 +554,24 @@ def queue_check(repo, name, s, root):
         except gate.GateError as err:
             raise land.Red("proof", note="gate: %s" % err)
         gate.spawn_serve(root)
-    note("proof: none; make check of %s in a detached worktree, gate job %s; result %s; when "
+    note("proof: none; make check of %s in a %s, gate job %s; result %s; when "
          "it is green: agentik session gate publish %s"
-         % (s, e["id"], gate.result_path(root, e["id"]), repo))
+         % (s, "checkout of it" if form else "detached worktree", e["id"],
+            gate.result_path(root, e["id"]), repo))
     return "publish %s: held proof: queued %s" % (name, e["id"]), 1
 
 
 def check_job(argv, root, gid):
     """`gate publish --in-job <repo> <sha>`, R2's job: a worktree of the sha, detached, under
     `<repo>/.claude/worktrees/publish-check-*`, each of `check_links` the checkout has linked
-    in, `land.run_check` there (so its record is a `--check` record) and the worktree removed;
-    make's code. Refused (2) outside a job, or with other words."""
+    in, as the worktree's own `components.tsv` names them (P2-6), `land.run_check` there (so its
+    record is a `--check` record) and the worktree removed; make's code. Where the sha holds
+    `gate.checkout: commit`, `land.check_commit` in their place, main pinned by `land.check_base`
+    as for the sha itself (P4-2), and `red checkout` where no checkout was made. Refused (2) outside a job, or with other words."""
     import shutil
     import signal
     import tempfile
+    from agentik_runner.checkout import CheckoutError
     if not gate.ID.match(str(gid or "")) or len(argv) != 2 or not FULL.match(argv[1]):
         note("gate publish --in-job <repo> <sha> is publish's own check job, only inside a gate "
              "job, which sets %s" % gate.JOB_MARK)
@@ -462,22 +580,32 @@ def check_job(argv, root, gid):
     for name in land.DROPPED:
         os.environ.pop(name, None)
     repo, s = os.path.realpath(argv[0]), argv[1]
-    _, names, _ = land.check_config()
     place, made = None, []
     try:
+        if land.commit_form(repo, s):
+            common = land.common_dir(repo)
+            if common is None:
+                raise CheckoutError(2, "cannot read the common directory of " + repo)
+            code, _ = land.check_commit(repo, s, common, root, gid, main=s)
+            return code
         top = os.path.join(repo, ".claude", "worktrees")
         os.makedirs(top, exist_ok=True)
         place = os.path.realpath(tempfile.mkdtemp(prefix="publish-check-", dir=top))
         if land.read(repo, "worktree", "add", "-q", "--detach", place, s)[0] != 0:
             note("check: cannot add a worktree of %s at %s" % (s, place))
             return 1
-        for link in names:
+        for link in land.check_config(place)[1]:
             src, dst = os.path.join(repo, link), os.path.join(place, link)
-            if isinstance(link, str) and os.path.lexists(src) and not os.path.lexists(dst):
+            up = os.path.normpath(os.path.dirname(dst))     # a real folder of the worktree's own
+            if isinstance(link, str) and os.path.lexists(src) and not os.path.lexists(dst) \
+                    and os.path.isdir(up) and os.path.realpath(up) == up:
                 os.symlink(os.path.realpath(src), dst)
                 made.append(dst)
         code, _ = land.run_check(place, root, gid)
         return code
+    except CheckoutError as err:
+        note("check: red checkout exit %d: %s" % (err.code, err.note))
+        return err.code
     except land.Red as red:
         note("check: red %s exit %d" % (red.step, red.code))
         return red.code
@@ -580,9 +708,12 @@ def turn(arg, root, dry=False):
         if why is None and not dry:
             return queue_check(repo, name, s, root)
         if why is None:
+            form, refused = strict_form(repo, s)
+            if refused:
+                raise land.Red("proof", 2, refused)
             raise land.Red("proof", note="no gate result proves %s checked green; on a clean main: "
-                           "agentik session gate run %s -- make check, with none of %s set"
-                           % (s, repo, ", ".join(gate.MAKE_ENV)))
+                           "%s, with none of %s set"
+                           % (s, by_hand(repo, form, s), ", ".join(gate.MAKE_ENV)))
         note("proof: " + why)
         step = "main"
         require_tree(repo, s)

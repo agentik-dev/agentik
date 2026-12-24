@@ -1044,6 +1044,21 @@ def _check_answers(env) -> Check | None:
                                   f"checkout{'s' * (n != 1)}")
 
 
+def _check_gate_store(env) -> Check | None:
+    """s2-gate-import-drift R1 and R4: only where a store stands and the count is not 0, `warn`
+    with the count and the import verb; a store that cannot be read is a `note`, so doctor's
+    code is the base's. With no store, and at 0, no row."""
+    from . import gate
+    got = gate.store_drift(resolver.state_dir(env), env)
+    if got is None or got == (0, None):
+        return None
+    n, why = got
+    if why is not None:
+        return Check("gate-store", True, gate.drift_line(n, why), note=True)
+    return Check("gate-store", True, f"{n} finished job{'s are' if n != 1 else ' is'} not in "
+                 "the store (state.db)", warn=True, remedy=gate.IMPORT_VERB)
+
+
 class NoCwd(Exception):
     """The working directory is gone (review 2, R2-F3) or cannot be read: `getcwd`'s error."""
 
@@ -1104,6 +1119,9 @@ def run(env=None, cwd=None) -> Report:
     follow = _check_follow(env)
     if follow:
         add(follow)              # sc2: last, and only while on
+    drift = _check_gate_store(env)
+    if drift:
+        add(drift)               # s2-gate-import-drift R1: after follow, so no row moves
     return rep
 
 

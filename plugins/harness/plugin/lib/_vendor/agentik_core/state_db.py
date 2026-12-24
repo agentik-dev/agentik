@@ -15,15 +15,27 @@ heartbeat through `agentik_core.spools`, which never imports this module.
 - Schema 2 binds each records name to one repository (`records_names`, `repositories`):
   `import_hq` and `park_finding` bind a name on its first write and refuse it from another
   repository (`RecordsNameTaken`); five triggers keep a binding from changing.
-- `export_snapshot` writes the format `agentik.snapshot/1`, this module's own: an object with
-  `schema`, `work_items` (the open ones) and `findings` (the parked S3 ones), each a list of
-  the table's rows by id, keys sorted, so an unchanged store gives the same bytes.
+- Schema 3 gives each repository that holds records a product (item 1.1): `product_id`, the
+  first records name bound to it, is the same text on every machine, and `repositories`
+  resolves it to this machine's path. A row's `product_id` is set by a trigger from its records
+  name's binding, null where the name is held. A gate job's `target_repo_id` is the repository
+  it ran in (`gate_target`), null where this machine cannot tell. A gate job whose result holds
+  what its check covered (`COVERAGE`) has a `head_tree`, whatever its `base_tree` is: a null
+  `base_tree` beside one means that every component was selected, and a null `head_tree` that
+  the coverage is not known.
+- `export_snapshot` writes one product's records as `agentik.snapshot/2`, this module's own: an
+  object with `schema`, `product_id`, `work_items` (the open ones), `findings` (the parked S3
+  ones) and `closed_findings`, each a list of rows by id, keys sorted, so an unchanged store
+  gives the same bytes. `backup` alone writes the records of every product.
+- `import_snapshot` restores such a file, with the `closed_tombstones` that `agentik state
+  export` adds to it: what the store lacks is added, and nothing is reopened or refreshed.
 
 Python 3.9 floor; standard library alone.
 """
 from __future__ import annotations
 
 import builtins
+import calendar
 import contextlib
 import hashlib
 import json
@@ -32,6 +44,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,7 +52,7 @@ import time
 import urllib.parse
 from collections import namedtuple
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 IDENTITY_TIMEOUT = 10                   # seconds one `git rev-parse` may take
 MIGRATE_BUDGET = 30.0                   # seconds of git the move to schema 2 may spend, in all
 MIGRATE_LOCKS = 3                       # phase B's locks at most (`_migrate`)
@@ -48,17 +61,23 @@ GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FI
                      "GIT_NAMESPACE")
 RUN_NAME_KEY = "records_repo"           # a schema 1 run's name, in its `counts`
 GATE_ISSUE = "gate: unreadable result.json"
+COVERAGE_ISSUE = "gate: what the check covered is not kept"
+# What a check covered, by the keys of the session's result and by the columns: the tree its
+# selection was counted from, its commit's tree, why it was selected so, the components completed.
+COVERAGE = ("base_tree", "head_tree", "selection_reason", "completed_components")
 MIN_SQLITE = (3, 54, 0)
 BUSY_TIMEOUT_MS = 1500
 S4_DAYS = 30
 ARTIFACT_DAYS = 90
 DAY = 86400
-SNAPSHOT_SCHEMA = "agentik.snapshot/1"
+SNAPSHOT_SCHEMA = "agentik.snapshot/2"
+SNAPSHOT_SCHEMA_1 = "agentik.snapshot/1"     # still read
 SNAPSHOT_FILE = os.path.join("state", "snapshot-open.json")
 ASK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ASK_LENGTH = 10
 MAX_RESULT_BYTES = 65536                # a gate result is a few KiB
 MAX_JSON_DEPTH = 256                    # a gate result nests a few deep
+MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024   # the largest snapshot `agentik state` writes or reads
 READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError)
 TIME_MIN = -62135596800                 # 0001-01-01T00:00:00Z
 TIME_MAX = 253402300800                 # 10000-01-01T00:00:00Z
@@ -101,6 +120,18 @@ class TooNew(StateError):
     """The file's schema version is above `SCHEMA_VERSION`."""
 
 
+class SnapshotInvalid(StateError):
+    """The snapshot cannot be restored; `reason` names the place at fault, never its value."""
+
+    code = "snapshot_invalid"
+
+
+class SnapshotTooLarge(StateError):
+    """The snapshot to write is over `MAX_SNAPSHOT_BYTES`; nothing was written."""
+
+    code = "snapshot_too_large"
+
+
 class RepoUnreadable(StateError):
     """git cannot tell which repository a root is (`repo_identity`)."""
 
@@ -111,6 +142,38 @@ class InvalidEncoding(StateError):
     """A root, or the path git names for it, is not UTF-8 or holds a NUL."""
 
     code = "invalid_encoding"
+
+
+class HandoffRefused(StateError):
+    """`HANDOFF.md` cannot be joined to the row folders; `reason` names its line."""
+
+    code = "handoff_refused"
+
+
+class ProductUnresolved(StateError):
+    """A repository or a name that no product of the store answers to."""
+
+    code = "product_unresolved"
+
+
+class ProductMismatch(StateError):
+    """A snapshot of one product, given for the repository of another."""
+
+    code = "product_mismatch"
+
+
+class SchemaOld(StateError):
+    """The store's schema has no products: a read-only open does not move it."""
+
+    code = "schema_old"
+
+
+class BackupRefused(StateError):
+    """A backup's destination that cannot be written; `code` says which rule."""
+
+    def __init__(self, code: str, reason: str):
+        super().__init__(reason)
+        self.code = code
 
 
 class RecordsNameEmpty(StateError):
@@ -295,9 +358,47 @@ _V2_TRIGGERS = (
   WHEN EXISTS (SELECT 1 FROM import_runs WHERE records_repo = OLD.name)
   BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: a records name with runs is kept'); END""",
 )
-_MIGRATIONS = {1: _V1, 2: _V2}
+# Version 3: the build order in the store (row s2-work-cutover, section 1, W7 to W11): a
+# work item's number, position, parent and HANDOFF cells, and a finding's `parked_at` that may
+# be null (a finding with no date never expires). A number is not unique: W9 holds it among
+# open items at the import, and no index spans closed ones.
+_V3_ITEM = ("number INTEGER", "position INTEGER", "parent_number INTEGER", "target_repo TEXT",
+            "where_ref TEXT", "state_note TEXT", "depends_on TEXT", "statements TEXT",
+            "landed_sha TEXT", "close_reason TEXT", "handoff_item TEXT", "handoff_level TEXT",
+            "handoff_repo TEXT")
+_V3 = tuple("ALTER TABLE work_items ADD COLUMN " + c for c in _V3_ITEM) + (
+    "CREATE INDEX work_items_number ON work_items(records_repo, number)",
+    "CREATE INDEX gate_jobs_repo ON gate_jobs(repo_path)",
+    "CREATE INDEX gate_jobs_label ON gate_jobs(label)",
+    _V1[3].replace("CREATE TABLE findings (", "CREATE TABLE findings_v3 (").replace(
+        "parked_at     TEXT NOT NULL", "parked_at     TEXT"),
+    "INSERT INTO findings_v3 SELECT * FROM findings",
+    "DROP TABLE findings",
+    "ALTER TABLE findings_v3 RENAME TO findings",
+    _V1[4],
+    # Item 1.1: the product each row belongs to, and the repository each gate job ran in.
+    "ALTER TABLE repositories ADD COLUMN product_id TEXT",
+    "CREATE UNIQUE INDEX repositories_product ON repositories(product_id)",
+    "ALTER TABLE work_items ADD COLUMN product_id TEXT",
+    "ALTER TABLE findings ADD COLUMN product_id TEXT",
+    "ALTER TABLE gate_jobs ADD COLUMN target_repo_id INTEGER REFERENCES repositories(id)",
+    *("ALTER TABLE gate_jobs ADD COLUMN %s TEXT" % c for c in COVERAGE),
+    "CREATE INDEX work_items_product ON work_items(product_id, status)",
+    "CREATE INDEX findings_product ON findings(product_id, status)",
+    "CREATE INDEX gate_jobs_target ON gate_jobs(target_repo_id, label)",
+)
+# A new row takes its product from its records name's binding, whoever writes it and whatever
+# product it was given, so that no writer can file a row under another product.
+_V3_TRIGGERS = tuple("""CREATE TRIGGER %s_product AFTER INSERT ON %s
+  BEGIN UPDATE %s SET product_id = (SELECT r.product_id FROM records_names n
+          JOIN repositories r ON r.id = n.repo_id WHERE n.name = NEW.records_repo)
+        WHERE id = NEW.id; END""" % (t, t, t) for t in ("work_items", "findings"))
+_NO_PRODUCT = "product: a row of no product"
+_NO_TARGET = "gate: a job of no known repository"
+_MIGRATIONS = {1: _V1, 2: _V2, 3: _V3}
 _NOTES = {1: "version 1: hq ADR 138's tables",
-          2: "version 2: each records name bound to one repository"}
+          2: "version 2: each records name bound to one repository",
+          3: "version 3: the build order's cells; each row's product, each gate job's repository"}
 
 
 def iso(t: float) -> str:
@@ -346,33 +447,43 @@ def _immediate(conn):
     conn.execute("COMMIT")
 
 
+@contextlib.contextmanager
+def _one_moment(conn):
+    """One read transaction over every read made within it, or the caller's where one is open."""
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
 def open(path, *, readonly: bool = False, probe=probe) -> sqlite3.Connection:  # noqa: A001
     """A connection to the store at `path`, schema version 2 made where it is absent and a
     version 1 store moved to it (`_migrate`).
 
-    `readonly` opens `mode=ro` and never migrates. `probe` returns (version tuple, has FTS5);
-    tests inject it. Nothing creates a folder: an absent one is `Unavailable`."""
+    `readonly` writes nothing to the store and never migrates (`_open_readonly`). `probe`
+    returns (version tuple, has FTS5); tests inject it. Nothing creates a folder: an absent one
+    is `Unavailable`, and so is a path where something other than a regular file stands."""
     why = _refusal(probe())
     if why:
         raise Unavailable(why)
     path = os.path.abspath(os.fspath(path))
+    stands = _regular(path)
+    if readonly:
+        return _open_readonly(path, stands)
     try:
-        if readonly:
-            uri = "file:%s?mode=ro" % urllib.parse.quote(path)
-            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
-        else:
-            conn = sqlite3.connect(path, isolation_level=None)
+        conn = sqlite3.connect(path, isolation_level=None)
         conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
     except sqlite3.Error as err:
         raise Unavailable("cannot open %s: %s" % (path, err)) from None
     try:
         conn.execute("PRAGMA foreign_keys = ON")
-        if readonly:
-            conn.execute("PRAGMA query_only = ON")
-            v = _version(conn)
-            if v > SCHEMA_VERSION:
-                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
-            return conn
         mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
         if str(mode).lower() != "wal":
             raise Unavailable("journal mode is %s, not wal" % mode)
@@ -383,6 +494,58 @@ def open(path, *, readonly: bool = False, probe=probe) -> sqlite3.Connection:  #
     return conn
 
 
+def _regular(path: str) -> bool:
+    """Whether a regular file stands at `path`, a link followed. What stands there and is none
+    is `Unavailable` before SQLite sees it: the library hangs on a FIFO. A path that cannot be
+    read here is SQLite's to answer."""
+    try:
+        mode = os.stat(path).st_mode
+    except (OSError, ValueError):
+        return False
+    if not stat.S_ISREG(mode):
+        raise Unavailable("cannot open %s: it is not a regular file" % path)
+    return True
+
+
+def _open_readonly(path: str, stands: bool) -> sqlite3.Connection:
+    """A `query_only` connection, `mode=ro`; where that cannot open the regular file that
+    stands, `mode=rw`.
+
+    Apple's SQLite opens a WAL store `mode=ro` only beside its `-wal` and `-shm` files, and
+    Homebrew's removes them at its last close; a copied or restored store has none either.
+    `mode=rw` makes those two files and no store. It is tried only where this user may write the
+    file: SQLite gives the two the store's own mode, and at 0400 they would refuse every later
+    write. An error past both opens is `Unavailable`; a held lock alone is raised as SQLite's,
+    which the verbs tell apart (exit 3)."""
+    for mode in ("ro", "rw") if stands else ("ro",):
+        conn = None
+        try:
+            conn = sqlite3.connect("file:%s?mode=%s" % (urllib.parse.quote(path), mode), uri=True,
+                                   isolation_level=None)
+            conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA query_only = ON")
+            v = _version(conn)
+            if v > SCHEMA_VERSION:
+                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
+            return conn
+        except BaseException as err:
+            if conn is not None:
+                conn.close()
+            if not isinstance(err, sqlite3.Error):
+                raise
+            refused = isinstance(err, sqlite3.OperationalError)     # else no database: no retry
+            if refused and "locked" in str(err):
+                raise
+            why = err
+        if not refused:
+            break
+        if stands and mode == "ro" and not os.access(path, os.W_OK):
+            why = "%s; this user may not write it, so no -wal and -shm are made beside it" % why
+            break
+    raise Unavailable("cannot open %s: %s" % (path, why)) from None
+
+
 def schema_version(conn) -> int:
     """The store's schema version: 0 for an empty file, 1 for a store no schema 2 library has
     written, 2 at this module's (a read-only open never migrates)."""
@@ -390,14 +553,16 @@ def schema_version(conn) -> int:
 
 
 def _migrate(conn) -> None:
-    """Make the schema where it is absent; move a version 1 store to 2 in two phases.
+    """Make the schema where it is absent; move a version 1 store to 2, and one of 1 or 2 to 3,
+    in two phases.
 
-    Phase A, with no lock, resolves each distinct import root to a repository with git
-    (`_resolve_roots`). Phase B, one `BEGIN IMMEDIATE`, reads the version again (2: nothing to
+    Phase A, with no lock, resolves with git each distinct import root of a version 1 store
+    (`_resolve_roots`), then the repository of each gate job (`resolve_targets`); a job whose
+    path the lock shows first has none, and an issue line. Phase B, one `BEGIN IMMEDIATE`, reads the version again (2: nothing to
     do), reads every run and row from the tables, and where a root the lock shows is not in
     phase A's map rolls back, resolves it, and locks again, `MIGRATE_LOCKS` locks at most, the
-    last lock's missing roots `unreadable`. The DDL, the back-fill and version row 2 are one
-    transaction: a failure leaves version 1 whole."""
+    last lock's missing roots `unreadable`. The DDL, the back-fill and the version rows are one
+    transaction: a failure leaves the old version whole."""
     with _immediate(conn):
         v = _version(conn)
         if v > SCHEMA_VERSION:
@@ -408,10 +573,12 @@ def _migrate(conn) -> None:
             for n in (1, 2):
                 conn.execute("INSERT INTO schema_version (version, applied_at, note) "
                              "VALUES (?, ?, ?)", (n, iso(time.time()), _NOTES[n]))
+            _to_v3(conn, {})
             return
-        if v == SCHEMA_VERSION:
+        if v >= SCHEMA_VERSION:
             return
-        roots = _distinct_roots(conn)
+        roots = _distinct_roots(conn) if v == 1 else []
+        jobs = _job_paths(conn)
     deadline = time.monotonic() + MIGRATE_BUDGET
     resolved = {}
     if roots:
@@ -419,19 +586,22 @@ def _migrate(conn) -> None:
                          "(at most %d s, once)\n" % (len(roots), int(MIGRATE_BUDGET)))
         sys.stderr.flush()
         resolved.update(_resolve_roots(roots, deadline))
+    targets = resolve_targets(jobs, deadline)
     for lock in range(1, MIGRATE_LOCKS + 1):
         conn.execute("BEGIN IMMEDIATE")
         try:
             v = _version(conn)
             if v > SCHEMA_VERSION:
                 raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
-            missing = [] if v == SCHEMA_VERSION else [
+            missing = [] if v != 1 else [
                 r for r in _distinct_roots(conn) if r not in resolved]
-            done = v == SCHEMA_VERSION or not missing or lock == MIGRATE_LOCKS
-            if v != SCHEMA_VERSION and done:
+            done = v != 1 or not missing or lock == MIGRATE_LOCKS
+            if v == 1 and done:
                 for r in missing:
                     resolved[r] = "unreadable"
                 _to_v2(conn, resolved)
+            if done and v < SCHEMA_VERSION:
+                _to_v3(conn, targets)
         except BaseException:
             conn.execute("ROLLBACK")
             raise
@@ -589,6 +759,46 @@ def _to_v2(conn, resolved: dict) -> None:
                  (2, applied, _NOTES[2]))
 
 
+def _to_v3(conn, targets: dict) -> None:
+    """Schema 3 inside the caller's transaction, SQL alone: every row kept (the findings table
+    is made again so that `parked_at` may be null), each given its product or one
+    `import_issues` line, as is each gate job whose repository `targets` does not tell."""
+    now = time.time()
+    for stmt in _V3:
+        conn.execute(stmt)
+    names = {}
+    for rid, identity, name in conn.execute(
+            "SELECT r.id, r.identity, n.name FROM records_names n JOIN repositories r "
+            "ON r.id = n.repo_id ORDER BY n.bound_at, n.name").fetchall():
+        names.setdefault((rid, identity), []).append(name)
+    for (rid, identity), held in names.items():
+        folder = os.path.basename(_top_of(identity))    # what a plain import names it
+        conn.execute("UPDATE repositories SET product_id = ? WHERE id = ?",
+                     (folder if folder in held else held[0], rid))
+        for name in held:
+            _own_rows(conn, name)
+    for stmt in _V3_TRIGGERS:
+        conn.execute(stmt)
+    _set_targets(conn, targets, now)
+    lost = [(_NO_PRODUCT, "%s/%s" % (name, key), "the records name is " + held) for
+            name, key, held in conn.execute(
+                "SELECT t.records_repo, t.key, coalesce('held: ' || n.held, 'not known') FROM ("
+                "SELECT records_repo, key, 1 AS k, id FROM work_items WHERE product_id IS NULL "
+                "UNION ALL SELECT records_repo, ext_id, 2, id FROM findings "
+                "WHERE product_id IS NULL) t LEFT JOIN records_names n ON n.name = t.records_repo "
+                "ORDER BY t.k, t.id").fetchall()]
+    lost += [(_NO_TARGET, job, "") for (job,) in conn.execute(
+        "SELECT job_id FROM gate_jobs WHERE target_repo_id IS NULL ORDER BY rowid")]
+    if lost:
+        # a run of kind `results`: it read no records folder, so it names none
+        run_id = _run_start(conn, "", now, kind="results")
+        for kind, path, detail in lost:
+            _issue(conn, run_id, kind, path, detail)
+        _run_end(conn, run_id, now, {"moved_to_schema": 3, "issues": len(lost)})
+    conn.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+                 (3, iso(now), _NOTES[3]))
+
+
 def _name_seconds(conn) -> dict:
     out = {}
     for name, second in conn.execute(
@@ -725,11 +935,15 @@ def _bind_name(conn, name: str, identity: Identity, claim: bool, now: float) -> 
     bound, held, detail = conn.execute(
         "SELECT repo_id, held, held_detail FROM records_names WHERE name = ?",
         (name,)).fetchone()
+    if bound == rid or (bound is None and claim):
+        conn.execute("UPDATE repositories SET product_id = ? WHERE id = ? AND product_id IS NULL",
+                     (name, rid))
     if bound == rid:
         return rid
     if bound is None and claim:
         conn.execute("UPDATE records_names SET repo_id = ?, held = NULL, held_detail = NULL "
                      "WHERE name = ? AND repo_id IS NULL", (rid, name))
+        _own_rows(conn, name)
         return rid
     other = None if bound is None else conn.execute(
         "SELECT identity FROM repositories WHERE id = ?", (bound,)).fetchone()[0]
@@ -773,6 +987,103 @@ def _write_atomic(path: str, data: bytes, mode: int) -> None:
         raise
 
 
+# ---- Item 1.1: the product of a row, and the repository of a gate job ------------------------
+
+def _own_rows(conn, name: str) -> None:
+    """Give the rows under a records name the product of the repository it is bound to."""
+    for table in ("work_items", "findings"):
+        conn.execute("UPDATE %s SET product_id = (SELECT r.product_id FROM records_names n JOIN "
+                     "repositories r ON r.id = n.repo_id WHERE n.name = ?) WHERE records_repo = ?"
+                     % table, (name, name))
+
+
+def _top_of(identity: str) -> str:
+    """The folder a repository's identity stands for: a `.git` folder's parent, else itself."""
+    return os.path.dirname(identity) if os.path.basename(identity) == ".git" else identity
+
+
+def _known_product(conn, identity: Identity) -> str | None:
+    got = conn.execute("SELECT product_id FROM repositories WHERE identity = ?",
+                       (identity.identity,)).fetchone()
+    return got[0] if got else None
+
+
+def product_of(conn, identity: Identity) -> str:
+    """The product whose records the repository `identity` holds, read from the store inside the
+    caller's transaction. `ProductUnresolved` where the store knows none for it, and
+    `SchemaOld` where the store has no products: neither is ever read as every product."""
+    version = _version(conn)
+    if version < 3:
+        raise SchemaOld("the store is at schema version %d, which tells no row's product; "
+                        "`agentik work import-rows` moves it to %d" % (version, SCHEMA_VERSION))
+    got = _known_product(conn, identity)
+    if got is None:
+        raise ProductUnresolved("no product of the store has its records in the repository at "
+                                "%s; import them first" % _top_of(identity.identity))
+    return got
+
+
+def default_name(conn, root: str, identity: Identity) -> str:
+    """The records name an import of `root` takes where none is given: its folder's name, but
+    the product's where the store has no record of that name, and `root` is the top of a
+    repository whose product it knows (a clone in a folder of another name)."""
+    folder = os.path.basename(root)
+    if not os.path.lexists(os.path.join(root, ".git")) or conn.execute(
+            "SELECT 1 FROM records_names WHERE name = ?", (folder,)).fetchone():
+        return folder
+    return _known_product(conn, identity) or folder
+
+
+def gate_target(path) -> Identity | None:
+    """The repository a gate job's `repo_path` lies in, or None where this machine cannot tell:
+    the path's own, asked of git, or for a worktree that is gone from `<top>/.claude/worktrees/`
+    the one at `<top>`. One git call at most; never under a lock."""
+    if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+        return None
+    if not os.path.isdir(path):
+        folder = os.path.dirname(path.rstrip(os.sep))
+        top = os.path.dirname(os.path.dirname(folder))
+        if os.path.relpath(folder, top) != os.path.join(".claude", "worktrees") \
+                or not os.path.lexists(os.path.join(top, ".git")):
+            return None
+        path = top
+    try:
+        return repo_identity(path)
+    except (RepoUnreadable, InvalidEncoding):
+        return None
+
+
+def _job_paths(conn) -> list:
+    """The paths of the gate jobs whose repository is not known, each once."""
+    where = "" if _version(conn) < 3 else " AND target_repo_id IS NULL"
+    return [r[0] for r in conn.execute("SELECT DISTINCT repo_path FROM gate_jobs WHERE "
+                                       "typeof(repo_path) = 'text'%s ORDER BY 1" % where)]
+
+
+def resolve_targets(paths, deadline: float) -> dict:
+    """Each path to its `gate_target`, while `deadline` (monotonic) has not come; the rest are
+    left out."""
+    out = {}
+    for path in paths:
+        if time.monotonic() >= deadline:
+            break
+        out[path] = gate_target(path)
+    return out
+
+
+def _set_targets(conn, targets: dict, now: float) -> None:
+    """Under the caller's lock: the repository of each job at a path of `targets`."""
+    for path, ident in targets.items():
+        if ident is None:
+            continue
+        conn.execute("INSERT INTO repositories (identity, kind, first_seen_at) SELECT ?, ?, ? "
+                     "WHERE NOT EXISTS (SELECT 1 FROM repositories WHERE identity = ?)",
+                     (ident.identity, ident.kind, iso(now), ident.identity))
+        conn.execute("UPDATE gate_jobs SET target_repo_id = (SELECT id FROM repositories "
+                     "WHERE identity = ?) WHERE repo_path = ? AND target_repo_id IS NULL",
+                     (ident.identity, path))
+
+
 # ---- R3: findings ---------------------------------------------------------------------------
 
 def park_finding(conn, *, records_repo: str, identity: Identity, ext_id: str,
@@ -792,8 +1103,15 @@ def park_finding(conn, *, records_repo: str, identity: Identity, ext_id: str,
 
 
 def _park(conn, records_repo, ext_id, level, finding, now, area, section, evidence, origin,
-          source_path, source_line, source_sha256) -> int:
-    expires = iso(now + S4_DAYS * DAY) if level == "S4" else None
+          source_path, source_line, source_sha256, *, dated: bool = False,
+          parked: str | None = None) -> int:
+    """`dated`: `parked` is the finding's own date (W11), null where it has none, and an S4
+    expires 30 days after it; else the finding is parked `now`."""
+    if not dated:
+        parked = iso(now)
+    start = None if parked is None else calendar.timegm(time.strptime(parked,
+                                                                       "%Y-%m-%dT%H:%M:%SZ"))
+    expires = iso(start + S4_DAYS * DAY) if level == "S4" and start is not None else None
     conn.execute(
         "INSERT INTO findings (records_repo, ext_id, level, area, section, finding, evidence, "
         "origin, status, source_path, source_line, source_sha256, parked_at, expires_at) "
@@ -806,7 +1124,7 @@ def _park(conn, records_repo, ext_id, level, finding, now, area, section, eviden
         "WHEN excluded.level = 'S4' THEN coalesce(findings.expires_at, "
         "strftime('%Y-%m-%dT%H:%M:%SZ', findings.parked_at, '+30 days')) ELSE NULL END",
         (records_repo, ext_id, level, area, section, finding, evidence, origin, source_path,
-         source_line, source_sha256, iso(now), expires))
+         source_line, source_sha256, parked, expires))
     return conn.execute("SELECT id FROM findings WHERE records_repo = ? AND ext_id = ?",
                         (records_repo, ext_id)).fetchone()[0]
 
@@ -837,6 +1155,7 @@ def _when(t):
 
 EXIT_MIN, EXIT_MAX = -2 ** 63, 2 ** 63 - 1   # an exit code SQLite's INTEGER holds
 SECONDS_SPAN = TIME_MAX - TIME_MIN          # the most a gate's `seconds` can be, either sign
+_TREE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")     # a git tree's id, as `land.coverage` has it
 
 
 def _refused(field: str, value, why: str) -> ValueError:
@@ -851,11 +1170,43 @@ def _refused(field: str, value, why: str) -> ValueError:
     return ValueError("%s of type %s is %s: %s" % (field, type(value).__name__, why, shown))
 
 
+def _coverage(result: dict) -> tuple:
+    """(the row's four values of `COVERAGE`, why a result that holds any of them gives none).
+    Four nulls where it holds none, and, with the reason, where it lacks one or one is of no
+    form (the test of the session's `land.coverage`) or is what the store does not hold: text
+    that `_check_text` refuses, or over `MAX_RESULT_BYTES` in all as stored."""
+    none = (None,) * len(COVERAGE)
+    lacks = [k for k in COVERAGE if k not in result]
+    if len(lacks) == len(COVERAGE):
+        return none, ""
+    if lacks:
+        return none, "it lacks " + ", ".join(lacks)
+    base, head, reason, done = (result[k] for k in COVERAGE)
+
+    def tree(x):
+        return isinstance(x, str) and _TREE.fullmatch(x) is not None
+
+    for name, whole in zip(COVERAGE, (
+            base is None or tree(base), tree(head), isinstance(reason, str),
+            isinstance(done, list) and all(isinstance(n, str) for n in done))):
+        if not whole:
+            return none, name + " is of the wrong form"
+    try:
+        for text in [reason] + done:
+            _check_text("text", text)
+    except InvalidEncoding:
+        return none, "its text holds a NUL or is not UTF-8"
+    row = (base, head, reason, json.dumps(done))
+    if sum(len(v.encode("utf-8")) for v in row if v) > MAX_RESULT_BYTES:
+        return none, "over %d bytes" % MAX_RESULT_BYTES
+    return row, ""
+
+
 def _gate_row(result: dict, path: str) -> tuple:
     """One `gate_jobs` row from a result's keys, before any write. `exit` is an integer of
     signed 64 bits (state `exit`, or `cut`) or `null`/absent (state `lost`), and any other
     value raises `ValueError`; a numeric `seconds` is finite and within `SECONDS_SPAN` or
-    raises `ValueError`, and a non-number is NULL."""
+    raises `ValueError`, and a non-number is NULL. The four of `COVERAGE` are last."""
     gid = result.get("id")
     if not isinstance(gid, str) or not gid:
         raise ValueError("a gate result without a string id")
@@ -881,20 +1232,46 @@ def _gate_row(result: dict, path: str) -> tuple:
     return (gid, text("repo"), text("head"), text("label"),
             json.dumps(command) if isinstance(command, list) else None, state, rc,
             _when(result.get("started")), _when(result.get("ended")), seconds, text("log"),
-            path, 1 if result.get("land_on_green") is True else 0, caller)
+            path, 1 if result.get("land_on_green") is True else 0, caller) + _coverage(result)[0]
 
 
 def _upsert_gate(conn, row: tuple) -> None:
     conn.execute(
         "INSERT INTO gate_jobs (job_id, repo_path, head_sha, label, command, state, exit_code, "
-        "started_at, ended_at, seconds, log_path, result_json, land_on_green, caller) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (job_id) DO UPDATE SET "
+        "started_at, ended_at, seconds, log_path, result_json, land_on_green, caller, "
+        "base_tree, head_tree, selection_reason, completed_components) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (job_id) DO UPDATE SET "
         "repo_path = excluded.repo_path, head_sha = excluded.head_sha, label = excluded.label, "
         "command = excluded.command, state = excluded.state, exit_code = excluded.exit_code, "
         "started_at = excluded.started_at, ended_at = excluded.ended_at, "
         "seconds = excluded.seconds, log_path = excluded.log_path, "
         "result_json = excluded.result_json, land_on_green = excluded.land_on_green, "
-        "caller = excluded.caller", row)
+        "caller = excluded.caller, base_tree = excluded.base_tree, "
+        "head_tree = excluded.head_tree, selection_reason = excluded.selection_reason, "
+        "completed_components = excluded.completed_components, "
+        "target_repo_id = CASE WHEN gate_jobs.repo_path IS excluded.repo_path "
+        "THEN gate_jobs.target_repo_id END", row)
+
+
+_ASK = object()                         # no repository was handed in: `gate_target` is asked
+
+
+def _write_gate_row(conn, result: dict, row: tuple, path: str, target=_ASK) -> None:
+    """The one write of a result's `gate_jobs` row, whichever writer made or found its file. The
+    row's repository is `target`, or where none is given is read with git before the lock
+    (`gate_target`). A result whose `COVERAGE` is not kept is one `import_issues` line, in a run
+    of its own, and its row's other values are written."""
+    targets = {row[1]: gate_target(row[1]) if target is _ASK else target}
+    with _immediate(conn):
+        now = time.time()
+        _upsert_gate(conn, row)
+        _set_targets(conn, targets, now)
+        why = _coverage(result)[1]
+        if why:
+            run_id = _run_start(conn, "", now, kind="results")
+            _coverage_issue(conn, run_id, row[0], path, why)
+            _run_end(conn, run_id, now, {"gate_jobs": 1})
 
 
 def record_gate_result(conn, result: dict, path) -> None:
@@ -902,12 +1279,21 @@ def record_gate_result(conn, result: dict, path) -> None:
     writes it, then upsert its `gate_jobs` row; a database failure raises after the file
     stands (hq ADR 138: both forms). The row is converted first, so a result `_gate_row`
     refuses (no string `id`, an `exit` or `seconds` the store cannot hold) raises
-    `ValueError` and writes neither the file nor the row."""
+    `ValueError` and writes neither the file nor the row. The row is `_write_gate_row`'s."""
     path = os.fspath(path)
     row = _gate_row(result, path)
     _write_atomic(path, (json.dumps(result, indent=1) + "\n").encode("utf-8"), 0o600)
-    with _immediate(conn):
-        _upsert_gate(conn, row)
+    _write_gate_row(conn, result, row, path)
+
+
+def upsert_gate_result(conn, result: dict, path, *, target=_ASK) -> None:
+    """Upsert the `gate_jobs` row of `result`, whose file stands at `path` already: the file is
+    neither read nor written. A result `_gate_row` refuses raises `ValueError` before any
+    write. The row is `_write_gate_row`'s, as `record_gate_result`'s is. `target` is what
+    `gate_target` gave for the job's repository, from a caller that asked before: with it, None
+    where it was not known, no git runs here."""
+    path = os.fspath(path)
+    _write_gate_row(conn, result, _gate_row(result, path), path, target)
 
 
 def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
@@ -922,6 +1308,10 @@ def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
 def _issue(conn, run_id: int, kind: str, path: str, detail: str = "") -> None:
     conn.execute("INSERT INTO import_issues (run_id, kind, path, detail) VALUES (?, ?, ?, ?)",
                  (run_id, kind, path, detail or None))
+
+
+def _coverage_issue(conn, run_id: int, job_id: str, path: str, why: str) -> None:
+    _issue(conn, run_id, COVERAGE_ISSUE, path, "%s: %s" % (job_id[:80], why))
 
 
 def _run_end(conn, run_id: int, now: float, counts: dict) -> None:
@@ -944,18 +1334,20 @@ class _BadResult(Exception):
         self.err = err
 
 
-def _import_one(conn, p: str) -> None:
+def _import_one(conn, p: str) -> tuple:
     """Read (at most `MAX_RESULT_BYTES`), convert and upsert one result file under its own
     SAVEPOINT, so a file that fails at any byte/value step leaves the run's other rows
-    standing. Errors in `READ_ERRORS` (`RecursionError` from `_check_json_depth` and
-    `ValueError` from `_read_bounded` or `_when` among them) and the store's refusal of the
-    row's values raise `_BadResult`; a programming error or an error of the store itself
-    propagates."""
+    standing. It gives the job's id, and why its `COVERAGE` is not kept, else "": the caller
+    writes that issue line, since this writes `gate_jobs` alone. Errors in `READ_ERRORS`
+    (`RecursionError` from `_check_json_depth` and `ValueError` from `_read_bounded` or `_when`
+    among them) and the store's refusal of the row's values raise `_BadResult`; a programming
+    error or an error of the store itself propagates."""
     try:
         text = _read_bounded(p).decode("utf-8")
         _check_json_depth(text)
         data = json.loads(text)
-        row = _gate_row(data if isinstance(data, dict) else {}, p)
+        data = data if isinstance(data, dict) else {}
+        row = _gate_row(data, p)
     except READ_ERRORS as err:
         raise _BadResult(err) from None
     conn.execute("SAVEPOINT gate_result")
@@ -968,6 +1360,7 @@ def _import_one(conn, p: str) -> None:
             raise _BadResult(err) from None
         raise
     conn.execute("RELEASE gate_result")
+    return row[0], _coverage(data)[1]
 
 
 def import_results(conn, gate_root, *, now: float | None = None) -> int:
@@ -978,8 +1371,9 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
     run and rolls it back. An `exit` converts only as an integer of signed 64 bits, or as
     `null`/absent for state `lost`; a numeric `seconds` only where finite and within
     `SECONDS_SPAN`; any other `exit`, or such a `seconds`, is the file's issue line and
-    writes no row, and an earlier row of that job stands. A second run adds no row, and
-    writes its own issue line for each file it refuses."""
+    writes no row, and an earlier row of that job stands. A file whose `COVERAGE` is partial or
+    of a wrong form is one issue line too, and its row is written without it.
+    A second run adds no row, and writes its own issue line for each file it refuses."""
     gate_root = os.fspath(gate_root)
     now = time.time() if now is None else now
     n = 0
@@ -990,13 +1384,21 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
             if not os.path.isfile(p):
                 continue
             try:
-                _import_one(conn, p)
+                job_id, uncovered = _import_one(conn, p)
             except _BadResult as bad:
                 _issue(conn, run_id, "gate: unreadable result.json", p,
                        ("%s: %s" % (type(bad.err).__name__, bad.err))[:200])
                 continue
+            if uncovered:
+                _coverage_issue(conn, run_id, job_id, p, uncovered)
             n += 1
         _run_end(conn, run_id, now, {"gate_jobs": n})
+    # The jobs' repositories, with git and no lock, then one short write: a run cut between the
+    # two leaves them unknown, and the next run reads them.
+    targets = resolve_targets(_job_paths(conn), time.monotonic() + MIGRATE_BUDGET)
+    if any(targets.values()):
+        with _immediate(conn):
+            _set_targets(conn, targets, now)
     return n
 
 
@@ -1139,25 +1541,50 @@ def due_artifacts(conn, now: float) -> list:
 
 # ---- R6: the snapshot in git, and the records importer -----------------------------------------
 
-def _rows(conn, sql: str) -> list:
-    cur = conn.execute(sql)
-    names = [d[0] for d in cur.description]
-    return [dict(zip(names, r)) for r in cur.fetchall()]
+def product_rows(conn, product_id: str) -> tuple:
+    """One product's open work items, parked S3 findings and closed findings, each a list of
+    rows by id with no `product_id` (the snapshot names it once). A finding's item that is
+    another product's is null."""
+    if not isinstance(product_id, str) or not product_id:
+        raise ProductUnresolved("no product named: `agentik state backup` alone reads every "
+                                "product's records")
+
+    def rows(sql: str) -> list:
+        cur = conn.execute(sql, (product_id,))
+        names = [d[0] for d in cur.description]
+        out = [dict(zip(names, r)) for r in cur.fetchall()]
+        for row in out:
+            del row["product_id"]
+        return out
+
+    items = rows("SELECT * FROM work_items WHERE product_id = ? AND status = 'open' ORDER BY id")
+    findings = rows("SELECT * FROM findings WHERE product_id = ? AND status = 'parked' "
+                    "AND level = 'S3' ORDER BY id")
+    closed = rows("SELECT * FROM findings WHERE product_id = ? AND status IN ('promoted', "
+                  "'closed', 'expired') ORDER BY id")
+    own = {r[0] for r in conn.execute("SELECT id FROM work_items WHERE product_id = ?",
+                                      (product_id,))}
+    for row in findings + closed:
+        if row["work_item_id"] not in own:
+            row["work_item_id"] = None
+    return items, findings, closed
 
 
-def export_snapshot(conn, product_repo) -> str:
-    """Write the open work items and the parked S3 findings to
-    `<product_repo>/state/snapshot-open.json` (format `agentik.snapshot/1`) by an atomic
-    replace; its path. The `state` folder is made inside an existing product repo alone."""
+def export_snapshot(conn, product_repo, *, product_id: str | None = None) -> str:
+    """Write one product's open work items, parked S3 findings and closed findings to
+    `<product_repo>/state/snapshot-open.json` (format `agentik.snapshot/2`) by an atomic
+    replace; its path. The product is `product_id`, else the one whose records `product_repo`
+    holds (`product_of`). The `state` folder is made inside an existing product repo alone."""
     product_repo = os.fspath(product_repo)
     if not os.path.isdir(product_repo):
         raise FileNotFoundError(product_repo)
-    items = _rows(conn, "SELECT * FROM work_items WHERE status = 'open' ORDER BY id")
+    if product_id is None:
+        product_id = product_of(conn, repo_identity(product_repo))
+    items, findings, closed = product_rows(conn, product_id)
     for it in items:
         it["owed"] = json.loads(it["owed"]) if it.get("owed") else []
-    findings = _rows(conn, "SELECT * FROM findings WHERE status = 'parked' AND level = 'S3' "
-                           "ORDER BY id")
-    body = {"schema": SNAPSHOT_SCHEMA, "work_items": items, "findings": findings}
+    body = {"schema": SNAPSHOT_SCHEMA, "product_id": product_id, "work_items": items,
+            "findings": findings, "closed_findings": closed}
     path = os.path.join(product_repo, SNAPSHOT_FILE)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     data = json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
@@ -1165,8 +1592,423 @@ def export_snapshot(conn, product_repo) -> str:
     return path
 
 
+def backup(conn, dest) -> int:
+    """Write the whole store, every product's records, to the new file `dest` (0600) by
+    SQLite's own backup, checked before it takes its name; its bytes. `BackupRefused`, nothing
+    written, where `dest` stands, has no folder, or lies in a git repository: a dump of every
+    product is never one commit from being published."""
+    dest = os.path.abspath(os.fspath(dest))
+    if os.path.lexists(dest):
+        raise BackupRefused("backup_target_invalid", "%s stands already: a backup replaces "
+                                                     "nothing" % dest)
+    folder = os.path.realpath(os.path.dirname(dest))
+    if not os.path.isdir(folder):
+        raise BackupRefused("backup_target_invalid", "%s is no folder" % folder)
+    try:
+        kind = repo_identity(folder).kind
+    except (RepoUnreadable, InvalidEncoding) as err:
+        raise BackupRefused("backup_in_git", "whether %s is in a git repository cannot be told: "
+                                             "%s" % (folder, err.reason)) from None
+    if kind == "git":
+        raise BackupRefused("backup_in_git", "%s is in a git repository, and a backup holds "
+                                             "every product's records" % folder)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".state-backup-", suffix=".tmp")   # 0600
+    os.close(fd)
+    try:
+        copy = sqlite3.connect(tmp, isolation_level=None)
+        try:
+            conn.backup(copy)
+            copy.execute("PRAGMA journal_mode = DELETE")     # one file, with no `-wal` beside it
+            found = copy.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            copy.close()
+        if found != "ok":
+            raise BackupRefused("backup_damaged", "the copy does not pass SQLite's check: %s"
+                                % str(found).splitlines()[0])
+        size = os.stat(tmp).st_size
+        try:
+            os.link(tmp, dest)          # never over a file made meanwhile
+        except FileExistsError:
+            raise BackupRefused("backup_target_invalid", "%s stands already: a backup replaces "
+                                                         "nothing" % dest) from None
+        return size
+    finally:
+        for left in (tmp, tmp + "-journal", tmp + "-wal", tmp + "-shm"):
+            with contextlib.suppress(OSError):
+                os.unlink(left)
+
+
+# What `_read_snapshot` takes in each column of an exported row: (its kind, whether it may be
+# null). A kind is `int`, `text`, `key` (text with no NUL), `name` (a `key` that is not empty),
+# `bool`, `owed`, or the texts the table takes. A NUL in other text is restored as it stands,
+# since `import_hq` stores one it reads in a row file or the wish list.
+_LEVELS = ("S1", "S2", "S3", "S4")
+_CLOSED = ("landed", "pushed", "closed", "withdrawn", "dropped", "unknown")
+_SNAP_ITEM = {
+    "id": ("int", False), "records_repo": ("name", False), "key": ("key", False),
+    "title": ("text", True), "level": (_LEVELS, True), "level_raw": ("text", True),
+    "origin": ("text", True), "base": ("text", True), "branch": ("text", True),
+    "shape": ("text", True), "status": (("open",), False), "done_date": ("text", True),
+    "done_raw": ("text", True), "ruling": ("text", True), "owed": ("owed", False),
+    "has_row_file": ("int", False), "source_path": ("text", True),
+    "source_sha256": ("text", True), "imported_at": ("text", False), "closed_at": ("text", True)}
+_SNAP_FINDING = {
+    "id": ("int", False), "records_repo": ("name", False), "ext_id": ("key", False),
+    "level": (("S3",), False), "area": ("text", True), "section": ("text", True),
+    "finding": ("text", False), "evidence": ("text", True), "origin": ("text", True),
+    "status": (("parked",), False), "work_item_id": ("int", True), "source_path": ("text", True),
+    "source_line": ("int", True), "source_sha256": ("text", True), "parked_at": ("text", False),
+    "expires_at": ("text", True)}
+_SNAP_TOMBSTONE = {
+    "id": ("int", False), "records_repo": ("name", False), "key": ("key", False),
+    "status": (_CLOSED, False), "closed_at": ("text", True), "done_date": ("text", True)}
+# A version 2 tombstone of a retired `handoff-<n>` alone has one key more (`retired_mark`).
+_SNAP_RETIRED = dict(_SNAP_TOMBSTONE, where_ref=("text", False))
+_SNAP_OWED = {"done": ("bool", False), "text": ("text", False)}
+_SNAP_TOP = ("schema", "work_items", "findings", "closed_tombstones")
+# `agentik.snapshot/2` (W10, W13): schema 3's columns, a finding with no date, and
+# `closed_findings`, each finding's closure (the store's rows of a finding no longer parked).
+_FINDING_CLOSED = ("promoted", "closed", "expired")
+_SNAP_ITEM_2 = dict(_SNAP_ITEM, number=("int", True), position=("int", True),
+                    parent_number=("int", True), **{c.split()[0]: ("text", True) for c in
+                                                     _V3_ITEM if c.endswith("TEXT")})
+_SNAP_FINDING_2 = dict(_SNAP_FINDING, parked_at=("text", True))
+_SNAP_CLOSED_FINDING = dict(_SNAP_FINDING_2, level=(_LEVELS, True),
+                            status=(_FINDING_CLOSED, False))
+_SNAP_TOP_2 = _SNAP_TOP + ("closed_findings", "product_id")
+_SNAP_FORMS = {SNAPSHOT_SCHEMA_1: (_SNAP_TOP, _SNAP_ITEM, _SNAP_FINDING, _SNAP_TOMBSTONE),
+               SNAPSHOT_SCHEMA: (_SNAP_TOP_2, _SNAP_ITEM_2, _SNAP_FINDING_2, _SNAP_TOMBSTONE)}
+
+
+class _Repeated(dict):
+    """A JSON object that names the key `twice` more than once."""
+
+    twice = ""
+
+
+class _OddNumber:
+    """A JSON number no column takes: a fraction, `NaN`, or an integer past 64 bits."""
+
+
+def _json_object(pairs) -> dict:
+    out = dict(pairs)
+    if len(out) == len(pairs):
+        return out
+    out, seen = _Repeated(out), set()
+    for key, _ in pairs:
+        if key in seen:
+            out.twice = key
+            break
+        seen.add(key)
+    return out
+
+
+def _json_integer(digits: str):
+    """The integer where it can be one of 64 bits; `int` is never given thousands of digits,
+    whose reading takes the square of their count (and raises on some Pythons)."""
+    return int(digits) if len(digits) <= 20 else _OddNumber()
+
+
+def _snap_object(place: str, value, columns: dict) -> None:
+    """Refuse `value` unless it is an object of exactly `columns`, each of its kind."""
+    if not isinstance(value, dict):
+        raise SnapshotInvalid("%s: not an object" % place)
+    if isinstance(value, _Repeated):
+        raise SnapshotInvalid("%s.%s: a key given twice" % (place, value.twice)
+                              if value.twice in columns else
+                              "%s: an unknown key given twice" % place)
+    for column, (kind, nullable) in columns.items():
+        at = "%s.%s" % (place, column)
+        if column not in value:
+            raise SnapshotInvalid("%s: absent" % at)
+        _snap_value(at, value[column], kind, nullable)
+    if len(value) != len(columns):
+        raise SnapshotInvalid("%s: holds a key that is not one of its %d columns"
+                              % (place, len(columns)))
+
+
+def _snap_value(at: str, value, kind, nullable: bool) -> None:
+    if value is None:
+        if nullable:
+            return
+        raise SnapshotInvalid("%s: null, where a value is needed" % at)
+    if kind == "int":
+        if type(value) is not int:
+            raise SnapshotInvalid("%s: not an integer of 64 bits" % at)
+        if not EXIT_MIN <= value <= EXIT_MAX:
+            raise SnapshotInvalid("%s: an integer outside signed 64 bits" % at)
+    elif kind == "bool":
+        if type(value) is not bool:
+            raise SnapshotInvalid("%s: not true or false" % at)
+    elif kind == "owed":
+        if not isinstance(value, list):
+            raise SnapshotInvalid("%s: not a list" % at)
+        for i, box in enumerate(value):
+            _snap_object("%s[%d]" % (at, i), box, _SNAP_OWED)
+    elif not isinstance(value, str):
+        raise SnapshotInvalid("%s: not text" % at)
+    elif isinstance(kind, tuple):
+        if value not in kind:
+            raise SnapshotInvalid("%s: not %s" % (at, " or ".join(kind)))
+    else:
+        if kind != "text" and "\0" in value:
+            raise SnapshotInvalid("%s: text with a NUL" % at)
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise SnapshotInvalid("%s: text with a lone surrogate" % at) from None
+        if kind == "name" and not value:
+            raise SnapshotInvalid("%s: empty" % at)
+
+
+def _read_snapshot(data: bytes) -> dict:
+    """The snapshot a file's bytes hold, checked whole (row s2-state-import R2), or
+    `SnapshotInvalid` with one line naming the first place at fault and never its value: the
+    size, the encoding, the nesting, the three lists and their rows, each with exactly the
+    columns the export writes. Reads no store. `closed_tombstones` stays absent where the file
+    has none (`agentik milestone distill` once wrote none)."""
+    if len(data) > MAX_SNAPSHOT_BYTES:
+        raise SnapshotInvalid("the file: over %d bytes" % MAX_SNAPSHOT_BYTES)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise SnapshotInvalid("the file: not UTF-8 at byte %d" % err.start) from None
+    try:
+        _check_json_depth(text)
+        doc = json.loads(text, object_pairs_hook=_json_object, parse_int=_json_integer,
+                         parse_float=lambda _: _OddNumber(),
+                         parse_constant=lambda _: _OddNumber())
+    except RecursionError:
+        raise SnapshotInvalid("the file: JSON nested deeper than %d" % MAX_JSON_DEPTH) from None
+    except json.JSONDecodeError as err:
+        raise SnapshotInvalid("the file: not JSON at line %d column %d"
+                              % (err.lineno, err.colno)) from None
+    if not isinstance(doc, dict):
+        raise SnapshotInvalid("the file: its top is not an object")
+    if isinstance(doc, _Repeated):
+        raise SnapshotInvalid("%s: a key given twice" % doc.twice if doc.twice in _SNAP_TOP_2
+                              else "the file: an unknown key given twice at its top")
+    form = _SNAP_FORMS.get(doc.get("schema")) if isinstance(doc.get("schema"), str) else None
+    if form is None:
+        raise SnapshotInvalid("schema: not %s" % SNAPSHOT_SCHEMA)
+    top, item_cols, finding_cols, tomb_cols = form
+    if not set(doc) <= set(top):
+        raise SnapshotInvalid("the file: an unknown key at its top, not one of %s"
+                              % ", ".join(top))
+    if "product_id" in top:
+        if "product_id" not in doc:
+            raise SnapshotInvalid("product_id: absent")
+        _snap_value("product_id", doc["product_id"], "name", False)
+    item_ids, item_keys = {}, {}        # one space for the open items and the closed ones
+    found_ids, found_keys = {}, {}      # and one for the parked findings and the closed ones
+    for name, columns, key, ids, keys in (
+            ("work_items", item_cols, "key", item_ids, item_keys),
+            ("findings", finding_cols, "ext_id", found_ids, found_keys),
+            ("closed_tombstones", tomb_cols, "key", item_ids, item_keys),
+            ("closed_findings", _SNAP_CLOSED_FINDING, "ext_id", found_ids, found_keys)):
+        if name in ("closed_tombstones", "closed_findings") and name not in doc:
+            continue
+        if not isinstance(doc.get(name), list):
+            raise SnapshotInvalid("%s: not a list" % name)
+        for i, row in enumerate(doc[name]):
+            place = "%s[%d]" % (name, i)
+            if columns is _SNAP_TOMBSTONE and "product_id" in top and isinstance(
+                    row, dict) and "where_ref" in row:
+                _snap_object(place, row, _SNAP_RETIRED)
+                if not retired_mark(row["key"], row["status"], row["where_ref"]):
+                    raise SnapshotInvalid("%s.where_ref: not the row.md of another row's folder, "
+                                          "of a withdrawn handoff item" % place)
+            else:
+                _snap_object(place, row, columns)
+            first = keys.setdefault((row["records_repo"], row[key]), place)
+            if first != place:
+                raise SnapshotInvalid("%s: the same records name and key as %s" % (place, first))
+            first = ids.setdefault(row["id"], place)
+            if first != place:
+                raise SnapshotInvalid("%s.id: the same id as %s" % (place, first))
+    return doc
+
+
+# What tells where and when a row was read, not what it says: no difference (`_differs`).
+_SNAP_PLACE = ("id", "work_item_id", "source_path", "source_line", "source_sha256",
+               "imported_at", "parked_at")
+RESTORED = "restored from a snapshot by `agentik state import`"    # a held name's detail
+
+
+def _held_row(conn, table: str, key: str, row: dict) -> dict | None:
+    """The row of `table` with `row`'s records name and key, as the export writes it."""
+    cur = conn.execute("SELECT * FROM %s WHERE records_repo = ? AND %s = ?" % (table, key),
+                       (row["records_repo"], row[key]))
+    got = cur.fetchone()
+    if got is None:
+        return None
+    held = dict(zip([d[0] for d in cur.description], got))
+    if table == "work_items":
+        held["owed"] = json.loads(held["owed"]) if held["owed"] else []
+    return held
+
+
+def _differs(held: dict, row: dict) -> bool:
+    return any(held[c] != v for c, v in row.items() if c not in _SNAP_PLACE)
+
+
+def _add_rows(conn, table: str, rows: list) -> None:
+    """Insert `rows`, each under its own id where the table has it free when this begins, else
+    under a new one: the rows that keep theirs go first, so no new id takes one of them."""
+    free = [conn.execute("SELECT 1 FROM %s WHERE id = ?" % table, (r["id"],)).fetchone() is None
+            for r in rows]
+    for keeps in (True, False):
+        for row, is_free in zip(rows, free):
+            if is_free is keeps:
+                row = row if keeps else dict(row, id=None)
+                conn.execute("INSERT INTO %s (%s) VALUES (%s)" % (
+                    table, ", ".join(row), ", ".join("?" * len(row))), tuple(row.values()))
+
+
+def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | None = None,
+                    identity: Identity | None = None, claim: bool = False,
+                    in_window=None) -> dict:
+    """Restore `snapshot`, an object `_read_snapshot` returned, in one transaction that any
+    error rolls back: an open item or a parked finding the store lacks is added with the
+    snapshot's values, and one it holds, in any status, is left as it is. A tombstone closes
+    the open item it names; one whose item the store lacks adds it closed, so that a later
+    `import_hq` does not reopen it.
+
+    A row keeps the snapshot's id where the store has it free. A finding's `work_item_id` is
+    the store's id of the item the snapshot's id names there, or null where neither of its
+    lists has it. `records_repo`, the product repository's own name, is bound to `identity`
+    where the snapshot uses it (`_bind_name`: `RecordsNameTaken`); any other name with no
+    record gets one held `unknown`. An item or a tombstone whose `done_date` is no day of the
+    calendar is restored without one, `closed_at` as the file has it, and is one `import_issues`
+    line (W38); no other `import_runs` row is written.
+
+    A file that names its product (version 2) is that product's alone: `records_repo` is its
+    `product_id`, and each of its names is bound to `identity`. Where the store knows the
+    repository as another product it is `ProductMismatch`, nothing written.
+
+    The result: `counts`, `names_held` (the names this call gave a held record),
+    `names_written` (those with a row added or closed) and `differ`, the (`work_item` or
+    `finding`, records name, key) of each row left as it was that differs: one whose
+    content does: its ids, its source's place and digest, and the second it was stamped
+    (`imported_at`, `parked_at`) are left out.
+
+    `in_window`, where given, is `(closed_at, done_date) -> bool`: a tombstone that names an
+    item the store holds closed with no closure of its own in the window is compared with the
+    store's stamps in place of its own, so it differs by its status alone. That is read here,
+    inside the transaction, like every other read the import writes, counts or compares from."""
+    odd = []
+
+    def dated(rows: list) -> list:
+        bad = [r["done_date"] is not None and _done_day(r["done_date"])[0] != r["done_date"]
+               for r in rows]
+        odd.extend(r for r, b in zip(rows, bad) if b)
+        return [dict(r, done_date=None) if b else r for r, b in zip(rows, bad)]
+
+    work_items = dated(snapshot["work_items"])
+    tombstones = dated(snapshot.get("closed_tombstones", []))
+    lists = (work_items, snapshot["findings"], tombstones)
+    counts = dict.fromkeys((
+        "work_items_added", "work_items_added_closed", "work_items_closed", "work_items_left",
+        "work_items_differ", "findings_added", "findings_left", "findings_differ"), 0)
+    names_held, written, differ = [], set(), []
+
+    def left(table: str, kind: str, key: str, held: dict, row: dict) -> None:
+        counts[table + "_left"] += 1
+        if _differs(held, row):
+            counts[table + "_differ"] += 1
+            differ.append((kind, row["records_repo"], row[key]))
+
+    product = snapshot.get("product_id")
+    if product is not None and records_repo != product:
+        raise ProductMismatch("the snapshot is of the product %s, not of %s"
+                              % (product, records_repo))
+    names = {r["records_repo"] for rows in lists for r in rows}
+    with _immediate(conn):
+        if product is not None:
+            known = _known_product(conn, identity)
+            if known not in (None, product):
+                raise ProductMismatch("the snapshot is of the product %s, and the store knows "
+                                      "this repository as %s" % (product, known))
+            _bind_name(conn, product, identity, claim, now)     # first: it names the product
+            names.update(r["records_repo"] for r in snapshot.get("closed_findings", []))
+        for name in sorted(names):
+            if name == records_repo or product is not None:
+                _bind_name(conn, name, identity, claim, now)
+            elif conn.execute(
+                    "INSERT INTO records_names (name, held, held_detail, bound_at) "
+                    "SELECT ?, 'unknown', ?, ? WHERE NOT EXISTS "
+                    "(SELECT 1 FROM records_names WHERE name = ?)",
+                    (name, RESTORED, iso(now), name)).rowcount:
+                names_held.append(name)
+        new = []
+        for row in work_items:
+            held = _held_row(conn, "work_items", "key", row)
+            if held is None:
+                new.append(dict(row, owed=json.dumps(row["owed"])))
+                counts["work_items_added"] += 1
+            else:
+                left("work_items", "work_item", "key", held, row)
+        for row in tombstones:
+            held = _held_row(conn, "work_items", "key", row)
+            if held is None:
+                new.append(dict(row, imported_at=iso(now)))
+                counts["work_items_added_closed"] += 1
+            elif held["status"] == "open":
+                conn.execute("UPDATE work_items SET status = ?, closed_at = ?, done_date = ?, "
+                             "where_ref = coalesce(?, where_ref) WHERE id = ?",
+                             (row["status"], row["closed_at"], row["done_date"],
+                              row.get("where_ref"), held["id"]))
+                written.add(row["records_repo"])
+                counts["work_items_closed"] += 1
+            else:
+                if in_window is not None and not in_window(held["closed_at"],
+                                                           held["done_date"]):
+                    row = dict(row, closed_at=held["closed_at"], done_date=held["done_date"])
+                left("work_items", "work_item", "key", held, row)
+        _add_rows(conn, "work_items", new)
+        written.update(r["records_repo"] for r in new)
+        items = {r["id"]: r for r in work_items + tombstones}
+        new = []
+        for row in snapshot["findings"]:
+            held = _held_row(conn, "findings", "ext_id", row)
+            if held is None:
+                item = items.get(row["work_item_id"])
+                new.append(dict(row, work_item_id=None if item is None else
+                                _held_row(conn, "work_items", "key", item)["id"]))
+            else:
+                left("findings", "finding", "ext_id", held, row)
+        closed_findings = snapshot.get("closed_findings")
+        if closed_findings is not None:
+            counts.update(findings_added_closed=0, findings_closed=0)
+        for row in closed_findings or []:
+            held = _held_row(conn, "findings", "ext_id", row)
+            if held is None:
+                item = items.get(row["work_item_id"])
+                new.append(dict(row, work_item_id=None if item is None else
+                                _held_row(conn, "work_items", "key", item)["id"]))
+                counts["findings_added_closed"] += 1
+            elif held["status"] in ("parked", "open"):
+                conn.execute("UPDATE findings SET status = ? WHERE id = ?",
+                             (row["status"], held["id"]))
+                written.add(row["records_repo"])
+                counts["findings_closed"] += 1
+            else:
+                left("findings", "finding", "ext_id", held, row)
+        _add_rows(conn, "findings", new)
+        counts["findings_added"] = len(new) - counts.get("findings_added_closed", 0)
+        written.update(r["records_repo"] for r in new)
+        if odd:
+            run_id = _run_start(conn, "", now, kind="results")
+            for r in odd:
+                _issue(conn, run_id, "snapshot: a done date that is no day of the calendar",
+                       "%s/%s" % (r["records_repo"], r["key"]), r["done_date"][:40])
+            _run_end(conn, run_id, now, {"issues": len(odd)})
+    return {"counts": counts, "names_held": names_held, "names_written": sorted(written),
+            "differ": differ}
+
+
 ROW_TITLE = re.compile(r"^# Row (\S+?):?\s+(.*)$")
-DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+DATE = re.compile(r"\b([0-9]{4}-[0-9]{2}-[0-9]{2})\b")
 NICE_HEADER = ["id", "level", "area", "finding", "evidence", "from"]
 
 
@@ -1219,20 +2061,40 @@ def _item_table(lines: list) -> dict | None:
     return out
 
 
+def _is_day(text: str) -> bool:
+    """Whether a text of a date's shape is a day of the calendar (W24)."""
+    try:
+        time.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def _done_day(text: str) -> tuple:
+    """(the day, the date that is none) of a closure's text, by its first date: a later one is
+    never taken in its place (W38)."""
+    d = DATE.search(text)
+    if d is None:
+        return None, None
+    return (d.group(1), None) if _is_day(d.group(1)) else (None, d.group(1))
+
+
 def _status(done: str) -> tuple:
-    """(status, done date) from the `done` cell alone: empty is open."""
+    """(status, done date, the date there that is no day) from the `done` cell alone: empty is
+    open."""
     plain = done.replace("`", "").strip()
     if not plain:
-        return "open", None
-    d = DATE.search(plain)
+        return "open", None, None
     low = plain.lower()
     kind = "withdrawn" if low.startswith("withdrawn") else (
         "dropped" if low.startswith("dropped") else "closed")
-    return kind, d.group(1) if d else None
+    return (kind,) + _done_day(plain)
 
 
 def _parse_row(text: str, key: str) -> tuple:
-    """(record, None) or (None, why)."""
+    """(record, None) or (None, why). `done_raw` is the text of a `done` cell that closes the
+    row: one that reads as open, of backticks alone too, gives none (`_put_item`).
+    `no_day` is the cell's date where it is no day of the calendar: no column's."""
     lines = text.splitlines()
     first = next((ln for ln in lines if ln.strip()), "")
     m = ROW_TITLE.match(first)
@@ -1246,7 +2108,7 @@ def _parse_row(text: str, key: str) -> tuple:
     if "done" not in cells:
         return None, "row: no done cell"
     level_raw = cells.get("level", "").replace("`", "").strip()
-    status, done_date = _status(cells["done"])
+    status, done_date, no_day = _status(cells["done"])
     owed, sec = [], None
     for ln in lines:
         if ln.startswith("## "):
@@ -1260,48 +2122,377 @@ def _parse_row(text: str, key: str) -> tuple:
             "level_raw": level_raw or None, "origin": cells.get("from"),
             "base": cells.get("base"), "branch": cells.get("branch"),
             "shape": cells.get("shape"), "ruling": cells.get("ruling"), "status": status,
-            "done_date": done_date, "done_raw": cells["done"] or None,
-            "owed": json.dumps(owed)}, None
+            "done_date": done_date, "no_day": no_day,
+            "done_raw": None if status == "open" else cells["done"],
+            "owed": json.dumps(owed), "target_repo": cells.get("repo"),
+            "depends_on": next((cells[c] for c in ("depends on", "depends_on", "depends")
+                                if c in cells), None),
+            "statements": cells.get("statements"), "landed_sha": None,
+            "close_reason": None}, None
 
 
-def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float) -> bool:
-    """Insert or refresh one work item; whether a row was added. An unchanged file is left.
+def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float,
+              has_row_file: int = 1) -> bool:
+    """Insert or refresh one work item; whether a row was added. An unchanged file is left,
+    unless a `handoff-done.md` line closes it now or gives it another sha or reason (W14).
     A closure the store made (status not open, no `done` cell stored) is kept while the
     file's `done` cell stays empty; a row its own file closed reopens when the cell empties."""
-    old = conn.execute("SELECT id, source_sha256, status, done_raw, closed_at, done_date "
-                       "FROM work_items WHERE records_repo = ? AND key = ?",
-                       (repo, rec["key"])).fetchone()
-    if old and old[1] == digest:
+    old = conn.execute("SELECT id, source_sha256, status, done_raw, closed_at, done_date, "
+                       "landed_sha, close_reason, handoff_level FROM work_items "
+                       "WHERE records_repo = ? AND key = ?", (repo, rec["key"])).fetchone()
+    line_news = old is not None and (
+        (old[2] == "open" and rec["status"] != "open")
+        or (rec["landed_sha"] is not None and old[6] != rec["landed_sha"])
+        or (rec["close_reason"] is not None and old[7] != rec["close_reason"]))
+    if old and old[1] == digest and not line_news:
         return False
     status, done_date = rec["status"], rec["done_date"]
     closed = None if status == "open" else (done_date or iso(now))
     if old and old[2] != "open" and old[3] is None and rec["done_raw"] is None:
         status, closed, done_date = old[2], old[4], old[5]
-    vals = (rec["title"], rec["level"], rec["level_raw"], rec["origin"], rec["base"],
+    sha = rec["landed_sha"] or (old[6] if old else None)
+    reason = rec["close_reason"] or (old[7] if old else None)
+    level = old[8] if old and old[8] in _LEVELS else rec["level"]   # the build order's (W25)
+    vals = (rec["title"], level, rec["level_raw"], rec["origin"], rec["base"],
             rec["branch"], rec["shape"], status, done_date, rec["done_raw"],
-            rec["ruling"], rec["owed"], rel, digest, iso(now), closed)
+            rec["ruling"], rec["owed"], rel, digest, iso(now), closed, rec["target_repo"],
+            rec["depends_on"], rec["statements"], sha, reason, has_row_file)
+    names = ("title", "level", "level_raw", "origin", "base", "branch", "shape", "status",
+             "done_date", "done_raw", "ruling", "owed", "source_path", "source_sha256",
+             "imported_at", "closed_at", "target_repo", "depends_on", "statements",
+             "landed_sha", "close_reason", "has_row_file")
     if old:
-        conn.execute("UPDATE work_items SET title = ?, level = ?, level_raw = ?, origin = ?, "
-                     "base = ?, branch = ?, shape = ?, status = ?, done_date = ?, done_raw = ?, "
-                     "ruling = ?, owed = ?, source_path = ?, source_sha256 = ?, "
-                     "imported_at = ?, closed_at = ? WHERE id = ?", vals + (old[0],))
+        conn.execute("UPDATE work_items SET %s WHERE id = ?"
+                     % ", ".join(n + " = ?" for n in names), vals + (old[0],))
         return False
-    conn.execute("INSERT INTO work_items (title, level, level_raw, origin, base, branch, shape, "
-                 "status, done_date, done_raw, ruling, owed, source_path, source_sha256, "
-                 "imported_at, closed_at, records_repo, key) "
-                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    conn.execute("INSERT INTO work_items (%s, records_repo, key) VALUES (%s)"
+                 % (", ".join(names), ", ".join("?" * (len(names) + 2))),
                  vals + (repo, rec["key"]))
     return True
 
 
-def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
+# ---- The build order (row s2-work-cutover, section 1 and W7 to W14) ---------------------------
+
+HANDOFF_FILE = "HANDOFF.md"
+DONE_FILE = "history/handoff-done.md"
+HANDOFF_HEADER = ["#", "item", "level", "repo", "where", "state"]
+BUILD_MARKER = "<!-- " + "decision" + "s: build order -->"
+ORDER_HEADING = re.compile(r"(?i)^(build order|open work|next work|next\b)")
+EXACT_WHERE = re.compile(r"^(`?)history/rows/([^/`\s]+)/row\.md\1$")
+# W26: what is `history/rows/<key>` or its `row.md` once its marks are set aside (`_near_where`).
+NEAR_WHERE = re.compile(r"history/rows/[^/\s]+", re.I)
+NEAR_WHERE_FILE = re.compile(r"history/rows/[^/,;]+/row\.md", re.I)
+CELL_LINK = re.compile(r"\[([^\]]*)\](?:\s*\(([^)]*)\)|\[[^\]]*\])")
+DONE_LINE = re.compile(r"^(?:- )?(?:[0-9]+[a-z]?\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)[:,]\s+(.*)$")
+DONE_WORD = re.compile(r"(?:^|,\s+)(done|dropped|withdrawn)\b\s*")
+DONE_SHA = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})\s+([0-9a-f]{7,40})\b")
+# W8, W27: a number of a `from` cell, whole with its one letter: no day, no part of a decimal.
+_A_DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}\b"
+_REF_NUMBER = r"(?!" + _A_DAY + r")[0-9]+[a-z]?\b(?!\.[0-9])"
+PARENT_REF = re.compile(r"\b(?:HANDOFF(?:\s+row)?|rows?)\s+(" + _REF_NUMBER
+                        + r"(?:(?:\s*,\s*and\s*|\s*,\s*|\s*and\s*)" + _REF_NUMBER
+                        + r")*)", re.I)
+REF_RANGE = re.compile(r"\s*(?:\bto\b|\bthrough\b|[-/\u2013\u2014])\s*(?!" + _A_DAY + r")[0-9]",
+                       re.I)
+ROW_NUMBER = re.compile(r"[1-9][0-9]{0,17}")        # one that the store's 64 bits hold
+HandoffRow = namedtuple("HandoffRow", "line number cells folder")
+
+
+def done_lines(text: str) -> dict:
+    """W14: each key a `handoff-done.md` line opens (alone or after a number) to its closure,
+    `(status, done date, sha, reason)`; a later line of one key wins. `done <date> <sha>`
+    closes with that sha, whatever word comes later (W28); else the last word the `done` cell is
+    read by does (`dropped`, `withdrawn`, else closed), the text after it the reason."""
+    return _done_table(text)[0]
+
+
+def _done_table(text: str) -> tuple:
+    """(`done_lines`' closures, each line whose closure's date is no day of the calendar as
+    `(line, key, that date)`, W38). Such a line closes with no date."""
+    out, odd = {}, []
+    for i, ln in enumerate(text.splitlines(), 1):
+        m = DONE_LINE.match(ln.strip())
+        if not m:
+            continue
+        rest = m.group(2).strip()
+        words = list(DONE_WORD.finditer(rest))
+        if not words:
+            out[m.group(1)] = ("closed", None, None, rest or None)
+            continue
+        word, after = words[-1].group(1), rest[words[-1].end():].strip()
+        shas = [DONE_SHA.match(rest[w.end():]) for w in words if w.group(1) == "done"]
+        sha = next((m for m in reversed(shas) if m), None)
+        day, no_day = _done_day(sha.group(1) if sha else after)
+        if no_day:
+            odd.append((i, m.group(1), no_day))
+        if sha:
+            out[m.group(1)] = ("closed", day, sha.group(2), None)
+        else:
+            out[m.group(1)] = ("closed" if word == "done" else word, day, None, after or None)
+    return out, odd
+
+
+def read_handoff(text: str) -> list:
+    """The build order's rows, in file order, from the table under the first `##` after the
+    marker comment (else the first `##` whose title opens as a build order does): each a
+    `HandoffRow` with its line, number, five cells whole (`item` to `state`) and the folder
+    an exact `where` cell names, else None."""
+    return _order_table(text)[0]
+
+
+def _order_table(text: str) -> tuple:
+    """(`read_handoff`'s rows, each line of a table there that gives none as `(line, kind,
+    detail)`, W26). A table ends at a blank line, and the first alone is the build order's: under
+    a header that differs, and in a second table, no row is taken."""
+    lines = text.split("\n")
+    marker = next((i for i, ln in enumerate(lines) if ln.strip() == BUILD_MARKER), None)
+    start = None
+    for i, ln in enumerate(lines):
+        if ln.startswith("## ") and ((marker is not None and i > marker) or (
+                marker is None and ORDER_HEADING.match(ln[3:].strip()))):
+            start = i
+            break
+    if start is None:
+        return [], []
+    rows, left, header, tables, at = [], [], False, 0, None      # `at`: the line in its table
+    for i in range(start + 1, len(lines)):
+        ln = lines[i]
+        if ln.startswith("#"):
+            break
+        piped = ln.lstrip().startswith("|")
+        if not ln.strip() or (at is None and not piped):
+            at = None
+            continue
+        at = 0 if at is None else at + 1
+        cells = split_cells(ln)
+        if at == 0:
+            tables += 1
+            header = tables == 1 and [c.lower() for c in cells] == HANDOFF_HEADER
+            why = None if header else (
+                "handoff: a second table under the build order" if tables > 1 else
+                "handoff: the table's header differs from the six columns")
+        elif at == 1 and all(re.fullmatch(r":?-+:?", c) for c in cells):
+            why = None
+        elif not header:
+            why = "handoff: a line of a table that is not the build order's"
+        elif not piped:
+            why = "handoff: a line in the table with no pipe first"
+        elif len(cells) != 6:
+            why = "handoff: a row without six cells"
+        elif not ROW_NUMBER.fullmatch(cells[0]):
+            why = "handoff: the number is not digits alone, or opens with a zero"
+        else:
+            m = EXACT_WHERE.match(cells[4])
+            rows.append(HandoffRow(i + 1, int(cells[0]), tuple(cells[1:]),
+                                   m.group(2) if m else None))
+            continue
+        if why:
+            left.append((i + 1, why, "%d cells, the first %.40s" % (len(cells), cells[0])))
+    return rows, left
+
+
+def _near_text(text: str) -> bool:
+    """W26 for one text: a whole cell, or a link's text or target."""
+    text = re.sub(r"\s+[\"'].*$", "", text)                    # a link's title
+    text = re.sub(r"\s*/\s*", "/", re.sub(r"[<>()\[\]]", "", text).strip())
+    text = re.sub(r"/(?:\.?/)+", "/", re.sub(r"^(?:\./+)+", "", text)).rstrip("/. ")
+    return bool(NEAR_WHERE.fullmatch(text)
+                or NEAR_WHERE_FILE.fullmatch(re.sub(r"\s+", "", text)))
+
+
+def _near_where(cell: str) -> bool:
+    """W26: whether a `where` cell is a row's folder or its `row.md` once blanks, backticks, link
+    marks, `./`, a closing slash or dot and letter case are set aside. A cell of links alone, those
+    marks around them, is near where each link's text or target is; with words, or with a link
+    to another file, it is a reference."""
+    cell = re.sub("[\u200b\ufeff]", "", cell.replace("`", "")).strip()
+    if _near_text(cell):
+        return True
+    links, rest = CELL_LINK.findall(cell), CELL_LINK.sub(" ", cell).strip()
+    return bool(links) and all(_near_text(a) or _near_text(b) for a, b in links) and (
+        not re.sub(r"[\s./<>()\[\]]", "", rest) or _near_text(rest))
+
+
+def _check_handoff(rows: list, folders: dict) -> None:
+    """W9, W26 and section 1's refusals, before anything is written: two rows with one number; a
+    `where` near the exact form; an exact one to a folder that is absent, not open, or claimed by
+    two rows."""
+    numbers, claims = {}, {}
+    for r in rows:
+        first = numbers.setdefault(r.number, r.line)
+        if first != r.line:
+            raise HandoffRefused("%s:%d: two open rows with number %d (the first at line %d); "
+                                 "nothing written" % (HANDOFF_FILE, r.line, r.number, first))
+        if r.folder is None:
+            if _near_where(r.cells[3]):
+                raise HandoffRefused("%s:%d: the where cell %.80r is near history/rows/<key>/"
+                                     "row.md and is not that text; write it exactly to join the "
+                                     "row's folder; nothing written"
+                                     % (HANDOFF_FILE, r.line, r.cells[3]))
+            continue
+        where = "%s:%d: the where cell names history/rows/%s/row.md, which " % (
+            HANDOFF_FILE, r.line, r.folder)
+        if r.folder not in folders:
+            raise HandoffRefused(where + "is absent (no readable row file); nothing written")
+        if folders[r.folder][0]["status"] != "open":
+            raise HandoffRefused(where + "is not open (%s); nothing written"
+                                 % folders[r.folder][0]["status"])
+        first = claims.setdefault(r.folder, r.line)
+        if first != r.line:
+            raise HandoffRefused(where + "two rows claim (the first at line %d); nothing "
+                                         "written" % first)
+
+
+def _set_cells(conn, repo: str, key: str, want: dict) -> None:
+    """Write `want`'s columns of one item where they differ, so a second import changes no row."""
+    cur = conn.execute("SELECT %s FROM work_items WHERE records_repo = ? AND key = ?"
+                       % ", ".join(want), (repo, key))
+    got = cur.fetchone()
+    if got is None:
+        return
+    changed = {c: v for (c, v), g in zip(want.items(), got) if g != v}
+    if changed:
+        conn.execute("UPDATE work_items SET %s WHERE records_repo = ? AND key = ?"
+                     % ", ".join(c + " = ?" for c in changed),
+                     tuple(changed.values()) + (repo, key))
+
+
+def _closed_by(rec: dict, line) -> dict:
+    """`rec` with a `handoff-done.md` line's closure: the line wins over an empty `done` cell,
+    and its sha is kept either way."""
+    if line is None:
+        return rec
+    status, date, sha, reason = line
+    rec = dict(rec, landed_sha=sha)
+    if rec["status"] == "open":
+        rec.update(status=status, done_date=date, close_reason=reason)
+    return rec
+
+
+def _parent_numbers(origin: str) -> tuple:
+    """(the numbers a `from` cell names, W8; the text of a range among them, else None, W27)."""
+    nums, ranged = set(), None
+    for m in PARENT_REF.finditer(origin):
+        nums.update(int(x) for x in re.findall(r"[0-9]+", m.group(1)))
+        if ranged is None and REF_RANGE.match(origin, m.end()):
+            ranged = origin[m.start():m.end() + 12]
+    return nums, ranged
+
+
+def _close_stored(conn, repo: str, closes: dict, read: set, now: float) -> None:
+    """W25: a done line closes the stored item of its key too where this run `read` none, a
+    `handoff-<n>` that left the file among them; a closed one takes the line's sha and reason."""
+    for key, status in conn.execute("SELECT key, status FROM work_items WHERE records_repo = ?",
+                                    (repo,)).fetchall():
+        if key in read or key not in closes:
+            continue
+        closed, date, sha, reason = closes[key]
+        want = {c: v for c, v in (("landed_sha", sha), ("close_reason", reason)) if v is not None}
+        if status == "open":
+            want.update(status=closed, done_date=date, closed_at=date or iso(now))
+        if want:
+            _set_cells(conn, repo, key, want)
+
+
+def retired_mark(key: str, status: str, where_ref) -> dict:
+    """`{"where_ref": <it>}` for a `handoff-<n>` the import itself withdrew as its number went to
+    a folder (W25), else `{}`. The mark is that folder's `row.md` in `where_ref`, which no done
+    line writes and no loose row has: an exact `where` cell joins the row to its folder. It opens
+    again once the file gives the number back to a loose row; a tombstone carries it (W45)."""
+    folder = EXACT_WHERE.fullmatch(where_ref or "")
+    retired = (status == "withdrawn" and folder is not None and folder.group(2) != key
+               and re.fullmatch(r"handoff-[0-9]+", key) is not None)
+    return {"where_ref": where_ref} if retired else {}
+
+
+def _settle_numbers(conn, run_id: int, repo: str, rows: list, now: float) -> None:
+    """W25: an open item that left the file keeps its number until another row takes it. A
+    `handoff-<n>` whose number is a folder's now is withdrawn, that folder's `row.md` its
+    `where_ref` (`retired_mark`); any other loses the number."""
+    by_number = {r.number: r for r in rows}
+    for key, number in conn.execute(
+            "SELECT key, number FROM work_items WHERE records_repo = ? AND status = 'open' AND "
+            "position IS NULL AND number IS NOT NULL ORDER BY key", (repo,)).fetchall():
+        r = by_number.get(number)
+        if r is None:
+            continue
+        if r.folder and key == "handoff-%d" % number:
+            _set_cells(conn, repo, key, {"status": "withdrawn", "closed_at": iso(now),
+                                         "close_reason": "now " + r.folder,
+                                         "where_ref": "history/rows/%s/row.md" % r.folder})
+        else:
+            _set_cells(conn, repo, key, {"number": None})
+            _issue(conn, run_id, "handoff: an item that left the file, its number another row's",
+                   "%s:%d" % (HANDOFF_FILE, r.line), "%s: %d is %s's" % (
+                       key, number, r.folder or "handoff-%d" % number))
+
+
+def _import_order(conn, run_id: int, repo: str, root: str, folders: dict, closes: dict,
+                  rows: list, now: float) -> None:
+    """The join (section 1, W7), the positions and the parents (W8), after `_check_handoff`. What
+    the store holds counts beside the file (W25): with no row read, no number, position or parent
+    changes, and the numbers a parent can have are those of the store's open items."""
+    keys = []
+    for pos, r in enumerate(rows, 1):
+        item, level, target, where, state = r.cells
+        lv = level if re.fullmatch(r"S[1-4]", level) else None
+        at = "%s:%d" % (HANDOFF_FILE, r.line)
+        if r.folder is None:
+            key = "handoff-%d" % r.number
+            rec = _closed_by({
+                "key": key, "title": item, "level": lv, "level_raw": level or None,
+                "origin": None, "base": None, "branch": None, "shape": None, "ruling": None,
+                "status": "open", "done_date": None, "done_raw": None, "owed": "[]",
+                "target_repo": target, "depends_on": None, "statements": None,
+                "landed_sha": None, "close_reason": None}, closes.get(key))
+            line = "|".join((str(r.number),) + r.cells).encode("utf-8")
+            held = conn.execute("SELECT status, where_ref FROM work_items WHERE records_repo = ? "
+                                "AND key = ?", (repo, key)).fetchone()
+            if held and retired_mark(key, *held):
+                _set_cells(conn, repo, key, {"status": "open", "closed_at": None,
+                                             "close_reason": None})
+            _put_item(conn, repo, rec, HANDOFF_FILE, _sha256(line), now, has_row_file=0)
+        else:
+            key, folder = r.folder, folders[r.folder][0]
+            if folder["level_raw"] != level:
+                _issue(conn, run_id, "handoff: the folder's level differs from the row's", at,
+                       "%s: the folder's %s, the row's %s" % (key, folder["level_raw"], level))
+            lv = lv or folder["level"]
+        keys.append(key)
+        _set_cells(conn, repo, key, {
+            "number": r.number, "position": pos, "level": lv, "handoff_item": item,
+            "handoff_level": level, "handoff_repo": target, "where_ref": where,
+            "state_note": state, "parent_number": None})
+    _close_stored(conn, repo, closes, set(folders) | set(keys), now)
+    if not rows:
+        return
+    conn.execute("UPDATE work_items SET position = NULL WHERE records_repo = ? AND "
+                 "position IS NOT NULL AND key NOT IN (%s)" % ", ".join("?" * len(keys)),
+                 (repo,) + tuple(keys))
+    _settle_numbers(conn, run_id, repo, rows, now)
+    open_items = dict(conn.execute("SELECT key, number FROM work_items WHERE records_repo = ? "
+                                   "AND status = 'open'", (repo,)))
+    for key in sorted(set(folders) - set(keys)):
+        rec, rel, _digest = folders[key]
+        nums, ranged = _parent_numbers(rec["origin"] or "")
+        live = sorted(nums & {n for k, n in open_items.items() if k != key})
+        if (ranged or len(live) > 1) and key in open_items:
+            _issue(conn, run_id, "handoff: the from cell names a range of numbers" if ranged else
+                   "handoff: the from cell names two or more open numbers", rel,
+                   "%s: %s" % (key, ranged or ", ".join(map(str, live))))
+        _set_cells(conn, repo, key, {
+            "parent_number": live[0] if len(live) == 1 and not ranged else None})
+
+
+def _import_nice(conn, run_id: int, repo: str, root: str, now: float, seen: set) -> int:
+    """Park each wish-list row, its id put in `seen`; how many the store lacked."""
     rel = "NICE_TO_HAVE.md"
     path = os.path.join(root, rel)
     if not os.path.isfile(path):
         return 0
     data = _read(path)
     digest = _sha256(data)
-    added, seen, section, header = 0, set(), None, None
+    added, section, header = 0, None, None
     for i, ln in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
         if ln.startswith("## "):
             section, header = ln[3:].strip(), None
@@ -1335,19 +2526,25 @@ def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
         seen.add(fid)
         new = conn.execute("SELECT 1 FROM findings WHERE records_repo = ? AND ext_id = ?",
                            (repo, fid)).fetchone() is None
+        days = DATE.findall(origin)
+        odd = [d for d in days if not _is_day(d)]
+        if odd:
+            _issue(conn, run_id, "nice: a date that is no day of the calendar", where,
+                   "%s: %s" % (fid, ", ".join(odd)))
+        dated = next((d for d in days if d not in odd), None)
         _park(conn, repo, fid, level, finding, now, area, section, evidence, origin, rel, i,
-              digest)
+              digest, dated=True, parked=dated + "T00:00:00Z" if dated else None)
         added += new
     return added
 
 
 def import_hq(conn, root, now: float, *, records_repo: str | None = None,
-              identity: Identity | None = None, claim: bool = False) -> dict:
+              identity: Identity | None = None, claim: bool = False, check=None) -> dict:
     """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
     parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
     or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
-    a second run over unchanged files adds nothing. `records_repo` defaults to the root's
-    folder name; one given is kept under that key in the run's stored counts, written in the
+    a second run over unchanged files adds nothing. `records_repo` defaults to
+    `default_name`; one given is kept under that key in the run's stored counts, written in the
     transaction that writes the run.
 
     `identity` is the root's repository, `repo_identity(root)` read before the lock where none
@@ -1355,7 +2552,11 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
     bound to it (`_bind_name`): a name with no record is bound, a name bound to another
     repository raises `RecordsNameTaken`, and so does a held one unless `claim` (an import
     made with `--records-repo`), which binds it. Each refusal rolls back, nothing written. An
-    empty name (a root with no folder name, `/`) raises `RecordsNameEmpty` before anything."""
+    empty name (a root with no folder name, `/`) raises `RecordsNameEmpty` before anything.
+
+    `check(conn, run id, name, row keys, order numbers, finding ids)`, where given, is called
+    last in the transaction with the ids this run read (`source_ids.Check`): what it raises
+    rolls the run back."""
     root = os.path.realpath(os.fspath(root))
     repo = records_repo or os.path.basename(root)
     if not repo:
@@ -1363,10 +2564,26 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
                                "--records-repo" % root)
     if identity is None:
         identity = repo_identity(root)
+    repo = records_repo or default_name(conn, root, identity)
     counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
     with _immediate(conn):
         repo_id = _bind_name(conn, repo, identity, claim, now)
         run_id = _run_start(conn, root, now, records_repo=repo, repo_id=repo_id)
+        closes, odd = {}, []
+        done_path = os.path.join(root, DONE_FILE)
+        if os.path.isfile(done_path):
+            closes, odd = _done_table(_read(done_path).decode("utf-8", "replace"))
+        for line, key, no_day in odd:
+            _issue(conn, run_id, "handoff-done: a done date that is no day of the calendar",
+                   "%s:%d" % (DONE_FILE, line), "%s: %s" % (key, no_day))
+        order, left = [], []
+        handoff_path = os.path.join(root, HANDOFF_FILE)
+        if os.path.isfile(handoff_path):
+            text = _read(handoff_path).decode("utf-8", "replace")
+            order, left = read_handoff(text), _order_table(text)[1]
+        for line, why, detail in left:
+            _issue(conn, run_id, why, "%s:%d" % (HANDOFF_FILE, line), detail)
+        folders = {}
         rows = os.path.join(root, "history", "rows")
         for key in sorted(os.listdir(rows)) if os.path.isdir(rows) else []:
             if not os.path.isdir(os.path.join(rows, key)):
@@ -1385,10 +2602,20 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
             if rec is None:
                 _issue(conn, run_id, why, rel)
                 continue
-            counts["work_items_added"] += _put_item(conn, repo, rec, rel, _sha256(data), now)
-        counts["findings_added"] = _import_nice(conn, run_id, repo, root, now)
+            if rec["no_day"]:
+                _issue(conn, run_id, "row: a done date that is no day of the calendar", rel,
+                       "%s: %s" % (key, rec["no_day"]))
+            folders[key] = (_closed_by(rec, closes.get(key)), rel, _sha256(data))
+        _check_handoff(order, folders)
+        for key, (rec, rel, digest) in folders.items():
+            counts["work_items_added"] += _put_item(conn, repo, rec, rel, digest, now)
+        _import_order(conn, run_id, repo, root, folders, closes, order, now)
+        nice = set()
+        counts["findings_added"] = _import_nice(conn, run_id, repo, root, now, nice)
         counts["issues"] = conn.execute("SELECT count(*) FROM import_issues WHERE run_id = ?",
                                         (run_id,)).fetchone()[0]
         _run_end(conn, run_id, now,
                  dict(counts, records_repo=records_repo) if records_repo else counts)
+        if check is not None:
+            check(conn, run_id, repo, list(folders), [r.number for r in order], nice)
     return counts

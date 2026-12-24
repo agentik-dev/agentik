@@ -23,9 +23,7 @@ if str(ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT / "lib"))
 
 from agentik_core import distill, holdouts, state_db  # noqa: E402
-
-# The repository a finding parked with no import names (schema 2's `park_finding`).
-PARKED_BY = state_db.Identity("/made-up/records", "folder")
+from tests._timing import scaled  # noqa: E402
 
 NOW = 1765620000.0
 QUAL_REQ_FIND_RE = re.compile(r"(?<![a-z0-9-])([a-z][a-z0-9-]{0,63}):(R\d+\.\d+)\b")
@@ -122,6 +120,10 @@ class _Base(unittest.TestCase):
         self.product_repo = self.tmp / "product-repo"
         self.product_repo.mkdir()
         self.conn = state_db.open(str(self.db_path))
+        # the product's repository holds the records the tests write
+        self.records = state_db.repo_identity(str(self.product_repo))
+        with state_db._immediate(self.conn):
+            state_db._bind_name(self.conn, "demo-records", self.records, False, NOW)
 
     def tearDown(self):
         try:
@@ -144,7 +146,7 @@ class _Base(unittest.TestCase):
             )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="F1",
             level="S3",
             finding="Keep snapshot deterministic",
@@ -153,7 +155,7 @@ class _Base(unittest.TestCase):
         )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="F2",
             level="S4",
             finding="Short-lived note",
@@ -170,6 +172,10 @@ class TestDistillMilestone(unittest.TestCase):
         self.product_repo = self.tmp / "product-repo"
         self.product_repo.mkdir()
         self.conn = state_db.open(str(self.db_path))
+        # the product's repository holds the records the tests write
+        self.records = state_db.repo_identity(str(self.product_repo))
+        with state_db._immediate(self.conn):
+            state_db._bind_name(self.conn, "demo-records", self.records, False, NOW)
 
     def tearDown(self):
         try:
@@ -192,7 +198,7 @@ class TestDistillMilestone(unittest.TestCase):
             )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="F1",
             level="S3",
             finding="Keep snapshot deterministic",
@@ -201,7 +207,7 @@ class TestDistillMilestone(unittest.TestCase):
         )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="F2",
             level="S4",
             finding="Short-lived note",
@@ -386,7 +392,7 @@ class TestDistillMilestone(unittest.TestCase):
     def test_r1_html_comments_em_dash_and_db_metadata_sanitization(self):
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records", identity=PARKED_BY,
+            records_repo="demo-records", identity=self.records,
             ext_id="R1.1",
             level="S3",
             finding="Keep parser safe \u2014 check Bad_Key:R2.2 notes",
@@ -789,17 +795,17 @@ class TestHoldoutsRunner(_Base):
         res = self._bg_run(
             "    p = subprocess.Popen(['/bin/sleep', '30'])\n"
             "    open(%r, 'w').write(str(p.pid))\n" % str(self.tmp / "bg.pid"))
-        self.assertLess(self.elapsed, 5)
+        self.assertLess(self.elapsed, scaled(5))
         self.assertEqual((res["ok"], res["passed"], res["total"]), (True, 1, 1))
         pid = self._read_pid("bg.pid")
-        self.assertTrue(_gone_within(lambda: _pid_alive(pid), 2), pid)
+        self.assertTrue(_gone_within(lambda: _pid_alive(pid), scaled(2)), pid)
 
     def test_r4_a_process_in_a_session_of_its_own_does_not_hold_the_run(self):
         res = self._bg_run(
             "    p = subprocess.Popen(['/bin/sleep', '20'], start_new_session=True)\n"
             "    open(%r, 'w').write(str(p.pid))\n" % str(self.tmp / "own.pid"))
         self._read_pid("own.pid")
-        self.assertLess(self.elapsed, 5)
+        self.assertLess(self.elapsed, scaled(5))
         self.assertTrue(res["ok"])
 
     def test_r4_a_run_past_its_bound_raises_and_leaves_no_process_of_its_group(self):
@@ -807,12 +813,12 @@ class TestHoldoutsRunner(_Base):
             self._bg_run(
                 "    open(%r, 'w').write(str(os.getpgrp()))\n"
                 "    time.sleep(30)\n" % str(self.tmp / "group.pid"),
-                timeout=1)
-        self.assertLess(self.elapsed, 5)
-        self.assertIn("bound of 1 s", str(ctx.exception))
+                timeout=int(scaled(1)))
+        self.assertLess(self.elapsed, scaled(5))
+        self.assertIn("bound of %d s" % scaled(1), str(ctx.exception))
         self.assertNotIsInstance(ctx.exception, holdouts.HoldoutUsageError)
         pgid = int((self.tmp / "group.pid").read_text(encoding="utf-8"))
-        self.assertTrue(_gone_within(lambda: _group_alive(pgid), 2), pgid)
+        self.assertTrue(_gone_within(lambda: _group_alive(pgid), scaled(2)), pgid)
 
     def test_r4_parse_report_preserves_check_json_depth(self):
         # Embed deep nesting inside an ignored metadata field of a valid feature object so

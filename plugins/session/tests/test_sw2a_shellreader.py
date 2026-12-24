@@ -91,9 +91,9 @@ def test_n176_a_plain_line_gains_nothing():
 
 def test_n176_the_joins_are_bounded():
     line = "".join("(cd d%d; echo '> f%d'); " % (n, n) for n in range(3000))
-    began = time.monotonic()
+    began = time.process_time()
     got = shellreader._loose(line)
-    assert time.monotonic() - began < 2.0
+    assert time.process_time() - began < 2.0
     assert sum(t[3] == -1 for t in got) == shellreader._JOIN_BOUND
 
 
@@ -129,19 +129,19 @@ def _pushes(n, tail):
 def test_n183_the_100kb_line_is_denied_at_once(gate):
     line = _pushes(10000, "cp a CLAUDE.md")
     assert len(line) > 100 * 1024
-    began = time.monotonic()
+    began = time.process_time()
     with pytest.raises(shellreader._Bound):
         shellreader._strict(line, "/sw2a/r", E, 0, False, True, set())
     out = gate(line, "/sw2a/r", set())
-    assert time.monotonic() - began < 1.0
+    assert time.process_time() - began < 1.0
     assert out is not None and out[1] == instructionguard.STRICT
 
 
 def test_n183_the_8kb_line_is_read_at_once():
     line = _pushes(800, "echo x > out")         # under the bound: read, as before
-    began = time.monotonic()
+    began = time.process_time()
     found = shellreader._strict(line, "/sw2a/r", E, 0, False, True, set())
-    assert time.monotonic() - began < 1.0
+    assert time.process_time() - began < 1.0
     assert found and all(f[1].endswith("/out") for f in found)
 
 

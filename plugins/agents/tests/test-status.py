@@ -22,8 +22,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
+from _timing import scaled  # noqa: E402
 REPO = pathlib.Path(__file__).resolve().parent.parent
 TOOL = REPO / "plugin" / "lib" / "claude-agents"
 # The tool runs on `env python3`: a temp dir whose python3 is this suite's interpreter goes
@@ -940,14 +942,25 @@ def main() -> int:
         except OSError as e:
             check(False, "--watch redraws until SIGINT, which exits 0", str(e))
         else:
-            time.sleep(2.5)
+            heads, second = [], threading.Event()
+
+            def headers():      # every line to its end; the second header sets the event
+                for ln in proc.stdout:
+                    if ln.split()[:2] == ["id", "lane"]:
+                        heads.append(ln)
+                        if len(heads) == 2:
+                            second.set()
+            reader = threading.Thread(target=headers, daemon=True)
+            reader.start()
+            second.wait(scaled(10))
             proc.send_signal(signal.SIGINT)
             try:
-                out, err = proc.communicate(timeout=10)
+                proc.wait(timeout=scaled(10))
             except subprocess.TimeoutExpired:
                 proc.kill()
-                out, err = proc.communicate()
-            heads = sum(1 for ln in out.splitlines() if ln.split()[:2] == ["id", "lane"])
+                proc.wait()
+            reader.join()
+            err, heads = proc.stderr.read(), len(heads)
             check(proc.returncode == 0 and heads >= 2, "--watch redraws until SIGINT, which exits 0",
                   f"rc={proc.returncode} headers={heads} err={err[-200:]}")
 

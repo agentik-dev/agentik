@@ -141,10 +141,10 @@ One meaning per term, as the agentik repositories and this site use it. Terms fr
 **Front door.** `agentik <tool> <verb>`: the shell script in agentik-commons that finds `agentik-<tool>` on the path and runs it.
 { #front-door }
 
-**Bounded.** The commons wrapper every repository's check runs under: one lock per tree, an 840-second [wall](#wall) and a load check. A refusal reads as unrun.
+**Bounded.** The commons wrapper every repository's check runs under: one lock per tree, a [wall](#wall) and a load check. A refusal reads as unrun.
 { #bounded }
 
-**Wall.** In agentik-commons' `bounded` wrapper, the time limit on a command, counted from `bounded`'s start with any load wait included. At the wall the command's process group gets SIGTERM, then SIGKILL after a grace, and `bounded` exits 124; its last line, `bounded: stop: wall`, reads as unrun, never red. Each repository's check runs under an 840-second wall, which a repository may raise while it stays under the relay gate's verify limit. In a relay packet's header, the wall is a line of prose that must contain "this repo only" or a repository name.
+**Wall.** In agentik-commons' `bounded` wrapper, the time limit on a command, counted from `bounded`'s start with any load wait included. At the wall the command's process group gets SIGTERM, then SIGKILL after a grace, and `bounded` exits 124; its last line, `bounded: stop: wall`, reads as unrun, never red. Each component's check runs under a wall of its own, as its Makefile has it: 3,400 seconds in agentik-session and agentik-decisions, 2,520 in the agents, consult, observer, relay, respeak and spec components, 1,800 in the harness and the runner; commons' own check has none. A repository may raise its wall while it stays under the relay gate's verify limit. In a relay packet's header, the wall is a line of prose that must contain "this repo only" or a repository name.
 { #wall }
 
 **Hygiene.** The commons scan for private names in a public repository: home paths, private addresses, sibling tool names, secrets, emails and the tools' old names. It counts what it finds and never prints it.

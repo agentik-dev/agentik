@@ -21,12 +21,14 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al22_check_tool as al22  # noqa: E402  (its stand-in turn and its writers' world)
 from apilane import checktool as CT  # noqa: E402
 from apilane import run as RUN  # noqa: E402
@@ -46,9 +48,19 @@ class _Ctx(object):
 
 
 class TellerTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.0        # the teller's clock, moved by the view alone
+        clock = types.SimpleNamespace(**dict(vars(time), monotonic=lambda: self.now))
+        patch = mock.patch.object(V, "time", clock)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def look(self, argv):
+        self.now += 0.6
+
     def test_a_slow_view_adds_nothing_to_the_commands_seconds(self):
         ctx = _Ctx()
-        started, _told = V.teller(ctx, "/nonexistent-run", 1, lambda argv: time.sleep(0.6))
+        started, _told = V.teller(ctx, "/nonexistent-run", 1, self.look)
         started(1, ["a"])
         started(2, ["b"])      # command 1 ended at once, after its view's 0.6 s
         ends = [f for n, f in ctx.events if n == "check.end"]
@@ -59,7 +71,7 @@ class TellerTest(unittest.TestCase):
         ctx = _Ctx()
 
         def view(argv):
-            time.sleep(0.6)
+            self.look(argv)
             raise RuntimeError("view")
         started, _told = V.teller(ctx, "/nonexistent-run", 1, view)
         with self.assertRaises(RuntimeError):
@@ -83,11 +95,22 @@ class ParallelTest(al22.Tool):
             if turn > 1:
                 return
             put(h.tree, "ok.txt")
-            t = threading.Timer(0.4, put, (h.tree, name, body))
+            t = threading.Thread(target=during, args=(h.tree,), daemon=True)
             t.start()
             self.assertIn("exit 0", h.ask([0])["text"])
             t.join()
-        ws, _res = self.tool({"commands": [sh("sleep 1.2")], "rounds": 1}, script)
+        began, wrote = os.path.join(self.root, "began"), os.path.join(self.root, "wrote")
+
+        def during(tree):       # the turn's write, once the command has begun
+            end = time.monotonic() + scaled(8)
+            while not os.path.exists(began) and time.monotonic() < end:
+                time.sleep(0.02)
+            put(tree, name, body)
+            put(self.root, "wrote")
+        # the command ends once the write is there; one that never comes is its exit 1
+        cmd = sh("touch '%s'; i=0; while [ ! -e '%s' ] && [ $i -lt %d ]; do sleep 0.05; "
+                 "i=$((i+1)); done; test -e '%s'" % (began, wrote, int(scaled(160)), wrote))
+        ws, _res = self.tool({"commands": [cmd], "rounds": 1}, script)
         files = self.git("ls-tree", "-r", "--name-only", "c1").split()
         return ws[0], ws[0]["verify"], files
 
@@ -137,7 +160,7 @@ class EndTest(al22.Tool):
         self.assertEqual(st[:3], ("timeout", "ok", ["ok.txt"]), st)
 
     def test_a_stop_after_a_call_reads_as_with_no_tool_and_leaves_no_process(self):
-        tag = "sleep 35.%d" % os.getpid()
+        tag = "sleep 135.%d" % os.getpid()
 
         def script(h, n, turn):
             put(h.tree, "ok.txt")
@@ -150,7 +173,7 @@ class EndTest(al22.Tool):
             t0 = time.monotonic()
             ws, _res = self.tool({"commands": [["true"], sh(tag)], "rounds": 1}, script,
                                 rec=rec, id=job)
-            self.assertLess(time.monotonic() - t0, 20)
+            self.assertLess(time.monotonic() - t0, scaled(20))
             v = ws[0]["verify"]
             got.append((ws[0]["commit"], ws[0]["paths"], v.get("why"),
                         [l.split(": ", 1)[1] for l in self.log(job)]))
@@ -161,8 +184,8 @@ class EndTest(al22.Tool):
 
 class BoundTest(al22.Tool):
     def test_twenty_calls_each_cut_by_the_whole_bound_then_the_21st_is_refused(self):
-        """n185 at a patched bound: each call's cap is 3.0 s, not the real `LIMIT_SEC` (540 s),
-        and each command's wall is 1 s (`int` of what is left). The count of 20 and the 21st's
+        """n185 at a patched bound: each call's cap is `scaled(3.0)` s, not the real `LIMIT_SEC` (540),
+        and each command's wall is `int` of what is left. The count of 20 and the 21st's
         refusal are exact; the real bound is not covered here, only by a gate-length run (n265)."""
         texts, secs = [], []
 
@@ -172,15 +195,18 @@ class BoundTest(al22.Tool):
             put(h.tree, "ok.txt")
             for _ in range(CT.CALLS + 1):
                 t0 = time.monotonic()
-                a = h.ask([0], wait=10)
+                a = h.ask([0], wait=scaled(10))
                 secs.append(time.monotonic() - t0)
                 texts.append((a or {}).get("text", "no answer"))
             put(self.root, "turn-over")       # the after-turn run passes at once
         cmd = sh("test -f '%s' && exit 0; sleep 30" % os.path.join(self.root, "turn-over"))
-        # what is left of each call's 3 s, its 1.1 s kept back, sizes the command's wall at 1 s;
-        # a wall sized from the call's cap alone (3 s) would answer past the bound
-        with fast(3.0, answer=0.9):
-            ws, _res = self.tool({"commands": [cmd], "rounds": 1, "wall_sec": 8}, script)
+        # what is left of each call's cap past what is kept back is the command's wall of 1 s and
+        # `scaled(0.9)` for the call's own steps before it (at factor 1: 3 s, 1.1 s kept back); a
+        # wall sized from the call's cap alone would answer past the bound
+        limit = scaled(3.0)
+        with fast(limit, answer=limit - 0.2 - 1 - scaled(0.9)):
+            ws, _res = self.tool({"commands": [cmd], "rounds": 1, "wall_sec": int(scaled(8))},
+                                 script)
         self.assertEqual(len(texts), CT.CALLS + 1, texts)
         for t in texts[:CT.CALLS]:
             self.assertIn("cut because the call's time ran out", t)
@@ -188,8 +214,8 @@ class BoundTest(al22.Tool):
         # review 1 N1: the median holds the bound whatever one host-wide stall adds to a call,
         # and no call runs unbounded
         calls = sorted(secs[:CT.CALLS])
-        self.assertLess(calls[len(calls) // 2], 3.0, secs)
-        self.assertLess(calls[-1], 3 * 3.0, secs)
+        self.assertLess(calls[len(calls) // 2], limit, secs)
+        self.assertLess(calls[-1], 3 * limit, secs)
         self.assertEqual((ws[0]["verify"]["proof"], ws[0]["verify"]["tool_calls"]),
                          ("verified", CT.CALLS + 1), ws[0]["verify"])
 
@@ -247,17 +273,17 @@ class SocketTest(unittest.TestCase):
         s.bind(os.path.join(folder, "request-1.json"))
         s.listen(1)
         t0, got = time.monotonic(), None
-        while got is None and time.monotonic() - t0 < 5:
+        while got is None and time.monotonic() - t0 < scaled(5):
             serve.tick()
             got = al22.response(folder, 1)
             time.sleep(0.02)
         self.assertIsNotNone(got)
         self.assertIn("refused: request", got["text"])
-        self.assertLess(time.monotonic() - t0, 2)
+        self.assertLess(time.monotonic() - t0, scaled(2))
         self.assertEqual(ran, [])
         al22.request(folder, 2, [0])
         t0, got = time.monotonic(), None
-        while got is None and time.monotonic() - t0 < 5:
+        while got is None and time.monotonic() - t0 < scaled(5):
             serve.tick()
             got = al22.response(folder, 2)
             time.sleep(0.02)

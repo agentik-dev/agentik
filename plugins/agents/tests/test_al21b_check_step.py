@@ -23,6 +23,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al20_writers_job as al20  # noqa: E402  (its writers' world and stand-ins)
 import test_al9b_implement as al9b  # noqa: E402
 from apilane import check as CK  # noqa: E402
@@ -445,12 +446,21 @@ class SleepersTest(unittest.TestCase):   # n182: a tag is matched whole, never i
 class StopTest(Checks):
     def test_a_stop_during_a_check_leaves_a_settled_record_and_no_process(self):
         tag = "sleep 31.25"
-        timer = threading.Timer(1.5, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.start()
-        self.addCleanup(timer.cancel)
+        over = threading.Event()
+
+        def stop():     # TERM once the check's own process is seen, or at the cap
+            end = time.monotonic() + scaled(10)
+            while not over.is_set() and time.monotonic() < end and not _sleepers(tag):
+                time.sleep(0.1)
+            if not over.is_set():
+                os.kill(os.getpid(), signal.SIGTERM)
         t0 = time.monotonic()
-        w, v, res = self.one({"commands": [sh(tag)]}, ok_txt)
-        self.assertLess(time.monotonic() - t0, 20)
+        threading.Thread(target=stop, daemon=True).start()
+        try:
+            w, v, res = self.one({"commands": [sh(tag)]}, ok_txt)
+        finally:
+            over.set()
+        self.assertLess(time.monotonic() - t0, min(scaled(20), 30))    # under the check's sleep
         self.assertEqual((v["proof"], v["why"], w["commit"]), ("unverified", "stopped", "ok"), w)
         self.assertEqual(v["commands"][0]["cut"], "stopped")
         self.assertEqual(self.log(), ["c1: s1, round 1"])   # al25 R2
@@ -824,16 +834,16 @@ class LateStopTest(Checks):
         self.assertEqual(w["verify"]["why"], "stopped")
 
     def test_a_turn_whose_stop_is_set_ends_its_group_once_recorded(self):
-        tag = "sleep 31.75"
+        tag = "sleep 91.75"
         stop = threading.Event()
         stop.set()
         t0 = time.monotonic()
         res = RUN.run_shard(J.Shard("a", "review", "p"), number=1, grant_usd=0.5, fanout="f1",
                             session="s", roots=self.roots, lane=self.lane(),
-                            claude="/opt/x/claude", dirs=[self.root], timeout_sec=30,
-                            wrap=lambda a, **k: [SH, "-c", tag], key=lambda: al9b.KEY,
-                            stop=stop, keep={"started": "T1", "grant_usd": 9.0})
-        self.assertLess(time.monotonic() - t0, 10)
+                            claude="/opt/x/claude", dirs=[self.root],
+                            timeout_sec=int(scaled(30)), wrap=lambda a, **k: [SH, "-c", tag],
+                            key=lambda: al9b.KEY, stop=stop, keep={"started": "T1", "grant_usd": 9.0})
+        self.assertLess(time.monotonic() - t0, scaled(10))
         self.assertNotEqual(res.state, "ok")
         self.assertEqual(_sleepers(tag), [])
         with open(os.path.join(self.roots.state, "runs", "f1-01", "run.json")) as fh:

@@ -20,12 +20,16 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al22_check_tool as al22  # noqa: E402  (its server, request and response helpers)
+from apilane import run as RUN  # noqa: E402
 
 CT, PY, request, response, put = al22.CT, al22.PY, al22.request, al22.response, al22.put
 
@@ -168,11 +172,23 @@ class JunkTest(Lane):
         for n in range(1, 10001):
             with open(os.path.join(self.dir, "request-%d.json" % n), "w") as fh:
                 fh.write("junk")
-        t0 = time.monotonic()
-        self.serve.tick()
-        took = time.monotonic() - t0
+        calls = {}
+
+        def counted(name):
+            real = getattr(os, name)
+
+            def call(*a, **k):
+                calls[name] = calls.get(name, 0) + 1
+                return real(*a, **k)
+            return mock.patch.object(os, name, call)
+        with counted("listdir"), counted("scandir"), counted("stat"), counted("open"):
+            self.serve.tick()
         answers = [x for x in os.listdir(self.dir) if x.startswith("response-")]
-        self.assertLess(took, 0.2)
+        # the tick's work is the window's, whatever the folder holds: no listing, and for each of
+        # the window's names one look and at most two opens, the request's and its answer's
+        self.assertEqual((calls.get("listdir", 0), calls.get("scandir", 0)), (0, 0), calls)
+        self.assertLessEqual(calls["stat"], CT.WINDOW + 1, calls)
+        self.assertLessEqual(calls["open"], 2 * (CT.WINDOW + 1), calls)
         self.assertLessEqual(len(answers), CT.WINDOW + 1)
         for n in (1, CT.WINDOW + 1):     # the window's own are answered as at the pin
             self.assertIn("refused: request: not a regular file", response(self.dir, n)["text"])
@@ -257,16 +273,25 @@ class CancelTest(Lane):
 # -- n204, the pickup half -----------------------------------------------------------------------
 class PickupTest(Lane):
     def test_the_wait_before_the_pickup_does_not_count_against_the_turn(self):
-        self.serve.work = lambda idx, stop, n, *a: (time.sleep(0.1), ("ran", False))[1]
+        now = [self.serve.last]     # the lane's clock, moved by hand
+
+        def work(idx, stop, n, *a):
+            now[0] += 0.1
+            return ("ran", False)
+        self.serve.clock, self.serve.work = lambda: now[0], work
         spent = self.serve.tick()
+        self.assertEqual(spent, 0.0)
         request(self.dir, 1)
-        time.sleep(0.4)             # the request waits for the next tick
+        now[0] += 0.5       # the next tick is 0.5 s after the last, the request's write 0.4 s back
+        wrote = time.time() - 0.4
+        os.utime(os.path.join(self.dir, "request-1.json"), (wrote, wrote))
         spent += self.serve.tick()
-        self.assertTrue(wait_for(lambda: response(self.dir, 1) is not None))
         self.serve.thread.join()
+        self.assertIsNotNone(response(self.dir, 1))
+        now[0] += 5         # the call has ended: these seconds are the turn's own
         spent += self.serve.tick()
         self.assertGreater(spent, 0.45)     # the 0.4 s wait and the 0.1 s call
-        self.assertLess(spent, 1.5)
+        self.assertLess(spent, 0.65)        # never more than the time since the tick before
         self.assertEqual(self.serve.tick(), 0.0)
 
 
@@ -278,11 +303,24 @@ class PickupTest(Lane):
 
     def test_a_deadline_between_the_write_and_the_pickup_is_moved_by_the_wait(self):
         # an instant call, so the seconds after it ends (run.py's half of n204) stay out of it
-        d = self.dir
-        script = ("sleep 1.05; printf '{\"n\": 1, \"nonce\": \"x\"}' > %s/.r; mv %s/.r "
+        # the turn and the lane read one clock: held at 1 s, before the deadline of 1.2 s, until the
+        # request is written; 1.3 s, past the deadline, from then on, so the pickup comes after it
+        d, start, late = self.dir, time.monotonic(), []
+        asked = os.path.join(d, "request-1.json")
+
+        def clock():
+            if not late and self.serve.expected == 1 and os.path.exists(asked):
+                late.append(True)
+            return start + (1.3 if late else min(time.monotonic() - start, 1.0))
+        fake = types.SimpleNamespace(**dict(
+            vars(time), monotonic=clock, time=lambda: time.time() + (0.5 if late else 0)))
+        self.serve.clock = clock
+        script = ("printf '{\"n\": 1, \"nonce\": \"x\"}' > %s/.r; mv %s/.r "
                   "%s/request-1.json; i=0; while [ ! -f %s/response-1.json ] && [ $i -lt 100 ]; "
                   "do sleep 0.05; i=$((i+1)); done; echo done" % (d, d, d, d))
-        out, _err, cut = al22.read_turn(["/bin/sh", "-c", script], b"x", 1.2, tick=self.serve.tick)
+        with mock.patch.object(RUN, "time", fake), mock.patch.object(CT, "time", fake):
+            out, _err, cut = al22.read_turn(["/bin/sh", "-c", script], b"x", 1.2,
+                                            tick=self.serve.tick)
         self.assertEqual((cut, out, self.serve.total), (False, b"done\n", 1))
 
 
@@ -291,13 +329,13 @@ class StepTest(Lane):
     def test_an_oversize_call_is_refused_at_once_and_the_numbering_stays_in_step(self):
         srv = self.live(own_ms=4000)
         secs, text = self.call(srv, 1, [0] * 1500)
-        self.assertLess(secs, 2)
+        self.assertLess(secs, scaled(2))
         self.assertEqual(text, "refused: request: over %d bytes; nothing ran" % CT.CAP)
         for rid in range(2, CT.CALLS + 5):  # past the window and the bound: each at once
             secs, text = self.call(srv, rid, [1])
             want = "ran" if rid <= CT.CALLS + 1 else "refused: bound: %d calls a turn" % CT.CALLS
             self.assertEqual((rid, text), (rid, want))
-            self.assertLess(secs, 2)
+            self.assertLess(secs, scaled(2))
             self.assertTrue(wait_for(lambda: not self.serve.thread.is_alive()))
         self.assertEqual(self.serve.expected, CT.CALLS + 4)
 
@@ -311,7 +349,7 @@ class StepTest(Lane):
         self.assertTrue(text.startswith("refused: the lane's folder"), text)
         secs, text = self.call(srv, 2, [0])
         self.assertEqual((text, self.serve.expected), ("ran", 2))
-        self.assertLess(secs, 2)
+        self.assertLess(secs, scaled(2))
 
     def test_a_call_while_a_cancelled_one_is_ended_is_told_to_call_again_shortly(self):
         go, done = threading.Event(), threading.Event()

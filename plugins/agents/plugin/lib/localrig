@@ -345,9 +345,81 @@ keys_cmd() {
   esac
 }
 
+# backends.json as status shows it (R22): absent, "(none)"; empty or whitespace alone, as the
+# file stands; a file the router's own reader does not load, one line saying it is not shown;
+# else the file as it stands but for the value of a key `auth` and of a key `headers` that is
+# not an object, and each value of a `headers` object, at any depth and for the key in any
+# case, each shown as "…": a credential is never printed.
+show_backends() {
+  local rc=0
+  python3 - "$1" <<'PY' || rc=$?
+import json, re, sys
+from json.decoder import scanstring
+try:
+    t = open(sys.argv[1], "rb").read().decode("utf-8")     # the router reads it as UTF-8 text
+except UnicodeDecodeError:
+    t = None
+if t is not None and not t.strip():
+    sys.exit(3)                                             # empty or whitespace alone
+try:
+    json.loads(t)                                           # what the router's reader loads
+except (TypeError, ValueError, RecursionError):
+    sys.stdout.write("  (the router does not read it, so it is not shown: it may hold a credential)\n")
+    sys.exit(0)
+WS = re.compile(r"[ \t\n\r]*")
+DEC = json.JSONDecoder()
+spans = []                                   # (start, end) of each value shown as "…"
+stack = []                                   # each open container: (is an object, its values hidden)
+i, how = WS.match(t, 0).end(), None          # how: None, "hide" the value whole, or "headers"
+
+
+def key_at(i, hidden):
+    """A member's key at i: the index of its value and how that value is shown."""
+    k, i = scanstring(t, i + 1)
+    i = WS.match(t, WS.match(t, i).end() + 1).end()          # past the ':'
+    k = k.lower()
+    return i, "hide" if hidden or k == "auth" else "headers" if k == "headers" else None
+
+
+while True:
+    c = t[i]
+    if how == "hide" or (how == "headers" and c != "{"):
+        j = DEC.raw_decode(t, i)[1]
+        spans.append((i, j))
+        i = j
+    elif c in "{[":
+        stack.append((c == "{", how == "headers"))
+        i = WS.match(t, i + 1).end()
+        if t[i] not in "}]":
+            i, how = key_at(i, stack[-1][1]) if c == "{" else (i, None)
+            continue
+        i += 1
+        stack.pop()
+    else:
+        i = DEC.raw_decode(t, i)[1]
+    while stack:                             # after a value: a comma, or the end of its container
+        i = WS.match(t, i).end()
+        if t[i] == ",":
+            i = WS.match(t, i + 1).end()
+            i, how = key_at(i, stack[-1][1]) if stack[-1][0] else (i, None)
+            break
+        i += 1
+        stack.pop()
+    else:
+        break
+for a, b in reversed(spans):
+    t = t[:a] + '"\u2026"' + t[b:]
+lines = t.split("\n")
+if lines and lines[-1] == "":
+    lines.pop()
+sys.stdout.buffer.write("".join("  " + ln + "\n" for ln in lines).encode("utf-8"))
+PY
+  if [[ $rc -eq 3 ]]; then sed 's/^/  /' "$1"; fi           # the base's own lines
+}
+
 status() {
   echo "backends.json ($BACKENDS):"
-  if [[ -f "$BACKENDS" ]]; then sed -E 's/("auth": "Bearer )[^"]*/\1…/' "$BACKENDS" | sed 's/^/  /'; else echo "  (none)"; fi
+  if [[ -f "$BACKENDS" ]]; then show_backends "$BACKENDS"; else echo "  (none)"; fi
   echo "processes:"
   local procs; procs=$(ps -eo pid=,command= | grep -E '/agentroute --serve|llama-server |unsloth run --model' | grep -v grep || true)
   if [[ -n "$procs" ]]; then

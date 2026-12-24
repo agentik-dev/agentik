@@ -26,6 +26,7 @@ LIB = str(ROOT / "lib")
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
+from tests._timing import scaled  # noqa: E402
 from agentik_core import repo_config  # noqa: E402
 from agentik_core.repo_config import RepoConfigError, main as repo_config_main, read as read_repo_config  # noqa: E402
 from agentik_core.content_fence import (  # noqa: E402
@@ -283,7 +284,7 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
             "    - content/protected/*.md\n"
             "  allow_write:\n"
             "    - content/**/*.md\n"
-            "  check_timeout_sec: 10\n",
+            "  check_timeout_sec: %d\n" % int(scaled(10)),
         )
         _write_file(os.path.join(self.repo, ".claude", "edit-gates"), "CLAUDE.md\nscripts/deploy.sh\n")
         _write_file(os.path.join(self.repo, "CLAUDE.md"), "# Site instructions\n")
@@ -566,7 +567,7 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
 
     def test_foreground_check_bounded_timeout_and_zero_worktrees(self):
         before_wt = _git(self.repo, "worktree", "list", "--porcelain")
-        ok_res = run_foreground_check(self.repo, [sys.executable, "-c", "print('ok')"], timeout_sec=5)
+        ok_res = run_foreground_check(self.repo, [sys.executable, "-c", "print('ok')"], timeout_sec=scaled(scaled(5)))
         self.assertTrue(ok_res.ok)
         self.assertEqual(ok_res.returncode, 0)
         self.assertFalse(ok_res.timed_out)
@@ -585,10 +586,10 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertEqual(to_res.returncode, 124)
         self.assertEqual(to_res.worktrees_created, 0)
 
-        # Config check_timeout_sec clamps caller timeout_sec (repo has check_timeout_sec: 10)
+        # Config check_timeout_sec clamps caller timeout_sec (the repo's is int(scaled(10)))
         clamped = run_foreground_check(self.repo, [sys.executable, "-c", "print('fast')"], timeout_sec=120)
         self.assertTrue(clamped.ok)
-        self.assertEqual(clamped.timeout_sec, 10)
+        self.assertEqual(clamped.timeout_sec, int(scaled(10)))
 
         for bad_to in (0, -1, True, float("nan"), float("inf")):
             with self.assertRaises(ValueError):

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // The RL4 tests (packet design/packets/rl4-door-race.md) run
@@ -296,8 +299,8 @@ func TestRL4_2_StaleLock(t *testing.T) {
 
 // TestRL4_6_Stalled (R1, review 1's F1): a holder whose write stalls past a
 // minute keeps the lock. Its install, first on PATH, ages the lock as a
-// minute would and stalls 3 s; a run from a newer source started meanwhile
-// waits, then writes over the holder's door. The door ends at the newest,
+// minute would, says so in `held` and stalls 3 s (testtime.Scaled); a run
+// from a newer source, started once `held` is there, waits, then writes over the holder's door. The door ends at the newest,
 // both runs exit 0 silently, nothing is left beside it.
 func TestRL4_6_Stalled(t *testing.T) {
 	dw1Copy(t)
@@ -311,7 +314,9 @@ func TestRL4_6_Stalled(t *testing.T) {
 	d := t.TempDir()
 	door := dw1Door(t, d, "door", "0.1.0", "")
 	bin := t.TempDir()
-	shim := "#!/bin/sh\ntouch -h -t 202001010000 '" + door + ".install-door.lock' 2>/dev/null\nsleep 3\nexec '" + real + "' \"$@\"\n"
+	held := filepath.Join(bin, "held")
+	shim := "#!/bin/sh\ntouch -h -t 202001010000 '" + door + ".install-door.lock' 2>/dev/null\n" +
+		fmt.Sprintf("touch '%s'\nsleep %g\nexec '%s' \"$@\"\n", held, testtime.Scaled(3*time.Second).Seconds(), real)
 	if err := os.WriteFile(filepath.Join(bin, "install"), []byte(shim), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +327,16 @@ func TestRL4_6_Stalled(t *testing.T) {
 	if err := h.Start(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	for end := time.Now().Add(testtime.Scaled(10 * time.Second)); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(held); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			h.Process.Kill()
+			h.Wait()
+			t.Fatalf("the holder's install never ran in %s; output %q", testtime.Scaled(10*time.Second), hOut.String())
+		}
+	}
 	w := exec.Command("sh", dw1Script, top, door)
 	w.Stdout, w.Stderr = &wOut, &wOut
 	if err := w.Run(); err != nil || wOut.Len() != 0 {

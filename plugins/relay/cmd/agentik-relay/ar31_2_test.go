@@ -80,6 +80,7 @@ func TestAR31_2_DoctorKeepsLog(t *testing.T) {
 		}
 	}
 	g("init", "-q", "-b", "main")
+	quietGit(t, repo)
 	os.WriteFile(filepath.Join(repo, "Makefile"), []byte("check:\n\t@echo fine\n"), 0o644)
 	g("add", "Makefile")
 	g("commit", "-q", "-m", "check")

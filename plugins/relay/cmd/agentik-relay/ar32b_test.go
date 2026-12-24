@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,20 @@ import (
 
 	"github.com/agentik-dev/agentik-relay/internal/effects"
 )
+
+// quietGit writes in the config of dir's repo that git starts no
+// housekeeping there: internal/night's quietGit says what a detached one removes.
+func quietGit(t *testing.T, dir string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // ar32bGit runs git in dir with a fixed author and no global config.
 func ar32bGit(t *testing.T, dir string, args ...string) string {
@@ -67,6 +82,7 @@ func TestAR32B_3_CleanMergedTakesTheHop(t *testing.T) {
 	dir, _ := filepath.EvalSymlinks(t.TempDir())
 	root := filepath.Join(dir, "root")
 	ar32bGit(t, dir, "init", "-q", "-b", "main", root)
+	quietGit(t, root)
 	ar32bGit(t, root, "commit", "-q", "--allow-empty", "-m", "init")
 	trees := filepath.Join(root, ".claude", "worktrees")
 	for _, b := range []string{"b", "c", "o.2"} {

@@ -26,6 +26,7 @@ sys.path.insert(0, HERE)
 # The commits a test makes are the same at every run: the golden holds their shas.
 os.environ.update(GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
 import test_al9b_implement as al9b  # noqa: E402  (its throwaway repo and its stand-ins)
+from _timing import scaled  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
@@ -985,7 +986,7 @@ class RaiseInFlightTest(Writers):
         if event == "write.end" and f.get("run") == "w1-01":
             self.ended.set()
         if event == "shard.start" and f.get("run") == "w1-02":
-            self.spawned.wait(10)       # shard 1 is in its work
+            self.spawned.wait(scaled(10))       # shard 1 is in its work
             raise RuntimeError("made-up fault at the second shard's start line")
 
     def record(self, shard, k, **extra):
@@ -1014,7 +1015,7 @@ class RaiseInFlightTest(Writers):
                      emit=self.emit)
         self.assertEqual(sorted(procs), [1])
         try:
-            procs[1].wait(1)
+            procs[1].wait(scaled(10))
         except subprocess.TimeoutExpired:
             pass
         self.assertEqual(procs[1].returncode, -signal.SIGTERM, "shard 1 was not stopped")
@@ -1033,20 +1034,20 @@ class RaiseInFlightTest(Writers):
         def run_shard(shard, **k):
             self.record(shard, k)           # no pid: the stop cannot reach it
             self.spawned.set()
-            release.wait(30)
+            release.wait(scaled(30))
             return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m")
         self.addCleanup(release.set)
         t0 = time.time()
         with mock.patch.object(F, "STOP_GRACE_SEC", 0.3), self.assertRaises(RuntimeError):
             self.fan(self.job(kinds=("implement", "implement")), run_shard=run_shard,
                      emit=self.emit)
-        self.assertLess(time.time() - t0, 5)
+        self.assertLess(time.time() - t0, scaled(5))
         from apilane import ledger as _ledger
         day = _ledger.day(self.roots)
         self.assertEqual((day["sum_usd"], day["held_usd"]), (round(self.grants[1], 6), 0.0))
         self.assertGreater(self.grants[1], 0.0)
         release.set()       # it ends now, and its own thread settles its tree
-        self.assertTrue(self.ended.wait(10))
+        self.assertTrue(self.ended.wait(scaled(10)))
         self.assertEqual(_ledger.day(self.roots)["sum_usd"], round(self.grants[1], 6))
 
 
@@ -1094,15 +1095,17 @@ class SecondFaultTest(Writers):
             if ignore:
                 RUN._write_json(os.path.join(rd, "run.json"), rec)
                 self.started.set()
-                self.release.wait(20)
+                self.release.wait(scaled(20))
                 return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None,
                                         "m")
             p = subprocess.Popen(["/bin/sleep", sleep], start_new_session=True)
             self.procs[m] = p
             RUN._write_json(os.path.join(rd, "run.json"), dict(rec, pid=p.pid))
             self.started.set()
+            if m == 2:
+                self.second.set()       # its process runs and its record holds the pid
             if kill_lane and m == kill_lane:
-                time.sleep(0.2)
+                self.second.wait(scaled(10))
                 os.kill(os.getpid(), signal.SIGTERM)    # as `fanout stop` does
             p.wait()
             if p.returncode == 0:
@@ -1141,7 +1144,7 @@ class SecondFaultTest(Writers):
                 raise OSError("made-up closed stdout at %s" % f.get("run"))
         with self.assertRaises(OSError):
             self.fan(self.job(kinds=("implement", "implement")),
-                     run_shard=self.shard(kill_lane=1, sleep="5"), emit=emit)
+                     run_shard=self.shard(kill_lane=1, sleep="120"), emit=emit)
         self.assertEqual(sorted(self.grants), [1, 2])
         self.assertEqual({m: p.returncode for m, p in self.procs.items()},
                          {1: -signal.SIGTERM, 2: -signal.SIGTERM})
@@ -1154,12 +1157,20 @@ class SecondFaultTest(Writers):
     def test_a_second_ctrl_c_inside_halt(self):
         def emit(event, **f):
             if event == "shard.start" and f.get("run") == "w1-02":
-                self.started.wait(5)
-                threading.Timer(0.15, os.kill, (os.getpid(), signal.SIGINT)).start()
+                self.started.wait(scaled(5))
                 raise RuntimeError("made-up fault at w1-02's start line")
-        with mock.patch.object(F, "STOP_GRACE_SEC", 0.5), self.assertRaises(RuntimeError):
+        real, sent = F._Run._group, []
+
+        def group(run, slot):       # the halt's first look for a group to end: it is under way
+            if not sent:
+                sent.append(slot.run)
+                os.kill(os.getpid(), signal.SIGINT)
+            return real(run, slot)
+        with mock.patch.object(F, "STOP_GRACE_SEC", 0.5), \
+                mock.patch.object(F._Run, "_group", group), self.assertRaises(RuntimeError):
             self.fan(self.job(kinds=("implement", "implement")),
                      run_shard=self.shard(ignore=True), emit=emit)
+        self.assertEqual(sent, ["w1-01"])
         self.assertEqual(sorted(self.grants), [1])
         self.holds(2)
 
@@ -1180,7 +1191,7 @@ class SecondFaultTest(Writers):
                                     is not threading.main_thread()):
                                 return
                             if name in ("start2", "start3"):
-                                self.started.wait(5)
+                                self.started.wait(scaled(5))
                             fired[0] = True
                             raise exc("first at %s %s" % (event, f.get("run")))
                     quick = {"end1": 1, "wend1": 1, "done": True}.get(name, False)
@@ -1206,6 +1217,7 @@ class SecondFaultTest(Writers):
         self.addCleanup(setattr, threading, "excepthook", hook)
         self.procs, self.grants, self.returned = {}, {}, {}
         self.started, self.release = threading.Event(), threading.Event()
+        self.second = threading.Event()
         self.addCleanup(self.release.set)
         self.addCleanup(self.reap)
 

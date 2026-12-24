@@ -56,6 +56,7 @@ func rr6Repo(t *testing.T) (top, home string) {
 		}
 	}
 	rr6Git(t, top, "init", "-q", "-b", "main")
+	quietGit(t, top)
 	rr6Git(t, top, "add", "relay", "design")
 	rr6Git(t, top, "commit", "-q", "-m", "the queue")
 	return top, home
@@ -166,6 +167,7 @@ func TestRR6_1_OwnPlansAsAtThePin(t *testing.T) {
 	}
 	code0, out0, err0 := rr6Plan(t)
 	rr6Git(t, top, "init", "-q", "-b", "main")
+	quietGit(t, top)
 	rr6Git(t, top, "add", "relay", "design")
 	rr6Git(t, top, "commit", "-q", "-m", "the queue")
 	code, out, errs := rr6Plan(t)

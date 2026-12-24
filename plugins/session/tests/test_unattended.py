@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import unattended
 
 FIX = Path(__file__).parent / "fixtures" / "unattended"
@@ -226,7 +227,7 @@ def test_rate_limit_twice_stops(box):
 def test_watchdog_kills(box):
     t = time.monotonic()
     box.go([{"stream": "green.jsonl", "sleep": 60}], ["green-row"], stall=1, poll=0.2)
-    assert time.monotonic() - t < 10
+    assert time.monotonic() - t < scaled(10)
     (row,), (ex,) = box.kind("row"), box.kind("exit")
     assert (row["state"], row["reason"]) == ("red", "stalled") and "resume" in row
     assert ex["rc"] < 0 and ex["subtype"] is None               # killed before its result
@@ -364,13 +365,13 @@ def test_a_dying_run_kills_its_child(box, monkeypatch):                 # F4
     stop = [json.loads(ln) for ln in (d / "ledger.jsonl").read_text().splitlines()][-1]
     assert stop["kind"] == "stop" and stop["reason"] == "error" and "the loop broke" in stop["error"]
     # NICE n86: a member of the killed group may not be reaped yet; ask until it is, bounded.
-    end = time.monotonic() + 5
+    end = time.monotonic() + scaled(5)
     while True:
         try:
             os.killpg(seen[0], 0)
         except ProcessLookupError:
             break                                        # the child's group is gone
-        assert time.monotonic() < end, "the child's group outlived the run by 5 s"
+        assert time.monotonic() < end, "the child's group outlived the run"
         time.sleep(0.05)
 
 

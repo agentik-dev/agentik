@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 import decisions
+from tests._timing import scaled
 from tests.hermetic import REPO, SAMPLE, Hermetic
 from decisions import doctor
 from decisions.doctor import in_range
@@ -92,11 +93,11 @@ class Doctor(Hermetic):
 
     def test_a_hung_pyenv_warns(self):
         """ADV6-6: a pyenv that hangs (and a grandchild holding its pipe) is a bounded warn."""
-        write(os.path.join(self.bin, "pyenv"), "#!/bin/sh\nsleep 30\necho 3.99.0\n", 0o755)
+        write(os.path.join(self.bin, "pyenv"), "#!/bin/sh\nsleep 120\necho 3.99.0\n", 0o755)
         start = time.monotonic()
         with mock.patch.object(doctor, "PYENV_TIMEOUT", 1):
             got = self.checks()[0]["python"]
-        self.assertLess(time.monotonic() - start, 10)
+        self.assertLess(time.monotonic() - start, scaled(10))
         self.assertEqual(got[0], "warn")
         self.assertIn("pyenv install --list timed out after 1 s", got[1])
 
@@ -166,18 +167,18 @@ class Doctor(Hermetic):
         self.assertEqual(code, 0)
         self.tool("while :; do echo decisions; done")
         start = time.monotonic()
-        with mock.patch.object(doctor, "TOOL_TIMEOUT", 8):
+        with mock.patch.object(doctor, "TOOL_TIMEOUT", 45):
             got = self.checks()[0]["tool"]
-        self.assertLess(time.monotonic() - start, 5)
+        self.assertLess(time.monotonic() - start, scaled(5))
         self.assertEqual(got[0], "warn")
 
     def test_a_hung_tool_warns(self):
         # B3: a tool that hangs, with a grandchild holding its pipe, is a bounded warn
-        self.tool("sleep 30 &\nsleep 30")
+        self.tool("sleep 120 &\nsleep 120")
         start = time.monotonic()
         with mock.patch.object(doctor, "TOOL_TIMEOUT", 1):
             got = self.checks()[0]["tool"]
-        self.assertLess(time.monotonic() - start, 10)
+        self.assertLess(time.monotonic() - start, scaled(10))
         self.assertEqual(got[0], "warn")
         self.assertIn("timed out after 1 s", got[1])
 

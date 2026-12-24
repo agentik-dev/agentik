@@ -113,7 +113,7 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         try:
             state_db.park_finding(
                 conn,
-                records_repo="demo-records", identity=state_db.Identity("/made-up/records", "folder"),
+                records_repo="demo-records", identity=state_db.repo_identity(str(self.repo)),
                 ext_id="F10",
                 level="S3",
                 finding="Keep outputs atomic",
@@ -163,6 +163,36 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         )
         self.assertEqual(rc2, 0, err2)
         self.assertEqual(json.loads(out2)["milestone"], "4")
+
+    def test_r5_milestone_distill_says_a_standing_snapshot_was_replaced_unread(self):
+        from agentik_core import state_db
+
+        conn = state_db.open(str(self.db_path))
+        try:        # the store knows the repository as a product's
+            state_db.park_finding(
+                conn, records_repo="demo-records",
+                identity=state_db.repo_identity(str(self.repo)), ext_id="F10", level="S3",
+                finding="Keep outputs atomic", now=1765620000.0)
+        finally:
+            conn.close()
+        argv = ["milestone", "distill", "4", "--repo", str(self.repo), "--db", str(self.db_path)]
+        snap = self.repo / "state" / "snapshot-open.json"
+        snap.parent.mkdir()
+        snap.write_bytes(b"<<<<<<< an unmerged file")
+        rc, out, err = self._run(argv + ["--json"])
+        self.assertEqual(rc, 0, err)
+        why = json.loads(out)["standing_snapshot"]
+        self.assertIn("not JSON", why)
+        snap.write_bytes(b"<<<<<<< an unmerged file")
+        rc, out, err = self._run(argv)
+        self.assertEqual(rc, 0, err)
+        said = " ".join(out.split())
+        self.assertIn("standing_snapshot", said)
+        self.assertIn("replaced unread, so no closure is carried from it: " + " ".join(why.split()),
+                      said)
+        rc, out, err = self._run(argv)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("standing_snapshot", out)
 
     def test_r3_milestone_distill_refuses_symlink(self):
         from agentik_core import state_db

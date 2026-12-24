@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // The DW1R tests (packet design/packets/dw1r-door-writer.md) run
@@ -312,8 +314,8 @@ func TestDW1_7_NotAFile(t *testing.T) {
 	var err error
 	select {
 	case err = <-done:
-	case <-time.After(5 * time.Second):
-		t.Error("the script blocked on the FIFO for 5 s")
+	case <-time.After(testtime.Scaled(5 * time.Second)):
+		t.Errorf("the script blocked on the FIFO for %s", testtime.Scaled(5*time.Second))
 		// A writer's open frees a reader blocked on the FIFO, so the script ends.
 		for i := 0; i < 100; i++ {
 			if f, e := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); e == nil {

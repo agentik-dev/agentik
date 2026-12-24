@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agentik-dev/agentik-relay/internal/effects"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // TestAR17C_3_StageLockOneHolder (AR17C, ADV10-13): six takers at once on
@@ -86,7 +87,8 @@ func boundedPython(t *testing.T) string {
 	return p
 }
 
-// runBounded runs a copy of scripts/bounded with args under a 10 s bound: its
+// runBounded runs a copy of scripts/bounded with args under a 10 s bound
+// (testtime.Scaled): its
 // exit code and stderr. The child's environment carries no BOUNDED_DEPTH
 // (AR57, ruling 3: under `make check` the outer bounded sets it, and the
 // stop line would read `nested stop`).
@@ -99,7 +101,7 @@ func runBounded(t *testing.T, py string, args ...string) (int, string) {
 // environment, after the inherited BOUNDED_DEPTH is removed.
 func runBoundedEnv(t *testing.T, py string, env []string, args ...string) (int, string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testtime.Scaled(10*time.Second))
 	defer cancel()
 	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, py, append([]string{"-B", filepath.Join(copyIn(t, "../..", "scripts/bounded"), "scripts", "bounded")}, args...)...)
@@ -238,12 +240,12 @@ func TestAR17C_4_ProbeLeavesNoOrphan(t *testing.T) {
 		t.Fatalf("the child's pid %q", b)
 	}
 	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
-	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(testtime.Scaled(3 * time.Second)); ; time.Sleep(20 * time.Millisecond) {
 		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the probe's child %d outlived the probe by 3 s (an orphan)", pid)
+			t.Fatalf("the probe's child %d outlived the probe by %s (an orphan)", pid, testtime.Scaled(3*time.Second))
 		}
 	}
 }

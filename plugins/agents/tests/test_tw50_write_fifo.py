@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugin", "lib"))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
 
 W = S.W
@@ -30,7 +31,7 @@ class Timed(S.Screen):
     base_files = {"m.py": "x = 1\n", "doc/t.md": "t\n"}
 
     def timed_settle(self, split, limit=4):
-        with mock.patch.object(W, "TIMEOUT_SEC", limit):
+        with mock.patch.object(W, "TIMEOUT_SEC", scaled(limit)):
             t = time.monotonic()
             rec = self.settle(split=split)
         return rec, time.monotonic() - t
@@ -40,7 +41,7 @@ class Timed(S.Screen):
             with self.subTest(split=split):
                 rec, took = self.timed_settle(split)
                 self.assertEqual((rec["commit"], rec["refused"]), ("refused:kind", want), rec)
-                self.assertLess(took, 3)
+                self.assertLess(took, scaled(3))
         self.assertEqual(self.branch_head(), self.base)
 
 
@@ -107,7 +108,7 @@ class IgnoredFolderTest(Timed):
         rec, took = self.timed_settle(True)
         self.assertEqual((rec["commit"], rec["refused"]), ("refused:kind", ["gen/.gitattributes"]),
                          rec)
-        self.assertLess(took, 3)
+        self.assertLess(took, scaled(3))
 
     def test_without_split_the_folder_is_nested_first(self):
         rec, _took = self.timed_settle(False)

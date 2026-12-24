@@ -119,7 +119,7 @@ The problem, above, lists the failures the record holds. The journal tells of on
 - The 120 percent kill waits on recorded nights to tune it.[^designr1] The idle floor that shipped is 25 percent. The design's load sweep ran on 2026-10-01 and points to 50 percent, a number the design calls coarse. The change is one constant, and it waits for the owner's word.[^head]
 - Usage-limit handling rests on stream fields the repo calls unpublished, and all 46 model-limit messages it measured named no reset.[^usagelimit]
 - This site's survey found no real stall recorded, so the 2,700-second default has no tuning data.[^designr1]
-- The README and the Makefile say the check wall is 840 seconds; the design record says 900.[^readme][^designr1]
+- At commit a326550 the README and the Makefile say the check wall is 840 seconds; the design record says 900.[^readme][^designr1] Both the README and the Makefile now say 2,520 seconds.
 - Fixed since this site's first read: at commit a326550 the Makefile built the binary under the bare tool name.[^makefile] On 2026-10-13, commit `72c0fe0` moved the build to `bin/agentik-relay`. At commit 405d1e0 the README writes every command as `agentik relay <verb>`, and the install keeps the old name as a link until 2026-12-31.[^head] This is a rename, not evidence that the tool works.
 - The child runs under `caffeinate`, a macOS command, and the load floor was tuned on a Mac with efficiency cores. The load and idle readers also have Linux paths, untested in the record.[^designr1][^breaker]
 

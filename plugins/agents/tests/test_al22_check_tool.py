@@ -22,6 +22,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al21b_check_step as al21b  # noqa: E402  (its writers' world with a check)
 import test_al9b_implement as al9b  # noqa: E402
 from apilane import argv as A  # noqa: E402
@@ -143,7 +144,7 @@ class ServerTest(unittest.TestCase):
         t0 = time.monotonic()
         self.say({"jsonrpc": "2.0", "id": "d1", "method": "server/discover", "params": {}})
         self.assertEqual(self.hear()["error"]["code"], -32601)
-        self.assertLess(time.monotonic() - t0, 2)
+        self.assertLess(time.monotonic() - t0, scaled(2))
         self.say({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                   "params": {"protocolVersion": "2025-11-25"}})
         self.assertEqual(self.hear()["result"]["protocolVersion"], "2025-11-25")
@@ -257,7 +258,7 @@ class ServeTest(unittest.TestCase):
         t0 = time.monotonic()
         self.assertIn("refused: request", self.settle(1)["text"])
         self.assertIn("refused: request", self.settle(2)["text"])
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(time.monotonic() - t0, scaled(5))
         self.assertEqual(self.ran, [])
 
     def test_a_forged_response_is_replaced_by_the_lanes(self):
@@ -288,29 +289,40 @@ class ServeTest(unittest.TestCase):
         self.assertIsNone(response(self.dir, 1))
 
     def test_the_clock_stops_while_a_call_runs(self):
-        self.serve.work = lambda idx, stop, n, *a: (time.sleep(0.6), ("ran", False))[1]
+        now, go = [self.serve.last], threading.Event()     # the lane's clock, moved by hand
+        self.serve.clock = lambda: now[0]
+        self.serve.work = lambda idx, stop, n, *a: (go.wait(scaled(10)), ("ran", False))[1]
+        self.addCleanup(go.set)
         request(self.dir, 1)
-        spent = self.serve.tick()
-        while response(self.dir, 1) is None:
-            time.sleep(0.05)
-            spent += self.serve.tick()
-        spent += self.serve.tick()
-        self.assertGreater(spent, 0.5)
-        self.assertLess(spent, 3.0)
+        self.assertEqual(self.serve.tick(), 0.0)    # picked up at once: nothing waited
+        for _ in range(3):      # the call runs: each tick returns the seconds since the last
+            now[0] += 0.2
+            self.assertAlmostEqual(self.serve.tick(), 0.2)
+        now[0] += 0.1
+        go.set()
+        self.serve.thread.join()
+        self.assertEqual(response(self.dir, 1)["text"], "ran")
+        now[0] += 5             # it has ended: its last 0.1 s, and none of these 5
+        self.assertAlmostEqual(self.serve.tick(), 0.1)
+        now[0] += 5
         self.assertEqual(self.serve.tick(), 0.0)
 
 
 # -- 3: the turn: the seam, the lane's steps, the fake CLI ---------------------------------------
-def read_turn(args, data, timeout_sec, tick=None, **popen):
+def read_turn(args, data, timeout_sec, tick=None, ready=None, **popen):
     """(stdout, stderr, cut) of a turn read by the lane's one loop, `run._read_turn` (al24): its
     stdout read back whole from the events file the loop writes, its stderr from the file the
-    lane gives the process, as `run_shard` does."""
+    lane gives the process, as `run_shard` does. The turn's clock starts once the process has made
+    the file `ready`, where one is named."""
     folder = tempfile.mkdtemp(prefix="al22-turn-")
     try:
         events = os.path.join(folder, "events.jsonl")
         with open(os.path.join(folder, "stderr"), "w+b") as err:
             child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=err, start_new_session=True, **popen)
+            end = time.monotonic() + scaled(10)
+            while ready and not os.path.exists(ready) and time.monotonic() < end:
+                time.sleep(0.01)
             fd = os.open(events, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             got = RUN._read_turn(child, data, None, timeout_sec, fd, tick=tick)
             err.seek(0)
@@ -336,11 +348,15 @@ class WaitTest(unittest.TestCase):
         self.assertEqual((out, cut), (b"done\n", False))
 
     def test_with_no_tick_a_turn_ends_at_its_timeout_as_before(self):
+        folder = tempfile.mkdtemp(prefix="al22-ready-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        ready = os.path.join(folder, "ready")
         t0 = time.monotonic()
-        out, err, cut = read_turn(self.child("echo a; echo b >&2; sleep 30"), b"", 0.5)
+        out, err, cut = read_turn(self.child("echo a; echo b >&2; : > '%s'; sleep 120" % ready),
+                                  b"", scaled(0.5), ready=ready)
         self.assertEqual((out, err, cut), (b"a\n", b"b\n", True))
-        self.assertLess(time.monotonic() - t0, 8)
-        out, err, cut = read_turn(self.child("cat; echo e >&2"), b"in", 5)
+        self.assertLess(time.monotonic() - t0, scaled(8))
+        out, err, cut = read_turn(self.child("cat; echo e >&2"), b"in", scaled(5))
         self.assertEqual((out, err, cut), (b"in", b"e\n", False))
 
 
@@ -556,7 +572,7 @@ class LaneTest(Tool):
         self.assertGreater(self.helpers[(1, 1)].spent, 0.9)
 
     def test_the_bound_ends_a_check_a_call_started(self):
-        tag = "sleep 34.%d" % os.getpid()
+        tag = "sleep 134.%d" % os.getpid()
         pidf = os.path.join(self.root, "pid")
 
         def ended():
@@ -569,11 +585,11 @@ class LaneTest(Tool):
 
         def script(h, n, turn):
             put(h.tree, "ok.txt")
-            h.ask(wait=15, until=ended)
+            h.ask(wait=scaled(15), until=ended)
         t0 = time.monotonic()
         ws, res = self.tool({"commands": [sh("echo $$ > '%s'; exec %s" % (pidf, tag))],
                              "rounds": 1}, script, bound_sec=1)
-        self.assertLess(time.monotonic() - t0, 12)
+        self.assertLess(time.monotonic() - t0, scaled(12))
         self.assertEqual(al21b._sleepers(tag), [])
         self.assertEqual(ws[0]["verify"]["why"], "bound", ws)
 

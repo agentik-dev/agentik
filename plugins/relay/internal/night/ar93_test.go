@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/agentik-dev/agentik-relay/internal/effects"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // The two load flakes are order races (AR93): each test waits for the
@@ -88,22 +89,38 @@ func (s *ar93Spawner) child() string {
 // commit_turn 5.
 func TestAR93_1_CommitAfterTheRead(t *testing.T) { ar28TuneOnExit(t, 300*time.Millisecond) }
 
-// ar93LateBand is a FakeBand that answers each ask lag after it records it
-// (ruling 3), as load delayed the asking row: a step of the clock on the
-// record must still land after the row's leave reads it.
+// ar93LateBand is a FakeBand that answers each ask once the test, having
+// seen it recorded, lets it go (ruling 3), as load delayed the asking row: a
+// step of the clock on the record must still land after the row's leave
+// reads it. A nil letGo answers at once.
 type ar93LateBand struct {
 	*effects.FakeBand
-	lag time.Duration
+	letGo chan struct{}
 }
 
 func (b *ar93LateBand) Ask(ctx context.Context, session string, req effects.BandRequest) (effects.BandVerdict, error) {
 	v, err := b.FakeBand.Ask(ctx, session, req)
-	time.Sleep(b.lag)
+	if b.letGo != nil {
+		<-b.letGo
+	}
 	return v, err
 }
 
+// answer lets the one recorded ask that waits go; nothing with a nil letGo.
+func (b *ar93LateBand) answer(t *testing.T) {
+	t.Helper()
+	if b.letGo == nil {
+		return
+	}
+	select {
+	case b.letGo <- struct{}{}:
+	case <-time.After(testtime.Scaled(10 * time.Second)):
+		t.Fatalf("no ask waits for its answer; asked %d", len(b.Asks()))
+	}
+}
+
 // TestAR93_2_StepAfterTheLeave: TestAR81_4_QueuedBehindNewHead with each
-// answer 50 ms after its ask is recorded: the steps past r1's and r2's
-// admitting asks wait for their admitted lines, so the asks still read
+// answer held until the test has seen its ask recorded: the steps past
+// r1's and r2's admitting asks wait for their admitted lines, so the asks still read
 // r1 +0s, r1 +60s, r2 +120s, r2 +180s, r3 +240s.
-func TestAR93_2_StepAfterTheLeave(t *testing.T) { ar81QueuedBehindNewHead(t, 50*time.Millisecond) }
+func TestAR93_2_StepAfterTheLeave(t *testing.T) { ar81QueuedBehindNewHead(t, true) }

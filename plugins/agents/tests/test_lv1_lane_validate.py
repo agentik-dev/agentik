@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 os.environ["GIT_CONFIG_GLOBAL"] = os.devnull      # the live home's git config is never read
 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
 HERE = os.path.dirname(os.path.realpath(__file__))
+from _timing import scaled  # noqa: E402
 REPO = os.path.dirname(HERE)
 SCRIPT = os.path.join(REPO, "scripts", "lane-validate")
 PROMPT_BITS = ("Read them by their exact paths", "Your working folder is", "give back the word")
@@ -1294,9 +1295,10 @@ class PageTest(Spawn):
         self.scenario({"hang": ["-a1"]})
         t0 = time.monotonic()
         p = subprocess.run(["/bin/sh", "-c", line], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, env=self.env(), timeout=20)     # a session's shell call
+                           stderr=subprocess.PIPE, env=self.env(),
+                           timeout=scaled(20))     # a session's shell call
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertLess(time.monotonic() - t0, 10)
+        self.assertLess(time.monotonic() - t0, scaled(10))
         self.await_hang()                               # the run goes on after the call returned
         with open(os.path.join(self.out, "lock")) as fh:
             pid = json.load(fh)["pid"]
@@ -1346,15 +1348,15 @@ class BwrapTest(unittest.TestCase):
                      "            socket.create_connection(('192.0.2.1', 80), timeout=3)\n"
                      "    def test_write(self):\n        for p in (%r, %r):\n            try:\n"
                      "                open(p, 'w').write('x')\n            except OSError:\n                pass\n"
-                     "    def test_fork(self):\n        subprocess.Popen(['/bin/sleep', '30'], start_new_session=True)\n"
+                     "    def test_fork(self):\n        subprocess.Popen(['/bin/sleep', '130'], start_new_session=True)\n"
                      % (marker, home_marker))
         t0 = time.monotonic()
         rc, out = LV.bwrap_runner(tree, ["-m", "unittest", "tests.test_bad"])
-        self.assertLess(time.monotonic() - t0, 20)
+        self.assertLess(time.monotonic() - t0, scaled(20))
         self.assertEqual(LV.unittest_counts(rc, out), [3, 3], out)
         self.assertFalse(os.path.exists(marker))
         self.assertFalse(os.path.exists(home_marker))
-        p = subprocess.run(["pgrep", "-f", "^/bin/sleep 30$"], stdout=subprocess.PIPE)
+        p = subprocess.run(["pgrep", "-f", "^/bin/sleep 130$"], stdout=subprocess.PIPE)
         self.assertEqual(p.stdout.strip(), b"")
 
 

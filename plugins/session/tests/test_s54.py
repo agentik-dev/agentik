@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import charter, cli, hooks, resolver
 
 SID_A = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -272,7 +273,8 @@ def test_s54_a3_band_lock_not_waited_for(monkeypatch, capsys):
     assert len(lines) == 2 and json.loads(lines[1])["session"] == T_B
     assert (_adir() / admission.BAND).read_bytes() == band
     assert capsys.readouterr().err == ""
-    assert took < 1.0                                       # never waited for
+    # never waited for: past LOCK_WAIT_S a wait of its size would pass unseen, whatever the factor
+    assert took < min(scaled(1.0), admission.LOCK_WAIT_S)
     assert admission.BAND_LOCK == "band.lock" and st.S_IMODE(lock.stat().st_mode) == 0o600
 
 

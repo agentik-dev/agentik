@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from agentik_runner import land as runner_land
 from claude_session import cli, gate, land, resolver
 from test_gate import ENV, T0, World
@@ -118,7 +119,7 @@ def test_gl1_2_a_dirty_side_unread_is_null_and_the_job_stands(w, tmp_path, monke
     if how != "no work tree":
         git_repo(w.repo, tmp_path)
         (w.repo / "loose").write_text("x\n")
-        body = "exit 128" if how == "git exits 128" else "sleep 5"
+        body = "exit 128" if how == "git exits 128" else "sleep 60"
         monkeypatch.setenv("PATH", f"{fake_git(tmp_path, body)}:{os.environ['PATH']}")
         monkeypatch.setattr(gate, "GIT_WAIT", 0.5)
     t = time.monotonic()
@@ -127,7 +128,7 @@ def test_gl1_2_a_dirty_side_unread_is_null_and_the_job_stands(w, tmp_path, monke
     r = w.result(a["id"])
     assert r["dirty"] == {"start": None, "end": None}
     assert (r["exit"], r["seconds"]) == (5, 3)
-    assert took < 4, took                                   # two reads, each cut at GIT_WAIT
+    assert took < scaled(4), took                                   # two reads, each cut at GIT_WAIT
     assert w.logs == []
 
 
@@ -523,11 +524,18 @@ def test_gl1_7_the_checks_output_reaches_the_log_as_it_comes_in_order(tmp_path):
 
 
 def test_gl1_7_a_writer_the_check_leaves_behind_cannot_hold_the_landing(tmp_path):
-    crate = Crate(tmp_path, ["@echo 'bounded: stop: wall' >&2", "@(sleep 6; echo late) & exit 124"])
+    go = tmp_path / "go"                # made once the landing is over: the writer outlives it
+    crate = Crate(tmp_path, ["@echo 'bounded: stop: wall' >&2",
+                             f'@(n=0; while [ ! -e "{go}" ] && [ $$n -lt 1200 ]; do sleep 0.05; '
+                             "n=$$((n+1)); done; echo late) & exit 124"])
     t = time.monotonic()
-    rc, out, log = crate.land()
+    try:
+        rc, out, log = crate.land()
+        took = time.monotonic() - t
+    finally:
+        go.write_text("")
     assert (rc, out) == (2, "land crate: red check exit 2, unrun wall\n"), log
-    assert time.monotonic() - t < 5.5
+    assert took < scaled(5.5), took
 
 
 @pytest.mark.parametrize("tail,begin,want", [

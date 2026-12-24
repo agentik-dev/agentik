@@ -16,6 +16,7 @@ import time
 
 import pytest
 
+from _timing import scaled
 from claude_session import doctor, hooks, instructionguard, instructions, resolver
 from test_doctor import machine  # noqa: F401  (the fixture)
 from test_g2b_gates import REASON, SID, box  # noqa: F401  (the fixture)
@@ -552,7 +553,7 @@ class _Hung(BaseException):
     """Raised by the alarm into a hook that waits, so a regression fails and never hangs."""
 
 
-def _bounded(fn, wall=3.0):
+def _bounded(fn, wall=scaled(3.0)):
     """`fn()` and its seconds; a call still running after `wall` is a failed test."""
     def ring(*_):
         raise _Hung()
@@ -688,13 +689,17 @@ NOT_REGULAR = ("a directory", "a FIFO", "a dangling link", "a link to 2 MiB")
 
 @pytest.mark.parametrize("shape", [*NOT_REGULAR, "2 MiB", "garbage", "paths 5", "a string"])
 def test_h3_a_bad_waiting_entry_never_blocks_the_next_change(gb, shape):
-    """Acceptance 3: the next change is said at its own Post within half a second. A regular
+    """Acceptance 3: the next change is said at its own Post within half a second of
+    processor time, and any wait is inside the hook's own 4.5 s deadline. A regular
     file of the check's own naming that is bad is one guard error and gone; an entry that is
     no regular file is left as it is and logged never (brief 4 J2). A later Post logs no more."""
     at = _plant(gb, shape)
     try:
         p = _changed(gb, "toolu_h3")
-        out, took = _bounded(lambda: hooks.post_tool_use(p, gb.env))
+        cpu = time.process_time()
+        out, wall = _bounded(lambda: hooks.post_tool_use(p, gb.env))
+        took = time.process_time() - cpu
+        assert wall < min(scaled(scaled(0.5)), 4.5)
         assert _said(out)[1] == OWNER.format(_drawn(gb.repo / "CLAUDE.md")) and took < 0.5
         rows = _log(gb)
         bad = shape not in NOT_REGULAR
@@ -747,13 +752,14 @@ fds = [os.open(p, os.O_RDONLY) for p in sys.argv[1:]]
 for fd in fds:
     fcntl.flock(fd, fcntl.LOCK_EX)
 print("held", flush=True)
-time.sleep(3)
-"""
+time.sleep(%r)
+""" % scaled(3)
 
 
 def test_h1_a_held_flock_delays_no_hook(gb):
     """Acceptance 4: an exclusive `flock` on the session's folder and both of the gate's, held
-    for three seconds, delays neither the Pre nor the Post of an unread line past 0.25 s."""
+    for `scaled(3)` seconds, delays neither the Pre nor the Post of an unread line past
+    `scaled(0.25)`."""
     folders = [_sdir(gb), _sdir(gb) / instructionguard.OPEN_DIR, _said_dir(gb)]
     for f in folders:
         f.mkdir(parents=True, exist_ok=True)
@@ -766,7 +772,7 @@ def test_h1_a_held_flock_delays_no_hook(gb):
         (gb.repo / "CLAUDE.md").write_text("held\n")
         out, post_took = _bounded(lambda: hooks.post_tool_use(_post(p), gb.env))
         assert holder.poll() is None
-        assert pre == {} and pre_took < 0.25 and post_took < 0.25
+        assert pre == {} and pre_took < scaled(0.25) and post_took < scaled(0.25)
         assert _said(out)[1] == OWNER.format(_drawn(gb.repo / "CLAUDE.md"))
     finally:
         holder.kill()

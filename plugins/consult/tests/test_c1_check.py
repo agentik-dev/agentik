@@ -20,6 +20,8 @@ import tempfile
 import time
 import unittest
 
+from tests._timing import scaled
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "plugin", "lib")
 LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-consult")
@@ -43,7 +45,7 @@ if e.get("escape") and os.fork() == 0:
     # a grandchild that leaves the process group and holds the pipes past the wall
     os.setsid()
     open(e["escape"], "w").write(str(os.getpid()))
-    time.sleep(30)
+    time.sleep(e["sleep"])
     os._exit(0)
 time.sleep(e.get("sleep", 0))
 sys.stdout.write(e.get("stdout", ""))
@@ -494,13 +496,13 @@ class Unknown(Base):
             except (OSError, ValueError):
                 pass
         self.addCleanup(reap)
-        self.spec(CLEAN_SPEC, **{"render-lint": {"escape": pid_file, "sleep": 30}})
+        self.spec(CLEAN_SPEC, **{"render-lint": {"escape": pid_file, "sleep": scaled(scaled(30))}})
         top = self.repo()
         start = time.monotonic()
         code, got = self.in_process([top], {"render-lint": 1})
         # the wall of 1 s and the bound on the pipes' read, with a generous margin; the
-        # grandchild holds the pipes for 30 s
-        self.assertLess(time.monotonic() - start, 15)
+        # grandchild holds the pipes for at least twice the margin
+        self.assertLess(time.monotonic() - start, scaled(15))
         self.assertEqual([r["status"] for r in rows_of(got, "render-lint")], ["unknown"])
         self.assertEqual(code, 3)
 

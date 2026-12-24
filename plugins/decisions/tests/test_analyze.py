@@ -15,6 +15,7 @@ from unittest import mock
 import decisions
 from decisions import common
 from decisions.render import BEGIN, END
+from tests._timing import scaled
 from tests.hermetic import Hermetic
 from tests.test_backlog import snapshot
 
@@ -381,15 +382,16 @@ class Analyze(Hermetic):
         hung = os.path.join(self.tmp, "hung")
         shutil.copytree(self.repo("A"), hung)
         body = ('case "$(pwd -P)" in */hung) for a in "$@"; do [ "$a" = log ] && '
-                'exec sleep 30; done;; esac')
+                'exec sleep 120; done;; esac')
         _, patch = self.logging_git(body)
+        limit = int(scaled(1))      # B's own git calls answer inside it
         start = time.monotonic()
-        with patch, mock.patch.object(common, "GIT_TIMEOUT", 1):
+        with patch, mock.patch.object(common, "GIT_TIMEOUT", limit):
             code, out, err = self.run_cli(hung, self.repo("B"), *WINDOW)
-        self.assertLess(time.monotonic() - start, 10)
+        self.assertLess(time.monotonic() - start, scaled(10))
         self.assertEqual(code, 0, err)
         lines_out = out.splitlines()
-        self.assertIn("== hung  timed out after 1 s (git log)", lines_out)
+        self.assertIn("== hung  timed out after %d s (git log)" % limit, lines_out)
         self.assertFalse([line for line in lines_out
                           if "hung" in line and "records" in line], out)
         self.assertTrue(any(line.startswith("== B  commits 5") for line in lines_out), out)

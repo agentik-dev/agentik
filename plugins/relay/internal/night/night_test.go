@@ -16,6 +16,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/queue"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // spec is one queue row for a test night: its edges, the word its
@@ -468,7 +469,7 @@ func TestAR5_NightLinesResumeAndTilde(t *testing.T) {
 func TestAR5_OwnerKillEscalates(t *testing.T) {
 	pids := t.TempDir()
 	w, q, by := nightWorld(t, spec{id: "r1", echo: "ok", fixture: "ok.jsonl",
-		env: []string{"FAKECLAUDE_DELAY_MS=2000", "FAKECLAUDE_RESULT_DELAY_MS=60000", "FAKECLAUDE_IGNORE_TERM=1", "FAKECLAUDE_PIDFILE=" + pids}})
+		env: []string{"FAKECLAUDE_DELAY_MS=2000", fmt.Sprintf("FAKECLAUDE_RESULT_DELAY_MS=%d", testtime.Scaled(time.Minute).Milliseconds()), "FAKECLAUDE_IGNORE_TERM=1", "FAKECLAUDE_PIDFILE=" + pids}})
 	night.KillGrace = 300 * time.Millisecond
 	o := w.opts(t, by)
 	var wg sync.WaitGroup
@@ -500,7 +501,7 @@ func TestAR5_OwnerKillEscalates(t *testing.T) {
 		t.Fatalf("night %s: %s", n.State, states(n))
 	}
 	// A hang guard: the kill is due in about a second, the result in a minute.
-	if exit := lastOf(w.ledger.Written(), "exit"); number(exit["child_exit"]) != 128+9 || exit["cost_read"] != false || time.Since(start) > 20*time.Second {
+	if exit := lastOf(w.ledger.Written(), "exit"); number(exit["child_exit"]) != 128+9 || exit["cost_read"] != false || time.Since(start) > testtime.Scaled(20*time.Second) {
 		t.Fatalf("the child was not killed: %v after %v", exit, time.Since(start))
 	}
 }

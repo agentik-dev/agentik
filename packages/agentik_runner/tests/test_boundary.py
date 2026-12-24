@@ -169,14 +169,15 @@ def imported(tree, package):
 # The four environment variables the launch reads and sets, the package's name in capitals
 # then `_DEPTH`, `_MAX_TURNS`, `_MODEL` or `_CONFIG`, and the landing's fresh mark, `_LAND_FRESH`
 # (M5), and the stream host's service mark and the names it drops or sets, `_SERVICE`, `_CHAIN`,
-# `_PROFILE` and `_HELPER` (rr1-stream-host), are an interface the session plugin shares, not its
-# package. Each is masked only as a
+# `_PROFILE` and `_HELPER` (rr1-stream-host), and the gate job's mark that a checkout's
+# environment keeps, `_GATE_JOB` (s2aa-gate-checkout), are an interface the session plugin
+# shares, not its package. Each is masked only as a
 # whole string constant used as it stands: never the object of an attribute, a subscript, an
 # operation, an f-string's part or a loader's argument, where a name could be cut from it
 # (review 2 of M2, B1).
 ENV_NAMES = frozenset(SESSION_PACKAGE.upper() + "_" + n for n in ("DEPTH", "MAX_TURNS", "MODEL", "CONFIG",
                                                                      "LAND_FRESH", "SERVICE", "CHAIN",
-                                                                     "PROFILE", "HELPER"))
+                                                                     "PROFILE", "HELPER", "GATE_JOB"))
 
 
 def spells_session(text):

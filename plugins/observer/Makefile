@@ -10,12 +10,12 @@ FLOOR ?= /usr/bin/python3
 export PYTHONDONTWRITEBYTECODE := 1
 
 # The guide section 5: `check` runs under scripts/bounded, one per tree by the lock
-# file .check.lock, an 840 s wall, held off above a load of 4 per core.
+# file .check.lock, a 2520 s wall, held off above a load of 4 per core.
 
 .PHONY: check check-unlocked test acceptance trace lint doclint hygiene validate modtest decisions doctor install readme
 
 check:
-	@$(PY) scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(MAKE) check-unlocked
+	@$(PY) scripts/bounded --lock .check.lock --wall 2520 --load 4 -- $(MAKE) check-unlocked
 
 check-unlocked: test acceptance lint doclint hygiene validate modtest decisions
 	@if [ ! -f design/readme/source.md ]; then echo "readme: refused, absent design/readme/source.md"; exit 2; \

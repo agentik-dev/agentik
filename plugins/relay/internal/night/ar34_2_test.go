@@ -12,6 +12,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/effects"
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // cutLine is TestAR34_2's shell: `echo ok` on main in root adds a group of
@@ -50,7 +51,7 @@ func (c *cutLine) Run(dir, line string, timeout time.Duration) (int, string, err
 	select {
 	case <-term:
 		return -1, "", nil // ended by its signal
-	case <-time.After(3 * time.Second):
+	case <-time.After(testtime.Scaled(3 * time.Second)):
 		return 0, "ok", nil // never signalled: it ran out
 	}
 }
@@ -82,14 +83,14 @@ func TestAR34_2_StopCutsTheMeasure(t *testing.T) {
 	}()
 	select {
 	case <-line.started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testtime.Scaled(3 * time.Second)):
 		t.Fatal("the row's acceptance line never started on main")
 	}
 	clock.Advance(poll) // one poll
 	var r result
 	select {
 	case r = <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testtime.Scaled(3 * time.Second)):
 		t.Fatal("the plan still measures one poll after the owner's stop")
 	}
 	if r.err != nil {

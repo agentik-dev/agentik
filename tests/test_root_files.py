@@ -54,7 +54,7 @@ class WorkflowTest(unittest.TestCase):
 
 class ConfigTest(unittest.TestCase):
     def test_verify_seconds_allows_the_largest_component_check(self):
-        """The root's verify wall is at least each component's own (the session's 1,920 s)."""
+        """The root's verify wall is at least each component's own (the session's 3,520 s)."""
         root = (ROOT / ".claude" / "agentik" / "config.yaml").read_text()
         wall = re.compile(r"^  verify_seconds:\s*(\d+)", re.M)
         found = wall.search(root)
