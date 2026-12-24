@@ -32,8 +32,6 @@ plugin/lib/*: renamed
 # the status tool falls back to the session plugin's old state folder (c1).
 plugin/lib/agentroute: renamed,sibling
 plugin/lib/claude-agents: renamed,sibling
-# A local agent's description names a task kind, design decisions.
-plugin/agents/local-implement.md: sibling
 # The scribe's page names a sibling tool's command, its row close.
 plugin/agents/scribe.md: sibling
 # The page's test quotes that command.

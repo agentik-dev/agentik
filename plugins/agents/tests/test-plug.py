@@ -6,12 +6,15 @@ or LOCALRIG_* variable but those a case names. Every run of the plugin's launche
 sandbox that denies the network, so no probe leaves this machine and none reaches loopback
 either; the doctor's own connections are also recorded in-process by a stub. Tests 19 to 23
 alone (row ak7b-router-note) let loopback through, to ports this test binds and closes or its
-own listener. Stdlib, 3.9.
+own listener. Every run of the launcher, and of the router, is started with AGENTIK_PYTHON a
+shim of the test's own that hands the temp home in as the account's (R15), so no read sees a home
+fault; test 25 alone runs without it. Stdlib, 3.9.
 """
 import importlib.util
 import io
 import json
 import os
+import pwd
 import re
 import resource
 import shutil
@@ -43,17 +46,18 @@ WORD = "zebrafog-quill"          # a made-up credential: it must appear nowhere 
 R6 = {
     "route.listen": "The loopback address the router listens on.",
     "route.upstream": "Where the router sends a request for a Claude model, its headers untouched.",
-    "route.local_url": "The backend a `local/default` request is sent to.",
-    "route.local_model": "The model a `local/default` request runs on.",
-    "route.local_default_effort": "The effort a local request gets when it names none.",
-    "route.local_max_effort": "The highest effort a local request may ask for.",
-    "route.local_max_tokens": "The most output tokens a local request may ask for.",
-    "route.local_concurrency": "How many local requests run at once; the rest wait their turn.",
     "route.timeout_s": "The seconds the router waits on a backend before it gives up.",
     "route.log": "The file the router writes one line a request to: sizes and names, never content.",
-    "backends.default.url": "Where this backend answers.",
-    "backends.default.model": "The model this backend serves when a request names none.",
 }
+# R22: the four harness limit variables govern nothing under the provider table (R7), so
+# describe config lists them no more than it lists AGENTROUTE_BACKENDS
+HARNESS_LIMITS = ("AGENTROUTE_LOCAL_MAX_TOKENS", "AGENTROUTE_LOCAL_CONCURRENCY",
+                  "AGENTROUTE_LOCAL_DEFAULT_EFFORT", "AGENTROUTE_LOCAL_MAX_EFFORT")
+HARNESS_LIMIT_KEYS = tuple("route." + n[len("AGENTROUTE_"):].lower() for n in HARNESS_LIMITS)
+# R7: the keys of what is no longer read; describe config lists none of them
+RETIRED_KEYS = ("route.local_url", "route.local_model", "route.local_auth", "route.backends_file",
+                "backends.default.url", "backends.default.model", "backends.default.auth",
+                "backends.default.fold_system")
 
 
 def read(name):
@@ -80,6 +84,55 @@ def load_plug():
     return module
 
 
+# R15: the user file is found by apilane.paths.account alone; a whole process is handed its roots
+# by this wrapper (argv: the account's home, the interpreter its children run, the script, its
+# args): the places paths.account names, under the given home, and sys.executable that
+# interpreter, so the doctor's router check is handed the same roots. No variable or flag of the
+# production code exists for it.
+ROOTS_CORE = (
+    "import os, runpy, sys",
+    "home, python, script = sys.argv[1:4]",
+    "sys.path.insert(0, os.path.dirname(script))",
+    "from apilane import paths",
+    "folder = os.path.join(home, '.config', 'agentik', 'agents')",
+    "paths.account = lambda env=None: paths.Roots(home, os.path.join(folder, 'config.yaml'),"
+    " os.path.join(home, '.local', 'state', 'agentik-agents', 'api'),"
+    " os.path.join(folder, 'secrets', 'anthropic-api-key.sops.yaml'))",
+    "sys.executable = python")
+ROOTS_RUN = ("sys.argv = sys.argv[3:]", "runpy.run_path(script, run_name='__main__')")
+ROOTS_WRAPPER = "\n".join(ROOTS_CORE + ROOTS_RUN)
+# The interpreter a test's whole run is started with (AGENTIK_PYTHON, the launchers' own
+# variable): /usr/bin/python3 with the wrapper before the script; `-c` and `-m` run unwrapped.
+ROOTS_SHIM = """#!/bin/sh
+flags=
+while [ $# -gt 0 ]; do
+	case $1 in
+	-c|-m) exec /usr/bin/python3 $flags "$@" ;;
+	-X|-W) flags="$flags $1 $2"; shift 2 ;;
+	-*) flags="$flags $1"; shift ;;
+	*) break ;;
+	esac
+done
+exec /usr/bin/python3 $flags '%s' '%s' "$0" "$@"
+"""
+# For R9 the wrapper also records, at exit, the apilane modules imported and every attempt to
+# start a child process, on stderr's last line.
+R9_WRAPPER = "\n".join(ROOTS_CORE + (
+    "import atexit, json, subprocess",
+    "children = []",
+    "def held(name):",
+    "    def f(*a, **k):",
+    "        children.append(name)",
+    "        raise OSError('a child process: ' + name)",
+    "    return f",
+    "subprocess.Popen._execute_child = held('subprocess')",
+    "for n in ('fork', 'system', 'posix_spawn', 'posix_spawnp', 'execv', 'execve', 'execvp', 'execvpe'):",
+    "    if hasattr(os, n): setattr(os, n, held(n))",
+    "atexit.register(lambda: sys.stderr.write('\\nR9 ' + json.dumps({'apilane': sorted(m for m in sys.modules"
+    " if m == 'apilane' or m.startswith('apilane.')), 'children': children}) + '\\n'))")
+    + ROOTS_RUN)
+
+
 class Plug(unittest.TestCase):
 
     def setUp(self):
@@ -92,14 +145,32 @@ class Plug(unittest.TestCase):
         self.cache = os.path.join(self.home, ".cache")
         self.config = os.path.join(self.home, ".config")
         self.backends = os.path.join(self.config, "agentik", "agents", "route", "backends.json")
+        # R15: the user file in the temp home's own place, which the wrapper hands in as the
+        # account's; the wrapper and its shim sit outside the home, so a read's snapshot holds
+        self.user = os.path.join(self.config, "agentik", "agents", "config.yaml")
+        shim_dir = os.path.join(self.t, "roots")
+        os.makedirs(shim_dir)
+        wrapper = os.path.join(shim_dir, "roots.py")
+        with open(wrapper, "w", encoding="utf-8") as handle:
+            handle.write(ROOTS_WRAPPER + "\n")
+        self.shim = os.path.join(shim_dir, "python3")
+        with open(self.shim, "w", encoding="utf-8") as handle:
+            handle.write(ROOTS_SHIM % (wrapper, self.home))
+        os.chmod(self.shim, 0o755)
 
     def env(self, **extra):
         env = {"HOME": self.home, "PATH": "/usr/bin:/bin", "TERM": "dumb",
                "XDG_CONFIG_HOME": self.config, "XDG_CACHE_HOME": self.cache,
                "XDG_STATE_HOME": os.path.join(self.home, ".local", "state"),
-               "XDG_DATA_HOME": os.path.join(self.home, ".local", "share")}
+               "XDG_DATA_HOME": os.path.join(self.home, ".local", "share"),
+               "AGENTIK_PYTHON": self.shim}
         env.update(extra)
         return env
+
+    def write_user(self, text):
+        os.makedirs(os.path.dirname(self.user), exist_ok=True)
+        with open(self.user, "w", encoding="utf-8") as handle:
+            handle.write(text)
 
     def run_a(self, *argv, **extra):
         start, before = time.monotonic(), self.child_cpu()
@@ -150,6 +221,42 @@ class Plug(unittest.TestCase):
     def by_key(doc):
         return {s["key"]: s for s in doc["settings"]}
 
+    # R9: describe config lists the provider table in one cold process that imports no module of
+    # the job runner but its parser and its paths, starts no child, and touches neither sops nor
+    # the network (the sandbox denies it, as for every other read here)
+    def test_24_r9_providers_cold(self):
+        self.write_user("providers:\n"
+                        "  alpha:\n    kind: endpoint\n    url: http://someone:pw-made-up@127.0.0.1:9/x\n"
+                        "    model: made-up-one\n    credential_env: T_MADE_UP_KEY\n"
+                        "    headers_env:\n      X-Made-Up: T_MADE_UP_HEADER\n    max_output_tokens: 64\n"
+                        "    context_tokens: 4096\n"
+                        "  beta:\n    kind: anthropic\n    models:\n      review: made-up-two\n"
+                        "local_default: alpha\n")
+        fake = os.path.join(self.t, "fakesops")
+        os.makedirs(fake)
+        marker = os.path.join(self.t, "sops-ran")
+        with open(os.path.join(fake, "sops"), "w") as handle:
+            handle.write("#!/bin/sh\ntouch '%s'\nexit 0\n" % marker)
+        os.chmod(os.path.join(fake, "sops"), 0o755)
+        env = self.env(PATH=fake + ":/usr/bin:/bin", T_MADE_UP_KEY=WORD, T_MADE_UP_HEADER=WORD + "-h")
+        run = subprocess.run(SANDBOX + [sys.executable, "-c", R9_WRAPPER, self.home, sys.executable,
+                                        os.path.join(LIB, "agents_plug.py"), "0.0.0-test",
+                                        "describe", "config", "--json"],
+                             cwd=self.t, env=env, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr[-400:])
+        doc = json.loads(run.stdout.decode("utf-8"))
+        by = self.by_key(doc)
+        self.assertEqual(by["providers.alpha.url"]["value"], "http://127.0.0.1:9/x")
+        self.assertEqual(by["providers.alpha.credential_env"]["value"], "T_MADE_UP_KEY")
+        self.assertEqual(by["providers.beta.kind"]["value"], "anthropic")
+        self.assertEqual(by["route.local_default"]["value"], "alpha")
+        for leak in (WORD.encode(), b"pw-made-up"):
+            self.assertNotIn(leak, run.stdout + run.stderr)
+        r9 = json.loads(run.stderr.decode("utf-8").rsplit("\nR9 ", 1)[1])
+        self.assertEqual(r9["apilane"], ["apilane", "apilane.config", "apilane.paths"])
+        self.assertEqual(r9["children"], [])
+        self.assertFalse(os.path.exists(marker), "sops ran")
+
     # 1
     def test_1_describe(self):
         before = self.snapshot()
@@ -194,11 +301,12 @@ class Plug(unittest.TestCase):
         doc = self.config_read()
         self.assertEqual((doc["schema"], doc["ok"], doc["tool"]), ("agentik.config/1", True, "agents"))
         names = [layer["name"] for layer in doc["layers"]]
-        # al6: the API lane's file is a fourth layer, `user`; under this temp HOME the lane reads
-        # no account, so it has no path and its six keys show their defaults
-        self.assertEqual(names, ["default", "rig", "env", "user"])
-        self.assertEqual([layer["present"] for layer in doc["layers"]], [True, False, False, False])
-        self.assertEqual(doc["layers"][1]["path"], self.backends)
+        # R7: the rig's backends file is no layer; al6: the user file is the `user` layer, here
+        # the temp home's, which the wrapper hands in as the account's (R15), and absent, so its
+        # keys show their defaults
+        self.assertEqual(names, ["default", "env", "user"])
+        self.assertEqual([layer["present"] for layer in doc["layers"]], [True, False, False])
+        self.assertEqual(doc["layers"][2]["path"], self.user)
         self.assertEqual(doc["warnings"], [])
         keys = [s["key"] for s in doc["settings"]]
         self.assertEqual(len(keys), len(set(keys)))
@@ -221,75 +329,63 @@ class Plug(unittest.TestCase):
             if s["default"] is not None:
                 self.assertEqual(s["value"], s["default"], s["key"])
         by = self.by_key(doc)
-        held = int(re.search(r'env_num\("LOCAL_MAX_TOKENS", "(\d+)"\)', read("agentroute")).group(1))
-        self.assertEqual(by["route.local_max_tokens"]["value"], held)
-        self.assertEqual(by["route.local_max_tokens"]["default"], held)
-        self.assertIs(type(by["route.local_max_tokens"]["value"]), int)
+        # R22: the harness's limit variables are no row; a route variable's default is still
+        # the script's own, read from it
+        held = float(re.search(r'env_num\("TIMEOUT_S", "(\d+)", float\)', read("agentroute")).group(1))
+        self.assertEqual(by["route.timeout_s"]["value"], held)
+        self.assertEqual(by["route.timeout_s"]["default"], held)
+        for key in HARNESS_LIMIT_KEYS:
+            self.assertNotIn(key, by)
         for key, summary in R6.items():
             self.assertEqual(by[key]["summary"], summary, key)
-        self.assertEqual(by["route.local_auth"]["type"], "secret")
-        self.assertIsNone(by["route.local_auth"]["value"])
+        for key in RETIRED_KEYS:
+            self.assertNotIn(key, by)
         self.assertIs(by["route.local_strip_token_reminder"]["value"], True)
         self.assertEqual(by["route.local_models"]["value"], [])
         self.assertIs(type(by["route.timeout_s"]["value"]), float)
         self.assertNotIn("$HOME", by["rig.flash_gguf"]["default"])
         self.assertTrue(by["rig.flash_gguf"]["default"].startswith(self.home + "/"))
-        self.assertEqual(by["backends.default.url"]["value"], by["route.local_url"]["value"])
         change = by["rig.llama_port"]["change"]
         self.assertEqual((change["kind"], change["command"]),
                          ("launch", "LOCALRIG_LLAMA_PORT=VALUE agentik agents rig up llama"))
-        change = by["backends.default.url"]["change"]
-        self.assertEqual(change["kind"], "command")
-        self.assertTrue(change["command"].startswith("agentik agents rig "), change)
+        # R4: local_default is the user file's key, changed by hand there
+        self.assertIsNone(by["route.local_default"]["value"])
+        change = by["route.local_default"]["change"]
+        self.assertEqual((change["kind"], change["command"], change["path"], change["block"]),
+                         ("file", None, self.user, "providers"))
         self.unchanged(before)
 
     # 3
     def test_3_env(self):
         before = self.snapshot()
-        doc = self.config_read(AGENTROUTE_LOCAL_MAX_TOKENS="4096", AGENTROUTE_LOCAL_AUTH=WORD)
-        self.assertTrue(doc["layers"][2]["present"])
-        s = self.by_key(doc)["route.local_max_tokens"]
+        # R22: the variable here is the router's timeout, since the harness's limit variables
+        # are no row
+        doc = self.config_read(AGENTROUTE_TIMEOUT_S="4096", AGENTROUTE_LOCAL_AUTH=WORD)
+        self.assertEqual(doc["layers"][1]["name"], "env")       # R7: the rig layer is gone
+        self.assertTrue(doc["layers"][1]["present"])
+        s = self.by_key(doc)["route.timeout_s"]
         self.assertEqual(s["value"], 4096)
         self.assertEqual(s["source"], {"layer": "env", "path": None, "line": None})
         self.assertEqual([v["layer"] for v in s["values"]], ["default", "env"])
         self.assertEqual(s["change"]["kind"], "launch")
-        self.assertTrue(s["change"]["command"].startswith("AGENTROUTE_LOCAL_MAX_TOKENS=VALUE "))
+        self.assertTrue(s["change"]["command"].startswith("AGENTROUTE_TIMEOUT_S=VALUE "))
         self.assertIs(s["live"], False)
         by = self.by_key(doc)
-        self.assertEqual(by["route.local_auth"]["value"], "(set)")
-        self.assertEqual(by["backends.default.auth"]["value"], "(set)")
+        # R7: AGENTROUTE_LOCAL_AUTH is not read, so no key shows it, set or not
+        self.assertNotIn("route.local_auth", by)
+        self.assertNotIn("backends.default.auth", by)
         run = self.run_a("describe", "config", "--json", AGENTROUTE_LOCAL_AUTH=WORD)
         self.assertNotIn(WORD.encode(), run.stdout + run.stderr)
-        self.unchanged(before)
-
-    # 4
-    def test_4_backends(self):
-        self.write_backends(json.dumps({"tortoise": {"url": "http://127.0.0.1:9911/",
-                                                     "model": "slowpoke"}}))
-        before = self.snapshot()
-        doc = self.config_read()
-        self.assertEqual(doc["layers"][1], {"name": "rig", "path": self.backends, "present": True,
-                                            "travels": False})
-        by = self.by_key(doc)
-        self.assertEqual(by["backends.tortoise.url"]["value"], "http://127.0.0.1:9911")
-        self.assertEqual(by["backends.tortoise.model"]["value"], "slowpoke")
-        self.assertIs(by["backends.tortoise.fold_system"]["value"], False)
-        self.assertIsNone(by["backends.tortoise.auth"]["value"])
-        self.assertEqual(by["backends.tortoise.url"]["source"],
-                         {"layer": "rig", "path": self.backends, "line": None})
-        self.assertIn("backends.default.url", by)
-        doc = self.config_read(AGENTROUTE_BACKENDS=json.dumps({"hare": {"url": "http://127.0.0.1:9922"}}))
-        by = self.by_key(doc)
-        self.assertNotIn("backends.tortoise.url", by)
-        self.assertEqual(by["backends.hare.url"]["value"], "http://127.0.0.1:9922")
-        self.assertEqual(by["backends.hare.url"]["source"], {"layer": "env", "path": None, "line": None})
         self.unchanged(before)
 
     # 5
     def test_5_every_variable_both_ways(self):
         before = self.snapshot()
-        keys = set(self.by_key(self.config_read()))
-        route = set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("agentroute"))) - {"BACKENDS"}
+        by = self.by_key(self.config_read())
+        keys = set(by)
+        self.assertEqual(by["route.local_default"]["change"]["kind"], "file")
+        route = (set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("agentroute"))) - {"BACKENDS"}
+                 - {n[len("AGENTROUTE_"):] for n in HARNESS_LIMITS})        # R22
         local = set(re.findall(r'(?m)^[A-Za-z_]+="?\$\{(CLAUDE_LOCAL_[A-Z0-9_]+):-',
                                read("claude-local")))
         rig = set(re.findall(r"\$\{(LOCALRIG_[A-Z0-9_]+):-", read("localrig")))
@@ -297,7 +393,8 @@ class Plug(unittest.TestCase):
         for group, names, cut in (("route", route, ""), ("local", local, "CLAUDE_LOCAL_"),
                                   ("rig", rig, "LOCALRIG_")):
             want = {"%s.%s" % (group, n[len(cut):].lower()) for n in names}
-            have = {k for k in keys if k.startswith(group + ".")}
+            # R4: route.local_default is the user file's key, no variable's
+            have = {k for k in keys if k.startswith(group + ".")} - {"route.local_default"}
             self.assertTrue(want, group)
             self.assertEqual(have, want, group)
         self.unchanged(before)
@@ -307,18 +404,19 @@ class Plug(unittest.TestCase):
         before = self.snapshot()
         doc = self.config_read("route.listen")
         self.assertEqual([s["key"] for s in doc["settings"]], ["route.listen"])
-        self.assertEqual(len(doc["layers"]), 4)
+        self.assertEqual(len(doc["layers"]), 3)               # R7: no rig layer
         self.assertEqual(self.config_read("nosuch")["settings"], [])
         self.unchanged(before)
-        self.write_backends("{not json")
+        # R1: a user file whose form the reader refuses is a warning naming the file and the line,
+        # and no provider
+        self.write_user("local_default: alpha\nproviders: [alpha]\n")
         before = self.snapshot()
         doc = self.config_read()
         self.assertIs(doc["ok"], True)
         self.assertEqual(doc["warnings"], [{"key": None, "reason": "unreadable", "value": None,
-                                            "path": self.backends, "line": None}])
-        self.assertIs(doc["layers"][1]["present"], True)
-        by = self.by_key(doc)
-        self.assertEqual(by["backends.default.url"]["value"], by["route.local_url"]["value"])
+                                            "path": self.user, "line": 2}])
+        self.assertIs(doc["layers"][2]["present"], True)
+        self.assertFalse([k for k in self.by_key(doc) if k.startswith("providers.")])
         self.unchanged(before)
 
     # 7
@@ -389,8 +487,10 @@ class Plug(unittest.TestCase):
         self.assertEqual(off, [])
         self.assertFalse([c for c in children if any("agentroute" in str(w) for w in c)], children)
         self.assertEqual(json.loads(out.getvalue())["failed"], 0)
-        # with a backends file the lane is set up: the router's rows, its fail a fail, exit 1
-        self.write_backends(json.dumps({"tortoise": {"url": "http://127.0.0.1:9911"}}))
+        # with a provider in the user file the lane is set up (R1, R7): the router's rows, its
+        # fail a fail, exit 1
+        self.write_user("providers:\n  tortoise:\n    kind: endpoint\n    url: http://127.0.0.1:9911\n"
+                        "    model: slowpoke\n")
         doc = self.answer(self.run_a("doctor", "--json"), 1)
         status = {c["name"]: c["status"] for c in doc["checks"]}
         self.assertEqual(status["router"], "fail")
@@ -406,12 +506,13 @@ class Plug(unittest.TestCase):
         self.assertIn("no local lane is set up here", out)
         self.assertNotIn("FAIL", out)
         self.assertNotIn("NOT ON PATH", out)
-        self.write_backends(json.dumps({"tortoise": {"url": "http://127.0.0.1:9911"}}))
+        self.write_user("providers:\n  tortoise:\n    kind: endpoint\n    url: http://127.0.0.1:9911\n"
+                        "    model: slowpoke\n")
         run2 = self.run_a("doctor")
         self.assertEqual(run2.returncode, 1, run2.stderr)
         out2 = run2.stdout.decode()
         self.assertRegex(out2, r"(?m)^  [x✗] router\b")
-        self.assertRegex(out2, r"(?m)^  ! backend tortoise\b")
+        self.assertRegex(out2, r"(?m)^  ! provider tortoise\b")    # R7: the table's row
 
     # 10
     def test_10_status(self):
@@ -471,34 +572,37 @@ class Plug(unittest.TestCase):
                  ({"LOCALRIG_LLAMA_PORT": "²"}, None)]
         for extra, text in cases:
             with self.subTest(extra=sorted(extra), file=bool(text)):
-                if os.path.exists(self.backends):
-                    os.remove(self.backends)
+                if os.path.exists(self.user):
+                    os.remove(self.user)
                 if text:
-                    self.write_backends(text)
+                    self.write_user(text)        # R7: the user file, where backends.json was
                 doc = self.strict(self.run_a("describe", "config", "--json", **extra))
                 self.assertIs(doc["ok"], True)
                 if text or extra.get("AGENTROUTE_BACKENDS") == deep:
                     self.assertEqual([w["reason"] for w in doc["warnings"]], ["unreadable"])
-                    self.assertIn("backends.default.url", self.by_key(doc))
+                    # the table's key is listed with no provider (R1, R4)
+                    self.assertIn("route.local_default", self.by_key(doc))
                 d_run = self.run_a("doctor", "--json", **extra)
                 self.assertIn(d_run.returncode, (0, 1, 3), d_run.stdout + d_run.stderr)
                 self.strict(d_run, d_run.returncode)
-        if os.path.exists(self.backends):
-            os.remove(self.backends)
+        if os.path.exists(self.user):
+            os.remove(self.user)
         by =self.by_key(self.strict(self.run_a("describe", "config", "--json",
                                                 AGENTROUTE_PING_AFTER_S="nan",
                                                 LOCALRIG_LLAMA_PORT="²")))
         self.assertEqual(by["route.ping_after_s"]["value"], "nan")
         self.assertEqual(by["rig.llama_port"]["value"], "²")
-        # a config folder the reads cannot look into: the router's file is no path here
+        # a config folder the reads cannot look into: the user file is its path, not there to
+        # read, and a warning that names it (R1; R7 retired the router's own file)
         locked = os.path.join(self.config, "agentik")
         os.makedirs(os.path.join(locked, "agents"), exist_ok=True)
         os.chmod(locked, 0)
         self.addCleanup(os.chmod, locked, 0o700)
         doc = self.strict(self.run_a("describe", "config", "--json"))
-        self.assertEqual(doc["layers"][1], {"name": "rig", "path": None, "present": False,
+        self.assertEqual(doc["layers"][2], {"name": "user", "path": self.user, "present": False,
                                             "travels": False})
-        self.assertIsNone(self.by_key(doc)["route.backends_file"]["value"])
+        self.assertEqual([(w["reason"], w["path"]) for w in doc["warnings"]],
+                         [("unreadable", self.user)])
         d_run = self.run_a("doctor", "--json")
         self.assertIn(d_run.returncode, (0, 1, 3), d_run.stdout + d_run.stderr)
         self.strict(d_run, d_run.returncode)
@@ -595,8 +699,9 @@ class Plug(unittest.TestCase):
                     self.assertEqual(s["source"], {"layer": "env", "path": None, "line": None})
                     self.assertEqual(s["values"][-1], {"layer": "env", "value": s["value"]})
                     self.assertEqual(s["default"], base[key]["default"])
-                    self.assertIs(doc["layers"][2]["present"], True)
-        self.assertTrue({"route.log", "rig.secrets_file", "backends.default.url"} <= moved, moved)
+                    self.assertEqual(doc["layers"][1]["name"], "env")   # R7: no rig layer
+                    self.assertIs(doc["layers"][1]["present"], True)
+        self.assertTrue({"route.log", "rig.secrets_file"} <= moved, moved)   # R7: no backends row
         s = self.by_key(self.config_read("route.log", AGENTROUTE_STATE_DIR="/srv/made-up/state"))
         s = s["route.log"]
         self.assertEqual(s["value"], "/srv/made-up/state/requests.jsonl")
@@ -608,43 +713,180 @@ class Plug(unittest.TestCase):
                                                     "local-backends.sops.yaml"))
         self.unchanged(before)
 
-    # review 1, R1-F3: backends.default.*'s line names a backend, and the line runs as printed
-    def test_14_default_line_runs(self):
+    # review 1, R1-F3's test of the backends.default.* rows and their `rig default` line is
+    # retired by R7: describe config has no backends row. In its place, R7's own statement: a
+    # backends file is not read, so it lists no row, sets up no lane and warns of nothing
+    def test_14_backends_file_not_read(self):
         self.write_backends(json.dumps({"tortoise": {"url": "http://127.0.0.1:9911",
                                                      "model": "slowpoke"}}))
+        before = self.snapshot()
+        doc = self.config_read()
+        self.assertEqual(doc["warnings"], [])
+        self.assertEqual([k for k in self.by_key(doc) if k.startswith(("backends.", "providers."))],
+                         [])
+        self.assertNotIn(self.backends, [layer["path"] for layer in doc["layers"]])
+        self.assertEqual(self.run_a("doctor", "--json").returncode, 0)
+        self.unchanged(before)
+
+    # review 1, B6 (brief 4, F6): the base's test_16, moved onto the provider table. A name
+    # that is no key segment is left out with one `unknown` warning, in the user file and
+    # under the harness's variable (where any JSON name is possible)
+    def test_16_provider_name_alphabet(self):
+        segment = re.compile(r"[a-z0-9_-]+\Z")
+        entry = {"kind": "endpoint", "url": "http://127.0.0.1:7", "model": "made-up-one"}
+        for where in ("file", "env"):
+            with self.subTest(where=where):
+                extra = {}
+                if where == "file":
+                    self.write_user("providers:\n  Big:\n    kind: endpoint\n    url: http://127.0.0.1:7\n"
+                                    "    model: made-up-one\n  ok-1_x:\n    kind: endpoint\n"
+                                    "    url: http://127.0.0.1:7\n    model: made-up-one\n")
+                    want = ["providers.Big"]
+                else:
+                    extra = {"AGENTROUTE_BACKENDS": json.dumps({"Big Name": entry, "": entry, "a.b": entry,
+                                                                 "ok-1_x": entry})}
+                    want = ["providers.", "providers.Big Name", "providers.a.b"]
+                doc = self.config_read(**extra)
+                for s in doc["settings"]:
+                    self.assertTrue(all(segment.match(p) for p in s["key"].split(".")), s["key"])
+                by = self.by_key(doc)
+                self.assertIn("providers.ok-1_x.url", by)
+                self.assertEqual(sorted(w["key"] for w in doc["warnings"]), want)
+                for w in doc["warnings"]:
+                    self.assertEqual(w["reason"], "unknown")
+                    self.assertEqual(w["path"], self.user if where == "file" else None)
+                    self.assertIsNone(w["line"])
+
+    # review 1, B6 (brief 4, F6): the base's test_17, moved onto the provider table. While
+    # AGENTROUTE_BACKENDS is set the user file is not read, so every providers.* key and
+    # local_default carry that variable's launch line, the file's nowhere
+    def test_17_providers_from_env_launch_line(self):
+        self.write_user("providers:\n  x:\n    kind: endpoint\n    url: http://127.0.0.1:7\n"
+                        "    model: mx\nlocal_default: x\n")
+        line = "AGENTROUTE_BACKENDS=VALUE agentik agents local"
+        values = ('{"default":{"kind":"endpoint","url":"http://127.0.0.1:3","model":"m"},"hare":{}}',
+                  '{"hare":{}}', "[")
+        for value in values:
+            with self.subTest(value=value):
+                doc = self.config_read(AGENTROUTE_BACKENDS=value)
+                keys = [s for s in doc["settings"]
+                        if s["key"].startswith("providers.") or s["key"] == "route.local_default"]
+                names = [s["key"] for s in keys]
+                if value != "[":
+                    self.assertIn("providers.hare.kind", names)
+                if value == values[0]:
+                    self.assertIn("providers.default.url", names)
+                self.assertNotIn("providers.x.url", names)
+                self.assertIn("route.local_default", names)
+                for s in keys:
+                    self.assertEqual(s["change"]["kind"], "launch", s["key"])
+                    self.assertEqual(s["change"]["command"], line, s["key"])
+                    self.assertIsNone(s["change"]["path"])
+                    self.assertIsNone(s["change"]["block"])
         by = self.by_key(self.config_read())
-        lines = {by["backends.default.%s" % f]["change"]["command"]
-                 for f in ("url", "model", "auth", "fold_system")}
-        self.assertEqual(lines, {"agentik agents rig default BACKEND"})
-        change = by["backends.default.url"]["change"]
-        self.assertEqual(change["kind"], "command")
-        self.assertIn("backend's name", change["note"])
-        self.assertNotIn("VALUE", change["command"])
-        words = change["command"].replace("BACKEND", "tortoise").split()
-        self.assertEqual(words[:2], ["agentik", "agents"])
-        run = self.run_a(*words[2:])
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        by = self.by_key(self.config_read())
-        self.assertEqual(by["backends.default.url"]["value"], "http://127.0.0.1:9911")
-        self.assertEqual(by["backends.default.model"]["value"], "slowpoke")
-        self.assertEqual(by["backends.default.url"]["source"]["layer"], "rig")
+        for key in ("providers.x.url", "route.local_default"):
+            self.assertEqual((by[key]["change"]["kind"], by[key]["change"]["path"],
+                              by[key]["change"]["block"]), ("file", self.user, "providers"), key)
+
+    # review 1, B5 (brief 4, F5, R22): beside a user file the four harness limit variables
+    # govern nothing, so no row names them, set or not
+    def test_26_harness_limits_no_row(self):
+        self.write_user("providers:\n  v:\n    kind: endpoint\n    url: http://127.0.0.1:7\n"
+                        "    model: made-up-one\nlocal_default: v\n")
+        four = dict(zip(HARNESS_LIMITS, ("5", "9", "low", "low")))
+        for extra in ({}, four):
+            with self.subTest(set=bool(extra)):
+                doc = self.config_read(**extra)
+                self.assertIn("providers.v.url", self.by_key(doc))
+                for s in doc["settings"]:
+                    self.assertNotIn(s["key"], HARNESS_LIMIT_KEYS)
+                    said = json.dumps(s)
+                    for name in HARNESS_LIMITS:
+                        self.assertNotIn(name, said, s["key"])
+
+    # review 1, B1 and B3 (brief 4, F1, F3): a url urlsplit refuses is listed and answers, and a
+    # user file that is a FIFO is a fault of the file inside 3 s, never a wait
+    def test_27_unsplittable_url_and_fifo(self):
+        for bad in ("http://[::1", "http://exa\u2100mple.test"):
+            with self.subTest(url=bad):
+                self.write_user('providers:\n  bad:\n    kind: endpoint\n    url: "%s"\n'
+                                "    model: made-up-one\n  v:\n    kind: endpoint\n"
+                                "    url: http://127.0.0.1:7\n    model: made-up-one\nlocal_default: v\n" % bad)
+                run = self.run_a("describe", "config", "--json")
+                self.assertNotIn(b"Traceback", run.stdout + run.stderr)
+                by = self.by_key(self.answer(run))
+                self.assertEqual(by["providers.bad.url"]["value"], bad)
+                self.assertEqual(by["providers.v.url"]["value"], "http://127.0.0.1:7")
+        os.remove(self.user)
+        os.mkfifo(self.user)
+        start = time.monotonic()
+        try:
+            run = subprocess.run(SANDBOX + [A, "describe", "config", "--json"], cwd=self.t,
+                                 env=self.env(), capture_output=True, timeout=3)
+        except subprocess.TimeoutExpired:
+            self.fail("describe config still blocked on a FIFO after 3 s")
+        self.assertLess(time.monotonic() - start, 3)
+        doc = self.answer(run)
+        self.assertEqual([(w["reason"], w["path"]) for w in doc["warnings"]], [("unreadable", self.user)])
+        self.assertEqual([k for k in self.by_key(doc) if k.startswith("providers.")], [])
+
+    # C2 of the row's third build (R15): with no wrapper, HOME a temp folder is not the account's
+    # home, so the read names the fault and the two homes, lists no provider and shows no value
+    def test_25_home_fault_stated(self):
+        self.write_user("providers:\n  alpha:\n    kind: endpoint\n    url: http://127.0.0.1:9\n"
+                        "    model: made-up-one\n    credential_env: T_MADE_UP_KEY\n"
+                        "local_default: alpha\n")
+        bare = {"AGENTIK_PYTHON": "/usr/bin/python3", "T_MADE_UP_KEY": WORD}
+        run = self.run_a("describe", "config", "--json", **bare)
+        doc = self.strict(run)
+        self.assertIs(doc["ok"], True)
+        self.assertEqual(len(doc["warnings"]), 1, doc["warnings"])
+        w = doc["warnings"][0]
+        self.assertEqual((w["key"], w["reason"], w["path"], w["line"]),
+                         (None, "home.differs", None, None))
+        account = pwd.getpwuid(os.getuid()).pw_dir
+        self.assertIn("HOME is %s and the account's home is %s" % (self.home, account), w["value"])
+        by = self.by_key(doc)
+        self.assertEqual([k for k in by if k.startswith("providers.")], [])
+        self.assertIsNone(by["route.local_default"]["value"])
+        self.assertNotIn(WORD.encode(), run.stdout + run.stderr)
+        self.assertNotIn(b"Traceback", run.stderr)
+        # the plain form (no --json) is the read's usage refusal, as at the base: exit 2, nothing
+        # on stdout, no traceback
+        run = self.run_a("describe", "config", **bare)
+        self.assertEqual((run.returncode, run.stdout), (2, b""))
+        self.assertNotIn(b"Traceback", run.stderr)
+        # home.none, in process: the password database gives no absolute home
+        plug = load_plug()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(), clear=True), \
+                mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir="")):
+            self.assertEqual(plug.main(["0.0.0-test", "describe", "config", "--json"], out=out), 0)
+        doc = json.loads(out.getvalue())
+        self.assertEqual([(w["reason"], w["path"]) for w in doc["warnings"]], [("home.none", None)])
+        self.assertIn("gives this account no absolute home", doc["warnings"][0]["value"])
+        self.assertEqual([k for k in self.by_key(doc) if k.startswith("providers.")], [])
 
     # review 2, R2-F1: a non-finite number at any depth of a field is its text, and the read
     # stays one strict object, ok true
     def test_15_nested_non_finite(self):
+        # R7: JSON reaches the table only through the harness's AGENTROUTE_BACKENDS, where
+        # backends.json was; its rows are the table's, providers.<name>.<field>
         deep = "[" * 900 + "NaN" + "]" * 900
-        self.write_backends('{"x":{"url":"http://127.0.0.1:9","model":[NaN, 1],"auth":"%s",'
-                            '"fold_system":%s}}' % (WORD, deep))
+        held = ('{"x":{"url":"http://127.0.0.1:9","model":[NaN, 1],"auth":"%s",'
+                '"fold_system":%s}}' % (WORD, deep))
         before = self.snapshot()
-        run = self.run_a("describe", "config", "--json")
+        run = self.run_a("describe", "config", "--json", AGENTROUTE_BACKENDS=held)
         doc = self.strict(run)
         self.assertIs(doc["ok"], True)
         self.assertEqual(doc["warnings"], [])
         by = self.by_key(doc)
-        self.assertEqual(by["backends.x.model"]["value"], ["nan", 1])
-        self.assertEqual(by["backends.x.url"]["value"], "http://127.0.0.1:9")
+        self.assertEqual(by["providers.x.model"]["value"], ["nan", 1])
+        self.assertEqual(by["providers.x.url"]["value"], "http://127.0.0.1:9")
+        self.assertEqual(by["providers.x.fold_system"]["value"],
+                         json.loads(deep.replace("NaN", '"nan"')))
         self.assertNotIn(WORD.encode(), run.stdout + run.stderr)
-        run = self.run_a("describe", "config", "--json", "backends.x.model",
+        run = self.run_a("describe", "config", "--json", "providers.x.model",
                          AGENTROUTE_BACKENDS='{"x":{"model":{"a":Infinity,"b":[-Infinity]}}}')
         doc = self.strict(run)
         self.assertEqual(doc["settings"][0]["value"], {"a": "inf", "b": ["-inf"]})
@@ -652,80 +894,6 @@ class Plug(unittest.TestCase):
         self.assertEqual(plug.plain((float("nan"), {"k": [float("inf")]})), ["nan", {"k": ["inf"]}])
         self.unchanged(before)
 
-    # review 2, R2-F2: every key is a dotted path of [a-z0-9_-] segments; a backend whose name
-    # is not is left out with one warning that names it
-    def test_16_backend_name_alphabet(self):
-        segment = re.compile(r"[a-z0-9_-]+\Z")
-        names = {"Big Name": {}, "": {}, "a.b": {}, "ok-1_x": {}}
-        for where in ("file", "env"):
-            with self.subTest(where=where):
-                extra = {}
-                if where == "file":
-                    self.write_backends(json.dumps(names))
-                else:
-                    extra = {"AGENTROUTE_BACKENDS": json.dumps(names)}
-                doc = self.config_read(**extra)
-                for s in doc["settings"]:
-                    self.assertTrue(all(segment.match(p) for p in s["key"].split(".")), s["key"])
-                by = self.by_key(doc)
-                self.assertIn("backends.ok-1_x.url", by)
-                warned = sorted(w["key"] for w in doc["warnings"])
-                self.assertEqual(warned, ["backends.", "backends.Big Name", "backends.a.b"])
-                for w in doc["warnings"]:
-                    self.assertEqual(w["reason"], "unknown")
-                    self.assertEqual(w["path"], self.backends if where == "file" else None)
-                    self.assertIsNone(w["line"])
-
-    # review 2, R2-F3: while AGENTROUTE_BACKENDS is set the rig's file is not read, so every
-    # backends.* key's line is that variable's launch line, the rig's line nowhere
-    def test_17_backends_from_env_launch_line(self):
-        self.write_backends(json.dumps({"x": {"url": "http://127.0.0.1:7", "model": "mx"}}))
-        line = "AGENTROUTE_BACKENDS=VALUE agentik agents local"
-        for value in ('{"default":{"url":"http://127.0.0.1:3"},"hare":{}}', '{"hare":{}}', "["):
-            with self.subTest(value=value):
-                doc = self.config_read(AGENTROUTE_BACKENDS=value)
-                keys = [s for s in doc["settings"] if s["key"].startswith("backends.")]
-                self.assertIn("backends.default.url", [s["key"] for s in keys])
-                self.assertNotIn("backends.x.url", [s["key"] for s in keys])
-                for s in keys:
-                    self.assertEqual(s["change"]["kind"], "launch", s["key"])
-                    self.assertEqual(s["change"]["command"], line, s["key"])
-                    self.assertIsNone(s["change"]["path"])
-                    self.assertIsNone(s["change"]["block"])
-        by = self.by_key(self.config_read())
-        self.assertEqual(by["backends.default.url"]["change"]["command"],
-                         "agentik agents rig default BACKEND")
-        self.assertEqual(by["backends.x.url"]["change"]["command"], "agentik agents rig up x")
-
-    # review 2, R2-F4: a field the file leaves out and the router fills takes the source and the
-    # rows of what fills it, never the file's
-    def test_18_filled_field_source(self):
-        self.write_backends(json.dumps({"x": {"model": "mx"}, "y": {"url": "http://127.0.0.1:9"}}))
-        rig = {"layer": "rig", "path": self.backends, "line": None}
-        by = self.by_key(self.config_read(AGENTROUTE_LOCAL_URL="http://127.0.0.1:7",
-                                          AGENTROUTE_LOCAL_MODEL="made-up-model"))
-        for key, value in (("backends.x.url", "http://127.0.0.1:7"),
-                           ("backends.y.model", "made-up-model")):
-            with self.subTest(key=key):
-                s = by[key]
-                self.assertEqual(s["value"], value)
-                self.assertEqual(s["source"], {"layer": "env", "path": None, "line": None})
-                self.assertEqual(s["values"][-1], {"layer": "env", "value": value})
-                self.assertNotIn("rig", [v["layer"] for v in s["values"]])
-        self.assertEqual(by["backends.x.model"]["source"], rig)
-        self.assertEqual(by["backends.y.url"]["source"], rig)
-        by = self.by_key(self.config_read())
-        for key in ("backends.x.url", "backends.x.auth", "backends.x.fold_system",
-                    "backends.y.model"):
-            with self.subTest(key=key, env=False):
-                self.assertEqual(by[key]["source"]["layer"], "default")
-                self.assertNotIn("rig", [v["layer"] for v in by[key]["values"]])
-        self.assertEqual(by["backends.x.model"]["values"][-1]["layer"], "rig")
-
-    # row ak7b-router-note: a lane set up whose router nothing answers on is a note in both
-    # doctors; the router's own check gates as before. Each run below is under a sandbox that
-    # lets loopback through and nothing else; every address it asks is a loopback port bound
-    # and closed here, so nothing listens on it (or a listener of this test's own)
     def free_port(self):
         s = socket.socket()
         s.bind(("127.0.0.1", 0))
@@ -734,15 +902,20 @@ class Plug(unittest.TestCase):
         return port
 
     def set_up_lane(self, listen=None):
-        """The lane set up by a backends file in the made-up home; the router's address and the
-        upstream are free loopback ports (the router reads its address from a variable only)."""
-        self.write_backends(json.dumps({"default": {
-            "url": "http://127.0.0.1:%d" % self.free_port(), "model": "made-up-model"}}))
+        """The lane set up by the provider table in the made-up home's user file (R1, R7); the
+        router's address, the provider and the upstream are free loopback ports (the router reads
+        its address from a variable only)."""
+        self.write_user("providers:\n  default:\n    kind: endpoint\n    url: http://127.0.0.1:%d\n"
+                        "    model: made-up-model\nlocal_default: default\n" % self.free_port())
         self.listen = listen or "127.0.0.1:%d" % self.free_port()
         return {"AGENTROUTE_LISTEN": self.listen,
                 "AGENTROUTE_UPSTREAM": "http://127.0.0.1:%d" % self.free_port()}
 
     def run_loop(self, argv, **extra):
+        """The run under the loopback sandbox; a router started by its interpreter is started by
+        the roots wrapper's shim, so it reads the temp home's user file (R15)."""
+        if argv[0] == sys.executable:
+            argv = [self.shim] + argv[1:]
         return subprocess.run(LOOPBACK + argv, cwd=self.t, env=self.env(**extra),
                               capture_output=True, timeout=60)
 
@@ -787,7 +960,7 @@ class Plug(unittest.TestCase):
         self.assertEqual(doc["failed"], sum(c["status"] == "fail" for c in doc["checks"]))
         names = [c["name"] for c in doc["checks"]]
         self.assertIn("upstream", names)
-        self.assertIn("backend default", names)
+        self.assertIn("provider default", names)       # R7: the table's row, not backends.json's
         for c in doc["checks"]:
             self.assertEqual(set(c), {"name", "status", "detail", "remedy"})
 

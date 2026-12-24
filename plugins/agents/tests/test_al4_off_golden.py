@@ -3,8 +3,12 @@
 
 Part A, always: the launcher's stdout, stderr and exit, bare and for help, --help, status,
 status --json, doctor, install-cli --prefix and an unknown verb, and each hook's for a fixture
-event, are byte-equal between this tree and a copy of it with plugin/lib/apilane/ removed, in three
-off homes: no user file; `api:` with `enabled: false`; other keys only. Part B, while the branch is
+event, are byte-equal between this tree and a copy of it without the lane, in three off homes: no
+user file; `api:` with `enabled: false`; other keys only. The copy's plugin/lib/apilane/ holds the
+package file and the modules agents_providers.py imports (SHARED: the user file's parser and its
+paths), and no other file of the lane: the provider table is read through those two with the lane
+off as well (design/64 3.1), and the plugin always ships them. A test holds SHARED to the imports of
+agents_providers.py and of the shared modules, so a further one fails until it is named here. Part B, while the branch is
 ahead of main: the same captures are byte-equal to a `git archive` of the merge base. The homes
 hold a seat and a helper, so rows exist. Masked: `generated`, a row's `elapsed_s`, the temp paths,
 the frozen tree's hash. `doctor` runs only under a sandbox-exec profile that denies the network;
@@ -16,6 +20,7 @@ bare call, help, --help and the unknown verb against a base before packet ux12-a
 changed them on purpose (the word named and every verb listed; the help in the new names alone).
 """
 
+import ast
 import json
 import os
 import re
@@ -41,6 +46,30 @@ EVENTS = {
     "UserPromptSubmit": {"session_id": "s-golden", "hook_event_name": "UserPromptSubmit",
                          "prompt": "hi"},
 }
+
+# The lane's modules that agents_providers.py imports: all the copy without the lane keeps of it.
+SHARED = ("config", "paths")
+
+
+def lane_imports(path):
+    """The apilane modules a file's import statements name, wherever they stand in it: `from apilane
+    import x`, `from apilane.x import y` and `import apilane.x`; inside the package, `from . import
+    x` and `from .x import y` too."""
+    with open(path, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(a.name.split(".")[1] for a in node.names if a.name.startswith("apilane."))
+        elif isinstance(node, ast.ImportFrom):
+            whole = node.module or ""
+            if node.level:
+                whole = ("apilane." + whole).rstrip(".")
+            if whole == "apilane":
+                names.update(a.name for a in node.names)
+            elif whole.startswith("apilane."):
+                names.add(whole.split(".")[1])
+    return names
 
 
 def git(*argv):
@@ -145,7 +174,11 @@ class OffGolden(unittest.TestCase):
             dst = os.path.join(cls.t, name, "plugin")
             shutil.copytree(PLUGIN, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
             cls.trees[name] = dst
-        shutil.rmtree(os.path.join(cls.trees["bare"], "lib", "apilane"))
+        lane = os.path.join(cls.trees["bare"], "lib", "apilane")
+        shutil.rmtree(lane)
+        os.makedirs(lane)
+        for name in ("__init__",) + SHARED:
+            shutil.copy2(os.path.join(PLUGIN, "lib", "apilane", name + ".py"), lane)
         cls.base = merge_base()
         if cls.base:
             dst = os.path.join(cls.t, "base")
@@ -226,6 +259,14 @@ class OffGolden(unittest.TestCase):
                     got = {tree: self.hooks(tree, home, event) for tree in ("this",) + others}
                     for other in others:
                         self.assertEqual(got["this"], got[other])
+
+    def test_a_the_copy_keeps_what_the_provider_table_imports(self):
+        lib = os.path.join(PLUGIN, "lib")
+        self.assertEqual(lane_imports(os.path.join(lib, "agents_providers.py")), set(SHARED))
+        for name in SHARED:         # a shared module that imports another of the lane's shares it too
+            self.assertLessEqual(lane_imports(os.path.join(lib, "apilane", name + ".py")), set(SHARED), name)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.trees["bare"], "lib", "apilane"))),
+                         sorted(n + ".py" for n in ("__init__",) + SHARED))
 
     def test_a_without_the_lane(self):
         self.compare(("bare",))

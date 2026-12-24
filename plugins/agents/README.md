@@ -39,7 +39,7 @@ agentik agents doctor
 
 From a checkout, `make install` runs the same `install-cli` (it refuses a dirty tree; `PREFIX=` moves it), and `make uninstall` removes what it wrote.
 
-It needs `bash`, `/usr/bin/python3` (3.9 or later; the tools are stdlib only) and Claude Code. The plugin gives `/agents:status`, `/agents:delegate-local`, `/agents:install-cli`, the agents `agents:local-explore`, `agents:local-summarize`, `agents:local-review`, `agents:local-implement`, `agents:local-test` and `agents:scribe`, and the skill `local-delegation`.
+It needs `bash`, `/usr/bin/python3` (3.9 or later; the tools are stdlib only) and Claude Code. The plugin gives `/agents:status`, `/agents:delegate-local`, `/agents:install-cli`, the agents `agents:local-explore`, `agents:local-summarize`, `agents:local-review` and `agents:scribe`, and the skill `local-delegation`.
 
 ## The verbs
 

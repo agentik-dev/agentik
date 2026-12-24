@@ -75,11 +75,13 @@ READS = [
 # in a shell script, its default after it; `verb` is the line a `launch` change starts.
 SETTINGS = [
     {"group": "route", "script": "agentroute", "read": "python", "prefix": "AGENTROUTE_",
-     "skip": ("BACKENDS",), "verb": "agentik agents local",
+     # R22: the harness's four limit variables govern nothing under the provider table (R7),
+     # so they are no row, as AGENTROUTE_BACKENDS is none
+     "skip": ("BACKENDS", "LOCAL_MAX_TOKENS", "LOCAL_CONCURRENCY", "LOCAL_DEFAULT_EFFORT",
+              "LOCAL_MAX_EFFORT"), "verb": "agentik agents local",
      "note": "The router reads it when it starts; a shell profile keeps it."},
-    {"group": "backends", "script": "agentroute", "read": "backends", "prefix": "AGENTROUTE_",
-     "variable": "BACKENDS",
-     "note": "The rig writes the file, and a hand edit is lost at its next up or down."},
+    {"group": "providers", "read": "providers", "prefix": "AGENTROUTE_", "variable": "BACKENDS",
+     "note": "The user file is edited by hand; the router reads it when it starts."},
     {"group": "local", "script": "claude-local", "read": "shell", "prefix": "CLAUDE_LOCAL_",
      "pattern": r'(?m)^\s*[A-Za-z_][A-Za-z0-9_]*="?\$\{(CLAUDE_LOCAL_[A-Z0-9_]+):-',
      "verb": "agentik agents local",
@@ -104,17 +106,9 @@ CHOICES = {"local.explore": ["local", "inherit"]}
 SUMMARIES = {
     "route.listen": "The loopback address the router listens on.",
     "route.upstream": "Where the router sends a request for a Claude model, its headers untouched.",
-    "route.local_url": "The backend a `local/default` request is sent to.",
-    "route.local_model": "The model a `local/default` request runs on.",
     "route.local_models": "More model names the router sends to the local backend, comma-separated.",
-    "route.local_auth": "The authorization header the router sends to the default local backend.",
-    "route.local_default_effort": "The effort a local request gets when it names none.",
-    "route.local_max_effort": "The highest effort a local request may ask for.",
-    "route.local_max_tokens": "The most output tokens a local request may ask for.",
-    "route.local_concurrency": "How many local requests run at once; the rest wait their turn.",
     "route.local_strip_token_reminder": "Whether a local request loses the token reminder that "
                                         "defeats the prompt cache.",
-    "route.backends_file": "The file the router reads its backends from, which the rig writes.",
     "route.ping_after_s": "The seconds a silent stream waits before the router sends a ping.",
     "route.ping_every_s": "The seconds between the pings the router sends while a stream is silent.",
     "route.timeout_s": "The seconds the router waits on a backend before it gives up.",
@@ -130,11 +124,13 @@ SUMMARIES = {
     "api.check_wall_sec": "The most seconds of wall clock one check command of a writing job may run.",
     "api.check_memory_mb": "The most resident memory, in MB, one check command of a writing job may use.",
     "route.log": "The file the router writes one line a request to: sizes and names, never content.",
-    "backends.*.url": "Where this backend answers.",
-    "backends.*.model": "The model this backend serves when a request names none.",
-    "backends.*.fold_system": "Whether a later system message is folded into the first, for "
-                              "templates that refuse it.",
-    "backends.*.auth": "The authorization header the router sends to this backend.",
+    "route.local_default": "The provider that local/default and a model with a tag go to.",
+    "providers.*.kind": "Whether this provider is a Messages API endpoint or Anthropic's own.",
+    "providers.*.url": "Where this provider answers; any user information is not shown.",
+    "providers.*.model": "The model id this provider serves when a request names none.",
+    "providers.*.credential_env": "The variable whose value the router sends as x-api-key.",
+    "providers.*.headers_env.*": "The variable whose value the router sends as this header.",
+    "providers.*": "A key of this provider's entry in the provider table.",
     "local.subagent": "The model a subagent that names none runs on in a local session.",
     "local.explore": "Whether the built-in Explore agent runs on the local model or the session's.",
     "rig.ollama_url": "Where Ollama answers; the mlx backend is served from it.",
@@ -431,88 +427,70 @@ def from_env(row, found):
     return out
 
 
-def read_backends(row, route, state):
-    """The router's backends (load_backends, then its setdefault and its fill), each field a
-    setting; an unreadable source is a warning and the router's empty map, as the router does."""
-    var = row["prefix"] + row["variable"]
-    file = route["route.backends_file"]["value"]
-    raw, origin, path = os.environ.get(var, ""), "env", None
-    if not raw and exists(file):
-        origin, path = "rig", file
-        try:
-            with open(file, encoding="utf-8") as handle:
-                raw = handle.read()
-        except (OSError, UnicodeDecodeError):
-            raw = None
-    found = {}
-    if raw is None or raw:
-        try:
-            found = json.loads(raw)
-            if not isinstance(found, dict):
-                raise ValueError("not an object")
-        except (TypeError, ValueError, RecursionError):  # RecursionError: nested past the limit
-            print("agents: %s is not a JSON object; ignoring it, as the router does"
-                  % (path or var), file=sys.stderr)
-            state["warnings"].append({"key": None, "reason": "unreadable", "value": None,
-                                      "path": path, "line": None})
-            found = {}
-    url, model = route["route.local_url"], route["route.local_model"]
-    auth = route["route.local_auth"]
-    origins = {name: origin for name in found}
-    if "default" not in found:
-        found["default"] = {"url": url["value"], "model": model["value"],
-                            "auth": state["local_auth"]}
-        origins["default"] = "router"
-    for name in list(found):
-        if not isinstance(found[name], dict):
-            del found[name]
-        elif not SEGMENT.match(name):
-            # a key is [a-z0-9_-] segments (the contract's §4), so the read leaves out a backend
-            # whose name is not one, and says so once; the router still takes it (review 2, R2-F2)
-            state["warnings"].append({"key": "backends.%s" % name, "reason": "unknown",
-                                      "value": None, "path": path, "line": None})
-            del found[name]
-    if "default" not in found:
-        found["default"] = {"url": url["value"], "model": model["value"], "auth": ""}
-        origins["default"] = "router"
-    out = []
-    for name, b in found.items():
-        filled = {"url": str(b.get("url") or url["value"]).rstrip("/"),
-                  "model": b.get("model", model["value"]), "auth": b.get("auth", ""),
-                  "fold_system": b.get("fold_system", False)}
-        # default is set by naming a backend the rig declares, never by a value (review 1, R1-F3)
-        command, note = (("agentik agents rig default BACKEND", DEFAULT_NOTE) if name == "default"
-                         else ("agentik agents rig up %s" % name, row["note"]))
-        change = {"kind": "command", "command": command, "path": None, "block": None,
-                  "note": note}
-        if set_(var):
-            # while the variable is set the router reads no file, so a rig line, which writes
-            # the file, changes nothing here: the line is the variable's (review 2, R2-F3)
-            change = {"kind": "launch", "command": "%s=VALUE agentik agents local" % var,
-                      "path": None, "block": None, "note": ENV_BACKENDS_NOTE}
-        feeds = {"url": url, "model": model, "auth": auth}
-        # the fields the file or the variable sets; the router fills the others as it loads
-        given = {"url": bool(b.get("url")), "model": "model" in b, "auth": "auth" in b,
-                 "fold_system": "fold_system" in b}
-        for field, kind in BACKEND_FIELDS:
-            default, values = None, None
-            if name == "default":
-                default = {"url": url["default"], "model": model["default"],
-                           "fold_system": False}.get(field)
-            if origins[name] == "router":
-                source = feeds[field]["source"] if field in feeds else DEFAULT
-            elif not given[field]:
-                # a field the router fills takes the source and the rows of what fills it:
-                # route.local_url or route.local_model, else what ships (review 2, R2-F4)
-                feed = feeds.get(field) if field in ("url", "model") else None
-                source = feed["source"] if feed else DEFAULT
-                values = [dict(v) for v in feed["values"]] if feed else None
-            elif origins[name] == "rig":
-                source = {"layer": "rig", "path": path, "line": None}
-            else:
-                source = ENV
-            out.append(setting("backends.%s.%s" % (name, field), filled[field], default, kind,
-                               source, change, values))
+PROVIDER_TYPES = {"context_tokens": "integer", "max_output_tokens": "integer",
+                  "max_concurrency": "integer", "max_turns": "integer", "max_total_tokens": "integer",
+                  "stream_idle_sec": "integer", "fold_system": "boolean", "compat_proxy": "boolean"}
+PROVIDER_SHOWN = ("context_tokens", "max_output_tokens", "default_effort", "max_effort",
+                  "max_concurrency", "max_turns", "max_total_tokens", "stream_idle_sec",
+                  "fold_system", "compat_proxy", "models_url", "credential_env")
+
+
+def read_providers(row, state, roots=None):
+    """The provider table (R9): each provider's name, kind, url with any user information
+    hidden, model, limits and the names of its variables, never a value; and local_default.
+    A limit the entry does not declare is listed with no value. A file the reader refuses is a
+    warning and no provider, as the router serves none; so is a home the job runner's paths
+    refuse (R15), whose warning's reason is the fault's code and whose value names the two homes."""
+    import agents_providers as prov
+    table = prov.load(roots=roots)
+    if isinstance(table.fault, prov.HomeFault):
+        state["warnings"].append({"key": None, "reason": table.fault.code,
+                                  "value": table.fault.why, "path": None, "line": None})
+    elif table.fault:
+        f = table.fault
+        state["warnings"].append({"key": None, "reason": "unreadable", "value": None,
+                                  "path": f.path if table.path else None,
+                                  "line": f.line if table.path else None})
+    change = {"kind": "file", "command": None, "path": table.path, "block": "providers",
+              "note": row["note"]}
+    if table.harness:
+        change = {"kind": "launch", "command": "%s%s=VALUE agentik agents local"
+                  % (row["prefix"], row["variable"]), "path": None, "block": None,
+                  "note": ENV_BACKENDS_NOTE}
+
+    def src(path_key, given):
+        if not given:
+            return DEFAULT
+        if table.harness:
+            return ENV
+        return {"layer": "user", "path": table.path, "line": table.lines.get(path_key)}
+    out = [setting("route.local_default", table.local_default, None, "string",
+                   src("local_default", table.local_default is not None), change)]
+    for name, p in table.providers.items():
+        if not SEGMENT.match(name):
+            state["warnings"].append({"key": "providers.%s" % name, "reason": "unknown",
+                                      "value": None, "path": table.path, "line": None})
+            continue
+        e = p.entry
+        url = e.get("url")
+        fields = [("kind", e.get("kind"), "kind" in e),
+                  ("url", prov.shown_url(url) if isinstance(url, str) else url, "url" in e),
+                  ("model", e.get("model"), "model" in e)]
+        for k in PROVIDER_SHOWN:
+            v = e.get(k)
+            if k == "models_url" and isinstance(v, str):
+                v = prov.shown_url(v)
+            if k in prov.LIMIT_KEYS or k in e:
+                fields.append((k, v, k in e))
+        for group in ("headers_env", "models"):
+            if isinstance(e.get(group), dict):
+                for sub, v in e[group].items():
+                    if SEGMENT.match(str(sub).lower()):
+                        fields.append(("%s.%s" % (group, str(sub).lower()), v, True))
+        for field, value, given in fields:
+            kind = PROVIDER_TYPES.get(field, "string")
+            out.append(setting("providers.%s.%s" % (name, field), plain(value), None, kind,
+                               src("providers.%s.%s" % (name, field.split(".")[0]), given), change))
     return out
 
 
@@ -582,11 +560,11 @@ def api_settings(roots):
 
 
 def config(key=None, roots=None):
-    state = {"warnings": [], "local_auth": os.environ.get("AGENTROUTE_LOCAL_AUTH", "")}
+    state = {"warnings": []}
     settings, route, any_set = [], {}, False
     for row in SETTINGS:
-        if row["read"] == "backends":
-            got = read_backends(row, route, state)
+        if row["read"] == "providers":
+            got = read_providers(row, state, roots)
             any_set = any_set or set_(row["prefix"] + row["variable"])
         else:
             found = read_python(row) if row["read"] == "python" else read_shell(row)
@@ -596,13 +574,14 @@ def config(key=None, roots=None):
         if row["group"] == "route":
             route = {s["key"]: s for s in got}
         settings.extend(got)
-    file = route["route.backends_file"]["value"]
-    file = file if isinstance(file, str) else None
     roots = api_roots(roots)
     settings.extend(api_settings(roots))
-    user = roots.config if roots is not None else None
+    import agents_providers
+    try:
+        user = agents_providers.user_file(roots=roots)
+    except agents_providers.HomeFault:
+        user = None
     layers = [{"name": "default", "path": None, "present": True, "travels": False},
-              {"name": "rig", "path": file, "present": exists(file), "travels": False},
               {"name": "env", "path": None, "present": any_set, "travels": False},
               {"name": "user", "path": user, "present": exists(user), "travels": False}]
     if key is not None:
@@ -636,7 +615,7 @@ def describe(version, lane=None, roots=None):
 
 # --------------------------------------------------------------------------- the doctor
 def lane_set_up():
-    """A local lane is set up here when the backends file exists, any AGENTROUTE_* variable is
+    """A local lane is set up here when the provider table declares a provider, any AGENTROUTE_* variable is
     set, or something answers a loopback connect on the router's address inside 1 s."""
     if any(k.startswith("AGENTROUTE_") and v for k, v in os.environ.items()):
         return True
@@ -645,7 +624,8 @@ def lane_set_up():
         if row["read"] == "python":
             route = {"%s.%s" % (row["group"], f[0].lower()): f[1] for f in read_python(row)}
             break
-    if os.path.exists(str(route.get("route.backends_file", ""))):
+    import agents_providers
+    if agents_providers.load().providers:
         return True
     host, _, port = str(route.get("route.listen", "")).rpartition(":")
     host = host.strip("[]")

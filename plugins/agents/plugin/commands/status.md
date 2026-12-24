@@ -1,10 +1,10 @@
 ---
 allowed-tools: Bash(agentik-agents *), Bash(echo:*)
-description: What each agent on this Mac does now, and whether the local lane is usable
+description: What each agent on this computer does now, and whether the local lane is usable
 disable-model-invocation: false
 ---
 
-Report what the agents on this Mac are doing. Run, in order, and relay the results plainly.
+Report what the agents on this computer are doing. Run, in order, and relay the results plainly.
 Call `agentik-agents` by its bare name; if it is not on PATH, say that `/agents:install-cli`
 in a session puts it there, and stop.
 

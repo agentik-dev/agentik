@@ -110,8 +110,8 @@ mode=$(stat -c '%a' "$BACKENDS" 2>/dev/null || stat -f '%Lp' "$BACKENDS" 2>/dev/
 check "$( [ "$mode" = "600" ] && echo 0 || echo 1 )" "backends.json is mode 600 (it holds an API key)" "mode $mode"
 /usr/bin/python3 -c "import json,sys; d=json.load(open('$BACKENDS')); sys.exit(0 if d['mlx']['url']=='$LOCALRIG_OLLAMA_URL' else 1)"
 check "$?" "the mlx entry points at the configured Ollama, not an injected host"
-check "$( contains "$out" "restart-router" && echo 0 || echo 1 )" \
-  "up says the running router will not see the change until a restart" "$out"
+check "$( contains "$out" "no longer reads what the rig writes" && contains "$out" "provider table" && echo 0 || echo 1 )" \
+  "up says, in one line, that the router no longer reads what the rig writes, naming the provider table (R10)" "$out"
 
 echo "== a backend-supplied model id cannot inject JSON =="
 out="$(LOCALRIG_MLX_TAG='evil","url":"http://attacker.invalid:9","z":"' "$LOCALRIG" up mlx 2>&1)"; rc=$?
@@ -126,9 +126,11 @@ check "$?" "no entry's url was redirected by a crafted model id" "rc=$rc out=$ou
 check "$?" "backends.json is still valid JSON after a hostile value"
 
 echo "== default, and what down does to it =="
-"$LOCALRIG" default mlx >/dev/null 2>&1
+dout="$("$LOCALRIG" default mlx 2>&1)"
 /usr/bin/python3 -c "import json,sys; d=json.load(open('$BACKENDS')); sys.exit(0 if d.get('default',{}).get('model')==d['mlx']['model'] else 1)"
 check "$?" "default mlx copies the backend into the default key"
+check "$( contains "$dout" "no longer reads what the rig writes" && contains "$dout" "provider table" && echo 0 || echo 1 )" \
+  "default says, in one line, that the router no longer reads what the rig writes, naming the provider table (R10)" "$dout"
 out="$("$LOCALRIG" default nosuch 2>&1)"; rc=$?
 check "$( [ "$rc" != "0" ] && contains "$out" "not declared" && echo 0 || echo 1 )" \
   "default on an undeclared backend fails with a clear message" "$out"
@@ -446,7 +448,10 @@ check "$( [ -e "$TMP/decoy/bin/agentroute.ready" ] && echo 0 || echo 1 )" \
   "the decoy router runs its script (its .ready file, inside 30 s)" "no $TMP/decoy/bin/agentroute.ready"
 before="$(pgrep -f '/agentroute --serve' | sort)"
 : > "$FAKE_CLAUDE_LOG"
-out="$(CLAUDE_LOCAL_NO_PREFLIGHT=1 AGENTROUTE_LISTEN=127.0.0.1:$DEAD "$CLAUDE_LOCAL" --not-a-real-flag 2>&1)"; rc=$?
+# the harness's table names a local default, so the launcher's first read (R4) lets it reach the guard
+out="$(CLAUDE_LOCAL_NO_PREFLIGHT=1 AGENTROUTE_LISTEN=127.0.0.1:$DEAD \
+       AGENTROUTE_BACKENDS='{"default": {"kind": "endpoint", "url": "http://127.0.0.1:9", "model": "made-up-one"}}' \
+       "$CLAUDE_LOCAL" --not-a-real-flag 2>&1)"; rc=$?
 after="$(pgrep -f '/agentroute --serve' | sort)"
 check "$( [ "$rc" != "0" ] && contains "$out" "refusing to start a second router" && echo 0 || echo 1 )" \
   "with a router already running but not answering here, claude-local refuses rather than spawning another" "rc=$rc $out"
@@ -475,6 +480,8 @@ if sys.argv[1:2] == ["--check"]:
     time.sleep(float(os.environ.get("STUB_CHECK_SLEEP", "0")))
     sys.exit(int(os.environ.get("STUB_CHECK_RC", "0")))
 if sys.argv[1:2] == ["--version"]:
+    print("stub"); sys.exit(0)
+if sys.argv[1:2] == ["--local-default"]:
     print("stub"); sys.exit(0)
 with open(os.environ["STUB_PIDS"], "a") as f:
     f.write("%d\n" % os.getpid())
@@ -555,6 +562,56 @@ check "$?" "  and the router outlives the exec, as designed, even when claude re
 check "$?" "  the stub router is stopped"
 code=$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$COLD_PORT/api/hello" 2>/dev/null) || code=000
 check "$( [ "$code" = "000" ] && echo 0 || echo 1 )" "  and afterwards nothing listens on :$COLD_PORT" "got '$code'"
+
+echo "== claude-local: with no local_default, neither a router nor claude starts (R4) =="
+# A copy of claude-local beside a shim that logs its argv and runs the real router under a
+# wrapper handing it the roots of a user file with one provider and no local_default (R15:
+# no variable moves the user file, so the test hands the roots in).
+ND="$TMP/nodefault"; mkdir -p "$ND/bin" "$ND/home"
+cp "$CLAUDE_LOCAL" "$ND/bin/claude-local"
+ln -s "$REPO/plugin/agents" "$ND/agents"
+printf 'providers:\n  made-up:\n    kind: endpoint\n    url: http://127.0.0.1:9\n    model: made-up-one\n' > "$ND/home/config.yaml"
+cat > "$ND/roots.py" <<'PY'
+import os, runpy, sys
+cfg, script = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.path.dirname(script))
+from apilane import paths
+home = os.path.dirname(cfg)
+paths.account = lambda env=None: paths.Roots(home, cfg, os.path.join(home, 'state'), os.path.join(home, 'store'))
+sys.argv = sys.argv[2:]
+runpy.run_path(script, run_name='__main__')
+PY
+cat > "$ND/bin/agentroute" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$ND/router.argv"
+exec /usr/bin/python3 -c "\$(cat "$ND/roots.py")" "$ND/home/config.yaml" "$REPO/plugin/lib/agentroute" "\$@"
+EOF
+chmod +x "$ND/bin/claude-local" "$ND/bin/agentroute"
+: > "$ND/router.argv"; : > "$FAKE_CLAUDE_LOG"
+ND_PORT=$(/usr/bin/python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+out="$(env -u AGENTROUTE_BACKENDS AGENTROUTE_LISTEN="127.0.0.1:$ND_PORT" "$ND/bin/claude-local" --not-a-real-flag 2>&1)"; rc=$?
+check "$( [ "$rc" != "0" ] && contains "$out" "local_default: example" && contains "$out" "kind: endpoint" && echo 0 || echo 1 )" \
+  "with no local_default, claude-local exits non-zero and says the two lines to write" "rc=$rc $out"
+check "$( [ ! -s "$FAKE_CLAUDE_LOG" ] && echo 0 || echo 1 )" "  and the fake claude does not start" "$(cat "$FAKE_CLAUDE_LOG")"
+check "$( ! grep -q -- '--serve' "$ND/router.argv" && grep -q -- '--local-default' "$ND/router.argv" && echo 0 || echo 1 )" \
+  "  and no router starts: the launcher read the local default alone" "$(cat "$ND/router.argv")"
+code=$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$ND_PORT/api/hello" 2>/dev/null) || code=000
+check "$( [ "$code" = "000" ] && echo 0 || echo 1 )" "  and nothing listens on :$ND_PORT" "got '$code'"
+
+echo "== claude-local: a misdeclared local_default refuses at step 0, even with no preflight (R19) =="
+# The same copy and shim, the user file now naming as local_default an entry with no model:
+# --local-default fails, so the launcher refuses before a router or claude starts, and the
+# refusal does not rest on the preflight that CLAUDE_LOCAL_NO_PREFLIGHT skips.
+printf 'providers:\n  half:\n    kind: endpoint\n    url: http://127.0.0.1:9\nlocal_default: half\n' > "$ND/home/config.yaml"
+: > "$ND/router.argv"; : > "$FAKE_CLAUDE_LOG"
+out="$(env -u AGENTROUTE_BACKENDS CLAUDE_LOCAL_NO_PREFLIGHT=1 AGENTROUTE_LISTEN="127.0.0.1:$ND_PORT" "$ND/bin/claude-local" --not-a-real-flag 2>&1)"; rc=$?
+check "$( [ "$rc" != "0" ] && contains "$out" "misdeclared" && contains "$out" "model is required" && echo 0 || echo 1 )" \
+  "a misdeclared local_default: claude-local exits non-zero and says the entry's fault" "rc=$rc $out"
+check "$( [ ! -s "$FAKE_CLAUDE_LOG" ] && echo 0 || echo 1 )" "  and the fake claude does not start" "$(cat "$FAKE_CLAUDE_LOG")"
+check "$( ! grep -q -- '--serve' "$ND/router.argv" && grep -q -- '--local-default' "$ND/router.argv" && echo 0 || echo 1 )" \
+  "  and no router starts" "$(cat "$ND/router.argv")"
+code=$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$ND_PORT/api/hello" 2>/dev/null) || code=000
+check "$( [ "$code" = "000" ] && echo 0 || echo 1 )" "  and nothing listens on :$ND_PORT" "got '$code'"
 
 echo
 printf '%d passed, %d failed\n' "$passed" "$failed"

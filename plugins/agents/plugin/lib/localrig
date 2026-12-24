@@ -449,12 +449,12 @@ restart_router() {
 case "${1:-}" in
   up) shift; [[ $# -ge 1 ]] || misuse "usage: $RIG up llama|flash|unsloth|mlx [more...]"
       for b in "$@"; do case "$b" in llama) up_llama;; flash) up_flash;; unsloth) up_unsloth;; mlx) up_mlx;; *) die "unknown backend $b (llama|flash|mlx|unsloth)";; esac; done
-      note "the running router will NOT see this until: $RIG restart-router" ;;
+      note "the router no longer reads what the rig writes: it reads the provider table, providers and local_default in the user file (~/.config/agentik/agents/config.yaml)" ;;
   down) shift; if [[ $# -eq 0 ]]; then for b in llama flash unsloth mlx; do down_one "$b"; done; else for b in "$@"; do down_one "$b"; done; fi
         note "the running router will NOT see this until: $RIG restart-router" ;;
   keys) shift; keys_cmd "${@:-status}" ;;
   default) shift; [[ $# -eq 1 ]] || misuse "usage: $RIG default llama|flash|mlx|unsloth"; set_default "$1"
-           note "the running router will NOT see this until: $RIG restart-router" ;;
+           note "the router no longer reads what the rig writes: it reads the provider table, providers and local_default in the user file (~/.config/agentik/agents/config.yaml)" ;;
   status) status ;;
   restart-router) restart_router ;;
   -h|--help|help) usage; exit 0 ;;
