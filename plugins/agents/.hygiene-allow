@@ -112,3 +112,10 @@ plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
 plugin/lib/_vendor/agentik_core/repo_config.py: sibling
 plugin/lib/_vendor/agentik_core/settle.py: sibling
 plugin/lib/_vendor/agentik_core/work_cli.py: sibling
+# commit 32ffeabab: the two draft ADRs say which design record they were drafted from; a row has no
+# commit in its form, so each names the one file.
+decisions/proposed/0009-no-machine-fact-in-the-code.md: sibling
+decisions/proposed/0010-one-job-runner-declared-providers.md: sibling
+# commit 3a2726610: the read hook's test listed a made-up environment file whose last part reads as
+# a private host-name suffix, two lines, renamed since; no real host or machine.
+tests/test-descriptions.py: lan
