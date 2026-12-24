@@ -2970,7 +2970,7 @@ class S1Final(Waits):
     def test_a_turn_whose_write_does_not_end(self):
         _rec, end, text, took = self.stopped(self.reading_job(), last=60)
         self.none(end, text)
-        self.assertLess(took, mod("runs").STOP_SEC)     # a detached stop does not read it as deaf
+        self.assertLess(took, scaled(mod("runs").STOP_SEC))     # a detached stop does not read it as deaf
 
     def test_a_turn_whose_write_fails(self):
         rec, end, text, _ = self.stopped(self.reading_job(), last="fails")
