@@ -21,7 +21,10 @@
 #       search that starts at that folder; and every read where that .git cannot be read.
 #       A Grep from above that folder passes and leaves the two files out.
 #   F4: the file that one of those two, or of the workspace's own .git, is a link to, where it
-#       lies: refused as a target, and left out of a Grep from above it.
+#       lies: refused as a target, and left out of a Grep from above it. The same for each link
+#       of the workspace, in any folder, whose own name is a .env, key or credential name; where
+#       it leads to a folder, for all beneath it. A workspace whose links the hook cannot list
+#       inside LOOK_SEC is refused every read.
 input=$(cat)
 case $input in
 *'"agent_type"'*'agents:local-'*) ;;
@@ -30,7 +33,7 @@ esac
 py=/usr/bin/python3
 [ -x "$py" ] || py=python3
 out=$(printf '%s' "$input" | "$py" -I -c '
-import fnmatch, json, os, re, stat, sys, unicodedata
+import fnmatch, json, os, re, stat, sys, time, unicodedata
 
 # The deny-list, its one place. FOLDERS holds each folder of apilane/wall.py SECRET_ROOTS
 # (tests/test-descriptions.py reads that constant, so the two cannot drift); as there, a name
@@ -41,6 +44,7 @@ NAMES = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.
 FOLDERS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
            ".config/gh", "Library/Keychains", ".claude", ".git/config", ".config/agentik",
            ".config/gcloud", ".augment", ".claude.json*", ".local/state/agentik*")
+LOOK_SEC = 20   # 100,000 names were listed in a tenth of a second (measured)
 MAY = ("a local agent reads only under the workspace of this session, %s, and never a "
        ".env, key or credential file or a secret folder there")
 
@@ -359,18 +363,30 @@ def below(path, folder):
 
 def leave_out(folder, parts):
     # The exclusion for the file parts beneath the searched folder: each part as its folder
-    # lists it, a letter as its two cases, and a run of anything but a letter, a digit, a dot,
-    # a dash or an underscore as *, since the tool splits a glob at a blank and at a comma and
-    # reads a bracket and a brace; the wider match leaves out more, never less. A part its
-    # folder lists under more than one name is * whole.
+    # lists it, an ASCII letter as its two cases, and any other letter, a digit, a dot, a dash
+    # or an underscore as it is. The tool splits a glob at a blank and at a comma and reads a
+    # bracket and a brace, so every other ASCII character is ?, any one, and a run of the rest
+    # is *; the wider match leaves out more, never less. A part its folder lists under more
+    # than one name is * whole.
     out, here = [], folder
     for p in parts:
         ls = listed(here, p) or [p]
-        out.append(re.sub(r"\*+", "*", "".join(
-            both(c) if c.isascii() and (c.isalnum() or c in "._-") else "*"
-            for c in (ls[0] if len(ls) == 1 else "*"))))
+        out.append(re.sub(r"\*+", "*", "".join(map(
+            glob_of, ls[0])) if len(ls) == 1 else "*"))
         here = os.path.join(here, p)
     return "!**/" + "/".join(out)
+
+
+def glob_of(c):
+    if c.isascii():
+        return both(c) if c.isalnum() or c in "._-" else "?"
+    return c if unicodedata.category(c)[0] in "LMN" else "*"
+
+
+def ordinary(folder, path):
+    # Whether folder holds, under the name of path, something that is not path.
+    here = os.path.join(folder, os.path.basename(path))
+    return os.path.lexists(here) and not same(here, path)
 
 
 def left(path, parts):
@@ -379,20 +395,53 @@ def left(path, parts):
     # that starts between the searched folder and the file misses the whole of parts, and a
     # glob written from / holds only where it starts at / (measured, 14.1.1). So each tail of
     # two parts or more is left out too, and the tail from the cwd of the event; the name
-    # alone, which leaves out every file so named, only where one of those is that.
+    # alone, which leaves out every file so named, only where one of those is that. Where it
+    # starts in the folder of the file, a glob with a slash first holds in that folder alone.
+    # That one would leave out an ordinary file or folder of the name where ripgrep starts
+    # beside it, so it is not sent where the root, the cwd or the searched folder holds one.
     out = [leave_out(full, parts)]
     out += [leave_out(os.path.join(full, *parts[:i]), parts[i:]) for i in range(1, len(parts) - 1)]
     here = os.path.realpath(cwd)
     tail = below(path, here)
     if tail and len(tail) < len(parts):
         out.append(leave_out(here, tail))
+    if not any(ordinary(f, path) for f in (top, here, full)):
+        first = "!/" + leave_out(os.path.dirname(path), parts[-1:])[4:]
+        out += [first] if re.search(r"[^!/*?]", first) else []  # !/* is every file there
     return out
+
+
+def names_it(what):
+    deny("This %s of %s names %s, and %s." % (tool, said, what, MAY % root))
 
 
 def git_file(path):
     if same(full, path):
-        deny("This %s of %s names the git config or credentials of this worktree, and "
-             "%s." % (tool, said, MAY % root))
+        names_it("the git config or credentials of this worktree")
+
+
+def linked(top):
+    # Where each link beneath top leads whose own name is one of NAMES or a secret folder of
+    # one part: the link is refused by its name, and its end lies under a name no rule knows
+    # (F4). No link is followed on the way, and a folder that cannot be listed is passed over.
+    ends, todo, stop = {}, [top], time.monotonic() + LOOK_SEC
+    while todo:
+        if time.monotonic() > stop:
+            unread("the links of the workspace in %d seconds" % LOOK_SEC, root)
+        try:
+            with os.scandir(todo.pop()) as it:
+                for e in it:
+                    if e.is_symlink():
+                        if excluded([[e.name]]):
+                            end = os.path.realpath(e.path)
+                            ends[end] = ends.get(end) or any(
+                                fnmatch.fnmatchcase(norm(e.name), norm(n)) for n in NAMES)
+                    elif e.is_dir(follow_symlinks=False):
+                        todo.append(e.path)
+        except OSError:
+            pass
+    # A link of a secret folder name that leads to a folder is read as written (review 5 B6).
+    return sorted(end for end, name in ends.items() if name or not os.path.isdir(end))
 
 
 more, two = [], ("config", "credentials")
@@ -415,6 +464,16 @@ for g in [os.path.join(d, n) for d in dirs + [os.path.join(top, ".git")] for n i
     if end == g:
         continue
     git_file(end)
+    parts = below(end, full) if tool == "Grep" else None
+    if parts:
+        more += left(end, parts)
+for end in linked(top):
+    # Passed over: an end outside the workspace, where nothing is read, or the root itself, and
+    # one whose own name the rules above hold already.
+    if not below(end, top) or excluded([[os.path.basename(end)]]):
+        continue
+    if same(full, end) or os.path.isdir(end) and below(full, end):
+        names_it("what a link with a .env, key or credential name leads to")
     parts = below(end, full) if tool == "Grep" else None
     if parts:
         more += left(end, parts)

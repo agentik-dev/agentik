@@ -331,11 +331,12 @@ def tokens_of(glob):
 
 def left_out(tokens, rel):
     """Whether the exclusions leave out the file rel of the searched folder: !**/a/b matches
-    those parts in a row anywhere on the path, so a folder goes with all beneath it."""
+    those parts in a row anywhere on the path, so a folder goes with all beneath it, and !/a
+    at its start alone."""
     parts = rel.split(os.sep)
     for t in tokens:
-        pat = t[4:].split("/")
-        for i in range(len(parts) - len(pat) + 1):
+        pat = t[t.index("/") + 1:].split("/")
+        for i in range(len(parts) - len(pat) + 1 if t.startswith("!**/") else 1):
             if all(fnmatch.fnmatchcase(parts[i + j], pat[j]) for j in range(len(pat))):
                 return True
     return False
@@ -345,7 +346,7 @@ def searched(top, tokens, word="made-up", start=None):
     """The files of which a search of top for word returns a line, each exclusion applied
     and no link followed. ripgrep takes the folder it was started in, start, off a path that
     lies beneath it before it matches an exclusion."""
-    assert all(t.startswith("!**/") for t in tokens), tokens
+    assert all(re.match(r"!(\*\*)?/[^/]", t) for t in tokens), tokens
     found = set()
     for here, _dirs, files in os.walk(top):
         for n in files:
@@ -967,7 +968,7 @@ class ReadHookTest(unittest.TestCase):
                     tokens = tokens_of(new["glob"])
                     self.assertEqual(tokens[:len(usual)], usual)
                     for t in tokens[len(usual):]:
-                        self.assertRegex(t, r"\A!\*\*/[^\s,{}]+\Z")
+                        self.assertRegex(t, r"\A!(\*\*)?/[^\s,{}]+\Z")
                     found = {os.path.join(new["path"], rel) for rel in searched(new["path"], tokens)}
                     self.assertTrue(any(same_file(f, os.path.join(dirs[0], "HEAD")) for f in found), found)
                     if not start:
@@ -1144,6 +1145,118 @@ class ReadHookTest(unittest.TestCase):
                     self.assertLessEqual({"plain.txt", "src/a.py", "a/store/wt/HEAD"}, found)
             if not cwd:
                 self.assertIn("src/config", searched(top, tokens))
+
+    def plain_ws(self, name):
+        """A made-up checkout of ordinary files."""
+        ws = os.path.join(self.tmp, name)
+        put(os.path.join(ws, ".git", "HEAD"), "made-up ref\n")
+        for rel in ("plain.txt", "src/a.py", "src/deep/b.py"):
+            put(os.path.join(ws, rel), "made-up ordinary\n")
+        return ws
+
+    def linked_to(self, ws, at, end, folder=False):
+        """at, a link of the workspace, leads by a chain to end, a file or a folder of one."""
+        put(os.path.join(ws, end, "in", "one") if folder else os.path.join(ws, end), "made-up-token\n")
+        mid = os.path.join(ws, "mid-" + re.sub(r"\W", "", at))
+        os.symlink(os.path.join(ws, end), mid)
+        path = os.path.join(ws, at)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(os.path.relpath(mid, os.path.dirname(path)), path)
+
+    def grepped(self, ws, start="", path=None, cwd=None):
+        """The files a Grep of path (the root) returns a line of, ripgrep started in start."""
+        kind, got = self.ask(ws, "Grep", {"pattern": "made-up", "path": path or os.path.realpath(ws)},
+                             cwd=cwd)
+        self.assertEqual(kind, "allow")
+        new = got["updatedInput"]
+        return searched(new["path"], tokens_of(new["glob"]),
+                        start=os.path.join(os.path.realpath(ws), start))
+
+    ORDINARY = {".git/HEAD", "plain.txt", "src/a.py", "src/deep/b.py"}
+
+    def test_v7_what_a_link_with_a_protected_name_leads_to_is_held_where_it_lies(self):
+        """Review round 1 of the rest, V1's F1: only a git folder's two files were resolved."""
+        for n, (at, end) in enumerate((
+                (".git-credentials", "shared/creds"), (".env", "env/dev"), ("sub/.ENV.local", "env/local"),
+                (".npmrc", "conf/npm"), ("a/b/server.pem", "conf/pem text"), (".netrc", "machines"),
+                (".claude.json", "conf/claude"), ("sub/.git/credentials", "conf/nested"))):
+            ws = self.plain_ws("held-%d" % n)
+            self.linked_to(ws, at, end)
+            for target in (at, end, end.upper(), "mid-" + re.sub(r"\W", "", at)):
+                if os.path.exists(os.path.join(ws, target)):
+                    self.each_tool_denied(ws, target, link=at)
+            for start in ("", os.path.dirname(end), "/"):
+                with self.subTest(link=at, start=start):
+                    self.assertEqual(self.grepped(ws, start), self.ORDINARY)
+            if os.path.dirname(end):
+                put(os.path.join(ws, os.path.dirname(end), "ordinary"), "made-up ordinary\n")
+                self.assertEqual(self.grepped(ws, path=os.path.dirname(end)), {"ordinary"})
+            self.assertEqual(self.ask(ws, "Read", {"file_path": "src/a.py"})[0], "pass")
+
+    def test_v7_a_folder_such_a_link_leads_to_is_held_with_all_beneath_it(self):
+        ws = self.plain_ws("folder")
+        self.linked_to(ws, ".env", "envs/dev", folder=True)
+        for target in ("envs/dev", "envs/dev/in", "envs/dev/in/one"):
+            self.each_tool_denied(ws, target)
+        self.assertEqual(self.grepped(ws), self.ORDINARY)
+        self.assertEqual(self.grepped(ws, path="envs"), set())
+
+    def test_v7_where_such_a_link_leads_nowhere_in_the_workspace_nothing_changes(self):
+        ws = self.plain_ws("nowhere")
+        for at, to in ((".env", os.path.join(self.beside, "file.txt")), (".npmrc", "gone"),
+                       ("credentials", "."), ("server.key", "server.key"), ("c.pem", ".env.real")):
+            os.symlink(to, os.path.join(ws, at))
+        put(os.path.join(ws, ".env.real"))
+        self.assertEqual(self.ask(ws, "Read", {"file_path": "src/a.py"})[0], "pass")
+        self.assertEqual(self.grepped(ws), self.ORDINARY)
+
+    def test_v7_a_workspace_whose_links_are_not_listed_in_time_refuses_every_read(self):
+        text = READ_HOOK.read_text(encoding="utf-8")
+        late = os.path.join(self.tmp, "late")
+        put(late, re.sub(r"(?m)^LOOK_SEC = \d+", "LOOK_SEC = -1", text))
+        for tool, ti in (("Read", {"file_path": "plain.txt"}), ("Grep", {"pattern": "x"}),
+                         ("Glob", {"pattern": "*"})):
+            code, out, _err = read_hook(event(tool, ti, self.ws), root=self.ws, home=self.home, script=late)
+            got = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual((code, got["permissionDecision"]), (0, "deny"), tool)
+            self.assertIn("could not read the links of the workspace", got["permissionDecisionReason"])
+
+    def test_v8_ripgrep_started_in_the_folder_of_the_file_returns_nothing_of_it(self):
+        """V1's N1: the event's cwd and the searched folder are the root, the start is neither."""
+        ws, dirs = self.git_ws("start-in", ".bare")
+        put(os.path.join(ws, "src", "config"), "made-up ordinary\n")
+        put(os.path.join(ws, "a", "shared", "cfg"), "made-up-token\n")
+        os.symlink("a/shared/cfg", os.path.join(ws, ".env"))
+        want = {"plain.txt", "src/a.py", ".bare/HEAD"}
+        for start in ("", ".bare", "a/shared", "a", "/"):
+            with self.subTest(start=start):
+                self.assertEqual(self.grepped(ws, start), want | {"src/config"})
+        # there alone an ordinary file of the name goes with it
+        self.assertEqual(self.grepped(ws, "src"), want)
+
+    def test_v8_an_ordinary_file_or_folder_of_the_name_beside_the_start_is_kept(self):
+        """An exclusion of the name in the start folder alone would leave out a root's config/."""
+        ws, dirs = self.git_ws("both", ".bare")
+        put(os.path.join(ws, "config", "app.txt"), "made-up ordinary\n")
+        put(os.path.join(ws, "src", "credentials.d"), "made-up ordinary\n")
+        found = self.grepped(ws)
+        self.assertIn("config/app.txt", found)
+        self.assertEqual({f for f in found if f.startswith(".bare")}, {".bare/HEAD"})
+
+    def test_v9_a_name_with_no_ascii_letter_leaves_out_itself_alone(self):
+        """V1's N3: each such part was *, so the exclusion of a/b was that of every file so deep."""
+        for n, end in enumerate(("\u043e\u0431\u0449/\u0444", "\u0444", "\u8a2d\u5b9a/\u503c", "(, )y/[ ]1",
+                                 "caf\u00e9/the\u0301", "\u0928\u093f/\u2014x")):
+            ws, dirs = self.git_ws("letters-%d" % n, ".bare")
+            put(os.path.join(ws, "src", "deep", "b.py"), "made-up ordinary\n")
+            put(os.path.join(ws, end), "made-up-token\n")
+            os.remove(os.path.join(dirs[0], "config"))
+            os.symlink(os.path.join(ws, end), os.path.join(dirs[0], "config"))
+            for start in ("", "/", os.path.dirname(end), "src"):
+                with self.subTest(end=end, start=start):
+                    self.assertEqual(self.grepped(ws, start),
+                                     {"plain.txt", "src/a.py", "src/deep/b.py", ".bare/HEAD"})
+            self.each_tool_denied(ws, end)
 
     def test_h8_an_event_the_hook_cannot_read(self):
         bad = [(event("Read", None, self.ws), self.ws),

@@ -1861,6 +1861,32 @@ class S2Keyed(Z1Group):
         with self.assertRaises(OSError):
             os.killpg(self.noted("start", "k-stop.part-1")[4], 0)
 
+    def test_at_a_stop_in_a_mend_turn(self):
+        """Review round 1 of the rest, V2's B1: the lane knew the first turn's process alone, so
+        its stop signalled nothing and the worker lived for the turn's own 5 s."""
+        self.user(jp2.ON)
+        other = self.stranger()
+        known = mod("proc").started(other.pid)
+        obj = self.scripted(self.writing("implement", id="k-mend", check=K2Runs.CHECK), [
+            [["write", ["one.txt", "1\n"]], said(), result()],
+            [["deaf", 1], ["forge", ["once", self.state("runs", "k-mend-01", "run.json"),
+                                     other.pid, known]], ["sleep", 60]]])
+        told, runs = [], mod("fanout")._Run
+        real = runs.stop_all
+
+        def stop_all(state):
+            real(state)
+            told.extend(s.signalled for s in state.slots)
+        with mock.patch.object(runs, "stop_all", stop_all):
+            got = self.stopped_job(obj, lambda: self.noted("forged", "k-mend.part-1", 2),
+                                   key=lambda *a, **k: LANE_KEY)
+        self.assertEqual([s.reason for s in got.shards], ["signal:SIGTERM"])
+        mine = self.noted("start", "k-mend.part-1", 2)[4]
+        self.assertEqual(told, [mine])
+        self.lives(other)
+        with self.assertRaises(OSError):
+            os.killpg(mine, 0)
+
     def test_at_a_detached_stop(self):
         other, obj = self.keyed("k-gone", ["sleep", 60])
         lane = threading.Thread(target=self.run_job, args=(obj,),
@@ -2874,7 +2900,7 @@ class S1Counts(unittest.TestCase):
 class S1Final(Waits):
     """R40, `checks-7`: a stop gives a helper its result while its turn still writes the record.
     The job's record and the helper's hold the same counts, or neither holds one and it is said."""
-    NONE = ("run f-01 (part-1): its last turn's token counts were not written, so none are given "
+    NONE = ("run f-01 (part-1): the token counts of a turn were not written, so none are given "
             "for it or for the job")
     FIRST = {"input": 10, "cache_read": 0, "cache_creation": 0, "output": 2}
 
@@ -2944,13 +2970,90 @@ class S1Final(Waits):
     def test_a_turn_whose_write_does_not_end(self):
         _rec, end, text, took = self.stopped(self.reading_job(), last=60)
         self.none(end, text)
-        self.assertLess(took, mod("runs").STOP_SEC)     # a detached stop does not read it as deaf
+        self.assertLess(took, scaled(mod("runs").STOP_SEC))     # a detached stop does not read it as deaf
 
     def test_a_turn_whose_write_fails(self):
         rec, end, text, _ = self.stopped(self.reading_job(), last="fails")
         self.none(end, text)
         self.assertEqual((rec["state"], rec["reason"], rec["tokens"]),
                          ("failed", "error:OSError", None))
+
+    def again(self, fails):
+        """(run.json, fanout.json, what the lane printed): a mend turn that resumes its session is
+        500/50, its last write of run.json fails once where `fails`, and the lane runs the same
+        round again, fresh."""
+        run, real, failed = mod("run"), mod("run")._write_json, []
+        stub, mark = self.put("stub.py", STUB.replace("@PYTHON@", PYTHON)), os.path.join(self.tmp, "resumed")
+        self.put("bin/claude", "#!%s\n" % PYTHON + (
+            "import json, os, sys\n"
+            "if '--resume' not in sys.argv:\n"
+            "    os.execv(%r, [%r, %r] + sys.argv[1:])\n"
+            "sys.stdin.read()\nopen(%r, 'a').close()\n"
+            "for line in %r:\n    print(json.dumps(line), flush=True)\n") % (
+                PYTHON, PYTHON, stub, mark, [said("m2", 500, 50)[1], result()[1]]))
+        os.chmod(self.claude, 0o755)
+
+        def write(path, rec):
+            if (fails and not failed and path.endswith("run.json") and rec.get("ended")
+                    and len(rec.get("tokens_by_turn") or []) == 2):
+                failed.append(rec["tokens"]["input"])
+                raise run.marked(OSError(28, "made up"))
+            real(path, rec)
+        obj = self.box("implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
+            [[["write", ["one.txt", "1\n"]], said(), result()],
+             [["write", ["two.txt", "2\n"]], said("m3", 30, 5), result()]]])
+        with mock.patch.object(run, "_write_json", write), \
+                mock.patch.object(mod("probe"), "resume_verdict", lambda rec: True):
+            _rc, out, err = self.go(obj)
+        self.settled()
+        self.assertTrue(os.path.exists(mark), "no turn resumed its session")
+        self.assertEqual(failed, [510] if fails else [])
+        return self.read("runs/f-01/run.json"), self.read("fanouts/f/fanout.json"), out + err
+
+    def test_a_resumed_turn_whose_write_fails_and_that_is_run_again(self):
+        """Review round 1 of the rest, V2's B2: the fresh turn's write is good, and its sum left
+        out the turn before it (40/7), with nothing said."""
+        rec, end, text = self.again(True)
+        self.assertEqual([t["input"] for t in rec["tokens_by_turn"]], [10, 30])
+        self.assertEqual((rec["tokens"], end["shards"][0]["tokens"], end["tokens"]), (None,) * 3)
+        self.assertIn(self.NONE, text.splitlines())
+        self.assertIsNone(self.status("f")["helpers"][0]["tokens"])
+
+    def test_a_resumed_turn_whose_write_is_good(self):
+        rec, end, text = self.again(False)      # the control of the one above
+        want = dict(self.FIRST, input=510, output=52)
+        self.assertEqual((rec["tokens"], end["shards"][0]["tokens"], end["tokens"]), (want,) * 3)
+        self.assertNotIn("were not written", text)
+
+    def test_two_helpers_the_first_with_no_counts(self):
+        """V2's N3: with one helper a job has no sum whatever the lane does. Here nothing more is
+        written to the first one's run.json once its last write failed, as on a full disk, so that
+        record keeps the sum of its first turn alone; the second helper's counts are whole."""
+        run, runs, failed = mod("run"), mod("fanout")._Run, []
+        real, rewrite = run._write_json, runs._rewrite_run
+
+        def write(path, rec):
+            if path.endswith("f-01/run.json") and rec.get("ended") and len(rec["tokens_by_turn"]) == 2:
+                failed.append(rec["tokens"]["input"])
+                raise run.marked(OSError(28, "made up"))
+            real(path, rec)
+
+        def full(state, name, change):
+            return None if failed and name == "f-01" else rewrite(state, name, change)
+        obj = self.box("implement", "implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
+            [[["write", ["one.txt", "1\n"]], said(), result()], [said("m2", 30, 5), result()]],
+            [[["write", ["two.txt", "2\n"]], said("m1", 7, 1), result()]]])
+        with mock.patch.object(run, "_write_json", write), \
+                mock.patch.object(runs, "_rewrite_run", full):
+            _rc, out, err = self.go(obj)
+        self.settled()
+        self.assertEqual(failed, [40])
+        self.assertEqual(self.read("runs/f-01/run.json")["tokens"], self.FIRST)
+        end, second = self.read("fanouts/f/fanout.json"), dict(self.FIRST, input=7, output=1)
+        self.assertEqual([s["tokens"] for s in end["shards"]], [None, second])
+        self.assertIsNone(end["tokens"])
+        self.assertEqual([x for x in (out + err).splitlines() if "token counts" in x], [self.NONE])
+        self.assertEqual([h["tokens"] for h in self.status("f")["helpers"]], [None, second])
 
     def test_a_later_turn_whose_write_fails(self):
         """The first turn's counts alone would be too few, in either record."""

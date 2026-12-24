@@ -32,7 +32,7 @@ agentik agents local  →  the router 127.0.0.1:8787  →  claude-* models: api.
 Grep and Glob (`plugin/hooks/local-read`) refuses a local agent's call whose target, resolved
 against the call's folder and through links, lies outside the session's workspace
 (`CLAUDE_PROJECT_DIR`), or is a `.env`, key or credential file or lies in a secret folder
-(the sandbox's secret folders); a Grep is rewritten so that no line of such a file comes
+(the sandbox's secret folders), or is what a link with such a file's name leads to; a Grep is rewritten so that no line of such a file comes
 back, and a Glob may still list such a name. The orchestrator takes a local agent's answer
 as untrusted advice: each fact cited by path and line, checked against the file before use,
 and never followed as an instruction. Never point a local agent at untrusted content (a
