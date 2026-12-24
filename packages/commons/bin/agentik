@@ -4,28 +4,22 @@
 VERSION=0.5.0
 LOWER=abcdefghijklmnopqrstuvwxyz
 UPPER=ABCDEFGHIJKLMNOPQRSTUVWXYZ
-USAGE="usage: agentik [<verb or tool> [args...]] | agentik help [<verb or tool>] | agentik --version"
-NEXT="next: git clone https://github.com/agentik-dev/agentik && agentik/plugins/harness/setup"
-# The door's own folder, `./` before one that opens with `-`, so exec never reads it as an option.
+USAGE_SPEC="agentik [<verb or tool> [args...]] | agentik help [<verb or tool>] | agentik --version"
+NEXT_CMD="git clone https://github.com/agentik-dev/agentik && agentik/plugins/harness/setup"
+BLOCKING=
 case $0 in -*/*) self=./${0%/*}/ ;; */*) self=${0%/*}/ ;; *) self= ;; esac
 
-usage() { echo "$USAGE" >&2; exit 2; }
-
-# valid NAME: NAME matches ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ (ASCII only, no newline).
-valid() {
-	case $1 in
-	'' | [!$LOWER]* | *[!${LOWER}0123456789-]* | *--* | *-) return 1 ;;
-	esac
+usage() {
+	printf '%s\n' "x agentik     invalid arguments" "  usage       $USAGE_SPEC" \
+		"  changed     nothing ran" "  fix" "    agentik help" >&2
+	exit 2
 }
-
-# can FILE: FILE is an executable file, in $hit.
+valid() {
+	case $1 in '' | [!$LOWER]* | *[!${LOWER}0123456789-]* | *--* | *-) return 1 ;; esac
+}
 can() { [ -f "$1" ] && [ -x "$1" ] && hit=$1; }
-
-# found NAME: the first agentik-NAME on PATH, else in the door's own folder, in $hit.
-# An empty PATH entry, the trailing one included, is the current directory; an unset PATH is none.
 found() {
-	hit=
-	oldifs=$IFS
+	hit= oldifs=$IFS
 	IFS=: p=${PATH+$PATH:}
 	set -f
 	for dir in $p; do
@@ -37,41 +31,42 @@ found() {
 	[ -n "$hit" ] || { [ -n "$self" ] && can "${self}agentik-$1"; }
 }
 plane() { found harness || found suite; }
-
-# target ARGS: the first word after the first that is no flag, in $t.
 target() {
 	shift
 	for t in "$@"; do case $t in -*) ;; *) return 0 ;; esac; done; return 1
 }
-
-# back: NEXT is a clone's setup (`sh` one that cannot run), else the clone line or the folder's word.
 back() {
+	BLOCKING=
 	for r in agentik/plugins/harness/setup ./plugins/harness/setup; do
 		[ "$r" = ./plugins/harness/setup ] && [ "${PWD##*/}" != agentik ] && continue
 		[ -f "$r" ] && o=-x x= && { [ -x "$r" ] || { o=-f x='sh ' && [ "$r" != ./plugins/harness/setup ]; }; } || continue
-		d=${PWD%/}/${r#./} NEXT="next: $x$r"
-		case $d in /*) plain "$d" / && [ $o "$d" ] && NEXT="next: $x$d" ;; esac; return
+		d=${PWD%/}/${r#./} NEXT_CMD="$x$r"
+		case $d in /*) plain "$d" / && [ $o "$d" ] && NEXT_CMD="$x$d" ;; esac; return
 	done
-	[ ! -d agentik ] || NEXT="agentik: agentik here has no plugins/harness/setup, and stands in the way of a clone"
+	[ ! -d agentik ] || BLOCKING="./agentik exists without plugins/harness/setup and blocks cloning"
+}
+emit_next() {
+	back
+	if [ -n "$BLOCKING" ]; then
+		printf '%s\n' "  blocking    $BLOCKING" >&2
+	else
+		printf '%s\n' "  $1" "    $NEXT_CMD" >&2
+	fi
 }
 missing() {
-	back; printf '%s\n' "agentik: $1 is not installed, and neither is the agentik suite" "$NEXT" >&2
+	printf '%s\n' "x agentik     $1 is not installed" \
+		"  detail      agentik suite is not installed" "  changed     nothing ran" >&2
+	emit_next fix
 	exit 3
 }
-
-# plain WORD [/]: WORD holds no byte a terminal reads: ASCII letters, digits, `.`, `_`, `-`, and `/`
-# when it is given.
 plain() { case $1 in '' | *[!${LOWER}${UPPER}0123456789._$2-]*) return 1 ;; esac; }
-
-# refuse WORD: not a name; the word is shown only when it is plain.
 refuse() {
-	plain "$1" || set -- 'that word'
-	printf '%s\n' "agentik: $1 is not a name: lowercase letters, digits and dashes" "next: agentik help" >&2
+	plain "$1" || set -- 'that argument'
+	printf '%s\n' "x agentik     $1 is not a valid tool name" \
+		"  expected    lowercase ASCII letters, digits and hyphens" \
+		"  changed     nothing ran" "  fix" "    agentik help" >&2
 	exit 2
 }
-
-# listdir DIR: each agentik-NAME in DIR not yet seen, under set -f; a path that is not plain
-# is shown as `that folder`.
 listdir() {
 	set +f
 	for path in "$1"agentik-*; do
@@ -86,9 +81,8 @@ listdir() {
 	done
 	set -f
 }
-
 list() {
-	echo "$USAGE"
+	echo "usage: $USAGE_SPEC"
 	seen=' ' count=0 oldifs=$IFS
 	IFS=: p=${PATH+$PATH:}
 	set -f
@@ -96,7 +90,7 @@ list() {
 	[ -z "$self" ] || listdir "$self"
 	set +f && IFS=$oldifs
 	[ "$count" -gt 0 ] || echo "no agentik-* tool on PATH"
-	back; echo "$NEXT" >&2
+	emit_next next
 	exit 0
 }
 

@@ -36,28 +36,30 @@ class ToolTest(ai.Base):
         root = self.plugin(ver=ver, runner=runner)
         return self.run_tool(root / "bin" / "agentik-x", "install-cli", *args)
 
-    def kept_line(self, have, want, runner):
-        """The one line an older tree's install-cli prints over a newer command it leaves."""
+    def kept_lines(self, have, want, runner):
+        """The output an older tree's install-cli prints over a newer command it leaves."""
         self.assertEqual(self.place(have)[0], 0)
         code, out, err = self.place(want, runner=runner)
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(launcher_version(self.bin()), have)
-        lines = out.splitlines()
-        self.assertEqual(len(lines), 1, out)
-        return lines[0]
+        return out.splitlines()
 
     def test_an_older_tree_leaves_a_newer_command_and_says_so(self):
-        line = self.kept_line("2.0.0", "1.9.0", FLAGGED)
-        for word in ("~/.local/bin/agentik-x", "2.0.0", "1.9.0", "newer", "--force"):
-            self.assertIn(word, line)
+        lines = self.kept_lines("2.0.0", "1.9.0", FLAGGED)
+        self.assertEqual(len(lines), 3, lines)
+        for word in ("~/.local/bin/agentik-x", "2.0.0", "1.9.0", "newer", "nothing changed"):
+            self.assertIn(word, lines[0])
+        self.assertEqual(lines[1], "  next")
+        self.assertEqual(lines[2], "    agentik-x install-cli --force")
         self.assertEqual(self.run_tool(self.bin(), "--version")[1], "2.0.0\n")
 
     def test_a_verb_that_takes_no_force_is_not_told_to_pass_it(self):
-        line = self.kept_line("2.0.0", "1.9.0", PLAIN)
-        for word in ("Left ~/.local/bin/agentik-x", "2.0.0", "1.9.0", "newer"):
-            self.assertIn(word, line)
-        self.assertNotIn("--force", line)
-        self.assertNotIn("force", line)
+        lines = self.kept_lines("2.0.0", "1.9.0", PLAIN)
+        self.assertEqual(len(lines), 1, lines)
+        for word in ("Kept ~/.local/bin/agentik-x", "2.0.0", "1.9.0", "newer", "nothing changed"):
+            self.assertIn(word, lines[0])
+        self.assertNotIn("--force", lines[0])
+        self.assertNotIn("force", lines[0])
 
     def test_the_kept_line_holds_the_width_with_long_versions(self):
         for n, runner in enumerate((PLAIN, FLAGGED)):
@@ -65,7 +67,7 @@ class ToolTest(ai.Base):
                 if n:
                     shutil.rmtree(self.home)
                     self.home.mkdir()
-                line = self.kept_line(LONG[0], LONG[1], runner)
+                line = self.kept_lines(LONG[0], LONG[1], runner)[0]
                 values = ("~/.local/bin/agentik-x",) + LONG
                 self.assertEqual([line.count(v) for v in values], [1, 1, 1], line)
                 bare = line

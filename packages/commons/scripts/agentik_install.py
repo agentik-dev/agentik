@@ -53,7 +53,11 @@ __OLD_NOTE__
 refuse() {   # the path that is gone, then this launcher's own arguments
     gone=$1; shift
     if [ "$1" != hook ]; then
-        echo "__NAME__: $gone is gone; run __REMEDY__" >&2
+        printf '%s\n' \
+            "x __NAME__    missing runtime path $gone" \
+            "  changed     nothing ran" \
+            "  fix" \
+            "    __REMEDY__" >&2
         exit 3
     fi
     state="${XDG_STATE_HOME:-$HOME/.local/state}"
@@ -66,10 +70,14 @@ __STATE_FALLBACK__
             c=${rest%"${rest#?}"}; rest=${rest#?}
             case $c in \\|\") esc=$esc\\$c ;; [[:cntrl:]]) ;; *) esc=$esc$c ;; esac
         done
-        printf '{"systemMessage": "__NAME__: %s is gone; run __REMEDY__"}\n' "$esc"
+        printf '{"systemMessage": "__NAME__: missing runtime path %s. Hook skipped. Fix: __REMEDY__"}\n' "$esc"
     else
         seen=; [ ! -r "$marker" ] || read -r seen < "$marker"
-        [ "$seen" = "$gone" ] || echo "__NAME__: $gone is gone; run __REMEDY__" >&2
+        [ "$seen" = "$gone" ] || printf '%s\n' \
+            "x __NAME__    missing runtime path $gone" \
+            "  changed     hook skipped" \
+            "  fix" \
+            "    __REMEDY__" >&2
     fi
     /bin/mkdir -p "${marker%/*}" 2>/dev/null && { printf '%s\n' "$gone" > "$marker"; } 2>/dev/null
     exit 0
@@ -103,7 +111,10 @@ exec "$py" -I -X pycache_prefix="$cache" "$TREE/__RUNNER__" "$@"
 # Written only when the tool has the name; under the old name, on a terminal, for a verb other
 # than `hook`: one note (agentik-r1 §4.3).
 OLD_NOTE = '''if [ "${0##*/}" = %(old)s ] && [ -t 2 ] && [ "$1" != hook ]; then
-    echo "%(old)s: renamed; use 'agentik %(word)s …' (ends 2026-12-31)" >&2
+    printf '%%s\\n' \
+        "! %(old)s    renamed command, retires 2026-12-31" \
+        "  next" \
+        "    agentik %(word)s" >&2
 fi'''
 # Written only when the tool has one: the old state folder while the new one does not exist.
 STATE_FALLBACK = '''    [ -e "$dir" ] || [ ! -e "$state/%(old)s" ] || dir="$state/%(old)s"'''
@@ -134,20 +145,20 @@ def names(lib=None):
     with open(path, encoding="utf-8", newline="") as fh:
         for line in fh.read().split("\n"):
             if line != line.strip(" \t\r\v\f"):
-                raise ValueError("%s: whitespace or a CR around a line: %r" % (CONF, line[:80]))
+                raise ValueError("%s: leading or trailing whitespace or CR on line %r" % (CONF, line[:80]))
             if not line or line.startswith("#"):
                 continue
             m = _CONF_LINE.match(line)
             if not m or m.group(1) not in KEYS or m.group(1) in found:
-                raise ValueError("%s: bad line: %s" % (CONF, line[:80]))
+                raise ValueError("%s: malformed key=value line %r" % (CONF, line[:80]))
             found[m.group(1)] = m.group(2)
     missing = [k for k in KEYS if k not in found]
     if missing:
-        raise ValueError("%s: missing %s" % (CONF, ", ".join(missing)))
+        raise ValueError("%s: missing required keys %s" % (CONF, ", ".join(missing)))
     if not _TOOL.match(found["tool_name"]):
-        raise ValueError("%s: tool_name %s is not agentik-<tool>" % (CONF, found["tool_name"]))
+        raise ValueError("%s: tool_name %r must match agentik-<tool>" % (CONF, found["tool_name"]))
     if not found["remedy"] or not found["runner"]:
-        raise ValueError("%s: remedy and runner want a value" % CONF)
+        raise ValueError("%s: remedy and runner must be non-empty" % CONF)
     return found
 
 
@@ -413,11 +424,11 @@ def _door(path, door):
     if fate == "write":
         _write_door(path, door)
     if fate == "link":
-        return _ascii("the door %s is a link; left alone" % path)
+        return _ascii("agentik launcher %s is a symlink, kept unchanged" % path)
     if fate == "unversioned":
         if not os.path.isfile(path) or os.path.islink(path):
-            return _ascii("the door %s is not a regular file; left alone" % path)
-        return _ascii("the door %s has no version to compare (%s there, %s here); left alone"
+            return _ascii("agentik launcher %s is not a regular file, kept unchanged" % path)
+        return _ascii("agentik launcher %s has no comparable version: installed %s, bundled %s, kept unchanged"
                       % (path, _regular_version(path), _regular_version(door)))
     return None
 
@@ -509,7 +520,7 @@ def _locked_install(prefix, share, env, conf, ps_timeout=60):
     except Exception as e:                                       # noqa: BLE001
         pruned, lines = 1, ["prune-trees: %s" % e]
     if pruned:
-        lines.append("the prune failed; every old tree kept")
+        lines.append("prune-trees: prune failed, all old trees kept")
     if note:
         lines.insert(0, note)
     home = env.get("HOME")
@@ -568,30 +579,108 @@ def prune_news(lines):
     return [l for l in lines if not re.fullmatch(r"prune-trees: removed 0, kept \d+ \(\d+ live, the newest \d+\)", l)]
 
 
+def _stream_mode(stream, env):
+    """Lightweight TTY/color/ASCII detection matching CLI Style Guide without extra imports."""
+    tty = bool(hasattr(stream, "isatty") and stream.isatty())
+    term_val = str(env.get("TERM") or "")
+    color = tty and not env.get("NO_COLOR") and term_val != "dumb"
+    ascii_only = term_val == "dumb"
+    if not ascii_only:
+        for key in ("LC_ALL", "LC_CTYPE", "LANG"):
+            val = env.get(key)
+            if val:
+                low = str(val).lower()
+                ascii_only = ("utf-8" not in low) and ("utf8" not in low)
+                break
+    colorterm = str(env.get("COLORTERM") or "").lower()
+    if not color:
+        tier = "none"
+    elif "truecolor" in colorterm or "24bit" in colorterm or any(
+        k in term_val.lower() for k in ("kitty", "ghostty", "wezterm", "alacritty", "iterm", "rio")
+    ):
+        tier = "truecolor"
+    elif "256color" in term_val.lower():
+        tier = "256"
+    else:
+        tier = "16"
+    return tty, color, tier, ascii_only
+
+
+def _card_lines(label, state, detail="", changed="", fix="", stream=None, env=None):
+    """Render a copy-safe CLI Style Guide refusal card with NO_COLOR parity."""
+    env = os.environ if env is None else env
+    tty, color, tier, ascii_only = _stream_mode(stream, env)
+    mark = "x" if ascii_only else "\u2717"
+    rail_ch = "|" if ascii_only else "\u2502"
+    if tier == "truecolor":
+        red, muted, reset = "\x1b[38;2;248;113;113m", "\x1b[38;2;148;163;184m", "\x1b[0m"
+        bmark = red + "\x1b[1m" + mark + reset
+    elif tier == "256":
+        red, muted, reset = "\x1b[38;5;203m", "\x1b[38;5;245m", "\x1b[0m"
+        bmark = red + "\x1b[1m" + mark + reset
+    elif tier == "16":
+        red, muted, reset = "\x1b[31m", "\x1b[2m", "\x1b[0m"
+        bmark = red + "\x1b[1m" + mark + reset
+    else:
+        red = muted = reset = ""
+        bmark = mark
+
+    def cell(name):
+        pad = " " * max(1, 12 - len(name))
+        return (muted + name + reset + pad) if muted else (name + pad)
+
+    rail = ((red + rail_ch + reset) if red else rail_ch) + " " if tty else "  "
+    lines = [("%s %s%s" % (bmark, cell(label), state)).rstrip(" ")]
+    if detail:
+        lines.append(("%s%s%s" % (rail, " " * 12, detail)).rstrip(" "))
+    if changed:
+        lines.append(("%s%s%s" % (rail, cell("changed"), changed)).rstrip(" "))
+    if fix:
+        lines.append(("%s%s" % (rail, (muted + "fix" + reset) if muted else "fix")).rstrip(" "))
+        lines.append("    " + fix)
+    return lines
+
+
 def install_cli(prefix=None, env=None, force=False, takes_force=False):
     """The verb `<tool> install-cli [--prefix P] [--force]`, for a tool's command line to call: its
-    exit code. 0 done, or a newer command left as it is (one line says so; `force` places this
-    tree anyway); 1 it could not (the reason on stderr), nothing moved past what it had written.
-    The line names `--force` only where `takes_force` says the caller's verb takes that flag
-    (row up3-forward-only, review 1 F1)."""
+    exit code. 0 done, or a newer command left as it is (`force` places this tree anyway); 1 it
+    could not (a refusal card on stderr), nothing moved past what it had written. The copy-safe
+    `--force` line is printed only where `takes_force` says the caller's verb takes that flag."""
     import sys
     try:
         done = install(prefix, env, force=force)
     except (OSError, KeyError, ValueError) as e:
-        print("install-cli: %s" % e, file=sys.stderr)
+        for line in _card_lines(
+            "install-cli",
+            "failed",
+            detail=str(e),
+            changed="nothing further written",
+            stream=sys.stderr,
+            env=env,
+        ):
+            print(line, file=sys.stderr)
         return 1
     if done["kept"]:
-        flag = "; --force places it" if takes_force else ""   # each version once (review 1 L5)
-        print("Left %s at %s, newer than this plugin's %s%s."
-              % (shown(done["launcher"], env), done["kept"], done["version"], flag))
+        print("Kept %s at %s, newer than bundled %s, nothing changed"
+              % (shown(done["launcher"], env), done["kept"], done["version"]))
+        if takes_force:
+            cmd = "%s install-cli --force" % os.path.basename(done["launcher"])
+            if prefix:
+                import shlex
+                cmd += " --prefix %s" % shlex.quote(str(prefix))
+            print("  next")
+            print("    %s" % cmd)
         return 0
-    link = " %s links to it." % shown(done["link"], env) if done["link"] else ""
-    print("Placed %s %s and %s.%s" % (shown(done["launcher"], env), done["version"], shown(done["door"], env), link))
+    print("Placed %s %s and %s" % (shown(done["launcher"], env), done["version"], shown(done["door"], env)))
+    if done["link"]:
+        print("  link        %s -> %s" % (shown(done["link"], env), os.path.basename(done["launcher"])))
     for line in prune_news(done["pruned"]):
         print(line)
     if not done["on_path"]:
         bin_dir = os.path.dirname(done["launcher"])
-        print('%s is not on PATH; add: export PATH="%s:$PATH"' % (bin_dir, bin_dir))
+        print("%s is not on PATH" % bin_dir)
+        print("  next")
+        print('    export PATH="%s:$PATH"' % bin_dir)
     return 0
 
 
@@ -668,12 +757,14 @@ def prune(share, new, keep=KEEP, ps="ps", ps_timeout=60):
     """(exit code, the lines to say). Never removes `new`; on doubt removes nothing."""
     share = str(share)
     tree = os.path.join(share, new)
-    if keep < 1 or "/" in new or new in ("", ".", "..") or not os.path.isdir(tree):
-        return 2, ["prune-trees: %s is not a tree under %s (or keep < 1)" % (new, share)]
+    if keep < 1:
+        return 2, ["prune-trees: keep must be at least 1, got %d, nothing removed" % keep]
+    if "/" in new or new in ("", ".", "..") or not os.path.isdir(tree):
+        return 2, ["prune-trees: %s is not a tree directory under %s, nothing removed" % (new, share)]
     os.utime(tree)
     text, why = processes(ps, ps_timeout)
     if text is None:
-        return 0, ["prune-trees: %s; keeping every tree" % why]
+        return 0, ["prune-trees: %s, all trees kept" % why]
     entries = sorted((n for n in os.listdir(share) if not n.startswith(".")),
                      key=lambda n: (os.lstat(os.path.join(share, n)).st_mtime_ns, n), reverse=True)
     live = named(text, share, entries)
@@ -793,7 +884,7 @@ def _door_why(path, bin_dir, name, own=()):
     data = read_regular(path, LAUNCHER_MAX)
     lines = data.decode("utf-8", "surrogateescape").split("\n") if data is not None else []
     if len(lines) < 2 or not lines[1].startswith(DOOR_LINE) or not re.search(r"(?m)^VERSION=", "\n".join(lines)):
-        return "not the agentik door"
+        return "not the agentik launcher"
     try:
         entries = sorted(os.listdir(bin_dir))
     except OSError as e:
@@ -802,7 +893,7 @@ def _door_why(path, bin_dir, name, own=()):
         if entry in (DOOR, name) or entry in own:
             continue
         if _TOOL.match(entry) or _launcher_form(os.path.join(bin_dir, entry), entry):
-            return "%s stands" % _ascii(entry)
+            return "%s is still installed" % _ascii(entry)
     return None
 
 
@@ -943,14 +1034,14 @@ def uninstall(tool_name, prefix=None, door=False, dry=False, spare=()):
     that is no `agentik-<tool>`, before any read of the disk, and for a prefix that is `/` or
     the home folder's parent."""
     if not isinstance(tool_name, str) or "\n" in tool_name or not _TOOL.match(tool_name):
-        raise ValueError("uninstall: %s is not agentik-<tool>" % _ascii(repr(tool_name)))
+        raise ValueError("uninstall: %s must match agentik-<tool>, nothing removed" % _ascii(repr(tool_name)))
     env = os.environ
     if prefix == "~" or (prefix or "").startswith("~/"):
         prefix = env["HOME"] + prefix[1:]
     prefix = os.path.abspath(os.path.expanduser(prefix or os.path.join(env["HOME"], ".local")))
     real = os.path.realpath(prefix)
     if real == "/" or real in {os.path.dirname(h) for h in _homes(env)}:
-        raise ValueError("uninstall: %s is no prefix to remove from" % _ascii(prefix))
+        raise ValueError("uninstall: refused unsafe prefix %s, nothing removed" % _ascii(prefix))
     share = os.path.join(prefix, "share", tool_name)
     plan, entries, ok = _plan(tool_name, prefix, env, door)
     if not any(why is None for _, _, why in plan):
@@ -1151,4 +1242,4 @@ def refresh(env=None):
         return _refresh(env, conf)
     except Exception as e:                                     # noqa: BLE001
         who, remedy = (conf["tool_name"], conf["remedy"]) if conf else (CONF, "install-cli")
-        return "%s: the launcher did not move to %s: %s; run %s" % (who, version(), str(e)[:200], remedy)
+        return "%s: failed to update launcher to %s: %s. Launcher unchanged. Fix: %s" % (who, version(), str(e)[:200], remedy)

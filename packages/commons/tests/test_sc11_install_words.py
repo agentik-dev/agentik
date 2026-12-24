@@ -22,7 +22,7 @@ class ModuleVerb(Base):
     def test_first_install_is_one_line_from_home(self):
         plugin = self.plugin()
         out = self.install(plugin)
-        want = "Placed ~/.local/bin/agentik-x 1.0.0 and ~/.local/bin/agentik."
+        want = "Placed ~/.local/bin/agentik-x 1.0.0 and ~/.local/bin/agentik"
         self.assertEqual(out.splitlines(), [want])
         self.assertLess(len(want), 80)
         self.assertNotIn(str(self.home), out)
@@ -40,8 +40,10 @@ class ModuleVerb(Base):
         (self.home / ".local" / "bin" / "agentik-old").unlink(missing_ok=True)
         os.symlink("agentik-x", self.home / ".local" / "bin" / "agentik-old")
         out = self.install(plugin)
-        self.assertEqual(len(out.splitlines()), 1, out)
-        self.assertIn(" and ~/.local/bin/agentik. ~/.local/bin/agentik-old links to it.", out)
+        self.assertEqual(out.splitlines(), [
+            "Placed ~/.local/bin/agentik-x 1.0.0 and ~/.local/bin/agentik",
+            "  link        ~/.local/bin/agentik-old -> agentik-x",
+        ])
 
 
 if __name__ == "__main__":
