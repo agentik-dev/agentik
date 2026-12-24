@@ -194,7 +194,7 @@ class TestR2Ddl(Base):
         for stmt in state_db._V2 + state_db._V2_TRIGGERS:
             c.execute(stmt)
         c.execute("ROLLBACK")
-        self.assertEqual(state_db.SCHEMA_VERSION, 2)
+        self.assertEqual(state_db.SCHEMA_VERSION, 3)
         self.assertEqual(len(state_db._V2_TRIGGERS), 5)
 
     def bound_store(self):
@@ -550,7 +550,10 @@ class TestP3Verb(Base):
         rc, out, err = self.run_work(["import-rows", str(one), "--json"])
         self.assertEqual(rc, 2, out + err)
         self.assertIn('"records_repo_taken"', out)
-        self.assertEqual(self.names()["one"][1], "unknown")
+        self.assertEqual(json.loads(out)["error"]["held"], "unknown")
+        # and the refused import moved nothing: the store is at version 1 still
+        self.assertEqual(self.raw().execute("SELECT max(version) FROM schema_version")
+                         .fetchone()[0], 1)
         rc, out, err = self.run_work(["import-rows", str(one), "--records-repo", "one", "--json"])
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.names()["one"], (ident(one), None, None))
@@ -621,9 +624,11 @@ class TestR5Runs(Base):
                                     "ORDER BY id").fetchall()
         self.open()
         c = self.raw()
-        self.assertEqual(c.execute("SELECT id, CAST(counts AS BLOB) FROM import_runs ORDER BY id")
-                         .fetchall(), before)
-        got = c.execute("SELECT kind, records_repo FROM import_runs ORDER BY id").fetchall()
+        # schema 3's own run, after them, names the rows and jobs it could give no product
+        self.assertEqual(c.execute("SELECT id, CAST(counts AS BLOB) FROM import_runs "
+                                   "WHERE id <= 10 ORDER BY id").fetchall(), before)
+        got = c.execute("SELECT kind, records_repo FROM import_runs WHERE id <= 10 "
+                        "ORDER BY id").fetchall()
         self.assertEqual(got, [("rows", "proj"), ("rows", "beta"), ("rows", None),
                                ("rows", None), ("rows", "gamma"), ("results", None),
                                ("rows", None), ("rows", None), ("results", None),
@@ -920,7 +925,7 @@ class TestR7R8Migration(Base):
         after = self.dump(c)
         self.open().close()
         self.assertEqual(self.dump(c), after)
-        self.assertEqual([r[0] for r in c.execute("SELECT version FROM schema_version")], [1, 2])
+        self.assertEqual([r[0] for r in c.execute("SELECT version FROM schema_version")], [1, 2, 3])
 
     def test_r8_git_once_per_root_never_under_the_lock(self):
         roots = self.store(3)
@@ -935,7 +940,7 @@ class TestR7R8Migration(Base):
         self.store(1)
         self.counting(fail=True)
         c = self.open()
-        self.assertEqual(state_db.schema_version(c), 2)
+        self.assertEqual(state_db.schema_version(c), 3)
         self.assertEqual(self.names()["p0"][1], "unknown")
         self.db = self.tmp / "second.db"
         self.store(1)
@@ -960,7 +965,7 @@ class TestR7R8Migration(Base):
             t0 = time.monotonic()
             c = self.open()
             spent = time.monotonic() - t0
-        self.assertEqual(state_db.schema_version(c), 2)
+        self.assertEqual(state_db.schema_version(c), 3)
         self.assertLess(spent, scaled(1.5))
         self.assertEqual(log.read_text().splitlines(), ["call"])
         self.assertEqual({v[1] for v in self.names().values()}, {"unknown"})
@@ -997,7 +1002,7 @@ class TestR7R8Migration(Base):
             other = sqlite3.connect(str(self.db))
             with other:
                 other.execute("INSERT INTO schema_version (version, applied_at, note) "
-                              "VALUES (3, 't', 'a later library')")
+                              "VALUES (4, 't', 'a later library')")
             other.close()
             return out
 
@@ -1006,7 +1011,7 @@ class TestR7R8Migration(Base):
             self.open()
         versions = [r[0] for r in self.raw().execute(
             "SELECT version FROM schema_version ORDER BY version")]
-        self.assertEqual(versions, [1, 3])
+        self.assertEqual(versions, [1, 4])
         tables = {r[0] for r in self.raw().execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
         self.assertNotIn("records_names", tables)
@@ -1049,9 +1054,9 @@ class TestR7R8Migration(Base):
         outs = [p.communicate(timeout=90) for p in procs]
         for p, (out, err) in zip(procs, outs):
             self.assertEqual(p.returncode, 0, err)
-        self.assertTrue(all(o.strip() in ("2", "OperationalError") for o, _ in outs[:2]), outs)
+        self.assertTrue(all(o.strip() in ("3", "OperationalError") for o, _ in outs[:2]), outs)
         c = self.raw()
-        self.assertEqual([r[0] for r in c.execute("SELECT version FROM schema_version")], [1, 2])
+        self.assertEqual([r[0] for r in c.execute("SELECT version FROM schema_version")], [1, 2, 3])
         self.assertEqual(c.execute("SELECT count(*) FROM import_runs WHERE kind = 'rows' "
                                    "AND records_repo IS NULL AND id > ?", (last,)).fetchone()[0], 0)
         n = self.names()

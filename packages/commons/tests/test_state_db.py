@@ -4,10 +4,13 @@ One process, no thread, an injected `now`, made-up rows; no test reads a real ho
 repository. Python 3.9 floor.
 """
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT / "lib"))
 
-from agentik_core import state_db  # noqa: E402
+from agentik_core import search_cli, state_db, work_cli  # noqa: E402
 
 NOW = 1765620000.0                      # 2025-12-13T10:00:00Z
 DAY = 86400.0
@@ -96,8 +99,8 @@ class TestOpen(Base):
         self.open().close()
         c = self.open()
         rows = c.execute("SELECT version FROM schema_version").fetchall()
-        self.assertEqual(rows, [(1,), (2,)])
-        self.assertEqual(state_db.SCHEMA_VERSION, 2)
+        self.assertEqual(rows, [(1,), (2,), (3,)])
+        self.assertEqual(state_db.SCHEMA_VERSION, 3)
 
     def test_r1_schema_in_one_transaction(self):
         """A statement that fails part-way leaves no table: the version is made in one
@@ -118,7 +121,7 @@ class TestOpen(Base):
 
     def test_r1_too_new_raises(self):
         c = self.open()
-        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (3, 'x', 'y')")
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (4, 'x', 'y')")
         c.close()
         with self.assertRaises(state_db.TooNew):
             self.open()
@@ -134,7 +137,7 @@ class TestOpen(Base):
         c.close()
         self.open().close()
         c = self.open(readonly=True)
-        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 2)
+        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 3)
         self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
         with self.assertRaises(sqlite3.OperationalError):
             c.execute("INSERT INTO import_runs (started_at, source_root, dry_run) "
@@ -700,6 +703,257 @@ class TestResultValues(Base):
 
 # ---- R5: leases, asks, review artifacts -------------------------------------------------------
 
+# ---- What a check covered (row s2-work-cutover, brief 7: V1 to V6) ----------------------------
+
+COVERAGE = ("base_tree", "head_tree", "selection_reason", "completed_components")
+WHOLE = {"base_tree": "b" * 40, "head_tree": "c" * 40, "selection_reason": "over main's newest",
+         "completed_components": ["commons", "session"]}
+STORED = ("b" * 40, "c" * 40, "over main's newest", '["commons", "session"]')
+NONE = (None,) * 4
+UNKEPT = "gate: what the check covered is not kept"
+
+
+def lacking(*keys):
+    return {k: v for k, v in WHOLE.items() if k not in keys}
+
+
+class TestCoverage(Base):
+    """Each result is stored both ways: by the import of its file, and by the gate's own write."""
+
+    WRONG = {
+        "no base": lacking("base_tree"), "no head": lacking("head_tree"),
+        "no reason": lacking("selection_reason"), "no list": lacking("completed_components"),
+        "one alone": {"head_tree": "c" * 40}, "a null base alone": {"base_tree": None},
+        "four nulls": dict.fromkeys(COVERAGE),
+        "a head of null": dict(WHOLE, head_tree=None),
+        "a head of 39": dict(WHOLE, head_tree="c" * 39),
+        "a head of capitals": dict(WHOLE, head_tree="C" * 40),
+        "a head and a line end": dict(WHOLE, head_tree="c" * 40 + "\n"),
+        "an empty base": dict(WHOLE, base_tree=""),
+        "a base of a name": dict(WHOLE, base_tree="main"),
+        "a base of false": dict(WHOLE, base_tree=False),
+        "a reason of null": dict(WHOLE, selection_reason=None),
+        "a reason of a list": dict(WHOLE, selection_reason=["x"]),
+        "a list of null": dict(WHOLE, completed_components=None),
+        "a list of one text": dict(WHOLE, completed_components="commons"),
+        "a list with a number": dict(WHOLE, completed_components=["commons", 1]),
+        "a list of lists": dict(WHOLE, completed_components=[["commons"]]),
+        "a reason no UTF-8 holds": dict(WHOLE, selection_reason="x\ud800"),
+        "a name no UTF-8 holds": dict(WHOLE, completed_components=["commons", "x\udc80"]),
+        "a name with a NUL": dict(WHOLE, completed_components=["com\0mons"]),
+    }
+
+    def stores(self, more, gid=None):
+        """(how, the store, the result's path) for a result that holds `more` too."""
+        gid = gid or result()["id"]
+        doc = dict(result(gid), **more)
+        n = len(self.conns)
+        for how in ("import", "record"):
+            c = state_db.open(str(self.tmp / ("%d-%s.db" % (n, how))))
+            self.conns.append(c)
+            path = self.tmp / ("%d-%s" % (n, how)) / gid / "result.json"
+            path.parent.mkdir(parents=True)
+            if how == "import":
+                path.write_text(json.dumps(doc))
+                self.assertEqual(state_db.import_results(c, str(path.parents[1]), now=NOW), 1)
+            else:
+                state_db.record_gate_result(c, doc, str(path))
+                self.assertEqual(json.loads(path.read_text()), doc)
+            yield how, c, path
+
+    def four(self, c):
+        return c.execute("SELECT %s FROM gate_jobs" % ", ".join(COVERAGE)).fetchone()
+
+    def issues(self, c):
+        return c.execute("SELECT kind, path, detail FROM import_issues ORDER BY id").fetchall()
+
+    def test_v2_the_four_of_a_whole_record(self):
+        cases = {"whole": (WHOLE, STORED),
+                 "64 digits": (dict(WHOLE, base_tree="b" * 64, head_tree="c" * 64),
+                               ("b" * 64, "c" * 64) + STORED[2:]),
+                 "nothing completed": (dict(WHOLE, completed_components=[]), STORED[:3] + ("[]",)),
+                 "every component selected": (dict(WHOLE, base_tree=None), (None,) + STORED[1:])}
+        for name, (more, want) in cases.items():
+            for how, c, _path in self.stores(more):
+                with self.subTest(name, how=how):
+                    self.assertEqual(self.four(c), want)
+                    self.assertEqual(self.issues(c), [])
+                    self.assertIsNotNone(c.execute("SELECT head_tree FROM gate_jobs").fetchone()[0])
+
+    def test_v2_a_result_from_before_them_is_four_nulls_and_no_issue(self):
+        for how, c, _path in self.stores({}):
+            with self.subTest(how=how):
+                self.assertEqual(self.four(c), NONE)
+                self.assertEqual(self.issues(c), [])
+                self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0],
+                                 1 if how == "import" else 0)
+
+    def test_v3_a_partial_or_wrong_record_is_four_nulls_and_one_issue(self):
+        others = "SELECT job_id, repo_path, head_sha, label, command, state, exit_code, " \
+                 "started_at, ended_at, seconds, log_path, caller FROM gate_jobs"
+        want = ("20251213-100000-4242", "/made/up/repo", "a" * 40, "made-up-row",
+                '["make", "check"]', "exit", 0, iso(NOW), iso(NOW + 61.5), 61.5, "/made/up/log",
+                "made-up-session")
+        for name, more in self.WRONG.items():
+            for how, c, path in self.stores(more):
+                with self.subTest(name, how=how):
+                    self.assertEqual(self.four(c), NONE)
+                    self.assertEqual(c.execute(others).fetchall(), [want])
+                    issues = self.issues(c)
+                    self.assertEqual([i[:2] for i in issues], [(UNKEPT, str(path))])
+                    self.assertTrue(issues[0][2].startswith("20251213-100000-4242: "), issues)
+                    self.assertLessEqual(len(issues[0][2]), 200)
+                    self.assertEqual(c.execute("SELECT kind, counts FROM import_runs").fetchall(),
+                                     [("results", '{"gate_jobs": 1}')])
+
+    def test_v5_the_file_is_the_record(self):
+        c = self.open()
+        root = self.tmp / "gate"
+        for gid, more in (("j1", WHOLE), ("j2", dict(WHOLE, base_tree=None)), ("j3", {})):
+            (root / gid).mkdir(parents=True)
+            (root / gid / "result.json").write_text(json.dumps(dict(result(gid), **more)))
+
+        def read(gid, more=None):
+            if more is not None:
+                (root / gid / "result.json").write_text(json.dumps(dict(result(gid), **more)))
+            self.assertEqual(state_db.import_results(c, str(root), now=NOW), 3)
+            return c.execute("SELECT * FROM gate_jobs ORDER BY job_id").fetchall(), c.execute(
+                "SELECT %s FROM gate_jobs WHERE job_id = ?" % ", ".join(COVERAGE),
+                (gid,)).fetchone()
+        first, four = read("j1")
+        self.assertEqual(four, STORED)
+        self.assertEqual(read("j2"), (first, (None,) + STORED[1:]))
+        self.assertEqual(read("j1", {})[1], NONE)                   # it lost its four
+        self.assertEqual(self.issues(c), [])
+        self.assertEqual(read("j2", lacking("head_tree"))[1], NONE)
+        self.assertEqual(len(self.issues(c)), 1)
+        self.assertEqual(read("j3", WHOLE)[1], STORED)              # one takes them later
+
+    def test_v5_the_gates_own_write_over_a_row_that_holds_them(self):
+        c = self.open()
+        path = str(self.tmp / "result.json")
+        for more, want in ((WHOLE, STORED), ({}, NONE), (WHOLE, STORED),
+                           (lacking("base_tree"), NONE)):
+            state_db.record_gate_result(c, dict(result(), **more), path)
+            self.assertEqual(self.four(c), want)
+
+    def both_writers(self, more):
+        """(the row by column, its repository's identity, the issue lines) that each writer of
+        a result gives, in a store of its own: the gate's `upsert_gate_result`, which makes no
+        file, then `record_gate_result`."""
+        repo = self.tmp / "made-up-repo"
+        if not repo.exists():
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+        doc = dict(result(), repo=str(repo), **more)
+        n, got = len(self.conns), {}
+        path = self.tmp / ("result-%d.json" % n)
+        for how in ("upsert", "record"):
+            c = state_db.open(str(self.tmp / ("%d-%s.db" % (n, how))))
+            self.conns.append(c)
+            getattr(state_db, how + "_gate_result")(c, doc, str(path))
+            self.assertEqual(path.exists(), how == "record")
+            cur = c.execute("SELECT * FROM gate_jobs")
+            rows = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+            self.assertEqual(len(rows), 1)
+            of = c.execute("SELECT identity FROM repositories WHERE id = ?",
+                           (rows[0]["target_repo_id"],)).fetchone()
+            got[how] = (rows[0], of, self.issues(c))
+        self.assertEqual(got["record"][1], (str(repo / ".git"),))
+        return got["upsert"], got["record"]
+
+    def same(self, upsert, record):
+        for column, value in record[0].items():
+            with self.subTest(column=column):
+                self.assertEqual(upsert[0][column], value)
+        self.assertEqual(list(upsert[0]), list(record[0]))
+        self.assertEqual(upsert[1:], record[1:])
+
+    def test_w42_both_writers_store_what_a_check_covered(self):
+        upsert, record = self.both_writers(WHOLE)
+        self.assertEqual(tuple(record[0][k] for k in COVERAGE), STORED)
+        self.assertEqual(record[2], [])
+        self.same(upsert, record)
+
+    def test_w42_both_writers_say_what_is_not_kept(self):
+        upsert, record = self.both_writers({"base_tree": 7, "components": "bad"})
+        self.assertEqual(tuple(record[0][k] for k in COVERAGE), NONE)
+        self.assertEqual([i[0] for i in record[2]], [UNKEPT])
+        self.same(upsert, record)
+
+    def test_w53_a_repository_the_caller_read_is_not_asked_of_git_again(self):
+        """The gate reads it before its job's result: the row is the one git's answer gives, and
+        a repository it could not read is null, as an import leaves it."""
+        repo = self.tmp / "made-up-repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+        doc, path = dict(result(), repo=str(repo), **WHOLE), str(self.tmp / "result.json")
+        read, got = state_db.gate_target(str(repo)), []
+        for n, more in enumerate(({}, {"target": read}, {"target": None})):
+            c = state_db.open(str(self.tmp / ("handed-%d.db" % n)))
+            self.conns.append(c)
+            with mock.patch.object(state_db, "gate_target", return_value=read) as asked:
+                state_db.upsert_gate_result(c, doc, path, **more)
+            self.assertEqual(asked.call_count, 0 if more else 1)
+            cur = c.execute("SELECT * FROM gate_jobs")
+            got.append(dict(zip([d[0] for d in cur.description], cur.fetchone())))
+        self.assertIsNotNone(got[0]["target_repo_id"])
+        self.assertEqual(got[1], got[0])
+        self.assertEqual(got[2], dict(got[0], target_repo_id=None))
+
+    def test_v6_ten_thousand_names_are_kept_by_their_bytes(self):
+        """The stored text of the four is `MAX_RESULT_BYTES` at most; no count of names is."""
+        names = ["c"] * 10000
+        self.assertEqual(state_db.MAX_RESULT_BYTES, 65536)
+        for how, c, _path in self.stores(dict(WHOLE, completed_components=names)):
+            if how == "import":
+                self.assertEqual(json.loads(self.four(c)[3]), names)
+                self.assertEqual(self.issues(c), [])
+        c = self.open()
+        room = 65536 - 80 - len(json.dumps(["", "c"]))
+        path = self.tmp / "gate" / "j1" / "result.json"
+        path.parent.mkdir(parents=True)
+        for more, kept in (({"completed_components": names}, True),
+                           ({"completed_components": ["c%05d" % i for i in range(10000)]}, False),
+                           ({"completed_components": ["x" * room, "c"], "selection_reason": ""},
+                            True),
+                           ({"completed_components": ["x" * room, "c"], "selection_reason": "r"},
+                            False),
+                           ({"selection_reason": "\u00e9" * 32768}, False)):
+            state_db.record_gate_result(c, dict(result("j1"), **dict(WHOLE, **more)), str(path))
+            self.assertEqual(self.four(c) != NONE, kept, str(more)[:60])
+        self.assertEqual([i[0] for i in self.issues(c)], [UNKEPT] * 3)
+        # A file over the bound is refused whole, and the row it had stands, as before.
+        path.write_text(json.dumps(dict(result("j1"), **dict(
+            WHOLE, completed_components=["c%05d" % i for i in range(10000)]))))
+        self.assertEqual(state_db.import_results(c, str(path.parents[1]), now=NOW), 0)
+        self.assertEqual(self.issues(c)[-1][:2], ("gate: unreadable result.json", str(path)))
+
+    def test_v6_a_list_nested_past_the_bound_is_the_files_own_issue(self):
+        c = self.open()
+        path = self.tmp / "gate" / BAD / "result.json"
+        path.parent.mkdir(parents=True)
+        deep = "[" * 300 + "]" * 300
+        doc = json.dumps(dict(result(BAD), **dict(WHOLE, completed_components="__deep__")))
+        path.write_text(doc.replace('"__deep__"', deep))
+        self.assertEqual(state_db.import_results(c, str(path.parents[1]), now=NOW), 0)
+        self.assertEqual([i[0] for i in self.issues(c)], ["gate: unreadable result.json"])
+
+    def test_one_files_step_needs_the_jobs_table_alone(self):
+        """A reader gives `_import_one` a table in memory made by the store's own statement."""
+        made = self.open().execute("SELECT sql FROM sqlite_master WHERE name = 'gate_jobs'")
+        mem = sqlite3.connect(":memory:", isolation_level=None)
+        self.conns.append(mem)
+        mem.execute(made.fetchone()[0])
+        for more, want in ((WHOLE, STORED), (lacking("head_tree"), NONE)):
+            path = self.tmp / "result.json"
+            path.write_text(json.dumps(dict(result(), **more)))
+            state_db._import_one(mem, str(path))
+            self.assertEqual(self.four(mem), want)
+        row = state_db._gate_row(dict(result(), **WHOLE), "/made/up/result.json")
+        self.assertEqual((type(row), row[:3], row[11], row[13:]),
+                         (tuple, ("20251213-100000-4242", "/made/up/repo", "a" * 40),
+                          "/made/up/result.json", ("made-up-session",) + STORED))
+
+
 class TestLeases(Base):
     def test_r5_one_holder_keyed_by_realpath(self):
         c = self.open()
@@ -914,8 +1168,7 @@ class TestImport(Base):
         c = self.open()
         root = self.make_root()
         state_db.import_hq(c, str(root), NOW)
-        product = self.tmp / "made-up-product"
-        product.mkdir()
+        product = root          # the repository that holds the records is the product
         path = state_db.export_snapshot(c, str(product))
         snap = product / "state" / "snapshot-open.json"
         self.assertEqual(path, str(snap))
@@ -924,12 +1177,393 @@ class TestImport(Base):
         self.assertEqual(snap.read_bytes(), first)
         self.assertEqual(sorted(os.listdir(str(product / "state"))), ["snapshot-open.json"])
         data = json.loads(first)
-        self.assertEqual(data["schema"], "agentik.snapshot/1")
+        self.assertEqual(data["schema"], "agentik.snapshot/2")
         self.assertEqual([w["key"] for w in data["work_items"]], ["made-up-one"])
         self.assertEqual([f["ext_id"] for f in data["findings"]], ["n1", "n4"])
         self.assertEqual(first.decode(), json.dumps(data, indent=1, sort_keys=True) + "\n")
         ids = [f["id"] for f in data["findings"]]
         self.assertEqual(ids, sorted(ids))
+
+
+# ---- S10, S11: a store whose side files are gone, and a path that is no file --------------------
+
+# One open in a child, so that a hang fails its test and does not stop the file: the thing is
+# made in the folder by its short name (a socket's path has a length limit), then opened.
+CHILD = r"""
+import os, socket, sys
+sys.path.insert(0, sys.argv[1])
+from agentik_core import state_db
+os.chdir(sys.argv[2])
+kind, how = sys.argv[3:5]
+if kind.endswith("folder"):
+    os.mkdir("real")
+elif kind.endswith("FIFO"):
+    os.mkfifo("real")
+else:
+    s = socket.socket(socket.AF_UNIX)
+    s.bind("real")
+if kind.startswith("link"):
+    os.symlink("real", "state.db")
+else:
+    os.rename("real", "state.db")
+before = sorted(os.listdir("."))
+try:
+    state_db.open(os.path.join(sys.argv[2], "state.db"), readonly=how == "readonly")
+    print("opened")
+except state_db.Unavailable as err:
+    print("Unavailable", err.reason.count("\n"), "regular" in err.reason,
+          sorted(os.listdir(".")) == before)
+"""
+
+
+class Bare(Base):
+    """A store as a copy, a restore or Homebrew's SQLite leaves it: closed whole, with no
+    `-wal` and no `-shm` beside it."""
+
+    def bare(self) -> bytes:
+        c = sqlite3.connect(str(self.db), isolation_level=None)
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        c.close()
+        for p in self.sides():
+            p.unlink()
+        self.assertEqual(self.sides(), [])
+        return self.db.read_bytes()
+
+    def sides(self) -> list:
+        return [p for p in (Path(str(self.db) + s) for s in ("-wal", "-shm")) if p.exists()]
+
+    def schema1(self):
+        """A store that the schema 1 library made."""
+        spec = importlib.util.spec_from_file_location(
+            "state_db_schema1", str(ROOT / "tests" / "fixtures" / "state_db_schema1.py"))
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        old.open(str(self.db)).close()
+
+    def connects(self, first=None):
+        """What `sqlite3.connect` was given for the store, call by call (the probe's own, in
+        memory, left out). With `first`, the first call raises it and the store's file goes
+        before the second."""
+        real, seen = sqlite3.connect, []
+
+        def connect(target, *a, **kw):
+            if self.db.name not in str(target):
+                return real(target, *a, **kw)
+            seen.append(target)
+            if first is not None and len(seen) == 1:
+                raise first
+            if first is not None and len(seen) == 2:
+                self.db.unlink()
+            return real(target, *a, **kw)
+        patcher = mock.patch.object(state_db.sqlite3, "connect", connect)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+
+class TestReadonlyBare(Bare):
+    def test_s10_a_store_with_no_side_files_is_read(self):
+        for version in (1, 3):
+            with self.subTest(version=version):
+                if self.db.exists():
+                    self.db.unlink()
+                if version == 1:
+                    self.schema1()
+                else:
+                    self.open().close()
+                w = sqlite3.connect(str(self.db))
+                w.execute("INSERT INTO gate_jobs (job_id, repo_path, state, result_json) "
+                          "VALUES ('g1', '/made/up', 'exit', '/made/up/r')")
+                w.commit()
+                w.close()
+                before = self.bare()
+                c = self.open(readonly=True)
+                self.assertEqual(state_db.schema_version(c), version)
+                self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("g1",)])
+                self.assertEqual(c.execute("PRAGMA query_only").fetchone()[0], 1)
+                self.assertEqual(c.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+                self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
+                for sql in ("DELETE FROM gate_jobs", "CREATE TABLE made_up (x)",
+                            "INSERT INTO schema_version VALUES (9, 'x', 'y')"):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        c.execute(sql)
+                c.close()
+                self.assertEqual(self.db.read_bytes(), before)     # no move, no row, no table
+
+    def test_s10_a_link_to_one_is_read(self):
+        self.open().close()
+        self.bare()
+        link = self.tmp / "link.db"
+        link.symlink_to(self.db)
+        c = state_db.open(str(link), readonly=True)
+        self.conns.append(c)
+        self.assertEqual(state_db.schema_version(c), 3)
+
+    def test_s10_the_second_open_never_makes_a_store(self):
+        self.open().close()
+        self.bare()
+        seen = self.connects(sqlite3.OperationalError("unable to open database file"))
+        with self.assertRaises(state_db.Unavailable):
+            self.open(readonly=True)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def newer(self):
+        c = self.open()
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (4, 'x', 'y')")
+        c.close()
+
+    def test_s10_a_newer_store_with_no_side_files_is_too_new(self):
+        self.newer()
+        self.bare()
+        with self.assertRaises(state_db.TooNew):
+            self.open(readonly=True)
+
+    def test_s10_a_newer_store_is_opened_once(self):
+        self.newer()
+        hold = sqlite3.connect(str(self.db), isolation_level=None)      # keeps the side files
+        self.conns.append(hold)
+        hold.execute("SELECT * FROM schema_version").fetchall()
+        seen = self.connects()
+        with self.assertRaises(state_db.TooNew):
+            self.open(readonly=True)
+        self.assertEqual(len(seen), 1)
+
+    def refused(self, names) -> str:
+        with self.assertRaises(state_db.Unavailable) as cm:
+            self.open(readonly=True)
+        self.assertNotIn("\n", cm.exception.reason)
+        self.assertIn(str(self.db), cm.exception.reason)
+        self.assertEqual(sorted(os.listdir(str(self.tmp))), names)
+        return cm.exception.reason
+
+    def test_s10_an_absent_store_stays_absent(self):
+        self.refused([])
+
+    def test_s10_a_file_that_is_no_database(self):
+        words = b"made-up words, no database " * 100
+        self.db.write_bytes(words)
+        self.assertIn("not a database", self.refused(["state.db"]))
+        self.assertEqual(self.db.read_bytes(), words)
+
+    def test_s10_an_empty_file_reads_as_version_0(self):
+        self.db.write_bytes(b"")
+        c = self.open(readonly=True)
+        self.assertEqual(state_db.schema_version(c), 0)
+        c.close()
+        self.assertEqual(self.db.read_bytes(), b"")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_s10_a_file_with_no_read_permission(self):
+        self.open().close()
+        self.bare()
+        self.db.chmod(0)
+        try:
+            self.refused(["state.db"])
+        finally:
+            self.db.chmod(0o600)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every folder")
+    def test_s10_a_folder_that_cannot_be_written(self):
+        """Neither open works, since neither may make the side files there."""
+        self.open().close()
+        self.bare()
+        self.tmp.chmod(0o500)
+        try:
+            self.refused(["state.db"])
+        finally:
+            self.tmp.chmod(0o700)
+
+    def test_s10_a_held_store_answers_as_before(self):
+        """A lock is no file that cannot be opened: the verbs tell it apart (exit 3), and no
+        second open waits the timeout again."""
+        self.open().close()
+        hold = sqlite3.connect(str(self.db), isolation_level=None)
+        self.conns.append(hold)
+        hold.execute("PRAGMA locking_mode = EXCLUSIVE")
+        hold.execute("BEGIN EXCLUSIVE")
+        hold.execute("INSERT INTO schema_version VALUES (9, 'x', 'y')")
+        seen = self.connects()
+        with mock.patch.object(state_db, "BUSY_TIMEOUT_MS", 40):
+            with self.assertRaises(sqlite3.OperationalError) as cm:
+                self.open(readonly=True)
+        self.assertIn("locked", str(cm.exception))
+        self.assertEqual(len(seen), 1)
+
+    def reads_bare_itself(self) -> bool:
+        """Whether this SQLite opens a bare WAL store `mode=ro` by itself (Homebrew's), seen on
+        a copy in a folder of its own."""
+        with tempfile.TemporaryDirectory() as d:
+            copy = Path(d) / "copy.db"
+            copy.write_bytes(self.db.read_bytes())
+            c = sqlite3.connect("file:%s?mode=ro" % copy, uri=True)
+            try:
+                c.execute("SELECT * FROM schema_version").fetchall()
+                return True
+            except sqlite3.OperationalError:
+                return False
+            finally:
+                c.close()
+
+    def writable_again(self):
+        self.db.chmod(0o600)
+        c = self.open()
+        c.execute("INSERT INTO gate_jobs (job_id, repo_path, state, result_json) "
+                  "VALUES ('g1', '/made/up', 'exit', '/made/up/r')")
+        self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("g1",)])
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_s15_a_bare_store_that_may_only_be_read(self):
+        """SQLite would make the side files with the store's own mode, 0400, and they would
+        refuse every write after the store is writable again."""
+        self.open().close()
+        before = self.bare()
+        if self.reads_bare_itself():
+            self.skipTest("this SQLite reads a bare store mode=ro, with no second open")
+        self.db.chmod(0o400)
+        self.assertIn("may not write", self.refused(["state.db"]))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.writable_again()
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_s15_no_second_open_of_a_file_that_may_only_be_read(self):
+        """The same on every SQLite: the first open is refused as Apple's refuses it."""
+        self.open().close()
+        self.bare()
+        self.db.chmod(0o400)
+        seen = self.connects(sqlite3.OperationalError("unable to open database file"))
+        self.assertIn("may not write", self.refused(["state.db"]))
+        self.assertEqual(len(seen), 1)
+        self.writable_again()
+
+    def test_s16_a_path_with_the_signs_of_a_uri(self):
+        """`mode=ro` beside the side files, and `mode=rw` after a first open that fails."""
+        real = sqlite3.connect
+        for name in ("a?b", "a#b", "a%41b", "a b", "a ?#%41&=x b"):
+            folder = self.tmp / name
+            folder.mkdir()
+            self.db = folder / "state.db"
+            w = self.open()
+            w.execute("INSERT INTO gate_jobs (job_id, repo_path, state, result_json) "
+                      "VALUES ('g1', '/made/up', 'exit', '/made/up/r')")
+            for mode in ("ro", "rw"):
+                seen = []
+
+                def connect(target, *a, **kw):
+                    if str(target).startswith("file:"):
+                        seen.append(target[-2:])
+                        if mode == "rw" and len(seen) == 1:
+                            raise sqlite3.OperationalError("unable to open database file")
+                    return real(target, *a, **kw)
+                with self.subTest(name=name, mode=mode):
+                    with mock.patch.object(state_db.sqlite3, "connect", connect):
+                        c = self.open(readonly=True)
+                    self.assertEqual(seen, ["ro", "rw"][:1 + (mode == "rw")])
+                    self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(),
+                                     [("g1",)])
+                    c.close()
+            w.close()
+        self.assertEqual(len(list(self.tmp.iterdir())), 5)      # nothing made beside the five
+
+    def test_s16_the_connection_of_a_failed_try_is_closed(self):
+        """Each try is closed as it fails, before the next one, and the one returned is open."""
+        real = sqlite3.connect
+        self.open().close()
+        for fails, want in ((1, ["open ro", "close ro", "open rw"]),
+                            (2, ["open ro", "close ro", "open rw", "close rw"])):
+            log = []
+
+            def connect(target, *a, **kw):
+                if not str(target).startswith("file:"):
+                    return real(target, *a, **kw)
+                mode = target[-2:]
+                bad = len(log) < 2 * fails
+
+                class Seen(sqlite3.Connection):
+                    def execute(self, sql, *args):
+                        if bad and "sqlite_master" in sql:
+                            raise sqlite3.OperationalError("unable to open database file")
+                        return super().execute(sql, *args)
+
+                    def close(self):
+                        log.append("close " + mode)
+                        super().close()
+                log.append("open " + mode)
+                return real(target, *a, factory=Seen, **kw)
+            with self.subTest(fails=fails):
+                with mock.patch.object(state_db.sqlite3, "connect", connect):
+                    if fails == 1:
+                        c = self.open(readonly=True)
+                        self.assertEqual(state_db.schema_version(c), 3)
+                    else:
+                        with self.assertRaises(state_db.Unavailable):
+                            self.open(readonly=True)
+                self.assertEqual(log, want)
+
+    def test_s11_a_path_that_is_no_regular_file(self):
+        for kind in ("folder", "FIFO", "socket", "link to a folder", "link to a FIFO"):
+            for how in ("readonly", "write"):
+                with self.subTest(kind=kind, how=how), tempfile.TemporaryDirectory() as d:
+                    try:
+                        p = subprocess.run([sys.executable, "-c", CHILD, str(ROOT / "lib"), d,
+                                            kind, how], stdin=subprocess.DEVNULL, timeout=8,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    except subprocess.TimeoutExpired:
+                        self.fail("the open hung")
+                    self.assertEqual(p.stdout.decode(), "Unavailable 0 True True\n",
+                                     p.stderr.decode())
+
+
+class TestReadersOfABareStore(Bare):
+    """One reader of each kind: the same answer over the store whole and with no side files."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "demo"
+        self.repo.mkdir()
+        self.product = self.tmp / "made-up-product"      # its records name is bound before a row
+        self.product.mkdir()
+        self.kept = c = self.open()              # open through the first read: the side files stay
+        with state_db._immediate(c):
+            state_db._bind_name(c, str(self.repo), state_db.repo_identity(str(self.product)),
+                                False, NOW)
+        c.execute("INSERT INTO work_items (records_repo, key, title, level, status, imported_at)"
+                  " VALUES (?, 'lantern-row', 'a made-up row about lanterns', 'S2', 'open', ?)",
+                  (str(self.repo), iso(NOW)))
+        state_db.park_finding(c, records_repo=str(self.repo), ext_id="n1", level="S3", now=NOW,
+                              identity=state_db.repo_identity(str(self.product)),
+                              finding="a made-up finding about lanterns")
+        search_cli.index_store(c)
+
+    def both(self, fn, argv, **kw) -> str:
+        env = {"HOME": str(self.tmp), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "XDG_STATE_HOME": str(self.tmp / "xdg")}
+        got = []
+        for side in ("there", "gone"):
+            if side == "gone":
+                self.kept.close()
+                self.bare()
+            out, err = io.StringIO(), io.StringIO()
+            rc = fn(argv + ["--db", str(self.db), "--json"], out=out, err=err, env=env,
+                    cwd=str(self.tmp), **kw)
+            got.append((rc, out.getvalue(), err.getvalue()))
+        self.assertEqual(got[0][0], 0, got[0])
+        self.assertEqual(got[1], got[0])
+        return got[1][1]
+
+    def test_s10_work_list(self):
+        self.assertIn("lantern-row", self.both(work_cli.run_work, ["list"], now=NOW))
+
+    def test_s10_findings_list(self):
+        self.assertIn("finding about lanterns", self.both(work_cli.run_findings, ["list"], now=NOW))
+
+    def test_s10_state_export(self):
+        self.both(work_cli.run_state, ["export", str(self.product)], now=NOW)
+        self.assertIn("lantern-row", (self.product / "state" / "snapshot-open.json").read_text())
+
+    def test_s10_search(self):
+        self.assertIn("lantern-row", self.both(search_cli.run_search,
+                                               ["lanterns", "--repo", str(self.repo)]))
 
 
 if __name__ == "__main__":

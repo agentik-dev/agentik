@@ -35,6 +35,8 @@ EXPECTED_22_KEYS = (
     "branch", "worktree", "tip", "dirty", "past", "record", "head", "gate",
     "ruling", "owed", "next", "cut", "asks", "statements",
 )
+# Beside the 22: the records name, the stored state and the derived stage (s2-work-cutover, S3).
+EXPECTED_KEYS = EXPECTED_22_KEYS + ("records_repo", "lifecycle_status", "stage")
 
 ROW_OPEN_MD = """# Row demo-one: a demo open work item
 
@@ -207,6 +209,10 @@ class TestR1WorkCLI(BaseI1Test):
         (wt / "dirty1.txt").write_text("dirty\n", encoding="utf-8")
         (wt / "dirty2.txt").write_text("dirty2\n", encoding="utf-8")
 
+        # The rows' target is the one the product's own registry names
+        _write_config(hq, "schema: agentik.repo/1\nrole: product\ntargets:\n"
+                          "  demo-tool:\n    checkout_path: %s\n" % json.dumps(str(code_repo)))
+
         # Import clean hq rows
         out, err = io.StringIO(), io.StringIO()
         rc = work_cli.run_work(
@@ -256,18 +262,21 @@ class TestR1WorkCLI(BaseI1Test):
             rows = doc["rows"]
             self.assertEqual(len(rows), 1)
             row = rows[0]
-            self.assertEqual(tuple(row.keys()), EXPECTED_22_KEYS)
+            self.assertEqual(tuple(row.keys()), EXPECTED_KEYS)
             self.assertEqual(row["row"], "demo-one")
             self.assertEqual(row["dirty"], 2)
             self.assertIsInstance(row["owed"], int)
             self.assertEqual(row["owed"], 1)
             self.assertEqual(row["tip"], head)
+            if sub_argv[0] == "status":     # its gate is the newest build record's, and none is
+                self.assertEqual((row["gate"], row["stage"]), (None, "building"))
+                continue
             self.assertIsNotNone(row["gate"])
             self.assertEqual(row["gate"]["id"], "20251213-100000-42")
             self.assertEqual(row["gate"]["state"], "exit")
             self.assertEqual(row["gate"]["exit"], 0)
             if sub_argv[0] == "show":
-                self.assertEqual(tuple(doc["row"].keys()), EXPECTED_22_KEYS)
+                self.assertEqual(tuple(doc["row"].keys()), EXPECTED_KEYS)
 
         # Mutate linked worktree after import-rows and insert newer repo_path-keyed gate_jobs row
         (wt / "dirty3.txt").write_text("dirty3\n", encoding="utf-8")
@@ -512,8 +521,13 @@ class TestR2FindingsCLI(BaseI1Test):
 
 class TestR3StateExportCLI(BaseI1Test):
     def test_state_export_deterministic_with_90_day_tombstones(self):
+        product = self.tmp / "demo-product"
+        product.mkdir()
         conn = state_db.open(str(self.db_path))
         try:
+            with state_db._immediate(conn):     # the product whose records the rows are
+                state_db._bind_name(conn, "demo-hq", state_db.repo_identity(str(product)),
+                                    False, NOW)
             conn.execute(
                 "INSERT INTO work_items (records_repo, key, title, level, status, imported_at) "
                 "VALUES ('demo-hq', 'open-1', 'open row', 'S2', 'open', ?)",
@@ -530,14 +544,11 @@ class TestR3StateExportCLI(BaseI1Test):
                 (state_db.iso(NOW - 120 * DAY), state_db.iso(NOW - 95 * DAY), state_db.iso(NOW - 95 * DAY)[:10]),
             )
             state_db.park_finding(
-                conn, records_repo="demo-hq", identity=PARKED_BY, ext_id="n1", level="S3",
-                finding="parked s3", now=NOW,
+                conn, records_repo="demo-hq", identity=state_db.repo_identity(str(product)),
+                ext_id="n1", level="S3", finding="parked s3", now=NOW,
             )
         finally:
             conn.close()
-
-        product = self.tmp / "demo-product"
-        product.mkdir()
 
         out1, err1 = io.StringIO(), io.StringIO()
         with mock.patch.object(state_db, "export_snapshot", wraps=state_db.export_snapshot) as spy:
@@ -551,7 +562,7 @@ class TestR3StateExportCLI(BaseI1Test):
         snap = product / "state" / "snapshot-open.json"
         first_bytes = snap.read_bytes()
         data = json.loads(first_bytes.decode("utf-8"))
-        self.assertEqual(data["schema"], "agentik.snapshot/1")
+        self.assertEqual(data["schema"], "agentik.snapshot/2")
         self.assertEqual([w["key"] for w in data["work_items"]], ["open-1"])
         self.assertEqual([f["ext_id"] for f in data["findings"]], ["n1"])
         self.assertEqual([t["key"] for t in data["closed_tombstones"]], ["recent-closed"])
