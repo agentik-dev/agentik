@@ -15,7 +15,7 @@ One of the agentik tools: [github.com/agentik-dev](https://github.com/agentik-de
 
 ## Status
 
-Status: version `0.7.13`. It has:
+Status: version `0.7.14`. It has:
 
 - `agentik consult check [PATH...] [--json]`: the suite's own checkers over each repository, one report (below);
 - `agentik consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes]`: a model's review of each instruction file and a proposed rewrite, and of a format-2 decision ledger with its proposals proved by the ledger tool, written outside the repository, on a person's command (below);
