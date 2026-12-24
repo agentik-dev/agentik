@@ -176,9 +176,32 @@ def test_week_read_at_follows_the_week_s_own_newest_reading():
 def test_an_entry_with_no_week_reading_has_no_week_time():
     b = admission.band([reading(at(12, 20), 72)], NOW, rules.admission({}), tz=UTC)
     assert b["P7"] is None and b["week_read_at"] is None
-    # `_band_none`'s entry carries neither stamp, so neither window is replaced from it.
+    # Nor has `_band_none`'s, whose key is null too (row s4-statusline-idle-week R1).
+    b = admission.band([reading(at(9), 50, resets=at(10))], NOW, rules.admission({}), tz=UTC)
+    assert b["P7"] is None and b["week_read_at"] is None
+
+
+def test_a_login_with_no_five_hour_window_stamps_its_week():
+    # Row s4-statusline-idle-week R1: the newest seven-day reading's time, so the status line of
+    # an idle session replaces its older figure; no `read_at` or `read_keyed`, which gate the
+    # five-hour figure.
+    week = {"kind": "seven_day", "resetsAt": iso(at(23) + timedelta(days=3))}
+    rows = [{"ts": iso(t), "session": SID, "kind": "reading",
+             "rateLimits": [dict(week, percentUsed=pct)]}
+            for t, pct in ((at(12, 40, 30, 700000), 42), (at(12), 41))]
+    b = admission.bands(rows, NOW, rules.admission({}), tz=timezone(timedelta(hours=-5)))
+    for entry in [b, *b["accounts"].values()]:
+        assert (entry["window"], entry["P7"]) == ("none", 42)
+        assert type(entry["week_read_at"]) is int
+        assert entry["week_read_at"] == int(at(12, 40, 30).timestamp())
+        assert "read_at" not in entry and "read_keyed" not in entry
+
+
+def test_the_week_before_a_first_five_hour_reading_is_stamped():
+    # `_band_none` writes this entry too: a five-hour login whose last window is over.
     b = admission.band([reading(at(9), 50, resets=at(10), seven=40)], NOW, rules.admission({}), tz=UTC)
-    assert "read_at" not in b and "week_read_at" not in b
+    assert (b["window"], b["P7"], b["week_read_at"]) == ("five_hour", 40, int(at(9).timestamp()))
+    assert "read_at" not in b and "read_keyed" not in b
 
 
 def test_band_json_carries_week_read_at_as_a_json_integer():

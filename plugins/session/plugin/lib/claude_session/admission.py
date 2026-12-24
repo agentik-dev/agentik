@@ -1570,9 +1570,11 @@ def _save_carry(d: Path, old: dict, out: dict, now: datetime) -> None:
 
 
 def _band_none(rows, now: datetime, settings: dict, tz, out: dict) -> dict:
-    """A `none` login's entry (packet S42): the week's reading and reset, and the helpers in
-    flight; no fit, no project, no five-hour line read. No `demand`: the schedule is gone
-    (packet rm-busy-hours R1); a band.json an older version wrote with one still reads."""
+    """A `none` login's entry (packet S42): the week's reading and reset, its time
+    (`week_read_at`, as `band` writes it: row s4-statusline-idle-week R1), and the helpers in
+    flight; no fit, no project, no five-hour line read, so no `read_at` or `read_keyed`. No
+    `demand`: the schedule is gone (packet rm-busy-hours R1); a band.json an older version
+    wrote with one still reads."""
     seven = [x for x in readings(rows, SEVEN) if x[3] > now]
     week = _newest(seven) if seven else None
     reset = _stamp(week[3], tz) if week else None
@@ -1580,7 +1582,8 @@ def _band_none(rows, now: datetime, settings: dict, tz, out: dict) -> dict:
     running = sum(1 for _ in _in_flight(rs, lives(rs), now, settings["seeds"]))
     entry = {"P": None, "peak": None, "room": None, "P7": _round(week[2], 2) if week else None,
              "ceiling_7d": settings["ceiling_7d"], "resetsAt": reset, "until": reset,
-             "bound": SEVEN, "running": running, **out}
+             "bound": SEVEN, "running": running,
+             "week_read_at": math.floor(week[0].timestamp()) if week else None, **out}
     return entry
 
 
@@ -1593,7 +1596,7 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
     parent's family (each costed over the five-hour window), the held verdicts since the
     window's start, the seven-day reading and its own reset (`week_resets`, packet pl2 R3:
     the line closes with it; null with no seven-day reading ahead); with no such reading, `_band_none`'s week
-    under this `window` (packet S51: P, peak and room None, P7 and the week's reset kept),
+    under this `window` (packet S51: P, peak and room None, P7, `week_read_at` and the week's reset kept),
     as on a `none` login. The times are local (`tz` for tests), so every
     reader draws the same HH:MM; `read_at` and `week_read_at` alone are UTC epoch seconds (row hb1 L8, L14);
     `read_keyed` says whether the row of the reading behind `read_at` carried `key`'s

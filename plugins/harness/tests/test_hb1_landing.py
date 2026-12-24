@@ -6,7 +6,10 @@ import fcntl
 import json
 import os
 import stat
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 from agentik_harness.statusline import _band_is_own_and_fresh, render_statusline
 from tests.test_harness import HarnessBase
@@ -435,6 +438,67 @@ class WeekReadAtTest(_Band, HarnessBase):
         # L13 holds for the week's stamp too.
         self.write_band(self.band_entry(week_read_at=int(NOW) + 60))
         self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
+
+
+# Session's own writer, run from this tree: argv is its lib folder and the time now, stdin the
+# ledger's rows, stdout the band.json it would write.
+WRITER = """
+import json, sys
+from datetime import datetime, timezone
+sys.path.insert(0, sys.argv[1])
+from claude_session import admission, rules
+now = datetime.fromtimestamp(int(sys.argv[2]), timezone.utc)
+print(json.dumps(admission.bands(json.load(sys.stdin), now, rules.admission({}), tz=timezone.utc)))
+"""
+
+
+class IdleWeekWithNoFiveHourTest(_Band, HarnessBase):
+    """Row s4-statusline-idle-week: on a login with no five-hour window an idle session draws the
+    login's newest weekly figure, from the band.json session's own writer builds."""
+
+    def band(self):
+        lib = Path(__file__).resolve().parents[2] / "session" / "plugin" / "lib"
+        if not (lib / "claude_session" / "admission.py").is_file():
+            self.skipTest("requires the suite checkout")
+        # This session read 22 fifty minutes ago and is idle since; another session of the same
+        # login took the week from 58 to 60, the last reading two minutes ago.
+        rows = [{"ts": _iso(NOW - ago), "session": sid, "kind": "reading",
+                 "rateLimits": [{"kind": "seven_day", "percentUsed": pct, "resetsAt": _iso(WEEK_RESET)}]}
+                for ago, sid, pct in ((3000, SID, 22), (2400, "cc-busy", 58), (120, "cc-busy", 60))]
+        done = subprocess.run([sys.executable, "-B", "-c", WRITER, str(lib), str(int(NOW))],
+                              input=json.dumps(rows), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def idle(self, week=(22, WEEK_RESET)):
+        """The line now, of a session that first saw its payload's week fifty minutes ago."""
+        payload = self.payload(week=week)
+        del payload["rate_limits"]["five_hour"]
+        render_statusline(payload, color=False, now=NOW - 3000)
+        return render_statusline(payload, color=False, now=NOW)
+
+    def test_an_idle_session_draws_the_logins_newest_week(self):
+        band = self.band()
+        self.assertEqual((band["window"], band["P7"]), ("none", 60))
+        self.write_band(band)
+        self.assertIn("(7d 60% used, 5d0h)", self.idle())
+
+    def test_the_other_conditions_stand(self):
+        band = self.band()
+        key = band["sessions"][SID]
+
+        def changed(**kw):
+            return dict(band, accounts={key: dict(band["accounts"][key], **kw)})
+        for name, doc, week in (
+                ("not this session's login", dict(band, sessions={}), (22, WEEK_RESET)),
+                ("over 15 minutes old", changed(at=_iso(NOW - 901)), (22, WEEK_RESET)),
+                ("another seven-day reset", band, (22, WEEK_RESET + 86400)),
+                ("a smaller figure", band, (61, WEEK_RESET)),
+                ("no stamp", changed(week_read_at=None), (22, WEEK_RESET))):
+            with self.subTest(name):
+                self.write_band(doc)
+                self.assertIn("(7d %d%% used," % week[0], self.idle(week))
 
 
 class ReadKeyedTest(_Band, HarnessBase):

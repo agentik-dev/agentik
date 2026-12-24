@@ -449,7 +449,7 @@ def test_none_entry_is_the_record_s_shape():
     assert admission.band(rows, NOW, settings(), tz=UTC) == {
         "window": "none", "slot": "Fri-2100Z", "P": None, "peak": None, "room": None, "P7": 62,
         "ceiling_7d": 97, "resetsAt": iso(WEEK), "until": iso(WEEK), "bound": "seven_day",
-        "running": 3, "mode": "observe", "at": iso(NOW)}
+        "running": 3, "week_read_at": int(at(30).timestamp()), "mode": "observe", "at": iso(NOW)}
 
 
 def test_none_on_one_key_writes_accounts_and_sessions():
