@@ -797,6 +797,26 @@ class R13ALineThatCannotBeMatched(Base):
                     seen += 1
         self.assertEqual(seen, 2 * len(UNMATCHED))
 
+    def test_a_range_reversed_by_the_case_fold_alone_is_refused(self):
+        """Review 3's F1 (R17): the command also reads a line folded, so a class in its order as
+        written and reversed once folded is refused under every Python too."""
+        for ranged in ("[Z-a]", "[A-_]", "[!Z-a]", "[\u00b5-\u00c0]"):
+            with tempfile.TemporaryDirectory(dir=self.tmp) as tmp, mock.patch.object(self, "tmp", tmp):
+                for label, w, shown in self.each(ranged):
+                    for verb in VERBS:
+                        rc, text, said = self.ran(w, verb, CLAUDECODE="1")
+                        with self.subTest(ranged=ranged, shape=label, verb=verb):
+                            self.assertEqual((rc, text), (2, w.old), said)
+                            self.assertIn("".join(shown.split()), "".join(said.split()))
+                            self.assertIn("no Python matches the line alike", " ".join(said.split()))
+
+    def test_control_a_range_in_its_order_folded_too_is_read(self):
+        for label, w, _ in self.each("[A-Z]"):
+            for verb in VERBS:
+                rc, text, said = self.ran(w, verb, CLAUDECODE="1")
+                with self.subTest(shape=label, verb=verb):
+                    self.assertEqual((rc, text), (0, w.new), said)
+
     def test_control_a_range_in_its_order_is_read(self):
         for label, w, _ in self.each("[2-w]"):
             for verb in VERBS:
