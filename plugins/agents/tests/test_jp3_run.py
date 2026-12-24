@@ -1403,6 +1403,20 @@ if how.get("die") == "told":        # killed as soon as the keeper knows the gro
             f.write(str(child.pid))
         os.kill(os.getpid(), 9)
     places.Place.began = told
+if "last" in how:                   # a turn's last write of its run.json: late, or it fails
+    import time
+    from apilane import run
+    real = run._write_json
+    def last(path, rec):
+        if os.path.basename(path) == "run.json" and rec.get("ended") and (
+                len(rec.get("tokens_by_turn") or []) == how.get("turn", 1)):
+            with open(how["mark"], "w") as f:
+                json.dump(rec["tokens"], f)
+            if how["last"] == "fails":
+                raise run.marked(OSError(28, "made up"))
+            time.sleep(how["last"])
+        real(path, rec)
+    run._write_json = last
 sys.exit(cli.main(argv, roots=roots, parts=parts))
 """
 
@@ -2855,6 +2869,94 @@ class S1Counts(unittest.TestCase):
     def test_a_line_of_zeros_after_a_stop_puts_no_count_under_the_messages(self):
         self.assertEqual(self.turn([(10, 1, False)], (0, 0), False), (10, 1))
         self.assertEqual(self.turn([(40, 3, True), (10, 5)], (0, 0), True), (40, 5))
+
+
+class S1Final(Waits):
+    """R40, `checks-7`: a stop gives a helper its result while its turn still writes the record.
+    The job's record and the helper's hold the same counts, or neither holds one and it is said."""
+    NONE = ("run f-01 (part-1): its last turn's token counts were not written, so none are given "
+            "for it or for the job")
+    FIRST = {"input": 10, "cache_read": 0, "cache_creation": 0, "output": 2}
+
+    def stopped(self, obj, turn=1, **how):
+        """(run.json, fanout.json, what the lane printed, the seconds from the stop to its end)."""
+        self.user(OFF, endpoint())
+        mark = os.path.join(self.tmp, "last")
+        lane = self.start(obj, mark=mark, turn=turn, **how)
+        name = "f.part-1"
+        self.until(lambda: self.noted("start", name, turn), 40)
+        self.until(lambda: self.read_events(turn), 40)      # the message was read before the stop
+        at = time.monotonic()
+        lane.send_signal(signal.SIGTERM)
+        self.assertEqual(lane.wait(scaled(20)), 1)
+        took = time.monotonic() - at
+        if how:
+            self.assertTrue(os.path.exists(mark), "the turn did not come to its last write")
+        with open(os.path.join(self.tmp, "f.out")) as f:
+            text = f.read()
+        return self.read("runs/f-01/run.json"), self.read("fanouts/f/fanout.json"), text, took
+
+    def read_events(self, turn):
+        try:
+            with open(self.state("runs/f-01/events-%d.jsonl" % turn)) as f:
+                return "input_tokens" in f.read()
+        except OSError:
+            return False
+
+    def reading_job(self):
+        return self.box(id="f", scripts=[[[said(), ["sleep", 60]]]])
+
+    def writing_job(self):
+        return self.box("implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
+            [[["write", ["one.txt", "1\n"]], said(), result()], [said("m2", 30, 5), ["sleep", 60]]]])
+
+    def whole(self, rec, end, text, want):
+        shard = end["shards"][0]
+        self.assertEqual(shard["reason"], "signal:SIGTERM")
+        self.assertEqual((rec["tokens"], shard["tokens"], end["tokens"]), (want, want, want))
+        self.assertEqual(self.status("f")["helpers"][0]["tokens"], want)
+        self.assertNotIn("were not written", text)
+        with open(self.state("fanouts/f/events.jsonl")) as f:
+            events = [json.loads(x) for x in f]
+        self.assertEqual([e["record"]["tokens"] for e in events if e["event"] == "shard.end"],
+                         [want])
+
+    def none(self, end, text):
+        shard = end["shards"][0]
+        self.assertEqual((shard["reason"], shard["tokens"], end["tokens"]),
+                         ("signal:SIGTERM", None, None))
+        self.assertIn(self.NONE, text.splitlines())
+        self.assertIsNone(self.status("f")["helpers"][0]["tokens"])
+
+    def test_a_turn_written_at_once(self):
+        rec, end, text, _ = self.stopped(self.reading_job())
+        self.whole(rec, end, text, self.FIRST)
+
+    def test_a_turn_written_late(self):
+        rec, end, text, _ = self.stopped(self.reading_job(), last=1.0)
+        self.whole(rec, end, text, self.FIRST)
+        self.assertEqual((rec["state"], rec["rc"] is None), ("failed", False))
+
+    def test_a_later_turn_written_late(self):
+        rec, end, text, _ = self.stopped(self.writing_job(), turn=2, last=1.0)
+        self.whole(rec, end, text, dict(self.FIRST, input=40, output=7))
+
+    def test_a_turn_whose_write_does_not_end(self):
+        _rec, end, text, took = self.stopped(self.reading_job(), last=60)
+        self.none(end, text)
+        self.assertLess(took, mod("runs").STOP_SEC)     # a detached stop does not read it as deaf
+
+    def test_a_turn_whose_write_fails(self):
+        rec, end, text, _ = self.stopped(self.reading_job(), last="fails")
+        self.none(end, text)
+        self.assertEqual((rec["state"], rec["reason"], rec["tokens"]),
+                         ("failed", "error:OSError", None))
+
+    def test_a_later_turn_whose_write_fails(self):
+        """The first turn's counts alone would be too few, in either record."""
+        rec, end, text, _ = self.stopped(self.writing_job(), turn=2, last="fails")
+        self.none(end, text)
+        self.assertIsNone(rec["tokens"])
 
 
 if __name__ == "__main__":

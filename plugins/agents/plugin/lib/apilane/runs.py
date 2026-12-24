@@ -1221,8 +1221,10 @@ def helper(roots, shard, repo=None):
         "events_path": [os.path.join(run_dir, n) for n in events] if events else None,
         "logs": [c.get("log") for c in (v or {}).get("commands") or []
                  if isinstance(c, dict) and c.get("log")]})
-    if isinstance(rec.get("tokens"), dict):     # an endpoint's helper: the sum of its turns
-        out["tokens"] = rec["tokens"]
+    # an endpoint's helper: the sum of its turns, as the job's own record has it once it ended
+    counts = s["tokens"] if "tokens" in s else rec.get("tokens")
+    if isinstance(counts, dict):
+        out["tokens"] = counts
     nxt = []
     repo = w.get("repo") or repo
     # al25 R11: a writing helper that is not kept by `fanout resume`'s rule is resumed with it,
