@@ -1861,6 +1861,32 @@ class S2Keyed(Z1Group):
         with self.assertRaises(OSError):
             os.killpg(self.noted("start", "k-stop.part-1")[4], 0)
 
+    def test_at_a_stop_in_a_mend_turn(self):
+        """Review round 1 of the rest, V2's B1: the lane knew the first turn's process alone, so
+        its stop signalled nothing and the worker lived for the turn's own 5 s."""
+        self.user(jp2.ON)
+        other = self.stranger()
+        known = mod("proc").started(other.pid)
+        obj = self.scripted(self.writing("implement", id="k-mend", check=K2Runs.CHECK), [
+            [["write", ["one.txt", "1\n"]], said(), result()],
+            [["deaf", 1], ["forge", ["once", self.state("runs", "k-mend-01", "run.json"),
+                                     other.pid, known]], ["sleep", 60]]])
+        told, runs = [], mod("fanout")._Run
+        real = runs.stop_all
+
+        def stop_all(state):
+            real(state)
+            told.extend(s.signalled for s in state.slots)
+        with mock.patch.object(runs, "stop_all", stop_all):
+            got = self.stopped_job(obj, lambda: self.noted("forged", "k-mend.part-1", 2),
+                                   key=lambda *a, **k: LANE_KEY)
+        self.assertEqual([s.reason for s in got.shards], ["signal:SIGTERM"])
+        mine = self.noted("start", "k-mend.part-1", 2)[4]
+        self.assertEqual(told, [mine])
+        self.lives(other)
+        with self.assertRaises(OSError):
+            os.killpg(mine, 0)
+
     def test_at_a_detached_stop(self):
         other, obj = self.keyed("k-gone", ["sleep", 60])
         lane = threading.Thread(target=self.run_job, args=(obj,),

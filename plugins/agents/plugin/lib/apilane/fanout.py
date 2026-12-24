@@ -1184,18 +1184,21 @@ class _Run(object):
             name()
 
     @staticmethod
-    def _own_turn(slot, run_shard, kwargs):
+    def _own_turn(slot, run_shard, shard, kwargs):
         """A turn with no provider (R41): the lane knows its process by its handle, for a stop;
         its command line, environment and profile are as before."""
         def began(child):
             slot.child = child
-        return run_shard(slot.shard, **dict(kwargs, began=began))
+        return run_shard(shard, **dict(kwargs, began=began))
 
     def mend(self, run_shard):
-        """`run_shard` for a helper's later turns, each with a place of its own; a stop in the
-        wait for one starts no process and the turn reads `failed`, `stopped`."""
+        """`run_shard` for a helper's later turns, each known by its handle as the first is (R41)
+        and, on an endpoint, with a place of its own; a stop in the wait for one starts no process
+        and the turn reads `failed`, `stopped`."""
         def go(shard, **kwargs):
             slot = self.slots[kwargs["number"] - 1]
+            if slot.choice is None:
+                return self._own_turn(slot, run_shard, shard, kwargs)
             place = self.take(slot) if self.free else None
             if self.free and place is None:
                 return ShardResult(shard.label, shard.type, "failed", 0.0, False, None, "stopped",
@@ -1379,8 +1382,8 @@ class _Run(object):
             if error is not None:
                 raise error
             kwargs = dict(kwargs, grant_usd=slot.grant, fanout=self.job.id, number=slot.number)
-            raw = self._own_turn(slot, run_shard, kwargs) if slot.choice is None else self.turn(
-                slot, slot.place, run_shard, slot.shard, kwargs)
+            raw = (self._own_turn(slot, run_shard, slot.shard, kwargs) if slot.choice is None
+                   else self.turn(slot, slot.place, run_shard, slot.shard, kwargs))
         except Exception as e:  # a shard that raises is a failed shard
             error = e
         finally:
@@ -1663,7 +1666,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             from apilane import job as _jobmod, verify as _verify
             ctx = _verify.Context(job=job, lane=lane, roots=roots, key=value, wrap=wrap,
                                   lock=lock, stop=state.stop, kwargs=kwargs, free=free,
-                                  run_shard=state.mend(run_shard) if state.provider else run_shard,
+                                  run_shard=state.mend(run_shard),
                                   settle=settle_write, bounded=lambda: state.bound_hit, emit=emit,
                                   progress=state.phase, events=state.event)
             state.ctx = ctx
