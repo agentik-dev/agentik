@@ -283,13 +283,13 @@ def no_items(ctx):
     assert not rows or rows[0][0] == 0, rows
 
 
-@step(r"each listed item holds exactly these keys, in this order")
-def exact_keys(ctx):
+@step(r"each listed item holds these keys first, in this order")
+def leading_keys(ctx):  # the schema's readers take a key by its name, so later keys may follow
     doc = json.loads(ctx.p.stdout.strip().splitlines()[-1])
     assert doc["rows"], doc
     want = ctx.text.split()
     for row in doc["rows"]:
-        assert list(row) == want, (list(row), want)
+        assert want and list(row)[:len(want)] == want, (list(row), want)
 
 
 @step(r"(\w+) has a worktree for its row alpha")
@@ -312,15 +312,19 @@ def dirty_count(ctx, n):
 
 @step(r"a check-queue job (\w+) labelled alpha is recorded in the store")
 def gate_job(ctx, job):
-    # each job a minute after the last, so the one recorded last is the newest
+    # as the check queue records one: it ran in proj at the tip of the row's branch. Each a minute
+    # after the last, so the one recorded last is the newest
     ctx.jobs = getattr(ctx, "jobs", 0) + 1
+    top = repos(ctx)["proj"]
+    if not fx.git(ctx, top, "branch", "--list", "alpha").strip():
+        fx.git(ctx, top, "branch", "alpha")
+    head = fx.git(ctx, top, "rev-parse", "alpha").strip()
     code = ("c = state_db.open(sys.argv[1])\n"
-            "at = state_db.iso(time.time() + 60 * int(sys.argv[3]))\n"
-            "c.execute(\"INSERT INTO gate_jobs (job_id, repo_path, head_sha, label, state, exit_code, \"\n"
-            "          \"started_at, ended_at) VALUES (?, ?, 'abc', 'alpha', 'exit', 1, ?, ?)\",\n"
-            "          (sys.argv[2], sys.argv[4], at, at))\n"
-            "c.commit(); c.close(); print('{}')\n")
-    store_json(ctx, code, ctx.env["AGENTIK_STATE_DB"], job, str(ctx.jobs), repos(ctx)["proj"])
+            "at = time.time() + 60 * int(sys.argv[3])\n"
+            "state_db.upsert_gate_result(c, {'id': sys.argv[2], 'repo': sys.argv[4], 'head': sys.argv[5],\n"
+            "    'label': 'alpha', 'exit': 1, 'started': at, 'ended': at}, sys.argv[2] + '.json')\n"
+            "c.close(); print('{}')\n")
+    store_json(ctx, code, ctx.env["AGENTIK_STATE_DB"], job, str(ctx.jobs), top, head)
 
 
 @step(r"the listed row alpha reads check-queue job (\w+)")
@@ -333,6 +337,7 @@ def gate_of(ctx, job):
         assert gate is None, gate
     else:
         assert gate is not None and gate["id"] == job and gate["label"] == "alpha", gate
+        assert gate["against_tip"] == "current", gate
 
 
 @step(r"the decisions tool is on PATH from this tree")

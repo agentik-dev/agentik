@@ -271,6 +271,28 @@ def origin(source):
     return None, "GitHub " + found.group(1) if found else None
 
 
+def standing(src, root):
+    """An entry's `source` as the host reads it: a path that begins with `./` (or `../`) is one from
+    the marketplace's folder, and any other is a name below `root`, its `metadata.pluginRoot`, where
+    the file gives one. None for a path under a root that is refused (False): nothing says where it
+    leads."""
+    if not isinstance(src, str) or not src or root is None:
+        return src
+    if root is False:
+        return None
+    return src if src.split("/")[0] in (".", "..") else os.path.join(root, src)
+
+
+def named(at, src):
+    """origin's pair for an entry of the marketplace at `at`, its `source` as `Update.listed` gives
+    it. A path is a release where it stays inside that folder once links are resolved, else the
+    local folder it leads to (R37)."""
+    if not isinstance(src, str) or not src:
+        return origin(src)
+    top, path = os.path.realpath(at), os.path.realpath(os.path.join(at, src))
+    return (None, src) if (path + os.sep).startswith(top.rstrip(os.sep) + os.sep) else (path, None)
+
+
 def sources(listed):
     """A catalogue's {plugin: source} as one text, to be compared whole (R42); None where unread."""
     if listed is None:
@@ -873,7 +895,7 @@ class Update:
         if said is None:  # R35: a row read only in part is no release
             said = {}
         local = said.get("directory") or said.get("editable") or said.get("path")
-        release = row and not local
+        release = row and not any(k and k in said for k in RECEIPT_KEYS)  # an empty one names none
         if said.get("git") or said.get("url"):
             url = (said.get("git") or said["url"]).split("?")[0].split("#")[0]
             at, release = origin({"source": "git", "url": url}) if said.get("git") else (None, None)
@@ -991,17 +1013,19 @@ class Update:
             paths = [p for p in (origin(src)[0] for src in listed.values()) if p]
             for path in paths:
                 add(path, page, exact=True, market=True)
+            for src in listed.values():  # hq ADR 163: a path that leaves the folder is a source of its own
+                path = named(folder, src)[0] if isinstance(src, str) else None
+                if path:
+                    add(path, page, market=True)
             whole = any(not isinstance(src, dict) for src in listed.values())  # served from the folder itself
-            roots = [folder]
+            below = None
             if whole:  # R57: the host resolves a plugin's name below it, so what stands there is taken
-                below = self.plugin_root(page)
+                below = self.plugin_root(_object(page))
                 if below is False:
                     self.refuse("no-record", page, "gives a metadata.pluginRoot that is no path inside its folder")
-                elif below:
-                    roots.append(os.path.join(folder, below))
             # R49: what an install takes, no more; each path as written, so a link on it is seen
-            taken = [page] + roots[1:] + [os.path.join(at, src) for at in roots
-                                          for src in listed.values() if isinstance(src, str) and src]
+            taken = [page] + [os.path.join(folder, src) for src in [below] + list(listed.values())
+                              if isinstance(src, str) and src]
             add(folder, record if whole or not paths else None, market=True, folders=taken if whole else ())
             for i in mine:
                 src = listed.get(i.partition("@")[0], False)
@@ -1017,36 +1041,32 @@ class Update:
         that stays inside the marketplace's copy once links are resolved, or an entry that names a
         release, is one; a folder outside the copy is a local source, judged or refused; any other
         entry is no record of where the plugin comes from."""
-        copy = os.path.realpath(at)
         for i, row in mine.items():
             src = (listed or {}).get(i.partition("@")[0], False)
-            if isinstance(src, str) and src:
-                path = os.path.realpath(os.path.join(at, src))
-                if path != copy and not path.startswith(copy.rstrip(os.sep) + os.sep):
-                    add(path, page, market=True)
-                    continue
-                release = True
-            else:
-                path, release = origin(src)
+            path, release = named(at, src)
             if release:
                 self.free[i] = row  # the marketplace's own line names it
-            elif not path:
+            elif path:
+                if isinstance(src, str):  # an object's local path is `marketplaces`' to judge
+                    add(path, page, market=True)
+            else:
                 self.refuse("no-record", i + ":", "%s names no source for it that is a release or is here" % page)
 
     @staticmethod
-    def plugin_root(page):
-        """The folder below a marketplace's own that its file names as `metadata.pluginRoot`, None
-        where it names none, and False where that is no relative path inside the marketplace."""
-        meta = _object(page).get("metadata")
+    def plugin_root(doc):
+        """The folder below a marketplace's own that its file, `doc`, names as `metadata.pluginRoot`,
+        None where it names none, and False where that is no relative path inside the marketplace."""
+        meta = doc.get("metadata")
         root = meta.get("pluginRoot") if isinstance(meta, dict) else None
         return root if root is None or (isinstance(root, str) and inside(root)) else False
 
     @staticmethod
     def listed(page, text=None):
-        """{plugin: its `source`} of a marketplace file (or of `text`, one's bytes), or None where
-        it cannot be read."""
+        """{plugin: its `source`, as `standing` reads it} of a marketplace file (or of `text`, one's
+        bytes), or None where it cannot be read."""
         try:
-            plugins = (_object(page) if text is None else json.loads(text)).get("plugins")
+            doc = _object(page) if text is None else json.loads(text)
+            plugins, root = doc.get("plugins"), Update.plugin_root(doc)
         except (Unread, ValueError, AttributeError):
             return None
         if not isinstance(plugins, list):
@@ -1056,7 +1076,7 @@ class Update:
         for k, p in enumerate(plugins):
             if isinstance(p, dict):
                 name = p.get("name")
-                found[name if isinstance(name, str) and name not in found else k] = p.get("source")
+                found[name if isinstance(name, str) and name not in found else k] = standing(p.get("source"), root)
         return found
 
     def unchecked(self):
@@ -1118,7 +1138,8 @@ class Update:
 
     def offered(self, i):
         """package's finding on a release as the marketplace's own copy holds it, before the install;
-        None where the copy holds no package. A catalogue that now names a local source is one too."""
+        None where the copy holds no package. A catalogue that now names a local source, or none that
+        can be told, is one too."""
         if i not in self.free:
             return None
         known = plan._read_json(os.path.join(self.config, "plugins", "known_marketplaces.json"))
@@ -1127,10 +1148,13 @@ class Update:
         if not isinstance(at, str) or not os.path.isabs(at):
             return None
         page = os.path.join(at, ".claude-plugin", "marketplace.json")
-        src = (self.listed(page) or {}).get(i.partition("@")[0])
-        path = origin(src)[0]
+        src = (self.listed(page) or {}).get(i.partition("@")[0], False)
+        path, release = named(at, src)
         if path:
             return "ancestry: refused: local-source: %s is what the updated %s names for %s" % (path, page, i)
+        if not release and src is not False:
+            return "ancestry: refused: no-record: %s: the updated %s names no source for it that is a " \
+                "release or is here" % (i, page)
         root = os.path.join(at, src) if isinstance(src, str) else None
         if root is None or not os.path.isdir(root):
             return None
@@ -1252,14 +1276,16 @@ class Update:
                 return "ancestry: refused: not-as-judged: %s: %s was changed after the verdict" % (top, folder)
         return None
 
-    def adrift(self):
+    def adrift(self, brought=True):
         """The first finding on a repository that a marketplace here is served from, or None; also
         where a local marketplace's catalogue now names other sources than those judged (R42). A
-        release's catalogue is read again by `offered`."""
+        release's catalogue is read again by `offered`. `brought`: step 1 has run, so the paths in
+        the copy of a marketplace on a local repository are what an install takes."""
         for page, then in self.catalogues.items():
             now = self.listed(page)
-            if sources(now) != then:
-                line = self.brought(page, now) if page in self.copies and now is not None else True
+            moved, copy = sources(now) != then, page in self.copies and now is not None
+            if moved or (copy and brought):
+                line = self.brought(page, now, moved) if copy else True
                 if line:
                     return line if line is not True else \
                         "ancestry: refused: not-as-judged: %s: it names other sources than those judged" % page
@@ -1270,26 +1296,22 @@ class Update:
                     return line
         return None
 
-    def brought(self, page, now):
+    def brought(self, page, now, moved=True):
         """R50: None where step 1 itself brought a `git` marketplace's copy to the catalogue of the
         commit judged, each source that the verdict did not judge held to R37 here: a path inside
         the copy or a release goes on, a local folder is judged where a repository is there. Else
-        True where the catalogue is not that commit's, or the finding (the guard's: its lines)."""
+        True where the catalogue is not that commit's, or the finding (the guard's: its lines). Where
+        the catalogue has not `moved`, the paths of the scope's plugins alone are held to it, as they
+        stand in the copy now: the verdict read no link of a copy that step 1 may change."""
         at, key, mine, then = self.copies[page]
         top, head, _ = self.bound.get(key) or (None, None, None)
-        said = self._git(top, "show", head + ":.claude-plugin/marketplace.json") if head else None
-        if said is None or sources(self.listed(page, said)) != sources(now):
+        said = self._git(top, "show", head + ":.claude-plugin/marketplace.json") if head and moved else None
+        if moved and (said is None or sources(self.listed(page, said)) != sources(now)):
             return True
-        copy = os.path.realpath(at)
         for name, src in now.items():
-            if src in then:
+            if src in then and (name not in mine or isinstance(src, dict)):
                 continue
-            if isinstance(src, str) and src:
-                path = os.path.realpath(os.path.join(at, src))
-                path, release = (None, True) if (path + os.sep).startswith(copy.rstrip(os.sep) + os.sep) \
-                    else (path, None)
-            else:
-                path, release = origin(src)
+            path, release = named(at, src)
             if not path:
                 if release or name not in mine:
                     continue
@@ -1541,7 +1563,7 @@ class Update:
     def barred(self, row, look):
         """The failure that keeps a step 1 or 2 row from running, or its plugin's command from being
         placed: a marketplace's repository that moved (R30), or a release that `look` finds (R27)."""
-        line = self.adrift()
+        line = self.adrift(brought=row["n"] != 1)
         if line:
             return self.stop("err.update.ancestry.moved", line, top=row["subject"])
         line = look(row["subject"]) if row["n"] == 2 else None
