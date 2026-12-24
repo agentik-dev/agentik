@@ -138,6 +138,8 @@ check "$?" "down removes a default that pointed at the backend being removed (it
 check "$( contains "$out" "default also removed" && echo 0 || echo 1 )" "  and says so" "$out"
 
 echo "== status: masking and readability =="
+# R24: every status run here names a made-up default backend and upstream on a dead port, so
+# the router's check it runs asks no port in use on the machine that runs the suite.
 "$LOCALRIG" up mlx >/dev/null 2>&1
 /usr/bin/python3 - "$BACKENDS" <<'PY'
 import json, pathlib, sys
@@ -145,10 +147,102 @@ p = pathlib.Path(sys.argv[1]); d = json.loads(p.read_text())
 d["fake"] = {"url": "http://127.0.0.1:1", "model": "m", "auth": "Bearer short11chr"}   # 11 chars
 p.write_text(json.dumps(d, indent=2) + "\n")
 PY
-out="$("$LOCALRIG" status 2>&1)"
+out="$(AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 "$LOCALRIG" status 2>&1)"
 check "$( contains "$out" "short11chr" && echo 1 || echo 0 )" \
   "a short API key is masked too (the old mask needed 12+ characters and printed it in full)" "$out"
-check "$( contains "$out" "Bearer" && echo 0 || echo 1 )" "  the auth line is still shown, just masked"
+check "$( contains "$out" '"auth": "…"' && echo 0 || echo 1 )" "  the auth line is still shown, just masked"
+# R10: every auth and every header value is shown as …, whatever its form; every other byte
+# of the file is printed as it stands. The values are made up.
+/usr/bin/python3 - "$BACKENDS" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+d = {"b1": {"url": "http://127.0.0.1:1", "model": "m1", "auth": "Bearer madeup-rig-bearer-z8"},
+     "b2": {"url": "http://127.0.0.1:1/gw", "model": "m2", "auth": "Token madeup-rig-other-z8", "fold_system": True},
+     "b3": {"url": "http://127.0.0.1:1", "model": "m3", "auth": "madeup-rig-bare-z8", "max_tokens": 64},
+     "b4": {"url": "http://127.0.0.1:1", "model": "m4",
+            "headers": {"X-Made-Up-Key": "madeup-rig-hdr-z8", "Authorization": "Bearer madeup-rig-hdr2-z8"}}}
+p.write_text(json.dumps(d, indent=2) + "\n")
+PY
+want="$(/usr/bin/python3 - "$BACKENDS" <<'PY'
+import pathlib, sys
+t = pathlib.Path(sys.argv[1]).read_text()
+for v in ("Bearer madeup-rig-bearer-z8", "Token madeup-rig-other-z8", "madeup-rig-bare-z8", "madeup-rig-hdr-z8",
+          "Bearer madeup-rig-hdr2-z8"):
+    t = t.replace('"%s"' % v, '"\u2026"')
+sys.stdout.buffer.write("".join("  " + l for l in t.splitlines(True)).encode())
+PY
+)"
+out="$(AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 "$LOCALRIG" status 2>&1)"
+check "$( contains "$out" "madeup-rig-" && echo 1 || echo 0 )" \
+  "status hides every auth (Bearer, another form, a bare key) and every header value" "$out"
+got="$(printf '%s\n' "$out" | sed -n '/^backends.json (/,/^processes:/p' | sed '1d;$d')"
+check "$( [ "$got" = "$want" ] && echo 0 || echo 1 )" "  each shown as …, every other byte of the file as it stands" \
+  "$(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -12)"
+
+echo "== status: what it shows of backends.json, by the file's state (R22, table T2) =="
+# Each case is a file and what status shows of it. In a template a value between \x01 and
+# \x02 is one status shows as "…": an `auth` value at any depth and in any case, each value of
+# a `headers` object, a `headers` that is not an object. Every secret is made up and holds
+# madeup-t2; none may be anywhere in status's whole output.
+T2="$TMP/t2"; mkdir -p "$T2"
+/usr/bin/python3 - "$T2" <<'PY'
+import pathlib, re, sys
+out = pathlib.Path(sys.argv[1])
+NOT = "  (the router does not read it, so it is not shown: it may hold a credential)\n"
+D = {   # cell d: the router's reader loads it, whatever its shape
+    "d_entries": '{\n  "b1": {\n    "url": "http://127.0.0.1:1",\n    "auth": \x01"Bearer madeup-t2-a"\x02,\n'
+                 '    "headers": {\n      "X-Made-Up-Key": \x01"madeup-t2-b"\x02,\n      "Y": \x01"Key madeup-t2-c"\x02\n    }\n  }\n}\n',
+    "d_list": '[{"url": "http://127.0.0.1:1", "auth": \x01"Bearer madeup-t2-d"\x02},\n {"model": "m"}]\n',
+    "d_nested": '{"backends": {"b": {"auth": \x01"Bearer madeup-t2-e"\x02, "headers": {"X-K": \x01"madeup-t2-f"\x02}},\n'
+                '  "more": [{"x": {"auth": \x01"madeup-t2-g"\x02}}, [{"auth": \x01"madeup-t2-h"\x02}]]}}\n',
+    "d_nan": '{"b": {"url": "http://127.0.0.1:1", "max_tokens": NaN, "n": Infinity, "m": -Infinity,\n'
+             '  "auth": \x01"Bearer madeup-t2-i"\x02}}\n',
+    "d_case": '{"b": {"AUTH": \x01"madeup-t2-j"\x02, "Auth": \x01"madeup-t2-k"\x02, "\\u0061UTH": \x01"madeup-t2-l"\x02,\n'
+              '  "HEADERS": {"X": \x01"madeup-t2-m"\x02}, "Headers": \x01"madeup-t2-n"\x02}}\n',
+    "d_auth_types": '{"s": {"auth": \x01"madeup-t2-o"\x02}, "n": {"auth": \x0198765432101\x02}, "f": {"auth": \x01-1.5e3\x02},\n'
+                    ' "t": {"auth": \x01true\x02}, "F": {"auth": \x01false\x02}, "z": {"auth": \x01null\x02},\n'
+                    ' "o": {"auth": \x01{\n   "k": "madeup-t2-p",\n   "n": [1, 2]\n }\x02},\n'
+                    ' "l": {"auth": \x01["madeup-t2-q", {"a": 1}]\x02}}\n',
+    "d_headers_types": '{"a": {"headers": \x01"madeup-t2-r"\x02}, "b": {"headers": \x01["madeup-t2-s"]\x02},\n'
+                       ' "c": {"headers": \x014242\x02}, "d": {"headers": \x01null\x02}, "e": {"headers": \x01true\x02},\n'
+                       ' "f": {"headers": {"X": \x017\x02, "Y": \x01null\x02, "Z": \x01{"k": "madeup-t2-t"}\x02,\n'
+                       '   "W": \x01["madeup-t2-u"]\x02, "V": \x01false\x02, "auth": \x01"madeup-t2-v"\x02}}}\n',
+}
+for name, tpl in D.items():
+    (out / f"{name}.json").write_bytes(re.sub("[\x01\x02]", "", tpl).encode())
+    shown = re.sub("\x01[^\x02]*\x02", '"\u2026"', tpl, flags=re.S)
+    (out / f"{name}.want").write_bytes("".join("  " + ln + "\n" for ln in shown.split("\n")[:-1]).encode())
+C = {   # cell c: the router's own reader does not load it
+    "c_cut": b'{"b": {"url": "http://127.0.0.1:1", "auth": "Bearer madeup-t2-w"\n',
+    "c_not_utf8": b'{"b": {"auth": "Bearer madeup-t2-x", "note": "\xff"}}\n',
+    "c_bom": b'\xef\xbb\xbf{"b": {"auth": "Bearer madeup-t2-y"}}\n',
+    "c_two": b'{"b": {"auth": "Bearer madeup-t2-z"}}\n{"c": 1}\n',
+}
+for name, data in C.items():
+    (out / f"{name}.json").write_bytes(data)
+    (out / f"{name}.want").write_text(NOT)
+for name, data in {"b_empty": b"", "b_newline": b"\n", "b_spaces": b"  \n\t\n"}.items():   # cell b
+    (out / f"{name}.json").write_bytes(data)
+PY
+cp "$BACKENDS" "$T2/saved"
+for f in "$T2"/*.json; do
+  c=$(basename "$f" .json)
+  cp "$f" "$BACKENDS"
+  case $c in b_*) sed 's/^/  /' "$f" > "$T2/$c.want" ;; esac   # the base's own lines
+  AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 \
+    "$LOCALRIG" status > "$T2/$c.out" 2>&1
+  sed -n '/^backends.json (/,/^processes:/p' "$T2/$c.out" | sed '1d;$d' > "$T2/$c.got"
+  check "$( grep -q madeup-t2 "$T2/$c.out" && echo 1 || echo 0 )" "T2 $c: no secret anywhere in status's output" \
+    "$(grep madeup-t2 "$T2/$c.out" | head -3)"
+  check "$( cmp -s "$T2/$c.want" "$T2/$c.got" && echo 0 || echo 1 )" "  its lines as T2 shows them" \
+    "$(diff "$T2/$c.want" "$T2/$c.got" | head -8)"
+done
+rm -f "$BACKENDS"
+out="$(AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 \
+       "$LOCALRIG" status 2>&1)"
+got="$(printf '%s\n' "$out" | sed -n '/^backends.json (/,/^processes:/p' | sed '1d;$d')"
+check "$( [ "$got" = "  (none)" ] && echo 0 || echo 1 )" "T2 a_absent: (none), as at the base" "$got"
+cp "$T2/saved" "$BACKENDS"
 
 echo "== the folders: the new one, else the old one while it alone exists, else the new =="
 # agentik-r1 6.3 c17 (state) and c19 (config); AGENTROUTE_STATE_DIR still wins. The router
@@ -162,7 +256,7 @@ for m in neither old new; do
            "$X/config/agentik/agents/route" "$X/state/agentik-agents/route" ;;
   esac
   out="$(env -u AGENTROUTE_STATE_DIR XDG_CONFIG_HOME="$X/config" XDG_STATE_HOME="$X/state" \
-         AGENTROUTE_LISTEN=127.0.0.1:1 "$LOCALRIG" status 2>&1)"
+         AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 "$LOCALRIG" status 2>&1)"
   case $m in
     old) want_c="$X/config/agentroute"; want_s="$X/state/agentroute"; other="$X/state/agentik-agents" ;;
     *) want_c="$X/config/agentik/agents/route"; want_s="$X/state/agentik-agents/route"; other="" ;;
@@ -173,7 +267,7 @@ for m in neither old new; do
     "$m: the state folder is ${want_s#"$X"/}, and no other is made"
 done
 out="$(env AGENTROUTE_STATE_DIR="$X/pinned" XDG_CONFIG_HOME="$X/config" XDG_STATE_HOME="$X/state" \
-       AGENTROUTE_LISTEN=127.0.0.1:1 "$LOCALRIG" status 2>&1)"
+       AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 "$LOCALRIG" status 2>&1)"
 check "$( [ -d "$X/pinned" ] && echo 0 || echo 1 )" "AGENTROUTE_STATE_DIR still wins over both folders"
 
 echo "== status: the router asked is the copy's own bin/agentroute, never PATH's =="
@@ -184,13 +278,13 @@ cp "$LOCALRIG" "$OWN/bin/localrig"
 printf '#!/bin/sh\necho "own router saw $*"\n' > "$OWN/bin/agentroute"
 printf '#!/bin/sh\necho "decoy router saw $*"\n' > "$OWN/decoy/agentroute"
 chmod +x "$OWN/bin/agentroute" "$OWN/decoy/agentroute"
-out="$(PATH="$OWN/decoy:$PATH" AGENTROUTE_LISTEN=127.0.0.1:1 LOCALRIG_OLLAMA_URL=http://127.0.0.1:1 \
+out="$(PATH="$OWN/decoy:$PATH" AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 LOCALRIG_OLLAMA_URL=http://127.0.0.1:1 \
        "$OWN/bin/localrig" status 2>&1)"
 check "$( contains "$out" "router:" && contains "$out" "own router saw --check" && echo 0 || echo 1 )" \
   "status runs the copy's own bin/agentroute --check" "$out"
 check "$( contains "$out" "decoy router" && echo 1 || echo 0 )" "  and never PATH's agentroute" "$out"
 nopath=$(printf '%s\n' "$PATH" | tr ':' '\n' | while read -r d; do [ -x "$d/agentroute" ] || printf '%s:' "$d"; done)
-out="$(PATH="${nopath%:}" AGENTROUTE_LISTEN=127.0.0.1:1 LOCALRIG_OLLAMA_URL=http://127.0.0.1:1 \
+out="$(PATH="${nopath%:}" AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 LOCALRIG_OLLAMA_URL=http://127.0.0.1:1 \
        "$OWN/bin/localrig" status 2>&1)"
 check "$( contains "$out" "router:" && contains "$out" "own router saw --check" && echo 0 || echo 1 )" \
   "  and asks it when no agentroute is on PATH at all" "$out"
