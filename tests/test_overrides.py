@@ -129,9 +129,12 @@ class ConfigVariablesTest(Base):
                     self.assertEqual(a, b)
 
     def test_every_git_call_reads_no_system_or_global_config(self):
-        """review 13's N1: the script's four variables (review 11's F1) may be on the git calls
-        of the range's scanner alone, all four with the script's values, and are on no other
-        call: none of the tree scan's run (its scanner's included), none of the other runs."""
+        """review 13's N1: the script's six variables may be on the git calls of the range's
+        scanner alone, all six with the script's values, and are on no other call: none of the
+        tree scan's run (its scanner's included), none of the other runs. Four of them keep
+        attribute files out of the scanner's diff (review 11's F1); the pair
+        safe.bareRepository=explicit keeps git from taking a component's folder that holds a
+        bare repository's files for a repository and reading its config."""
         folder = Path(self.tmp) / "config-git"
         folder.mkdir()
         logs = folder / "logs"
@@ -155,8 +158,10 @@ class ConfigVariablesTest(Base):
                  else [] for i, name in enumerate(names)}
         self.assertTrue(calls["tree scan"])
         self.assertTrue(calls["range"])
-        commit_attrs = {"GIT_ATTR_SOURCE=" + EMPTY_TREE, "GIT_CONFIG_COUNT=1",
-                        "GIT_CONFIG_KEY_0=core.attributesFile", "GIT_CONFIG_VALUE_0=" + os.devnull}
+        # literals, not read from the script, so a change of the script's set is red here
+        commit_attrs = {"GIT_ATTR_SOURCE=" + EMPTY_TREE, "GIT_CONFIG_COUNT=2",
+                        "GIT_CONFIG_KEY_0=core.attributesFile", "GIT_CONFIG_VALUE_0=" + os.devnull,
+                        "GIT_CONFIG_KEY_1=safe.bareRepository", "GIT_CONFIG_VALUE_1=explicit"}
         for name, lines in calls.items():
             for call in lines:
                 nosystem, glob, rest, by = call.split("|")
@@ -164,8 +169,10 @@ class ConfigVariablesTest(Base):
                 scanner = name == "range" and by == "scanner"
                 allowed = (set(), commit_attrs) if scanner else (set(),)
                 self.assertIn(set(rest.split()), allowed, (name, call))
-        # the range's scanner ran and was told apart; that its calls do get the four is proved
-        # by what they change (RangeInputTest's s1, s2 and global attributes tests)
+        # the range's scanner ran and was told apart; that its calls do get the six is proved
+        # by what they change: the four of the attributes by RangeInputTest's s1, s2 and global
+        # attributes tests, the bare repository's pair by test_root_hygiene's two tests of a
+        # component's folder with a bare repository's files
         self.assertIn("scanner", [c.split("|")[3] for c in calls["range"]])
 
 
