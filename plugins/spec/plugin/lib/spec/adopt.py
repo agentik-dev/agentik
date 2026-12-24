@@ -420,18 +420,15 @@ def refuse_a_store(store):
 
 def texts_of(store, move):
     """Every (path, text) `adopt` writes, in order: the records, the log, `SPEC.md`, then
-    `.gitattributes` where it lacks the merge line."""
+    `.gitattributes` where it lacks the merge line and no tracked rule already merges the
+    log by union (`store.covered`)."""
     texts = [(os.path.join(store.spec, "%04d-%s.md" % (number, st.slug(move.parsed[number]
                                                                        .title))), text)
              for number, text in sorted(move.texts.items())]
     texts.append((store.log, "".join(speclog.line(event) + "\n" for event in move.events)))
     texts.append((store.view, move.view))
-    attributes = os.path.join(store.top, st.ATTRIBUTES)
-    old = st.read_text(attributes) if os.path.lexists(attributes) else ""
-    if st.MERGE_LINE not in (line.strip() for line in old.split("\n")):
-        if old and not old.endswith("\n"):
-            old += "\n"
-        texts.append((attributes, old + st.MERGE_LINE + "\n"))
+    if not st.covered(store):
+        texts.extend(st.merge_line(store))
     return texts
 
 
@@ -441,6 +438,7 @@ def cmd_adopt(store, opts, out, err):
                       "already written; a new statement is written with agentik spec propose; "
                       "agentik spec adopt --help")
     refuse_a_store(store)
+    st.from_component(store, "adopt")
     move = Move(read(opts["file"]), store.top)
     found = move.differences()
     if found:
