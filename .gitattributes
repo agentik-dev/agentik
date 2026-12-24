@@ -1,1 +1,2 @@
 decisions/log.jsonl merge=union
+plugins/*/spec/log.jsonl merge=union

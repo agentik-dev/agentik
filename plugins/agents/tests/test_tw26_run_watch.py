@@ -240,14 +240,9 @@ class WaitSigintTest(tw13.Fg):
 
 
 def wait_child(spec, argv):
-    """tw13's child, its `runs.wait` saying one line as it starts, and its sleep making the file
-    `interrupted` looks for, so the test knows it waits."""
-    real = RUNS.wait
-    waits = os.path.join(os.path.dirname(spec), "watch-waits")
-
-    def sleep(sec):
-        open(waits, "w").close()
-        time.sleep(sec)
+    """tw13's child, its `runs.wait` saying one line as it starts and, by tw13's file, that it has
+    reached its sleep, so the test knows it waits."""
+    real, sleep = RUNS.wait, tw13.marked_sleep(spec)
 
     def wait(*a, **k):
         sys.stdout.write("waiting\n")
