@@ -38,6 +38,8 @@ Feature: The gate's verbs: only wait waits on a named job, and none reverses a m
       | train --wait <id>                     | 0.5   |
       | batch-merge --wait <id>               | 0.5   |
       | publish --wait <id>                   | 0.5   |
+      | import-results <id>                   | 0.5   |
+      | serve <id>                            | 0.5   |
 
   @adr-29.5
   Scenario: drop, given a job's id, drops it and takes no wait on it
@@ -71,4 +73,5 @@ Feature: The gate's verbs: only wait waits on a named job, and none reverses a m
       | batch-merge | --help -h --cpu --in-job --install --push --session --timeout --wall                                                                                |
       | publish     | --help -h --dry-run --in-job --install                                                                                                              |
       | status      | --help -h --chain --json --repo                                                                                                                     |
+      | import-results | --help -h --check                                                                                                                                |
       | serve       | --help -h --root                                                                                                                                    |
