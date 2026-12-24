@@ -105,7 +105,7 @@ providers:
 
 Then name it in the job, `"provider": "box"`, or in a repository's `.claude/agentik/config.yaml`, under `agents:`, as `provider: box` or by type under `types:`. A repository only picks among the names you declared. `fanout plan` shows each shard's provider and what chose it, and what it shows is what runs: a run, its detached child or a resume that would now put a shard on another provider is refused. The shards of one job are all key-billed or all on endpoints.
 
-Such a server has no price, so the job needs no `budget_usd`, uses no key, runs with `api.enabled` false, and leaves the day's and the month's sums as they were; a budget given is not used. Its cost reads 0 and its records hold tokens: `run.json` each turn's (`tokens_by_turn`) and their sum (`tokens`), which the result and `fanout status --json` carry too. What ends a turn is `timeout_sec` and whichever of `max_turns` and `max_total_tokens` the provider declares, each for one turn. A turn's output tokens count only at its end, so `max_total_tokens` does not see them while the turn runs. A writing job still needs its repo under `api.write_repos`, and the probe's passes are the same.
+Such a server has no price, so the job needs no `budget_usd`, uses no key, runs with `api.enabled` false, and leaves the day's and the month's sums as they were; a budget given is not used. Its cost reads 0 and its records hold tokens: `run.json` each turn's (`tokens_by_turn`) and their sum (`tokens`), which the result and `fanout status --json` carry too. Where a stopped or failed turn could not write its counts, `tokens` is null for that helper and for the job, and a line names the run. What ends a turn is `timeout_sec` and whichever of `max_turns` and `max_total_tokens` the provider declares, each for one turn. A turn's output tokens count only at its end, so `max_total_tokens` does not see them while the turn runs. A writing job still needs its repo under `api.write_repos`, and the probe's passes are the same.
 
 Every turn, a mend turn too, holds one of the server's `max_concurrency` places (1 unless declared) while its worker runs, in every job of this account together; a server is its scheme, host and port as the url writes them. A turn with none free waits: the wait counts in neither `timeout_sec` nor the job's bound, a stop ends it, and `fanout status` and `fanout watch` say which shard waits and on which provider. The places are kernel locks under the lane's state folder, so a killed lane gives its own back once its worker is gone. The local lane's router keeps its own limit in its own process: the two do not add up, so a session on the router and a job may both be at the server at once.
 
@@ -238,4 +238,4 @@ MIT.
 
 ## Status
 
-Status: version `1.46.10`.
+Status: version `1.46.11`.
