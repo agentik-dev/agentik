@@ -9,6 +9,15 @@ empty stdin, and with stdout and stderr captured, so nothing a checker prints re
 own output; the caller reads what a checker's `main` printed as that run's output. The two
 streams a checker sees are the same two objects for every load and call of the process, so one
 kept from the load writes to the call that is running (R11).
+
+The contract of a checker run here (R13). A child's process ended with its call; this one goes on,
+so a checker keeps and alters no process-wide state between calls. Its load and its call leave no
+stream kept, none put in the place of `sys.stdout` or `sys.stderr`, no attribute of a stream set,
+no logging handler added, and every setting of the process as it was. Its own module keeps nothing
+of a call but a memo whose key alone gives its value. This holds for the table's five, and
+tests/test_cn1_contract.py walks each of them for it. A checker that breaks it is not run here as
+its child would run (a handler added in each call writes once more in each later one): it is
+mended, or it runs as a child.
 """
 
 import contextlib

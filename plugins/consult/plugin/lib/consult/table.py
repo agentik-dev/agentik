@@ -474,7 +474,8 @@ class Checker(object):
 
 
 # id, when it applies, its runs, its passing exits, its finding exits, its parse; a script
-# checker's call in this process (R1), with no parse where the call gives its verdict as data
+# checker's call in this process (R1), with no parse where the call gives its verdict as data;
+# an entry with a `call` keeps the contract of inprocess.py
 TABLE = (
     Checker("render-lint", "the repo has a ledger", runs_render_lint, (0,), (1,), parse_render_lint),
     Checker("render-check", "the repo has a ledger", runs_render_check, (0,), (1,),
