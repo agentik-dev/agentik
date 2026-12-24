@@ -4,11 +4,13 @@ at 0.23.18, byte for byte."""
 
 import os
 import subprocess
+from unittest import mock
 
 from tests.test_in5a_reply import ANSWER, CHILD, LIB, Reply
 
 # 0.23.18's output, captured on these stand-ins before the change; %s is the questions
-# file's path, as `display` gives it for a file under the hermetic home.
+# file's path, whose form follows HOME: under `~` where HOME is a prefix of the path's text,
+# and whole where HOME reaches the same folder through a symbolic link.
 DRY_PICK = ("question 10, %s line 36:\n- **Your answer:**\n+ **Your answer:** South gate\n"
             "reply: dry run, nothing written\n")
 DRY_SAY = ("question 10, %s line 36:\n- **Your answer:**\n+ **Your answer:** north\n"
@@ -57,10 +59,15 @@ class Line2AsAtThePin(Reply):
 
     def test_2_dry_run_as_at_the_pin(self):
         self.assertEqual(self.n, 10)
-        self.assertEqual(self.reply(self.n, "--pick", "south gate", "--dry-run"),
-                         (0, DRY_PICK % self.file, ""))
-        self.assertEqual(self.reply(self.n, "--say", "north", "--dry-run"),
-                         (0, DRY_SAY % self.file, ""))
+        link = os.path.join(os.path.dirname(self.home), "home-link")
+        os.symlink(self.home, link)
+        # both homes are set here, so neither form depends on where the temporary folder is
+        for home, shown in ((self.home, "~/pear/OPEN-QUESTIONS.md"), (link, self.file)):
+            with self.subTest(home=home), mock.patch.dict(os.environ, {"HOME": home}):
+                self.assertEqual(self.reply(self.n, "--pick", "south gate", "--dry-run"),
+                                 (0, DRY_PICK % shown, ""))
+                self.assertEqual(self.reply(self.n, "--say", "north", "--dry-run"),
+                                 (0, DRY_SAY % shown, ""))
 
     def test_2_yes_as_at_the_pin(self):
         self.assertEqual(self.reply(self.n, "--say", "north", "--yes"), (0, YES_OUT, ""))
