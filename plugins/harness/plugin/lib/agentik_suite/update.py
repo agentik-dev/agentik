@@ -1276,14 +1276,16 @@ class Update:
                 return "ancestry: refused: not-as-judged: %s: %s was changed after the verdict" % (top, folder)
         return None
 
-    def adrift(self):
+    def adrift(self, brought=True):
         """The first finding on a repository that a marketplace here is served from, or None; also
         where a local marketplace's catalogue now names other sources than those judged (R42). A
-        release's catalogue is read again by `offered`."""
+        release's catalogue is read again by `offered`. `brought`: step 1 has run, so the paths in
+        the copy of a marketplace on a local repository are what an install takes."""
         for page, then in self.catalogues.items():
             now = self.listed(page)
-            if sources(now) != then:
-                line = self.brought(page, now) if page in self.copies and now is not None else True
+            moved, copy = sources(now) != then, page in self.copies and now is not None
+            if moved or (copy and brought):
+                line = self.brought(page, now, moved) if copy else True
                 if line:
                     return line if line is not True else \
                         "ancestry: refused: not-as-judged: %s: it names other sources than those judged" % page
@@ -1294,18 +1296,20 @@ class Update:
                     return line
         return None
 
-    def brought(self, page, now):
+    def brought(self, page, now, moved=True):
         """R50: None where step 1 itself brought a `git` marketplace's copy to the catalogue of the
         commit judged, each source that the verdict did not judge held to R37 here: a path inside
         the copy or a release goes on, a local folder is judged where a repository is there. Else
-        True where the catalogue is not that commit's, or the finding (the guard's: its lines)."""
+        True where the catalogue is not that commit's, or the finding (the guard's: its lines). Where
+        the catalogue has not `moved`, the paths of the scope's plugins alone are held to it, as they
+        stand in the copy now: the verdict read no link of a copy that step 1 may change."""
         at, key, mine, then = self.copies[page]
         top, head, _ = self.bound.get(key) or (None, None, None)
-        said = self._git(top, "show", head + ":.claude-plugin/marketplace.json") if head else None
-        if said is None or sources(self.listed(page, said)) != sources(now):
+        said = self._git(top, "show", head + ":.claude-plugin/marketplace.json") if head and moved else None
+        if moved and (said is None or sources(self.listed(page, said)) != sources(now)):
             return True
         for name, src in now.items():
-            if src in then:
+            if src in then and (name not in mine or isinstance(src, dict)):
                 continue
             path, release = named(at, src)
             if not path:
@@ -1559,7 +1563,7 @@ class Update:
     def barred(self, row, look):
         """The failure that keeps a step 1 or 2 row from running, or its plugin's command from being
         placed: a marketplace's repository that moved (R30), or a release that `look` finds (R27)."""
-        line = self.adrift()
+        line = self.adrift(brought=row["n"] != 1)
         if line:
             return self.stop("err.update.ancestry.moved", line, top=row["subject"])
         line = look(row["subject"]) if row["n"] == 2 else None

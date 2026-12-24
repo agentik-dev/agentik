@@ -1527,6 +1527,37 @@ class UpdateAncestry(SuitePlaneBase):
                     self.assertIn("ancestry: refused: " + finding, err)
                 os.unlink(os.path.join(self.home, "claude_calls.log"))
 
+    def test_a_path_of_a_local_repositorys_copy_is_judged_where_it_leads(self):
+        self.imported(ledger=LEDGER_1)
+        refused, plain = self.top, os.path.join(self.tmp, "plain-outside")
+        os.makedirs(plain)
+        away = "local-source: " + os.path.realpath(plain)
+        cases = (("a link to a refused repository", refused, "./plugins/x", None, ":", "root-ledger: DECISIONS.md"),
+                 ("a link to a plain folder", plain, "./plugins/x", None, ":", away),
+                 ("a link to a plain folder, under a root", plain, "x", "./plugins", ":", away),
+                 ("a root that leaves the copy", None, "x", "../plugins", ":", "no-record: " + KEY),
+                 ("step 1 brings the link", None, "./plugins/x", None, "rmdir '@X@'; ln -s '%s' '@X@'" % plain, away),
+                 ("step 1 takes the link away", plain, "./plugins/x", None, "rm '@X@'; mkdir '@X@'", None),
+                 ("a folder of the copy", None, "x", "./plugins", ":", None))
+        for k, (name, target, src, root, act, finding) in enumerate(cases):
+            with self.subTest(case=name):
+                shutil.rmtree(self.plugins, True)
+                self.top, at = self.plain("copied-%d" % k), self.copy_of()
+                self.catalogue(at, src, root)
+                self.commit({self.PAGE: Path(at, self.PAGE).read_text(encoding="utf-8")}, "the copy's catalogue")
+                held = os.path.join(at, "plugins", "x")
+                os.makedirs(os.path.dirname(held))
+                os.symlink(target, held) if target else os.mkdir(held)
+                self.install()
+                self.write(os.path.join(self.plugins, "known_marketplaces.json"), {"agentik": {
+                    "source": {"source": "git", "url": Path(self.top).as_uri()}, "installLocation": at}})
+                self.claude("marketplace update", act.replace("@X@", held))
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, self.calls()[:2]), (1, self.BOTH[:1]) if finding else (0, self.BOTH), out + err)
+                if finding:
+                    self.assertIn("ancestry: refused: " + finding, err)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
+
     def test_a_release_is_checked_below_its_plugin_root_before_its_install(self):
         plain = os.path.join(self.tmp, "plain-outside")
         self.package(os.path.join(plain, "session"), {"a.py": "a = 1\n"}, "1.1.0")
