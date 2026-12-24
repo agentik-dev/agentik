@@ -5,9 +5,9 @@ Part A, always: the launcher's stdout, stderr and exit, bare and for help, --hel
 status --json, doctor, install-cli --prefix and an unknown verb, and each hook's for a fixture
 event, are byte-equal between this tree and a copy of it without the lane, in three off homes: no
 user file; `api:` with `enabled: false`; other keys only. The copy's plugin/lib/apilane/ holds the
-package file and the modules agents_providers.py imports (SHARED: the user file's parser and its
-paths), and no other file of the lane: the provider table is read through those two with the lane
-off as well (design/64 3.1), and the plugin always ships them. A test holds SHARED to the imports of
+package file and the modules agents_providers.py imports (SHARED: the user file's parser, its
+paths and the model names it checks), and no other file of the lane: the provider table is read
+through those three with the lane off as well (design/64 3.1), and the plugin always ships them. A test holds SHARED to the imports of
 agents_providers.py and of the shared modules, so a further one fails until it is named here. Part B, while the branch is
 ahead of main: the same captures are byte-equal to a `git archive` of the merge base. The homes
 hold a seat and a helper, so rows exist. Masked: `generated`, a row's `elapsed_s`, the temp paths,
@@ -47,8 +47,8 @@ EVENTS = {
                          "prompt": "hi"},
 }
 
-# The lane's modules that agents_providers.py imports: all the copy without the lane keeps of it.
-SHARED = ("config", "paths")
+# The lane's modules that agents_providers.py imports, and those these import: all the copy without the lane keeps of it.
+SHARED = ("config", "paths", "types")
 
 
 def lane_imports(path):
@@ -262,9 +262,12 @@ class OffGolden(unittest.TestCase):
 
     def test_a_the_copy_keeps_what_the_provider_table_imports(self):
         lib = os.path.join(PLUGIN, "lib")
-        self.assertEqual(lane_imports(os.path.join(lib, "agents_providers.py")), set(SHARED))
+        got = {"agents_providers": lane_imports(os.path.join(lib, "agents_providers.py"))}
         for name in SHARED:         # a shared module that imports another of the lane's shares it too
-            self.assertLessEqual(lane_imports(os.path.join(lib, "apilane", name + ".py")), set(SHARED), name)
+            got[name] = lane_imports(os.path.join(lib, "apilane", name + ".py"))
+            self.assertLessEqual(got[name], set(SHARED), name)
+        self.assertEqual(got["agents_providers"], {"config", "paths"})
+        self.assertEqual(set().union(*got.values()), set(SHARED))   # and none is named that none imports
         self.assertEqual(sorted(os.listdir(os.path.join(self.trees["bare"], "lib", "apilane"))),
                          sorted(n + ".py" for n in ("__init__",) + SHARED))
 

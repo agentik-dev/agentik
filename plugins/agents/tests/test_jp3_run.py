@@ -283,7 +283,7 @@ TODAY = \
                  'part-1\n',
                  ['fan-out k1-read: 1 shard, budget $20.00, worst case $20.00; today $0.00 of '
                   '$50.00 spent',
-                  '  01 review   claude-opus-5-5          grant $20.00, ceiling $14.81  part-1',
+                  '  01 review   claude-opus-5-6          grant $20.00, ceiling $14.81  part-1',
                   '  reads <tmp>/docs',
                   "Console limit: none stated; the two ceilings alone hold a fan-out's spending",
                   'fan-out k1-read: $20.00 reserved; today $20.00 before it',
@@ -315,7 +315,7 @@ TODAY = \
                  'part-1  branch k1-write at <sha>, 2 paths\n',
                  ['fan-out k1-write: 1 shard, budget $20.00, worst case $20.00; today $0.75 of '
                   '$50.00 spent',
-                  '  01 implement claude-opus-5-5          grant $20.00, ceiling $14.81  part-1',
+                  '  01 implement claude-opus-5-6          grant $20.00, ceiling $14.81  part-1',
                   '  writes <tmp>/repo/.claude/worktrees/k1-write, branch k1-write from main at '
                   '<sha>',
                   '  check: 3 rounds, each command up to 600 s and 4096 MB, 1 at once, no '
@@ -351,7 +351,7 @@ TODAY = \
                                 'estimated': False,
                                 'fanout': 'k1-read',
                                 'kind': 'shard',
-                                'model': 'claude-opus-5-5',
+                                'model': 'claude-opus-5-6',
                                 'run': 'k1-read-01',
                                 'schema': 'agentik.api.usage/1',
                                 'state': 'ok',
@@ -401,7 +401,7 @@ TODAY = \
                                 'estimated': False,
                                 'fanout': 'k1-write',
                                 'kind': 'shard',
-                                'model': 'claude-opus-5-5',
+                                'model': 'claude-opus-5-6',
                                 'run': 'k1-write-01',
                                 'schema': 'agentik.api.usage/1',
                                 'state': 'ok',
@@ -515,7 +515,7 @@ TODAY = \
                                                           'shards': [{'ceiling_usd': 14.814815,
                                                                       'grant_usd': 20.0,
                                                                       'label': 'part-1',
-                                                                      'model': 'claude-opus-5-5',
+                                                                      'model': 'claude-opus-5-6',
                                                                       'type': 'review'}],
                                                           'worst_usd': 20.0}},
                                                 {'at': '<at>',
@@ -551,7 +551,7 @@ TODAY = \
                                                  'record': {'cost_usd': 0.25,
                                                             'estimated': False,
                                                             'label': 'part-1',
-                                                            'model': 'claude-opus-5-5',
+                                                            'model': 'claude-opus-5-6',
                                                             'reason': None,
                                                             'result_path': '<tmp>/home/.local/state/agentik-agents/api/runs/k1-read-01/result.json',
                                                             'state': 'ok',
@@ -567,7 +567,7 @@ TODAY = \
                                                'shards': [{'cost_usd': 0.25,
                                                            'estimated': False,
                                                            'label': 'part-1',
-                                                           'model': 'claude-opus-5-5',
+                                                           'model': 'claude-opus-5-6',
                                                            'reason': None,
                                                            'result_path': '<tmp>/home/.local/state/agentik-agents/api/runs/k1-read-01/result.json',
                                                            'state': 'ok',
@@ -616,7 +616,7 @@ TODAY = \
                                                            'shards': [{'ceiling_usd': 14.814815,
                                                                        'grant_usd': 20.0,
                                                                        'label': 'part-1',
-                                                                       'model': 'claude-opus-5-5',
+                                                                       'model': 'claude-opus-5-6',
                                                                        'type': 'implement'}],
                                                            'worst_usd': 20.0,
                                                            'write': {'branch': 'k1-write',
@@ -711,7 +711,7 @@ TODAY = \
                                                   'record': {'cost_usd': 0.375,
                                                              'estimated': False,
                                                              'label': 'part-1',
-                                                             'model': 'claude-opus-5-5',
+                                                             'model': 'claude-opus-5-6',
                                                              'reason': None,
                                                              'result_path': '<tmp>/home/.local/state/agentik-agents/api/runs/k1-write-01/result-2.json',
                                                              'state': 'ok',
@@ -753,7 +753,7 @@ TODAY = \
                                                 'shards': [{'cost_usd': 0.375,
                                                             'estimated': False,
                                                             'label': 'part-1',
-                                                            'model': 'claude-opus-5-5',
+                                                            'model': 'claude-opus-5-6',
                                                             'reason': None,
                                                             'result_path': '<tmp>/home/.local/state/agentik-agents/api/runs/k1-write-01/result-2.json',
                                                             'state': 'ok',
@@ -867,7 +867,7 @@ TODAY = \
                                                                  'head': None,
                                                                  'label': 'part-1',
                                                                  'last': None,
-                                                                 'model': 'claude-opus-5-5',
+                                                                 'model': 'claude-opus-5-6',
                                                                  'phase': 'done',
                                                                  'round': 1,
                                                                  'rounds': None,
@@ -899,7 +899,7 @@ TODAY = \
                                                                   'head': '<sha>',
                                                                   'label': 'part-1',
                                                                   'last': None,
-                                                                  'model': 'claude-opus-5-5',
+                                                                  'model': 'claude-opus-5-6',
                                                                   'phase': 'done',
                                                                   'repo': '<tmp>/repo',
                                                                   'round': 2,
@@ -1019,7 +1019,7 @@ TODAY = \
                                             'grant_usd': 20.0,
                                             'id': 'k1-read-01',
                                             'label': 'part-1',
-                                            'model': 'claude-opus-5-5',
+                                            'model': 'claude-opus-5-6',
                                             'pid': '<pid>',
                                             'pid_started': '<pid_started>',
                                             'rc': 0,
@@ -1127,7 +1127,7 @@ TODAY = \
                                              'id': 'k1-write-01',
                                              'ignored': [],
                                              'label': 'part-1',
-                                             'model': 'claude-opus-5-5',
+                                             'model': 'claude-opus-5-6',
                                              'paths': ['one.txt', 'two.txt'],
                                              'pid': '<pid>',
                                              'pid_started': '<pid_started>',
@@ -2697,7 +2697,7 @@ class K11Plan(Box):
                 obj = self.reading(provider=name)
                 plan = self.plan(obj)
                 self.assertEqual(plan.get("unused"), {name: ["models"]} if shown else None)
-                self.assertEqual(plan["shards"][0]["model"], "claude-opus-5-5")
+                self.assertEqual(plan["shards"][0]["model"], "claude-opus-5-6")
                 out = self.cli("fanout", "plan", self.job_file(obj))[1]
                 self.assertEqual(line % name in out.splitlines(), shown, out)
 

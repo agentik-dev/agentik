@@ -55,14 +55,14 @@ ROLE_SHA = {
 }
 # (type, fable): its tools' flags, the model, the effort, its role's name in ROLE_SHA
 TYPES = {
-    ("review", False): (READER, "claude-opus-5-5", "medium", "review"),
+    ("review", False): (READER, "claude-opus-5-6", "medium", "review"),
     ("review", True): (READER, "claude-fable-5-2", "medium", "review"),
     ("explore", False): (READER, "claude-sonnet-5-5", "low", "explore"),
-    ("analyze", False): (READER, "claude-opus-5-5", "high", "analyze"),
+    ("analyze", False): (READER, "claude-opus-5-6", "high", "analyze"),
     ("analyze", True): (READER, "claude-fable-5-2", "xhigh", "analyze"),
-    ("design", False): (READER, "claude-opus-5-5", "high", "design"),
+    ("design", False): (READER, "claude-opus-5-6", "high", "design"),
     ("design", True): (READER, "claude-fable-5-2", "xhigh", "design"),
-    ("implement", False): (WRITER, "claude-opus-5-5", "high", "writer"),
+    ("implement", False): (WRITER, "claude-opus-5-6", "high", "writer"),
     ("implement", True): (WRITER, "claude-fable-5-2", "xhigh", "writer"),
     ("mend", False): (WRITER, "claude-sonnet-5-5", "high", "writer"),
 }

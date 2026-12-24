@@ -242,7 +242,7 @@ TODAY['reading'] = \
               'dirs': ['<tmp>/docs'],
               'shards': [{'label': 'part-1',
                           'type': 'review',
-                          'model': 'claude-opus-5-5',
+                          'model': 'claude-opus-5-6',
                           'grant_usd': 12.0,
                           'ceiling_usd': 8.888889},
                          {'label': 'part-2',
@@ -252,7 +252,7 @@ TODAY['reading'] = \
                           'ceiling_usd': 4.444444},
                          {'label': 'part-3',
                           'type': 'analyze',
-                          'model': 'claude-opus-5-5',
+                          'model': 'claude-opus-5-6',
                           'grant_usd': 10.0,
                           'ceiling_usd': 7.407407}],
               'warn': [{'code': 'soft.fanout',
@@ -264,9 +264,9 @@ TODAY['reading'] = \
              'spent\n'
              '  warning: a budget of $28.00 is above the fan-out ceiling of $20.00; it runs, up '
              'to the hard bound of $30.00\n'
-             '  01 review   claude-opus-5-5          grant $12.00, ceiling $8.89  part-1\n'
+             '  01 review   claude-opus-5-6          grant $12.00, ceiling $8.89  part-1\n'
              '  02 explore  claude-sonnet-5-5        grant $6.00, ceiling $4.44  part-2\n'
-             '  03 analyze  claude-opus-5-5          grant $10.00, ceiling $7.41  part-3\n'
+             '  03 analyze  claude-opus-5-6          grant $10.00, ceiling $7.41  part-3\n'
              '  reads <tmp>/docs\n'
              "Console limit: none stated; the two ceilings alone hold a fan-out's spending\n",
              'dry run: the run itself would refuse: agentik agents: no API key is stored at '
@@ -281,7 +281,7 @@ TODAY['reading'] = \
                         'dirs': ['<tmp>/docs'],
                         'shards': [{'label': 'part-1',
                                     'type': 'review',
-                                    'model': 'claude-opus-5-5',
+                                    'model': 'claude-opus-5-6',
                                     'grant_usd': 12.0,
                                     'ceiling_usd': 8.888889},
                                    {'label': 'part-2',
@@ -291,7 +291,7 @@ TODAY['reading'] = \
                                     'ceiling_usd': 4.444444},
                                    {'label': 'part-3',
                                     'type': 'analyze',
-                                    'model': 'claude-opus-5-5',
+                                    'model': 'claude-opus-5-6',
                                     'grant_usd': 10.0,
                                     'ceiling_usd': 7.407407}],
                         'warn': [{'code': 'soft.fanout',
@@ -334,7 +334,7 @@ TODAY['writing'] = \
               'dirs': [],
               'shards': [{'label': 'part-1',
                           'type': 'implement',
-                          'model': 'claude-opus-5-5',
+                          'model': 'claude-opus-5-6',
                           'grant_usd': 15.384615,
                           'ceiling_usd': 11.396011},
                          {'label': 'part-2',
@@ -355,7 +355,7 @@ TODAY['writing'] = \
      'cli': [0,
              'fan-out j1-write: 2 shards, budget $20.00, worst case $20.00; today $0.00 of '
              '$50.00 spent\n'
-             '  01 implement claude-opus-5-5          grant $15.38, ceiling $11.40  part-1\n'
+             '  01 implement claude-opus-5-6          grant $15.38, ceiling $11.40  part-1\n'
              '  02 mend     claude-sonnet-5-5        grant $4.62, ceiling $3.42  part-2\n'
              '  writes <tmp>/repo/.claude/worktrees/j1-write-01, branch j1-write-01 from main at '
              '<sha>\n'
@@ -374,7 +374,7 @@ TODAY['writing'] = \
                         'dirs': [],
                         'shards': [{'label': 'part-1',
                                     'type': 'implement',
-                                    'model': 'claude-opus-5-5',
+                                    'model': 'claude-opus-5-6',
                                     'grant_usd': 15.384615,
                                     'ceiling_usd': 11.396011},
                                    {'label': 'part-2',
@@ -431,7 +431,7 @@ TODAY['check'] = \
               'dirs': [],
               'shards': [{'label': 'part-1',
                           'type': 'implement',
-                          'model': 'claude-opus-5-5',
+                          'model': 'claude-opus-5-6',
                           'grant_usd': 20.0,
                           'ceiling_usd': 14.814815}],
               'write': {'repo': '<tmp>/repo',
@@ -449,7 +449,7 @@ TODAY['check'] = \
      'cli': [0,
              'fan-out j1-check: 1 shard, budget $20.00, worst case $20.00; today $0.00 of $50.00 '
              'spent\n'
-             '  01 implement claude-opus-5-5          grant $20.00, ceiling $14.81  part-1\n'
+             '  01 implement claude-opus-5-6          grant $20.00, ceiling $14.81  part-1\n'
              '  writes <tmp>/repo/.claude/worktrees/j1-check, branch j1-check from main at '
              '<sha>\n'
              '  check: 2 rounds, each command up to 600 s and 4096 MB, 1 at once, no network; '
@@ -471,7 +471,7 @@ TODAY['check'] = \
                         'dirs': [],
                         'shards': [{'label': 'part-1',
                                     'type': 'implement',
-                                    'model': 'claude-opus-5-5',
+                                    'model': 'claude-opus-5-6',
                                     'grant_usd': 20.0,
                                     'ceiling_usd': 14.814815}],
                         'write': {'repo': '<tmp>/repo',
