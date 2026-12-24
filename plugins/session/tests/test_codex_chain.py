@@ -1493,6 +1493,29 @@ def test_codex_installed_guard_files_and_policy(box):
     assert not ready.policy_active(env)
 
 
+@pytest.mark.parametrize("module", ["gatesbatch.py", "gatesconfirm.py"])
+def test_codex_installed_guard_holds_the_modules_that_ask_the_owner(box, monkeypatch, module):
+    """Row s2-gates-batch-approval: `gates batch` asks for the owner's code as `gates write`
+    does, so an installed tree with another text of its module, or without it, is refused."""
+    import shutil
+    from claude_session import codex_ready as ready
+    monkeypatch.setattr(ready, "OWNER_FILES", {"session": ready.OWNER_FILES["session"]})
+    tree = box["tmp"] / "tree"
+    shutil.copytree(ROOT / "plugin/lib", tree, ignore=shutil.ignore_patterns("__pycache__"))
+    launcher = box["home"] / ".local/bin/agentik-session"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/bin/sh\nTREE='" + str(tree) + "'\nexit 1\n")
+    launcher.chmod(0o755)
+    env = dict(box["env"], PATH=str(launcher.parent) + ":" + box["env"]["PATH"])
+    assert ready.owner_confirmation(env)
+    installed = tree / "claude_session" / module
+    installed.write_bytes(installed.read_bytes() + b"# changed\n")
+    assert not ready.owner_confirmation(env)
+    installed.unlink()
+    with pytest.raises(FileNotFoundError):              # `doctor` reads it as not confirmed
+        ready.owner_confirmation(env)
+
+
 def test_codex_excludes_nested_and_detached_worktrees(box):
     from claude_session import codex_ready as ready
     main = box["tmp"] / "product"

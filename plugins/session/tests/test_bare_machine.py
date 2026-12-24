@@ -672,7 +672,8 @@ NOT_STATE = {("codex_ready", "configured"), ("codex_ready", "policy_active"),
              ("ledger", "read_chains"), ("ledger", "restarts_in"), ("meter", "_scan"), ("unattended", "_parse"),
              ("resolver", "resolve"), ("yamlsubset", "_scalar"),
              ("instructionguard", "gates_write"),   # g2b: a `.json` draft checked, no state
-             ("gatelists", "gates_write"),          # row s2-live-wiring-gate-lists: g2b's, moved
+             ("gatelists", "checked_draft"),        # row s2-gates-batch-approval: g2b's, for both verbs
+             ("gatesbatch", "read_manifest"),       # and a batch's manifest, an input, no state
              ("deliver", "_doc"),                   # in1 R17: a file of the repository at S, no state
              ("doctor", "_missed_call"),            # ss5 R1: a transcript's tail, no state
              ("doctor", "_suite_sources"),          # fk3 R1: the suite's answer, no state

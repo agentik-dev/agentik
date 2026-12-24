@@ -495,7 +495,12 @@ def cmd_describe(args) -> int:
 
 
 def cmd_gates(args) -> int:
-    """g2b: what the edit gates guard here; `gates write`, the lane's write of a gated file."""
+    """g2b: what the edit gates guard here; `gates write`, the lane's write of a gated file;
+    `gates batch`, one approval for several."""
+    if getattr(args, "gates_verb", None) == "batch":
+        from . import gatesbatch
+        return gatesbatch.gates_batch(args.manifest, args.expect, os.environ, os.getcwd(),
+                                      plug.PlainOut(sys.stdout), sys.stderr)
     if getattr(args, "gates_verb", None) == "write":
         return instructionguard.gates_write(args.file, args.draft, args.expect, os.environ,
                                             os.getcwd(), plug.PlainOut(sys.stdout), sys.stderr)
@@ -4320,7 +4325,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     eg = sub.add_parser("gates", help="what the edit gates guard here; `gates write` writes a "
                         "gated file from a draft, on the owner's yes")
-    egsub = eg.add_subparsers(dest="gates_verb", metavar="write")
+    egsub = eg.add_subparsers(dest="gates_verb", metavar="write|batch")
     ew = egsub.add_parser("write", help="preview a gated file's draft (diff, bytes, hash), or "
                           "write it with --expect <hash>")
     ew.add_argument("file", help="the gated file")
@@ -4331,6 +4336,16 @@ def build_parser() -> argparse.ArgumentParser:
                      "and the hash; write nothing (the default)")
     emx.add_argument("--expect", metavar="HASH", help="write, when the file and the draft "
                      "are as the preview hashed them")
+    eb = egsub.add_parser("batch", help="preview a batch of gated files' drafts, or write them "
+                          "all on one code with --expect <hash>")
+    eb.add_argument("manifest", help='a JSON file: {"schema": "agentik.gates-batch/1", "top": '
+                    '"/checkout", "files": [{"file": "path/below/top", "from": "/draft", "note": '
+                    '"at most 60 characters, optional"}]}')
+    ebx = eb.add_mutually_exclusive_group()
+    ebx.add_argument("--preview", action="store_true", help="print every change, the list of "
+                     "files and the hash; write nothing (the default)")
+    ebx.add_argument("--expect", metavar="HASH", help="show it all at your terminal, ask for one "
+                     "code there, then write; only when nothing changed since the preview")
     eg.set_defaults(func=cmd_gates)
 
     gd = sub.add_parser("guard", help="which guards hold here, the file and line that arm each, "

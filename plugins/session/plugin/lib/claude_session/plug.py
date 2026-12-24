@@ -177,6 +177,9 @@ class PlainOut:
         for line in lines:
             self.write(line)
 
+    def flush(self) -> None:
+        self._stream.flush()
+
 
 # ---- describe --json (the contract's §3)---------------------------------------------------
 
