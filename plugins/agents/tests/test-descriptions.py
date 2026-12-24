@@ -1185,7 +1185,7 @@ class ReadHookTest(unittest.TestCase):
             for target in (at, end, end.upper(), "mid-" + re.sub(r"\W", "", at)):
                 if os.path.exists(os.path.join(ws, target)):
                     self.each_tool_denied(ws, target, link=at)
-            for start in ("", "/"):
+            for start in ("", os.path.dirname(end), "/"):
                 with self.subTest(link=at, start=start):
                     self.assertEqual(self.grepped(ws, start), self.ORDINARY)
             if os.path.dirname(end):
@@ -1220,6 +1220,28 @@ class ReadHookTest(unittest.TestCase):
             got = json.loads(out)["hookSpecificOutput"]
             self.assertEqual((code, got["permissionDecision"]), (0, "deny"), tool)
             self.assertIn("could not read the links of the workspace", got["permissionDecisionReason"])
+
+    def test_v8_ripgrep_started_in_the_folder_of_the_file_returns_nothing_of_it(self):
+        """V1's N1: the event's cwd and the searched folder are the root, the start is neither."""
+        ws, dirs = self.git_ws("start-in", ".bare")
+        put(os.path.join(ws, "src", "config"), "made-up ordinary\n")
+        put(os.path.join(ws, "a", "shared", "cfg"), "made-up-token\n")
+        os.symlink("a/shared/cfg", os.path.join(ws, ".env"))
+        want = {"plain.txt", "src/a.py", ".bare/HEAD"}
+        for start in ("", ".bare", "a/shared", "a", "/"):
+            with self.subTest(start=start):
+                self.assertEqual(self.grepped(ws, start), want | {"src/config"})
+        # there alone an ordinary file of the name goes with it
+        self.assertEqual(self.grepped(ws, "src"), want)
+
+    def test_v8_an_ordinary_file_or_folder_of_the_name_beside_the_start_is_kept(self):
+        """An exclusion of the name in the start folder alone would leave out a root's config/."""
+        ws, dirs = self.git_ws("both", ".bare")
+        put(os.path.join(ws, "config", "app.txt"), "made-up ordinary\n")
+        put(os.path.join(ws, "src", "credentials.d"), "made-up ordinary\n")
+        found = self.grepped(ws)
+        self.assertIn("config/app.txt", found)
+        self.assertEqual({f for f in found if f.startswith(".bare")}, {".bare/HEAD"})
 
     def test_h8_an_event_the_hook_cannot_read(self):
         bad = [(event("Read", None, self.ws), self.ws),

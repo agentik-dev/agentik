@@ -377,19 +377,31 @@ def leave_out(folder, parts):
     return "!**/" + "/".join(out)
 
 
+def ordinary(folder, path):
+    # Whether folder holds, under the name of path, something that is not path.
+    here = os.path.join(folder, os.path.basename(path))
+    return os.path.lexists(here) and not same(here, path)
+
+
 def left(path, parts):
     # The exclusions for the file path, which lies at parts beneath the searched folder.
     # ripgrep takes the folder it was started in off a path before it matches a glob, so one
     # that starts between the searched folder and the file misses the whole of parts, and a
     # glob written from / holds only where it starts at / (measured, 14.1.1). So each tail of
     # two parts or more is left out too, and the tail from the cwd of the event; the name
-    # alone, which leaves out every file so named, only where one of those is that.
+    # alone, which leaves out every file so named, only where one of those is that. Where it
+    # starts in the folder of the file, a glob with a slash first holds in that folder alone.
+    # That one would leave out an ordinary file or folder of the name where ripgrep starts
+    # beside it, so it is not sent where the root, the cwd or the searched folder holds one.
     out = [leave_out(full, parts)]
     out += [leave_out(os.path.join(full, *parts[:i]), parts[i:]) for i in range(1, len(parts) - 1)]
     here = os.path.realpath(cwd)
     tail = below(path, here)
     if tail and len(tail) < len(parts):
         out.append(leave_out(here, tail))
+    if not any(ordinary(f, path) for f in (top, here, full)):
+        first = "!/" + leave_out(os.path.dirname(path), parts[-1:])[4:]
+        out += [first] if re.search(r"[^!/*?]", first) else []  # !/* is every file there
     return out
 
 
