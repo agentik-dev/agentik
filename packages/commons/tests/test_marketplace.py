@@ -11,6 +11,7 @@ each fixture checkout is planted under the temp dir."""
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -332,6 +333,50 @@ class MarketplaceTest(unittest.TestCase):
                             "path": p["source"][len("./"):]})
             for p in self.data["plugins"]])
         self.assertEqual(path.read_bytes(), (json.dumps(expected, indent=2) + "\n").encode())
+
+    def test_make_local_marketplace_takes_the_components_of_head_alone(self):
+        """The guards judge HEAD and the writer reads components.tsv from the disk (review of the
+        rest, round 1, F4; hq ADRs 146 and 163): a table that is absent, no regular file or not
+        HEAD's bytes is refused before any write, whether a marketplace file stands or not."""
+        code = os.path.join(self.tmp.name, "code")
+        plant_import(code, self.data["plugins"])
+        plant_all(code, self.data["plugins"])       # plain folders in it that nobody judged
+        none = os.path.join(self.tmp.name, "none.json")
+        table, aside = Path(code, "components.tsv"), Path(self.tmp.name, "aside.tsv")
+        text = table.read_text(encoding="utf-8")
+        aside.write_text(text.replace("plugins/", "other/"), encoding="utf-8")
+        shapes = {"absent": lambda: None, "a folder": table.mkdir,
+                  "a fifo": lambda: os.mkfifo(str(table)),
+                  "a link to nothing": lambda: table.symlink_to("gone.tsv"),
+                  "a link to another table": lambda: table.symlink_to(aside),
+                  "a changed prefix": lambda: table.write_bytes(aside.read_bytes()),
+                  "a row more": lambda: table.write_text(text + "extra\tplugins/extra\tmade-up\n")}
+        out = Path(self.tmp.name, "market", ".claude-plugin", "marketplace.json")
+        for stands in (False, True):
+            for name, make in shapes.items():
+                with self.subTest(table=name, stands=stands):
+                    shutil.rmtree(str(out.parent.parent), ignore_errors=True)
+                    if stands:
+                        out.parent.mkdir(parents=True)
+                        out.write_text("old\n", encoding="utf-8")
+                    if table.is_dir():
+                        table.rmdir()
+                    elif os.path.lexists(str(table)):
+                        table.unlink()
+                    make()
+                    p, path, _ = self.make_local(none)
+                    self.assertEqual(path, out)
+                    self.assertNotEqual(p.returncode, 0, p.stdout)
+                    self.assertIn("ancestry: refused: components-differ: %s: " % code, p.stderr)
+                    self.assertEqual(p.stdout, "")
+                    self.assertEqual(out.read_text(encoding="utf-8") if stands
+                                     else out.parent.parent.exists(), "old\n" if stands else False)
+        table.unlink()
+        table.write_text(text, encoding="utf-8")    # HEAD's bytes again: it goes through
+        p, path, _ = self.make_local(none)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual({e["source"]["url"] for e in json.loads(path.read_text())["plugins"]},
+                         {Path(code).as_uri()})
 
     def test_make_local_marketplace_overlay_adds_extra(self):
         extra = {"name": "extra", "source": {

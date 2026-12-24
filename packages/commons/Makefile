@@ -81,7 +81,8 @@ surface-check:
 # $(AGENTIK_MARKETPLACE_DIR) (agentik-r1 D1). Its first line is the guard of hq ADR 146, before
 # any write: it stops make where $(AGENTIK_CODE) is no repository's top (hq ADR 163), or holds an
 # import.lock and a final tag or an installed plugin's commit is not in the import. Its second line
-# stops make where that repository holds no import.lock at HEAD, so is no import.
+# stops make where that repository holds no import.lock at HEAD, so is no import, or where its
+# components.tsv on the disk, which the third line reads, is not the one at HEAD.
 local-marketplace:
 	@$(PYTHON) -I -B lib/agentik_core/ancestry.py --guard "$(abspath $(AGENTIK_CODE))" \
 		"$${CLAUDE_CONFIG_DIR:-$$HOME/.claude}/plugins/installed_plugins.json" --bindir "$(PREFIX)/bin"
