@@ -11,6 +11,7 @@ import re
 import signal
 import stat
 import sys
+import time
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -208,8 +209,9 @@ def test_f4_stdin_that_is_not_utf8_exits_2_and_writes_nothing(state):
 
 def test_a_held_lock_exits_3_within_3_s_and_writes_nothing(state, monkeypatch):
     """The wait is the product's own 2 s, inside the 3 s, on a clock that only the product's own
-    sleep moves: a wait of twice the limit is red, and a loaded machine adds nothing. A wait with
-    no deadline is ended by the alarm, as a red."""
+    sleep moves: a wait of twice the limit is red, and a loaded machine adds nothing to it. A real wait
+    anywhere in the call is counted too, on the real clock. A wait with no deadline is ended by the
+    alarm, as a red."""
     assert admission.LOCK_WAIT_S == 2.0
     slept = []
     clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append)
@@ -222,13 +224,16 @@ def test_a_held_lock_exits_3_within_3_s_and_writes_nothing(state, monkeypatch):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         monkeypatch.setattr(admission, "time", clock)
+        t0 = time.monotonic()
         rc, _, err = run({"kind": "end"})
+        real = time.monotonic() - t0
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, was)
         os.close(fd)
     took = clock.monotonic()
-    assert rc == 3 and admission.LOCK_WAIT_S <= took < 3.0, (rc, took, err)
+    assert rc == 3 and admission.LOCK_WAIT_S <= took < 3.0 and real < scaled(1.0), \
+        (rc, took, real, err)
     assert len(err.strip().splitlines()) == 1
     assert (adir(state) / "ledger.jsonl").read_text() == before
 
