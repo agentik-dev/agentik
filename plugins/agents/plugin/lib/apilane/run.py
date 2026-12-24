@@ -53,13 +53,14 @@ SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 # al14's watcher: an end of file on its stdin, the fan-out gone, ends the group; a byte, no one.
 # S3: before each signal it reads the start time of the process with the group's number, where there
-# is one (argv 3, as `proc.started` prints it); another's, it signals nothing.
+# is one (argv 3, as `proc.started` prints it); another's, it signals nothing. With an empty argv 3
+# (the leader had gone before its time was read) it signals only where no process has the number.
 WATCHER = ("import os,subprocess,sys,time\ng,s,k=int(sys.argv[1]),float(sys.argv[2]),sys.argv[3]\n"
            "def mine():\n try:r=subprocess.run(['ps','-o','lstart=','-p',str(g)],stdout=subproc"
            "ess.PIPE,stderr=subprocess.DEVNULL,timeout=10,universal_newlines=True,env={'PATH':'/b"
            "in:/usr/bin','LC_ALL':'C','TZ':'UTC'})\n except Exception:return False\n n=' '.join"
-           "(r.stdout.split())\n return bool(k) and (n==k if r.returncode==0 and n else r.returnc"
-           "ode==1 and not n)\nif not os.read(0,1):\n"
+           "(r.stdout.split())\n return n==k if r.returncode==0 and n else r.returncode==1 and no"
+           "t n\nif not os.read(0,1):\n"
            " try:\n  if not mine():sys.exit()\n  os.killpg(g,15);t=time.time()+s\n"
            "  while time.time()<t:os.killpg(g,0);time.sleep(.1)\n  mine() and os.killpg(g,9)\n"
            " except OSError:pass\n")

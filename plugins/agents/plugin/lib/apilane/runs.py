@@ -799,7 +799,9 @@ def running_runs(roots, fid, alive, own=False):
         names = []
     found = []
     for name in names:
-        if not name.startswith(fid + "-") or not _job.ID_RE.match(name):
+        # this job's own helpers, `<id>-<NN>` whole: `a-r2-01` and `a-b-01` are other jobs' of `a`
+        if not (name.startswith(fid + "-") and name[len(fid) + 1:].isdigit()
+                and _job.ID_RE.match(name)):
             continue
         turn = _read_own(turn_at(os.path.join(base, name))) or {}
         pid, known = turn.get("pid"), turn.get("pid_started")

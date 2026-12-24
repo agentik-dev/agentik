@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -27,6 +28,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_jp2_choice as jp2  # noqa: E402  (its temp home, checkout and user file)
+from _timing import scaled  # noqa: E402
 
 mod, endpoint, ON, OFF = jp2.mod, jp2.endpoint, jp2.ON, jp2.OFF
 SESSION, LANE_KEY = "made-up-session", "made-up-lane-key-0003"
@@ -1877,6 +1879,50 @@ os.killpg = killpg
 """
 
 
+def ended(pipe, sec):
+    """True once every process that holds the pipe's other end has gone, inside `sec`."""
+    return bool(select.select([pipe], [], [], sec)[0])
+
+
+class S2Named(unittest.TestCase):
+    """Review 7, F1: a detached stop of a job, and a resume of it, take that job's helpers alone:
+    never those of a resume of it, or of a job whose id begins with its id and a dash."""
+
+    def setUp(self):
+        self.runs = jp2.mod("runs")
+        state = jp2.tempfile.mkdtemp(prefix="s2-")
+        self.addCleanup(shutil.rmtree, state, True)
+        self.roots, self.pids = NS(state=state), {}
+        for n, name in enumerate(("a-01", "a-02", "a-b-01", "a-r2-01", "a-1-01", "a-trial",
+                                  "c-r2-01")):
+            folder = os.path.join(state, "runs", name)
+            os.makedirs(folder)
+            self.pids[name] = 1000001 + n       # made up: `killpg` below is a recorder
+            with open(self.runs.turn_at(folder), "w") as f:
+                json.dump({"pid": self.pids[name], "pid_started": "then"}, f)
+
+    def stopped(self, fid):
+        sent, gone = [], set()
+
+        def killpg(pid, sig):
+            sent.append((pid, sig))
+            gone.add(pid)
+        n = self.runs.end_groups(self.roots, fid, lambda pid, at: pid not in gone, killpg=killpg)
+        self.assertEqual(n, len(sent))
+        return sorted(name for name, pid in self.pids.items() if (pid, signal.SIGTERM) in sent)
+
+    def test_a_detached_stop_signals_its_own_jobs_helpers(self):
+        self.assertEqual(self.stopped("a"), ["a-01", "a-02"])
+        self.assertEqual(self.stopped("a-r2"), ["a-r2-01"])
+        self.assertEqual(self.stopped("a-1"), ["a-1-01"])
+
+    def test_a_resume_waits_for_its_own_jobs_helpers(self):
+        for fid, want in (("a", "a-01"), ("a-b", "a-b-01"), ("c", None)):
+            run = {"id": fid, "end": {"at": "then"}, "start": {}}
+            with mock.patch.object(self.runs, "state", lambda run, alive: "ended"):
+                self.assertEqual(mod("resume").live(self.roots, run, lambda pid, at: True), want)
+
+
 class S3Keeper(unittest.TestCase):
     """S3: the keeper is told the group's number and its leader's start time, and before its KILL
     it reads whether the process of that number, where there is one, has that start time."""
@@ -1914,6 +1960,43 @@ class S3Keeper(unittest.TestCase):
         k = self.keeper(g, "Thu Jan 1 00:00:00 1970")
         self.assertEqual(k.wait(5), 0)          # the place is given back
         with self.assertRaises(subprocess.TimeoutExpired, msg="the keeper ended a stranger"):
+            g.wait(0.5)
+
+    def leaderless(self):
+        """(the group's number, the pipe a member of it holds): its leader has exited and is reaped."""
+        p = subprocess.Popen(["/bin/sh", "-c", "sleep 60 & exit 0"], start_new_session=True,
+                             stdout=subprocess.PIPE)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(lambda: ended(p.stdout, 0) or os.killpg(p.pid, signal.SIGKILL))
+        p.wait()
+        self.assertIsNone(mod("proc").started(p.pid))
+        self.assertFalse(ended(p.stdout, 0.2))
+        return p
+
+    def watcher(self, group, known):
+        w = subprocess.Popen([PYTHON, "-I", "-c", mod("run").WATCHER, str(group.pid), "0.3", known],
+                             stdin=subprocess.PIPE, env={}, start_new_session=True)
+        w.stdin.close()     # the lane is gone
+        self.assertEqual(w.wait(scaled(10)), 0)
+
+    def test_a_group_whose_leader_was_gone_before_its_start_time_was_read_is_ended(self):
+        """Review 7, F2: the lane tells an empty start time, and no process has the number."""
+        g = self.leaderless()
+        k = self.keeper(g, "")
+        self.assertTrue(ended(g.stdout, scaled(5)), "the keeper left a member running")
+        self.assertEqual(k.wait(scaled(5)), 0)
+
+    def test_the_watcher_ends_such_a_group_too(self):
+        g = self.leaderless()
+        self.watcher(g, "")
+        self.assertTrue(ended(g.stdout, scaled(5)), "the watcher left a member running")
+
+    def test_with_no_start_time_told_a_process_of_the_number_is_not_signalled(self):
+        g = self.group()
+        k = self.keeper(g, "")
+        self.assertEqual(k.wait(scaled(5)), 0)
+        self.watcher(g, "")
+        with self.assertRaises(subprocess.TimeoutExpired, msg="a process not known was ended"):
             g.wait(0.5)
 
     def test_after_its_kill_the_place_is_held_until_the_group_is_gone(self):

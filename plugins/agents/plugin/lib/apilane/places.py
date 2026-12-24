@@ -47,7 +47,8 @@ MARGIN_SEC = 2
 # group lives, and the keeper looks every 0.1 s from the moment it is told. A group it once saw
 # gone is never signalled, and no number comes round again between two looks. Before its KILL it
 # reads the start time of the process with the group's number, where there is one (S3): another
-# than the one told, it signals nothing and gives the place back.
+# than the one told, it signals nothing and gives the place back. Where the lane read no start time,
+# since the leader had gone, only a number that no process has is the group's.
 KEEPER = r"""
 import os, select, sys, time
 wait, group, lives, got, known = float(sys.argv[1]), 0, False, b"-", b""
@@ -62,8 +63,7 @@ def mine():
     except Exception:
         return False
     now = b" ".join(r.stdout.split())
-    return bool(known) and (now == known if r.returncode == 0 and now else
-                            r.returncode == 1 and not now)
+    return now == known if r.returncode == 0 and now else r.returncode == 1 and not now
 def look():
     try:
         os.killpg(group, 0)
