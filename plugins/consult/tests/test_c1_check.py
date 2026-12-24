@@ -353,19 +353,23 @@ class Rows(Base):
         fail, warn = [("fail", odd, odd)], [("warn", odd, odd)]
         empty = {"audit": "{}", "backlog-check": '{"rows": []}', "hygiene": '{"files": []}',
                  "requirements-lint": '{"findings": []}'}  # c9-spec-kinds R3
-        passing = {"description-bytes": "total 1 of 2 B\n",
-                   "readme-top": "README.md: top: 4 lines, in the form\n"}
+        # cn1-consult-inprocess-m2 R1: recordlint, doclint and readme-top give their verdicts as
+        # data and parse no line; description-bytes' stdout is its main's own lines alone
+        stderr_only = ("description-bytes",)
         for c in table.TABLE:
+            if c.parse is None:
+                continue
             for finding, want in ((True, fail), (False, warn)):
                 if finding and not c.finding:
                     continue
                 code = (c.finding if finding else c.ok)[0]
-                if c.id in empty:
+                if c.id in stderr_only:
+                    got = c.parse(None, code, "total 1 of 2 B\n", odd + "\n", finding)
+                elif c.id in empty:
                     got = c.parse(None, code, empty[c.id], odd + "\n", finding)
                 else:
-                    own = "" if finding else passing.get(c.id, "")
-                    got = c.parse(None, code, own + odd + "\n", "", finding)
-                    got += c.parse(None, code, own, odd + "\n", finding)
+                    got = c.parse(None, code, odd + "\n", "", finding)
+                    got += c.parse(None, code, "", odd + "\n", finding)
                     want = want * 2
                 self.assertEqual(got, want, (c.id, code))
 
