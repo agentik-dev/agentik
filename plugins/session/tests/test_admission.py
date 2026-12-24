@@ -8,17 +8,19 @@ import io
 import json
 import os
 import re
+import signal
 import stat
-import subprocess
 import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from claude_session import cli, config
+from _timing import scaled
+from claude_session import admission, cli, config
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOKS_DIR = ROOT / "plugin" / "hooks"
@@ -205,23 +207,34 @@ def test_f4_stdin_that_is_not_utf8_exits_2_and_writes_nothing(state):
     assert (rc, out.getvalue()) == (2, "") and err.getvalue().startswith("agentik-session: ")
     assert _files(state) == before
 
-def test_a_held_lock_exits_3_within_3_s_and_writes_nothing(state):
+def test_a_held_lock_exits_3_within_3_s_and_writes_nothing(state, monkeypatch):
+    """The wait is the product's own 2 s, inside the 3 s, on a clock that only the product's own
+    sleep moves: a wait of twice the limit is red, and a loaded machine adds nothing to it. A real wait
+    anywhere in the call is counted too, on the real clock. A wait with no deadline is ended by the
+    alarm, as a red."""
+    assert admission.LOCK_WAIT_S == 2.0
+    slept = []
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append)
     assert run({"kind": "start", "interactive": True})[0] == 0
     before = (adir(state) / "ledger.jsonl").read_text()
     lock = adir(state) / "ledger.lock"
     fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    was = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("the wait has no deadline"))
+    signal.alarm(int(scaled(30)))
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        monkeypatch.setattr(admission, "time", clock)
         t0 = time.monotonic()
-        p = subprocess.run([sys.executable, "-B", "-m", "claude_session", "admission", "record",
-                            "--session", SID], input=json.dumps({"kind": "end"}), text=True,
-                           capture_output=True, cwd=ROOT, env=env, timeout=30)
-        took = time.monotonic() - t0
+        rc, _, err = run({"kind": "end"})
+        real = time.monotonic() - t0
     finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, was)
         os.close(fd)
-    assert p.returncode == 3 and took < 3.0, (p.returncode, took, p.stderr)
-    assert len(p.stderr.strip().splitlines()) == 1
+    took = clock.monotonic()
+    assert rc == 3 and admission.LOCK_WAIT_S <= took < 3.0 and real < scaled(1.0), \
+        (rc, took, real, err)
+    assert len(err.strip().splitlines()) == 1
     assert (adir(state) / "ledger.jsonl").read_text() == before
 
 

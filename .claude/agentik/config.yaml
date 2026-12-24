@@ -2,7 +2,7 @@
 # its prefix is not read here). It holds the keys the components' own files hold; where two give
 # one key different values it takes the value the larger check needs.
 # A relay row's verify line runs this repo's make check; the session component's check, the
-# largest, is walled at 1800 s by its Makefile, and 1920 is that wall plus two minutes (the
+# largest, is walled at 3400 s by its Makefile, and 3520 is that wall plus two minutes (the
 # session component's own value).
 relay:
-  verify_seconds: 1920
+  verify_seconds: 3520

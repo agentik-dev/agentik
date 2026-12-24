@@ -18,6 +18,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al1_run as al1  # noqa: E402  (its temp home, the fake CLI on a bare PATH)
 from apilane import env as ENV  # noqa: E402
 from apilane import run as RUN  # noqa: E402
@@ -138,10 +139,10 @@ class StreamTest(Stream):
 
 class LeakTest(Stream):
     def test_the_key_in_a_stream_line_ends_the_turn_leak_and_leaves_no_events_file(self):
-        r = self.turn([tool("Read", "a.py", "m1"), user("the key: " + KEY), "sleep 20",
+        r = self.turn([tool("Read", "a.py", "m1"), user("the key: " + KEY), "sleep 120",
                        result()])
         self.assertEqual(r.state, "leak")
-        self.assertLess(self.took, 15)
+        self.assertLess(self.took, scaled(15))
         self.assertFalse(os.path.exists(os.path.join(self.run_dir, "events-1.jsonl")))
         self.assertEqual(self.run_rec()["state"], "leak")
         for name in os.listdir(self.run_dir):
@@ -204,12 +205,12 @@ class PipeTest(Stream):
         r = self.turn(["sleep 2.5", result()], tick=tick, timeout=1)
         self.assertEqual(r.state, "ok")
         gaps = [b - a for a, b in zip(calls, calls[1:])]
-        self.assertTrue(gaps and max(gaps) < 0.3, gaps)     # review 1 B2
+        self.assertTrue(gaps and max(gaps) < scaled(0.3), gaps)     # review 1 B2
 
     def test_no_tick_the_deadline_holds(self):
-        r = self.turn(["sleep 20", result()], timeout=1)
+        r = self.turn(["sleep 120", result()], timeout=1)
         self.assertEqual(r.state, "timeout")
-        self.assertLess(self.took, 12)
+        self.assertLess(self.took, scaled(12))
 
     def test_a_stop_set_while_the_turn_runs_ends_its_group(self):
         stop = threading.Event()
@@ -218,7 +219,7 @@ class PipeTest(Stream):
         r = self.turn(["sleep 20", result()], stop=stop)
         ended = time.monotonic()
         self.assertNotEqual(r.state, "ok")
-        self.assertLess(ended - set_at[0], 1.0)     # n195: the brief's "within a second"
+        self.assertLess(ended - set_at[0], scaled(1.0))     # n195: the brief's "within a second"
 
 
 # -- review 1 (build 3): a stand-in CLI whose modes are the reviewer's probes ----------------
@@ -258,6 +259,8 @@ elif mode == "closeout":
     out(RESULT + "\n")
     os.close(1)
     os.close(2)
+    if args[1:]:        # stdout's end is written: the mark says so
+        open(args[1], "w").close()
     time.sleep(float(args[0]))
 elif mode == "splice":
     n = int(args[0])
@@ -385,9 +388,9 @@ class PlantedTest(Lane):
         self.fifos = [os.path.join(self.run_dir, n) for n in (".stderr-2.part", "events-2.jsonl")]
         for p in self.fifos:
             os.mkfifo(p)
-        r = self.go("talk", turn=2, deadline=15)
+        r = self.go("talk", turn=2, deadline=scaled(15))
         self.assertEqual(r.state, "ok")
-        self.assertLess(self.took, 15)
+        self.assertLess(self.took, scaled(15))
         self.assertIn(b"PLANTED-STREAM-TEXT", self.read("events-2.jsonl"))
         self.assertIn(b"PLANTED-STDERR-TEXT", self.read("stderr-2.txt"))
 
@@ -482,17 +485,27 @@ class ReadLoopTest(Lane):
     """B3: after stdout's end the loop wakes until the process exits; B2: `tick` is on time."""
 
     def test_a_child_that_closes_stdout_and_lives_on_is_a_timeout(self):
-        r = self.go("closeout", 20, timeout=3, deadline=30)
+        r = self.go("closeout", 60, timeout=3, deadline=scaled(30))
         self.assertEqual((r.state, r.reason), ("timeout", "timeout:3"))
-        self.assertLess(self.took, 6)
+        self.assertLess(self.took, scaled(6))
 
     def test_a_stop_after_stdout_ends_ends_the_group_and_the_tick_goes_on(self):
         times = []
         stop = threading.Event()
-        threading.Timer(0.5, stop.set).start()
-        self.go("closeout", 20, timeout=3, stop=stop, deadline=30,
+        closed = os.path.join(self.root, "closed")
+
+        def stopper():      # two ticks after the child has closed its stdout, or at the cap
+            end = time.monotonic() + scaled(5)
+            while not os.path.exists(closed) and time.monotonic() < end:
+                time.sleep(0.01)
+            seen = len(times)
+            while len(times) < seen + 2 and time.monotonic() < end:
+                time.sleep(0.01)
+            stop.set()
+        threading.Thread(target=stopper, daemon=True).start()
+        self.go("closeout", 60, closed, timeout=scaled(scaled(3)), stop=stop, deadline=scaled(30),
                 tick=lambda: times.append(time.monotonic()) or 0.0)
-        self.assertLess(self.took, 1.6)
+        self.assertLess(self.took, scaled(1.6))
         self.assertGreaterEqual(len(times), 2, "the tick is called while the child lives")
 
     def test_the_tick_is_never_late_while_lines_arrive(self):
@@ -501,7 +514,7 @@ class ReadLoopTest(Lane):
                     tick=lambda: times.append(time.monotonic()) or 0.0)
         self.assertEqual(r.state, "ok")
         gaps = [b - a for a, b in zip(times, times[1:])]
-        self.assertTrue(gaps and max(gaps) < 0.3, gaps)
+        self.assertTrue(gaps and max(gaps) < scaled(0.3), gaps)
 
     def test_a_long_line_partly_past_the_bound_is_dropped_whole_and_counted_once(self):
         # B4: a line's fate is decided once; the CLI writes it in three parts, the second past

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, doctor, guardproc, harness, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +96,11 @@ if os.environ.get("FIXTURE_TERM") == "%s" and not guardproc.held():
     if os.environ.get("FIXTURE_BROKEN"):
         raise ImportError("made up")
 '''
-LONG = "12"                 # seconds a slow guard sleeps: far past any deadline here
+LONG = "60"                 # seconds a slow guard sleeps: far past any deadline here
+# A declared timeout, whole as hooks.json holds it, and the hook's own deadline inside it as the
+# denial prints it.
+WALL = int(scaled(3))
+FIGURE = "%g" % (WALL - 0.5)
 
 pytestmark = pytest.mark.skipif(not os.access(FLOOR, os.X_OK), reason="no %s here" % FLOOR)
 
@@ -118,7 +123,12 @@ class Box:
         self.cwd.mkdir()
         self.n = 0
         self.fresh()
-        self.run("shim", "PreToolUse")      # compile once, so a later start is a short one
+        for _ in range(3):                  # compile once, so a later start is a short one
+            self.run("shim", "PostToolUse")         # a PreToolUse hook writes no bytecode
+            warm = self.run("shim", "PreToolUse")
+            if warm.returncode == 0:
+                break
+        assert warm.returncode == 0, (warm.returncode, warm.stdout, warm.stderr)
 
     def fresh(self):
         """The shipped declaration, and a home with no rows."""
@@ -152,7 +162,7 @@ class Box:
         if via == "cli" and t0 is not None:
             env[harness.HOOK_T0] = t0() if callable(t0) else t0
         return subprocess.run(self.argv(via, event), input=self.payload(event, tool), text=True,
-                              capture_output=True, cwd=self.cwd, env=env, timeout=60)
+                              capture_output=True, cwd=self.cwd, env=env, timeout=scaled(60))
 
     def rows(self):
         f = Path(resolver.state_dir(self.env())) / harness.HOOKS
@@ -196,9 +206,9 @@ def exits(box):
 
 @pytest.mark.parametrize("via", ["shim", "cli"])
 def test_r1_a_slow_guard_is_denied_at_the_deadline(box, via):
-    box.declare(3)
+    box.declare(WALL)
     r = box.run(via, "PreToolUse", "guard", t0=now)
-    denied(r, "Bash", "2.5")
+    denied(r, "Bash", FIGURE)
     assert exits(box) == [("PreToolUse", 124)]
     assert box.rows()[0]["sid"] == SID
 
@@ -210,7 +220,7 @@ def test_r9_a_deny_that_cannot_be_written_still_exits_2(box, shut, stdout, stder
     env = box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG)
     r = subprocess.run(["/bin/sh", "-c", 'exec "$0" "$1" ' + shut, *box.argv("shim", "PreToolUse")],
                        input=box.payload("PreToolUse"), text=True, capture_output=True, env=env,
-                       cwd=box.cwd, timeout=60)
+                       cwd=box.cwd, timeout=scaled(60))
     assert r.returncode == 2, (r.stdout, r.stderr)
     assert (bool(r.stdout), bool(r.stderr)) == (stdout, stderr)
 
@@ -231,7 +241,7 @@ def test_r9_a_full_stdout_still_exits_2(box):
                              stderr=subprocess.DEVNULL, cwd=box.cwd,
                              env=box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG))
         try:
-            assert p.wait(timeout=30) == 2
+            assert p.wait(timeout=scaled(30)) == 2
         finally:
             p.kill()
             p.wait()
@@ -254,7 +264,7 @@ def test_r7_a_deadline_before_the_payload_is_read_is_denied(box):
     p = subprocess.Popen(box.argv("shim", "PreToolUse"), stdin=subprocess.PIPE, text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=box.cwd, env=box.env())
     try:
-        code = p.wait(timeout=30)           # stdin stays open and empty until the hook has left
+        code = p.wait(timeout=scaled(30))           # stdin stays open and empty until the hook has left
         r = subprocess.CompletedProcess(p.args, code, p.stdout.read(), p.stderr.read())
     finally:
         p.kill()
@@ -480,6 +490,7 @@ def test_r20_the_signals_held_off_are_put_back(monkeypatch):
 # ---- R13: the deadline is held by a process that does not run the guard
 
 HOST = 5                    # the shipped declaration, held equal by test_hk1_a4
+HOSTED = int(scaled(HOST))
 
 
 def hosted(box, slow=None, command="true", wall=HOST, argv=None, **kw):
@@ -537,28 +548,31 @@ OPEN = "$" + "{" + "a" + ":" + "?"
 
 
 def test_r13_a_pattern_that_is_slow_on_a_long_line_never_passes_the_call(box):
-    """The shipped declaration, the real guard, a line inside its own size bound."""
-    r = hosted(box, command=long_line(OPEN, "rm -r" + "f "))
+    """The shipped declaration under the tests' factor, the real guard, a line inside its own
+    size bound."""
+    box.declare(HOSTED)
+    r = hosted(box, wall=HOSTED, command=long_line(OPEN, "rm -r" + "f "))
     assert r.returncode is not None, "the host cut the hook with no answer"
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 def test_r13_a_guard_no_signal_interrupts_is_denied_at_the_deadline(box):
-    box.declare(3)
-    r = hosted(box, "busy", wall=3)
-    denied(r, "Bash", "2.5")
+    box.declare(WALL)
+    r = hosted(box, "busy", wall=WALL)
+    denied(r, "Bash", FIGURE)
     assert exits(box) == [("PreToolUse", 124)] and box.rows()[0]["sid"] == SID
     assert pids(box) and left_running(box) == []
 
 
 def test_r13_the_guards_own_children_end_with_it(box):
-    box.declare(3)
-    denied(hosted(box, "kids", wall=3), "Bash", "2.5")
+    box.declare(WALL)
+    denied(hosted(box, "kids", wall=WALL), "Bash", FIGURE)
     assert len(pids(box)) == 3 and left_running(box) == []
 
 
 def test_r13_a_guard_that_dies_half_way_through_its_answer_is_denied(box):
-    r = hosted(box, "half")
+    box.declare(HOSTED)
+    r = hosted(box, "half", wall=HOSTED)
     assert r.returncode == 2, (r.returncode, r.stdout[:300], r.stderr[:300])
     hso = json.loads(r.stdout)["hookSpecificOutput"]
     assert hso["permissionDecision"] == "deny" and r.stderr == hso["permissionDecisionReason"] + "\n"
@@ -583,7 +597,7 @@ def test_r13_term_ends_the_hook_and_the_guard(box, via, code):
             time.sleep(0.01)
         p.send_signal(signal.SIGTERM)
         try:
-            out, err = p.communicate(timeout=3)
+            out, err = p.communicate(timeout=scaled(3))
         except subprocess.TimeoutExpired:
             pytest.fail("the hook outlived its TERM")
         assert (p.returncode, out, err) == (code, "", "")
@@ -596,11 +610,11 @@ def test_r13_term_ends_the_hook_and_the_guard(box, via, code):
 
 
 def test_r13_a_blocked_timer_signal_does_not_hold_the_deadline(box):
-    box.declare(3)
+    box.declare(WALL)
     block = ("import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM]); "
              "os.execv(sys.argv[1], sys.argv[1:])")
-    denied(hosted(box, "guard", wall=3, argv=[sys.executable, "-c", block,
-                                              *box.argv("shim", "PreToolUse")]), "Bash", "2.5")
+    denied(hosted(box, "guard", wall=WALL, argv=[sys.executable, "-c", block,
+                                                 *box.argv("shim", "PreToolUse")]), "Bash", FIGURE)
 
 
 def test_r13_a_group_the_system_will_not_set_costs_no_call(monkeypatch):
@@ -627,12 +641,13 @@ def test_r13_the_two_components_hold_it_by_the_same_bytes():
 # ---- R14: one answer, one writer
 
 def test_r14_what_the_guard_had_said_never_goes_with_the_denial(box):
-    box.declare(3)
-    denied(hosted(box, "said", wall=3), "Bash", "2.5")
+    box.declare(WALL)
+    denied(hosted(box, "said", wall=WALL), "Bash", FIGURE)
 
 
 def test_r14_an_answer_longer_than_a_pipe_holds_is_whole(box):
-    r = hosted(box, "big")
+    box.declare(HOSTED)
+    r = hosted(box, "big", wall=HOSTED)
     assert (r.returncode, r.stderr) == (0, "")
     assert json.loads(r.stdout) == {"systemMessage": "z" * 200000}
     assert exits(box) == [("PreToolUse", 0)]
@@ -650,7 +665,7 @@ def test_r14_a_full_stdout_leaves_the_reason_on_stderr(box):
     os.set_blocking(wr, True)
     try:
         r = subprocess.run(box.argv("shim", "PreToolUse"), stdin=subprocess.DEVNULL, stdout=wr,
-                           stderr=subprocess.PIPE, text=True, cwd=box.cwd, timeout=30,
+                           stderr=subprocess.PIPE, text=True, cwd=box.cwd, timeout=scaled(30),
                            env=box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG))
     finally:
         os.close(rd)

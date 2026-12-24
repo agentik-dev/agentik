@@ -49,6 +49,8 @@ class Screen(unittest.TestCase):
         self.repo = os.path.join(self.d, "repo")
         os.makedirs(self.repo)
         self.git("init", "-q", "-b", "main")
+        self.git("config", "maintenance.auto", "false")
+        self.git("config", "gc.auto", "0")
         self.git("config", "user.email", "made-up@localhost")
         self.git("config", "user.name", "A")
         for rel, text in self.base_files.items():

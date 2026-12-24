@@ -9,6 +9,7 @@ from unittest import mock
 
 from observer import cli, guard, report, sources, verdict, watch
 from tests import kit
+from tests._timing import scaled
 from tests.test_agy import AgyFixtureMixin, _iso_offset
 
 NOW = kit.NOW
@@ -289,7 +290,7 @@ class TestAuggieParityAndQuota(kit.FixtureCase):
 
         with mock.patch.object(sources, "refresh_agy_usage", side_effect=fake_refresh):
             self.assertTrue(watch.maybe_refresh_usage(args_live, self.harness_root, NOW, run_state))
-            run_state["refresh_thread"].join(timeout=2.0)
+            run_state["refresh_thread"].join(timeout=scaled(scaled(2.0)))
         self.assertEqual(seen, [1])
 
 

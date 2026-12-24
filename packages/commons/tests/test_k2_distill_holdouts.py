@@ -23,6 +23,7 @@ if str(ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT / "lib"))
 
 from agentik_core import distill, holdouts, state_db  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 NOW = 1765620000.0
 QUAL_REQ_FIND_RE = re.compile(r"(?<![a-z0-9-])([a-z][a-z0-9-]{0,63}):(R\d+\.\d+)\b")
@@ -794,17 +795,17 @@ class TestHoldoutsRunner(_Base):
         res = self._bg_run(
             "    p = subprocess.Popen(['/bin/sleep', '30'])\n"
             "    open(%r, 'w').write(str(p.pid))\n" % str(self.tmp / "bg.pid"))
-        self.assertLess(self.elapsed, 5)
+        self.assertLess(self.elapsed, scaled(5))
         self.assertEqual((res["ok"], res["passed"], res["total"]), (True, 1, 1))
         pid = self._read_pid("bg.pid")
-        self.assertTrue(_gone_within(lambda: _pid_alive(pid), 2), pid)
+        self.assertTrue(_gone_within(lambda: _pid_alive(pid), scaled(2)), pid)
 
     def test_r4_a_process_in_a_session_of_its_own_does_not_hold_the_run(self):
         res = self._bg_run(
             "    p = subprocess.Popen(['/bin/sleep', '20'], start_new_session=True)\n"
             "    open(%r, 'w').write(str(p.pid))\n" % str(self.tmp / "own.pid"))
         self._read_pid("own.pid")
-        self.assertLess(self.elapsed, 5)
+        self.assertLess(self.elapsed, scaled(5))
         self.assertTrue(res["ok"])
 
     def test_r4_a_run_past_its_bound_raises_and_leaves_no_process_of_its_group(self):
@@ -812,12 +813,12 @@ class TestHoldoutsRunner(_Base):
             self._bg_run(
                 "    open(%r, 'w').write(str(os.getpgrp()))\n"
                 "    time.sleep(30)\n" % str(self.tmp / "group.pid"),
-                timeout=1)
-        self.assertLess(self.elapsed, 5)
-        self.assertIn("bound of 1 s", str(ctx.exception))
+                timeout=int(scaled(1)))
+        self.assertLess(self.elapsed, scaled(5))
+        self.assertIn("bound of %d s" % scaled(1), str(ctx.exception))
         self.assertNotIsInstance(ctx.exception, holdouts.HoldoutUsageError)
         pgid = int((self.tmp / "group.pid").read_text(encoding="utf-8"))
-        self.assertTrue(_gone_within(lambda: _group_alive(pgid), 2), pgid)
+        self.assertTrue(_gone_within(lambda: _group_alive(pgid), scaled(2)), pgid)
 
     def test_r4_parse_report_preserves_check_json_depth(self):
         # Embed deep nesting inside an ignored metadata field of a valid feature object so

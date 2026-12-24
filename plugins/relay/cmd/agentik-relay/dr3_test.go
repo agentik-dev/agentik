@@ -171,6 +171,7 @@ func TestDR3_2_InsideACheckoutAsBefore(t *testing.T) {
 			base, _ := filepath.EvalSymlinks(t.TempDir())
 			root := filepath.Join(base, "site")
 			ar32bGit(t, base, "init", "-q", "-b", "main", root)
+			quietGit(t, root)
 			ar32bGit(t, root, "commit", "-q", "--allow-empty", "-m", "init")
 			switch tc.name {
 			case "dirty":
@@ -263,6 +264,7 @@ func TestDR3_4_ACheckoutGitRefusesAsAtThePin(t *testing.T) {
 	checkout := func(t *testing.T, base string) string {
 		root := filepath.Join(base, "site")
 		ar32bGit(t, base, "init", "-q", "-b", "main", root)
+		quietGit(t, root)
 		ar32bGit(t, root, "commit", "-q", "--allow-empty", "-m", "init")
 		return root
 	}

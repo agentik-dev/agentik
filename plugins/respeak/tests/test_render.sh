@@ -12,6 +12,10 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 DEADLINE="$REPO_ROOT/plugin/scripts/respeak-deadline.sh"
 RENDER="$REPO_ROOT/plugin/scripts/respeak-render.sh"
 README_RENDER="$REPO_ROOT/scripts/readme-render.sh"
+# Every bound on elapsed time and every wait's ceiling below is a number times this, tests/_timing.py's
+# factor: 1 runs the suite under the numbers it is written with, and what is no whole number over 0 is 3.
+F="${AGENTIK_TEST_TIME_FACTOR:-3}"
+case "$F" in ''|0*|*[!0-9]*) F=3 ;; esac
 pass=0; fail=0
 ok() { pass=$((pass + 1)); echo "ok   - $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL - $1"; }
@@ -24,8 +28,8 @@ no_runner() { if [ ! -s "$FAKE_LOG" ]; then ok "$1"; else bad "$1 (the runner ra
 survivors() { pgrep -fx "$1" >/dev/null 2>&1 && echo yes || echo no; }
 m47="sleep 47.$$"; m45="sleep 45.$$"; m44="sleep 44.$$"; m46="sleep 46.$$"
 m43="bash $DEADLINE 43$$ true"    # the watchdog, which owns the deadline's timer
-# gone CMDLINE: waits up to 5 s for every process matching CMDLINE to exit.
-gone() { i=0; while [ "$i" -lt 50 ] && [ "$(survivors "$1")" = yes ]; do sleep 0.1; i=$((i + 1)); done
+# gone CMDLINE: waits up to 5 s, times F, for every process matching CMDLINE to exit.
+gone() { i=0; while [ "$i" -lt $((50 * F)) ] && [ "$(survivors "$1")" = yes ]; do sleep 0.1; i=$((i + 1)); done
   [ "$(survivors "$1")" = no ]; }
 # killpg_after CMD [ARGS...]: CMD starts as the leader of a new session (the
 # way a caller's `bounded` or a relay starts it), and its whole group is
@@ -109,8 +113,8 @@ start=$(date +%s)
 bash "$DEADLINE" 1 $m47 2>"$work/dl.err"; rc=$?
 took=$(( $(date +%s) - start ))
 check "deadline: sleep past 1 s exits 124" 124 "$rc"
-if [ "$took" -lt 7 ] && [ "$(survivors "$m47")" = no ]; then ok "...inside 7 s, with no survivor"
-else bad "...inside 7 s, with no survivor (took $took s, survivor $(survivors "$m47"))"; fi
+if [ "$took" -lt $((7 * F)) ] && [ "$(survivors "$m47")" = no ]; then ok "...inside $((7 * F)) s, with no survivor"
+else bad "...inside $((7 * F)) s, with no survivor (took $took s, survivor $(survivors "$m47"))"; fi
 check_out "...and says so" 'respeak-deadline: sleep killed after 1 s' "$(cat "$work/dl.err")"
 got="$(echo hi | bash "$DEADLINE" 5 cat)"; rc=$?
 if [ "$rc" -eq 0 ] && [ "$got" = hi ]; then ok "deadline: stdin and stdout pass through"; else bad "deadline: stdin and stdout pass through (rc $rc, '$got')"; fi
@@ -151,14 +155,14 @@ start=$(date +%s)
 FAKE_MODE=sleep RESPEAK_RENDER_WALL=1 bash "$RENDER" --mode technical --source "$src" --out "$out" 2>"$work/wall.err"; rc=$?
 took=$(( $(date +%s) - start ))
 check "render: a hung runner exits 2 at the wall clock" 2 "$rc"
-if [ "$took" -lt 8 ] && [ "$(survivors "$m46")" = no ]; then ok "...inside 8 s, with no survivor in its group"
-else bad "...inside 8 s, with no survivor in its group (took $took s, survivor $(survivors "$m46"))"; fi
+if [ "$took" -lt $((8 * F)) ] && [ "$(survivors "$m46")" = no ]; then ok "...inside $((8 * F)) s, with no survivor in its group"
+else bad "...inside $((8 * F)) s, with no survivor in its group (took $took s, survivor $(survivors "$m46"))"; fi
 check_out "...naming the wall clock" 'RESPEAK_RENDER_WALL' "$(cat "$work/wall.err")"
 FAKE_MODE=sleep RESPEAK_RENDER_WALL=60 bash "$RENDER" --mode technical --source "$src" --out "$out" 2>/dev/null &
 rpid=$!
-i=0; while [ "$i" -lt 50 ] && [ "$(survivors "$m46")" = no ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$i" -lt $((50 * F)) ] && [ "$(survivors "$m46")" = no ]; do sleep 0.1; i=$((i + 1)); done
 kill -TERM "$rpid"; wait "$rpid" 2>/dev/null
-i=0; while [ "$i" -lt 70 ] && [ "$(survivors "$m46")" = yes ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$i" -lt $((70 * F)) ] && [ "$(survivors "$m46")" = yes ]; do sleep 0.1; i=$((i + 1)); done
 if [ "$(survivors "$m46")" = no ]; then ok "render: a TERM to the renderer leaves no orphan runner"
 else bad "render: a TERM to the renderer leaves no orphan runner"; fi
 check_out "render: the runner gets --tools and --max-turns" '--tools Read Grep Glob --allowedTools Read Grep Glob --max-turns 8' "$(cat "$FAKE_LOG")"

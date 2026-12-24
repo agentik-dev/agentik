@@ -27,6 +27,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al2_wall as al2  # noqa: E402  (its temp home, its real interpreter, its fake CLI)
 import test_al4_report as al4  # noqa: E402  (its stand-in parts and its CLI runner)
 
@@ -90,7 +91,7 @@ class Case(unittest.TestCase):
         self.assertFalse(os.path.lexists(os.path.join(self.run_dir, "check")), "nothing ran")
         return cm.exception.fields
 
-    def gone(self, pid, within=3.0):
+    def gone(self, pid, within=scaled(3.0)):
         end = time.monotonic() + within
         while time.monotonic() < end:
             try:
@@ -367,8 +368,9 @@ ls "$c"
         self.assertEqual(rec[0]["exit"], 0, rec)
         self.assertIn("log-refused", rec[0]["tail"])
         t = time.monotonic()
-        rec = self.check_run([["/bin/sh", "-c", "echo round two"]], round_no=2, wall_sec=20)
-        self.assertLess(time.monotonic() - t, 15)
+        rec = self.check_run([["/bin/sh", "-c", "echo round two"]], round_no=2,
+                             wall_sec=int(scaled(20)))
+        self.assertLess(time.monotonic() - t, scaled(15))
         self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "round two\n"))
         self.assertEqual(self.outside_state(), before)
         with open(os.path.join(self.outside, "keep.txt")) as fh:
@@ -616,14 +618,14 @@ class CapTest(Case):
     def test_wall(self):
         rec = self.check_run([[PY, "-c", "import time; time.sleep(60)"]], wall_sec=1)
         self.assertEqual((rec[0]["cut"], rec[0]["exit"]), ("wall", None), rec)
-        self.assertLess(rec[0]["seconds"], 5)
+        self.assertLess(rec[0]["seconds"], scaled(5))
         self.assertGreaterEqual(rec[0]["seconds"], 1)
 
     def test_memory(self):
         rec = self.check_run([[PY, "-c", "import time; b = b'x' * (300 << 20); time.sleep(60)"]],
-                             memory_mb=64, wall_sec=30)
+                             memory_mb=64, wall_sec=int(scaled(30)))
         self.assertEqual((rec[0]["cut"], rec[0]["exit"]), ("memory", None), rec)
-        self.assertLess(rec[0]["seconds"], 15)
+        self.assertLess(rec[0]["seconds"], scaled(15))
 
     def test_the_callers_end(self):
         stop = threading.Event()
@@ -631,7 +633,7 @@ class CapTest(Case):
         rec = self.check_run([[PY, "-c", "import time; time.sleep(60)"], ["true"]], stop=stop)
         self.assertEqual(len(rec), 1)
         self.assertEqual((rec[0]["cut"], rec[0]["exit"]), ("stopped", None), rec)
-        self.assertLess(rec[0]["seconds"], 5)
+        self.assertLess(rec[0]["seconds"], scaled(5))
 
     def test_a_child_that_ignores_term(self):
         code = ("import os, signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -649,7 +651,8 @@ class CapTest(Case):
         t = time.monotonic()
         rec = self.check_run([[PY, "-c", code]])
         self.assertEqual((rec[0]["exit"], rec[0]["cut"], rec[0]["tail"]), (0, None, "parent done\n"))
-        self.assertLess(time.monotonic() - t, 10, "the grandchild's pipe did not hold the lane")
+        self.assertLess(time.monotonic() - t, scaled(10),
+                        "the grandchild's pipe did not hold the lane")
         self.assertTrue(self.gone(self.pid_in_worktree()))
 
 

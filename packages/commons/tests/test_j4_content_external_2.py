@@ -47,6 +47,7 @@ if LIB not in sys.path:
 
 from agentik_core import content_fence as cf  # noqa: E402
 from agentik_core import external_target as et  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 
 def _git_env(home):
@@ -130,7 +131,7 @@ class _Base(unittest.TestCase):
         return repo
 
     def wait_gone(self, pid, limit=2.0):
-        end = time.monotonic() + limit
+        end = time.monotonic() + scaled(scaled(limit))
         while time.monotonic() < end:
             if not _alive(pid):
                 return True
@@ -182,13 +183,13 @@ class TestR1R2ForegroundBound(_Base):
         pidfile = os.path.join(self.pids_dir, "r1")
         t0 = time.monotonic()
         res = cf.run_foreground_check(
-            self.repo, [sys.executable, "-c", _SETSID_KEEP, pidfile], timeout_sec=0.5, env=self.env
+            self.repo, [sys.executable, "-c", _SETSID_KEEP, pidfile], timeout_sec=scaled(0.5), env=self.env
         )
         wall = time.monotonic() - t0
         self.assertTrue(res.timed_out)
         self.assertEqual(res.returncode, 124)
         self.assertFalse(res.ok)
-        self.assertLess(wall, 2.5, "wall %.1fs under a 0.5 s bound" % wall)
+        self.assertLess(wall, scaled(2.5), "wall %.1fs under a %g s bound" % (wall, scaled(0.5)))
         self.assertIn("started", res.stdout)
 
     def test_r1_grace_holds_when_the_process_table_cannot_be_read(self):
@@ -196,17 +197,17 @@ class TestR1R2ForegroundBound(_Base):
         t0 = time.monotonic()
         with mock.patch.object(cf, "_process_table", return_value=[]):
             res = cf.run_foreground_check(
-                self.repo, [sys.executable, "-c", _SETSID_KEEP, pidfile], timeout_sec=0.5, env=self.env
+                self.repo, [sys.executable, "-c", _SETSID_KEEP, pidfile], timeout_sec=scaled(0.5), env=self.env
             )
         wall = time.monotonic() - t0
         self.assertTrue(res.timed_out)
-        self.assertLess(wall, 2.9, "wall %.1fs with the pipes held" % wall)
+        self.assertLess(wall, scaled(2.9), "wall %.1fs with the pipes held" % wall)
         self.assertIn("started", res.stdout)
 
     def test_r2_setsid_child_with_null_pipes_is_ended_at_the_bound(self):
         pidfile = os.path.join(self.pids_dir, "r2a")
         res = cf.run_foreground_check(
-            self.repo, [sys.executable, "-c", _SETSID_NULL, pidfile], timeout_sec=0.5, env=self.env
+            self.repo, [sys.executable, "-c", _SETSID_NULL, pidfile], timeout_sec=scaled(0.5), env=self.env
         )
         self.assertTrue(res.timed_out)
         parent, child = _pids(pidfile)

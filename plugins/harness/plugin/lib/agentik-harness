@@ -1,4 +1,4 @@
-import os, sys, time; began = time.monotonic()      # a PreToolUse hook's deadline counts from here
+import os, sys, time; began = time.monotonic(); sys.dont_write_bytecode |= sys.argv[1:2] == ["hook"] and "PreToolUse" in sys.argv[2:]  # a PreToolUse hook's deadline counts from here, and it writes no bytecode, which can outlast it
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from agentik_harness import pretool; pretool.main(began)      # such a hook goes no further
 from agentik_harness.cli import main

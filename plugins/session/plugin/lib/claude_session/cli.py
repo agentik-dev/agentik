@@ -2018,9 +2018,10 @@ def _respawn_mark(sid: str, path: str, sha: str) -> str:
             words = room.waits_line(out) + (f", {chain_mod.when_words(until)}" if until else "")
         at = chain_mod.floor_time(resolver.state_dir(os.environ), sid, os.environ, time.time())
         if at:                                                          # fl1 G3
-            words = (f"{words}; and not before about {at} (respawn.floor)" if out else
+            words = (f"{words}; and not before about {at} (respawn.floor): do not exit before then"
+                     if out else             # row s2-run-restart-sends-prompt R6: an exit waits
                      "respawn marked; the launcher restarts this sitting at about "
-                     f"{at}, when it is old enough (respawn.floor)") + ": do not exit before then"
+                     f"{at}, when it is old enough (respawn.floor), and then too if it exits sooner")
         return ((words if out or at else
                  "respawn marked; the launcher restarts this sitting after this turn ends")
                 + (f"; {gate.gate_words(n)}" if n else ""))     # nw2 R6
@@ -2364,7 +2365,13 @@ def starter_lines(env) -> list:
 # Packet ux3-starter-edges R2: what `run` says where it sends no `run.prompt`.
 RUN_NO_PROMPT = (f"{RUN}: no agentik setup here (history/sittings/ in a git repo, or in its "
                  "records folder), so run.prompt, which reads the newest charter there, is "
-                 "not sent; claude starts with no first prompt")      # its fix round N4
+                 "not sent; claude starts with no first prompt; each restart looks again and "
+                 "sends it once the folder is there")                 # its fix round N4
+
+
+# Row s2-run-restart-sends-prompt R4: what `--rejoin` says of a saved start it cannot read so.
+REJOIN_NO_PROMPT = (f"{RUN}: --rejoin: the saved start sends no first prompt at a restart and "
+                    "does not show that run.prompt was left out, so none is sent")
 
 
 def run_starter(cwd, env) -> bool:
@@ -2400,6 +2407,31 @@ def agentik_setup(cwd) -> bool:
         return os.path.isdir(records.folder(a, _charter_dir(section) if section else
                                             charter.DEFAULT_DIR))
     return s == "own" and os.path.isdir(os.path.join(top.strip(), "history", "sittings"))
+
+
+def _charter_folder_now(cwd) -> bool:
+    """Row s2-run-restart-sends-prompt R1: agentik_setup as a restart reads it, hours after the
+    launcher's first look: the records answer that look kept is asked for again."""
+    records.reset()
+    return agentik_setup(cwd)
+
+
+def _left_out(cwd, env, start) -> tuple:
+    """R4: (the run.prompt that the saved `start` left out, or None; True where its restarts
+    send no first prompt and its record does not show why). A start.json of an older version
+    has no word on it, but every version that saves one gives a `run` with no first prompt its
+    run.prompt, so a saved `run` without one had it left out. run.prompt is then read now."""
+    from . import chain
+    if chain.UNSENT in start:
+        return start[chain.UNSENT], False
+    again = start["args_again"]
+    if chain.prompt_gap(again) is None:
+        return None, False
+    if start["argv"][:3] == ["agentik", "session", "run"]:
+        out, added, _ = run_defaults(cwd, env, again)
+        if added:
+            return out[-1], False
+    return None, True
 
 
 def run_defaults(cwd, env, claude_args) -> tuple:
@@ -2452,12 +2484,15 @@ def _rejoin(args) -> int:
         os.environ.pop("CLAUDE_SESSION_PROFILE", None)
     else:
         os.environ["CLAUDE_SESSION_PROFILE"] = start["profile"]
+    unsent, unknown = _left_out(cwd, env, start)        # row s2-run-restart-sends-prompt R4
     return chain.Chain(got.name, start["args"], state, fx,
                        lambda: chain.run_guards(cwd, env, start["flags"]),
                        argv=start["argv"], names={k: str(v) for k, v in start["names"].items()},
                        again=(start["args_again"], start["argv_again"]),
                        flags=start["flags"], rejoin=got,
-                       resolved=start.get("profile_resolved") is True).run()
+                       resolved=start.get("profile_resolved") is True,
+                       warnings=[REJOIN_NO_PROMPT] if unknown else (),
+                       unsent=unsent, look=lambda: _charter_folder_now(cwd)).run()
 
 
 def _codex_session(cwd, env) -> dict:
@@ -2600,8 +2635,9 @@ def cmd_run(args, extra_env=None) -> int:
     if defaulted and starter:           # R2: in place of akt-run R2's refusal, `-n` alike
         print("\n".join(starter_lines(env)), file=sys.stderr)
         return 2
-    unsent = defaulted and not agentik_setup(cwd)   # packet ux3-starter-edges R2: a named
-    if unsent:                                      # profile, no charter here to read
+    unsent = None
+    if defaulted and not agentik_setup(cwd):        # packet ux3-starter-edges R2: a named
+        unsent = given[-1]                          # profile, no charter here to read
         given, defaulted = given[:-1], False
     if not dry and not chain.on_tty():
         _die(f"{RUN}: stdin or stdout is not a terminal; run akt at a terminal", 2)
@@ -2617,7 +2653,7 @@ def cmd_run(args, extra_env=None) -> int:
     except resolver.ResolveError as e:
         _die(f"{RUN}: {e}", 2)
     warnings = [STARTER_WARNING] if starter else []    # R2: said once, at the chain's start
-    if unsent:                          # its fix round F2: a refusal above stays one line
+    if unsent is not None:              # its fix round F2: a refusal above stays one line
         warnings.append(RUN_NO_PROMPT)
     if swallow is not None:             # mt1 R7: refused (S31 warned): each restart would idle
         why = (f", since {swallow} takes every argument after it as its value; write "
@@ -2648,7 +2684,8 @@ def cmd_run(args, extra_env=None) -> int:
     return chain.Chain(name, claude_args, resolver.state_dir(env),
                        chain.Effects(), lambda: chain.run_guards(cwd, env, flags),
                        argv=["agentik", "session", *args.raw_argv], warnings=warnings,
-                       flags=flags, added=extra_env,
+                       flags=flags, added=extra_env, unsent=unsent,
+                       look=lambda: _charter_folder_now(cwd),
                        resolved=starter and not named.get("CLAUDE_SESSION_PROFILE")).run()
 
 

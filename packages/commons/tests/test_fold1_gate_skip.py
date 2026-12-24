@@ -5,6 +5,8 @@ import sys
 import unittest
 from pathlib import Path
 
+from tests._timing import scaled
+
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "bounded"
 SKIP = "bounded: load rule skipped: gate job"
 
@@ -16,7 +18,7 @@ def run(job, *opts):
         env.pop(name, None)
     env.update({} if job is None else {"CLAUDE_SESSION_GATE_JOB": job})
     done = subprocess.run([sys.executable, str(SCRIPT), *opts, "--", "true"], env=env,
-                          capture_output=True, text=True, timeout=10)
+                          capture_output=True, text=True, timeout=scaled(10))
     return done.returncode, done.stderr.splitlines()
 
 

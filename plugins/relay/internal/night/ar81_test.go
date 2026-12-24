@@ -172,19 +172,23 @@ func TestAR81_2_ReportHolds(t *testing.T) {
 // r1 held then admitted at +60 s; r2, the new head, asks at +120 s and
 // holds; r3, queued behind r1 at T, now reads `behind r2`, still queued
 // with no ask, its since T.
-func TestAR81_4_QueuedBehindNewHead(t *testing.T) { ar81QueuedBehindNewHead(t, 0) }
+func TestAR81_4_QueuedBehindNewHead(t *testing.T) { ar81QueuedBehindNewHead(t, false) }
 
 // ar81QueuedBehindNewHead is TestAR81_4_QueuedBehindNewHead's night, the
-// band answering each ask lag after its record (AR93), r1's and r2's
-// children silent until r3 has asked.
-func ar81QueuedBehindNewHead(t *testing.T, lag time.Duration) {
+// band, when late, holding each answer until the test has seen the ask's
+// record (AR93), r1's and r2's children silent until r3 has asked.
+func ar81QueuedBehindNewHead(t *testing.T, late bool) {
 	ad := effects.FakeAnswer{BandVerdict: effects.BandVerdict{Verdict: "admitted"}}
 	ns := func(text string) effects.FakeAnswer {
 		return effects.FakeAnswer{BandVerdict: effects.BandVerdict{Verdict: "not-started", Text: text}}
 	}
 	band := &effects.FakeBand{Answers: map[string][]effects.FakeAnswer{"r1": {ns("r1 no room"), ad}, "r2": {ns("r2 no room"), ad}}}
 	w, q, o, sp, clock := ar80World(t, band, "r1", "r2", "r3")
-	w.fx.Band = &ar93LateBand{FakeBand: band, lag: lag}
+	lb := &ar93LateBand{FakeBand: band}
+	if late {
+		lb.letGo = make(chan struct{})
+	}
+	w.fx.Band = lb
 	// A failed sitting stops the night: r1's and r2's children hold until
 	// r3 has asked (AR93 fix round 1, F1).
 	r3Asked := func() bool { return strings.Contains(ar80Asks(band), "r3 ") }
@@ -192,20 +196,35 @@ func ar81QueuedBehindNewHead(t *testing.T, lag time.Duration) {
 	o.Parallel = 3
 	res := ar71Run(w, q, o, sp)
 	T := ar65T.Format(time.RFC3339)
-	admitted := func(row string) { // its leave read the clock: the step may follow (AR93 ruling 3)
-		ar65Until(t, row+"'s admitted line", func() bool {
-			for _, l := range rowLines(w.ledger.Written(), "band", row) {
-				if l["state"] == "admitted" {
-					return true
-				}
-			}
-			return false
-		})
+	asked := func(n int) { // the n-th ask is recorded: its answer may go
+		ar65Until(t, fmt.Sprintf("ask %d", n), func() bool { return len(band.Asks()) == n })
+		lb.answer(t)
 	}
+	line := func(row string) bool {
+		for _, l := range rowLines(w.ledger.Written(), "band", row) {
+			if l["state"] == "admitted" {
+				return true
+			}
+		}
+		return false
+	}
+	// The n-th ask admits row: its leave read the clock once its line is
+	// written, so the step may follow (AR93 ruling 3). A late answer goes
+	// only here, once the ask is seen recorded and the line not yet there.
+	admitted := func(n int, row string) {
+		ar65Until(t, fmt.Sprintf("ask %d", n), func() bool { return len(band.Asks()) == n })
+		if late && line(row) {
+			t.Fatalf("%s's admitted line came before its answer", row)
+		}
+		lb.answer(t)
+		ar65Until(t, row+"'s admitted line", func() bool { return line(row) })
+	}
+	asked(1) // r2 and r3 queue once r1's answer is in
 	ar65Until(t, "r3's queued line", func() bool { return len(rowLines(w.ledger.Written(), "band", "r3")) == 1 })
 	ar80Ask(t, band, 1, clock, 60*time.Second)
-	admitted("r1")
+	admitted(2, "r1")
 	ar80Ask(t, band, 2, clock, 120*time.Second)
+	asked(3)
 	_, by := ar81Rows(t, o, "r2's ask", func(_ night.Status, by map[string]night.RowStatus) bool {
 		return by["r2"].Band != nil && by["r2"].Band.Asks == 1
 	})
@@ -216,8 +235,9 @@ func ar81QueuedBehindNewHead(t *testing.T, lag time.Duration) {
 		t.Fatalf("r3 at +120 s: %s, %q, %s", r.State, r.Reason, ar81Band(r.Band))
 	}
 	ar80Ask(t, band, 3, clock, 180*time.Second)
-	admitted("r2")
+	admitted(4, "r2")
 	ar80Ask(t, band, 4, clock, 240*time.Second)
+	asked(5)
 	ar65End(t, res)
 	if got := ar80Asks(band); got != "r1 +0s, r1 +60s, r2 +120s, r2 +180s, r3 +240s" {
 		t.Fatalf("asks %s", got)

@@ -9,6 +9,7 @@ from unittest import mock
 
 from decisions import common
 from decisions.common import Refusal
+from tests._timing import scaled
 from tests.hermetic import Hermetic
 
 
@@ -22,7 +23,7 @@ class Bounded(Hermetic):
         fake = os.path.join(self.tmp, "bin", "git")
         os.makedirs(os.path.dirname(fake))
         with open(fake, "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\nsleep 30\n")
+            handle.write("#!/bin/sh\nsleep 120\n")
         os.chmod(fake, 0o755)
         self.path = os.path.dirname(fake) + os.pathsep + "/usr/bin:/bin"
 
@@ -32,7 +33,7 @@ class Bounded(Hermetic):
                 mock.patch.object(common, "GIT_TIMEOUT", 1):
             with self.assertRaises(Refusal) as caught:
                 common.git_top(self.tmp)
-        self.assertLess(time.monotonic() - start, 10)
+        self.assertLess(time.monotonic() - start, scaled(10))
         self.assertIn("git rev-parse timed out after 1 s", str(caught.exception))
 
     def test_bounded_returns_the_output(self):

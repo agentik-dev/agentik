@@ -19,6 +19,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al20_writers_job as al20  # noqa: E402  (its writers' world and stand-ins)
 import test_al21b_check_step as al21b  # noqa: E402  (its jobs with a check)
 from apilane import check as C  # noqa: E402
@@ -90,11 +91,13 @@ class StartTest(Bin, unittest.TestCase):
         self.assertEqual((rec["exit"], rec["cut"]), (3, None))
 
     def test_a_slow_command_is_cut_near_two_seconds(self):
-        t0 = time.monotonic()
-        rec = self.start([SH, "-c", "sleep 30"])
-        self.assertEqual((rec["exit"], rec["cut"]), (None, "wall"))
         self.assertEqual(C.START_SEC, 2)
-        self.assertLess(time.monotonic() - t0, 6)
+        self.assertEqual(C.start.__kwdefaults__["wall_sec"], C.START_SEC)
+        t0 = time.monotonic()
+        with mock.patch.dict(C.start.__kwdefaults__, wall_sec=0.5):     # the default, cut short
+            rec = self.start([SH, "-c", "sleep 30"])
+        self.assertEqual((rec["exit"], rec["cut"]), (None, "wall"))
+        self.assertLess(time.monotonic() - t0, scaled(6))
 
     def test_the_temp_folder_is_gone_and_a_refusal_is_none(self):
         rec = self.start([SH, "-c", "echo made-up output; exit 0"])

@@ -99,6 +99,7 @@ class World(unittest.TestCase):
         put(os.path.join(self.repo, "src", "a.txt"), "one\n")
         put(os.path.join(self.repo, ".gitignore"), "*.log\nbuild/\n")
         self.git("init", "-q", "-b", "main")
+        self.quiet(self.repo)
         self.git("add", "README.md", "src/a.txt", ".gitignore")
         self.git("commit", "-q", "-m", "one")
         self.marks = os.path.join(self.root, "marks")
@@ -117,6 +118,12 @@ class World(unittest.TestCase):
             home=self.home, config=os.path.join(self.home, ".config/agentik/agents/config.yaml"),
             state=os.path.join(self.home, ".local/state/agentik-agents/api"),
             store=os.path.join(self.home, ".config/agentik/agents/secrets/k.sops.yaml"))
+
+    def quiet(self, repo):
+        """No git housekeeping in `repo`, by its own config: a commit starts it detached, and it
+        can remove an object folder under the next `git add`."""
+        for key, value in (("maintenance.auto", "false"), ("gc.auto", "0")):
+            self.git("config", key, value, cwd=repo)
 
     def git(self, *argv, cwd=None):
         p = subprocess.run([GIT, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
@@ -289,6 +296,18 @@ class ArgvTest(unittest.TestCase):
 
 
 # -- 2, 4: the key ------------------------------------------------------------------------------
+
+class SetupTest(World):
+    def test_a_commit_in_the_setups_repo_starts_no_maintenance(self):
+        trace = os.path.join(self.root, "trace")
+        put(os.path.join(self.repo, "src", "b.txt"), "two\n")
+        self.git("add", "src/b.txt")
+        with mock.patch.dict(os.environ, {"GIT_TRACE": trace}):
+            self.git("commit", "-q", "-m", "two")
+        said = read_bytes(trace).decode()
+        self.assertIn("commit -q -m two", said)
+        self.assertNotIn("maintenance", said)
+
 
 class KeyTest(World):
     def config(self, text):
@@ -1036,6 +1055,7 @@ class GateTableTest(World):
         put(os.path.join(self.deep, "README.md"))
         put(os.path.join(self.deep, ".claude", "edit-gates"), self.WORKTREE_LIST)
         self.git("init", "-q", "-b", "main", cwd=self.deep)
+        self.quiet(self.deep)
         self.git("add", "README.md", ".claude/edit-gates", cwd=self.deep)
         self.git("commit", "-q", "-m", "one", cwd=self.deep)
         put(os.path.join(self.home, "deep", "mid", ".claude", "edit-gates"), self.ONE_UP)

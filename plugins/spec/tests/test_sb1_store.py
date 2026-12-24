@@ -32,6 +32,7 @@ if LIB not in sys.path:
 
 from spec import record as rec  # noqa: E402
 from spec import speclog, store  # noqa: E402
+from tests.test_s2_intake import children_cpu  # noqa: E402
 
 R1 = ("- 1.1 `spoold` MUST serve `Diag.Dump` only on the Unix socket `admin.sock`.\n"
       "- 1.2 `spoold` MUST refuse a peer whose UID is not in `admin_uids` with `not_admin`.\n")
@@ -820,9 +821,9 @@ class TheSurface(Temp):
         self.write("spec/log.jsonl", "".join(speclog.line(e) + "\n" for e in events))
         self.write("SPEC.md", speclog.live_view("---\nformat: spec/1\n---\n",
                                                 speclog._fold(records, events)))
-        start = time.monotonic()
+        cpu = children_cpu()
         p = self.run_tool("render", "--check")
-        took = time.monotonic() - start
+        took = children_cpu() - cpu
         self.assertEqual(p.returncode, 0, p.stdout[:300])
         self.assertLess(took, 2.0)
 
@@ -840,11 +841,11 @@ class TheParserAndTheLog(unittest.TestCase):
                                ("spec: 3", "spec: 3" + "0" * 1000000, 2),
                                ("area: A\n", "area: A\narea: B\n", 6)):
             with self.subTest(new=new[:30]):
-                start = time.monotonic()
+                start = time.process_time()
                 with self.assertRaises(rec.Malformed) as caught:
                     rec.parse(self.TEXT.replace(old, new, 1))
                 self.assertEqual(caught.exception.line, line)
-                self.assertLess(time.monotonic() - start, 1.0)
+                self.assertLess(time.process_time() - start, 1.0)
 
     def test_a_line_ends_at_newline_alone(self):
         text = self.TEXT.replace("MUST hold.", "MUST hold  here\x85 too.")

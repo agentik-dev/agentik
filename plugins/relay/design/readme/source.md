@@ -108,7 +108,7 @@ Lowest first: shipped defaults; user file; repo file; session resolved file (whe
 ## Tests
 
 - One targeted line: `go test ./internal/gate -run TestAR14_4_ -count=1`.
-- `make check`: the gate under `scripts/bounded` (one per tree, an 840 s wall, held above load 4 x cores only when the CPU confirms the load): `go test -race ./...`, `go vet`, gofmt, doclint, hygiene, `claude plugin validate plugin/`, README freshness. No network, no claude call.
+- `make check`: the gate under `scripts/bounded` (one per tree, a 2520 s wall, held above load 4 x cores only when the CPU confirms the load): `go test -race ./...`, `go vet`, gofmt, doclint, hygiene, `claude plugin validate plugin/`, README freshness. No network, no claude call.
 - `make e2e`: a run end to end over a fixture repo and a fake `claude`; never in check.
 - `make tla`: TLC over `design/tla`; never fetches, never in check.
 

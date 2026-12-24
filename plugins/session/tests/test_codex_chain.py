@@ -19,6 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "plugin" / "lib"), str(ROOT / "plugin" / "lib" / "_vendor")]
 
+from _timing import scaled  # noqa: E402
 from claude_session import codex_chain, codex_record, ledger  # noqa: E402
 
 BARE = "/usr/bin:/bin"
@@ -214,6 +215,19 @@ class Fx(codex_chain.Effects):
             pytest.fail(f"Codex stub exited with {rc} before both records were ready")
         return proc
 
+    def send(self, proc, sig):
+        """A stubborn stub notes each signal it takes: the grace that follows counts from its
+        note, so a slow machine cannot bring the next signal first."""
+        super().send(proc, sig)
+        note = {signal.SIGINT: "INT", signal.SIGTERM: "TERM"}.get(sig)
+        if note is None or not self.env.get("STUB_PLAN", "").startswith("stubborn"):
+            return
+        log, deadline = Path(self.env["STUB_LOG"]), time.monotonic() + scaled(5)
+        while note not in log.read_text().splitlines():
+            if time.monotonic() >= deadline:
+                pytest.fail("the Codex stub noted no " + note)
+            time.sleep(0.01)
+
     def environ(self):
         return dict(self.env)
 
@@ -331,12 +345,13 @@ def test_k3_a_stop_file_holds_the_restart(box):
 
 
 def test_k3_r3_an_interrupt_then_term(box):
-    rc, said, log, c = _chain(box, "stubborn,quit", grace=0.5)
+    rc, said, log, c = _chain(box, "stubborn,quit", wait=scaled(4), grace=0.5)
     assert log.index("INT") < log.index("TERM") and len(_starts(log)) == 2, log
 
 
 def test_k3_r3_kill_last(box):
-    rc, said, log, c = _chain(box, "stubborn2,quit", grace=0.3, kill_grace=0.3)
+    rc, said, log, c = _chain(box, "stubborn2,quit", wait=scaled(4), grace=0.3,
+                             kill_grace=0.3)
     two = next(i for i, l in enumerate(log) if l.startswith("start 2 "))
     assert "INT" in log and "TERM" in log and "exit" not in log[:two]
     assert len(_starts(log)) == 2
@@ -1599,7 +1614,7 @@ while True:
     buf = bytearray()
 
     def expect(pattern):
-        deadline = time.monotonic() + 7
+        deadline = time.monotonic() + scaled(7)
         while time.monotonic() < deadline:
             match = re.search(pattern, buf)
             if match:
@@ -1845,7 +1860,7 @@ def test_footer_stdio_thread_and_notice_validation(box, monkeypatch):
                                 "params": p}) + "\n" for i, p in enumerate(params))
     result = subprocess.run([sys.executable, "-m", "claude_session", "codex-statusline"],
                             env=box["env"], capture_output=True, text=True, check=True,
-                            input=calls, timeout=10)
+                            input=calls, timeout=scaled(10))
     first, other, resumed = [json.loads(json.loads(line)["result"]["contents"][0]["text"])
                              for line in result.stdout.splitlines()]
     assert first["children"][0]["children"][0].startswith("respawn in ")

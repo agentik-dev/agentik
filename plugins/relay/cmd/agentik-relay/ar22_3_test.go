@@ -39,6 +39,7 @@ func resumeRepo(t *testing.T, home string) (root, tree string) {
 		}
 	}
 	g("init", "-q", "-b", "main", root)
+	quietGit(t, root)
 	g("-C", root, "commit", "-q", "--allow-empty", "-m", "init")
 	g("-C", root, "branch", "r1")
 	g("-C", root, "worktree", "add", "-q", tree, "r1")

@@ -29,6 +29,7 @@ import unittest
 sys.dont_write_bytecode = True
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "plugin" / "lib"))
+from _timing import scaled  # noqa: E402
 FAKE = str((REPO / "tests" / "fake-claude").resolve())
 STATUS_TOOL = REPO / "plugin" / "lib" / "claude-agents"
 
@@ -643,7 +644,7 @@ class RunTest(World):
         r, t0 = self.run_cut("sleep", timeout=1, grant=0.4)
         self.assertIsNotNone(t0, "the fake wrote its record within %d s"
                              % self.RECORD_WAIT_SEC)
-        self.assertLess(time.time() - t0, 20)
+        self.assertLess(time.time() - t0, scaled(20))
         self.assertEqual((r.state, r.reason, r.cost_usd, r.estimated),
                          ("timeout", "timeout:1", 0.4, True))
         rec = self.record()

@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
 import socket
 import subprocess
@@ -23,6 +24,7 @@ import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
+from _timing import scaled  # noqa: E402
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 LIB = os.path.join(REPO, "plugin", "lib")
 A = os.path.join(REPO, "plugin", "bin", "agentik-agents")
@@ -100,11 +102,16 @@ class Plug(unittest.TestCase):
         return env
 
     def run_a(self, *argv, **extra):
-        start = time.monotonic()
+        start, before = time.monotonic(), self.child_cpu()
         run = subprocess.run(SANDBOX + [A, *argv], cwd=self.t, env=self.env(**extra),
                              capture_output=True, timeout=60)
-        run.seconds = time.monotonic() - start
+        run.seconds, run.cpu = time.monotonic() - start, self.child_cpu() - before
         return run
+
+    @staticmethod
+    def child_cpu():
+        used = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return used.ru_utime + used.ru_stime
 
     def answer(self, run, code=0):
         self.assertEqual(run.returncode, code, run.stdout + run.stderr)
@@ -146,9 +153,13 @@ class Plug(unittest.TestCase):
     # 1
     def test_1_describe(self):
         before = self.snapshot()
+        cold = self.run_a("describe", "--json")      # this home's cache is empty: it compiles
+        self.answer(cold)
+        self.assertLess(cold.cpu, 1.0)
         run = self.run_a("describe", "--json")
         doc = self.answer(run)
-        self.assertLess(run.seconds, 1.0)
+        self.assertEqual(run.stdout, cold.stdout)
+        self.assertLess(run.seconds, scaled(1.0))
         self.assertTrue(DESCRIBE_KEYS <= set(doc), sorted(DESCRIBE_KEYS - set(doc)))
         self.assertEqual(list(doc)[:2], ["schema", "ok"])
         self.assertEqual((doc["schema"], doc["ok"], doc["tool"]), ("agentik.describe/1", True, "agents"))
@@ -324,8 +335,9 @@ class Plug(unittest.TestCase):
 
     # 8
     def test_8_doctor_json(self):
+        self.run_a("doctor", "--json")       # the first compiles; the second is timed
         run = self.run_a("doctor", "--json")
-        self.assertLess(run.seconds, 3.0)
+        self.assertLess(run.seconds, scaled(3.0))
         doc = self.answer(run)
         self.assertEqual((doc["schema"], doc["ok"], doc["tool"], doc["failed"]),
                          ("agentik.doctor/1", True, "agents", 0))

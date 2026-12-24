@@ -4,12 +4,13 @@ import io
 import json
 import os
 import re
-import time
+import threading
 import unittest
 from unittest import mock
 
 from observer import cli, guard, report, roots, sources, verdict, watch
 from tests import kit
+from tests._timing import scaled
 from tests.test_agy import AgyFixtureMixin, _iso_offset
 
 NOW = kit.NOW
@@ -677,24 +678,23 @@ class TestMultiBucketQuotasAndAsyncRefresh(AgyFixtureMixin, kit.FixtureCase):
         self.assertFalse(watch.maybe_refresh_usage(args_hermetic, self.harness_root, NOW, run_state))
 
         # Live mode spawns non-blocking daemon thread and throttles within 180s
-        started = []
+        ended = []
+        release = threading.Event()
 
         def slow_refresh(_hroot):
-            time.sleep(0.15)
-            started.append(1)
+            release.wait(scaled(10))
+            ended.append(1)
             return True
 
         args_live = cli.build_parser().parse_args(["watch"])
         with mock.patch.object(sources, "refresh_agy_usage", side_effect=slow_refresh):
-            t0 = time.monotonic()
-            fired = watch.maybe_refresh_usage(args_live, self.harness_root, NOW, run_state)
-            elapsed = time.monotonic() - t0
-            self.assertTrue(fired)
-            self.assertLess(elapsed, 0.08)  # returned immediately without waiting for slow_refresh
+            self.assertTrue(watch.maybe_refresh_usage(args_live, self.harness_root, NOW, run_state))
+            self.assertEqual(ended, [])  # returned without waiting for slow_refresh
             # Second call 30s later is throttled
             self.assertFalse(watch.maybe_refresh_usage(args_live, self.harness_root, NOW + 30, run_state))
-            run_state["refresh_thread"].join(timeout=2.0)
-        self.assertEqual(started, [1])
+            release.set()
+            run_state["refresh_thread"].join(timeout=scaled(2.0))
+        self.assertEqual(ended, [1])
 
         # Fallback to `agy usage --json` writes inside `observer_root` via guard
         payload = json.dumps({

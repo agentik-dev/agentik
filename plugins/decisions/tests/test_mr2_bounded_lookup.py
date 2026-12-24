@@ -16,6 +16,7 @@ import threading
 import time
 
 from decisions import audit, backlog, common, expire, ledger, questions_read
+from tests._timing import scaled
 from tests.hermetic import REPO
 from tests.test_mr2_marker_rule import TempRepo, case_insensitive, git, mark, put, register
 
@@ -188,7 +189,7 @@ class BoundedLookup(TempRepo):
                            1048576)
         began = time.monotonic()
         self.assertEqual(self.served(self.at("plugins", "a")), self.top)
-        self.assertLess(time.monotonic() - began, 2.5)
+        self.assertLess(time.monotonic() - began, scaled(2.5))
 
     def test_case_15_a_file_at_the_bound_is_read(self):
         body = json.dumps({"plugins": [{"name": "a", "source": "./plugins/a/plugin"}]})
@@ -217,9 +218,10 @@ class BoundedLookup(TempRepo):
         self.addCleanup(done.set)
 
         def release():
-            # Code that opens the pipe blocks in open(): from 3 s on, a writer opens and
-            # closes it for each reader that waits, so a red run ends instead of hanging.
-            if done.wait(3):
+            # Code that opens the pipe blocks in open(): from scaled(3) on, past the bound
+            # below, a writer opens and closes it for each reader that waits, so a red run ends
+            # instead of hanging.
+            if done.wait(scaled(3)):
                 return
             while not done.is_set():
                 try:
@@ -231,7 +233,7 @@ class BoundedLookup(TempRepo):
         threading.Thread(target=release, daemon=True).start()
         began = time.monotonic()
         self.assertEqual(self.served(self.at("plugins", "a")), self.top)
-        self.assertLess(time.monotonic() - began, 2.5)
+        self.assertLess(time.monotonic() - began, scaled(2.5))
 
     def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
         # Row mr3e-converge R6 (review 4 of row mr2-harness, N2): "a regular file", read with

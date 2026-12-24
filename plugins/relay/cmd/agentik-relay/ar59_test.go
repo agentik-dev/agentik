@@ -46,6 +46,7 @@ func TestAR59_4_DoctorSuggests(t *testing.T) {
 		g("commit", "-q", "-m", "check")
 	}
 	g("init", "-q", "-b", "main")
+	quietGit(t, repo)
 	mk(`echo fine`)
 	do := func(args ...string) (int, string, string) {
 		var out, errb bytes.Buffer

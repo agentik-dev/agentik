@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from agentik_harness import agy_assets, drivers, hooks, pretool
+from tests._timing import scaled
 
 LIB = Path(hooks.__file__).resolve().parents[1]
 LAUNCHER = "/opt/example/bin/agentik-harness"
@@ -136,15 +137,15 @@ class Deadline(unittest.TestCase):
         code = p.wait(timeout=20)
         return code, p.stdout.read(), p.stderr.read()
 
-    def agy_denied(self, got, tool):
+    def agy_denied(self, got, tool, limit=1):
         """agy's deny form. Exit 0: a non-zero hook exit fails open in Antigravity (README)."""
         code, out, err = got
         self.assertEqual((code, len(out.splitlines())), (0, 1), got)
         doc = json.loads(out)
         self.assertEqual((sorted(doc), doc["decision"]), (["decision", "reason"], "deny"))
-        self.reason(doc["reason"], err, tool)
+        self.reason(doc["reason"], err, tool, limit)
 
-    def auggie_denied(self, got, tool):
+    def auggie_denied(self, got, tool, limit=1):
         code, out, err = got
         self.assertEqual((code, len(out.splitlines())), (2, 1), got)
         doc = json.loads(out)
@@ -152,12 +153,12 @@ class Deadline(unittest.TestCase):
         self.assertEqual(doc, {"continue": False, "stopReason": why, "hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
             "permissionDecisionReason": why}})
-        self.reason(why, err, tool)
+        self.reason(why, err, tool, limit)
 
-    def reason(self, why, err, tool):
+    def reason(self, why, err, tool, limit):
         self.assertEqual(err, why + "\n")
         self.assertIn("agentik-harness: %s denied:" % tool, why)
-        self.assertIn("(1 s,", why)
+        self.assertIn("(%g s," % limit, why)
 
     def hosts_denied(self, agy, agy_tool, auggie, auggie_tool):
         """One call on each host, the two at once, each denied in its host's form."""
@@ -245,9 +246,13 @@ class Deadline(unittest.TestCase):
 
     def test_r5_a_call_in_time_and_another_event_are_as_before(self):
         stops = (["hook", "Stop"], ["hook", "--host", "auggie", "Stop"])
+        # an allowed call is no test of the short timeout: it has the shipped one, scaled, and
+        # comes after one call that has written the class's bytecode
+        in_time = scaled(drivers.PRE_TOOL_TIMEOUT_SEC)
+        self.call(AGY, agy_call(), timeout=in_time, home=self.place("first"))
         agy, auggie, *stopped = self.both(
-            lambda: self.call(AGY, agy_call(), home=self.place("agy")),
-            lambda: self.call(AUGGIE, auggie_call(), home=self.place("auggie")),
+            lambda: self.call(AGY, agy_call(), timeout=in_time, home=self.place("agy")),
+            lambda: self.call(AUGGIE, auggie_call(), timeout=in_time, home=self.place("auggie")),
             lambda: self.call(stops[0], {}, timeout=0.6, slow="handler", sleep="1",
                               home=self.place("agy-stop")),
             lambda: self.call(stops[1], {}, timeout=0.6, slow="handler", sleep="1",
@@ -303,7 +308,7 @@ class Deadline(unittest.TestCase):
         f = Path(home or self.home, "pids")
         return [int(x) for x in f.read_text().split()] if f.exists() else []
 
-    def left_running(self, within=3.0, home=None):
+    def left_running(self, within=scaled(3.0), home=None):
         """The fixture's processes still there `within` seconds on; each is then ended."""
         def there(pid):
             try:
@@ -320,8 +325,8 @@ class Deadline(unittest.TestCase):
         return left
 
     def held(self, argv, payload, slow, wall, home):
-        """`call`, with the host's own cut at `wall` seconds."""
-        p = self.start(argv, timeout=1.5, slow=slow, home=home)
+        """`call`, with the host's own cut at `wall` seconds, past the hook's `scaled(1)`."""
+        p = self.start(argv, timeout=scaled(1) + pretool.MARGIN, slow=slow, home=home)
         try:
             out, err = p.communicate(json.dumps(payload), timeout=wall)
             return p.returncode, out, err
@@ -359,17 +364,17 @@ class Deadline(unittest.TestCase):
 
     def test_r13_a_guard_no_signal_interrupts_is_denied_and_leaves_no_process(self):
         def busy(argv, payload, home):
-            got = self.held(argv, payload, "busy", 5, home)
+            got = self.held(argv, payload, "busy", scaled(5), home)
             return got, len(self.pids(home)), self.left_running(home=home)
         agy, auggie = self.both(lambda: busy(AGY, agy_call(), self.place("agy")),
                                 lambda: busy(AUGGIE, auggie_call(), self.place("auggie")))
         with self.subTest(host="agy"):
             got, noted, left = agy.result()
-            self.agy_denied(got, "run_command")
+            self.agy_denied(got, "run_command", scaled(1))
             self.assertEqual((noted, left), (2, []))
         with self.subTest(host="auggie"):
             got, _, left = auggie.result()
-            self.auggie_denied(got, "launch-process")
+            self.auggie_denied(got, "launch-process", scaled(1))
             self.assertEqual(left, [])
 
     def test_r13_a_guard_that_dies_half_way_through_its_answer_is_denied(self):
@@ -395,7 +400,7 @@ class Deadline(unittest.TestCase):
             time.sleep(0.01)
         p.send_signal(signal.SIGTERM)
         try:
-            self.assertEqual(p.wait(timeout=3), -signal.SIGTERM)
+            self.assertEqual(p.wait(timeout=scaled(3)), -signal.SIGTERM)
         finally:
             left = self.left_running()
         self.assertEqual(left, [])

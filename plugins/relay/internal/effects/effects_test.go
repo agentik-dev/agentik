@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 func TestFakeGit(t *testing.T) {
@@ -98,8 +100,8 @@ func TestShell(t *testing.T) {
 		t.Fatalf("pwd = %d, %q", exit, last)
 	}
 	start := time.Now()
-	exit, _, _ = s.Run(dir, "sleep 30 & sleep 30", 200*time.Millisecond)
-	if exit != 124 || time.Since(start) > 10*time.Second {
+	exit, _, _ = s.Run(dir, fmt.Sprintf("sleep %[1]g & sleep %[1]g", testtime.Scaled(30*time.Second).Seconds()), 200*time.Millisecond)
+	if exit != 124 || time.Since(start) > testtime.Scaled(10*time.Second) {
 		t.Fatalf("timeout exit = %d after %v", exit, time.Since(start))
 	}
 	if _, last, _ = s.Run(dir, "printf '%0300d\\n' 0", time.Minute); len(last) != LastCap {

@@ -1,4 +1,4 @@
-import os, sys, time; began = time.monotonic()      # a hook with no valid start counts from here
+import os, sys, time; began = time.monotonic(); sys.dont_write_bytecode |= sys.argv[1:2] == ["hook"] and ("PreToolUse" in sys.argv[2:] or "pre-tool-use" in sys.argv[2:])  # a hook with no valid start counts from here; a PreToolUse hook, any host's, writes no bytecode, which can outlast its deadline
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__))); from claude_session import pretool; pretool.main(began)  # a PreToolUse hook goes no further
 sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))  # the vendored bundle (make build-plugins)
 from claude_session.entry import main

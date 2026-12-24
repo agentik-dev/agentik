@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // holder reads the pid a test's holder wrote to dir/holder and kills its
@@ -39,10 +41,10 @@ func TestAR13_3_ShellHeldPipeUnrun(t *testing.T) {
 	defer func() { PipeGrace = old }()
 	dir := t.TempDir()
 	start := time.Now()
-	exit, last, err := OSShell{}.Run(dir, heldLine, 20*time.Second)
+	exit, last, err := OSShell{}.Run(dir, heldLine, testtime.Scaled(20*time.Second))
 	took := time.Since(start)
 	holder(t, dir)
-	if err == nil || exit != -1 || !strings.HasPrefix(err.Error(), "orphans") || took > 5*time.Second {
+	if err == nil || exit != -1 || !strings.HasPrefix(err.Error(), "orphans") || took > testtime.Scaled(5*time.Second) {
 		t.Fatalf("exit %d last %q err %v after %s, want -1 and an orphans error", exit, last, err, took)
 	}
 }
@@ -67,7 +69,7 @@ func TestAR13_3_DescendantsByPpid(t *testing.T) {
 	}
 	defer cmd.Wait()
 	defer syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testtime.Scaled(5 * time.Second))
 	for {
 		if b, _ := os.ReadFile(filepath.Join(dir, "holder")); len(b) > 0 || time.Now().After(deadline) {
 			break

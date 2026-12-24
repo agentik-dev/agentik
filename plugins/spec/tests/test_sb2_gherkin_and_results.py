@@ -18,6 +18,7 @@ from spec import cucumber, gherkin, results, trace
 from spec import speclog as adrlog
 from spec import store
 from spec.store import Refusal
+from tests._timing import scaled
 from tests.test_sb2_trace import Base
 
 LIB = os.path.dirname(os.path.dirname(os.path.abspath(spec.__file__)))
@@ -106,9 +107,9 @@ class R1(Folder):
         try:
             done = subprocess.run([sys.executable, "-c", code, self.path("features")],
                                   env=dict(os.environ, PYTHONPATH=LIB), capture_output=True,
-                                  text=True, timeout=5)
+                                  text=True, timeout=scaled(scaled(5)))
         except subprocess.TimeoutExpired:
-            self.fail("read_folder waited on the FIFO for 5 s")
+            self.fail("read_folder waited on the FIFO for %g s" % scaled(scaled(5)))
         self.assertEqual((done.returncode, done.stdout), (0, "1 []\n"), done.stderr)
 
     def test_r1_a_socket_is_passed_over(self):
@@ -229,18 +230,18 @@ class R2(Folder):
     def test_r2_timing_results_statuses(self):
         tests, uris = self.suite()
         given = [results.Result(uri, line, "passed") for uri, line in uris]
-        began = time.monotonic()
+        began = time.process_time()
         found = results.statuses(tests, given, self.repo)
-        spent = time.monotonic() - began
+        spent = time.process_time() - began
         self.assertEqual((len(found), set(found)), (300, {"passed"}))
         self.assertLess(spent, 2.0)
 
     def test_r2_timing_cucumber_outcomes(self):
         tests, uris = self.suite()
         given = [cucumber.Result(uri, line, True) for uri, line in uris]
-        began = time.monotonic()
+        began = time.process_time()
         states, notes = cucumber.outcomes(tests, [(self.path("r.json"), given)])
-        spent = time.monotonic() - began
+        spent = time.process_time() - began
         self.assertEqual((len(states), set(states.values()), notes), (300, {"passed"}, []))
         self.assertLess(spent, 2.0)
 

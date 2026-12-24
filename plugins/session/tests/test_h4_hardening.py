@@ -203,7 +203,7 @@ def test_a7_the_repo_resolves_the_relays_limit(tmp_path):
            "PATH": "/usr/bin:/bin"}
     (tmp_path / "home").mkdir()
     r = resolver.resolve(ROOT, "h4-resolve-0001", env)
-    assert r.sections["relay"]["verify_seconds"] == 1920
+    assert r.sections["relay"]["verify_seconds"] == 3520
     assert r.unknown == [] and r.renamed == []
 
 
@@ -211,9 +211,9 @@ def test_a7_the_limit_clears_the_checks_wall():
     makefile = (ROOT / "Makefile").read_text()
     doc = yamlsubset.load((ROOT / ".claude" / "agentik" / "config.yaml").read_text())
     wall, seconds = _wall(makefile), doc["relay"]["verify_seconds"]
-    assert (wall, seconds) == (1800, 1920) and _tie(wall, seconds)
-    assert not _tie(wall, 1800) and not _tie(1900, seconds) and not _tie(wall, 3601)
-    assert _wall(makefile.replace("--wall 1800", "--wall 1900")) == 1900
+    assert (wall, seconds) == (3400, 3520) and _tie(wall, seconds)
+    assert not _tie(wall, 3400) and not _tie(3500, seconds) and not _tie(wall, 3601)
+    assert _wall(makefile.replace("--wall 3400", "--wall 3500")) == 3500
     assert ".claude/agentik/config.yaml" in re.search(r"^check:.*$", makefile, re.M).group(0)
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import answers, cli, doctor, lines, records, resolver
 
 from test_in3_line import (call, checkout, ctx, forge, intake, plain, said, send,  # noqa: F401
@@ -418,7 +419,8 @@ def test_f3_a_fifo_at_the_maps_path_is_a_fault_at_once(three):
     lib = str(Path(lines.__file__).resolve().parents[1])
     code = (f"import sys; sys.path.insert(0, {lib!r}); from claude_session import answers, doctor; "
             "import os; print(answers.read(os.environ)); print(doctor._check_answers(os.environ))")
-    r = subprocess.run([sys.executable, "-c", code], text=True, capture_output=True, timeout=8,
+    r = subprocess.run([sys.executable, "-c", code], text=True, capture_output=True,
+                       timeout=scaled(8),
                        env={k: os.environ[k] for k in ("HOME", "PATH")})
     assert r.returncode == 0, r.stderr
     got, row = r.stdout.splitlines()
