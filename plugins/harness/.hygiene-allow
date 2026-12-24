@@ -26,6 +26,8 @@ spec/log.jsonl: sibling  # the spec store's log
 spec/proposed/*: sibling  # the draft spec records, the same store
 .gitattributes: sibling  # the log's merge line names its folder
 HANDOFF.md: sibling  # build order naming sibling tools
+features/*: sibling  # feature-file steps that run or name a sibling tool (17.15 compares with the decisions tool)
+features/steps/*: sibling  # the feature files' step modules, which run or name a sibling tool
 Makefile: sibling  # check and install targets
 NICE_TO_HAVE.md: sibling  # wish list naming sibling tools
 OPEN-QUESTIONS.md: sibling  # open questions file

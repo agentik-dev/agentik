@@ -196,6 +196,8 @@ Stdlib `unittest`, run under both Python 3.12 and macOS `/usr/bin/python3` (3.9 
 
 `make check` runs under `scripts/bounded`, in order: `test` (3.12 and 3.9 floor), `lint` (`compileall` and `scripts/readme-top`), `doclint` (`scripts/doclint` and `scripts/recordlint`), `hygiene` (`vendored.sha256`, `doclint` sha256, and `scripts/hygiene`), `plugin-version-check`, `descriptions`, `decisions` (`render --check` on both `CLAUDE.md` and `AGENTS.md`), `rendered.sha256` freshness, and the tracked em-dash check.
 
+`make acceptance`, which `make check` runs after `test`, runs the feature files under `features/` through `scripts/gherkin-run` on Python 3.12 and the 3.9 floor and writes a Cucumber JSON report to `dist/acceptance-cucumber.json`; `make trace` runs it, then `agentik spec trace --results` on that report, and fails where a statement reads `contradicted`.
+
 ## Conventions shared with the sibling plugins
 
 This tool is built to the same conventions as its siblings, the agentik guide (`GUIDE.md` in agentik-commons).
