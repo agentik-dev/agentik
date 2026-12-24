@@ -18,39 +18,14 @@ SYSTEM = "/usr/bin:/bin"
 # a stub prints its own name, then each arg between brackets, then exits with {code}
 STUB = '#!/bin/sh\nprintf "%s" "${{0##*/}}"\nfor a in "$@"; do printf "[%s]" "$a"; done\necho\nexit {code}\n'
 ENTRY = "agentik-dev/agentik"
-NEXT_CMD = "git clone https://github.com/%s && agentik/plugins/harness/setup" % ENTRY
-NEXT = "  next\n    %s" % NEXT_CMD
-FIX = "  fix\n    %s" % NEXT_CMD
+NEXT = "next: git clone https://github.com/%s && agentik/plugins/harness/setup" % ENTRY
 FORMER_CLONES = ("agentik-commons/setup", "agentik-harness/setup")
-USAGE_SPEC = "agentik [<verb or tool> [args...]] | agentik help [<verb or tool>] | agentik --version"
-USAGE = "usage: " + USAGE_SPEC
-USAGE_CARD = (
-    "x agentik     invalid arguments\n"
-    "  usage       %s\n"
-    "  changed     nothing ran\n"
-    "  fix\n"
-    "    agentik help\n" % USAGE_SPEC
-)
+USAGE = "usage: agentik [<verb or tool> [args...]] | agentik help [<verb or tool>] | agentik --version"
 SETUP = "#!/bin/sh\necho setup ran\n"
 
 
-def not_a_name(arg):
-    return (
-        "x agentik     %s is not a valid tool name\n"
-        "  expected    lowercase ASCII letters, digits and hyphens\n"
-        "  changed     nothing ran\n"
-        "  fix\n"
-        "    agentik help\n" % arg
-    )
-
-
-def missing_card(name, fix=FIX):
-    return (
-        "x agentik     %s is not installed\n"
-        "  detail      agentik suite is not installed\n"
-        "  changed     nothing ran\n"
-        "%s\n" % (name, fix)
-    )
+def not_a_name(word):
+    return "agentik: %s is not a name: lowercase letters, digits and dashes\nnext: agentik help\n" % word
 
 
 class DoorTest(unittest.TestCase):
@@ -122,8 +97,10 @@ class DoorTest(unittest.TestCase):
     # acceptance 6
     def test_6_no_suite_a_name_with_no_tool_and_the_next_line_runs(self):
         for args in (("nosuch",), ("nosuch", "--x", "y"), ("help", "nosuch")):
-            self.assertEqual(self.run_door(*args), (3, "", missing_card("nosuch")), args)
-        # the copy-safe fix line, pasted into a shell in any folder: a stub git that makes the clone
+            self.assertEqual(self.run_door(*args),
+                             (3, "", "agentik: nosuch is not installed, and neither is the agentik suite\n"
+                                     + NEXT + "\n"), args)
+        # the next: line, pasted into a shell in any folder: a stub git that makes the clone
         with open(os.path.join(self.stubs, "git"), "w") as fh:
             fh.write('#!/bin/sh\n[ "$1 $2" = "clone https://github.com/%s" ] || exit 9\n'
                      'mkdir -p agentik/plugins/harness && printf "#!/bin/sh\\nexit 0\\n" > agentik/plugins/harness/setup\n'
@@ -131,7 +108,7 @@ class DoorTest(unittest.TestCase):
         os.chmod(os.path.join(self.stubs, "git"), 0o755)
         work = os.path.join(self.home, "anywhere")
         os.mkdir(work)
-        p = subprocess.run(["sh", "-c", NEXT_CMD], cwd=work, capture_output=True, text=True,
+        p = subprocess.run(["sh", "-c", NEXT[len("next: "):]], cwd=work, capture_output=True, text=True,
                            env={"HOME": self.home, "PATH": "%s:%s" % (self.stubs, SYSTEM)}, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(os.path.isfile(os.path.join(work, "agentik", "plugins", "harness", "setup")))
@@ -146,13 +123,13 @@ class DoorTest(unittest.TestCase):
         self.assertEqual(self.run_door("--version"), (0, "agentik 0.5.0 (no suite installed)\n", ""))
         for args in (("--json",), ("--version", "--json"), ("-q", "x"), ("help", "--json"),
                      ("help", "x", "y")):
-            self.assertEqual(self.run_door(*args), (2, "", USAGE_CARD), args)
+            self.assertEqual(self.run_door(*args), (2, "", USAGE + "\n"), args)
         for word in ("Config", "a_b", "x.y", "Z-9"):
             self.assertEqual(self.run_door(word), (2, "", not_a_name(word)), word)
             self.assertEqual(self.run_door("help", word), (2, "", not_a_name(word)), word)
         for word in ("\x1b[31mred", "a b", "x/y", "", "é", "x\ny", "x;y"):
             code, out, err = self.run_door(word)
-            self.assertEqual((code, out, err), (2, "", not_a_name("that argument")), repr(word))
+            self.assertEqual((code, out, err), (2, "", not_a_name("that word")), repr(word))
 
     # acceptance 8
     def test_8_a_tool_on_path_still_wins(self):
@@ -195,7 +172,8 @@ class DoorTest(unittest.TestCase):
             self.skipTest("no ksh on this machine")
         own, got = self.unset_path(ksh)
         self.assertFalse(own, "ksh's own lookup finds nothing with PATH unset")
-        self.assertEqual(got, (3, "", missing_card("x")))
+        self.assertEqual(got, (3, "", "agentik: x is not installed, and neither is the agentik suite\n"
+                                      + NEXT + "\n"))
 
     def test_f2_an_unset_path_under_bin_sh(self):
         own, got = self.unset_path("/bin/sh")
@@ -297,8 +275,8 @@ class DoorTest(unittest.TestCase):
     def test_the_guides_rows(self):
         guide = (ROOT / "GUIDE.md").read_text()
         section = guide[guide.index("## §10"):guide.index("**The floor")]
-        self.assertIn("`x agentik     <name> is not installed`", section)
-        self.assertIn("`    %s`" % NEXT_CMD, section)
+        self.assertIn("`agentik: <word> is not installed, and neither is the agentik suite`", section)
+        self.assertIn("`%s`" % NEXT, section)
         self.assertNotIn("is not installed here", section)
         self.assertNotIn("agentik-dev/agentik-<tool>", section)
 
@@ -326,34 +304,33 @@ class DoorLine(unittest.TestCase):
         return where
 
     def runs(self, line, cwd):
-        self.assertTrue(line.startswith("    "), line)
-        p = subprocess.run(["/bin/sh", "-c", line[4:]], capture_output=True, text=True, cwd=cwd,
+        p = subprocess.run(["/bin/sh", "-c", line[len("next: "):]], capture_output=True, text=True, cwd=cwd,
                            env=self.env, timeout=60)
         return p.returncode, p.stdout
 
     def test_no_clone_here_is_the_clone_line(self):
-        self.assertEqual(self.door(self.tmp), "    " + NEXT_CMD)
-        self.assertEqual(self.door(self.tmp, "--help"), "    " + NEXT_CMD)
+        self.assertEqual(self.door(self.tmp), NEXT)
+        self.assertEqual(self.door(self.tmp, "--help"), NEXT)
 
     def test_a_clone_here_is_its_setup_by_its_path(self):
         clone = self.clone(os.path.join(self.tmp, "agentik"))
         for args in (("nosuch",), ("--help",)):
             line = self.door(self.tmp, *args)
-            self.assertEqual(line, "    %s/plugins/harness/setup" % clone, args)
+            self.assertEqual(line, "next: %s/plugins/harness/setup" % clone, args)
             self.assertEqual(self.runs(line, self.tmp), (0, "setup ran\n"))
             self.assertEqual(self.runs(line, "/"), (0, "setup ran\n"))
 
     def test_in_the_clone_itself(self):
         clone = self.clone(os.path.join(self.tmp, "agentik"))
         line = self.door(clone)
-        self.assertEqual(line, "    %s/plugins/harness/setup" % clone)
+        self.assertEqual(line, "next: %s/plugins/harness/setup" % clone)
         self.assertEqual(self.runs(line, clone), (0, "setup ran\n"))
 
     def test_a_path_with_a_space_is_given_from_here(self):
         where = os.path.join(self.tmp, "a b")
         self.clone(os.path.join(where, "agentik"))
         line = self.door(where)
-        self.assertEqual(line, "    agentik/plugins/harness/setup")
+        self.assertEqual(line, "next: agentik/plugins/harness/setup")
         self.assertEqual(self.runs(line, where), (0, "setup ran\n"))
 
     def test_a_setup_that_cannot_run_goes_through_sh(self):
@@ -365,7 +342,7 @@ class DoorLine(unittest.TestCase):
                 fh.write(SETUP)
             for args in (("nosuch",), ("--help",)):
                 line = self.door(where, *args)
-                self.assertEqual(line, "    sh " + shown, args)
+                self.assertEqual(line, "next: sh " + shown, args)
                 self.assertEqual(self.runs(line, where), (0, "setup ran\n"))
 
     def test_former_clones_are_ignored(self):
@@ -373,8 +350,8 @@ class DoorLine(unittest.TestCase):
             folder, _, script = rel.partition("/")
             clone = self.clone(os.path.join(self.tmp, folder), rel=script)
             for args in (("nosuch",), ("--help",)):
-                self.assertEqual(self.door(self.tmp, *args), "    " + NEXT_CMD, (rel, args))
-            self.assertEqual(self.door(clone), "    " + NEXT_CMD, rel)
+                self.assertEqual(self.door(self.tmp, *args), NEXT, (rel, args))
+            self.assertEqual(self.door(clone), NEXT, rel)
 
     def test_a_folder_with_no_setup_stands_in_the_way(self):
         os.makedirs(os.path.join(self.tmp, "agentik", "notes"))
@@ -382,10 +359,10 @@ class DoorLine(unittest.TestCase):
             p = subprocess.run([str(DOOR), *args], capture_output=True, text=True, env=self.env, cwd=self.tmp,
                                timeout=60)
             lines = p.stderr.splitlines()
-            self.assertEqual([x for x in lines if x.strip() in ("fix", "next")], [], lines)
-            self.assertIn("  blocking    ", lines[-1])
-            self.assertIn("blocks cloning", lines[-1])
-            self.assertLessEqual(len(lines[-1]), 80)
+            self.assertEqual([x for x in lines if x.startswith("next:")], [], lines)
+            self.assertIn("agentik", lines[-1])
+            self.assertIn("stands in the way", lines[-1])
+            self.assertLessEqual(len(lines[-1]), 76 + len("agentik: "))
 
 
 if __name__ == "__main__":

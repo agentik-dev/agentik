@@ -58,11 +58,7 @@
 set -eu
 
 usage() {
-	printf '%s\n' \
-		"x sync        invalid arguments" \
-		"  changed     nothing written" \
-		"  fix" \
-		"    scripts/sync [--check] <repo>" >&2
+	echo "usage: scripts/sync [--check] <repo>" >&2
 	exit 2
 }
 
@@ -93,11 +89,7 @@ component() {
 	return 1
 }
 if ! [ -d "$1" ] || { ! [ -e "$1/.git" ] && ! component "$1" >/dev/null; }; then
-	printf '%s\n' \
-		"x sync        $1 is not a git checkout or listed component" \
-		"  changed     nothing written" \
-		"  fix" \
-		"    scripts/sync [--check] <repo>" >&2
+	echo "sync: $1 is not a git checkout or a component one lists" >&2
 	exit 2
 fi
 target=$(CDPATH= cd -P -- "$1" >/dev/null && pwd -P)
@@ -106,9 +98,7 @@ target=$(CDPATH= cd -P -- "$1" >/dev/null && pwd -P)
 mine=$(component "$here") || mine=
 theirs=$(component "$target") || theirs=
 if [ "$target" -ef "$here" ] || { [ -n "$mine" ] && [ "$theirs" = "$mine" ]; }; then
-	printf '%s\n' \
-		"x sync        refused target $target, agentik-commons is the source" \
-		"  changed     nothing written" >&2
+	echo "sync: $target is agentik-commons itself, the source of the copies" >&2
 	exit 2
 fi
 if command -v shasum >/dev/null 2>&1; then
@@ -116,9 +106,7 @@ if command -v shasum >/dev/null 2>&1; then
 elif command -v sha256sum >/dev/null 2>&1; then
 	sum() { sha256sum "$@"; }
 else
-	printf '%s\n' \
-		"x sync        neither shasum nor sha256sum is on PATH" \
-		"  changed     nothing written" >&2
+	echo "sync: neither shasum nor sha256sum is on PATH" >&2
 	exit 2
 fi
 
@@ -132,9 +120,7 @@ word=
 if [ -d "$target/plugin/lib" ]; then
 	if [ -f "$conf" ]; then
 		if grep -Eq '^[[:space:]]|[[:space:]]$' "$conf"; then
-			printf '%s\n' \
-				"x sync        $conf has leading or trailing whitespace or a CR" \
-				"  changed     nothing written" >&2
+			echo "sync: $conf has whitespace or a CR around a line, which install-cli and the launcher refuse" >&2
 			exit 2
 		fi
 		tool=$(sed -n 's/^tool_name=//p' "$conf" | head -n 1)
@@ -149,10 +135,7 @@ if [ -d "$target/plugin/lib" ]; then
 	case $tool in
 	agentik-*) ;;
 	*)
-		printf '%s\n' \
-			"x sync        $target/plugin names no tool" \
-			"  detail      set tool_name in plugin/lib/agentik-tool.conf or name in plugin/.claude-plugin/plugin.json" \
-			"  changed     nothing written" >&2
+		echo "sync: $target/plugin names no tool: neither a tool_name in plugin/lib/agentik-tool.conf nor a usable name in plugin/.claude-plugin/plugin.json" >&2
 		exit 2
 		;;
 	esac
@@ -176,9 +159,7 @@ if [ -n "$term_dest" ]; then
 	for id in $term_ids; do
 		item=$(awk -v p="- \`$id\`: " 'index($0, p) == 1 { print; exit }' "$here/$writer/messages.md")
 		if [ -z "$item" ]; then
-			printf '%s\n' \
-				"x sync        $here/$writer/messages.md is missing required message id $id" \
-				"  changed     nothing written" >&2
+			echo "sync: $here/$writer/messages.md has no line for $id, which term.py names" >&2
 			exit 2
 		fi
 		seed="$seed$item

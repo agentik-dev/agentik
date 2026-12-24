@@ -92,7 +92,7 @@ class Module(unittest.TestCase):
     def test_4_both_refused_keep_every_tree_and_say_why(self):
         ps = write(self.dir / "ps", broken(self.log))
         code, lines = self.mod.prune(self.share, "new", keep=1, ps=ps)
-        self.assertEqual((code, lines), (0, ["prune-trees: %s exited 1: %s, all trees kept" % (ps, SAID)]))
+        self.assertEqual((code, lines), (0, ["prune-trees: %s exited 1: %s; keeping every tree" % (ps, SAID)]))
         self.assertEqual(len(self.names()), 5)
 
     def test_5_a_live_process_holds_its_tree_through_the_second_form(self):

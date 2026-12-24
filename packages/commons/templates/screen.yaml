@@ -47,7 +47,7 @@ categories:
       - id: finite-verb
         pattern: '\b(is|are|was|were|been|has|have|had|does|did|do|will|would|can|cannot|could)\b'
         severity: warn
-        fix: "prefer a label and state token: daemon    running"
+        fix: "prefer a label and state word: daemon    running"
       - id: pronoun
         pattern: '\b(it|its|this|that|these|those|there|which|who|whose|you|your)\b'
         severity: warn
@@ -73,7 +73,7 @@ categories:
         severity: warn
         case_sensitive: true
         exceptions: ['\b(HTTP|HTTPS|JSON|YAML|SHA256|SHA256SUMS|SPKI|UUID|RAID|SMART|INFO|UTF8|ASCII|POSIX|ANSI|TLS|SSH|HTML|TOML|OIDC|SAML|REST|GRPC)\b']
-        fix: "use a sealed mark and a lowercase state token"
+        fix: "use a sealed mark and a lowercase state word"
   point7_one_reading:
     note: State observed facts without hedges or filler reassurances.
     entries:
