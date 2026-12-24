@@ -966,7 +966,7 @@ class TestR7R8Migration(Base):
             c = self.open()
             spent = time.monotonic() - t0
         self.assertEqual(state_db.schema_version(c), 3)
-        self.assertLess(spent, 1.5)
+        self.assertLess(spent, scaled(1.5))
         self.assertEqual(log.read_text().splitlines(), ["call"])
         self.assertEqual({v[1] for v in self.names().values()}, {"unknown"})
 
