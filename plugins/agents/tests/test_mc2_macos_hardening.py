@@ -91,7 +91,7 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(wall.wrap(self.argv, **self.kw(net)),
                                  pin.wrap(self.argv, **self.kw(net)), net)
 
-    def test_contain_adds_the_four_rules_after_the_secret_roots(self):
+    def test_contain_adds_its_six_rules_after_the_secret_roots(self):
         plain = wall._sandbox_exec_wrap(self.argv, **self.kw("none"))
         tagged = wall._sandbox_exec_wrap(self.argv, contain=self.tag, **self.kw("none"))
         self.assertEqual(plain[0:2], tagged[0:2])
@@ -100,12 +100,17 @@ class ProfileTest(unittest.TestCase):
         folder = os.path.dirname(self.tag)
         added = ["(deny signal process-info*)",
                  "(allow signal process-info* (target same-sandbox))",
+                 # design/66 2.1 and 2.4: another process's values, and the system's services
+                 '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
+                 "(deny mach-lookup)",
+                 '(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") '
+                 '(global-name "com.apple.system.opendirectoryd.membership"))',
                  '(deny file-read* (subpath "%s") (subpath "/System/Volumes/Data%s"))'
                  % (folder, folder),
                  '(allow file-read* (literal "%s") (literal "/System/Volumes/Data%s"))'
                  % (self.tag, self.tag)]
         i = lines.index(added[0])
-        self.assertEqual(lines[i:i + 4], added)
+        self.assertEqual(lines[i:i + len(added)], added)
         self.assertIn("(deny file-read* file-write*", lines[i - 1], "after the secret roots")
         self.assertEqual([x for x in lines if x not in added], plain[2].split("\n"))
 

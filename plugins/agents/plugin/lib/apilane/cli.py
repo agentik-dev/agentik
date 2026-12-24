@@ -359,7 +359,7 @@ def example_obj(kind):
         shards[0]["check"] = {"commands": [["make", "lint"]]}
         job.update({"repo": EXAMPLE_PATH, "from": _job.DEFAULT_FROM, "shards": shards,
                     "check": {"commands": [["make", "test"]], "env": {"CI": "1"},
-                              "wall_sec": 600, "memory_mb": 4096,
+                              "read": {}, "wall_sec": 600, "memory_mb": 4096,
                               "rounds": _job.DEFAULT_ROUNDS, "jobs": 1}})
         notes["shards"].update({
             "from": "the branch or commit this helper starts at; the job's from by default",
@@ -856,6 +856,9 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
                                starting=fields.get("run") if event == "shard.start" else None)
             if line:
                 err(line)
+        elif event == "counts.none":
+            held["uncounted"] = True
+            err(messages.say(event, **fields))
         elif event == "done":
             # from the run's return to the write of fanout.json a settled run keeps its record
             if threading.current_thread() is threading.main_thread():
@@ -881,7 +884,9 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
     shards = list(result.shards or [])
     obj = dict(result_obj(result, session), **_fanout.provider_of(held.get("plan")))
     if free():
-        obj["tokens"] = runs.add_tokens(getattr(s, "tokens", None) for s in shards)
+        # a sum without a helper's counts would read as less than the job used
+        obj["tokens"] = None if held.get("uncounted") else runs.add_tokens(
+            getattr(s, "tokens", None) for s in shards)
     wrecs = getattr(result, "write", None) or [None] * len(shards)
     try:
         # the done line's note rides in the record too, so a detached run's `wait` says it (ab1 R2)

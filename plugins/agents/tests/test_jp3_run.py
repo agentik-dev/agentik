@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -27,6 +28,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_jp2_choice as jp2  # noqa: E402  (its temp home, checkout and user file)
+from _timing import scaled  # noqa: E402
 
 mod, endpoint, ON, OFF = jp2.mod, jp2.endpoint, jp2.ON, jp2.OFF
 SESSION, LANE_KEY = "made-up-session", "made-up-lane-key-0003"
@@ -90,7 +92,7 @@ for what, value in script["turns"][min(turn, len(script["turns"])) - 1]:
             pass
     elif what == "write":
         with open(value[0], "w") as f:
-            f.write(value[1])
+            f.write("".join(value[1]))      # a text, or its pieces
     elif what == "forge":       # the worker may write its run folder: its record names another group
         how, path, pid = value[:3]
         known = value[3] if len(value) > 3 else None    # the other's start time, read by `ps`
@@ -1401,6 +1403,20 @@ if how.get("die") == "told":        # killed as soon as the keeper knows the gro
             f.write(str(child.pid))
         os.kill(os.getpid(), 9)
     places.Place.began = told
+if "last" in how:                   # a turn's last write of its run.json: late, or it fails
+    import time
+    from apilane import run
+    real = run._write_json
+    def last(path, rec):
+        if os.path.basename(path) == "run.json" and rec.get("ended") and (
+                len(rec.get("tokens_by_turn") or []) == how.get("turn", 1)):
+            with open(how["mark"], "w") as f:
+                json.dump(rec["tokens"], f)
+            if how["last"] == "fails":
+                raise run.marked(OSError(28, "made up"))
+            time.sleep(how["last"])
+        real(path, rec)
+    run._write_json = last
 sys.exit(cli.main(argv, roots=roots, parts=parts))
 """
 
@@ -1877,6 +1893,50 @@ os.killpg = killpg
 """
 
 
+def ended(pipe, sec):
+    """True once every process that holds the pipe's other end has gone, inside `sec`."""
+    return bool(select.select([pipe], [], [], sec)[0])
+
+
+class S2Named(unittest.TestCase):
+    """Review 7, F1: a detached stop of a job, and a resume of it, take that job's helpers alone:
+    never those of a resume of it, or of a job whose id begins with its id and a dash."""
+
+    def setUp(self):
+        self.runs = jp2.mod("runs")
+        state = jp2.tempfile.mkdtemp(prefix="s2-")
+        self.addCleanup(shutil.rmtree, state, True)
+        self.roots, self.pids = NS(state=state), {}
+        for n, name in enumerate(("a-01", "a-02", "a-b-01", "a-r2-01", "a-1-01", "a-trial",
+                                  "c-r2-01")):
+            folder = os.path.join(state, "runs", name)
+            os.makedirs(folder)
+            self.pids[name] = 1000001 + n       # made up: `killpg` below is a recorder
+            with open(self.runs.turn_at(folder), "w") as f:
+                json.dump({"pid": self.pids[name], "pid_started": "then"}, f)
+
+    def stopped(self, fid):
+        sent, gone = [], set()
+
+        def killpg(pid, sig):
+            sent.append((pid, sig))
+            gone.add(pid)
+        n = self.runs.end_groups(self.roots, fid, lambda pid, at: pid not in gone, killpg=killpg)
+        self.assertEqual(n, len(sent))
+        return sorted(name for name, pid in self.pids.items() if (pid, signal.SIGTERM) in sent)
+
+    def test_a_detached_stop_signals_its_own_jobs_helpers(self):
+        self.assertEqual(self.stopped("a"), ["a-01", "a-02"])
+        self.assertEqual(self.stopped("a-r2"), ["a-r2-01"])
+        self.assertEqual(self.stopped("a-1"), ["a-1-01"])
+
+    def test_a_resume_waits_for_its_own_jobs_helpers(self):
+        for fid, want in (("a", "a-01"), ("a-b", "a-b-01"), ("c", None)):
+            run = {"id": fid, "end": {"at": "then"}, "start": {}}
+            with mock.patch.object(self.runs, "state", lambda run, alive: "ended"):
+                self.assertEqual(mod("resume").live(self.roots, run, lambda pid, at: True), want)
+
+
 class S3Keeper(unittest.TestCase):
     """S3: the keeper is told the group's number and its leader's start time, and before its KILL
     it reads whether the process of that number, where there is one, has that start time."""
@@ -1914,6 +1974,43 @@ class S3Keeper(unittest.TestCase):
         k = self.keeper(g, "Thu Jan 1 00:00:00 1970")
         self.assertEqual(k.wait(5), 0)          # the place is given back
         with self.assertRaises(subprocess.TimeoutExpired, msg="the keeper ended a stranger"):
+            g.wait(0.5)
+
+    def leaderless(self):
+        """(the group's number, the pipe a member of it holds): its leader has exited and is reaped."""
+        p = subprocess.Popen(["/bin/sh", "-c", "sleep 60 & exit 0"], start_new_session=True,
+                             stdout=subprocess.PIPE)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(lambda: ended(p.stdout, 0) or os.killpg(p.pid, signal.SIGKILL))
+        p.wait()
+        self.assertIsNone(mod("proc").started(p.pid))
+        self.assertFalse(ended(p.stdout, 0.2))
+        return p
+
+    def watcher(self, group, known):
+        w = subprocess.Popen([PYTHON, "-I", "-c", mod("run").WATCHER, str(group.pid), "0.3", known],
+                             stdin=subprocess.PIPE, env={}, start_new_session=True)
+        w.stdin.close()     # the lane is gone
+        self.assertEqual(w.wait(scaled(10)), 0)
+
+    def test_a_group_whose_leader_was_gone_before_its_start_time_was_read_is_ended(self):
+        """Review 7, F2: the lane tells an empty start time, and no process has the number."""
+        g = self.leaderless()
+        k = self.keeper(g, "")
+        self.assertTrue(ended(g.stdout, scaled(5)), "the keeper left a member running")
+        self.assertEqual(k.wait(scaled(5)), 0)
+
+    def test_the_watcher_ends_such_a_group_too(self):
+        g = self.leaderless()
+        self.watcher(g, "")
+        self.assertTrue(ended(g.stdout, scaled(5)), "the watcher left a member running")
+
+    def test_with_no_start_time_told_a_process_of_the_number_is_not_signalled(self):
+        g = self.group()
+        k = self.keeper(g, "")
+        self.assertEqual(k.wait(scaled(5)), 0)
+        self.watcher(g, "")
+        with self.assertRaises(subprocess.TimeoutExpired, msg="a process not known was ended"):
             g.wait(0.5)
 
     def test_after_its_kill_the_place_is_held_until_the_group_is_gone(self):
@@ -2244,9 +2341,12 @@ class K6Secrets(Box):
         return [s["write"] for s in end["shards"]], end["trial"]
 
     def test_a_worker_that_writes_one_into_a_file(self):
+        # the stub's script rides in its prompt, and a prompt that holds the secret is withheld
+        # (design/66 2.6), so the script holds the secret's two halves and the stub joins them
         def case(secret):
-            w = self.ran(secret, scripts=[[[["write", ["one.txt", "a " + secret + "\n"]], said(),
-                                            result()]]])[0][0]
+            half = len(secret) // 2
+            w = self.ran(secret, scripts=[[[["write", ["one.txt", [
+                "a " + secret[:half], secret[half:] + "\n"]]], said(), result()]]])[0][0]
             self.assertEqual(self.commits(w), 0)
             return w["commit"], w["state"], w["refused"]
         want = case(LANE_KEY)
@@ -2769,6 +2869,94 @@ class S1Counts(unittest.TestCase):
     def test_a_line_of_zeros_after_a_stop_puts_no_count_under_the_messages(self):
         self.assertEqual(self.turn([(10, 1, False)], (0, 0), False), (10, 1))
         self.assertEqual(self.turn([(40, 3, True), (10, 5)], (0, 0), True), (40, 5))
+
+
+class S1Final(Waits):
+    """R40, `checks-7`: a stop gives a helper its result while its turn still writes the record.
+    The job's record and the helper's hold the same counts, or neither holds one and it is said."""
+    NONE = ("run f-01 (part-1): its last turn's token counts were not written, so none are given "
+            "for it or for the job")
+    FIRST = {"input": 10, "cache_read": 0, "cache_creation": 0, "output": 2}
+
+    def stopped(self, obj, turn=1, **how):
+        """(run.json, fanout.json, what the lane printed, the seconds from the stop to its end)."""
+        self.user(OFF, endpoint())
+        mark = os.path.join(self.tmp, "last")
+        lane = self.start(obj, mark=mark, turn=turn, **how)
+        name = "f.part-1"
+        self.until(lambda: self.noted("start", name, turn), 40)
+        self.until(lambda: self.read_events(turn), 40)      # the message was read before the stop
+        at = time.monotonic()
+        lane.send_signal(signal.SIGTERM)
+        self.assertEqual(lane.wait(scaled(20)), 1)
+        took = time.monotonic() - at
+        if how:
+            self.assertTrue(os.path.exists(mark), "the turn did not come to its last write")
+        with open(os.path.join(self.tmp, "f.out")) as f:
+            text = f.read()
+        return self.read("runs/f-01/run.json"), self.read("fanouts/f/fanout.json"), text, took
+
+    def read_events(self, turn):
+        try:
+            with open(self.state("runs/f-01/events-%d.jsonl" % turn)) as f:
+                return "input_tokens" in f.read()
+        except OSError:
+            return False
+
+    def reading_job(self):
+        return self.box(id="f", scripts=[[[said(), ["sleep", 60]]]])
+
+    def writing_job(self):
+        return self.box("implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
+            [[["write", ["one.txt", "1\n"]], said(), result()], [said("m2", 30, 5), ["sleep", 60]]]])
+
+    def whole(self, rec, end, text, want):
+        shard = end["shards"][0]
+        self.assertEqual(shard["reason"], "signal:SIGTERM")
+        self.assertEqual((rec["tokens"], shard["tokens"], end["tokens"]), (want, want, want))
+        self.assertEqual(self.status("f")["helpers"][0]["tokens"], want)
+        self.assertNotIn("were not written", text)
+        with open(self.state("fanouts/f/events.jsonl")) as f:
+            events = [json.loads(x) for x in f]
+        self.assertEqual([e["record"]["tokens"] for e in events if e["event"] == "shard.end"],
+                         [want])
+
+    def none(self, end, text):
+        shard = end["shards"][0]
+        self.assertEqual((shard["reason"], shard["tokens"], end["tokens"]),
+                         ("signal:SIGTERM", None, None))
+        self.assertIn(self.NONE, text.splitlines())
+        self.assertIsNone(self.status("f")["helpers"][0]["tokens"])
+
+    def test_a_turn_written_at_once(self):
+        rec, end, text, _ = self.stopped(self.reading_job())
+        self.whole(rec, end, text, self.FIRST)
+
+    def test_a_turn_written_late(self):
+        rec, end, text, _ = self.stopped(self.reading_job(), last=1.0)
+        self.whole(rec, end, text, self.FIRST)
+        self.assertEqual((rec["state"], rec["rc"] is None), ("failed", False))
+
+    def test_a_later_turn_written_late(self):
+        rec, end, text, _ = self.stopped(self.writing_job(), turn=2, last=1.0)
+        self.whole(rec, end, text, dict(self.FIRST, input=40, output=7))
+
+    def test_a_turn_whose_write_does_not_end(self):
+        _rec, end, text, took = self.stopped(self.reading_job(), last=60)
+        self.none(end, text)
+        self.assertLess(took, mod("runs").STOP_SEC)     # a detached stop does not read it as deaf
+
+    def test_a_turn_whose_write_fails(self):
+        rec, end, text, _ = self.stopped(self.reading_job(), last="fails")
+        self.none(end, text)
+        self.assertEqual((rec["state"], rec["reason"], rec["tokens"]),
+                         ("failed", "error:OSError", None))
+
+    def test_a_later_turn_whose_write_fails(self):
+        """The first turn's counts alone would be too few, in either record."""
+        rec, end, text, _ = self.stopped(self.writing_job(), turn=2, last="fails")
+        self.none(end, text)
+        self.assertIsNone(rec["tokens"])
 
 
 if __name__ == "__main__":

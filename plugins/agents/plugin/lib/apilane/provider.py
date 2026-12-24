@@ -73,6 +73,24 @@ def _this_machine(host, address):
     return address.is_loopback or address.is_unspecified
 
 
+def _plain(host):
+    """`_address` of a url's host as written, refused with the words that say how to write one."""
+    try:
+        return _address(host)
+    except ValueError:
+        raise ProviderError(
+            "url: the host must be written plainly: a name of ASCII letters, digits, - and _ "
+            "(one in another script in its xn-- form), an IPv4 address of four decimal parts "
+            "with no leading zero, or an IPv6 address in brackets with no zone, not %s"
+            % ascii(host)) from None
+
+
+def _host(netloc):
+    """The host as written, brackets kept: urlsplit's own .hostname changes letters."""
+    return netloc.partition("]")[0] + "]" if netloc.startswith("[") and "]" in netloc \
+        else netloc.partition(":")[0]
+
+
 def loopback_port(url):
     """The port of a url whose host is `localhost`, `127.0.0.1` or `[::1]`, else None. The
     sandbox's one-port rule holds those three alone, so any other host that is this machine is
@@ -80,17 +98,8 @@ def loopback_port(url):
     name that resolves here by a hosts file or a name server, and this machine's own outside
     address, are another host."""
     u = _table.split(url)
-    # as written: urlsplit's own .hostname changes letters
-    host = u.netloc.partition("]")[0] + "]" if u.netloc.startswith("[") \
-        else u.netloc.partition(":")[0]
-    try:
-        address = _address(host)
-    except ValueError:
-        raise ProviderError(
-            "url: the host must be written plainly: a name of ASCII letters, digits, - and _ "
-            "(one in another script in its xn-- form), an IPv4 address of four decimal parts "
-            "with no leading zero, or an IPv6 address in brackets with no zone, not %s"
-            % ascii(host)) from None
+    host = _host(u.netloc)
+    address = _plain(host)
     if host.lower() not in ("localhost", "127.0.0.1", "[::1]"):
         if _this_machine(host, address):
             raise ProviderError("url: a worker reaches an endpoint on this machine at localhost, "
@@ -104,6 +113,11 @@ def make(provider, kind):
     if provider is None:
         return None
     if provider.faults:
+        # which hosts urlsplit itself refuses differs by the Python: each is told how to write one
+        netloc = re.split(r"[/?#]", provider.url.partition("://")[2], maxsplit=1)[0]
+        if provider.kind != "anthropic" and "@" not in netloc and netloc and \
+                _table.split(provider.url) is None:
+            _plain(_host(netloc))
         raise ProviderError(provider.words())
     if provider.kind == "anthropic":
         return None

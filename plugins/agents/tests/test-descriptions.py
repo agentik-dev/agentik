@@ -341,16 +341,19 @@ def left_out(tokens, rel):
     return False
 
 
-def searched(top, tokens, word="made-up"):
+def searched(top, tokens, word="made-up", start=None):
     """The files of which a search of top for word returns a line, each exclusion applied
-    and no link followed."""
+    and no link followed. ripgrep takes the folder it was started in, start, off a path that
+    lies beneath it before it matches an exclusion."""
     assert all(t.startswith("!**/") for t in tokens), tokens
     found = set()
     for here, _dirs, files in os.walk(top):
         for n in files:
             path = os.path.join(here, n)
             rel = os.path.relpath(path, top)
-            if os.path.islink(path) or left_out(tokens, rel):
+            seen = os.path.relpath(path, start) if start else rel
+            if os.path.islink(path) or left_out(
+                    tokens, path.lstrip(os.sep) if seen.startswith("../") else seen):
                 continue
             with open(path, errors="replace") as f:
                 if word in f.read():
@@ -359,7 +362,8 @@ def searched(top, tokens, word="made-up"):
         argv = [RG, "--hidden", "--no-ignore", "--no-messages", "-l"]
         for t in tokens:
             argv += ["--glob", t]
-        p = subprocess.run(argv + [word, top], capture_output=True, text=True, timeout=30)
+        p = subprocess.run(argv + [word, top], capture_output=True, text=True, timeout=30,
+                           cwd=start)
         real = {os.path.relpath(line, top) for line in p.stdout.splitlines()}
         assert real == found, (sorted(real), sorted(found))
     return found
@@ -880,8 +884,8 @@ class ReadHookTest(unittest.TestCase):
             put(os.path.join(ws, ".git"), "gitdir: ./%s\n" % (said or gitdir))
         return ws, dirs
 
-    def ask(self, ws, tool, ti):
-        code, out, err = read_hook(event(tool, ti, ws), root=ws, home=self.home)
+    def ask(self, ws, tool, ti, cwd=None):
+        code, out, err = read_hook(event(tool, ti, cwd or ws), root=ws, home=self.home)
         self.assertEqual((code, err), (0, ""), (tool, ti))
         got = json.loads(out or "{}").get("hookSpecificOutput", {})
         return got.get("permissionDecision", "pass"), got
@@ -1023,6 +1027,123 @@ class ReadHookTest(unittest.TestCase):
         put(os.path.join(ws, ".git"), "made-up\n")
         self.assertEqual(self.ask(ws, "Read", {"file_path": "plain.txt"})[0], "pass")
         self.assertEqual(self.ask(ws, "Grep", {"pattern": "x"})[0], "allow")
+
+    def test_v3_a_git_file_too_long_or_whose_stat_fails_refuses_every_read(self):
+        """Review 11's live mutants M1 and M5: neither file reads as a short one or as absent."""
+        text = "gitdir: ./.bare" + "\n" * 65536
+        ws, _ = self.git_ws("long", ".bare")
+        put(os.path.join(ws, ".git"), text)
+        common, dirs = self.git_ws("long2", "store/wt", "../common")
+        put(os.path.join(dirs[0], "commondir"), "../common" + "\n" * 65536)
+        loop, _ = self.git_ws("loop", ".bare")
+        os.remove(os.path.join(loop, ".git"))
+        os.symlink("loop-b", os.path.join(loop, ".git"))
+        os.symlink(".git", os.path.join(loop, "loop-b"))
+        cases = [ws, common, loop]
+        if os.geteuid() != 0:       # root reads a folder of mode 0
+            shut, dirs = self.git_ws("shut3", ".bare")
+            os.chmod(dirs[0], 0)
+            self.addCleanup(os.chmod, dirs[0], 0o700)
+            cases.append(shut)
+        for at in cases:
+            for tool, ti in (("Read", {"file_path": "plain.txt"}), ("Grep", {"pattern": "x"}),
+                             ("Glob", {"pattern": "*"})):
+                with self.subTest(ws=os.path.basename(at), tool=tool):
+                    kind, got = self.ask(at, tool, ti)
+                    self.assertEqual(kind, "deny")
+                    self.assertIn("could not read", got["permissionDecisionReason"])
+        ws, _ = self.git_ws("full", ".bare")    # the longest that is read
+        put(os.path.join(ws, ".git"), text[:65536])
+        self.assertEqual(self.ask(ws, "Read", {"file_path": "plain.txt"})[0], "pass")
+        self.each_tool_denied(ws, ".bare/config")
+
+    def test_v4_blanks_at_the_ends_of_the_folder_hold_it_with_and_without_them(self):
+        """Review 11's live mutant M4: git keeps a blank there, and another reader drops it."""
+        for name, text in (("after", "gitdir: ./.bare \t\n"), ("before", "gitdir:   ./.bare\n")):
+            ws, _ = self.git_ws(name, ".bare")
+            put(os.path.join(ws, ".git"), text)
+            for last in ("config", "credentials"):
+                self.each_tool_denied(ws, ".bare/" + last, row=name)
+        ws, dirs = self.git_ws("common", "store/wt", "../common")
+        put(os.path.join(dirs[0], "commondir"), " ../common \n")
+        self.each_tool_denied(ws, "store/common/config", row="commondir")
+
+    def linked_ws(self, name, gitdir, end, link, common):
+        """A workspace whose git folder's config is a link that leads to end, a file of the
+        workspace under a name no rule knows; beside that file, an ordinary one."""
+        ws, dirs = self.git_ws(name, gitdir, common, link)
+        at = os.path.join(ws, end)
+        put(at, "url = made-up-token\n")
+        put(os.path.join(os.path.dirname(at), "ordinary"), "made-up ordinary\n")
+        config, mid = os.path.join(dirs[-1], "config"), os.path.join(ws, "mid-link")
+        os.remove(config)
+        os.symlink(at, mid)     # by a chain: a link to a link
+        os.symlink(os.path.relpath(mid, dirs[-1]), config)
+        return ws, os.path.realpath(at)
+
+    def test_v5_the_file_a_config_is_a_link_to_is_held_where_it_lies(self):
+        """Review 11, F1: ripgrep opens no link, and returned the file under its own name."""
+        usual = ["!**/" + both_cases(n) for n in hook_constant("NAMES") + hook_constant("FOLDERS")]
+        for name, gitdir, end, link, common in (
+                ("out", ".bare", "shared/deep/cfg", False, None),
+                ("in", ".bare", ".bare/config.real", False, None),
+                ("top", ".bare", "cfg", False, None),
+                ("odd", ".bare", "my shared,{x}/c [f]g", False, None),
+                ("link", "store/repo", "shared/cfg", True, None),
+                ("common", "store/wt", "shared/cfg", False, "../common")):
+            ws, end = self.linked_ws(name, gitdir, end, link, common)
+            parts = os.path.relpath(end, os.path.realpath(ws)).split(os.sep)
+            self.each_tool_denied(ws, os.sep.join(parts), row="the file itself")
+            for start in [os.sep.join(parts[:n]) for n in range(len(parts))]:
+                if start == gitdir:     # a search from the git folder itself is refused
+                    continue
+                with self.subTest(ws=name, start=start):
+                    kind, got = self.ask(ws, "Grep", {"pattern": "made-up", "path": start})
+                    self.assertEqual(kind, "allow")
+                    new = got["updatedInput"]
+                    held = os.path.relpath(end, new["path"])
+                    found = searched(new["path"], tokens_of(new["glob"]))
+                    self.assertNotIn(held, found)
+                    self.assertIn(os.path.join(os.path.dirname(held), "ordinary"), found)
+                    self.assertIn(held, searched(new["path"], usual))       # the control
+
+    def test_v5_the_same_for_a_git_folder_of_the_workspace_itself(self):
+        ws = os.path.join(self.tmp, "own")
+        put(os.path.join(ws, ".git", "HEAD"), "made-up ref\n")
+        put(os.path.join(ws, "shared", "cfg"), "url = made-up-token\n")
+        put(os.path.join(ws, "plain.txt"))
+        os.symlink("../shared/cfg", os.path.join(ws, ".git", "config"))
+        self.each_tool_denied(ws, "shared/cfg")
+        kind, got = self.ask(ws, "Grep", {"pattern": "made-up"})
+        self.assertEqual(kind, "allow")
+        new = got["updatedInput"]
+        self.assertEqual(searched(new["path"], tokens_of(new["glob"])),
+                         {"plain.txt", os.path.join(".git", "HEAD")})
+
+    def test_v6_a_search_holds_them_wherever_ripgrep_starts(self):
+        """Review 11, N1: started between the searched folder and the file, ripgrep matches an
+        exclusion on what is left of the path. The file's own folder is held where it is the
+        event's cwd; elsewhere only the name alone would do, which leaves out ordinary files."""
+        ws, dirs = self.git_ws("starts", "a/store/wt", "../common")
+        put(os.path.join(ws, "src", "config"), "made-up ordinary\n")
+        put(os.path.join(ws, "a", "shared", "cfg"), "url = made-up-token\n")
+        os.remove(os.path.join(dirs[1], "config"))
+        os.symlink("../../shared/cfg", os.path.join(dirs[1], "config"))
+        top = os.path.realpath(ws)
+        held = {"a/shared/cfg", "a/store/wt/config", "a/store/wt/credentials",
+                "a/store/common/credentials"}
+        for cwd in ("", "a", "a/store", "a/store/wt", "a/store/common", "a/shared", "src"):
+            kind, got = self.ask(ws, "Grep", {"pattern": "made-up", "path": top},
+                                 cwd=os.path.join(ws, cwd))
+            self.assertEqual(kind, "allow")
+            tokens = tokens_of(got["updatedInput"]["glob"])
+            for at in ("/", top, *(os.path.join(top, x) for x in ("a", "a/store", "src", cwd) if x)):
+                with self.subTest(cwd=cwd, start=os.path.relpath(at, top)):
+                    found = searched(top, tokens, start=at)
+                    self.assertEqual(found & held, set())
+                    self.assertLessEqual({"plain.txt", "src/a.py", "a/store/wt/HEAD"}, found)
+            if not cwd:
+                self.assertIn("src/config", searched(top, tokens))
 
     def test_h8_an_event_the_hook_cannot_read(self):
         bad = [(event("Read", None, self.ws), self.ws),

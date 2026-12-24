@@ -28,6 +28,9 @@ LIVE_SCHEMA = "agentik.api.live/1"
 BEAT_SEC = 10
 CHECK_BEAT_SEC = 1    # n203: the live record's rewrite while a helper's check command runs
 STOP_GRACE_SEC = 2
+# How long the end of a job on an endpoint waits, over all its helpers, for a turn that a stop ended
+# to write its counts. With the stop's own two graces it stays inside `runs.STOP_SEC`.
+COUNTS_SEC = 4
 SESSION_RE = re.compile(r"^[A-Za-z0-9-]{1,128}\Z")
 STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 
@@ -623,6 +626,8 @@ class _Slot(object):
         self.child = None       # on an endpoint, the process of its turn, while it holds a place
         self.waiting = False    # its turn waits for a place of its provider's, or a stop ended that
         self.place = None       # the place its first turn holds
+        # on an endpoint: False from a turn's start until its record, its counts with it, is written
+        self.whole = None
         self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
                      "round": 0, "rounds": None, "check": None, "check_sec": None, "turns": 0,
                      "cost_usd": 0.0, "last": None, "branch": None, "head": None,
@@ -828,7 +833,8 @@ class _Run(object):
             if getattr(slot, "ended_event", False) or slot.result is None:
                 return
             slot.ended_event = True
-        rec = dict(slot.result._asdict())
+        # a stopped helper's result was made before its turn wrote its counts
+        rec = dict((self._named(slot, slot.result) if self.free else slot.result)._asdict())
         if slot.wrec is not None:
             rec["write"] = slot.wrec
         self.turns_sum(slot)
@@ -906,12 +912,29 @@ class _Run(object):
 
     def _named(self, slot, result):
         """The result with its provider's name, where the job names one, and the tokens its
-        run.json holds, where that is an endpoint."""
+        run.json holds, where that is an endpoint: None while a turn has not written its own there,
+        never what the turns before it add up to (R40)."""
         if getattr(slot, "choice", None) is None:
             return result
         rec = _runs._read_own(os.path.join(self.roots.state, "runs", slot.run, "run.json")) or {}
         return ProviderResult(*result[:len(ShardResult._fields)], provider=slot.choice.name,
-                              tokens=rec.get("tokens") if self.free else None)
+                              tokens=rec.get("tokens") if self.free and
+                              getattr(slot, "whole", None) is not False else None)
+
+    def final_counts(self, slots):
+        """On an endpoint, each helper's result with the counts its record ends with. A stop gives
+        a helper its result while the turn still writes that record, so its thread is waited for
+        first, `COUNTS_SEC` in all; a turn whose counts are not written then, or whose write
+        failed, has none, and `counts.none` says so."""
+        end = time.monotonic() + COUNTS_SEC
+        for slot in slots:
+            if slot.thread is not None:
+                slot.thread.join(max(0.0, end - time.monotonic()))
+            slot.result = self._named(slot, slot.result)
+            if slot.thread is not None and not slot.thread.is_alive():
+                self.shard_end(slot)    # one that ended before the stop gave it a result said none
+            if slot.whole is not None and slot.result.tokens is None:
+                self.emit("counts.none", run=slot.run, label=slot.shard.label)
 
     def _book(self, slot, result):
         if self.free:       # R19: no line of the day's log, and no pool
@@ -1144,9 +1167,17 @@ class _Run(object):
                 place.began(child)
         if self.free:
             kwargs.update(provider=slot.choice.endpoint, grant_usd=0.0)
+            slot.whole = False
         kwargs.update(began=began)      # R41: the lane knows the turn's process by its handle
         try:
-            return run_shard(shard, **kwargs)
+            raw = run_shard(shard, **kwargs)
+            if self.free:
+                slot.whole = True
+            return raw
+        except Exception:
+            if self.free:       # its own counts are lost, and the earlier turns' alone are too few
+                self._rewrite_run(slot.run, lambda rec: rec.update(tokens=None))
+            raise
         finally:
             if place is not None:
                 place.free()
@@ -1750,8 +1781,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                     finally:
                         state.trial_phase(None)
                     _progress.trial(events, tried)
-            for slot in slots if free else ():      # a stopped turn's tokens, its record whole
-                slot.result = state._named(slot, slot.result)
+            if free:
+                state.final_counts(slots)
             spent = round(state.pool.settled, 6)
             booked[0] = None     # the settle below is the one; a raise in it is not settled twice
             if not free:
