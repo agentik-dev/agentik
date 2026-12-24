@@ -79,10 +79,12 @@ _SUITE_RUNNER_RE = re.compile(
 READ_GUARD_BYTES = 64 * 1024
 READ_GUARD_LINES = 250
 HANDOVER_LATCH = "handover.latch"
-# hooks.md: `decision` is required and an unrecognized one is logged as a hook error;
-# `ask` prompts only where the owner has not chosen Always Allow, the documented
-# equivalent of the permission flow the tool had before the hook matched it.
+# The answers where the hook has no objection. `PASS_THROUGH` is for a tool with a path to
+# check, `read_file`: agy's hooks.md says that `ask` respects a saved Always Allow there.
 PASS_THROUGH = {"decision": "ask"}
+# `swarm` has no static permission resource. Since agy 1.5.27 an `ask` on such a tool prompts at
+# every call, whatever the owner saved, and is a denial in a headless run.
+SWARM_ALLOW = {"decision": "allow"}
 
 
 def _hook_contract(resolved, payload, env=None):
@@ -1091,16 +1093,16 @@ def swarm_names(args):
 def _guard_swarm_call(payload, args, cwd, env):
     """PreToolUse on `swarm`: deny a new wave past the cutoff or any add past the drain cap.
 
-    Returns `PASS_THROUGH` (`ask`, which honors the owner's Always Allow cache) when
-    the call may proceed. The roster itself is recorded in PostToolUse, once the call
-    has succeeded.
+    Returns `SWARM_ALLOW` when the call may proceed, never `ask`: since agy 1.5.27 that
+    would prompt at every call and deny a headless one. The roster itself is recorded in
+    PostToolUse, once the call has succeeded.
     """
     cid = payload.get("conversationId")
     action = str(args.get("action") or "")
     if not cid or not valid_conversation_id(cid) or action != "add":
-        return dict(PASS_THROUGH)
+        return dict(SWARM_ALLOW)
     if env.get("AGENTIK_ALLOW_SWARM_WAVE") == "1":
-        return dict(PASS_THROUGH)
+        return dict(SWARM_ALLOW)
     meter = read_meter(cid, env) or {}
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
@@ -1128,7 +1130,7 @@ def _guard_swarm_call(payload, args, cwd, env):
                 % (int(round(tokens / 1000.0)), int(round(cutoff / 1000.0)), waves + 1)
             ),
         }
-    return dict(PASS_THROUGH)
+    return dict(SWARM_ALLOW)
 
 
 def _record_swarm_call(payload, args, env):
