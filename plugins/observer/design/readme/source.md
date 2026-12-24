@@ -15,7 +15,7 @@ agentik-observer does, deterministically, with no model and no tokens.
 ## What it does
 
 The tool has seven verbs.
-In version `0.11.1` all seven work, and a band above each session's prompt shows the watch's headline.
+In version `0.11.2` all seven work, and a band above each session's prompt shows the watch's headline.
 
 | verb | what it does | writes |
 |---|---|---|
@@ -98,7 +98,7 @@ It costs no tokens and never moves `report`'s cursor.
 
 ```
 $ agentik observer doctor
-agentik-observer 0.11.1
+agentik-observer 0.11.2
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -233,7 +233,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.11.1`, watching both Claude Code and Antigravity (`agy`) sessions with headless `/swarm` hierarchy, PID-to-CID correlation, project-tree grouping, multi-bucket `USAGE / QUOTA` gauges, unified verdicts, `cd <repo> && agy -r <cid>` paste lines, and `headline.json` shared with Claude Code's band and `agentik harness statusline`; each Claude Code session reads its own login's reset; slice 5 added the band above every session's prompt; slice 4 completed `status`, `report`, `findings` and `watch` over the fixtures.
+Status: version `0.11.2`, watching both Claude Code and Antigravity (`agy`) sessions with headless `/swarm` hierarchy, PID-to-CID correlation, project-tree grouping, multi-bucket `USAGE / QUOTA` gauges, unified verdicts, `cd <repo> && agy -r <cid>` paste lines, and `headline.json` shared with Claude Code's band and `agentik harness statusline`; each Claude Code session reads its own login's reset; slice 5 added the band above every session's prompt; slice 4 completed `status`, `report`, `findings` and `watch` over the fixtures.
 
 | surface | state |
 |---|---|
