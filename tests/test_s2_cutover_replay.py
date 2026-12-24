@@ -548,6 +548,30 @@ class Refused(Base):
         self.refused(m, top, "root-ledger: DECISIONS.md")
 
 
+class NoImport(Base):
+    """R45 (row s2-cutover-ancestry-refusal), at the import's root: a repository that holds no
+    import.lock at HEAD is no import, and the cutover alone refuses it."""
+
+    def test_a_top_with_no_import_lock_at_head(self):
+        m, top = Machine("no-lock"), sound_import("no-lock/code/suite")
+        text = (top / "import.lock").read_bytes()
+        git(top, "rm", "-q", "--", "import.lock")
+        git(top, "commit", "-q", "-m", "no import.lock")
+        (top / "import.lock").write_bytes(text)         # the disk's copy is no part of HEAD
+        shape = Shape(m, "root", top)
+
+        def standing():
+            return (m.versions(), m.installed.read_bytes(), m.file.read_bytes(), m.calls(),
+                    shape.lists())
+
+        before = standing()
+        p = m.cutover(top)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)      # make's own, for a line's 1
+        self.assertRegex(p.stderr, r"local-marketplace\] Error 1\b")
+        self.assertIn("ancestry: refused: no-import-lock: %s: " % top, p.stderr)
+        self.assertEqual(standing(), before)
+
+
 class Governed(Base):
     """Q3, in a governed repository on a machine whose import is sound. A plugin is the machine's,
     so one upgrade takes every repository on it: the shapes stand together, and the upgrade runs

@@ -60,6 +60,41 @@ def plant_all(code, plugins):
             plant(code, p["name"], p.get("description"))
 
 
+def plant_import(code, plugins):
+    """`code` as the import the cutover needs (row s2-cutover-replay, R45): each published plugin
+    in its component, and import.lock, a final tag a component and the root ledger at HEAD."""
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.path.dirname(code), "LANG": "en_US.UTF-8",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "Test", "GIT_COMMITTER_NAME": "Test",
+           "GIT_AUTHOR_EMAIL": "test" + "@example.invalid",
+           "GIT_COMMITTER_EMAIL": "test" + "@example.invalid"}
+
+    def git(*args):
+        return subprocess.run(["git", "-C", code] + list(args), check=True, env=env,
+                              capture_output=True, text=True).stdout.strip()
+
+    prefixes = {p["name"]: p["source"][len("./"):-len("/plugin")] for p in plugins}
+    files = {"%s/plugin/.claude-plugin/plugin.json" % prefixes[p["name"]]: json.dumps(
+        {"name": p["name"], "version": "0.1.0", "description": p.get("description")}) for p in plugins}
+    files.update({
+        "components.tsv": "".join("%s\t%s\tmade-up\n" % row for row in prefixes.items()),
+        ".claude-plugin/marketplace.json": FILE.read_text(encoding="utf-8"),
+        "DECISIONS.md": "---\nformat: 2\n---\n# Decisions\n", "decisions/log.jsonl": "{}\n"})
+    os.mkdir(code)
+    git("init", "-q", "-b", "main")
+    for step in (files, None):
+        if step is None:                 # the lock names the commit the first step made
+            first = git("rev-parse", "HEAD")
+            for name in prefixes:
+                git("tag", name + "-final", first)
+            step = {"import.lock": "".join("%s\t%s\t%s\n" % (n, p, first) for n, p in prefixes.items())}
+        for rel, text in step.items():
+            Path(code, rel).parent.mkdir(parents=True, exist_ok=True)
+            Path(code, rel).write_text(text, encoding="utf-8")
+        git("add", "-f", "--", *step)
+        git("commit", "-q", "-m", "made up")
+
+
 def check(*args, cwd=ROOT):
     p = subprocess.run([str(CHECK), *args], capture_output=True, text=True, cwd=cwd)
     return p.returncode, p.stdout, p.stderr
@@ -271,15 +306,17 @@ class MarketplaceTest(unittest.TestCase):
 
     def make_local(self, overlay):
         """`make local-marketplace` with every input under the temp dir, the
-        owner's overlay never among them."""
+        owner's overlay and the installed plugins of the real home never among them."""
         out = os.path.join(self.tmp.name, "market")
         code_dir = os.path.join(self.tmp.name, "code")
-        plant_all(code_dir, self.data["plugins"])
-        subprocess.run(["git", "init", "-q", code_dir], check=True)  # hq ADR 163: a repository's top
+        if not os.path.exists(code_dir):
+            plant_import(code_dir, self.data["plugins"])
+        home = os.path.join(self.tmp.name, "home")
         p = subprocess.run(["make", "-s", "-C", str(ROOT), "local-marketplace",
                             "AGENTIK_MARKETPLACE_DIR=" + out, "AGENTIK_CODE=" + code_dir,
-                            "AGENTIK_MARKETPLACE_OVERLAY=" + overlay],
-                           capture_output=True, text=True)
+                            "PREFIX=" + home, "AGENTIK_MARKETPLACE_OVERLAY=" + overlay],
+                           capture_output=True, text=True,
+                           env=dict(os.environ, HOME=home, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude")))
         return p, Path(out, ".claude-plugin", "marketplace.json"), code_dir
 
     def test_make_local_marketplace_absent_overlay(self):
@@ -288,9 +325,11 @@ class MarketplaceTest(unittest.TestCase):
         self.assertTrue(p.stdout.endswith(", 9 plugins, valid\n"), p.stdout)
         written = json.loads(path.read_text())
         urls = {p["name"]: p["source"]["url"] for p in written["plugins"]}
-        self.assertEqual(urls, {t: Path(code_dir, "agentik-" + t).as_uri() for t in TOOLS})
+        # R45: the cutover takes an import alone, whose tools are components of the one repository
+        self.assertEqual(urls, {t: Path(code_dir).as_uri() for t in TOOLS})
         expected = dict(self.data, plugins=[
-            dict(p, source={"source": "git-subdir", "url": urls[p["name"]], "path": "plugin"})
+            dict(p, source={"source": "git-subdir", "url": urls[p["name"]],
+                            "path": p["source"][len("./"):]})
             for p in self.data["plugins"]])
         self.assertEqual(path.read_bytes(), (json.dumps(expected, indent=2) + "\n").encode())
 
@@ -299,16 +338,17 @@ class MarketplaceTest(unittest.TestCase):
                      "source": "git-subdir", "path": "plugin",
                      "url": "https://github.com/agentik-dev/agentik-extra.git"},
                  "description": "A made-up plugin whose repo is not public."}
-        plant(os.path.join(self.tmp.name, "code"), "extra", extra["description"])
+        plant(self.tmp.name, "extra", extra["description"])     # a checkout beside the import
         p, path, code_dir = self.make_local(self.write({"plugins": [extra]}, "overlay.json"))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(p.stdout.endswith(", 10 plugins, valid\n"), p.stdout)
         plugins = json.loads(path.read_text())["plugins"]
         self.assertEqual(len(plugins), 10)
-        self.assertEqual(plugins[9]["source"]["url"], Path(code_dir, "agentik-extra").as_uri())
-        for p in plugins:
-            p["source"]["url"] = "https://github.com/agentik-dev/agentik-%s.git" % p["name"]
-        self.assertEqual(plugins, objects(self.data["plugins"]) + [extra])
+        self.assertEqual(plugins[9]["source"]["url"], Path(self.tmp.name, "agentik-extra").as_uri())
+        extra["source"]["url"] = plugins[9]["source"]["url"]
+        self.assertEqual(plugins, [
+            dict(p, source={"source": "git-subdir", "url": Path(code_dir).as_uri(),
+                            "path": p["source"][len("./"):]}) for p in self.data["plugins"]] + [extra])
 
     def test_make_local_marketplace_bad_overlay_fails(self):
         p, path, _ = self.make_local(os.path.join(self.tmp.name, "none.json"))
