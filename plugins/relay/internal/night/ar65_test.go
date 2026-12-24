@@ -14,6 +14,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/queue"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // The usage limit pauses the night (usage-limit-resume r1 §2, §4; AR65):
@@ -109,12 +110,13 @@ func ar65End(t *testing.T, res chan *night.Night) *night.Night {
 	}
 }
 
-// ar65Until polls cond for at most 10 s.
+// ar65Until polls cond for at most 10 s through testtime.Scaled.
 func ar65Until(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	for end := time.Now().Add(10 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+	wait := testtime.Scaled(10 * time.Second)
+	for end := time.Now().Add(wait); !cond(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
-			t.Fatalf("waited 10 s for %s", what)
+			t.Fatalf("waited %s for %s", wait, what)
 		}
 	}
 }
