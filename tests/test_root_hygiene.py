@@ -235,6 +235,85 @@ class RangeTest(RootHygieneBase):
         """As the identity row's name: the component's read drops the message row's path too."""
         self.assert_component_file_is_red("(commit message)")
 
+    def ignored_by_the_merge(self):
+        """A merge that writes note.txt with a term and a `.gitignore` that covers it, the note
+        first, since git's own add refuses a path already ignored."""
+        return self.conflict({"main.md": "one of both\n", "note.txt": "ask %s\n" % TERM,
+                              ".gitignore": "note.txt\n"})
+
+    def test_a_merges_file_its_own_gitignore_covers_is_red(self):
+        sha = self.ignored_by_the_merge()
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(),
+                         ["%s  note.txt  person  1" % sha[:12],
+                          "commits: 4 scanned, 1 with a hit: %s" % sha[:12]])
+
+    def test_a_merges_ignored_file_is_red_though_a_later_commit_removes_its_term(self):
+        sha = self.ignored_by_the_merge()
+        (self.mono / "note.txt").write_text("fine\n")
+        me = dict(ENV, GIT_AUTHOR_EMAIL=NOREPLY, GIT_COMMITTER_EMAIL=NOREPLY)
+        subprocess.run(["git", "commit", "-q", "-m", "the term removed", "--", "note.txt"],
+                       cwd=str(self.mono), env=me, check=True)
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(),
+                         ["%s  note.txt  person  1" % sha[:12],
+                          "commits: 5 scanned, 1 with a hit: %s" % sha[:12]])
+
+    def users_ignore_file_covers(self, name):
+        """git reads the user's own ignore file though no global config is read: here one of a
+        HOME made for the test, never the machine's, that covers `name`."""
+        home = self.tmp / "ignore-home"
+        (home / ".config" / "git").mkdir(parents=True)
+        (home / ".config" / "git" / "ignore").write_text(name + "\n")
+        self.env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"))
+        self.assertEqual(subprocess.run(["git", "check-ignore", "-q", "--no-index", name],
+                                        cwd=str(self.mono), env=self.env).returncode, 0)
+
+    def test_a_merges_file_the_users_ignore_file_covers_is_red(self):
+        self.users_ignore_file_covers("made-up.local.json")
+        sha = self.conflict({"main.md": "one of both\n",
+                             "made-up.local.json": "ask %s\n" % TERM})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(),
+                         ["%s  made-up.local.json  person  1" % sha[:12],
+                          "commits: 4 scanned, 1 with a hit: %s" % sha[:12]])
+
+    def test_a_merges_ignored_file_a_parent_holds_is_not_read_as_new(self):
+        """The scratch repository's first commit takes the ignored file too, so its path, which
+        a parent before the range holds, is not scanned as one the merge adds."""
+        name = TERM + "-note.txt"
+        self.users_ignore_file_covers(name)
+        since = commit(self.mono, {name: "fine\n"}, "a path before the range")
+        self.conflict({"main.md": "one of both\n", name: "fine and changed\n"})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % since)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.last(out), "commits: 4 scanned, 0 with a hit")
+
+    def test_a_merges_file_the_scratch_commit_lacks_leaves_the_merge_red(self):
+        """A stand-in git, first on PATH, takes one path out of the scratch index before the
+        content's commit: no cause is named, the file goes unread, and the merge is not clean."""
+        folder = self.tmp / "drop-git"
+        folder.mkdir()
+        fake, dropped = folder / "git", folder / "dropped"
+        real = shutil.which("git")
+        fake.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in *'commit -q --allow-empty --no-verify -m merge content')\n"
+            "  '%s' rm -q -f --cached -- note.txt && echo note.txt >> '%s' ;;\n"
+            "esac\n"
+            "exec '%s' \"$@\"\n" % (real, dropped, real))
+        fake.chmod(0o755)
+        self.env["PATH"] = str(folder) + os.pathsep + self.env.get("PATH", "")
+        sha = self.conflict({"main.md": "one of both\n", "note.txt": "ask %s\n" % TERM})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(dropped.read_text(), "note.txt\n")
+        self.assertNotIn("note.txt", out.stdout)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.last(out), "commits: 4 scanned, 1 with a hit: %s" % sha[:12])
+
     def test_a_merge_that_brings_its_parents_lines_alone_is_clean(self):
         git(self.mono, "checkout", "-q", "-b", "side")
         side = commit(self.mono, {"side.md": "ask %s\n" % TERM}, "a side hit")
