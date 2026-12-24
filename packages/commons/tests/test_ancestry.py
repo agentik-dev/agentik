@@ -974,6 +974,30 @@ class MakeLocalMarketplace(unittest.TestCase):
                 self.assertIn("ancestry: refused: no-repository: %s" % code, p.stderr)
                 self.assertEqual((p.stdout, snapshot(t.home, t.market, t.path, plain)), ("", before))
 
+    def test_make_local_marketplace_with_no_import_lock_at_head_writes_nothing(self):
+        """Row s2-cutover-replay, R45: a repository is not enough, it must hold the import."""
+        gone, only, case = self.top("lock-gone"), self.top("lock-on-disk"), self.top("lock-case")
+        for t in (gone, only, case):
+            text = (t.path / "import.lock").read_text(encoding="utf-8")
+            t.commit({}, "no import.lock", remove=("import.lock",))
+        only.write({"import.lock": text})                 # on the disk and in the index alone
+        only.git("add", "-f", "--", "import.lock")
+        case.commit({"Import.lock": text}, "a case variant")
+        empty = self.top("lock-empty")
+        Git(empty.path)                                   # `git init` in a plain folder, no commit
+        for t in (gone, only, case, empty):
+            for stands in (False, True):
+                with self.subTest(top=t.path.name, stands=stands):
+                    if stands:
+                        (t.market / ".claude-plugin").mkdir(parents=True)
+                        (t.market / ".claude-plugin" / "marketplace.json").write_text("old\n")
+                    before = snapshot(t.home, t.market, t.path)
+                    p = self.make(t)
+                    self.assertNotEqual(p.returncode, 0, p.stdout)
+                    self.assertIn("ancestry: refused: no-import-lock: %s: " % t.path, p.stderr)
+                    self.assertEqual((p.stdout, snapshot(t.home, t.market, t.path)), ("", before))
+                    self.assertEqual(t.market.exists(), stands)
+
     def test_make_local_marketplace_answers_on_a_fifo(self):
         t = self.top("fifo")                              # R12
         t.installed.unlink()
