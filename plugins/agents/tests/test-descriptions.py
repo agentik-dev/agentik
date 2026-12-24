@@ -1243,6 +1243,21 @@ class ReadHookTest(unittest.TestCase):
         self.assertIn("config/app.txt", found)
         self.assertEqual({f for f in found if f.startswith(".bare")}, {".bare/HEAD"})
 
+    def test_v9_a_name_with_no_ascii_letter_leaves_out_itself_alone(self):
+        """V1's N3: each such part was *, so the exclusion of a/b was that of every file so deep."""
+        for n, end in enumerate(("\u043e\u0431\u0449/\u0444", "\u0444", "\u8a2d\u5b9a/\u503c", "(, )y/[ ]1",
+                                 "caf\u00e9/the\u0301", "\u0928\u093f/\u2014x")):
+            ws, dirs = self.git_ws("letters-%d" % n, ".bare")
+            put(os.path.join(ws, "src", "deep", "b.py"), "made-up ordinary\n")
+            put(os.path.join(ws, end), "made-up-token\n")
+            os.remove(os.path.join(dirs[0], "config"))
+            os.symlink(os.path.join(ws, end), os.path.join(dirs[0], "config"))
+            for start in ("", "/", os.path.dirname(end), "src"):
+                with self.subTest(end=end, start=start):
+                    self.assertEqual(self.grepped(ws, start),
+                                     {"plain.txt", "src/a.py", "src/deep/b.py", ".bare/HEAD"})
+            self.each_tool_denied(ws, end)
+
     def test_h8_an_event_the_hook_cannot_read(self):
         bad = [(event("Read", None, self.ws), self.ws),
                (event("Read", "file_path", self.ws), self.ws),

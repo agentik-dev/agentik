@@ -363,18 +363,24 @@ def below(path, folder):
 
 def leave_out(folder, parts):
     # The exclusion for the file parts beneath the searched folder: each part as its folder
-    # lists it, a letter as its two cases, and a run of anything but a letter, a digit, a dot,
-    # a dash or an underscore as *, since the tool splits a glob at a blank and at a comma and
-    # reads a bracket and a brace; the wider match leaves out more, never less. A part its
-    # folder lists under more than one name is * whole.
+    # lists it, an ASCII letter as its two cases, and any other letter, a digit, a dot, a dash
+    # or an underscore as it is. The tool splits a glob at a blank and at a comma and reads a
+    # bracket and a brace, so every other ASCII character is ?, any one, and a run of the rest
+    # is *; the wider match leaves out more, never less. A part its folder lists under more
+    # than one name is * whole.
     out, here = [], folder
     for p in parts:
         ls = listed(here, p) or [p]
-        out.append(re.sub(r"\*+", "*", "".join(
-            both(c) if c.isascii() and (c.isalnum() or c in "._-") else "*"
-            for c in (ls[0] if len(ls) == 1 else "*"))))
+        out.append(re.sub(r"\*+", "*", "".join(map(
+            glob_of, ls[0])) if len(ls) == 1 else "*"))
         here = os.path.join(here, p)
     return "!**/" + "/".join(out)
+
+
+def glob_of(c):
+    if c.isascii():
+        return both(c) if c.isalnum() or c in "._-" else "?"
+    return c if unicodedata.category(c)[0] in "LMN" else "*"
 
 
 def ordinary(folder, path):
