@@ -1004,6 +1004,7 @@ class RaiseInFlightTest(Writers):
 
         def run_shard(shard, **k):
             p = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+            k["began"](p)       # R41: the lane knows the worker by its handle, never run.json
             self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait()))
             procs[k["number"]] = p
             self.record(shard, k, pid=p.pid)
@@ -1099,6 +1100,7 @@ class SecondFaultTest(Writers):
                 return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None,
                                         "m")
             p = subprocess.Popen(["/bin/sleep", sleep], start_new_session=True)
+            k["began"](p)       # R41: the lane knows the worker by its handle, never run.json
             self.procs[m] = p
             RUN._write_json(os.path.join(rd, "run.json"), dict(rec, pid=p.pid))
             self.started.set()
