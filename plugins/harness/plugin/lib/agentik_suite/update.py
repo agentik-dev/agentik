@@ -84,6 +84,8 @@ GITHUB = re.compile(r"(?:(?:https|ssh)://(?:[^/@\s]+@)?github\.com/|(?:[^/@:\s]+
 PACKAGE = re.compile(r"(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9._-]*\Z", re.I)
 VENDOR = os.path.join("lib", "_vendor")
 HASHES = "MANIFEST.sha256"
+SKIPPED = {"__pycache__", ".git"}  # the folders below a plugin's that no fingerprint reads, and its files:
+UNREAD = re.compile(r"\.git\Z|\.DS_Store\Z|.*\.pyc\Z", re.S)
 HASH_ROW = re.compile(r"([0-9a-f]{64})  (\S.*)\Z")
 
 
@@ -305,34 +307,174 @@ def unlisted(root):
     return None
 
 
-# R35: the keys of uv's requirement row, by where it is from; each value a double-quoted string
+# R35: the keys of uv's requirement row, by where it is from; each value a string
 RECEIPT_KEYS = {None: {"specifier", "index"}, "git": {"subdirectory", "rev", "tag", "branch"},
                 "url": {"subdirectory"}, "directory": set(), "editable": set(), "path": set()}
-RECEIPT_PAIR = re.compile(r'\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*("(?:[^"\\\n]|\\.)*"|\[\s*(?:"[^"\n]*"\s*,?\s*)*\])\s*(?:,|\Z)')
 
 
-def receipt_row(row):
-    """{key: value} of one inline table of uv's receipt, or None where it cannot be read whole:
-    a value that is no double-quoted string (or `extras`' list of them), or a key outside its
-    kind's (R35)."""
-    body, found, at = row.strip()[1:-1], {}, 0
-    while body[at:].strip():
-        pair = RECEIPT_PAIR.match(body, at)
-        if not pair or pair.group(1) in found:
-            return None
-        key, value = pair.group(1), pair.group(2)
-        if value.startswith("[") != (key == "extras"):
-            return None
-        try:
-            found[key] = value if key == "extras" else json.loads(value)
-        except ValueError:
-            return None
-        at = pair.end()
-    kinds = [k for k in RECEIPT_KEYS if k and k in found]
-    if len(kinds) > 1 or "name" not in found:
+class Inline(dict):
+    """An inline table, whole where it ends: no later line adds to it."""
+
+
+class Rows(list):
+    """An array that `[[headers]]` make, the one kind that a later line goes on with."""
+
+
+class Toml:
+    """A strict reader of the TOML that uv writes, since the interpreter this runs under has none
+    (R57): tables, arrays of tables, dotted and quoted keys, arrays, inline tables, comments, and
+    strings on one line. What else it meets (a multi-line string, a key given twice, a date with a
+    space) is a ValueError, so a text is read whole or not at all. A bare value (a number, a
+    boolean, a date) is kept as the 1-tuple of its text, so it is never a string."""
+    BLANK = re.compile(r"[ \t]*(?:#[^\n]*)?")
+    LINES = re.compile(r"(?:[ \t\n]|#[^\n]*)*")
+    KEY = re.compile(r"[A-Za-z0-9_-]+")
+    BASIC = re.compile(r'"(?:[^"\\\x00-\x08\x0a-\x1f\x7f]|\\(?:[btnfr"\\]|u(?![dD][89a-fA-F])[0-9A-Fa-f]{4}))*"')
+    LITERAL = re.compile(r"'[^'\x00-\x08\x0a-\x1f\x7f]*'")
+    BARE = re.compile(r"true|false|[+-]?(?:inf|nan)|[+-]?[0-9][0-9A-Za-z_.:+-]*")
+
+    def __init__(self, text):
+        self.text, self.at = text.replace("\r\n", "\n"), 0
+
+    def take(self, pattern):
+        """What `pattern` matches here, passed over; None where it does not match."""
+        found = pattern.match(self.text, self.at)
+        if found:
+            self.at = found.end()
+        return found and found.group(0)
+
+    def sign(self, word):
+        """True where `word` stands here, blanks before it aside; it is passed over."""
+        self.take(re.compile(r"[ \t]*"))
+        if self.text.startswith(word, self.at):
+            self.at += len(word)
+            return True
+        return False
+
+    def need(self, word):
+        if not self.sign(word):
+            raise ValueError("no %s at character %d" % (word, self.at))
+
+    def string(self):
+        found = self.take(self.BASIC)
+        if found:
+            return json.loads(found, strict=False)
+        found = self.take(self.LITERAL)
+        return found and found[1:-1]
+
+    def key(self):
+        """The parts of a key, dotted or not."""
+        parts = []
+        while not parts or self.sign("."):
+            self.take(re.compile(r"[ \t]*"))
+            part = self.string()
+            part = self.take(self.KEY) if part is None else part
+            if part is None:
+                raise ValueError("no key at character %d" % self.at)
+            parts.append(part)
+        return parts
+
+    def value(self):
+        self.take(re.compile(r"[ \t]*"))
+        found = self.string()
+        if found is not None:
+            return found
+        if self.sign("["):
+            items = []
+            while True:
+                self.take(self.LINES)
+                if self.sign("]"):
+                    return items
+                items.append(self.value())
+                self.take(self.LINES)
+                if not self.sign(","):
+                    self.need("]")
+                    return items
+        if self.sign("{"):
+            table = Inline()
+            while not self.sign("}"):
+                if table:
+                    self.need(",")
+                self.pair(table)
+            return table
+        found = self.take(self.BARE)
+        if not found:
+            raise ValueError("no value at character %d" % self.at)
+        return (found,)
+
+    @staticmethod
+    def below(table, part):
+        """The table `part` of `table`, made where it is not there; of an array of
+        tables, its last."""
+        table = table.setdefault(part, {})
+        table = table[-1] if isinstance(table, Rows) else table
+        if not isinstance(table, dict) or isinstance(table, Inline):
+            raise ValueError("%s is no table" % part)
+        return table
+
+    def pair(self, table):
+        parts = self.key()
+        self.need("=")
+        for part in parts[:-1]:
+            table = self.below(table, part)
+        if parts[-1] in table:
+            raise ValueError("%s is given twice" % parts[-1])
+        table[parts[-1]] = self.value()
+
+    def read(self):
+        """The document's top table."""
+        top, seen = {}, set()
+        table = top
+        while True:
+            self.take(self.LINES)
+            if self.at == len(self.text):
+                return top
+            if self.sign("[["):
+                parts = self.key()
+                self.need("]]")
+                table = top
+                for part in parts[:-1]:
+                    table = self.below(table, part)
+                rows = table.setdefault(parts[-1], Rows())
+                if not isinstance(rows, Rows):
+                    raise ValueError("%s is no array of tables" % parts[-1])
+                table = {}
+                rows.append(table)
+                seen = {x for x in seen if x[:len(parts)] != tuple(parts)}
+            elif self.sign("["):
+                parts = self.key()
+                self.need("]")
+                if tuple(parts) in seen:
+                    raise ValueError("%s is given twice" % parts[-1])
+                seen.add(tuple(parts))
+                table = top
+                for part in parts:
+                    table = self.below(table, part)
+            else:
+                self.pair(table)
+            self.take(self.BLANK)
+            if self.at < len(self.text) and self.text[self.at] != "\n":
+                raise ValueError("more than one value on a line at character %d" % self.at)
+
+
+def receipt_row(text):
+    """{key: value} of the one row of uv's receipt that requires the observer, or None where the
+    text is not read whole, the row is not the only one of the name (R52), or it holds a key
+    outside its kind's or a value of another type (R35)."""
+    try:
+        rows = Toml(text).read()["tool"]["requirements"]
+        if isinstance(rows, Rows) or not all(isinstance(r["name"], str) for r in rows):
+            return None                  # uv writes the rows as inline tables, never under a header
+        found, = [r for r in rows if r["name"] == "agentik-observer"]
+    except (ValueError, KeyError, TypeError, RecursionError):
         return None
+    kinds = [k for k in RECEIPT_KEYS if k and k in found]
     allowed = {"name", "extras", "marker"} | RECEIPT_KEYS[kinds[0] if kinds else None] | set(kinds)
-    return found if not set(found) - allowed else None
+    extras = found.get("extras", [])
+    if len(kinds) > 1 or set(found) - allowed or not isinstance(extras, list) or not all(
+            isinstance(v, str) for v in extras + [v for k, v in found.items() if k != "extras"]):
+        return None
+    return found
 
 
 class Update:
@@ -726,10 +868,7 @@ class Update:
         data = self.env.get("XDG_DATA_HOME") or os.path.join(self.home, ".local", "share")
         path = os.path.join(self.env.get("UV_TOOL_DIR") or os.path.join(data, "uv", "tools"),
                             "agentik-observer", "uv-receipt.toml")
-        text = (agentik_install.read_regular(path) or b"").decode("utf-8", "replace")
-        text = "\n".join(x for x in text.splitlines() if not x.lstrip().startswith("#"))  # R52: no comment
-        rows = re.findall(r'\{[^{}]*\bname\s*=\s*"agentik-observer"[^{}]*\}', text.split("entrypoints")[0])
-        said = receipt_row(rows[0]) if len(rows) == 1 else None  # R52: the one row that carries the name
+        said = receipt_row((agentik_install.read_regular(path) or b"").decode("utf-8", "replace"))
         row = said is not None
         if said is None:  # R35: a row read only in part is no release
             said = {}
@@ -853,8 +992,16 @@ class Update:
             for path in paths:
                 add(path, page, exact=True, market=True)
             whole = any(not isinstance(src, dict) for src in listed.values())  # served from the folder itself
-            taken = [page] + [os.path.realpath(os.path.join(folder, src))  # R49: what an install takes, no more
-                              for src in listed.values() if isinstance(src, str) and src]
+            roots = [folder]
+            if whole:  # R57: the host resolves a plugin's name below it, so what stands there is taken
+                below = self.plugin_root(page)
+                if below is False:
+                    self.refuse("no-record", page, "gives a metadata.pluginRoot that is no path inside its folder")
+                elif below:
+                    roots.append(os.path.join(folder, below))
+            # R49: what an install takes, no more; each path as written, so a link on it is seen
+            taken = [page] + roots[1:] + [os.path.join(at, src) for at in roots
+                                          for src in listed.values() if isinstance(src, str) and src]
             add(folder, record if whole or not paths else None, market=True, folders=taken if whole else ())
             for i in mine:
                 src = listed.get(i.partition("@")[0], False)
@@ -885,6 +1032,14 @@ class Update:
                 self.free[i] = row  # the marketplace's own line names it
             elif not path:
                 self.refuse("no-record", i + ":", "%s names no source for it that is a release or is here" % page)
+
+    @staticmethod
+    def plugin_root(page):
+        """The folder below a marketplace's own that its file names as `metadata.pluginRoot`, None
+        where it names none, and False where that is no relative path inside the marketplace."""
+        meta = _object(page).get("metadata")
+        root = meta.get("pluginRoot") if isinstance(meta, dict) else None
+        return root if root is None or (isinstance(root, str) and inside(root)) else False
 
     @staticmethod
     def listed(page, text=None):
@@ -1010,24 +1165,50 @@ class Update:
         return p.stdout.decode("utf-8", "surrogateescape") if p and p.returncode == 0 else None
 
     def _content(self, folder):
-        """{path below `folder`: (mode, git's blob id)} of each file an install takes from it (or of
-        `folder`, where it is one file), read from its bytes and mode on disk (`__pycache__`, `*.pyc`
-        and `.DS_Store` aside, as agentik_install leaves them). Marks in the index, ignored and
+        """{path: (mode, git's blob id)} of each file an install takes from `folder` (or of `folder`,
+        where it is one file), read from its bytes and mode on disk (`__pycache__`, `*.pyc` and
+        `.DS_Store` aside, as agentik_install leaves them). Marks in the index, ignored and
         untracked files count as any other (R41). A file whose bytes cannot be read (a FIFO, a
-        socket, a device, one that cannot be opened) has its kind and mode and no blob (R49)."""
+        socket, a device, one that cannot be opened) has its kind and mode and no blob (R49).
+        Every link is resolved, `folder` itself and a folder above it among them: where it leads is
+        kept, and what stands there is read as `folder` is, each place once (R57)."""
+        found, seen = {None: os.path.realpath(folder)}, set()
+        todo = [found[None]]
+        while todo:
+            place = todo.pop()
+            if any(place == x or place.startswith(x.rstrip(os.sep) + os.sep) and not any(
+                    part in SKIPPED or UNREAD.match(part) for part in place[len(x):].split(os.sep)) for x in seen):
+                continue                 # read already, in its own name or in a folder's above it
+            here = self._files(place)
+            if here is None:
+                return None
+            seen.add(place)
+            found.update(here)
+            todo += [leads for _, _, leads in here.values() if leads is not None]
+        return found
+
+    def _files(self, folder):
+        """_content's rows of the resolved place `folder` alone, by path, each with where it leads
+        when it is a link; one row of no mode where nothing stands there."""
+        def closed(e):  # a folder that cannot be listed is held as a file that cannot be read is
+            found[e.filename] = ("%06o" % os.lstat(e.filename).st_mode, None, None)
+
         found = {}
         try:
-            one = os.path.lexists(folder) and not os.path.isdir(folder)
-            for at, dirs, files in [("", [], [folder])] if one else os.walk(folder):
+            if not os.path.lexists(folder):
+                return {folder: (None, None, None)}
+            one = not os.path.isdir(folder)
+            for at, dirs, files in [("", [], [folder])] if one else os.walk(folder, onerror=closed):
                 links = [d for d in dirs if os.path.islink(os.path.join(at, d))]
-                dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git") and d not in links)
+                dirs[:] = sorted(d for d in dirs if d not in SKIPPED and d not in links)
                 for name in files + links:
-                    if name in (".git", ".DS_Store") or name.endswith(".pyc"):
-                        continue
-                    path = os.path.join(at, name)
+                    if not one and UNREAD.match(name):
+                        continue         # left out by its name in a folder; what a link names is taken
+                    path, leads = os.path.join(at, name), None
                     st = os.lstat(path)
                     if stat.S_ISLNK(st.st_mode):
                         mode, data = "120000", os.fsencode(os.readlink(path))
+                        leads = os.path.realpath(path)
                     else:
                         mode, data = "100755" if st.st_mode & 0o111 else "100644", None
                         try:
@@ -1040,7 +1221,7 @@ class Update:
                         mode, blob = "%06o" % st.st_mode, None
                     else:
                         blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-                    found[os.path.relpath(path, folder).replace(os.sep, "/")] = (mode, blob)
+                    found[path] = (mode, blob, leads)
         except (OSError, ValueError):
             return None
         return found
