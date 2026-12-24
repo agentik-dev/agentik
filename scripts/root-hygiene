@@ -148,7 +148,8 @@ CONFIG_SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
 # the empty tree is the attribute source, core.attributesFile is /dev/null; HOME and
 # XDG_CONFIG_HOME stay, so it still finds the machine's private list
 COMMIT_ATTRS = {"GIT_ATTR_SOURCE": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile",
+                "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "safe.bareRepository",
+                "GIT_CONFIG_VALUE_1": "explicit", "GIT_CONFIG_KEY_0": "core.attributesFile",
                 "GIT_CONFIG_VALUE_0": os.devnull}
 
 
@@ -488,7 +489,11 @@ def source_prefix(root, sha, parents, parent, lock):
 def merge_content(root, sha, parents, lock):
     """{path: (data, new)}: what the merge's tree holds that no parent holds, for each path it
     changes against its first parent; `new` where no parent holds the path."""
-    at = entries(root, sha)
+    at, names = entries(root, sha), tree_names(root, sha)
+    if len(names) > len(at):   # entries() keeps the last blob of a path named twice
+        twice = next(p for p in names if names.count(p) > 1)
+        raise Failure("the merge %s holds %r twice, so one of its blobs would go unread: refused "
+                      "before any file of the merge is written" % (sha[:12], twice))
     views = [entries(root, parents[0])]
     for parent in parents[1:]:
         prefix = source_prefix(root, sha, parents, parent, lock)
@@ -512,8 +517,40 @@ def merge_content(root, sha, parents, lock):
     return found
 
 
+def unwritable(path):
+    """True where a part of path is empty (an absolute path's first), `.`, `..`, or `.git` as
+    some file system reads it: in any case, with the letters HFS+ ignores (all of category Cf),
+    with NTFS's trailing dots and spaces or `:` stream, or by its short name `git~1`."""
+    for part in path.split("/"):
+        name = "".join(c for c in part if unicodedata.category(c) != "Cf")
+        if name in ("", ".", "..") or fold(name).split(":")[0].rstrip(". ") in (".git", "git~1"):
+            return True
+    return False
+
+
+def read_as_utf8(data):
+    """True where a commit's scan reads all of data as UTF-8 text, at any size: no NUL, which git
+    or the scanner may take for a binary or for UTF-16, and no byte that is not UTF-8."""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return b"\0" not in data and not scanner().utf16(data)
+
+
 def scan_merge_content(ctx, sha, content, tmp):
-    """The rows of a merge's own content, put in a scratch repository's one commit."""
+    """The rows of a merge's own content, put in a scratch repository's one commit, less that
+    commit's own identity row (SCRATCH_ID, no one's): run_range scans the merge's own. Where a
+    path of the content, in any folder, has the file name IDENTITY or MESSAGE, scan_commit may
+    count that file in the same row or drop the file's own rows, so all rows stay. So they do
+    where the scratch commit's paths or a blob's bytes are not the content's, for any cause: a
+    file went unread; and where a blob is not UTF-8 text: a term in it may go unread. A path that
+    would leave the scratch folder, or be git's own there, is a Failure before anything is
+    written: a `.git/config` of the content could name a command."""
+    for path in content:
+        if unwritable(path):
+            raise Failure("the merge %s holds %r, a path no scratch repository can hold: refused "
+                          "before any file of the merge is written" % (sha[:12], path))
     work = os.path.join(tmp, "merge-" + sha[:12])
     env = dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **SCRATCH_ENV)
     raw(tmp, "init", "-q", "--template=", work, env=env)
@@ -522,18 +559,24 @@ def scan_merge_content(ctx, sha, content, tmp):
             full = os.path.join(work, path)
             os.makedirs(os.path.dirname(full), exist_ok=True)
             open(full, "wb").close()
-    raw(work, "add", "-A", "--", ".", env=env)
+    raw(work, "add", "-A", "-f", "--", ".", env=env)
     raw(work, *SCRATCH_ID, "commit", "-q", "--allow-empty", "--no-verify", "-m", "base", env=env)
     for path, (data, _) in content.items():
         full = os.path.join(work, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "wb") as fh:
             fh.write(data)
-    raw(work, "add", "-A", "--", ".", env=env)
+    raw(work, "add", "-A", "-f", "--", ".", env=env)
     raw(work, *SCRATCH_ID, "commit", "-q", "--allow-empty", "--no-verify", "-m", "merge content",
         env=env)
     tip = raw(work, "rev-parse", "HEAD", env=env).decode("ascii").strip()
-    return scan_commit(ctx, work, tip, False)
+    named = any(path.rsplit("/", 1)[-1] in (MESSAGE, IDENTITY) for path in content)
+    at = entries(work, tip)
+    held = set(at) == set(content) and all(
+        read_as_utf8(data) and raw(work, "cat-file", "blob", at[p]) == data
+        for p, (data, _) in content.items())
+    return [r for r in scan_commit(ctx, work, tip, False)
+            if named or not held or (r["path"], r["group"]) != (IDENTITY, "identity")]
 
 
 _GATES = []
