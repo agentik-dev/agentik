@@ -21,7 +21,10 @@
 #       search that starts at that folder; and every read where that .git cannot be read.
 #       A Grep from above that folder passes and leaves the two files out.
 #   F4: the file that one of those two, or of the workspace's own .git, is a link to, where it
-#       lies: refused as a target, and left out of a Grep from above it.
+#       lies: refused as a target, and left out of a Grep from above it. The same for each link
+#       of the workspace, in any folder, whose own name is a .env, key or credential name; where
+#       it leads to a folder, for all beneath it. A workspace whose links the hook cannot list
+#       inside LOOK_SEC is refused every read.
 input=$(cat)
 case $input in
 *'"agent_type"'*'agents:local-'*) ;;
@@ -30,7 +33,7 @@ esac
 py=/usr/bin/python3
 [ -x "$py" ] || py=python3
 out=$(printf '%s' "$input" | "$py" -I -c '
-import fnmatch, json, os, re, stat, sys, unicodedata
+import fnmatch, json, os, re, stat, sys, time, unicodedata
 
 # The deny-list, its one place. FOLDERS holds each folder of apilane/wall.py SECRET_ROOTS
 # (tests/test-descriptions.py reads that constant, so the two cannot drift); as there, a name
@@ -41,6 +44,7 @@ NAMES = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.
 FOLDERS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
            ".config/gh", "Library/Keychains", ".claude", ".git/config", ".config/agentik",
            ".config/gcloud", ".augment", ".claude.json*", ".local/state/agentik*")
+LOOK_SEC = 20   # 100,000 names were listed in a tenth of a second (measured)
 MAY = ("a local agent reads only under the workspace of this session, %s, and never a "
        ".env, key or credential file or a secret folder there")
 
@@ -389,10 +393,37 @@ def left(path, parts):
     return out
 
 
+def names_it(what):
+    deny("This %s of %s names %s, and %s." % (tool, said, what, MAY % root))
+
+
 def git_file(path):
     if same(full, path):
-        deny("This %s of %s names the git config or credentials of this worktree, and "
-             "%s." % (tool, said, MAY % root))
+        names_it("the git config or credentials of this worktree")
+
+
+def linked(top):
+    # Where each link beneath top leads whose own name is one of NAMES or a secret folder of
+    # one part: the link is refused by its name, and its end lies under a name no rule knows
+    # (F4). No link is followed on the way, and a folder that cannot be listed is passed over.
+    ends, todo, stop = {}, [top], time.monotonic() + LOOK_SEC
+    while todo:
+        if time.monotonic() > stop:
+            unread("the links of the workspace in %d seconds" % LOOK_SEC, root)
+        try:
+            with os.scandir(todo.pop()) as it:
+                for e in it:
+                    if e.is_symlink():
+                        if excluded([[e.name]]):
+                            end = os.path.realpath(e.path)
+                            ends[end] = ends.get(end) or any(
+                                fnmatch.fnmatchcase(norm(e.name), norm(n)) for n in NAMES)
+                    elif e.is_dir(follow_symlinks=False):
+                        todo.append(e.path)
+        except OSError:
+            pass
+    # A link of a secret folder name that leads to a folder is read as written (review 5 B6).
+    return sorted(end for end, name in ends.items() if name or not os.path.isdir(end))
 
 
 more, two = [], ("config", "credentials")
@@ -415,6 +446,16 @@ for g in [os.path.join(d, n) for d in dirs + [os.path.join(top, ".git")] for n i
     if end == g:
         continue
     git_file(end)
+    parts = below(end, full) if tool == "Grep" else None
+    if parts:
+        more += left(end, parts)
+for end in linked(top):
+    # Passed over: an end outside the workspace, where nothing is read, or the root itself, and
+    # one whose own name the rules above hold already.
+    if not below(end, top) or excluded([[os.path.basename(end)]]):
+        continue
+    if same(full, end) or os.path.isdir(end) and below(full, end):
+        names_it("what a link with a .env, key or credential name leads to")
     parts = below(end, full) if tool == "Grep" else None
     if parts:
         more += left(end, parts)
