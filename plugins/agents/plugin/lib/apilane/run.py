@@ -225,7 +225,7 @@ KEEP = ("started", "grant_usd", "checkpoint")
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
               stop=None, keep=None, tick=None, mcp=None, note=None, keep_session=False,
-              resume=None, provider=None, began=None):
+              resume=None, provider=None, began=None, lost=False):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
@@ -240,7 +240,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     its own credential, with `key` never called and no money flag; it costs 0.0, whatever the
     CLI says, its record carries the turn's tokens, and past its `max_total_tokens` the group is
     ended and the state is `ceiling`. None is the lane's own path. `began(child)` is told the
-    worker's process, the leader of its group, as soon as it is started."""
+    worker's process, the leader of its group, as soon as it is started. `lost` says that the
+    counts of an earlier turn on the endpoint were not written: the record then holds no sum."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -293,7 +294,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
 
     def count(turns):
         record["tokens_by_turn"] = turns
-        record["tokens"] = {name: sum(t[name] for t in turns) for name, _ in TOKENS}
+        record["tokens"] = None if lost else {
+            name: sum(t[name] for t in turns) for name, _ in TOKENS}
     if counts:
         count(counts)
 

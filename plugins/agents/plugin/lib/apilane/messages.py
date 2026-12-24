@@ -165,7 +165,7 @@ TEXTS = {
                    "{budget_usd_text} counts against today",
     "run.record": "%s: the run's record {path} could not be written ({why}); the run stops here, "
                   "and its reservation counts whole against today." % DOOR,
-    "counts.none": "run {run} ({label}): its last turn's token counts were not written, so none are "
+    "counts.none": "run {run} ({label}): the token counts of a turn were not written, so none are "
                    "given for it or for the job",
     "run.lost": "fan-out {id}: stopped without a close: its whole {budget_usd_text} counts against "
                 "today; its shards: agentik agents fanout stop {id}{log_text}",

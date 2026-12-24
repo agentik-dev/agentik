@@ -2900,7 +2900,7 @@ class S1Counts(unittest.TestCase):
 class S1Final(Waits):
     """R40, `checks-7`: a stop gives a helper its result while its turn still writes the record.
     The job's record and the helper's hold the same counts, or neither holds one and it is said."""
-    NONE = ("run f-01 (part-1): its last turn's token counts were not written, so none are given "
+    NONE = ("run f-01 (part-1): the token counts of a turn were not written, so none are given "
             "for it or for the job")
     FIRST = {"input": 10, "cache_read": 0, "cache_creation": 0, "output": 2}
 
@@ -2977,6 +2977,53 @@ class S1Final(Waits):
         self.none(end, text)
         self.assertEqual((rec["state"], rec["reason"], rec["tokens"]),
                          ("failed", "error:OSError", None))
+
+    def again(self, fails):
+        """(run.json, fanout.json, what the lane printed): a mend turn that resumes its session is
+        500/50, its last write of run.json fails once where `fails`, and the lane runs the same
+        round again, fresh."""
+        run, real, failed = mod("run"), mod("run")._write_json, []
+        stub, mark = self.put("stub.py", STUB.replace("@PYTHON@", PYTHON)), os.path.join(self.tmp, "resumed")
+        self.put("bin/claude", "#!%s\n" % PYTHON + (
+            "import json, os, sys\n"
+            "if '--resume' not in sys.argv:\n"
+            "    os.execv(%r, [%r, %r] + sys.argv[1:])\n"
+            "sys.stdin.read()\nopen(%r, 'a').close()\n"
+            "for line in %r:\n    print(json.dumps(line), flush=True)\n") % (
+                PYTHON, PYTHON, stub, mark, [said("m2", 500, 50)[1], result()[1]]))
+        os.chmod(self.claude, 0o755)
+
+        def write(path, rec):
+            if (fails and not failed and path.endswith("run.json") and rec.get("ended")
+                    and len(rec.get("tokens_by_turn") or []) == 2):
+                failed.append(rec["tokens"]["input"])
+                raise run.marked(OSError(28, "made up"))
+            real(path, rec)
+        obj = self.box("implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
+            [[["write", ["one.txt", "1\n"]], said(), result()],
+             [["write", ["two.txt", "2\n"]], said("m3", 30, 5), result()]]])
+        with mock.patch.object(run, "_write_json", write), \
+                mock.patch.object(mod("probe"), "resume_verdict", lambda rec: True):
+            _rc, out, err = self.go(obj)
+        self.settled()
+        self.assertTrue(os.path.exists(mark), "no turn resumed its session")
+        self.assertEqual(failed, [510] if fails else [])
+        return self.read("runs/f-01/run.json"), self.read("fanouts/f/fanout.json"), out + err
+
+    def test_a_resumed_turn_whose_write_fails_and_that_is_run_again(self):
+        """Review round 1 of the rest, V2's B2: the fresh turn's write is good, and its sum left
+        out the turn before it (40/7), with nothing said."""
+        rec, end, text = self.again(True)
+        self.assertEqual([t["input"] for t in rec["tokens_by_turn"]], [10, 30])
+        self.assertEqual((rec["tokens"], end["shards"][0]["tokens"], end["tokens"]), (None,) * 3)
+        self.assertIn(self.NONE, text.splitlines())
+        self.assertIsNone(self.status("f")["helpers"][0]["tokens"])
+
+    def test_a_resumed_turn_whose_write_is_good(self):
+        rec, end, text = self.again(False)      # the control of the one above
+        want = dict(self.FIRST, input=510, output=52)
+        self.assertEqual((rec["tokens"], end["shards"][0]["tokens"], end["tokens"]), (want,) * 3)
+        self.assertNotIn("were not written", text)
 
     def test_a_later_turn_whose_write_fails(self):
         """The first turn's counts alone would be too few, in either record."""

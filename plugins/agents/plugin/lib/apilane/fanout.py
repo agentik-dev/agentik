@@ -628,6 +628,9 @@ class _Slot(object):
         self.place = None       # the place its first turn holds
         # on an endpoint: False from a turn's start until its record, its counts with it, is written
         self.whole = None
+        # on an endpoint: a turn that started a worker raised, so its counts are in no record and
+        # no later turn's sum is whole (R40)
+        self.lost = False
         self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
                      "round": 0, "rounds": None, "check": None, "check_sec": None, "turns": 0,
                      "cost_usd": 0.0, "last": None, "branch": None, "head": None,
@@ -1161,21 +1164,27 @@ class _Run(object):
                 named.append(name())
             return inner() if inner is not None else 0.0
         kwargs = dict(kwargs, tick=tick)
+        spent = []
+
         def began(child):
             slot.child = child
+            spent.append(True)
             if place is not None:
                 place.began(child)
         if self.free:
             kwargs.update(provider=slot.choice.endpoint, grant_usd=0.0)
+            if slot.lost:
+                kwargs.update(lost=True)
             slot.whole = False
         kwargs.update(began=began)      # R41: the lane knows the turn's process by its handle
         try:
             raw = run_shard(shard, **kwargs)
             if self.free:
-                slot.whole = True
+                slot.whole = not slot.lost
             return raw
         except Exception:
             if self.free:       # its own counts are lost, and the earlier turns' alone are too few
+                slot.lost = slot.lost or bool(spent)
                 self._rewrite_run(slot.run, lambda rec: rec.update(tokens=None))
             raise
         finally:
