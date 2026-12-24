@@ -1013,6 +1013,10 @@ class Update:
             paths = [p for p in (origin(src)[0] for src in listed.values()) if p]
             for path in paths:
                 add(path, page, exact=True, market=True)
+            for src in listed.values():  # hq ADR 163: a path that leaves the folder is a source of its own
+                path = named(folder, src)[0] if isinstance(src, str) else None
+                if path:
+                    add(path, page, market=True)
             whole = any(not isinstance(src, dict) for src in listed.values())  # served from the folder itself
             below = None
             if whole:  # R57: the host resolves a plugin's name below it, so what stands there is taken

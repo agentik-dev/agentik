@@ -1549,6 +1549,41 @@ class UpdateAncestry(SuitePlaneBase):
                 self.assertIn("ancestry: refused: " + finding, err)
                 os.unlink(os.path.join(self.home, "claude_calls.log"))
 
+    def test_an_entry_that_leaves_a_folder_marketplace_is_a_source_of_its_own(self):
+        self.imported(ledger=LEDGER_1)                    # hq ADR 163: its repository is judged too
+        refused, self.top = self.top, os.path.join(self.tmp, "accepted")
+        self.imported()
+        accepted, plain = self.top, os.path.join(self.tmp, "plain-outside")
+        self.package(plain, {"a.py": "a = 1\n"}, "1.1.0")
+        inside = os.path.join("plugins", "session", "plugin")
+        judged, moved = "root-ledger: DECISIONS.md", "git -C '%s' commit -q --allow-empty -m moved" % accepted
+        cases = (("a link into a refused repository", os.path.join(refused, inside), None, ":", judged),
+                 ("a link into a refused repository, under a root", os.path.join(refused, inside), "./held", ":", judged),
+                 ("a path up and out into a refused repository", refused, "up", ":", judged),
+                 ("a link to a folder of no repository", plain, None, ":", "local-source: " + os.path.realpath(plain)),
+                 ("a link into an accepted repository", os.path.join(accepted, inside), None, ":", None),
+                 ("a link into an accepted repository that moves", os.path.join(accepted, inside), None, moved, "moved: "))
+        for k, (name, target, how, act, finding) in enumerate(cases):
+            with self.subTest(case=name):
+                m = self.market_repo(120 + k)
+                shutil.rmtree(os.path.join(m, "session"))
+                if how == "up":
+                    self.catalogue(m, os.path.relpath(os.path.join(target, inside), m))
+                else:
+                    held = os.path.join(m, how or ".", "session")
+                    os.makedirs(os.path.dirname(held), exist_ok=True)
+                    os.symlink(target, held)
+                    self.catalogue(m, "session" if how else "./session", how)
+                self.claude("marketplace update", "\n".join(
+                    ["export %s='%s'" % x for x in self.git_env.items() if x[0].startswith("GIT")] + [act]))
+                rc, out, err = self.update("--yes")
+                ran = self.BOTH if finding is None else self.BOTH[:1] if act == moved else []
+                self.assertEqual((rc, self.calls()[:2]), (int(finding is not None), ran), out + err)
+                if finding:
+                    self.assertIn("ancestry: refused: " + finding, err)
+                if ran:
+                    os.unlink(os.path.join(self.home, "claude_calls.log"))
+
     # ---- review 4: a receipt is read whole, its comments aside, and names the observer once (R52)
 
     def test_a_receipt_with_a_comment_or_two_rows_of_the_name_is_read_whole(self):
