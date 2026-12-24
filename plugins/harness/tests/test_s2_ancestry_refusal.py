@@ -1443,6 +1443,112 @@ class UpdateAncestry(SuitePlaneBase):
                 if calls:
                     os.unlink(os.path.join(self.home, "claude_calls.log"))
 
+    # ---- the rest's review 1: one reading of an entry, metadata.pluginRoot included (V3's F1, F2)
+
+    PAGE = os.path.join(".claude-plugin", "marketplace.json")
+
+    def catalogue(self, at, src, root=None, **more):
+        """The marketplace file at `at`: session's `source` is `src`, under a pluginRoot `root`."""
+        doc = {"name": "agentik", "plugins": [{"name": "session", "source": src}]}
+        self.write(os.path.join(at, self.PAGE), dict(doc, **({} if root is None else {"metadata": {"pluginRoot": root}})))
+
+    def test_a_plugin_root_hides_no_local_source_of_a_release(self):
+        self.imported(ledger=LEDGER_1)                    # a repository that the guard refuses
+        plain = os.path.join(self.tmp, "plain-outside")
+        self.package(os.path.join(plain, "session"), {"a.py": "a = 1\n"}, "1.1.0")
+        real, judged = os.path.realpath(plain), "root-ledger: DECISIONS.md"
+        link, whole = ("plugins/session", os.path.join(plain, "session")), ("plugins", plain)
+        cases = (("no root, a link to a refused repository", ("plugins/session", self.top), None, "./plugins/session", judged),
+                 ("a link to a refused repository", ("plugins/session", self.top), "./plugins", "session", judged),
+                 ("no root, a link to a plain folder", link, None, "./plugins/session", "local-source: " + real),
+                 ("a link to a plain folder", link, "./plugins", "session", "local-source: " + real),
+                 ("the root with no ./", link, "plugins", "session", "local-source: " + real),
+                 ("the root itself a link out", whole, "./plugins", "session", "local-source: " + real),
+                 ("a path of its own, beside a root", link, "./plugins", "./plugins/session", "local-source: " + real),
+                 ("a path up and out, beside a root", None, "./plugins", "../made-up", "local-source: "),
+                 ("a root that leaves the marketplace", None, "../../../../plain-outside", "session", "no-record: " + KEY),
+                 ("an absolute root", None, plain, "session", "no-record: " + KEY),
+                 ("an empty root", None, "", "session", "no-record: " + KEY),
+                 ("a root that is no string", None, 7, "session", "no-record: " + KEY),
+                 ("a folder of the copy", None, "./plugins", "session", None),
+                 ("a folder of the copy by its path", None, "./plugins", "./plugins/session", None))
+        for name, linked, root, src, finding in cases:
+            with self.subTest(case=name):
+                shutil.rmtree(self.plugins, True)
+                self.github()
+                at = self.copy_of()
+                if linked:
+                    os.makedirs(os.path.dirname(os.path.join(at, linked[0])), exist_ok=True)
+                    os.symlink(linked[1], os.path.join(at, linked[0]))
+                else:
+                    self.package(os.path.join(at, "plugins", "session"), {"a.py": "a = 1\n"}, "1.1.0")
+                self.catalogue(at, src, root)
+                if finding:
+                    _, err = self.assertNothingRan("--yes")
+                    self.assertIn("ancestry: refused: " + finding, err)
+                    continue
+                self.brings(files={"a.py": "a = 1\n"})
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, self.calls()[:2], len(said(err))), (0, self.BOTH, 1), out + err)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
+
+    def test_a_catalogue_that_step_1_brings_is_read_under_its_plugin_root(self):
+        plain = os.path.join(self.tmp, "plain-outside")
+        os.makedirs(plain)
+        first = {"name": "session", "source": "./session"}
+        made = {"name": "made-up", "source": "x"}
+        cases = (("no root", None, None, [first, dict(made, source="./plugins/x")], "local-source: " + os.path.realpath(plain)),
+                 ("a root", "./plugins", "./plugins", [first, made], "local-source: " + os.path.realpath(plain)),
+                 ("the root alone is new", "./other", "./plugins", [dict(first, source="x")],
+                  "local-source: " + os.path.realpath(plain)),
+                 ("a refused root is new", "./other", "../plugins", [dict(first, source="x")], "no-record: " + KEY),
+                 ("a folder of the copy", "./other", "./other", [first, made], None))
+        for k, (name, was, root, listed, finding) in enumerate(cases):
+            with self.subTest(case=name):
+                shutil.rmtree(self.plugins, True)
+                self.top, at = self.plain("root-served-%d" % k), self.copy_of()
+                judged = {"name": "agentik", "plugins": listed, "metadata": {"pluginRoot": root} if root else {}}
+                self.commit({".claude-plugin/marketplace.json": json.dumps(judged)}, "a catalogue under a root")
+                self.write(os.path.join(at, self.PAGE), dict(judged, plugins=listed[:1],
+                                                             metadata={"pluginRoot": was} if was else {}))
+                os.makedirs(os.path.join(at, "plugins"))
+                os.symlink(plain, os.path.join(at, "plugins", "x"))
+                self.install()
+                self.write(os.path.join(self.plugins, "known_marketplaces.json"), {"agentik": {
+                    "source": {"source": "git", "url": Path(self.top).as_uri()}, "installLocation": at}})
+                brought = os.path.join(self.tmp, "root-brought-%d.json" % k)
+                self.write(brought, judged)
+                self.claude("marketplace update", "cp '%s' '%s'" % (brought, os.path.join(at, self.PAGE)))
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, self.calls()[:2]), (1, self.BOTH[:1]) if finding else (0, self.BOTH), out + err)
+                if finding:
+                    self.assertIn("ancestry: refused: " + finding, err)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
+
+    def test_a_release_is_checked_below_its_plugin_root_before_its_install(self):
+        plain = os.path.join(self.tmp, "plain-outside")
+        self.package(os.path.join(plain, "session"), {"a.py": "a = 1\n"}, "1.1.0")
+        cases = (("a lower version, no root", "./plugins/session", None, ":", "version-down: " + KEY),
+                 ("a lower version", "session", "./plugins", ":", "version-down: " + KEY),
+                 ("step 1 brings a root that leaves the copy", "session", "./plugins",
+                  "sed 's/[.]\\/plugins/..\\/plugins/' '@P@' > '@P@.new'; mv '@P@.new' '@P@'", "no-record: " + KEY),
+                 ("step 1 brings a link out of the copy", "session", "./plugins",
+                  "rm -r '@A@/plugins/session'; ln -s '%s/session' '@A@/plugins/session'" % plain,
+                  "local-source: " + os.path.realpath(plain)))
+        for name, src, root, act, finding in cases:
+            with self.subTest(case=name):
+                shutil.rmtree(self.plugins, True)
+                self.github()
+                at = self.copy_of()
+                self.package(os.path.join(at, "plugins", "session"), {"a.py": "a = 1\n"},
+                             "0.9.0" if "lower" in name else "1.1.0")
+                self.catalogue(at, src, root)
+                self.claude("marketplace update", act.replace("@A@", at).replace("@P@", os.path.join(at, self.PAGE)))
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, self.calls()), (1, self.BOTH[:1]), out + err)
+                self.assertIn("ancestry: refused: " + finding, err)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
+
     # ---- review 4: a receipt is read whole, its comments aside, and names the observer once (R52)
 
     def test_a_receipt_with_a_comment_or_two_rows_of_the_name_is_read_whole(self):
