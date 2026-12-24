@@ -267,11 +267,11 @@ class CheckFormTest(SpecRevisionsBase):
         for line in lines:
             self.assertIn("agentik spec status --check", line)
             self.assertNotIn("spec intake", line)
-        self.assertIn("[31mauthx", lines[0])
+        self.assertIn("auth x", lines[0])  # qa2-harness-sanitization R1: the whole escape goes
         rc, obj, raw = self.check_json()
         self.assertEqual(rc, 1)
         self.assertIsNone(CONTROL.search(raw), repr(raw))
-        self.assertEqual(obj["revisions"]["waiting"][0]["key"], "[31mauthx")
+        self.assertEqual(obj["revisions"]["waiting"][0]["key"], "auth x")
 
     def test_a12_eight_lines_then_the_rest(self):
         self.spec(answer([entry("k%02d" % i, i + 1, "/w/req/k%02d.md" % i) for i in range(11)]))

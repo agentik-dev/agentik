@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import shlex
 import stat
 
 from agentik_term import term
@@ -168,6 +170,59 @@ def _is_agentik_command(cmd_str):
     return isinstance(cmd_str, str) and any(tok in cmd_str for tok in _LEGACY_AGENTIK_TOKENS)
 
 
+_STATUSLINE_LAUNCHERS = ("agentik-harness", "claude-" + "session", "claude-" + "code-session")
+_STATUSLINE_SCRIPT = "/hooks/band-statusline.sh"
+
+
+_WORD_PUNCTUATION = frozenset("_./-+:@,~ ")  # with letters and digits, all a word may hold (R21)
+# One naming of the variable in the script's word, the braces or the bare name (R22)
+_PLUGIN_ROOT_NAMING = re.compile(r"\$(?:\{CLAUDE_PLUGIN_ROOT\}|CLAUDE_PLUGIN_ROOT(?![A-Za-z0-9_]))")
+
+
+def _is_plain_word(word):
+    """Whether `word`, as shlex gives it, holds only letters, digits and _WORD_PUNCTUATION (row
+    qa2-harness-sanitization R21). shlex leaves a redirection, an assignment or a substitution
+    joined to its word, and a quoted character reads as the bare one, so the line is kept."""
+    return all(ch.isalnum() or ch in _WORD_PUNCTUATION for ch in word)
+
+
+def _is_agentik_statusline(cmd_str):
+    """Whether a `statusLine` command is one of agentik's own forms, read by shlex (row
+    qa2-harness-sanitization R7, SPEC 5.4): `agentik-harness` or one of the session component's
+    two earlier launcher names (_STATUSLINE_LAUNCHERS) then `statusline`;
+    `agentik harness statusline`; a python then
+    `-m claude_session.statusline`; each of these with at most `--host <h>` after it (R14);
+    `bash` or `sh` then one word naming the variable CLAUDE_PLUGIN_ROOT and ending in
+    `/hooks/band-statusline.sh`. Any other command is the user's own, and so is one of two lines
+    (R14) or with a word that is not plain (_is_plain_word, R21); the script's word is read
+    without its one naming of the variable (R22)."""
+    # shlex splits at a newline, a list to the shell, and at a return, a character of its word
+    if not isinstance(cmd_str, str) or "\n" in cmd_str or "\r" in cmd_str:
+        return False
+    try:
+        words = shlex.split(cmd_str)
+    except ValueError:
+        return False
+    if not words:
+        return False
+    base, rest = os.path.basename(words[0]), words[1:]
+    if base in ("bash", "sh"):
+        if len(rest) != 1 or not rest[0].endswith(_STATUSLINE_SCRIPT):
+            return False
+        path, named = _PLUGIN_ROOT_NAMING.subn("", rest[0], count=1)
+        return named == 1 and _is_plain_word(words[0]) and _is_plain_word(path)
+    if not all(map(_is_plain_word, words)):
+        return False
+    form = rest[:-2] if len(rest) > 2 and rest[-2] == "--host" else rest
+    if base in _STATUSLINE_LAUNCHERS:
+        return form == ["statusline"]
+    if base == "agentik":
+        return form == ["harness", "statusline"]
+    if base.startswith("python"):
+        return form == ["-m", "claude_session.statusline"]
+    return False
+
+
 def _user_refresh_interval(val):
     """`val` when it is a finite number of at least 1 (not a bool), else None (row hb1 R2, F4)."""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -199,11 +254,23 @@ def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, 
             return "unreadable"
 
     cur = doc.get("statusLine")
+    command = "%s statusline --host claude" % resolved_cmd
+    # Row qa2-harness-sanitization R7 (SPEC 5.4, ADR 5): a statusLine that is no object, one of
+    # another type, or a command that is not one of agentik's forms is the user's own and stays
+    # unless --force; an object with no command and no other type is filled. A statusLine of
+    # null is no object (R13): only a missing key is filled. The command `sync` would write now
+    # is its own whatever the home's path holds (R22).
+    if not force and "statusLine" in doc:
+        if not isinstance(cur, dict) or cur.get("type", "command") != "command":
+            return "preserved_custom"
+        given = cur.get("command")
+        if given not in (None, "", command) and not _is_agentik_statusline(given):
+            return "preserved_custom"
     # Row hb1 F4: every key of the user's statusLine besides type and command stays (padding,
     # for one); only type, command and the interval are set.
     desired = dict(cur) if isinstance(cur, dict) else {}
     desired["type"] = "command"
-    desired["command"] = "%s statusline --host claude" % resolved_cmd
+    desired["command"] = command
     # Row hb1 R2: Claude Code re-runs the command on events alone unless `refreshInterval`
     # (seconds) is set; 60 keeps an idle session's usage current, and a value the user set
     # stays when it is a finite number of at least 1.
@@ -212,11 +279,8 @@ def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, 
         desired["refreshInterval"] = kept
     else:
         desired["refreshInterval"] = DEFAULT_REFRESH_INTERVAL
-    if isinstance(cur, dict):
-        if cur == desired:
-            return "fresh"
-        if not force and cur.get("command") and not _is_agentik_command(cur.get("command")):
-            return "preserved_custom"
+    if isinstance(cur, dict) and cur == desired:
+        return "fresh"
 
     updated = dict(doc)
     updated["statusLine"] = desired

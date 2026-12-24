@@ -20,6 +20,7 @@ from .band import (
     COMPACTION_DROP_CEILING,
     COMPACTION_PREV_FLOOR,
     SEVEN_DAYS_SECONDS,
+    USAGE_GROUPS,
     _count_open_gates,
     _count_open_questions,
     _estimate_transcript_tokens,
@@ -729,9 +730,13 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
         state_lbl, state_tok = "READY", term.TokenOK
 
     bname = band_info["band"]
-    buckets = band_info.get("buckets") or {}
+    # One malformed group leaves the band unknown (qa2-harness-sanitization R5); the figures the
+    # other groups do give still show beside it.
+    read = {"claude" if k.startswith("3p-") else "gemini" for k in USAGE_GROUPS
+            if _agy_used(groups.get(k) or {}) is not None}
+    buckets = band_info.get("buckets") or read
     quota_txt = ""
-    if band_info.get("source_available"):
+    if band_info.get("source_available") or read:
         # Pacing can fall back to the other family. Keep the explicit model on screen.
         model = model_id or raw_model_str or model_display
         active = bucket_for_model(model) if model else band_info["bucket"]
@@ -1019,7 +1024,13 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now, mode)
             week_reset = ep_7d
 
     bname = _classify_fractions(used_5h, used_7d, ep_5h, ep_7d, prefs, now)
-    quota_txt = _windows(used_5h, used_7d, five_reset, week_reset, now, mode)
+    if used_5h is None and used_7d is None:
+        # neither window from the payload nor band.json: the band is unread, and this line
+        # omits its segment, so a fresh session or a login with no windows shows no warning
+        # before its first answer (qa2-harness-sanitization R6, as hq settled it)
+        bname, quota_txt = "unknown", None
+    else:
+        quota_txt = _windows(used_5h, used_7d, five_reset, week_reset, now, mode)
 
     helpers_n = 0
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
@@ -1152,7 +1163,7 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
             bname = classify_auggie_band(frac, prefs=prefs)["band"]
             quota_txt = "auggie %d%%" % int(round(frac * 100))
         else:
-            bname = "steady"
+            bname = "unknown"  # no figure read: never `steady` (qa2-harness-sanitization R6)
             quota_txt = "auggie ?"
 
     if cache_path:
@@ -1257,7 +1268,7 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
     )
     band_tok = (
         term.TokenBroken if bname == "reserve"
-        else (term.TokenWarn if bname in ("conserve", "paced") else term.TokenOK)
+        else (term.TokenWarn if bname in ("conserve", "paced", "unknown") else term.TokenOK)
     )
 
     if tokens is None:
@@ -1279,8 +1290,10 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
         term.paint_token(state_lbl, state_tok, mode),
         model_label,
         "ctx %s" % term.paint_token(ctx_body, mark_tok, mode),
-        "band " + term.paint_token(bname, band_tok, mode) + (" (%s)" % quota_txt if quota_txt else ""),
     ]
+    if quota_txt is not None:  # None: Claude Code with no window read (R6)
+        parts.append("band " + term.paint_token(bname, band_tok, mode)
+                     + (" (%s)" % quota_txt if quota_txt else ""))
 
     handover_txt = st.get("handover_txt")
     if handover_txt:
