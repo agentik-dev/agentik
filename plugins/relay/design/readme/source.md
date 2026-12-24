@@ -122,7 +122,7 @@ Shared with its sibling plugins:
 
 ## Status
 
-Status: version `0.3.13`, rendered `2026-12-17`, `933` Go tests.
+Status: version `0.3.19`, rendered `2026-12-17`, `933` Go tests.
 
 Nothing is stable before `1.0.0`.
 
