@@ -431,6 +431,40 @@ class RangeTest(RootHygieneBase):
         fine = [".gitignore", ".github/x", "x.git/config", "git/x", "...", "a..b", "git~2", "a:b"]
         rh.scan_merge_content(None, "0" * 40, {p: (b"a\n", True) for p in fine}, str(top))
 
+    def bare_shape(self):
+        """(files, marker): the plain files that make git take the component's folder for a bare
+        repository, names git's own add accepts. Their config names a remote to fetch a missing
+        commit from, by a command that makes the marker file."""
+        marker = self.tmp / "the-fetch-ran"
+        config = ("[core]\n\trepositoryformatversion = 1\n\tbare = true\n"
+                  "[extensions]\n\tpartialClone = made\n"
+                  "[remote \"made\"]\n\turl = %s\n\tpromisor = true\n"
+                  "\tuploadpack = \"touch '%s'; false\"\n" % (self.tmp, marker))
+        return {"plugins/one/HEAD": "ref: refs/heads/main\n", "plugins/one/refs/x": "fine\n",
+                "plugins/one/objects/x": "fine\n", "plugins/one/config": config}, marker
+
+    def assert_no_fetch_runs(self, marker):
+        """The scan cannot read the component's folder: an error, and no command has run."""
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertFalse(marker.exists(), "a command of the scanned commit's content ran")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+
+    def test_a_merges_bare_repository_in_a_component_runs_no_command(self):
+        """The work tree lacks its HEAD file, so the scratch folder alone has the shape."""
+        files, marker = self.bare_shape()
+        for name in files:
+            (self.mono / name).parent.mkdir(parents=True, exist_ok=True)
+        self.conflict(dict({"main.md": "one of both\n"}, **files))
+        (self.mono / "plugins/one/HEAD").unlink()
+        self.assert_no_fetch_runs(marker)
+
+    def test_a_commits_bare_repository_in_a_component_runs_no_command(self):
+        """An ordinary commit, its files in the work tree the scan runs in."""
+        files, marker = self.bare_shape()
+        commit(self.mono, files, "a component's folder with a bare repository's files")
+        self.assertTrue((self.mono / "plugins/one/HEAD").is_file())
+        self.assert_no_fetch_runs(marker)
+
     def test_a_merge_that_brings_its_parents_lines_alone_is_clean(self):
         git(self.mono, "checkout", "-q", "-b", "side")
         side = commit(self.mono, {"side.md": "ask %s\n" % TERM}, "a side hit")
