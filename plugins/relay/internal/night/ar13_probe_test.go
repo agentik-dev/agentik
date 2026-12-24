@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // TestAR13_5_LiveClaudeTimesOut (R6 §4): the live-claude probe runs under
@@ -23,7 +25,7 @@ func TestAR13_5_LiveClaudeTimesOut(t *testing.T) {
 	lsofArgv, LiveClaudeTimeout = []string{script}, 200*time.Millisecond
 	start := time.Now()
 	live, err := liveClaude(t.TempDir())
-	if took := time.Since(start); took > 3*time.Second {
+	if took := time.Since(start); took > testtime.Scaled(3*time.Second) {
 		t.Fatalf("the probe took %s past a %s bound", took, LiveClaudeTimeout)
 	}
 	if err == nil || live || !strings.Contains(err.Error(), "unknown") {

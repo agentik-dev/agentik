@@ -30,14 +30,14 @@ class TestSurface(unittest.TestCase):
     def test_version(self):
         code, out, _err = call("--version")
         self.assertEqual(code, 0)
-        self.assertEqual(out.strip(), "agentik-observer 0.11.1")
+        self.assertEqual(out.strip(), "agentik-observer 0.11.2")
 
     def test_version_from_the_module(self):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         done = subprocess.run([sys.executable, "-m", "observer", "--version"], cwd=ROOT,
                               capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), "agentik-observer 0.11.1")
+        self.assertEqual(done.stdout.strip(), "agentik-observer 0.11.2")
 
     def test_each_verb_has_help(self):
         for verb in cli.VERBS:

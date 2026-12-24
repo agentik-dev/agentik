@@ -337,6 +337,58 @@ variable stands in for the code. A gated file that is no list (`CLAUDE.md`, `DEC
 `SPEC.md`, a script a list names) is written the same way, only on the code: the preview's
 `asks:` line says so, and the hash alone writes nothing (eg5 R7).
 
+Several gated files on one code: `agentik session gates batch <manifest>` (row
+s2-gates-batch-approval). A session writes the manifest, an ordinary JSON file:
+
+```json
+{"schema": "agentik.gates-batch/1", "top": "/checkout",
+ "files": [{"file": "docs/SPEC.md", "from": "/drafts/spec.draft", "note": "why, in 60 characters"}]}
+```
+
+`top` is the checkout's own path, `file` a path below it, `from` the draft's path, and `note`
+optional. With `--preview` (the default) it prints every change, a table of the files and a
+SHA-256 over all of it, opens no terminal and writes nothing. You run the `--expect <hash>` line
+it prints in a terminal of your own: the same is shown there, the table last, directly above one
+code. Its first line says how many lines follow: set the terminal to keep at least that many, or
+the first changes are gone when you scroll up. The checks before the code are those above. The
+terminal is judged again just before the code is made and again after your answer, and what was
+typed before the code is dropped. Then the branch, the manifest, every file and every draft are
+read again: one difference and nothing is written. A detached HEAD is shown with its commit, and
+there another commit is a difference too. Where git gives no answer, at the preview or at either
+reading, nothing is shown for approval and nothing is written.
+
+- What a batch takes: files of one checkout, on its volume, reached through no link, each named by
+  a list or lying in a folder a list names (`spec/*` takes `spec/proposed/x.md`), with the rules of
+  one write. A list file is refused: write it by itself. At most 40 files, 3,000 diff lines, 1 MiB
+  a file and 256 KiB of diff text; a file and a draft are UTF-8. Every reason is named at once.
+- How text is shown: a backslash is doubled, and a character that would not show (a control, a
+  bidirectional or zero-width mark, a space that is no plain one, a space at a line's end) is
+  written in hex, `\x09`, `\u202e`; so is a run of spaces in a file's or folder's name. A long
+  line goes on in rows that start with `~ `, and no other row starts so: a folder's row in the
+  table starts with `in`. The table
+  flags the lines that hold such a character (`escaped 2`) or any letter outside ASCII
+  (`non-ASCII 3`), since two letters can still look alike.
+- What it promises: each file is written whole or not at all, and an error puts back what was
+  replaced and exits 1 with each file's state. Before it says that it wrote, every file is read
+  once more: one that no longer holds its draft, or that has a second name (a hard link), is such
+  an error. A state is what is at the file's path at that moment; where the file's folder or the
+  checkout's was moved or replaced, the line says that and gives no state. Where a put-back
+  replaced text that was neither the draft nor the old text, a second line for the file says so:
+  that text is lost. A kill, a power loss, or a put-back that fails (a folder made read-only) can
+  leave some files written and others not; each then holds its old text or its approved draft.
+- After such a stop, the next run names any copy left in the checkout's top folder and refuses:
+  names that start with `.gates-batch-` are kept for these copies. Remove those files, preview
+  again and type a new code: the
+  files that already hold their drafts are listed as `already as drafted`, and the rest are
+  written.
+- Each approval leaves a file, mode 0600, in the state folder's `gates/`: when, where, the hash
+  and each file's hashes, never the code. No program reads it, and any process of yours could
+  write one, so it proves nothing. Where it cannot be written, a warning says so and the files stay.
+- Open to a hostile process of the same user, beside the cases above: a change made in the moment
+  between a check and its rename and undone before the read after it, a write through a handle
+  opened earlier on a staged copy, and a direct write or a hard link made after a file's last
+  read.
+
 The gate reads a top's patterns as the union of its list on disk and the list
 `refs/heads/main:.claude/edit-gates` holds, read from the repository's common directory's object
 store with no process spawned, so replacing a worktree's list on disk (`git reset --hard`, a
@@ -1203,6 +1255,7 @@ agentik session gate wait <id> --timeout 6000     # in a background Bash
 agentik session gate wait <id> --strict           # the same line, exiting the job's code
 agentik session gate status                       # running, queued, the last five done, the runner
 agentik session gate show <id>                    # one entry as JSON, its environment's names and no value
+agentik session gate import-results               # every kept result.json into the machine's store
 ```
 
 - An entry holds no secret (gs1-gate-env). `gate run` and every other verb that
@@ -1229,6 +1282,15 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   and `head`, read now in the entry's folder, null where unread. A done job prints
   its result; an id the gate does not know exits 2. It writes nothing and starts
   no runner.
+- Each finished job also has a `gate_jobs` row in the machine's store, `state.db`, where
+  the `agentik work` verbs keep it (hq ADR 138), written after `result.json` and after its
+  waiter is served. `result.json` stays the one every reader takes, and a store that cannot
+  take the row changes no job: its log gains `gate <id>: state.db not written: <why>`. Where
+  there is no store, none is made and nothing is said. `gate import-results` writes the row of
+  each kept result, so it mends a missing one: it prints `imported <n>`, an unreadable file is
+  an `import_issues` line, and a second run changes no row. With no store it exits 2 and makes
+  none (`agentik work import-rows` makes it). It moves an older store to this version's schema,
+  which a job's end never does.
 
 - The caller is `--session SID`, else `$CLAUDE_CODE_SESSION_ID`, else none.
   Its result reaches that session two ways: `gate wait <id>` in a background
@@ -1304,7 +1366,28 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   says `check: kept <id>`, and the land line ends `, check <id>`. Else it runs its own
   through the same function, which keeps its record too. `gate land --fresh` always
   runs its own; `--dry-run` says `check: would take <id> ...` or `check: would run its
-  own (<why>)`. `gate publish` is unchanged: a `--check` job proves no push.
+  own (<why>)`. `gate publish` takes no `--check` job's result as its proof, but
+  takes that job's record where it is the newest of main's head tree and proves main's head.
+- A check can run in a checkout the gate makes from the commit (row s2aa-gate-checkout). The key
+  is `gate.checkout: commit` in `.claude/agentik/config.yaml`, read from the commit `main` is at
+  (for `gate publish`, the commit it would push), never from a branch or the disk; it is on in no
+  repository yet. With it on, a landing and a batch-merge run their scans and their check in one
+  such checkout, and one that cannot be made, or that a step changed, is `red checkout`. Where
+  none can be made, every landing is red, the one that takes the key out too, so the way out is by
+  hand: put right what the log's line names, such as a virtualenv with a link out of it, or, where
+  that cannot be done, take the key out of the file in a commit made on `main` itself, after which
+  a landing is judged in place again. The checkouts lie in
+  `${XDG_CACHE_HOME:-~/.cache}/agentik/gate-checkouts/<digest of the state root>/<gate id>/`. The
+  job removes its own, green, red or cut. The gate's runner removes the one of a job that was
+  killed, once the job's processes are gone, and at its start it sweeps that one folder of every
+  id that is neither queued nor running. A removal that fails is a line in the runner's log,
+  `checkout: not removed: <why>`, and changes no result. With the key on, `gate publish` takes a
+  landing, a batch-merge or the record of a check in a checkout as its proof, and no other `make
+  check`: where nothing proves main's head, `agentik session gate run <repo> --check` does.
+  A check of main's own commit, or of one behind it, pins `main` at the remote-tracking main
+  where that is a proper ancestor of the commit, else at its first parent, so the check compares
+  the commit with the base it is pushed over; a commit with neither is `red checkout exit 2`, and
+  a record whose `main` is its head or after it proves nothing and clears no red.
 - `agentik session gate run <repo> --no-queue [--json] ...` is the contention probe (hq ADR
   154), exiting by the first of `2`, `1`, `3`, `0` that holds: `2` on any pre-slot usage
   refusal (`--no-queue` with `--within`, `--wait` or `--in-job`, the check job's own form, or

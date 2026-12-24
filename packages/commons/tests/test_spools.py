@@ -21,6 +21,7 @@ if str(ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT / "lib"))
 
 from agentik_core import spools  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 PAYLOAD = {"session_id": "made-up-session", "agent_id": None, "event": "PreToolUse",
            "tool": "Bash", "at": 1765620000.125, "pid": 4242, "cwd": "/made/up/path",
@@ -108,17 +109,17 @@ class TestHeartbeat(Base):
             raise Stalled()
 
         old = signal.signal(signal.SIGALRM, stalled)
-        signal.alarm(1)
+        signal.alarm(int(scaled(scaled(1))))
         t0 = time.monotonic()
         try:
             got = spools.read_heartbeat(p)
         except Stalled:
-            self.fail("read_heartbeat blocked on a FIFO for one second")
+            self.fail("read_heartbeat blocked on a FIFO until the alarm")
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, old)
         self.assertIsNone(got)
-        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertLess(time.monotonic() - t0, scaled(1.0))
 
     def test_r11_a_link_a_folder_or_a_socket_is_no_heartbeat(self):
         real = self.tmp / "real.json"

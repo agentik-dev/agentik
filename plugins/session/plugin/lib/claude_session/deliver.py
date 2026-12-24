@@ -237,7 +237,7 @@ def hold(repo, root, env):
         return "unattended run %s, row %s" % (st.get("run"), running.get("row"))
     key = gate.repo_key(repo)
     for e in gate.entries(root):
-        if gate.entry_key(e) == key:
+        if gate.entry_key(e) == key and not gate.is_closed(root, e):
             return "gate job %s on %s" % (e.get("id"), gate.key_name(e))
     return None
 
@@ -765,6 +765,7 @@ def _make_install(repo, root, env, name):
     if rc != 0 or result is None:
         raise Red(1, "%s has no result under %s" % (e["id"], gate.gate_dir(root)))
     note(gate.wait_line(result))
+    gate.say_store_failed(result)
     code = gate.strict_code(result)
     if code != 0:
         raise Red(code)

@@ -10,7 +10,9 @@ import io
 import os
 import subprocess
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import spec
 from spec import gherkin, trace
@@ -18,6 +20,7 @@ from spec import record as adr
 from spec import speclog as adrlog
 from spec.store import Refusal
 from spec import store
+from tests._timing import scaled
 from tests.sb2_fixture import Hermetic, run
 from tests.sb2_fixture import snapshot
 from tests.sb2_fixture import S91, make
@@ -620,26 +623,67 @@ class WholeFlags(Base):
 
 
 class Bound(Base):
-    """`trace` on a store of 200 records and 500 feature files ends inside 5 s."""
+    """`trace` on a store of 200 records and 500 feature files ends inside 5 s, and its cost grows
+    with the files and not with their square: 1000 take under three times the processor time of
+    500, where linear growth is twice it and quadratic four times."""
 
-    def test_200_records_and_500_feature_files(self):
-        import time
+    def records(self):
         self.fixture(adrs=(), features=False)
         for number in range(1, 201):
             text = make(number, ["- %d.1 `spoold` MUST keep queue %d." % (number, number),
                                  "- %d.2 `spoold` SHOULD log queue %d." % (number, number)])
             self.accept(number, text.replace("date: 2027-01-%02d" % number, "date: 2027-01-01"))
-        for index in range(500):
+
+    def features(self, *numbers):
+        for index in range(*numbers):
             number = index % 200 + 1
             self.write("features/f%03d.feature" % index, (
                 "Feature: Queue %d\n\n  @spec-%d.1\n  Scenario: Kept\n    Then it is kept\n\n"
                 "  @spec-%d\n  Scenario: Logged\n    Then it is logged\n") % (index, number, number))
+
+    def spent(self, tries=5):
+        """The least processor time of `tries` runs, which the work beside them does not stretch."""
+        least = float("inf")
+        for _ in range(tries):
+            before = time.process_time()
+            self.ok("trace")
+            least = min(least, time.process_time() - before)
+        return least
+
+    def grows_with_the_files(self, **tries):
+        self.features(500)
+        half = self.spent(**tries)
+        self.features(500, 1000)
+        whole = self.spent(**tries)
+        self.assertLess(whole, 3 * half)
+
+    def test_1000_feature_files_take_under_three_times_500(self):
+        self.records()
+        self.grows_with_the_files()
+
+    def test_a_quadratic_trace_is_seen(self):
+        real = gherkin.read_folder
+
+        def quadratic(folder, *args):
+            tests, problems = real(folder, *args)
+            end = time.process_time() + 0.5 * (len(os.listdir(folder)) / 500.0) ** 2
+            while time.process_time() < end:
+                pass
+            return tests, problems
+        self.records()
+        with mock.patch.object(gherkin, "read_folder", quadratic), \
+                self.assertRaisesRegex(AssertionError, "not less than"):
+            self.grows_with_the_files(tries=1)
+
+    def test_200_records_and_500_feature_files(self):
+        self.records()
+        self.features(500)
         started = time.monotonic()
         code, out, err = self.run_cli("trace")
         elapsed = time.monotonic() - started
         self.assertEqual(code, 0, err)
         self.assertEqual(len(out.splitlines()), 400)
-        self.assertLess(elapsed, 5.0)
+        self.assertLess(elapsed, scaled(5.0))
 
 
 class Readme(unittest.TestCase):

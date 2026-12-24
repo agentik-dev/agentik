@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugin", "lib"))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
 
 W = S.W
@@ -45,7 +46,7 @@ class FifoTest(S.Screen):
     base_files = dict(BASE)
 
     def timed_settle(self, split, limit):
-        with mock.patch.object(W, "TIMEOUT_SEC", limit):
+        with mock.patch.object(W, "TIMEOUT_SEC", scaled(limit)):
             t = time.monotonic()
             rec = self.settle(split=split)
         return rec, time.monotonic() - t
@@ -60,7 +61,7 @@ class FifoTest(S.Screen):
                 rec, took = self.timed_settle(split, 4)
                 self.assertEqual((rec["commit"], rec["refused"]),
                                  ("refused:kind", ["doc/.gitattributes"]), rec)
-                self.assertLess(took, 3)
+                self.assertLess(took, scaled(3))
         self.assertEqual(self.branch_head(), self.base)
 
     def test_unions_reads_none_where_a_changed_one_is_a_fifo(self):

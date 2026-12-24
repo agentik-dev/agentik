@@ -10,6 +10,7 @@ import os
 
 import pytest
 
+from _timing import scaled
 from claude_session import hooks, plug, resolver, shellreader, store
 from claude_session.resolver import ResolveError, resolve
 from claude_session.yamlsubset import load
@@ -407,11 +408,11 @@ def test_b2_a_fifo_resolved_file_never_blocks(tmp_path):
     t = threading.Thread(target=lambda: got.append(call("echo nw3", sid="nw3-fifo")),
                          daemon=True)
     t.start()
-    t.join(5)
+    t.join(scaled(5))
     blocked = t.is_alive()
     if blocked:                         # a red is a failure, never a hang: free the reader
         os.close(os.open(fifo, os.O_WRONLY))
-        t.join(5)
+        t.join(scaled(5))
     assert not blocked, "a helper's Bash call blocked on a FIFO resolved file"
     p, out = got[0]
     assert out == pin[1] == {} and opened(p)

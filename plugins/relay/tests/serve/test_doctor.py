@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(ROOT, "plugin", "lib"))
 sys.path.insert(1, os.path.join(ROOT, "plugin", "lib", "_vendor"))
 
 import agentik_install  # noqa: E402
+from _timing import scaled  # noqa: E402
 from relay_serve import cli  # noqa: E402
 
 NAMES = ("python", "claude", "state", "launcher")
@@ -55,7 +56,7 @@ class Doctor(unittest.TestCase):
         start = time.time()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cli.main(list(argv), env=self.env, program=os.path.join(self.tmp, "no-such-claude"))
-        self.assertLess(time.time() - start, 20)
+        self.assertLess(time.time() - start, scaled(20))
         self.assertEqual(tree(self.tmp), before, "the doctor read wrote under HOME or XDG_STATE_HOME")
         return rc, out.getvalue(), err.getvalue()
 

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import hooks, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +52,7 @@ def ctx(out):
     return out["hookSpecificOutput"]["additionalContext"]
 
 
-def gone(pid: int, within: float = 1.0) -> bool:
+def gone(pid: int, within: float = scaled(scaled(1.0))) -> bool:
     end = time.monotonic() + within
     while True:
         try:
@@ -147,7 +148,7 @@ def test_a_wall_cut_is_silence_and_the_child_is_gone(tmp_path):
     stub(tmp_path, f"echo '{LINE}'\necho $$ > \"$HOME/pid\"\nexec /bin/sleep 30\n")
     t0 = time.monotonic()
     out = json.dumps(hooks.session_start(payload(), env))
-    assert time.monotonic() - t0 - own < 3
+    assert time.monotonic() - t0 - own < scaled(3)
     assert out == base
     with pytest.raises(ProcessLookupError):           # killed and reaped
         os.kill(int((tmp_path / "home/pid").read_text()), 0)
@@ -159,7 +160,7 @@ def test_a_wall_cut_takes_the_childs_own_children(tmp_path, tail):
     stub(tmp_path, f"echo '{LINE}'\n/bin/sleep 30 &\necho $! > \"$HOME/pid\"\n{tail}")
     t0 = time.monotonic()
     assert hooks.watcher_share(payload(), env_for(tmp_path)) is None
-    assert time.monotonic() - t0 < 3
+    assert time.monotonic() - t0 < scaled(3)
     assert gone(int((tmp_path / "home/pid").read_text()))
 
 
@@ -177,7 +178,7 @@ def test_the_cli_exits_0_within_the_wall(tmp_path):
     base, base_took = run()
     stub(tmp_path, f"echo '{LINE}'\nexec /bin/sleep 30\n")
     r, took = run()
-    assert r.returncode == 0 and r.stdout == base.stdout and took - base_took < 3
+    assert r.returncode == 0 and r.stdout == base.stdout and took - base_took < scaled(3)
     lines_stub(tmp_path, LINE, code=127)
     r, _ = run()
     assert r.returncode == 0 and r.stdout == base.stdout
@@ -246,7 +247,8 @@ def _big_stub(tmp_path, data: bytes, code=1):
     return stub(tmp_path, f'/bin/cat "$HOME/big.txt"\nexit {code}\n')
 
 
-def test_a_cut_inside_a_character_is_not_silence(tmp_path):
+def test_a_cut_inside_a_character_is_not_silence(tmp_path, monkeypatch):
+    monkeypatch.setattr(hooks, "WATCH_WALL", scaled(hooks.WATCH_WALL))
     _big_stub(tmp_path, b"ab\n" + "\u00e9".encode() * 40000 + b"\n")
     start = time.monotonic()
     share = hooks.watcher_share(payload(), env_for(tmp_path))
@@ -254,7 +256,8 @@ def test_a_cut_inside_a_character_is_not_silence(tmp_path):
     assert share == "ab" + MORE.format(n=1)
 
 
-def test_the_count_is_of_every_line_the_launcher_printed(tmp_path):
+def test_the_count_is_of_every_line_the_launcher_printed(tmp_path, monkeypatch):
+    monkeypatch.setattr(hooks, "WATCH_WALL", scaled(hooks.WATCH_WALL))
     _big_stub(tmp_path, b"first: down\n" + b"x: down\n" * 200000)
     start = time.monotonic()
     share = hooks.watcher_share(payload(), env_for(tmp_path))

@@ -16,6 +16,8 @@ import time
 import unittest
 from pathlib import Path
 
+from tests._timing import scaled
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIB = str(REPO_ROOT / "plugin" / "lib")
 SYSTEM_PATH = "/usr/bin:/bin"
@@ -194,19 +196,19 @@ class CheckFormTest(SpecRevisionsBase):
 
     def test_a7_slow_read_returns_inside_the_wall(self):
         # ft1: the bound is the interpreter's start, its imports and the 1 s wall, which took
-        # 2.4 s under a loaded check (gate job 7898): it is 15 s, and the read's stall 30 s, so
-        # a check that waited for the read still fails it
+        # 2.4 s under a loaded check (gate job 7898): it is 15 s, and the read's stall 30 s, each
+        # through the shared factor, so a check that waited for the read still fails it
         ps = self.watcher()
-        self.spec(answer([entry("auth", 3, "/w/req/auth.md")]), sleep=30)
+        self.spec(answer([entry("auth", 3, "/w/req/auth.md")]), sleep=scaled(30))
         t0 = time.monotonic()
         rc, out, err = self.check("--ps", ps)
-        self.assertLess(time.monotonic() - t0, 15.0)
+        self.assertLess(time.monotonic() - t0, scaled(15.0))
         self.assertEqual(rc, 1, err)
         self.assertEqual(out.splitlines(), ["✗  demo  demo: not running; start it: demo-start"])
         with open(self.pids, encoding="utf-8") as fh:
             pids = [int(p) for p in fh.read().split()]
         self.assertEqual(len(pids), 2)
-        until = time.monotonic() + 1.0
+        until = time.monotonic() + scaled(1.0)
         while self.alive(pids) and time.monotonic() < until:
             time.sleep(0.05)
         self.assertEqual(self.alive(pids), [])

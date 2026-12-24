@@ -16,6 +16,7 @@ import unittest
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_tw16_resume_next as tw16  # noqa: E402
 from test_tw16_resume_next import al25, RUNS, RES, J, CLI  # noqa: E402
 from apilane import proc as PROC  # noqa: E402
@@ -174,11 +175,15 @@ class LeftTest(tw16.Base):
 
     def test_n210_a_group_deaf_to_term_is_killed_after_the_bound(self):
         at = time.time()    # read before the start, as `check._one` reads it (F2)
-        kid = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; sleep 30 & sleep 30; wait"],
-                               start_new_session=True)
+        trapped = os.path.join(self.root, "trapped")
+        kid = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; : > \"$1\"; sleep 120 & "
+                                "sleep 120; wait", "sh", trapped], start_new_session=True)
         self.addCleanup(kid.wait)
         self.addCleanup(lambda: kid.poll() is not None or os.killpg(kid.pid, signal.SIGKILL))
-        time.sleep(0.3)
+        end = time.time() + scaled(10)
+        while not os.path.exists(trapped) and time.time() < end:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(trapped), "the shell never set its trap")
         self.record("c9", "c9-trial", {"pid": kid.pid, "at": at})
         sent = []
 
@@ -188,7 +193,7 @@ class LeftTest(tw16.Base):
         got = RUNS.left_checks(self.roots, "c9", PROC.alive, killpg=killpg)
         self.assertEqual(got, [{"run": "c9-trial", "pid": kid.pid, "state": "ended"}])
         self.assertEqual((sent[0], sent[-1]), (signal.SIGTERM, signal.SIGKILL), sent)
-        kid.wait(5)
+        kid.wait(scaled(5))
         with self.assertRaises(ProcessLookupError):
             os.killpg(kid.pid, 0)
 

@@ -2,6 +2,7 @@ package effects
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // TestEnvStripped: the child's environment has no CLAUDE* variable but the
@@ -56,7 +59,7 @@ func TestSpawnStdinAndExit(t *testing.T) {
 	if string(got) != "the prompt\n" || exit != 3 || err == nil || !strings.Contains(err.Error(), "bad") {
 		t.Fatalf("out %q exit %d err %v", got, exit, err)
 	}
-	p, out, err = OSSpawner{}.Start(Spawn{Dir: t.TempDir(), Argv: []string{"/bin/sh", "-c", "sleep 30 & wait"}, Env: os.Environ()})
+	p, out, err = OSSpawner{}.Start(Spawn{Dir: t.TempDir(), Argv: []string{"/bin/sh", "-c", fmt.Sprintf("sleep %g & wait", testtime.Scaled(30*time.Second).Seconds())}, Env: os.Environ()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +68,7 @@ func TestSpawnStdinAndExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	io.ReadAll(out) // EOF only once the grandchild sleep is gone too
-	if exit, _ := p.Wait(); exit != 128+int(syscall.SIGTERM) || time.Since(start) > 10*time.Second {
+	if exit, _ := p.Wait(); exit != 128+int(syscall.SIGTERM) || time.Since(start) > testtime.Scaled(10*time.Second) {
 		t.Fatalf("exit %d after %v", exit, time.Since(start))
 	}
 }

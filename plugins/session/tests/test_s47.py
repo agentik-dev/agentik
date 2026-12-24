@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from _timing import scaled
 from claude_session import gate, resolver
 from test_gate import ENV, T0, World, job_line
 
@@ -971,7 +972,7 @@ def test_s47_a1_a_real_grandchild_dies_with_its_finish(tmp_path):
     try:
         assert gate.serve(w.root, fx) == 0
         pid = int(kid.read_text())
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + scaled(5)
         while not gone(pid) and time.monotonic() < deadline:
             time.sleep(0.02)
         assert gone(pid)
@@ -1025,13 +1026,13 @@ def test_s47_a1_a_git_that_hangs_is_cut(tmp_path, monkeypatch):
     want = _ident(repo / ".git")
     fake = tmp_path / "bin"
     fake.mkdir()
-    (fake / "git").write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+    (fake / "git").write_text("#!/bin/sh\nexec /bin/sleep 60\n")
     (fake / "git").chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(gate, "GIT_WAIT", 0.2)
     t0 = time.monotonic()
     assert gate.repo_key(str(repo)) == want
-    assert time.monotonic() - t0 < 10
+    assert time.monotonic() - t0 < scaled(10)
 
 
 def test_s47_a1_an_entry_with_no_key_is_canonical(tmp_path):

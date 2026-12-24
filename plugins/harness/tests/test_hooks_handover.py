@@ -430,8 +430,8 @@ class SwarmWaveGuardTest(HookHandoverBase):
 
     def test_roster_tracks_add_and_kill_across_waves(self):
         self.seed(tokens=100000)
-        self.assertEqual(self.swarm("add", "builder", n=2), {"decision": "ask"})
-        self.assertEqual(self.swarm("add", "verifier"), {"decision": "ask"})
+        self.assertEqual(self.swarm("add", "builder", n=2), {"decision": "allow"})
+        self.assertEqual(self.swarm("add", "verifier"), {"decision": "allow"})
         meter = read_meter(CID)
         self.assertEqual(meter["swarm_worker_names"], ["builder-1", "builder-2", "verifier"])
         self.assertTrue(meter["swarm_active"])
@@ -491,15 +491,28 @@ class SwarmWaveGuardTest(HookHandoverBase):
         self.seed("conv-live", tokens=100000)
         self.swarm("add", "w", cid="conv-live")
         self.seed("conv-live", tokens=250000)
-        self.assertEqual(self.swarm("add", "helper", cid="conv-live"), {"decision": "ask"})
+        self.assertEqual(self.swarm("add", "helper", cid="conv-live"), {"decision": "allow"})
         self.seed("conv-live", tokens=460000)
         resp = self.swarm("add", "more", cid="conv-live")
         self.assertEqual(resp["decision"], "deny")
         self.assertIn("drain cap reached (460k tokens, cap 450k)", resp["reason"])
-        self.assertEqual(self.swarm("kill", "w", cid="conv-live"), {"decision": "ask"})
+        self.assertEqual(self.swarm("kill", "w", cid="conv-live"), {"decision": "allow"})
 
         os.environ["AGENTIK_ALLOW_SWARM_WAVE"] = "1"
-        self.assertEqual(self.swarm("add", "w"), {"decision": "ask"})
+        self.assertEqual(self.swarm("add", "w"), {"decision": "allow"})
+
+    def test_a_call_with_no_objection_is_allowed_and_never_asked(self):
+        # Past the drain cap, where an `add` is denied: only the wave's own limits object.
+        self.seed(tokens=460000)
+        self.assertEqual(self.swarm("add", "w")["decision"], "deny")
+        for action in ("post", "kill", "status", ""):
+            with self.subTest(action=action):
+                self.assertEqual(self.swarm(action, "w"), {"decision": "allow"})
+        for cid in (None, "", "../escape"):
+            with self.subTest(cid=cid):
+                self.assertEqual(self.swarm("add", "w", cid=cid), {"decision": "allow"})
+        call = {"cwd": self.repo, "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w"}}}
+        self.assertEqual(handle_hook_event("PreToolUse", call, host="agy"), {"decision": "allow"})
 
     def test_failed_add_leaves_no_phantom_worker(self):
         self.seed(tokens=100000)

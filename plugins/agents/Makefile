@@ -113,7 +113,7 @@ unlink-retired:
 	done
 
 # The first pass on $(PY) runs as two halves side by side (tw18): in one row it outgrew the 840 s
-# wall. The halves are balanced by each file's time in check 20261209-231028-6554; each file
+# wall of its day. The halves are balanced by each file's time in check 20261209-231028-6554; each file
 # already runs beside its own copy in the floor's pass, so a half can run beside the other. A new
 # test file joins the lighter half and the floor's list, or tests/test_make_lists.py is red.
 TESTS_A := tests/test-bare-machine.py tests/test_al2_wall.py tests/test_al9a_wall.py \
@@ -262,13 +262,13 @@ test: ## Run every test suite (stub-driven, they spend nothing), the 3.9 floor's
 	exit $$fail
 
 .PHONY: check check-unlocked lint doclint hygiene descriptions validate readme
-# conventions §5: one gate per tree (.check.lock), walled at 840 s (inside the relay's 900),
+# conventions §5: one gate per tree (.check.lock), walled at 2520 s (inside the relay's verify_seconds),
 # held off above load 4 x cores. A last stderr line `bounded: stop: lock|load|wall` is unrun,
 # never red. scripts/{agentik,hygiene,recordlint,bounded} are vendored from agentik-commons
 # by its scripts/sync, which writes scripts/vendored.sha256; scripts/doclint is the session
 # plugin's, pinned by DOCLINT_SHA above; never edit any of the five here.
-check: ## The gate: check-unlocked under scripts/bounded (lock, 840 s wall, load 4)
-	scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(MAKE) check-unlocked
+check: ## The gate: check-unlocked under scripts/bounded (lock, 2520 s wall, load 4)
+	scripts/bounded --lock .check.lock --wall 2520 --load 4 -- $(MAKE) check-unlocked
 
 check-unlocked: test lint doclint hygiene plugin-version-check descriptions validate ## The gate unbounded: test, lint, doclint, hygiene, descriptions, validate, README freshness
 	@if [ ! -f design/readme/source.md ]; then echo "readme: skipped, absent design/readme/source.md"; \

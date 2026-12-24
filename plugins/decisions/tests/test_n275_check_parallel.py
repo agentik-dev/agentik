@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 
+from tests._timing import scaled
 from tests.hermetic import REPO
 from tests.test_makefile import Gate
 
@@ -271,8 +272,8 @@ class Hung(Parallel):
         return found
 
     def alive(self):
-        """The runs still alive 3 s after make ended at most."""
-        deadline = time.monotonic() + 3
+        """The runs still alive `scaled(3)` s after make ended at most."""
+        deadline = time.monotonic() + scaled(3)
         while True:
             left = []
             for run, (pid, _) in sorted(self.runs().items()):
@@ -341,7 +342,7 @@ class N1Partial(Hung):
 
     def test_n1_the_wall_leaves_each_runs_output_in_the_log(self):
         if sys.version_info >= (3, 11):
-            proc = self.start(wall=4)
+            proc = self.start(wall=scaled(4))
         else:
             # scripts/bounded needs 3.11 (Popen's process_group), as test_bounded's floor
             # exception says; on the floor the wall's TERM to the group is sent here

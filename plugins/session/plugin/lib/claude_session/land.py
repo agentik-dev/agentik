@@ -25,8 +25,29 @@ follows it. The dirt is read with no fsmonitor. A kept record skips the run, say
 <id>` and ends the land line, ok or red, with `, check <id>`, after every other ending. `gate
 land --fresh` (`CLAUDE_SESSION_LAND_FRESH=1` in the job's env) always runs; `--dry-run` prints
 `check: would take <id>[ if the stamp writes nothing]` or `check: would run its own (<why>)`.
+
+Where `refs/heads/main`'s commit holds `gate.checkout: commit` in `.claude/agentik/config.yaml`
+(`commit_form`; row s2aa-gate-checkout), `gate run --check` names the head and the common directory
+in its job (`queued_form`), and the job runs `make check` in a checkout of that commit which the
+gate makes and removes (`check_commit`, `agentik_runner.checkout`), in that checkout's environment,
+with main pinned. Its record holds `checkout`, the form and the digest of each virtualenv copied, in
+the place of `links`, and no `PWD`; `clean` is `Checkout.changed`, the rule a landing reads after
+each of its steps there. `kept_check` takes only such a record where the key is on, and none where
+it is off. A landing and a batch-merge read the key at the commit of main they read first
+(`SessionChecks.place`): on, the check (`check_in`) and the scans (`scan_env`) run in one such
+checkout, the record's `worktree` the branch's own, or the main checkout for a batch-merge; a key
+that is refused there is one line, and the checkout, so that a landing can repair main's file.
+
+Where the commit's `make check` selects components (`components_of`), the record also holds
+`COVERAGE` (item 1.4b): the tree of the commit they were selected over, null for every one; the
+head's tree; why; and the components whose checks ended green, read from the job's log. A check of
+main's own commit, or of one behind it, selects over `published`, the remote's own main, and runs
+what `make check` itself left out (`Selection.rest`); any other covers what `make check` selects.
+`uncovered` says whether a record completes what a landing, a hand's `gate run --check` or
+`publish` needs.
 """
 
+import functools
 import os
 import re
 import signal
@@ -254,11 +275,11 @@ def tools_of(env):
     return {name: tool_digest(name, env) for name in CHECK_TOOLS}
 
 
-def index_marks(tree):
+def index_marks(tree, env=None):
     """The entries `git ls-files -v` marks skip-worktree (`S`) or assume-unchanged (a lower-
     case tag), which status never shows (brief 2, R3); None where git cannot read them. Read
     with no fsmonitor, as `worktree_dirt` reads (brief 3, R2)."""
-    code, out = read(tree, *NO_FSMONITOR, "ls-files", "-v", env=bare_env())
+    code, out = read(tree, *NO_FSMONITOR, "ls-files", "-v", env=bare_env() if env is None else env)
     if code != 0:
         return None
     return [ln for ln in out.splitlines() if ln[:1] == "S" or ln[:1].islower()]
@@ -314,30 +335,46 @@ def run_check(tree, root=None, gid=None, log=None):
     from . import gate
     drop, names, _ = check_config(tree)
     env = check_env(tree, drop)
-    path, rec, start_dirt = check_path(root, gid), None, None
+    path, rec = check_path(root, gid), None
     if path is not None:
         rec = {"id": gid, "key": gate.repo_key(tree), "started": time.time(), "ended": None,
                "tree": _rev(tree, "HEAD^{tree}"), "head": _rev(tree, "HEAD"),
                "main": _rev(tree, MAIN + "^{commit}"), "worktree": os.path.realpath(tree),
                "links": links_of(tree, names), "exit": None, "cut": None, "clean": None,
                "uid": os.getuid(), "tools": tools_of(env), "env": env_digest(env)}
+    chosen = Selection(tree, _rev(tree, "HEAD^{commit}"), _rev(tree, MAIN + "^{commit}"))
+    return _recorded(tree, env, path, rec, _dirt, root, gid, log, chosen)
+
+
+def _recorded(tree, env, path, rec, dirt, root, gid, log, chosen):
+    """`make check` in `tree` with `env`, then what `chosen`, a `Selection`, still needs; and
+    `rec`, its record at the start, written to `path` there and at the end (R2) with what `chosen`
+    covers; `dirt(tree)` is what `clean` is read by."""
+    import time
+    from . import gate
+    start_dirt = None
+    if rec is not None:
+        rec.update(chosen.fields())
         write_check(path, rec)
     note("check: make check in " + tree)
     begin = log_size(log)
+    chosen.start(path)
     code, cut = None, None
     try:
         if rec is not None:
-            start_dirt = _dirt(tree)
-        code = run(tree, "make", "check", env=env)
+            start_dirt = dirt(tree)
+        code = chosen.rest(tree, env, run(tree, "make", "check", env=env))
     except Red as red:
         if red.step == "cut":
+            chosen.stopped()
             code = CUT
             cut = gate.CUT_CALLER if root is not None and gate.ID.match(str(gid)) \
                 and gate.cancel_path(root, gid).exists() else gate.CUT_WALL
         raise
     finally:
         if rec is not None and code is not None:
-            end_dirt = _dirt(tree)
+            end_dirt = dirt(tree)
+            rec.update(chosen.fields())
             rec.update(ended=time.time(), exit=code, cut=cut,
                        clean=start_dirt == [] and end_dirt == [] and rec["head"] is not None
                        and _rev(tree, "HEAD") == rec["head"])
@@ -345,18 +382,610 @@ def run_check(tree, root=None, gid=None, log=None):
     return code, begin
 
 
+# ---- the check in a checkout of the commit (row s2aa-gate-checkout, packet 2) ---------------
+
+CONFIG = ".claude/agentik/config.yaml"
+FORM = 1                    # the record's `checkout.form`
+
+
+def _safe_directories(wait=None):
+    """The user's `safe.directory` values, in git's order, an empty one (it ends what is before it)
+    among them, as the pairs of git's command scope. They are read outside every repository, from
+    the two scopes git itself takes them from; [] where git gives none or cannot say, and then a
+    repository of another owner is refused. Past `wait` seconds, `subprocess.TimeoutExpired`."""
+    import subprocess
+    p = subprocess.run(("git",) + _runner.GIT_SAFE + ("config", "-z", "--show-scope", "--get-all",
+                                                      "safe.directory"),
+                       cwd=os.sep, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=bare_env(), timeout=wait)
+    words = os.fsdecode(p.stdout).split("\0")[:-1] if p.returncode == 0 else []
+    values = [v for scope, v in zip(words[::2], words[1::2]) if scope in ("system", "global")]
+    out = {}
+    for n, value in enumerate(values):
+        out["GIT_CONFIG_KEY_%d" % n], out["GIT_CONFIG_VALUE_%d" % n] = "safe.directory", value
+    return out
+
+
+def _config_read(repo, *args, safe=True):
+    """A git read of the key's file, as bytes, in an environment that holds no other `GIT_*` name
+    and nothing of the user's configuration but, with `safe`, the folders it allows
+    (`_safe_directories`, P2-12): (exit, stdout, the first line of stderr)."""
+    import subprocess
+    from agentik_runner import checkout
+    p = subprocess.run(("git",) + _runner.GIT_SAFE + args, cwd=repo, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       env=checkout.environment(os.environ, _safe_directories() if safe else None,
+                                                ()))
+    return p.returncode, p.stdout, os.fsdecode(p.stderr).strip().partition("\n")[0]
+
+
+_MAIN_LISTING = ("for-each-ref", "--format=%(objectname) %(refname)", MAIN)
+
+
+def _main_held(out):
+    """The id that `refs/heads/main` holds by what `_MAIN_LISTING` wrote, or None. A listing takes
+    the full name alone, where git reads the name, given for a commit, as another ref that ends in
+    it when there is no such branch. The pattern also takes the branches below it, `main/<x>`."""
+    for ln in out.decode("utf-8", "surrogateescape").splitlines():
+        if ln.endswith(" " + MAIN):
+            return ln.split()[0]
+    return None
+
+
+def main_commit(repo):
+    """The commit of `refs/heads/main`, or None where the repository has no such branch, which git
+    must say: a listing that exits 0, warns of nothing and names no such ref (P2-12). Raises
+    `CheckoutError`, code 2, for every other answer."""
+    from agentik_runner.checkout import CheckoutError
+    try:
+        code, out, err = _config_read(repo, *_MAIN_LISTING)
+        held = _main_held(out)
+        if code == 0 and held:
+            code, out, err = _config_read(repo, "rev-parse", "-q", "--verify", held + "^{commit}")
+            if code == 0 and out.strip():
+                return out.decode("ascii").strip()
+        elif code == 0 and not err:
+            return None
+    except (OSError, ValueError) as gone:
+        raise CheckoutError(2, "cannot read %s: %s" % (MAIN, gone))
+    raise CheckoutError(2, "%s in %s names no commit that can be read%s"
+                        % (MAIN, repo, err and ": " + err))
+
+
+def commit_form(repo, main):
+    """P2-1: whether the commit `main` holds `gate.checkout: commit` in its `CONFIG`, read from
+    the blob there and never from a branch, the index or the disk. No such blob, no `gate`
+    section, no key, or no `main` (None): False. Any other value, an entry there that is no
+    regular file, or a text UTF-8 or the reader refuses: `CheckoutError`, code 2. The file is
+    read in the form in which `yamlsubset.load` reads it for session, flow values and lists of
+    block mappings among it, so one that session reads is never refused for its form (P2-17). Its
+    other keys are not judged: they are no concern of the gate."""
+    if main is None:
+        return False
+    from agentik_runner.checkout import CheckoutError
+
+    def bad(why):
+        return CheckoutError(2, "gate.checkout in %s at main %s: %s" % (CONFIG, main[:12], why))
+
+    try:
+        code, row, _ = _config_read(repo, "ls-tree", "-z", "--full-tree", main, "--", CONFIG)
+        if code != 0:
+            raise bad("its tree cannot be read")
+        if not row:
+            return False
+        mode, kind, sha = row.split(b"\t", 1)[0].decode("ascii").split()
+        if kind != "blob" or not mode.startswith("100"):
+            raise bad("the entry is no regular file")
+        code, data, _ = _config_read(repo, "cat-file", "blob", sha)
+        if code != 0:
+            raise bad("the file cannot be read")
+    except OSError as err:
+        raise bad(str(err))
+    return _key_in(data, bad)
+
+
+def _key_in(data, bad):
+    """`commit_form`'s reading of `data`, the bytes of `CONFIG`; `bad(why)` is the error of a value
+    or a text that is refused."""
+    from agentik_core import repo_config
+    try:
+        doc = repo_config.load(data.decode("utf-8"), CONFIG, allow_flow=True,
+                               allow_block_list_mappings=True)[0]
+    except UnicodeDecodeError:
+        raise bad("the file is not UTF-8")
+    except (OSError, repo_config.RepoConfigError) as err:
+        raise bad(str(err))
+    section = doc.get("gate")
+    if section is None:
+        return False
+    if not isinstance(section, dict):
+        raise bad("`gate` is no mapping")
+    if "checkout" not in section:
+        return False
+    if section["checkout"] != "commit":
+        raise bad("%r is not `commit`, the one value it takes" % (section["checkout"],))
+    return True
+
+
+def key_reader(wait):
+    """A test of a repository for a caller that may not be held up, the runner's start: whether its
+    main holds the key, as `main_commit` and `commit_form` read it, and False for whatever they
+    refuse. All its reads together end within `wait` seconds, and each repository after that is
+    False unread. One git process reads the user's safe directories, once, and two each
+    repository: main's commit by its full name, then the key's file at that commit."""
+    import subprocess
+    import time
+    from agentik_runner import checkout
+    until, safe = time.monotonic() + wait, []
+    folder, name = CONFIG.rsplit("/", 1)
+
+    def left():
+        rest = until - time.monotonic()
+        if rest <= 0:
+            raise ValueError("no time is left")
+        return rest
+
+    def git(repo, *args, given=""):
+        # `-C` and no `cwd`: a folder that does not answer holds git, which has a limit, and not
+        # the start of the process, which has none.
+        return subprocess.run(("git", "-C", repo) + _runner.GIT_SAFE + args,
+                              input=given.encode("ascii"), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=left(),
+                              env=checkout.environment(os.environ, safe[0], ()))
+
+    def key_on(repo):
+        if not safe:
+            safe.append(_safe_directories(left()))
+        p = git(repo, *_MAIN_LISTING)
+        held = _main_held(p.stdout)
+        if p.returncode != 0 or not held:
+            return False
+        at = held + "^{commit}:"
+        p = git(repo, "cat-file", "--batch", given="%s%s\n%s%s\n" % (at, folder, at, CONFIG))
+        tree, rest = _batched(p.stdout, b"tree")
+        blob, _ = _batched(rest, b"blob")
+        # The folder's rows, `<mode> <name>\0<id>`, say whether the entry is a regular file.
+        rows, sha = tree[1], blob[0]
+        while rows:
+            row, _, rows = rows.partition(b"\0")
+            mode, _, entry = row.partition(b" ")
+            if entry == os.fsencode(name):
+                return mode.startswith(b"100") and rows[:len(sha)] == sha \
+                    and _key_in(blob[1], ValueError)
+            rows = rows[len(sha):]
+        return False
+
+    def test(repo):
+        try:
+            return key_on(repo)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+
+    return test
+
+
+def _batched(out, kind):
+    """The first object of what `git cat-file --batch` wrote, which is of `kind`: ((its id as raw
+    bytes, its bytes), what follows it). `ValueError` for any other answer."""
+    head, _, rest = out.partition(b"\n")
+    sha, found, size = head.split(b" ")
+    if found != kind or len(rest) <= int(size):
+        raise ValueError("no such object")
+    return (bytes.fromhex(sha.decode("ascii")), rest[:int(size)]), rest[int(size) + 1:]
+
+
+def common_dir(tree):
+    """The real path of the common directory of the repository `tree` is in, or None."""
+    code, common = read(tree, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                        env=bare_env())
+    return os.path.realpath(common) if code == 0 and common else None
+
+
+def queued_form(tree):
+    """P2-2: what `gate run --check` puts after the worktree `tree` in its job: the head and the
+    repository's common directory where the key is on at main, else nothing. `Red`, code 2, for a
+    key that is refused, a tree with no head, a folder below a worktree's top, since the
+    checkout's check is the whole commit's, and a repository of another owner, of which no checkout
+    is made. Another name of the top, as in another letter case, is the top."""
+    from agentik_runner.checkout import CheckoutError
+    from . import gate
+    try:
+        if not commit_form(tree, main_commit(tree)):
+            return []
+    except CheckoutError as err:
+        raise Red("checkout", err.code, err.note)
+    top = gate.top_level(tree)
+    if gate._stat_key(top) != gate._stat_key(tree):
+        raise Red("checkout", 2, "%s is below %s: where main holds gate.checkout: commit a "
+                                 "check is of the whole commit, so name the top" % (tree, top))
+    common, head = common_dir(tree), _rev(tree, "HEAD^{commit}")
+    if common is None or head is None:
+        raise Red("checkout", 2, "cannot read the head of " + tree)
+    code, _, err = _config_read(common, "rev-parse", "--git-dir", safe=False)
+    if code != 0:
+        raise Red("checkout", 2, "main holds gate.checkout: commit, and no checkout can be made of "
+                                 "%s, which git does not read without the user's configuration, as "
+                                 "where it is another user's: %s" % (common, err))
+    return [head, common]
+
+
+def _make_checkout(repo, sha, main, root, gid):
+    """`checkout.make`, the virtualenvs' names read from the checkout's own files."""
+    from agentik_runner import checkout
+    return checkout.make(repo, sha, main, root, gid, links=lambda tree: check_config(tree)[1],
+                         note=note)
+
+
+def commit_env(make, drop=()):
+    """The environment of a check in a checkout: `make(env, barrier, drop)`,
+    `Checkout.environment` or what answers as it would now, of this process's environment less
+    what an entry withholds, with the push barrier's pairs, each read as `bare_env` reads it."""
+    from . import gate
+    return make(gate.split_env(os.environ)[0], barrier_pairs(dict(os.environ)), drop)
+
+
+def commit_digest(env):
+    """`env_digest` less `PWD`, whose value names the job (P2-4)."""
+    return env_digest({k: v for k, v in env.items() if k != "PWD"})
+
+
+def check_in(made, worktree, root, gid, log=None, since=None):
+    """`make check` in the checkout `made`, which the caller made and removes, and its record of
+    `FORM`. `worktree` is the folder it is for: the record names it and nothing reads it. `since`
+    is `over`'s answer, where the caller pinned main by it. (code, the log's size at the start),
+    as `run_check`."""
+    import time
+    from . import gate
+    note("check: %s in a checkout of its own, main at %s" % (made.sha, made.main))
+    env = commit_env(made.environment, check_config(made.tree)[0])
+    path, rec = check_path(root, gid), None
+    if path is not None:
+        rec = {"id": gid, "key": gate.repo_key(made.common), "started": time.time(), "ended": None,
+               "tree": _rev(made.tree, "HEAD^{tree}"), "head": made.sha, "main": made.main,
+               "worktree": worktree, "checkout": {"form": FORM, "venvs": made.venvs},
+               "exit": None, "cut": None, "clean": None, "uid": os.getuid(),
+               "tools": tools_of(env), "env": commit_digest(env)}
+    return _recorded(made.tree, env, path, rec, lambda tree: made.changed(), root, gid, log,
+                     Selection(made.common, made.sha, made.main, since))
+
+
+def _behind(repo, a, b):
+    """Whether the commit `a` is `b` or an ancestor of it; a read that fails is no."""
+    return a == b or read(repo, "merge-base", "--is-ancestor", a, b, env=bare_env())[0] == 0
+
+
+def published(repo, sha):
+    """(the commit that what is unpublished of `sha` is counted from, why it is that one): the main
+    of the remote `publish.remote_of` names, by its own ref as it stands, no fetch made, where it is
+    a proper ancestor of `sha`; `sha`'s first parent where it is `sha`, since nothing is unpublished
+    then. (None, why) where there is no such commit: then every component is checked (G2)."""
+    from . import publish
+    try:
+        ref = "refs/remotes/%s/main" % publish.remote_of(repo)
+    except Red:
+        return None, "every component: main has no remote that can be read"
+    at = _rev(repo, ref + "^{commit}")
+    if at is None:
+        return None, "every component: %s is absent or cannot be read" % ref
+    if at == sha:
+        first = _rev(repo, sha + "^1^{commit}")
+        return first, ("changed over its first parent %s: it is %s already" % (first[:12], ref)
+                       if first else "every component: it is %s and has no parent" % ref)
+    if not _behind(repo, at, sha):
+        return None, "every component: %s at %s is no ancestor of %s" % (ref, at[:12], sha[:12])
+    return at, "changed over %s at %s" % (ref, at[:12])
+
+
+def over(repo, sha, main):
+    """(the commit a check of `sha` selects its components over, or None for every one; why;
+    whether `sha` is the commit `main` or behind it). There, and only there, it is `published`;
+    elsewhere it is where `sha` leaves `main`, as `make check` itself reads it."""
+    if sha is None or main is None:
+        return None, "every component: no main or no head that can be read", False
+    if _behind(repo, sha, main):
+        return published(repo, sha) + (True,)
+    base = _leaves(repo, sha, main)
+    if base is None:
+        return None, "every component: %s and main have no common commit" % sha[:12], False
+    return base, "changed over " + base[:12], False
+
+
+def _leaves(repo, sha, main):
+    """The commit where `sha` leaves `main`, or None."""
+    code, base = read(repo, "merge-base", main, sha, env=bare_env())
+    return base if code == 0 and base else None
+
+
+def check_base(common, sha, main, since=None):
+    """P4-2: the commit main is pinned at for a check of `sha` in a checkout, where `main` would
+    be pinned otherwise. Where `sha` is `main` or behind it, the check would compare the commit
+    with itself and select nothing: there, and only there, `over`'s commit (`since`, where the
+    caller has read it), else `sha`'s first parent (hq ADR 147's same base tree).
+    `CheckoutError`, code 2, for a sha with neither."""
+    from agentik_runner.checkout import CheckoutError
+    base, _, own = over(common, sha, main) if since is None else since
+    if not own:
+        return main
+    base = base or _rev(common, sha + "^1^{commit}")
+    if base:
+        return base
+    raise CheckoutError(2, "%s is main's commit or behind it, and has no parent and no "
+                           "remote-tracking main behind it: a check there compares it with itself"
+                        % sha)
+
+
+def empty_base(repo, rec):
+    """P4-3: why a record of `FORM` compares its head with nothing, "" where it does not: its
+    `main` is its `head`, a descendant of it, or no commit that can be read. Such a record proves
+    nothing and clears no red."""
+    head, main = rec.get("head"), rec.get("main")
+    gid = rec.get("id")
+    said = "%s compares %s with nothing: " % (gid, str(head)[:12])
+    if not (isinstance(main, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", main)
+            and isinstance(head, str) and head):
+        return said + "its main is %r" % (main,)
+    if read(repo, "rev-parse", "-q", "--verify", main + "^{commit}", env=bare_env()) \
+            != (0, main):
+        return said + "its main %s cannot be read" % main[:12]
+    code = read(repo, "merge-base", "--is-ancestor", head, main, env=bare_env())[0]
+    if code == 0:
+        return said + ("its main is its head" if head == main else
+                       "its main %s is a descendant of it" % main[:12])
+    if code != 1:
+        return said + "whether its main %s is behind it cannot be read" % main[:12]
+    return ""
+
+
+def check_commit(worktree, sha, common, root, gid, log=None, main=None):
+    """`check_in` of the commit `sha` in a checkout the gate makes, main pinned at the commit
+    `main`, or at its own now, whatever the key says (P2-2), and removes again, green, red or
+    cut. `worktree` is the folder it was queued for. Where `sha` is that main or behind it, main
+    is pinned by `check_base` (P4-2). `CheckoutError` where no checkout was made, and no `make`
+    ran."""
+    from agentik_runner.checkout import CheckoutError
+    main = main_commit(common) if main is None else main
+    if main is None:
+        raise CheckoutError(2, "no %s in %s" % (MAIN, common))
+    since = over(common, sha, main)
+    main = check_base(common, sha, main, since)
+    made = _make_checkout(common, sha, main, root, gid)
+    try:
+        return check_in(made, worktree, root, gid, log, since)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a wall that falls now cuts no removal
+        made.remove()                                   # one that fails is a line in the log
+
+
 def check_main(argv, root, gid):
     """`gate run --check --in-job <worktree>`, the job (R3): the one function there, the
-    gate's SIGTERM as a landing's (124, the record's end written); exit make's code."""
+    gate's SIGTERM as a landing's (124, the record's end written); exit make's code. With a sha
+    and the common directory after the worktree, `check_commit` in its place, and `red checkout`
+    where no checkout was made."""
+    from agentik_runner.checkout import CheckoutError
     signal.signal(signal.SIGTERM, on_cut)
     for name in DROPPED:
         os.environ.pop(name, None)
     try:
-        code, _ = run_check(os.path.realpath(argv[0]), root, gid)
+        if len(argv) == 3:
+            code, _ = check_commit(argv[0], argv[1], argv[2], root, gid)
+        else:
+            code, _ = run_check(os.path.realpath(argv[0]), root, gid)
+    except CheckoutError as err:
+        note("check: red checkout exit %d: %s" % (err.code, err.note))
+        return err.code
     except Red as red:
         note("check: red %s exit %d" % (red.step, red.code))
         return red.code
     return code
+
+
+# ---- what a check covers (row s2aa-gate-checkout, item 1.4b) --------------------------------
+
+COVERAGE = ("base_tree", "head_tree", "selection_reason", "completed_components")
+SELECTOR = "scripts/check-affected"     # what `make check` selects its components by
+TABLES = ("components.tsv", "depends.tsv")
+INERT = ("README.md", "LICENSE", ".gitignore")      # its root paths that select nothing
+_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def _rows(repo, sha, name):
+    code, text = read(repo, "cat-file", "blob", "%s:%s" % (sha, name), env=bare_env())
+    if code != 0:
+        raise ValueError("%s of %s cannot be read" % (name, sha[:12]))
+    return [ln.split("\t") for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+
+
+def components_of(repo, sha):
+    """The components that the commit `sha` selects its checks from, [(name, folder, the names it
+    depends on)] in `components.tsv`'s order, read from its own blobs; None where its `make check`
+    selects none (no `SELECTOR`, or no table), so that its green is a whole check. `ValueError`
+    for a table that cannot be read as `SELECTOR` reads it."""
+    code, out = read(repo, "ls-tree", "-z", "--full-tree", "--name-only", sha, "--", SELECTOR,
+                     TABLES[0], env=bare_env())
+    if code != 0:
+        raise ValueError("the tree of %s cannot be read" % sha[:12])
+    if {SELECTOR, TABLES[0]} - set(out.split("\0")):
+        return None
+    folders, needs = {}, {}
+    for row in _rows(repo, sha, TABLES[0]):
+        if len(row) != 3 or row[0] in folders:
+            raise ValueError("%s of %s: a row it does not take: %r" % (TABLES[0], sha[:12], row))
+        folders[row[0]] = row[1].rstrip("/")
+    for row in _rows(repo, sha, TABLES[1]):
+        name = row[0].strip()
+        deps = [d.strip() for d in "".join(row[1:]).split(",") if d.strip()]
+        if len(row) > 2 or name in needs or {name, *deps} - set(folders):
+            raise ValueError("%s of %s: a row it does not take: %r" % (TABLES[1], sha[:12], row))
+        needs[name] = deps
+    if not folders or set(needs) != set(folders):
+        raise ValueError("%s and %s of %s name no component, or not the same ones"
+                         % (*TABLES, sha[:12]))
+    return [(name, folder, needs[name]) for name, folder in folders.items()]
+
+
+def selected(repo, base, sha):
+    """The names of the components that `SELECTOR` at `sha` selects for what differs between the
+    commits `base` and `sha`, in the table's order: each one changed, each that depends on one, to
+    any depth, and every one for a root path outside `INERT`. Every one with `base` None; None
+    where `sha` selects none (`components_of`). From git's objects alone, so nothing of a working
+    tree counts. `ValueError` where one of them cannot be read."""
+    table = components_of(repo, sha)
+    if table is None:
+        return None
+    names = [name for name, _, _ in table]
+    if base is None:
+        return names
+    code, out = read(repo, "diff-tree", "-r", "-z", "--name-only", "--no-renames",
+                     "--ignore-submodules=none", base, sha, "--", env=bare_env())
+    if code != 0:
+        raise ValueError("what differs between %s and %s cannot be read" % (base[:12], sha[:12]))
+    hit = set()
+    for path in filter(None, out.split("\0")):
+        held = max((row for row in table if path.startswith(row[1] + "/")),
+                   key=lambda row: len(row[1]), default=None)
+        if held is not None:
+            hit.add(held[0])
+        elif path not in INERT:
+            return names
+    while True:
+        more = {name for name, _, deps in table if name not in hit and hit.intersection(deps)}
+        if not more:
+            return [name for name in names if name in hit]
+        hit |= more
+
+
+def completed(log, begin, names, code):
+    """Those of `names`, what `make check` selects in its order, whose checks ended green, read
+    from the job's `log` from `begin` on: `SELECTOR`'s line before each, a whole line with its
+    number and name as they must be. A green that lacks one of the lines completed none that is
+    known; in a red the last one started is not completed."""
+    from . import gate
+    want = [("%s%d/%d %s" % (gate.REACHED, i, len(names), name)).encode("utf-8", "surrogateescape")
+            for i, name in enumerate(names, 1)]
+    at = 0
+    if log is not None and begin is not None:
+        try:
+            with open(log, "rb") as fh:
+                fh.seek(begin)
+                for line in fh:
+                    if at < len(want) and line.rstrip(b"\r\n") == want[at]:
+                        at += 1
+        except OSError:
+            return []
+    if code == 0:
+        return list(names) if at == len(want) else []
+    return names[:max(0, at - 1)]
+
+
+class Selection:
+    """What one check of the commit `sha` covers, with main at `main`, by `since` or `over`'s
+    answer now: `need`, the components that asks for; `first`, those `make check` selects itself;
+    `done`, those whose checks ended green. `need` is None, and the record holds none of
+    `COVERAGE`, where the commit selects no components."""
+
+    def __init__(self, repo, sha, main, since=None):
+        self.repo, self.sha = repo, sha
+        self.base, self.why, self.own = over(repo, sha, main) if since is None else since
+        self.fault, self.need, self.first, self.done, self.folders = "", None, [], [], {}
+        self.log = self.begin = None
+        if sha is None:
+            return
+        try:
+            table = components_of(repo, sha)
+            if table is None:
+                return
+            self.folders = {name: folder for name, folder, _ in table}
+            self.need = selected(repo, self.base, sha)
+            leaves = main and _leaves(repo, sha, main)
+            self.first = selected(repo, leaves, sha) if leaves else []
+        except ValueError as err:
+            self.fault, self.need = str(err), []
+
+    def fields(self):
+        """`COVERAGE`, as far as the check has come."""
+        if self.need is None:
+            return {}
+        return dict(zip(COVERAGE, (self.base and _rev(self.repo, self.base + "^{tree}"),
+                                   _rev(self.repo, self.sha + "^{tree}"), self.fault or self.why,
+                                   list(self.done))))
+
+    def start(self, path):
+        """Before `make check`: where the job's log ends, where that log is what the steps write.
+        `path` is the record's, beside it, or None."""
+        if self.need is not None and path is not None:
+            self.log = str(path.parent / "log")
+            self.begin = log_size(self.log)
+
+    def stopped(self):
+        """The check was cut: what `make check` had completed, where that is not read yet."""
+        self.done = self.done or completed(self.log, self.begin, self.first, CUT)
+
+    def rest(self, tree, env, code):
+        """After `make check` ended with `code`: the code of the whole. In a check of main's own
+        commit each needed component that it did not complete is checked too, by the command that
+        `SELECTOR` runs; the first red ends it."""
+        if self.need is None:
+            return code
+        self.done = completed(self.log, self.begin, self.first, code)
+        if code != 0 or not self.own:
+            return code
+        if self.fault:
+            note("check: " + self.fault)
+            return 2
+        for name in [n for n in self.need if n not in self.done]:
+            note("check: %s's check: %s" % (name, self.why))
+            code = run(tree, "make", "-C", os.path.join(tree, self.folders[name]), "check", env=env)
+            if code != 0:
+                note("check: %s's check exited %d" % (name, code))
+                return code
+            self.done.append(name)
+        return 0
+
+
+def coverage(rec):
+    """`COVERAGE` of the record or the result `rec`; {} where it holds none of them, and None where
+    it lacks one or one is of no form."""
+    held = {k: rec[k] for k in COVERAGE if k in rec}
+    if not held:
+        return {}
+    base, head, why, done = (held.get(k) for k in COVERAGE)
+
+    def oid(x):
+        return isinstance(x, str) and _OID.fullmatch(x) is not None
+
+    if len(held) == len(COVERAGE) and (base is None or oid(base)) and oid(head) \
+            and isinstance(why, str) and isinstance(done, list) \
+            and all(isinstance(n, str) for n in done):
+        return held
+    return None
+
+
+def uncovered(repo, s, rec, base):
+    """Why the green record `rec` is not one of every component that `s` needs over the commit
+    `base` (None: every one there is), or "" where it is. One with none of `COVERAGE`, from before
+    they were kept, is taken where it was a whole check alone: what its own `main` and `head`
+    select is every component (G5)."""
+    try:
+        need = selected(repo, base, s)
+        if need is None:
+            return ""
+        held, want = coverage(rec), _rev(repo, s + "^{tree}")
+        if held is None:
+            return "what it covers cannot be read"
+        if held:
+            if want is None or held["head_tree"] != want:
+                return "it checked another tree"
+            left = [n for n in need if n not in held["completed_components"]]
+            return "it completed no check of " + ", ".join(left) if left else ""
+        main, head = rec.get("main"), rec.get("head")
+        if all(isinstance(x, str) and _OID.fullmatch(x) for x in (main, head)) \
+                and want is not None and _rev(repo, head + "^{tree}") == want:
+            leaves = _leaves(repo, head, main)
+            if leaves and selected(repo, leaves, head) == selected(repo, None, s):
+                return ""
+        return "it does not say what it covers, and was no whole check"
+    except ValueError as err:
+        return str(err)
 
 
 def check_records(root):
@@ -477,8 +1106,15 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     `tools` compare `PATH` too; the push barrier's pairs compare as any name, and a record
     digesting any other git config variable is refused, ss1-...-2 R2); any
     newer red of this worktree voids it, whatever its job (brief 3, R1). `main` False skips the
-    one test that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
+    one test that is a landing's alone, main where it was (hw1 W3, for `gate run --check`).
+    A record must have completed each component needed (`uncovered`): always for main's own commit
+    or one behind it, and for a landing where the record says what it covers, since one from
+    before ran with main at `ours`.
+    Where the key is on at main (`commit_form`, at `ours` for a landing) only the record of a check
+    in a checkout is taken, its virtualenvs' digests compared in the place of `links` and its
+    environment with what a checkout would give now; where it is off, no such record is."""
     import time
+    from agentik_runner import checkout
     from . import gate
     drop, names, age = check_config(tree)
     want = _rev(tree, head + "^{tree}")
@@ -489,6 +1125,15 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if found is None:
         return None, "no record of this tree"
     gid, rec = found
+    try:
+        form = commit_form(tree, ours if main else main_commit(tree))
+    except checkout.CheckoutError as err:
+        return None, err.note
+    venvs = _form_venvs(rec)
+    if form and venvs is None:
+        return None, "%s ran in place, not in a checkout of its commit" % gid
+    if not form and "checkout" in rec:
+        return None, "%s ran in a checkout, and gate.checkout is not at main" % gid
     x = rec.get("exit")
     if x is None:
         return None, "%s has no exit" % gid
@@ -506,15 +1151,32 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
         return None, "%s ran in another worktree" % gid
     if main and rec.get("main") != ours:
         return None, "%s ran with main at %s" % (gid, str(rec.get("main"))[:12])
-    if rec.get("links") != links_of(tree, names):
+    if form:
+        why = empty_base(tree, dict(rec, id=gid))
+        if why:
+            return None, why
+        try:
+            same = checkout.digests(tree, names, venvs) == venvs
+            now_env = commit_env(functools.partial(checkout.environment_now, tree), drop)
+        except (checkout.CheckoutError, OSError) as err:
+            return None, "what a checkout would hold now is not read: %s" % err
+        if not same:
+            return None, "%s's virtualenvs differ now" % gid
+    elif rec.get("links") != links_of(tree, names):
         return None, "%s's links differ now" % gid
+    since, _, own = over(tree, head, ours if main else _rev(tree, MAIN + "^{commit}"))
+    if own or main and coverage(rec) != {}:
+        why = uncovered(tree, head, rec, since)
+        if why:
+            return None, "%s: %s" % (gid, why)
     was = rec.get("env")
     if not isinstance(was, dict):
         return None, "%s holds no environment" % gid
     why = substituted(gid, was, repo)
     if why:
         return None, why
-    now_env = check_env(tree, drop)
+    if not form:
+        now_env = check_env(tree, drop)
     has_identity = "uid" in rec or "tools" in rec
     if has_identity:
         uid = rec.get("uid")
@@ -534,8 +1196,8 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
                 return None, "tool: %s unreadable" % tname
             if was_t != now_t:
                 return None, "tool: %s differs" % tname
-    name = env_differs(was, env_digest(now_env), held_digest(),
-                       ignore=("PATH",) if has_identity else ())
+    name = env_differs(was, commit_digest(now_env) if form else env_digest(now_env),
+                       held_digest(), ignore=("PATH",) if has_identity else ())
     if name is not None:
         return None, "environment: %s differs" % name
     ended = rec.get("ended")
@@ -546,6 +1208,16 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if red:
         return None, "%s is red after %s" % (red, gid)
     return gid, ""
+
+
+def _form_venvs(rec):
+    """The digests of the virtualenvs of a record of `FORM`, `checkout: {"form": 1, "venvs":
+    {...}}`; None for any other record."""
+    held = rec.get("checkout")
+    if not isinstance(held, dict) or type(held.get("form")) is not int or held["form"] != FORM \
+            or not isinstance(held.get("venvs"), dict):
+        return None
+    return held["venvs"]
 
 
 def _value_digest(value):
@@ -631,7 +1303,7 @@ def dry_check(root, repo, tree, branch, given, head, fresh, stamp):
 
 class SessionChecks:
     """The landing's check seam (r1-m4-check-seam): `land` and `train` reach the check only
-    through an object with these four methods, each one call of session's check proof above
+    through an object with these six methods, each one call of session's check proof above
     with the caller's arguments. `check_main` and `kept_for_run` call the functions directly."""
 
     def links(self, tree=None):
@@ -644,11 +1316,31 @@ class SessionChecks:
             return kept_check(root, repo, tree, branch, given, head, ours)
         return kept_check(root, repo, tree, branch, given, head, ours, main=False)
 
-    def run(self, tree, root=None, gid=None, log=None):
+    def run(self, tree, root=None, gid=None, log=None, placed=None):
+        if placed is not None:
+            return check_in(placed, os.path.realpath(tree), root, gid, log)
         return run_check(tree, root, gid, log)
 
     def dry(self, root, repo, tree, branch, given, head, fresh, stamp):
         return dry_check(root, repo, tree, branch, given, head, fresh, stamp)
+
+    def place(self, repo, sha, main, root=None, gid=None, log=None):
+        """None, "in place", where the commit `main` holds no `gate.checkout`; else a checkout of
+        `sha` with main pinned there, which the caller removes. A key that cannot be read is one
+        line and the checkout, the stricter form (P2-8): a landing can repair main's file, and
+        never falls back to the form in place. What raises is the making alone."""
+        from agentik_runner.checkout import CheckoutError
+        try:
+            if not commit_form(repo, main):
+                return None
+        except CheckoutError as err:
+            note("checkout: %s: made all the same, so a landing can repair it" % err.note)
+        return _make_checkout(repo, sha, main, root, gid)
+
+    def scan_env(self, placed):
+        """The environment of the scans in the checkout `placed`: `gate.check_drop` is the
+        check's alone, as in place."""
+        return commit_env(functools.partial(placed.environment, scan=True))
 
 
 def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, fresh=False,

@@ -21,6 +21,8 @@ import time
 import unittest
 from unittest import mock
 
+from _timing import scaled
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, ".."))
 PLUGIN = os.path.join(REPO, "plugin")
@@ -187,7 +189,7 @@ class Describe(Case):
         t = time.monotonic()
         p = self.box.run("describe", "--json")
         self.assertEqual(p.returncode, 0)
-        self.assertLess(time.monotonic() - t, 1.0)
+        self.assertLess(time.monotonic() - t, scaled(1.0))
 
     def test_bad_words_exit_2(self):
         for words in ([], ["nosuch"], ["describe"], ["describe", "nosuch", "--json"], ["doctor", "nosuch"]):

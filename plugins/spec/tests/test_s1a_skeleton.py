@@ -17,6 +17,9 @@ import tempfile
 import time
 import unittest
 
+from tests._timing import scaled
+from tests.test_s2_intake import children_cpu
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-spec")
 LIB = os.path.join(ROOT, "plugin", "lib")
@@ -40,9 +43,9 @@ esac
 LISTED = '[{"name": "other", "source": "github"}, {"name": "agentik", "source": "github"}]'
 # review 1 N2: a `claude` whose grandchild leaves the process group and keeps the pipe open
 ESCAPES = """#!/bin/sh
-"$STUB_PY" -c "import os, time; os.setsid(); time.sleep(6)" &
+"$STUB_PY" -c "import os, time; os.setsid(); time.sleep(%r)" &
 sleep 30
-"""
+""" % scaled(scaled(6))
 # an audit hook that names each process the code would start (review 1 N3)
 AUDIT = """import sys
 def hook(event, args):
@@ -139,11 +142,17 @@ class Row2Describe(Home):
     def test_describe_json_is_one_object_inside_1s_writing_only_the_cache(self):
         # review 1 N7: the temp folder and the plugin tree are watched too, not HOME alone
         before, plugin = self.files(self.tmp), self.files(os.path.join(ROOT, "plugin"))
+        # the cold call's own processor time, which the work beside it does not stretch, then the
+        # warm call's wall time
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".cache")))
+        cpu = children_cpu()
+        cold = self.run_tool("describe", "--json", TMPDIR=self.tmp)
+        self.assertLess(children_cpu() - cpu, 1.0)
         start = time.monotonic()
         p = self.run_tool("describe", "--json", TMPDIR=self.tmp)
-        took = time.monotonic() - start
+        self.assertLess(time.monotonic() - start, scaled(1.0))
         self.assertEqual((p.returncode, p.stderr), (0, ""))
-        self.assertLess(took, 1.0)
+        self.assertEqual((cold.returncode, cold.stdout, cold.stderr), (0, p.stdout, ""))
         self.assertTrue(p.stdout.endswith("}\n") and p.stdout.count("\n") == 1)
         got = json.loads(p.stdout)
         self.assertEqual(got, {
@@ -306,7 +315,7 @@ class Row3Doctor(Home):
         start = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
             doctor.bounded([os.path.join(self.stubs, "claude")], env)
-        self.assertLess(time.monotonic() - start, 5)
+        self.assertLess(time.monotonic() - start, scaled(5))
 
     def test_a_failing_list_is_unknown(self):
         p, got = self.doctor("--json", STUB_PLUGINS="{}")

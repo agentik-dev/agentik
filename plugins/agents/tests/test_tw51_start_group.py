@@ -30,6 +30,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_tw42_start_tests as tw42  # noqa: E402  (its helper `end_group`, its lib path)
 import test_tw44_start_sweep as tw44  # noqa: E402  (its helper `end_group`, `left`)
 from apilane import check as C  # noqa: E402
@@ -205,10 +206,11 @@ class FifoRecordTest(unittest.TestCase):
         t0 = time.monotonic()
         try:
             subprocess.run([sys.executable, "-I", "-c", code, tw42.LIB, fifo],
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=scaled(scaled(5)))
         except subprocess.TimeoutExpired:
             self.fail("the create waited on the FIFO")
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(time.monotonic() - t0, scaled(scaled(5)))
 
 
 if __name__ == "__main__":

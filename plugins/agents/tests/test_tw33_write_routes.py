@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugin", "lib"))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
 from apilane import run as RUN  # noqa: E402
 from apilane import trial as T  # noqa: E402
@@ -275,7 +276,7 @@ class CapReadTest(S.Screen):
         left = [t for t in threading.enumerate() if t not in before]
         self.assertTrue(all(t.daemon for t in left), left)
         for t in left:
-            t.join(1)
+            t.join(scaled(10))
         self.assertEqual([t for t in left if t.is_alive()], [])
 
     def test_note2_input_and_a_cap_together_are_refused(self):

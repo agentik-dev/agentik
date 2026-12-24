@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from claude_session import charter, cli, config, hooks, records, resolver
+from _timing import scaled
+from claude_session import charter, cli, config, harness, hooks, records, resolver
 
 from test_rr5a_charter_folder import layout
 
@@ -245,6 +246,7 @@ HOOK = ("import json, sys\n"
         "harness.HOOK_DEADLINE.update(o.get('deadline', {}))\n"
         "if 'margin' in o:\n"
         "    records.HOOK_MARGIN = o['margin']\n"
+        "records.BOUND = o.get('bound', records.BOUND)\n"
         "sys.exit(cli.main(['hook', sys.argv[1]]))\n")
 
 
@@ -306,11 +308,14 @@ def hook_child(env, tmp_path, c, slow, opts=None, popen=False):
 def test_a_slow_git_costs_the_path_alone_inside_the_deadline(env, tmp_path):
     c, _ = layout(tmp_path, "own")
     resolved(env)
-    p, dt = hook_child(env, tmp_path, c, slow=True)
+    # the resolver's own bound is past the hook's deadline, by any factor: the hook trims it
+    assert (harness.HOOK_DEADLINE["PostToolUse"], records.BOUND) == (4.5, 5)
+    p, dt = hook_child(env, tmp_path, c, slow=True,
+                       opts={"deadline": {"PostToolUse": scaled(4.5)}, "bound": scaled(5)})
     pids = tmp_path / "git-pids"
     assert pids.exists(), p.stderr                     # the resolver did ask git
     assert gone(pids), "a child of the resolver outlived the hook"
-    assert p.returncode == 0 and dt < 4.5, (dt, p.stderr)
+    assert p.returncode == 0 and dt < scaled(4.5), (dt, p.stderr)
     got = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
     assert got.startswith("CHECKPOINT: 80.0% context")
     assert f"charter {hooks.NO_CHARTER}; bring the charter current, commit, then exit" in got
@@ -335,10 +340,11 @@ def test_the_cut_kills_the_resolvers_group_and_spends_no_band(env, tmp_path):
     resolved(env)
     # the deadline brought inside the bound, so the cut (exit 124) falls while git sleeps
     p, dt = hook_child(env, tmp_path, c, slow=True,
-                       opts={"deadline": {"PostToolUse": 1.0}, "margin": -10})
+                       opts={"deadline": {"PostToolUse": scaled(1.0)}, "margin": -10,
+                             "bound": scaled(5)})
     pids = tmp_path / "git-pids"
     assert pids.exists() and p.returncode == 0 and p.stdout == "", (p.stdout, p.stderr)
-    assert gone(pids, within=1.0), "the cut left the resolver's group alive"
+    assert gone(pids, within=scaled(scaled(1.0))), "the cut left the resolver's group alive"
     pids.unlink()
     p, _ = hook_child(env, tmp_path, c, slow=False)    # the next call, git well: the line
     got = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
@@ -350,11 +356,11 @@ def test_a_term_kills_the_resolvers_group(env, tmp_path):
     resolved(env)
     p = hook_child(env, tmp_path, c, slow=True, opts={"margin": -10}, popen=True)
     pids = tmp_path / "git-pids"
-    end = time.monotonic() + 10
+    end = time.monotonic() + scaled(10)
     while not (pids.exists() and pids.read_text().strip()) and time.monotonic() < end:
         time.sleep(0.02)
     p.send_signal(signal.SIGTERM)
-    assert p.wait(timeout=10) == 143
+    assert p.wait(timeout=scaled(10)) == 143
     p.stdout.close()
     p.stderr.close()
-    assert gone(pids, within=1.0), "a TERM left the resolver's group alive"
+    assert gone(pids, within=scaled(scaled(1.0))), "a TERM left the resolver's group alive"

@@ -71,6 +71,8 @@ def worktree(root):
     with open(os.path.join(repo, "README"), "w") as fh:
         fh.write("made-up\n")
     git("init", "-q", cwd=repo)
+    git("config", "maintenance.auto", "false", cwd=repo)
+    git("config", "gc.auto", "0", cwd=repo)
     git("add", "README", cwd=repo)
     git("-c", "user.name=made-up", "-c", "user.email=made-up@localhost", "-c",
         "commit.gpgsign=false", "commit", "-q", "-m", "one", cwd=repo)

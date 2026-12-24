@@ -9,9 +9,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _timing import scaled
+
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin"
-WALL = 8
+WALL = scaled(8)
 
 
 def _tree(tmp: Path) -> Path:

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, gate, land, publish, resolver
 
 from test_land4_ready import Crate, BRANCH
@@ -719,9 +720,9 @@ def test_b2_r6_a_fifo_record_never_holds_the_landing(box):
     d.mkdir()
     os.mkfifo(d / "check.json")
     t = time.time()
-    rc, out, err = box.land("--wall", "20")      # a red is a cut, never a hang
+    rc, out, err = box.land("--wall", str(int(scaled(20))))      # a red is a cut, never a hang
     assert (rc, out, box.count()) == (0, ok(box, g1), 1), err
-    assert time.time() - t < 15
+    assert time.time() - t < scaled(15)
     assert [n for n, _ in land.check_records(box.root)] == [g1]
 
 

@@ -2,11 +2,14 @@ package effects
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // ar80Script is the band's file in a test: it keeps its argv and stdin
@@ -19,7 +22,7 @@ case "$(cat "$d/mode")" in
 ok) printf '{"verdict":"not-started","mode":"observe","text":"no room","peak":104.5}\n' ;;
 unread) printf '{"verdict":"unread","mode":"enforce","text":"","peak":null}\n' ;;
 exit3) echo 'the lock: waited 2 s' >&2; exit 3 ;;
-slow) sleep 5 ;;
+slow) sleep SLOW ;;
 notjson) echo 'not json' ;;
 two) echo '{"verdict":"admitted"} {"verdict":"admitted"}' ;;
 esac
@@ -30,8 +33,9 @@ esac
 // exit 3, a 200 ms Timeout, `not json` and two objects err. A case that
 // expects the file's answer runs under a Timeout of 10 s, since a forked
 // shell under -race on a loaded machine may take more than 200 ms (check
-// 8051); only the slow case keeps 200 ms, against a file that sleeps 5 s,
-// and only it is held to 3 s, the proof the limit cut it. Reset reads
+// 8051); only the slow case keeps 200 ms, against a file that sleeps
+// 10 s, and only it is held to 3 s, the proof the limit cut it (each but
+// the 200 ms through testtime.Scaled). Reset reads
 // band.json's resetsAt under the state home, the old folder when the new
 // is absent, and errs on none, no resetsAt or a time not RFC 3339. The
 // `band` key is pace by default, off, or an error naming its line;
@@ -39,11 +43,11 @@ esac
 func TestAR80_1_OSBand(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, BandTool)
-	if err := os.WriteFile(file, []byte(ar80Script), 0o755); err != nil {
+	if err := os.WriteFile(file, []byte(strings.Replace(ar80Script, "SLOW", fmt.Sprint(testtime.Scaled(10*time.Second).Seconds()), 1)), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mode := func(m string) { os.WriteFile(filepath.Join(dir, "mode"), []byte(m), 0o600) }
-	b := OSBand{File: file, Timeout: 10 * time.Second}
+	b := OSBand{File: file, Timeout: testtime.Scaled(10 * time.Second)}
 	short := OSBand{File: file, Timeout: 200 * time.Millisecond}
 	req := BandRequest{Model: "claude-opus-5-5", SubagentType: "relay-row", Background: true, ToolUseID: "2026-10-14-2/r1/1"}
 
@@ -73,8 +77,8 @@ func TestAR80_1_OSBand(t *testing.T) {
 		began := time.Now()
 		_, err := ask.Ask(context.Background(), "sess-1", req)
 		took := time.Since(began)
-		if err == nil || !strings.Contains(err.Error(), c.want) || (c.mode == "slow" && took > 3*time.Second) {
-			t.Fatalf("%s: %v after %s, want an error naming %q (the slow case within 3 s)", c.mode, err, took, c.want)
+		if err == nil || !strings.Contains(err.Error(), c.want) || (c.mode == "slow" && took > testtime.Scaled(3*time.Second)) {
+			t.Fatalf("%s: %v after %s, want an error naming %q (the slow case within %s)", c.mode, err, took, c.want, testtime.Scaled(3*time.Second))
 		}
 	}
 

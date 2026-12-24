@@ -14,9 +14,11 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -30,11 +32,6 @@ state_db, work_cli, NOW = s2.state_db, s2.work_cli, s2.NOW
 
 ROW = ("# Row {key}: a made-up row about lanterns\n\n| item | value |\n|---|---|\n"
        "| repo | demo |\n| level | S2 |\n| done | |\n")
-
-# A scratch `agentik-decisions`: its view of a root names that root as its `handoff`.
-FAKE_DECISIONS = ("#!/bin/sh\n"
-                  "printf '{\"repos\": [{\"items\": [], \"steps\": [], \"order\": null, "
-                  "\"handoff\": \"%s\"}]}' \"$3\"\n")
 
 KINDS = ("ff bytes", "a NUL")
 
@@ -76,7 +73,7 @@ class ReadsBase(s2.Base):
     def migrate(self):
         c = state_db.open(str(self.db))
         try:
-            self.assertEqual(state_db.schema_version(c), 2)
+            self.assertEqual(state_db.schema_version(c), 3)
         finally:
             c.close()
 
@@ -124,7 +121,7 @@ class TestR12StoredRoot(ReadsBase):
         self.set_root(1, self.not_text(kind))
         if version == 2:
             self.migrate()
-        self.assertEqual(self.version(), version)
+        self.assertEqual(self.version(), 3 if version == 2 else version)   # migrated: 3
         return a
 
     def test_r12_each_verb_on_each_root_and_version(self):
@@ -138,8 +135,14 @@ class TestR12StoredRoot(ReadsBase):
             self.db.unlink()
         a = self.store(kind, version)
         for fn, argv in self.READS:
+            if version == 1 and argv[0] == "status":    # below schema 3 it has no stage to derive
+                rc, text = self.call(fn, argv, a)
+                self.assertEqual(rc, 2, text)
+                self.assertIn("unavailable", text)
+                continue
             self.answered(fn, argv, a)
-        self.assertEqual(self.version(), version, "a read-only verb left the version")
+        self.assertEqual(self.version(), 3 if version == 2 else version,
+                         "a read-only verb left the version")
         for fn, argv in self.WRITES:
             self.answered(fn, argv, a)
 
@@ -191,13 +194,11 @@ class TestR12StoredRoot(ReadsBase):
         for kind in KINDS:
             with self.subTest(root=kind):
                 self.set_root(1, self.not_text(kind, b"r1"))
-                c = state_db.open(str(self.db), readonly=True)
-                try:
-                    dirs = work_cli._candidate_repo_dirs(c, None, str(self.tmp))
-                finally:
-                    c.close()
-                self.assertEqual(dirs, [str(self.tmp)])
-                text = self.answered(work_cli.run_work, ["show", "r1", "--json"], self.tmp)
+                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
+                    text = self.answered(work_cli.run_work, ["show", "r1", "--json"], self.tmp)
+                asked = [arg for call in run.call_args_list for arg in call[0][0]]
+                self.assertEqual([a for a in asked if "r1" in str(a) or "x" in Path(str(a)).parts],
+                                 [])
                 self.assertNotIn("\\ufffd", text)
                 self.assertNotIn("\ufffd", text)
 
@@ -205,14 +206,7 @@ class TestR12StoredRoot(ReadsBase):
 # ---- R14: a run's name by the store's version ------------------------------------------------
 
 class TestR14RunName(ReadsBase):
-    def setUp(self):
-        super().setUp()
-        bin_dir = self.tmp / "bin"
-        bin_dir.mkdir()
-        tool = bin_dir / "agentik-decisions"
-        tool.write_text(FAKE_DECISIONS)
-        tool.chmod(0o755)
-        self.env = dict(self.env, PATH=str(bin_dir) + os.pathsep + s2.BASE_PATH)
+    """A name's root is told by the `handoff` its findings are placed under."""
 
     def handoffs(self, cwd):
         doc = json.loads(self.answered(work_cli.run_findings, ["list", "--json"], cwd))
@@ -220,11 +214,12 @@ class TestR14RunName(ReadsBase):
 
     def test_r14_version_2_reads_the_column(self):
         a = self.hq(self.tmp / "a" / "proj")
+        (a / "HANDOFF.md").write_text("# Open work\n", encoding="utf-8")
         self.git(a, "add", "-A")
         self.git(a, "commit", "-q", "-m", "rows")
         rc, text = self.call(work_cli.run_work, ["import-rows", str(a), "--json"], a)
         self.assertEqual(rc, 0, text)
-        self.assertEqual(self.version(), 2)
+        self.assertEqual(self.version(), 3)
         c = sqlite3.connect(str(self.db))
         try:
             c.execute("UPDATE import_runs SET counts = ? WHERE records_repo = 'proj'",
@@ -232,7 +227,7 @@ class TestR14RunName(ReadsBase):
             c.commit()
         finally:
             c.close()
-        self.assertEqual(self.handoffs(a), {"proj": str(a)})
+        self.assertEqual(self.handoffs(a), {"proj": str(a / "HANDOFF.md")})
         c = state_db.open(str(self.db), readonly=True)
         try:
             self.assertEqual(work_cli._newest_import_roots(c), {"proj": str(a)})
@@ -252,7 +247,10 @@ class TestR14RunName(ReadsBase):
         b = self.hq(self.tmp / "b" / "other")
         self.schema1([["open"], ["import", str(a), NOW, "proj"],
                       ["import", str(b), NOW + 10, "other"]])
-        self.assertEqual(self.handoffs(a), {"proj": str(a), "other": str(b)})
+        for root in (a, b):
+            (root / "HANDOFF.md").write_text("# Open work\n", encoding="utf-8")
+        self.assertEqual(self.handoffs(a), {"proj": str(a / "HANDOFF.md"),
+                                            "other": str(b / "HANDOFF.md")})
         self.assertEqual(self.version(), 1)
 
 

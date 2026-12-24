@@ -22,6 +22,7 @@ import unittest
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 LIB = os.path.join(REPO, "plugin", "lib")
 sys.path.insert(0, LIB)
+from _timing import scaled  # noqa: E402
 from agentik_term import term  # noqa: E402
 DISPATCH = os.path.join(LIB, "agentik-agents")
 RUNNER = os.path.join(LIB, "agentik-agents.py")
@@ -370,7 +371,7 @@ class Ux15SurfaceTests(Home):
         )
         os.close(slave)
         chunks = []
-        deadline = time.time() + 10
+        deadline = time.time() + scaled(10)
         try:
             while time.time() < deadline:
                 r, _, _ = select.select([master], [], [], 0.2)
@@ -391,7 +392,7 @@ class Ux15SurfaceTests(Home):
                     chunks.append(data)
                 elif proc.poll() is not None:
                     break
-            proc.wait(timeout=5)
+            proc.wait(timeout=scaled(scaled(5)))
         finally:
             try:
                 os.close(master)
@@ -420,11 +421,17 @@ class Ux15SurfaceTests(Home):
                     preexec_fn=sigint_default,
                 )
                 os.close(slave)
-                time.sleep(0.8)
-                p2.send_signal(signal.SIGINT)
                 out_chunks = []
-                end = time.time() + 5
+                end = time.time() + scaled(scaled(5))
                 try:
+                    while time.time() < end:        # until its first header is drawn
+                        r, _, _ = select.select([master], [], [], 0.1)
+                        if r:
+                            out_chunks.append(os.read(master, 4096))
+                            if b"lane" in b"".join(out_chunks):
+                                break
+                    self.assertIn(b"lane", b"".join(out_chunks), "no header was drawn")
+                    p2.send_signal(signal.SIGINT)
                     while time.time() < end:
                         r, _, _ = select.select([master], [], [], 0.1)
                         if r:
@@ -437,7 +444,7 @@ class Ux15SurfaceTests(Home):
                             out_chunks.append(d)
                         elif p2.poll() is not None:
                             break
-                    p2.wait(timeout=5)
+                    p2.wait(timeout=scaled(scaled(5)))
                 finally:
                     try:
                         os.close(master)

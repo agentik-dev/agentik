@@ -1,6 +1,7 @@
 """Packet r1-m4-check-seam, M4-R1 and M4-R3: `land.land` and `train.train` reach the check only
-through a `checks` object, session's `land.SessionChecks` by default. Its four methods pass
-their arguments through to the check proof unchanged; a recording `checks` sees, in a made-up
+through a `checks` object, session's `land.SessionChecks` by default. Its six methods pass
+their arguments through unchanged, `place` (row s2aa-gate-checkout) to the checkout's maker where the key is on, and
+`run` and `scan_env` to the check and the scans' environment in the checkout it gave; a recording `checks` sees, in a made-up
 repo in a temp folder (its own HOME, state root and git identity, a temp gate folder), the
 calls and arguments the functions saw at session main, in the same order, and no `kept` call
 where there is no gate folder. Run in process, so each module global a landing rebinds is
@@ -43,6 +44,14 @@ class Recording:
         self.calls.append(("dry",) + args)
         return "check: recorded"
 
+    def place(self, *args):
+        self.calls.append(("place",) + args)
+        return None
+
+    def scan_env(self, *args):
+        self.calls.append(("scan_env",) + args)
+        return None
+
 
 @pytest.fixture
 def held(monkeypatch):
@@ -77,17 +86,73 @@ def test_session_checks_pass_arguments_through(monkeypatch):
     monkeypatch.setattr(land, "kept_check", rec("kept_check", ("k", "")))
     monkeypatch.setattr(land, "run_check", rec("run_check", (0, 12)))
     monkeypatch.setattr(land, "dry_check", rec("dry_check", "check: x"))
+    monkeypatch.setattr(land, "check_in", rec("check_in", (0, 13)))
     c = land.SessionChecks()
     assert c.links() == ["L1", "L2"]
     assert c.kept("r", "p", "t", "b", "g", "h", "o") == ("k", "")
     assert c.run("t", "r", "id", "log") == (0, 12)
     assert c.run("t") == (0, 12)
+    assert c.run("/t", "r", "id", "log", "made") == (0, 13)
     assert c.dry("r", "p", "t", "b", "g", "h", True, False) == "check: x"
     assert seen == [("check_config", (), {}),
                     ("kept_check", ("r", "p", "t", "b", "g", "h", "o"), {}),
                     ("run_check", ("t", "r", "id", "log"), {}),
                     ("run_check", ("t", None, None, None), {}),
+                    ("check_in", ("made", "/t", "r", "id", "log"), {}),
                     ("dry_check", ("r", "p", "t", "b", "g", "h", True, False), {})]
+
+
+def test_session_checks_pass_place_through(monkeypatch):
+    """`place` asks the key at the main it is given; on, its arguments reach `checkout.make`."""
+    from agentik_runner import checkout
+    seen, on = [], [False]
+    monkeypatch.setattr(land, "commit_form", lambda *args: seen.append(args) or on[0])
+    monkeypatch.setattr(land, "check_config", lambda tree=None: ("d", ["of " + tree], 7))
+
+    def make(*args, links, note):
+        seen.append(args + (links("the checkout"), note))
+        return "placed"
+
+    monkeypatch.setattr(checkout, "make", make)
+    assert land.SessionChecks().place("p", "s", "m", "r", "id", "log") is None
+    on[0] = True
+    assert land.SessionChecks().place("p", "s", "m", "r", "id", "log") == "placed"
+    assert seen == [("p", "m"), ("p", "m"),
+                    ("p", "s", "m", "r", "id", ["of the checkout"], land.note)]
+
+
+def test_session_checks_place_where_the_key_is_refused(monkeypatch, capfd):
+    """P3-4: one line that says why, and the checkout; a checkout that cannot be made raises."""
+    from agentik_runner import checkout
+
+    def refused(*args):
+        raise checkout.CheckoutError(2, "the key is no key")
+
+    monkeypatch.setattr(land, "commit_form", refused)
+    monkeypatch.setattr(land, "_make_checkout", lambda *args: args)
+    assert land.SessionChecks().place("p", "s", "m", "r", "id", "log") == ("p", "s", "m", "r", "id")
+    line, = capfd.readouterr().err.splitlines()
+    assert line.startswith("land-step: checkout: ") and "the key is no key" in line
+    monkeypatch.setattr(land, "_make_checkout", refused)
+    with pytest.raises(checkout.CheckoutError):
+        land.SessionChecks().place("p", "s", "m", "r", "id", "log")
+
+
+def test_session_checks_scan_env_is_the_checkouts(monkeypatch):
+    class Made:
+        def environment(self, env, barrier, drop=(), scan=False):
+            return env, barrier, drop, scan
+
+    monkeypatch.setattr(land, "barrier_pairs", lambda env: "the barrier")
+    env, barrier, drop, scan = land.SessionChecks().scan_env(Made())
+    assert env["PATH"] == os.environ["PATH"]
+    assert (barrier, drop, scan) == ("the barrier", (), True)
+
+
+def test_the_seam_has_six_methods():
+    six = ["dry", "kept", "links", "place", "run", "scan_env"]
+    for seam in (runner_land.PlainChecks, land.SessionChecks, Recording):
+        assert sorted(n for n in vars(seam) if not n.startswith("_")) == six
 
 
 def test_the_default_is_session_checks(monkeypatch):
@@ -138,6 +203,7 @@ def road(request, held):
         held.setattr(land, "kept_check", rec.kept)
         held.setattr(land, "run_check", rec.run)
         held.setattr(land, "dry_check", rec.dry)
+        held.setattr(land.SessionChecks, "place", lambda self, *args: rec.place(*args))
         return {}
     return bind
 
@@ -169,7 +235,8 @@ def test_land_kept_check_runs_none(tmp_path, held, road, capfd):
     ours = t.main()
     rec = Recording(kept=("20261210-000000-8", ""))
     land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, root, GID, False, **road(rec))
-    assert rec.calls == [("kept", root, str(t.repo), tree, BRANCH, sha, sha, ours)]
+    assert rec.calls == [("place", str(t.repo), sha, ours, root, GID, log),
+                         ("kept", root, str(t.repo), tree, BRANCH, sha, sha, ours)]
     assert runner_land.KEPT == "20261210-000000-8"
     assert check_notes(capfd.readouterr().err) == [
         "land-step: check: kept 20261210-000000-8, make check exit 0 on this tree in %s with "
@@ -182,24 +249,29 @@ def test_land_own_check_after_no_kept(tmp_path, held, road, capfd):
     ours = t.main()
     rec = Recording()
     land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, root, GID, False, **road(rec))
-    assert rec.calls == [("kept", root, str(t.repo), tree, BRANCH, sha, sha, ours),
+    assert rec.calls == [("place", str(t.repo), sha, ours, root, GID, log),
+                         ("kept", root, str(t.repo), tree, BRANCH, sha, sha, ours),
                          ("run", tree, root, GID, log)]
     assert check_notes(capfd.readouterr().err) == ["land-step: check: runs its own (no record)"]
 
 
 def test_land_no_gate_folder_takes_no_kept(tmp_path, held, road, capfd):
     t, sha, tree, root, log = landing(tmp_path, held)
+    ours = t.main()
     rec = Recording(kept=("20261210-000000-8", ""))
     land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, None, GID, False, **road(rec))
-    assert rec.calls == [("run", tree, None, GID, log)]
+    assert rec.calls == [("place", str(t.repo), sha, ours, None, GID, log),
+                         ("run", tree, None, GID, log)]
     assert check_notes(capfd.readouterr().err) == []
 
 
 def test_land_fresh_takes_no_kept(tmp_path, held, road, capfd):
     t, sha, tree, root, log = landing(tmp_path, held)
+    ours = t.main()
     rec = Recording(kept=("20261210-000000-8", ""))
     land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, root, GID, True, **road(rec))
-    assert rec.calls == [("run", tree, root, GID, log)]
+    assert rec.calls == [("place", str(t.repo), sha, ours, root, GID, log),
+                         ("run", tree, root, GID, log)]
     assert check_notes(capfd.readouterr().err) == ["land-step: check: runs its own (--fresh)"]
 
 
@@ -211,7 +283,7 @@ def test_land_red_own_check_stops_before_the_merge(tmp_path, held, road):
         land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, root, GID, False,
                   **road(rec))
     assert (red.value.step, red.value.code, red.value.unrun) == ("check", 2, "")
-    assert [c[0] for c in rec.calls] == ["kept", "run"] and t.main() == m0
+    assert [c[0] for c in rec.calls] == ["place", "kept", "run"] and t.main() == m0
 
 
 def test_land_main_passes_its_checks_down(tmp_path, held):
@@ -247,7 +319,9 @@ def test_train_links_then_one_run(tmp_path, held, road, capfd):
     held.setattr(runner_train, "scratch_add", add)
     assert train.train(str(t.repo), cars, "crate", log, root, t.gid, **road(rec)) == 0
     scratch = os.path.join(str(t.repo), ".claude", "worktrees", "train-" + t.gid)
-    assert rec.calls == [("links", str(t.repo)), ("run", scratch, root, t.gid, log)]
+    assert rec.calls == [("links", str(t.repo)),
+                         ("place", str(t.repo), t.main(), t.m0, root, t.gid, log),
+                         ("run", scratch, root, t.gid, log)]
     assert "venv-like" in seen[0][0] and seen[0][1] == ["venv-like"]
     assert not os.path.lexists(scratch)
     out = capfd.readouterr().out
@@ -264,7 +338,7 @@ def test_train_red_check_moves_nothing(tmp_path, held, road, capfd):
     with pytest.raises(land.Red) as red:
         train.train(str(t.repo), cars, "crate", None, None, t.gid, **road(rec))
     assert (red.value.step, red.value.code) == ("check", 2)
-    assert [c[0] for c in rec.calls] == ["links", "run"] and t.main() == m0
+    assert [c[0] for c in rec.calls] == ["links", "place", "run"] and t.main() == m0
     assert "train-step: check: runs its own (a train)" in capfd.readouterr().err
 
 

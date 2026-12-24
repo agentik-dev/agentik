@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -21,6 +22,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/prompt"
 	"github.com/agentik-dev/agentik-relay/internal/queue"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 var (
@@ -109,6 +111,24 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// quietGit writes in dir's own config that git starts no housekeeping there,
+// whatever environment a git is run with. A commit under git 2.54 starts a
+// detached `git maintenance run --auto`; two objects whose ids begin with 17
+// are enough for it to pack the repo and remove its loose object folders,
+// while the next `git add` writes into one ("unable to create temporary
+// file: No such file or directory").
+func quietGit(t *testing.T, dir string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // world is a temp root on main (no remote), the machine's effects with a
 // fake ledger, the locks in a temp dir.
 type world struct {
@@ -132,6 +152,7 @@ func newWorld(t *testing.T) *world {
 	dir, _ := filepath.EvalSymlinks(t.TempDir())
 	w := &world{root: filepath.Join(dir, "root"), transcripts: filepath.Join(dir, "projects")}
 	gitIn(t, dir, "init", "-q", "-b", "main", w.root)
+	quietGit(t, w.root)
 	os.WriteFile(filepath.Join(w.root, "a.txt"), []byte("a\n"), 0o644)
 	gitIn(t, w.root, "add", ".")
 	gitIn(t, w.root, "commit", "-qm", "one")
@@ -286,7 +307,7 @@ func TestCeilingKill(t *testing.T) {
 	start := time.Now()
 	s, _ := night.RunRow(w.fx, effects.OSSpawner{}, st, rp, nil, night.RunOptions{
 		Context: 130000, Wall: time.Minute, Gate: w.gateWith(), Notify: func(n string) { notes = append(notes, n) },
-		Env: w.env("over.jsonl", "FAKECLAUDE_DELAY_MS=200", "FAKECLAUDE_RESULT_DELAY_MS=60000", "FAKECLAUDE_IGNORE_TERM=1"), Transcripts: w.transcripts})
+		Env: w.env("over.jsonl", "FAKECLAUDE_DELAY_MS=200", fmt.Sprintf("FAKECLAUDE_RESULT_DELAY_MS=%d", testtime.Scaled(time.Minute).Milliseconds()), "FAKECLAUDE_IGNORE_TERM=1"), Transcripts: w.transcripts})
 	took := time.Since(start)
 	if s.State != relay.Failed || s.Reason != relay.CeilingKill {
 		t.Fatalf("sitting %+v", s)
@@ -298,7 +319,7 @@ func TestCeilingKill(t *testing.T) {
 	if lastOf(w.ledger.Written(), "ceiling") == nil || len(notes) != 1 {
 		t.Fatalf("no ceiling line or notify: %v", notes)
 	}
-	if took > 20*time.Second { // a hang guard: the kill is due in about a second, the result in a minute
+	if took > testtime.Scaled(20*time.Second) { // a hang guard: the kill is due in about a second, the result in a minute
 		t.Fatalf("the kill took %v", took)
 	}
 }

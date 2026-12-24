@@ -17,12 +17,15 @@ PROBE = "agentik session status --host codex"
 START = ("Readiness check only. Run exactly the following shell command in its own call, "
          "with no other action: " + PROBE + ". Follow the work instructions returned by the "
          "PreToolUse guard. If none arrive or the command fails, end the turn immediately.")
-# The four owner checks reviewed at d759f9a53. Verify the files used by each
-# installed launcher, since an adjacent checkout or a version alone proves nothing.
+# The owner checks: session's two files as reviewed at dfdc4547a, the others at d759f9a53.
+# Verify the files used by each installed launcher, since an adjacent checkout or a version
+# alone proves nothing. A digest changes only with a review of the file it names.
 OWNER_FILES = {
     "session": {
+        "claude_session/gatesbatch.py":
+            "937fdd5c7ae3579ef2f7663968094ad7993690acc509e3bc7bb3fd116f414b27",
         "claude_session/gatesconfirm.py":
-            "1cf03e3f4440dde4c92a4635a6d334bf609df08f9bc152705401924bb2ce2ca7"},
+            "83e8828d5d8fc6bbd5afc5e9d6efda193f6e1f5e794639fba50abc6e5c01564d"},
     "harness": {
         "agentik_suite/inbox.py":
             "f0efcf8b5cb8d9f4cae7e157ccfa5db7d5f70569ce15153daf78f77daf359612",

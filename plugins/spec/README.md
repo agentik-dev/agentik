@@ -18,7 +18,7 @@ A requirements file and the tests of a product drift apart: a requirement is cha
 
 ## What it does
 
-Version 0.4 has the format, its lint, the intake, and the spec store:
+It has the format, its lint, the intake, and the spec store:
 
 - the page [docs/requirements-1.md](docs/requirements-1.md), which states the format for a product-side reader: the front matter, the sections, a requirement group, how a sentence is read, every rule by name, and a whole example file;
 - `plugin/lib/reqlint.py`, the lint: one file on the standard library alone, which a product's repository may carry, pinned by its SHA-256 in `plugin/lib/reqlint.sha256`;
@@ -98,7 +98,7 @@ The repository follows the suite's layout: the plugin under `plugin/`, its code 
 
 ## Status
 
-Status: version 0.7. The format, its page, its lint, the intake, `status --check`, the spec store with its five verbs, the proof (`trace`, `milestone`, `log`), `adopt`, and the statements on the command line with the vocabulary's retired terms; the tests that prove each statement come next.
+Status: version `0.18.13`. The format, its page, its lint, the intake, `status --check`, the spec store with its five verbs, the proof (`trace`, `milestone`, `log`), `adopt`, and the statements on the command line with the vocabulary's retired terms; the tests that prove each statement come next.
 
 ## Layout
 

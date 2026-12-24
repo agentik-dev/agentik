@@ -39,6 +39,7 @@ func ar37Repos(t *testing.T) (home, a, b, state string, do func(args ...string) 
 	a, b = filepath.Join(home, "a"), filepath.Join(home, "b")
 	for _, argv := range [][]string{
 		{"init", "-q", "-b", "main", a}, {"init", "-q", "-b", "main", b},
+		{"-C", a, "config", "maintenance.auto", "false"}, {"-C", a, "config", "gc.auto", "0"},
 		{"-C", a, "commit", "-q", "--allow-empty", "-m", "one"},
 	} {
 		if out, err := exec.Command("git", argv...).CombinedOutput(); err != nil {

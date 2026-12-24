@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from test_chain import G, T0, _frun, _fx, end, fake, respawn_seq  # noqa: F401  (fixture)
 
 NOW = 1794232800.0                       # 2026-11-09 14:00 UTC
@@ -256,10 +257,10 @@ def test_r2_the_real_pass_is_cut_at_its_bound(tmp_path, monkeypatch):
                         lambda: [sys.executable, "-c", "import time; time.sleep(30)"])
     t = time.monotonic()
     rc, line = chain.Effects().reconcile(tmp_path, 1)
-    assert rc is None and "cut" in line and time.monotonic() - t < 5
+    assert rc is None and "cut" in line and time.monotonic() - t < scaled(5)
     monkeypatch.setattr(chain, "reconcile_argv",
                         lambda: [sys.executable, "-c", "print('a'); print('reconcile: done')"])
-    assert chain.Effects().reconcile(tmp_path, 5) == (0, "reconcile: done")
+    assert chain.Effects().reconcile(tmp_path, scaled(5)) == (0, "reconcile: done")
 
 
 # ---- The review fold (round 1): F1 to F5, F7 to F10 -------------------------------------------
@@ -323,26 +324,37 @@ def test_r2_fold_a_stop_right_after_the_pass_starts_no_successor(act, fake, monk
 
 
 @pytest.mark.parametrize("act", ["sigterm", "sigint", "stop-file"])
-def test_r2_fold_a_stop_during_the_real_pass_ends_it_within_a_second(act, fake, monkeypatch):
+def test_r2_fold_a_stop_during_the_real_pass_ends_it_within_a_second(act, fake, tmp_path,
+                                                                         monkeypatch):
     import threading
     from claude_session import chain
     from test_chain import _stops
     cfg = fake.work / ".claude" / "agentik"
     cfg.mkdir(parents=True)
     cfg.joinpath("config.yaml").write_text("session:\n  reconcile:\n    tree: suite.json\n")
-    monkeypatch.setattr(chain, "reconcile_argv",
-                        lambda: [sys.executable, "-c", "import time; time.sleep(30)"])
+    began = tmp_path / "pass-began"
+    monkeypatch.setattr(chain, "reconcile_argv", lambda: [
+        sys.executable, "-c", f"import time; open({str(began)!r}, 'w').close(); time.sleep(30)"])
     fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [end(7200)], [end(1)]])
-    timer = threading.Timer(0.3, _halt_now, (act,))
-    t = time.monotonic()
-    timer.start()
+    over, at = threading.Event(), []
+
+    def halt():                              # the stop comes once the pass runs, on any machine
+        while not over.wait(0.02):
+            if began.exists():
+                at.append(time.monotonic())
+                _halt_now(act)
+                return
+    stopper = threading.Thread(target=halt)
+    stopper.start()
     try:
         _frun(fx, G)
     finally:
-        timer.cancel()
-    took = time.monotonic() - t
+        over.set()
+        stopper.join()
+    assert at, fx.said
+    took = time.monotonic() - at[0]
     assert len(fx.procs) == 1 and _stops() == [STOPS[act]], fx.said
-    assert took < 0.3 + 1.5, took
+    assert took < scaled(1.5), took
 
 
 def test_r2_fold_effects_reconcile_polls_its_halt_and_ends_the_pass(tmp_path, monkeypatch):
@@ -353,7 +365,7 @@ def test_r2_fold_effects_reconcile_polls_its_halt_and_ends_the_pass(tmp_path, mo
     t = time.monotonic()
     fx.halt = lambda: time.monotonic() - t > 0.3
     rc, line = fx.reconcile(tmp_path, 30)
-    assert rc is None and time.monotonic() - t < 1.5, line
+    assert rc is None and time.monotonic() - t < scaled(1.5), line
 
 
 def _links(tmp_path, hq):

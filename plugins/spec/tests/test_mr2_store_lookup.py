@@ -25,6 +25,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 from spec import store  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 REGISTERED = ["./plugins/a/plugin", "./plugins/b/plugin"]
 
@@ -196,7 +197,7 @@ class Hostile(Cases):
         import time
         began = time.monotonic()
         self.assertEqual(self.answer("plugins/a"), self.repo)
-        self.assertLess(time.monotonic() - began, 2.5)
+        self.assertLess(time.monotonic() - began, scaled(2.5))
         self.raw(text.encode("utf-8") + b" " * (1048576 - len(text)))
         self.assertEqual(self.answer("plugins/a"), self.path("plugins/a"))
 
@@ -231,7 +232,7 @@ class Hostile(Cases):
                  "print(store.found(sys.argv[2]).top)")
         p = subprocess.run([sys.executable, "-c", probe, LIB, self.path("plugins/a")],
                            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=10, universal_newlines=True)
+                           stderr=subprocess.PIPE, timeout=scaled(10), universal_newlines=True)
         self.assertEqual((p.returncode, p.stdout), (0, self.repo + "\n"), p.stderr)
         opened = []
         real_open = os.open

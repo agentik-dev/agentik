@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, config, hooks, security
 
 SID = "sr1b-sess-0000-1111-2222"
@@ -279,8 +280,8 @@ def _models_in_a_child(tp):
     code = ("import sys; sys.path.insert(0, %r); from claude_session import security\n"
             "try: print(security.helper_models(%r))\n"
             "except security.Unread as e: print('Unread', e)") % (lib, str(tp))
-    return subprocess.run([sys.executable, "-B", "-c", code], timeout=10, capture_output=True,
-                          text=True).stdout
+    return subprocess.run([sys.executable, "-B", "-c", code], timeout=scaled(10),
+                          capture_output=True, text=True).stdout
 
 
 def test_v4_a_fifo_among_the_helpers_denies_and_never_blocks(world):

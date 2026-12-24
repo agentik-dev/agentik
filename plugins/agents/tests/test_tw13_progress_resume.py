@@ -30,6 +30,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al1_run as al1  # noqa: E402
 import test_al21_check_runner as al21  # noqa: E402  (the check runner's world)
 import test_al21b_check_step as al21b  # noqa: E402  (the writers' world)
@@ -114,6 +115,17 @@ def cli(argv, roots, lane, parts, stdin=None, child=None):
     return rc, out.getvalue(), err.getvalue()
 
 
+def marked_sleep(spec_path):
+    """A verb's `sleep` that writes the file `watch-waits` beside the spec first, so that
+    `WatchSigintTest.interrupted` knows the child has reached its wait."""
+    waits = os.path.join(os.path.dirname(spec_path), "watch-waits")
+
+    def wait(sec):
+        open(waits, "w").close()
+        time.sleep(sec)
+    return wait
+
+
 def child_main(spec_path, argv):
     """`--child SPEC ARGS`: the CLI on the spec's roots and lane, the stand-in parts."""
     import types
@@ -124,6 +136,7 @@ def child_main(spec_path, argv):
     parts = stand_parts(roots, alive=(lambda pid, started: True) if spec.get("alive") else None)
     with mock.patch.object(CLI, "agents_cli", None), \
             mock.patch("apilane.config.lane", lambda *a, **k: lane), \
+            mock.patch.dict(RUNS.watch.__kwdefaults__, sleep=marked_sleep(spec_path)), \
             mock.patch.object(CLI, "session_id", lambda env=None: "sess-1"):
         return CLI.main(list(argv), roots=roots, parts=parts)
 
@@ -231,9 +244,9 @@ class BoundTest(al24.Stream):
         self.assertEqual(self.job_events()[1:], [al24.result().encode()])
 
     def assert_leak(self, off, cut=None):
-        r = self.turn(["x" * off + al1.KEY + "x" * 70000, "sleep 20", al24.result()])
+        r = self.turn(["x" * off + al1.KEY + "x" * 70000, "sleep 120", al24.result()])
         self.assertEqual(r.state, "leak", (off, cut))
-        self.assertLess(self.took, 15, (off, cut))
+        self.assertLess(self.took, scaled(15), (off, cut))
         for name in os.listdir(self.run_dir):
             p = os.path.join(self.run_dir, name)
             if os.path.isfile(p):
@@ -358,21 +371,26 @@ class WatchSigintTest(Fg):
     """`fanout watch` of a running job, a SIGINT to it as a terminal's ^C sends."""
 
     def interrupted(self, argv):
-        """`argv` started in a session of its own, its stdout's first line read, then SIGINT to
-        its process group as a terminal's ^C sends it: (returncode, stdout after, stderr).
+        """`argv` started in a session of its own, its stdout's first line read and its wait for
+        the next reached, then SIGINT to its process group as a terminal's ^C sends
+        it: (returncode, stdout after, stderr).
         SIGINT starts at its default, as from a terminal: a suite run as a shell's background
         job (make test's halves and floor) starts every child with it ignored, and a program
         keeps an inherited ignore, as `nohup` relies on."""
+        waits = os.path.join(self.root, "watch-waits")
+        if os.path.exists(waits):
+            os.unlink(waits)
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True,
                                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-        ready = until(lambda: select.select([proc.stdout], [], [], 0)[0], 20)
+        ready = until(lambda: select.select([proc.stdout], [], [], 0)[0], scaled(20))
         self.assertTrue(ready, "the watch printed nothing")
         proc.stdout.readline()
-        time.sleep(0.3)     # the watch is past its first line, in its wait for the next
+        # the watch is past its first line, in its wait for the next
+        self.assertTrue(until(lambda: os.path.exists(waits), scaled(20)), "the watch never waited")
         os.killpg(proc.pid, signal.SIGINT)
         try:
-            out, err = proc.communicate(timeout=20)
+            out, err = proc.communicate(timeout=scaled(20))
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()

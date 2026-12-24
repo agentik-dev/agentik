@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugin", "lib"))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
 import test_tw45_write_attrs as T45  # noqa: E402  (n406's test)
 
@@ -31,7 +32,7 @@ class Timed(S.Screen):
     base_files = {"m.py": "x = 1\n", "doc/t.md": "t\n"}
 
     def timed_settle(self, split, limit=4, **kw):
-        with mock.patch.object(W, "TIMEOUT_SEC", limit):
+        with mock.patch.object(W, "TIMEOUT_SEC", scaled(limit)):
             t = time.monotonic()
             rec = self.settle(split=split, **kw)
         return rec, time.monotonic() - t
@@ -67,7 +68,7 @@ class LinkedFolderTest(Timed):
             with self.subTest(split=split):
                 rec, took = self.timed_settle(split)
                 self.assertEqual((rec["commit"], rec["refused"]), ("refused:kind", want), rec)
-                self.assertLess(took, 2)
+                self.assertLess(took, scaled(2))
         self.assertEqual(self.branch_head(), self.base)
 
     def test_a_fifo_outside_the_tree(self):
@@ -144,7 +145,7 @@ class SkipTest(Timed):
         rec, took = self.timed_settle(True, skip=["doc/.gitattributes"])
         self.assertEqual((rec["refused"], rec["paths"]), ([], ["x.md"]), rec)
         self.assertNotEqual(self.branch_head(), self.base)
-        self.assertLess(took, 3)
+        self.assertLess(took, scaled(3))
 
     def test_without_split_it_is_refused_as_ever(self):
         rec, _took = self.timed_settle(False, skip=["doc/.gitattributes"])

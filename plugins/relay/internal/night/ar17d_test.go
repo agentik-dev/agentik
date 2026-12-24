@@ -1,6 +1,7 @@
 package night_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // The account's stop (AR17D act 0, run 10 ruling 1): a usage limit or an
@@ -61,7 +63,7 @@ func TestAR17D_0_AuthStopsNight(t *testing.T) { accountStops(t, authText, relay.
 func TestAR17D_0_ParallelRowsKilled(t *testing.T) {
 	w, q, by := nightWorld(t,
 		spec{id: "r1", echo: "ok", fixture: "ok.jsonl", env: []string{"FAKECLAUDE_RESULT=" + usageText, "FAKECLAUDE_DELAY_MS=50"}},
-		spec{id: "r2", echo: "ok", fixture: "ok.jsonl", env: []string{"FAKECLAUDE_DELAY_MS=4000"}},
+		spec{id: "r2", echo: "ok", fixture: "ok.jsonl", env: []string{fmt.Sprintf("FAKECLAUDE_DELAY_MS=%d", testtime.Scaled(4*time.Second).Milliseconds())}},
 		spec{id: "r3", echo: "ok", fixture: "ok.jsonl"})
 	o := w.opts(t, by)
 	o.Parallel = 2
@@ -73,7 +75,7 @@ func TestAR17D_0_ParallelRowsKilled(t *testing.T) {
 	if r := n.Sittings["r2"].Reason; r != relay.UsageLimit {
 		t.Fatalf("r2 reason %s, want usage-limit", r)
 	}
-	if d := time.Since(start); d > 10*time.Second {
+	if d := time.Since(start); d > testtime.Scaled(10*time.Second) {
 		t.Errorf("the night took %s: r2 was not killed", d.Round(time.Second))
 	}
 	all := w.ledger.Written()

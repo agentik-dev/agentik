@@ -183,6 +183,8 @@ class UnbornLostTest(unittest.TestCase):
         self.tree = os.path.join(self.d, "repo")
         os.makedirs(self.tree)
         self.git("init", "-q", "-b", "main")
+        self.git("config", "maintenance.auto", "false")
+        self.git("config", "gc.auto", "0")
         S.put(os.path.join(self.tree, ".gitattributes"), "*.txt filter=mark\n")
         S.put(os.path.join(self.tree, "a.txt"), "a\n")
         self.git("add", "--", ".gitattributes", "a.txt")

@@ -750,6 +750,68 @@ def _read_target(real: str):
         return None
 
 
+def _read_draft(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def checked_draft(t: str, d: str, env, covers=gated, read_draft=_read_draft,
+                  read_target=_read_target) -> tuple:
+    """What holds for one gated file `t` and its draft `d`, for `gates write` and for each file
+    of `gates batch`: `(why it is refused or None, the list's kind or None, the target's real
+    path, its bytes or None, the draft's bytes)`. `covers` says whether `t` is gated; the two
+    readers give the bytes."""
+    def no(why: str) -> tuple:
+        return why, None, None, None, b""
+    for p, what in ((t, "the target"), (d, "the draft")):
+        if _control(p):                   # eg5 R2: no name starts a line of the preview
+            return no(f"{what}'s path holds a control character ({ascii(p)})")
+    if not covers(t, env):
+        return no(f"{t} is not gated, so it takes an ordinary edit")
+    if gated(d, env, over=False):         # eg1 R4, B5: an overflow alone gates no draft
+        return no(f"the draft {d} is gated; a draft is an ungated file")
+    try:
+        new = read_draft(d)
+    except OSError as e:
+        return no(f"the draft cannot be read ({e.strerror})")
+    kind = _list_kind(t, env)
+    linked = _linked_part(t) if kind is not None else None
+    if linked is not None:                # eg2 R1, R8: never through a link
+        how = "is" if linked == t else f"is reached through ({linked})"
+        return no(f"the list file {t} {how} a symbolic link; a list is written in place, "
+                  "never through a link")
+    if kind is not None and not os.path.isdir(os.path.dirname(t)):     # eg2 R13
+        return no(f"the folder {os.path.dirname(t)} does not exist; make the folder, then "
+                  "write the list")
+    if len(new) > LIST_CAP and kind is not None:      # eg1 R4: a list fits under the cap
+        return no(f"the draft is {len(new)} B, past the lists' cap of {LIST_CAP} B: a list "
+                  "longer than that gates every file under its folder")
+    if kind is not None:
+        bad = _grammar(new, kind == "user")
+        if bad:                           # eg2 R7: the preview too, on every list
+            return no(f"the draft of the list {t} holds lines a list may not hold:\n"
+                      + "".join(f"  the draft's {b}\n" for b in bad)
+                      + "a list holds blank lines, `#` comments and "
+                      + ("absolute or `~/` paths and globs" if kind == "user" else
+                         "normalized paths and globs relative to its folder"))
+    real = os.path.realpath(t)
+    try:
+        old = read_target(real)
+    except OSError as e:
+        return no(f"{t} cannot be read ({e.strerror})")
+    old_text = (old or b"").decode("utf-8", "replace")
+    new_text = new.decode("utf-8", "replace")
+    if _blocks(old_text) != _blocks(new_text):
+        return no(f"the draft changes a generated block's line in {t}; a block is "
+                  "written by `agentik decisions render`")
+    if t.lower().endswith(".json"):
+        try:
+            json.loads(new_text)
+        except ValueError as e:
+            return no(f"the draft is not valid JSON ({e})")
+    return None, kind, real, old, new
+
+
 def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestors=None,
                 tty=None, host=None) -> int:
     """Preview (no `expect`): the diff, the byte change and the hash, nothing written; for a
@@ -762,66 +824,10 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestor
     t = os.path.normpath(os.path.join(cwd, _tilde(file, env) or file))
     d = os.path.normpath(os.path.join(cwd, _tilde(draft, env) or draft))
     say = "agentik-session: gates write: "
-    for p, what in ((t, "the target"), (d, "the draft")):
-        if _control(p):                   # eg5 R2: no name starts a line of the preview
-            err.write(f"{say}{what}'s path holds a control character "
-                      f"({ascii(p)}); nothing written\n")
-            return 1
-    if not gated(t, env):
-        err.write(f"{say}{t} is not gated, so it takes an ordinary edit; nothing written\n")
+    why, kind, real, old, new = checked_draft(t, d, env)
+    if why is not None:
+        err.write(f"{say}{why}; nothing written\n")
         return 1
-    if gated(d, env, over=False):         # eg1 R4, B5: an overflow alone gates no draft
-        err.write(f"{say}the draft {d} is gated; a draft is an ungated file; nothing written\n")
-        return 1
-    try:
-        with open(d, "rb") as f:
-            new = f.read()
-    except OSError as e:
-        err.write(f"{say}the draft cannot be read ({e.strerror}); nothing written\n")
-        return 1
-    kind = _list_kind(t, env)
-    linked = _linked_part(t) if kind is not None else None
-    if linked is not None:                # eg2 R1, R8: never through a link
-        how = "is" if linked == t else f"is reached through ({linked})"
-        err.write(f"{say}the list file {t} {how} a symbolic link; a list is written in place, "
-                  "never through a link; nothing written\n")
-        return 1
-    if kind is not None and not os.path.isdir(os.path.dirname(t)):     # eg2 R13
-        err.write(f"{say}the folder {os.path.dirname(t)} does not exist; make the folder, then "
-                  "write the list; nothing written\n")
-        return 1
-    if len(new) > LIST_CAP and kind is not None:      # eg1 R4: a list fits under the cap
-        err.write(f"{say}the draft is {len(new)} B, past the lists' cap of {LIST_CAP} B: a list "
-                  f"longer than that gates every file under its folder; nothing written\n")
-        return 1
-    if kind is not None:
-        bad = _grammar(new, kind == "user")
-        if bad:
-            err.write(f"{say}the draft of the list {t} holds lines a list may not hold:\n"
-                      + "".join(f"  the draft's {b}\n" for b in bad)
-                      + "a list holds blank lines, `#` comments and "
-                      + ("absolute or `~/` paths and globs" if kind == "user" else
-                         "normalized paths and globs relative to its folder")
-                      + "; nothing written\n")
-            return 1                      # eg2 R7: the preview too, on every list
-    real = os.path.realpath(t)
-    try:
-        old = _read_target(real)
-    except OSError as e:
-        err.write(f"{say}{t} cannot be read ({e.strerror}); nothing written\n")
-        return 1
-    old_text = (old or b"").decode("utf-8", "replace")
-    new_text = new.decode("utf-8", "replace")
-    if _blocks(old_text) != _blocks(new_text):
-        err.write(f"{say}the draft changes a generated block's line in {t}; a block is "
-                  "written by `agentik decisions render`; nothing written\n")
-        return 1
-    if t.lower().endswith(".json"):
-        try:
-            json.loads(new_text)
-        except ValueError as e:
-            err.write(f"{say}the draft is not valid JSON ({e}); nothing written\n")
-            return 1
     h = lane_hash(old, new)
     was = len(old or b"")
     gone = None
@@ -829,8 +835,9 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestor
         from . import gatesconfirm
         gone = gatesconfirm.removed(t, old, new, env)
     if expect is None:
-        for row in difflib.unified_diff(old_text.splitlines(keepends=True),
-                                        new_text.splitlines(keepends=True), t, t + " (draft)"):
+        old_rows, new_rows = ((b or b"").decode("utf-8", "replace").splitlines(keepends=True)
+                              for b in (old, new))
+        for row in difflib.unified_diff(old_rows, new_rows, t, t + " (draft)"):
             if not row.endswith("\n"):        # eg5 R2: the footer starts on a line of its own
                 row += "\n" if row[-1:] in _LINE_ENDS else "\n\\ No newline at end of file\n"
             out.write(row)

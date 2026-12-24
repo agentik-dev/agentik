@@ -11,11 +11,14 @@ import ast
 import hashlib
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures", "requirements")
@@ -543,6 +546,12 @@ class TheBytesWhateverTheLocale(Lint):
                                          (want.returncode, want.stdout, want.stderr))
 
 
+def five_seconds_of_processor():
+    """In a child before its exec: the kernel ends it once it has used 5 s of processor time,
+    which the work beside it does not stretch."""
+    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+
+
 class OneLongLine(Lint):
     """No line is read in more than linear time: three crafted lines of 0.5 MB."""
 
@@ -564,8 +573,8 @@ class OneLongLine(Lint):
             self.assertGreater(len(text), 500000)
             for exe in INTERPRETERS:
                 with self.subTest(name, exe=exe):
-                    p = subprocess.run([exe, REQLINT, path], env=self.env, timeout=5,
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    p = subprocess.run([exe, REQLINT, path], env=self.env, timeout=scaled(20),
+                                       preexec_fn=five_seconds_of_processor, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE)
                     self.assertIn(p.returncode, (0, 1, 2), p.stderr[-300:])
 

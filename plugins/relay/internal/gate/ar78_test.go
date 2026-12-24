@@ -14,6 +14,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/packet"
 	"github.com/agentik-dev/agentik-relay/internal/queue"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // One gate verify at a time per root, its wait uncounted (AR78): gates on
@@ -99,48 +100,57 @@ func ar78World(t *testing.T) (*world, *blockShell, *night.Staged, string) {
 }
 
 // TestAR78_1_WaitIsNotTheLine (AR78 rulings 1, 2): behind h0, freed 1.2 s
-// after the wait's mark, `block 600` under a 1 s limit is green: Wait 1,
-// its `gate` line `wait_s` 1 and no `cut`; the marks are h0, then the
-// end's "". With the lock free, `block 1500` is red verify-cut, cut 1, no
-// `wait_s`, and no mark.
+// after the wait's mark, `block 600` under a 1 s limit is green: Wait the
+// whole seconds from the wait's start to its end mark, at least those h0
+// was held (1), its `gate` line's `wait_s` the same and no `cut`; the marks
+// are h0, then the end's "". With the lock free, `block 1500` is red
+// verify-cut, cut 1, no `wait_s`, and no mark. All but the 600 ms go
+// through testtime.Scaled: the line has the rest of the limit to spare.
 func TestAR78_1_WaitIsNotTheLine(t *testing.T) {
 	w, sh, st, root := ar78World(t)
 	p := pk([]string{"a.txt"})
 	free := ar78Hold(t, root)
 	var mu sync.Mutex
 	var marks []string
+	var waited time.Duration
+	limit, held := testtime.Scaled(time.Second), testtime.Scaled(1200*time.Millisecond)
+	cut := int(limit / time.Second)
 	waiting := func(behind string, since time.Time) {
 		mu.Lock()
 		marks = append(marks, behind)
+		waited = time.Since(since)
 		mu.Unlock()
 		if behind != "" {
-			time.AfterFunc(1200*time.Millisecond, free)
+			time.AfterFunc(held, free)
 		}
 	}
-	res, why, g, err := Run(w.fx, st, p, nil, seen, Verify{Name: "block 600", Limit: time.Second, Waiting: waiting})
-	if err != nil || res != relay.GreenResult || why != "" || g.Verify == nil || g.Verify.Status != relay.CheckGreen || g.Verify.Wait != 1 || g.Verify.Cut != 0 {
-		t.Fatalf("behind h0: Run = %s %q, %v; verify %+v; want green, Wait 1, no cut", res, why, err, g.Verify)
-	}
-	_, verify := ar59Gate(t, w)
-	if _, cut := verify["cut"]; cut || fmt.Sprint(verify["wait_s"]) != "1" {
-		t.Fatalf("behind h0: the verify gate line %v, want wait_s 1 and no cut", verify)
+	res, why, g, err := Run(w.fx, st, p, nil, seen, Verify{Name: "block 600", Limit: limit, Waiting: waiting})
+	if err != nil || res != relay.GreenResult || why != "" || g.Verify == nil || g.Verify.Status != relay.CheckGreen || g.Verify.Cut != 0 {
+		t.Fatalf("behind h0: Run = %s %q, %v; verify %+v; want green, no cut", res, why, err, g.Verify)
 	}
 	mu.Lock()
-	got := fmt.Sprintf("%q", marks)
+	got, least, most := fmt.Sprintf("%q", marks), int(held/time.Second), int(waited/time.Second)
 	mu.Unlock()
+	if n := g.Verify.Wait; n < least || n > most {
+		t.Fatalf("behind h0: Wait %d, want the whole seconds h0 was held, %d to %d", n, least, most)
+	}
+	_, verify := ar59Gate(t, w)
+	if _, cut := verify["cut"]; cut || fmt.Sprint(verify["wait_s"]) != fmt.Sprint(g.Verify.Wait) {
+		t.Fatalf("behind h0: the verify gate line %v, want wait_s %d and no cut", verify, g.Verify.Wait)
+	}
 	if got != `["h0" ""]` {
 		t.Fatalf("the marks %s, want h0 then the end's \"\"", got)
 	}
-	if r := sh.runs(); len(r) != 1 || r[0].end.Sub(r[0].start) >= time.Second {
-		t.Fatalf("the block runs %v, want one, under its 1 s", r)
+	if r := sh.runs(); len(r) != 1 || r[0].end.Sub(r[0].start) >= limit {
+		t.Fatalf("the block runs %v, want one, under its %s", r, limit)
 	}
-	res, why, g, err = Run(w.fx, st, p, nil, seen, Verify{Name: "block 1500", Limit: time.Second, Waiting: waiting})
-	if err != nil || res != relay.RedResult || why != relay.VerifyCut || g.Verify == nil || g.Verify.Cut != 1 || g.Verify.Wait != 0 {
-		t.Fatalf("free: Run = %s %q, %v; verify %+v; want red verify-cut, cut 1, Wait 0", res, why, err, g.Verify)
+	res, why, g, err = Run(w.fx, st, p, nil, seen, Verify{Name: fmt.Sprintf("block %d", testtime.Scaled(1500*time.Millisecond).Milliseconds()), Limit: limit, Waiting: waiting})
+	if err != nil || res != relay.RedResult || why != relay.VerifyCut || g.Verify == nil || g.Verify.Cut != cut || g.Verify.Wait != 0 {
+		t.Fatalf("free: Run = %s %q, %v; verify %+v; want red verify-cut, cut %d, Wait 0", res, why, err, g.Verify, cut)
 	}
 	_, verify = ar59Gate(t, w)
-	if _, wait := verify["wait_s"]; wait || fmt.Sprint(verify["cut"]) != "1" {
-		t.Fatalf("free: the verify gate line %v, want cut 1 and no wait_s", verify)
+	if _, wait := verify["wait_s"]; wait || fmt.Sprint(verify["cut"]) != fmt.Sprint(cut) {
+		t.Fatalf("free: the verify gate line %v, want cut %d and no wait_s", verify, cut)
 	}
 	mu.Lock()
 	defer mu.Unlock()

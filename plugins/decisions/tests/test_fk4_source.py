@@ -16,6 +16,7 @@ from unittest import mock
 
 import decisions
 from decisions import doctor, speak
+from tests._timing import scaled
 from tests.hermetic import Hermetic
 
 FORK, OWN = "respeak@acme-tools", "respeak@agentik"
@@ -248,7 +249,7 @@ class Source(Hermetic):
                     start = time.monotonic()
                     self.assertEqual(self.found(), want if gives else None)
                     status, detail = doctor.check_respeak(self.env)
-                    self.assertLess(time.monotonic() - start, 6)
+                    self.assertLess(time.monotonic() - start, scaled(6))
                     self.assertEqual(status, "ok" if gives else
                                      "note" if words == TODAY else "warn")
                     if words == TODAY:
