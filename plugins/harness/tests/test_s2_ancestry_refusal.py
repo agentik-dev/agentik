@@ -1040,10 +1040,12 @@ class UpdateAncestry(SuitePlaneBase):
         receipt = os.path.join(self.home, ".local", "share", "uv", "tools", "agentik-observer", "uv-receipt.toml")
         row = '[tool]\nrequirements = [{ name = "agentik-observer"%s }]\n'
         for text in (row % ", directory = '/made/up'", row % ', mirror = "x"',
+                     row % ', directory = ""', row % ', editable = ""', row % ', path = ""',   # V3's note 1
+                     row % ', git = ""', row % ', url = ""',
                      row % ', git = "https://github.com/agentik-dev/agentik-observer.git", path = "/made/up"'):
             with self.subTest(text=text):
                 self.write(receipt, text)
-                self.assertRefusedOrigin(receipt, receipt if "mirror" in text else "", host="agy",
+                self.assertRefusedOrigin(receipt, receipt if "mirror" in text or '= ""' in text else "", host="agy",
                                          AGENTIK_SKIP_SOURCE_PULL="")
 
     def test_each_plugin_of_a_release_is_held_to_its_own_entry(self):

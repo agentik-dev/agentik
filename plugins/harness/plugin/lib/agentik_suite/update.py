@@ -895,7 +895,7 @@ class Update:
         if said is None:  # R35: a row read only in part is no release
             said = {}
         local = said.get("directory") or said.get("editable") or said.get("path")
-        release = row and not local
+        release = row and not any(k and k in said for k in RECEIPT_KEYS)  # an empty one names none
         if said.get("git") or said.get("url"):
             url = (said.get("git") or said["url"]).split("?")[0].split("#")[0]
             at, release = origin({"source": "git", "url": url}) if said.get("git") else (None, None)
