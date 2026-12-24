@@ -90,7 +90,7 @@ for what, value in script["turns"][min(turn, len(script["turns"])) - 1]:
             pass
     elif what == "write":
         with open(value[0], "w") as f:
-            f.write(value[1])
+            f.write("".join(value[1]))      # a text, or its pieces
     elif what == "forge":       # the worker may write its run folder: its record names another group
         how, path, pid = value[:3]
         known = value[3] if len(value) > 3 else None    # the other's start time, read by `ps`
@@ -2244,9 +2244,12 @@ class K6Secrets(Box):
         return [s["write"] for s in end["shards"]], end["trial"]
 
     def test_a_worker_that_writes_one_into_a_file(self):
+        # the stub's script rides in its prompt, and a prompt that holds the secret is withheld
+        # (design/66 2.6), so the script holds the secret's two halves and the stub joins them
         def case(secret):
-            w = self.ran(secret, scripts=[[[["write", ["one.txt", "a " + secret + "\n"]], said(),
-                                            result()]]])[0][0]
+            half = len(secret) // 2
+            w = self.ran(secret, scripts=[[[["write", ["one.txt", [
+                "a " + secret[:half], secret[half:] + "\n"]]], said(), result()]]])[0][0]
             self.assertEqual(self.commits(w), 0)
             return w["commit"], w["state"], w["refused"]
         want = case(LANE_KEY)

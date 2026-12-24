@@ -359,7 +359,7 @@ def example_obj(kind):
         shards[0]["check"] = {"commands": [["make", "lint"]]}
         job.update({"repo": EXAMPLE_PATH, "from": _job.DEFAULT_FROM, "shards": shards,
                     "check": {"commands": [["make", "test"]], "env": {"CI": "1"},
-                              "wall_sec": 600, "memory_mb": 4096,
+                              "read": {}, "wall_sec": 600, "memory_mb": 4096,
                               "rounds": _job.DEFAULT_ROUNDS, "jobs": 1}})
         notes["shards"].update({
             "from": "the branch or commit this helper starts at; the job's from by default",

@@ -25,6 +25,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(REPO, "plugin", "lib"))
+import test_al2_wall as al2  # noqa: E402  (its real interpreter)
 
 
 def mod(name):
@@ -259,8 +260,9 @@ for step in script["steps"]:
             json.dump([os.getpid(), p.pid], f)
 sys.exit(script.get("exit", 0))
 '''
-# the interpreter itself: macOS's /usr/bin/python3 is a shim that adds variables of its own
-PYTHON = os.path.realpath(sys.executable)
+# the interpreter itself: macOS's /usr/bin/python3 is a shim that adds variables of its own. The
+# system's, whichever runs this file: one inside a home does not load its own library behind the wall
+PYTHON = al2.FAKE_PY
 ANSWER = "The function at a.py:1 prints one letter and returns nothing to its caller."
 
 
@@ -1011,6 +1013,8 @@ class PortTest(World):
                 # a backslash, which a client's url parser may read as a slash
                 (form, ("\\127.0.0.1", "\\localhost", "localhost\\v1", "127.0.0.1\\v1",
                         "localhost\\", "a\\b.example", "[::1\\]")),
+                # brackets that hold no address, or never close: some releases' urlsplit raises
+                (form, ("[x]", "[::1", "[v1.x]")),
                 # escapes, and characters outside ASCII
                 (form, ("127%2e0.0.1", "%6cocalhost", "%4Cocalhost", "%00", "%20",
                         "\uff11\uff12\uff17\u30020.0.1", "local\u00adhost", "local\u2064host",
