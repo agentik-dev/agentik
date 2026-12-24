@@ -19,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_plug  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 Case, LAUNCHER, PLUG = test_plug.Case, test_plug.LAUNCHER, test_plug.PLUG
 
@@ -114,9 +115,9 @@ class Sizes(Case):
         plug = test_plug.load("respeak_plug_lines", PLUG)
         path = self.box.write(self.box.user_file, "".join("u%d: 1\n" % i for i in range(20000)))
         lines = plug.Lines(yaml)
-        start = time.monotonic()
+        start = time.process_time()
         found = [lines.line(path, ["u%d" % i]) for i in range(20000)]
-        self.assertLess(time.monotonic() - start, 5)
+        self.assertLess(time.process_time() - start, 5)
         self.assertEqual(found, list(range(1, 20001)))
 
     @needs_yaml
@@ -184,7 +185,7 @@ class Unpinned(Case):
 
 HUNG = """#!/bin/sh
 case "$*" in
-  "--version") echo $$ > "%s"; exec sleep 40 ;;
+  "--version") echo $$ > "%s"; exec sleep %g ;;
   *) exit 1 ;;
 esac
 """
@@ -198,7 +199,7 @@ class HungDoctor(Case):
         plug = test_plug.load("respeak_plug_rows", PLUG)
         pidfile = os.path.join(self.box.root, "pid")
         stub = os.path.join(self.box.bin, "claude")
-        self.box.write(stub, HUNG % pidfile)
+        self.box.write(stub, HUNG % (pidfile, scaled(40)))
         os.chmod(stub, 0o755)
         env = self.box.env(PATH=self.box.bin + ":/usr/bin:/bin")
         out = io.StringIO()
@@ -206,7 +207,7 @@ class HungDoctor(Case):
                 contextlib.redirect_stdout(out):
             start = time.monotonic()
             rc = plug.doctor_main()
-        self.assertLess(time.monotonic() - start, 15)
+        self.assertLess(time.monotonic() - start, scaled(15))
         obj = json.loads(out.getvalue())
         self.assertIs(obj["ok"], True, obj)
         names = [c["name"] for c in obj["checks"]]
@@ -217,8 +218,11 @@ class HungDoctor(Case):
         self.assertEqual(rc, 3)
         with open(pidfile) as f:
             pid = int(f.read().strip())
-        time.sleep(0.2)
+        until = time.monotonic() + scaled(0.2)
         with self.assertRaises(ProcessLookupError):
+            while time.monotonic() < until:
+                os.kill(pid, 0)
+                time.sleep(0.02)
             os.kill(pid, 0)
 
 

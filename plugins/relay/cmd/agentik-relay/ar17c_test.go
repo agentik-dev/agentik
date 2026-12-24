@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // ar17cPacket is a row whose acceptance, like the fixture's check (a
@@ -61,7 +63,8 @@ func newSignalWorld(t *testing.T, branch bool) signalWorld {
 			t.Fatal(err)
 		}
 	}
-	gits := [][]string{{"init", "-q", "-b", "main"}, {"add", "."}, {"commit", "-qm", "fixture"}}
+	gits := [][]string{{"init", "-q", "-b", "main"}, {"config", "maintenance.auto", "false"}, {"config", "gc.auto", "0"},
+		{"add", "."}, {"commit", "-qm", "fixture"}}
 	if branch {
 		gits = append(gits, []string{"branch", "r"})
 	}
@@ -103,9 +106,9 @@ func signalMid(t *testing.T, args ...string) {
 		}
 	})
 	var pgid int
-	for end := time.Now().Add(30 * time.Second); pgid == 0; {
+	for end := time.Now().Add(testtime.Scaled(30 * time.Second)); pgid == 0; {
 		if time.Now().After(end) {
-			t.Fatalf("no groups.json recorded a line in 30 s; output:\n%s", out.String())
+			t.Fatalf("no groups.json recorded a line in %s; output:\n%s", testtime.Scaled(30*time.Second), out.String())
 		}
 		files, _ := filepath.Glob(filepath.Join(w.state, "agentik-relay", "nights", "*", "groups.json"))
 		for _, f := range files {
@@ -124,8 +127,8 @@ func signalMid(t *testing.T, args ...string) {
 	cmd.Process.Signal(syscall.SIGTERM)
 	select {
 	case <-done:
-	case <-time.After(20 * time.Second):
-		t.Fatalf("the relay did not exit 20 s after SIGTERM; output:\n%s", out.String())
+	case <-time.After(testtime.Scaled(20 * time.Second)):
+		t.Fatalf("the relay did not exit %s after SIGTERM; output:\n%s", testtime.Scaled(20*time.Second), out.String())
 	}
 	if code := cmd.ProcessState.ExitCode(); code != 1 {
 		t.Errorf("exit = %d, want 1; output:\n%s", code, out.String())
@@ -133,7 +136,7 @@ func signalMid(t *testing.T, args ...string) {
 	if !strings.Contains(out.String(), "stopped by signal:SIGTERM") {
 		t.Errorf("no stop line naming the signal; output:\n%s", out.String())
 	}
-	for end := time.Now().Add(3 * time.Second); syscall.Kill(-pgid, 0) == nil; {
+	for end := time.Now().Add(testtime.Scaled(3 * time.Second)); syscall.Kill(-pgid, 0) == nil; {
 		if time.Now().After(end) {
 			t.Fatalf("the measured line's group %d is alive after the relay's exit", pgid)
 		}

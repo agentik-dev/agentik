@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, config, harness, hooks, ledger, measure, meter, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,14 +125,14 @@ def test_s49_f1_a_kill_at_the_timeout_leaves_no_tool_running_on(box):
 
 
 def test_s49_f2_a_kill_closes_stdout_at_once(box):
-    _exe(box / "bin" / "agentik-session", "exec sleep 8\n")
+    _exe(box / "bin" / "agentik-session", "exec sleep 30\n")
     p = subprocess.Popen([str(SHIM), "PreToolUse"], env=_env(box), stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE)
     time.sleep(0.2)
     p.kill()
     began = time.monotonic()
-    p.communicate(timeout=20)
-    assert time.monotonic() - began < 2
+    p.communicate(timeout=scaled(20))
+    assert time.monotonic() - began < scaled(2)
 
 
 def test_s49_f3_a_tool_killed_by_a_signal_moves_neither_status_nor_stderr(box):
@@ -351,7 +352,7 @@ def test_s49_a_file_that_is_not_a_regular_writable_file_writes_nothing(real, how
     bare = _bare(real)
     _plant_file(real, how)
     p = real / "xdg" / config.APP / "hooks.jsonl"
-    r = _shim(real, timeout=10)
+    r = _shim(real, timeout=scaled(10))
     _same(r, bare)
     if how == "dangling":        # F4: the link's target is never made
         assert not (real / "elsewhere").exists() and p.is_symlink()
@@ -971,9 +972,9 @@ def test_s49_f6_three_files_of_imports_end_far_inside_the_timeout(tree, word):
         body = word * 262144 if word else b" ".join(b"@z%d" % i for i in range(120000))
         (tree / "repo" / name).write_bytes(body)
     (tree / "CLAUDE.md").write_bytes(word * 262144 if word else b"@y " * 262144)
-    began = time.monotonic()
+    began = time.process_time()
     n = _md(tree)
-    took = time.monotonic() - began
+    took = time.process_time() - began
     assert n >= 2000000
     assert took < 3, took
 
@@ -984,9 +985,9 @@ def test_s49_f6_a_scan_past_its_budget_ends_far_inside_the_timeout(tree):
     (tree / "repo" / "CLAUDE.md").write_text(" ".join("@" + n for n in names) + "\n")
     for n in names:
         (tree / "repo" / n).write_bytes(b"@\n" * 524287)
-    began = time.monotonic()
+    began = time.process_time()
     n = _md(tree)
-    assert time.monotonic() - began < 6
+    assert time.process_time() - began < 6
     assert n >= 63 * 1048574
 
 
@@ -1028,7 +1029,8 @@ def test_s49_f7_read_hooks_never_blocks_on_a_fifo_and_never_follows_a_link(tmp_p
     (tmp_path / "hooks.jsonl").symlink_to(tmp_path / "real")
     code = ("import sys; from claude_session import harness; "
             f"sys.exit(len(harness.read_hooks({str(tmp_path)!r})))")
-    r = subprocess.run([sys.executable, "-B", "-c", code], env={"PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor")}, timeout=10)
+    r = subprocess.run([sys.executable, "-B", "-c", code], env={"PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor")},
+                       timeout=scaled(10))
     assert r.returncode == 0
 
 

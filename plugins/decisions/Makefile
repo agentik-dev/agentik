@@ -8,14 +8,14 @@ endif
 export PY
 
 # conventions section 5: `check` runs under scripts/bounded, one per tree by the
-# lock file .check.lock (a flock), an 1800 s wall (the coordinator's ruling of 2026-11-20,
+# lock file .check.lock (a flock), a 3400 s wall (the coordinator's ruling of 2026-12-23,
 # as agentik-session has it), held off above load 4 x cores; r6 edge 1: every
 # `claude` start is bounded too, and a machine without claude reads unrun.
 
 .PHONY: check check-unlocked gates test acceptance trace lint doclint hygiene plugin-version-check validate decisions doctor install venv readme
 
 check:
-	@$(PY) scripts/bounded --lock .check.lock --wall 1800 --load 4 -- $(MAKE) check-unlocked
+	@$(PY) scripts/bounded --lock .check.lock --wall 3400 --load 4 -- $(MAKE) check-unlocked
 
 check-unlocked: gates test acceptance lint doclint hygiene plugin-version-check validate decisions
 	@if [ ! -f design/readme/source.md ]; then echo "readme: refused, absent design/readme/source.md"; exit 2; \

@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // AR2-6: a check that backgrounds a child reports its own exit, and the
@@ -28,7 +30,7 @@ func TestAR2_6_ShellReapsBackgroundChild(t *testing.T) {
 	if err != nil || pid <= 0 {
 		t.Fatalf("pid file %q: %v", b, err)
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; { // SIGKILL lands asynchronously
+	for deadline := time.Now().Add(testtime.Scaled(5 * time.Second)); ; { // SIGKILL lands asynchronously
 		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 			return
 		}

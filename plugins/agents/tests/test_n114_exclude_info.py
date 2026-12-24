@@ -46,6 +46,8 @@ class ExcludeInfoTest(unittest.TestCase):
         os.makedirs(self.repo)
         put(os.path.join(self.repo, "README.md"))
         self.git("init", "-q")
+        self.git("config", "maintenance.auto", "false")
+        self.git("config", "gc.auto", "0")
         self.git("add", "README.md")
         self.git("commit", "-q", "-m", "made-up")
 

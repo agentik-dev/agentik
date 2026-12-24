@@ -45,6 +45,7 @@ func TestAR25_3_DoctorVerify(t *testing.T) {
 		g("commit", "-q", "-m", "check")
 	}
 	g("init", "-q", "-b", "main")
+	quietGit(t, repo)
 	mk(`test ! -e dirty && echo "home=$$HOME nous=$$PYTHONNOUSERSITE"`)
 	os.WriteFile(filepath.Join(repo, "dirty"), []byte("x"), 0o644)
 	do := func(args ...string) (int, string, string) {

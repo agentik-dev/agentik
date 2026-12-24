@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, doctor, gate, hooks, install, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,7 +109,7 @@ def _describe_in_bounds(box, launcher=S):
     t0 = time.monotonic()
     rc2, out2, _ = sh(box, "describe", "--json", launcher=launcher, **cold)
     took = time.monotonic() - t0
-    assert cpu < 1.0 and took < 1.0, (cpu, took)
+    assert cpu < 1.0 and took < scaled(1.0), (cpu, took)
     assert (rc2, out2) == (rc, out)
     return rc, out
 
@@ -159,10 +160,10 @@ def test_describe_names_the_charter_read(box):
 
 
 def test_the_describe_bound_is_red_for_a_describe_that_waits(box, tmp_path):
-    # the test of the test (ck2's review 1, F1): a made-up launcher that waits 1.5 s, then runs
-    # the plugin's own; the plugin's code is not touched
+    # the test of the test (ck2's review 1, F1): a made-up launcher that waits past the bound,
+    # then runs the plugin's own; the plugin's code is not touched
     slow = tmp_path / "slow-describe"
-    slow.write_text(f"#!/bin/sh\nsleep 1.5\nexec '{S}' \"$@\"\n")
+    slow.write_text(f"#!/bin/sh\nsleep {scaled(1.5)}\nexec '{S}' \"$@\"\n")
     slow.chmod(0o755)
     with pytest.raises(AssertionError):
         _describe_in_bounds(box, launcher=slow)

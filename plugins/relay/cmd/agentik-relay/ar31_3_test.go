@@ -83,6 +83,7 @@ func TestAR31_3_SocketFixture(t *testing.T) {
 		}
 	}
 	g("init", "-q", "-b", "main")
+	quietGit(t, repo)
 	g("add", ".")
 	g("commit", "-q", "-m", "fixture")
 	do := func(args ...string) (int, verifyReport, string) {

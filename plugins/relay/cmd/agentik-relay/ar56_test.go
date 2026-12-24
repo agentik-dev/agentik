@@ -36,6 +36,7 @@ func TestAR56_4(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	g(filepath.Dir(root), "init", "-q", "-b", "main", root)
+	quietGit(t, root)
 	g(root, "commit", "-q", "--allow-empty", "-m", "init")
 	g(root, "checkout", "-q", "-b", "r1")
 	g(root, "commit", "-q", "--allow-empty", "-m", "r1 work")

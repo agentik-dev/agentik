@@ -8,6 +8,8 @@ import time
 import unittest
 from pathlib import Path
 
+from tests._timing import scaled
+
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "bounded"
 PIDS = ("import os; "
         "print(os.getpid(), os.getpgrp(), os.getsid(0), os.getsid(os.getppid()), flush=True)")
@@ -37,7 +39,8 @@ class BoundedFloor(unittest.TestCase):
 
     def run_bounded(self, *args):
         return subprocess.run([sys.executable, str(SCRIPT), "--lock", str(self.tmp / "lock"), *args],
-                              env=self.env, cwd=str(self.tmp), capture_output=True, text=True, timeout=20)
+                              env=self.env, cwd=str(self.tmp), capture_output=True, text=True,
+                              timeout=scaled(20))
 
     def test_the_command_leads_its_own_group(self):
         done = self.run_bounded("--", sys.executable, "-c", PIDS)
@@ -48,12 +51,12 @@ class BoundedFloor(unittest.TestCase):
         self.assertEqual(sid, parent_sid)  # its own group, never its own session
 
     def test_the_wall_ends_the_command_and_its_child(self):
-        done = self.run_bounded("--wall", "1", "--", sys.executable, "-c", TREE)
+        done = self.run_bounded("--wall", str(scaled(1)), "--", sys.executable, "-c", TREE)
         pids = [int(n) for n in done.stdout.split()]
         self.addCleanup(self.stop, pids)
         self.assertEqual(done.returncode, 124, done.stderr)
         self.assertEqual(len(pids), 2, done.stdout + done.stderr)
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + scaled(scaled(1))
         while any(alive(p) for p in pids) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual([p for p in pids if alive(p)], [])

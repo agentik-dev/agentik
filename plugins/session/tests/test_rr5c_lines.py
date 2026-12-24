@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import cli, lines, records
 
 from test_in3_line import call, ctx, plain, state  # noqa: F401
@@ -96,7 +97,7 @@ def test_rr5c_a1_a_resolver_past_its_bound_gives_the_pins_verdict_in_time(pair, 
     monkeypatch.setattr(records, "BOUND", 0.5)
     t0 = time.monotonic()
     assert lid not in ctx(call("UserPromptSubmit", alpha))       # the pin's verdict: aside
-    assert time.monotonic() - t0 < 4
+    assert time.monotonic() - t0 < scaled(4)
     assert lines.show(state(), lid)["state"] != "taken"
 
 

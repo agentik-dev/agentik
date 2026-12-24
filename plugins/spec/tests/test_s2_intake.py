@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,8 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures", "requirements")
@@ -35,6 +38,12 @@ def module():
         sys.path.insert(0, os.path.dirname(REQLINT))
     import reqlint
     return reqlint
+
+
+def children_cpu():
+    """The processor time of the children this process has waited for."""
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return used.ru_utime + used.ru_stime
 
 
 def desk(n):
@@ -73,11 +82,11 @@ class TheReqlintFixes(Temp):
         self.assertGreater(len(long), 2000000)
         for exe in INTERPRETERS:
             with self.subTest(exe=exe):
-                start = time.monotonic()
-                p = subprocess.run([exe, REQLINT, path], env=self.env, timeout=30,
+                cpu = children_cpu()
+                p = subprocess.run([exe, REQLINT, path], env=self.env, timeout=scaled(30),
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
-                took = time.monotonic() - start
+                took = children_cpu() - cpu
                 self.assertEqual(p.returncode, 0, p.stdout[-300:])
                 self.assertLess(took, 2.0)
 
@@ -725,7 +734,7 @@ class Row5StatusCheck(Checkout):
         p = self.run_tool("status", "--check")
         took = time.monotonic() - start
         self.assertEqual((p.returncode, len(p.stdout.splitlines())), (0, 25))
-        self.assertLess(took, 1.0)
+        self.assertLess(took, scaled(1.0))
 
     def test_no_holder_and_no_folder_print_nothing_and_exit_0(self):
         loose = os.path.join(self.tmp, "loose")

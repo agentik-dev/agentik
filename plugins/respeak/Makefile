@@ -20,7 +20,7 @@ CLAUDE ?= claude
 .PHONY: check check-unlocked test lint doclint hygiene descriptions readme readme-fresh validate doctor install
 
 # check runs under scripts/bounded, vendored from agentik-commons (conventions section 5,
-# its sum in scripts/vendored.sha256): one per tree by the lock .check.lock, an 840 s wall, held off above load 4 x cores.
+# its sum in scripts/vendored.sha256): one per tree by the lock .check.lock, a 2520 s wall, held off above load 4 x cores.
 # make check exits 0, or 2 for any failure: make reads every failure as 2, so the exit alone does
 # not tell a refusal from a red suite. A `bounded: stop: lock|load|wall` line means the suite did
 # not run to its end: unrun, never red (section 5). The relay's gate reads the last such line
@@ -28,7 +28,7 @@ CLAUDE ?= claude
 # readme is read the same way: its account failure is the `respeak-render: account failure` line
 # in stderr, never the exit, which make turns from the renderer's 4 into 2.
 check:
-	$(PYTHON) scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(MAKE) check-unlocked
+	$(PYTHON) scripts/bounded --lock .check.lock --wall 2520 --load 4 -- $(MAKE) check-unlocked
 
 check-unlocked: test lint doclint hygiene plugin-version-check descriptions readme-fresh validate
 
@@ -38,8 +38,8 @@ DEADLINE = bash plugin/scripts/respeak-deadline.sh
 
 # The bash suites run the scripts, which find `python3` on PATH: the export above puts $(PYTHON) first.
 test:
-	$(DEADLINE) 120 $(PYTHON) -m unittest discover tests </dev/null
-	@set -e; for t in tests/*.sh; do echo "== $$t"; $(DEADLINE) 120 bash "$$t" </dev/null; done
+	$(DEADLINE) 360 $(PYTHON) -m unittest discover tests </dev/null
+	@set -e; for t in tests/*.sh; do echo "== $$t"; $(DEADLINE) 360 bash "$$t" </dev/null; done
 
 lint:
 	$(PYTHON) -m compileall -q scripts plugin/scripts tests

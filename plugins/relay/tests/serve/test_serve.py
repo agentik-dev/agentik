@@ -24,6 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "plugin", "lib"))
 sys.path.insert(1, os.path.join(ROOT, "plugin", "lib", "_vendor"))
 
+from _timing import scaled  # noqa: E402
 from agentik_runner import service as sv  # noqa: E402
 from agentik_runner import stream_host as sh  # noqa: E402
 from relay_serve import cli, config, sources  # noqa: E402
@@ -49,7 +50,7 @@ def job(i, state="ended", ended=None):
 
 
 def gone(pid, wait=3.0):
-    end = time.time() + wait
+    end = time.time() + scaled(wait)
     while True:
         try:
             os.kill(pid, 0)
@@ -329,8 +330,22 @@ class Returns(Base):
                        "    grace: 0.3\n    stuck: 0.3\n    cap: 1\n")
         home = self.chain_home()
 
+        seen = []
+
+        def record():
+            try:
+                with open(os.path.join(home, sv.RECORD)) as f:
+                    whole = [x for x in f.read().splitlines(True) if x.endswith("\n")]
+            except FileNotFoundError:
+                return []
+            return [(k["kind"], k.get("reason")) for k in map(json.loads, whole)]
+
         def later_stop():                         # the cap holds the second start; then a stop
-            time.sleep(1.5)
+            end = time.time() + scaled(10)
+            while time.time() < end and not (len(self.sessions()) == 1 and ("stop", "stuck") in seen
+                                             and ("held", "cap") in seen):
+                time.sleep(0.02)
+                seen[:] = record()
             with open(os.path.join(home, "stop"), "w") as f:
                 json.dump({"at": 0, "now": True}, f)
         import threading
@@ -339,6 +354,8 @@ class Returns(Base):
         rc, _, err = self.serve(mode="mute")
         t.join()
         self.assertEqual(rc, 0, err)
+        self.assertIn(("stop", "stuck"), seen)
+        self.assertIn(("held", "cap"), seen)
         self.assertEqual(len(self.sessions()), 1)
         with open(os.path.join(home, sv.STATE)) as f:
             self.assertEqual(json.load(f)["state"], "stopped")
@@ -459,8 +476,9 @@ class FailingSource(Base):
 
     def test_exit_wall_and_no_json(self):
         clock = Clock(1000)
+        wall = scaled(scaled(0.5))       # twice: room for a source that answers, still under the hung one's sleep
         src = sources.Sources(self.chain_home(), self.checkout, "made-hq", self.keys(), env=self.env, clock=clock,
-                              wall=0.5)
+                              wall=wall)
         self.fixture("gates", {"chain": "made-hq", "jobs": [job(JNEW, ended=2000.0)]})
         with open(os.path.join(self.fx, "lines.exit"), "w") as f:
             f.write("4")
@@ -469,14 +487,14 @@ class FailingSource(Base):
         self.assertEqual([(x["source"], x["error"]) for x in self.log()], [("lines", "exit 4")])
         os.unlink(os.path.join(self.fx, "lines.exit"))
         with open(os.path.join(self.fx, "gates.sleep"), "w") as f:
-            f.write("2")
+            f.write("%d" % (4 * wall))
         self.assertEqual(src(), [])
         os.unlink(os.path.join(self.fx, "gates.sleep"))
         self.fixture("gates", "not json " + MARKER)
         src()
         src()
         self.assertEqual([(x["source"], x["error"]) for x in self.log()],
-                         [("lines", "exit 4"), ("gates", "ran over 0.5 seconds"), ("gates", "printed no JSON")])
+                         [("lines", "exit 4"), ("gates", "ran over %g seconds" % wall), ("gates", "printed no JSON")])
         self.fixture("lines", {"checkout": self.checkout, "to": [line(LA)]})
         self.assertIn(LA, src()[0])                    # the loop goes on
 

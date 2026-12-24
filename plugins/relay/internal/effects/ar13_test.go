@@ -1,10 +1,13 @@
 package effects
 
 import (
+	"fmt"
 	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // TestAR13_2_GroupsKillEscalates (ADV6-2): Kill sends every live group
@@ -26,16 +29,26 @@ func TestAR13_2_GroupsKillEscalates(t *testing.T) {
 	gs.Watch(func(l []Group) { seen = append(seen, l) })
 	gs.Add(Group{Pgid: 101, Row: "r1"}, sig(101))
 	gs.Add(Group{Pgid: 102}, sig(102))
-	gs.Kill(50 * time.Millisecond)
+	gs.Kill(testtime.Scaled(50 * time.Millisecond))
 	gs.Done(101) // exited on its TERM
 	gs.Add(Group{Pgid: 103}, sig(103))
-	time.Sleep(200 * time.Millisecond)
-	mu.Lock()
-	defer mu.Unlock()
+	// The wait ends with the last SIGKILL, 103's: its grace began after
+	// 101's, so a SIGKILL 101 wrongly got would have come before it.
 	want := map[int]string{101: "[terminated]", 102: "[terminated killed]", 103: "[terminated killed]"}
-	for pgid, w := range want {
-		if s := sigString(got[pgid]); s != w {
-			t.Fatalf("group %d: %s, want %s", pgid, s, w)
+	for end := time.Now().Add(testtime.Scaled(10 * time.Second)); ; time.Sleep(5 * time.Millisecond) {
+		late, bad := time.Now().After(end), ""
+		mu.Lock()
+		for pgid, w := range want {
+			if s := sigString(got[pgid]); s != w {
+				bad = fmt.Sprintf("group %d: %s, want %s", pgid, s, w)
+			}
+		}
+		mu.Unlock()
+		if bad == "" {
+			break
+		}
+		if late {
+			t.Fatal(bad)
 		}
 	}
 	if len(seen) != 5 || len(seen[4]) != 2 || seen[1][0].Row != "r1" {

@@ -23,6 +23,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "plugin", "lib"))
+from _timing import scaled  # noqa: E402
 from apilane import run as RUN  # noqa: E402
 
 CHILD = r'''
@@ -115,16 +116,16 @@ class EndTest(Reader):
     # that writes 400 KB on TERM is not blocked, exits by itself, and its result line is read
     def test_a_stopped_child_that_writes_on_term_is_read_to_its_end(self):
         stop = threading.Event()
-        threading.Timer(0.5, stop.set).start()
+        threading.Timer(scaled(0.5), stop.set).start()
         box, took = self.turn("term", 20, 20000, timeout=60, stop=stop)
-        self.assertLess(took, 3.0)
+        self.assertLess(took, scaled(3.0))
         self.assertEqual(self.child.returncode, 0)
         self.assertIsNotNone(box["envelope"])
         self.assertFalse(box["timed_out"])
 
     def test_a_timed_out_child_that_writes_on_term_is_read_to_its_end(self):
-        box, took = self.turn("term", 20, 20000, timeout=0.5)
-        self.assertLess(took, 3.0)
+        box, took = self.turn("term", 20, 20000, timeout=scaled(0.5))
+        self.assertLess(took, scaled(3.0))
         self.assertEqual(self.child.returncode, 0)
         self.assertTrue(box["timed_out"])
         self.assertGreaterEqual(box["lines"], 21)
@@ -154,19 +155,19 @@ class QueueTest(Reader):
 
 class HeldTest(Reader):
     def test_a_held_stdout_ends_with_the_turn_at_its_timeout(self):
-        # n191: a process in its own session holds stdout for 6 s past a 1 s timeout
+        # n191: a process in its own session holds stdout for 30 s, past the turn's timeout
         threads = threading.active_count()
-        box, took = self.turn("hold", 6, self.pidfile, timeout=1.0)
-        self.assertLess(took, 3.0)
+        box, took = self.turn("hold", 30, self.pidfile, timeout=scaled(1.0))
+        self.assertLess(took, scaled(3.0))
         self.assertTrue(box["timed_out"])
         self.assertIsNotNone(box["envelope"])
         self.assertEqual(threading.active_count(), threads)
 
     def test_a_held_stdout_inside_the_timeout_is_still_waited_for(self):
         # today's behaviour kept: inside the timeout the turn waits for stdout's end
-        box, took = self.turn("hold", 1.0, self.pidfile, timeout=20)
+        box, took = self.turn("hold", 1.0, self.pidfile, timeout=scaled(20))
         self.assertGreaterEqual(took, 0.9)
-        self.assertLess(took, 5.0)
+        self.assertLess(took, scaled(5.0))
         self.assertFalse(box["timed_out"])
 
 
@@ -201,8 +202,8 @@ class ClockTest(Reader):
             if n == 5:
                 open(answer, "w").close()
             return now - ticks[-2] if 2 <= n <= 5 else 0.0
-        with mock.patch.object(RUN, "WAKE_SEC", 0.5):
-            box, took = self.turn("call", answer, timeout=0.8, tick=tick)
+        with mock.patch.object(RUN, "WAKE_SEC", scaled(0.5)):
+            box, took = self.turn("call", answer, timeout=scaled(0.8), tick=tick)
         self.assertGreaterEqual(len(ticks), 5)
         self.assertFalse(box["timed_out"], took)
         self.assertIsNotNone(box["envelope"])

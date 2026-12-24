@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import gatelists, hooks, instructionguard, resolver
 from test_g2b_gates import REASON, SID, _bash, _cli, _decision, _hash, _log, _payload
 
@@ -312,15 +313,15 @@ def test_5_r1_f2_many_double_stars_answer_at_once():
     import time
 
     def late(*_):
-        raise TimeoutError("the matcher backtracked past 5 s")
+        raise TimeoutError("the matcher backtracked past the alarm")
     old = signal.signal(signal.SIGALRM, late)
-    signal.setitimer(signal.ITIMER_REAL, 5)
+    signal.setitimer(signal.ITIMER_REAL, scaled(5))
     try:
-        start = time.monotonic()
+        start = time.process_time()
         name = "/".join(["a"] * 40)
         assert not instructionguard._match(name, "/".join(["**"] * 12) + "/zz", False)
         assert instructionguard._match(name, "/".join(["**"] * 12) + "/a", False)
-        assert time.monotonic() - start < 0.5
+        assert time.process_time() - start < 0.5
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)

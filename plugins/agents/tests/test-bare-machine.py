@@ -209,7 +209,8 @@ class BareMachine(unittest.TestCase):
             os.makedirs(src)
             subprocess.run(["tar", "-x", "-C", src], input=git("archive", "HEAD"), check=True)
             genv = {"HOME": cls.t, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
-            for argv in (["init", "-q"], ["add", "-A"],
+            for argv in (["init", "-q"], ["config", "maintenance.auto", "false"],
+                         ["config", "gc.auto", "0"], ["add", "-A"],
                          ["-c", "user.name=t", "-c", "user.email=t", "commit", "-q",
                           "-m", "HEAD"]):
                 git(*argv, cwd=src, env=genv)

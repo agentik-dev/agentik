@@ -2,6 +2,7 @@ package night_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/effects"
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // TestAR13_2_SignalReapsGroups (ADV6-2): SIGTERM to the relay, delivered
@@ -21,8 +23,10 @@ import (
 // detail, the sitting line is written and groups.json is cleared.
 func TestAR13_2_SignalReapsGroups(t *testing.T) {
 	pids := t.TempDir() // the child's pid file: written once it ignores TERM
+	// how long the child and the line last unless killed: twice the test's bound
+	deaf := testtime.Scaled(20 * time.Second)
 	w, q, by := nightWorld(t, spec{id: "r1", echo: "ok", fixture: "ok.jsonl",
-		env: []string{"FAKECLAUDE_DELAY_MS=20000", "FAKECLAUDE_IGNORE_TERM=1", "FAKECLAUDE_PIDFILE=" + pids}},
+		env: []string{fmt.Sprintf("FAKECLAUDE_DELAY_MS=%d", deaf.Milliseconds()), "FAKECLAUDE_IGNORE_TERM=1", "FAKECLAUDE_PIDFILE=" + pids}},
 		spec{id: "r2", echo: "ok", fixture: "ok.jsonl"})
 	night.KillGrace = 300 * time.Millisecond
 	groups := &effects.Groups{}
@@ -36,14 +40,14 @@ func TestAR13_2_SignalReapsGroups(t *testing.T) {
 	var seen []effects.Group
 	type doc struct{ Groups []effects.Group }
 	go func() {
-		for i := 0; i < 500 && count(w.ledger.Written(), "spawn") == 0; i++ {
+		for end := time.Now().Add(testtime.Scaled(5 * time.Second)); time.Now().Before(end) && count(w.ledger.Written(), "spawn") == 0; {
 			time.Sleep(10 * time.Millisecond)
 		}
-		exit, _, _ := w.fx.Shell.Run(t.TempDir(), "trap '' TERM; sleep 40", time.Minute)
+		exit, _, _ := w.fx.Shell.Run(t.TempDir(), fmt.Sprintf("trap '' TERM; sleep %.0f", deaf.Seconds()), 2*deaf)
 		lineExit <- exit
 	}()
 	go func() {
-		for i := 0; i < 500; i++ {
+		for end := time.Now().Add(testtime.Scaled(5 * time.Second)); time.Now().Before(end); {
 			var d doc
 			_, perr := os.Stat(filepath.Join(pids, "r1.pid"))
 			if b, err := os.ReadFile(file); perr == nil && err == nil && json.Unmarshal(b, &d) == nil && len(d.Groups) == 2 {
@@ -74,10 +78,10 @@ func TestAR13_2_SignalReapsGroups(t *testing.T) {
 	}
 	select {
 	case <-lineExit:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testtime.Scaled(5 * time.Second)):
 		t.Fatal("the measured line outlived the relay's kill")
 	}
-	if count(lines, "sitting") != 1 || time.Since(start) > 10*time.Second {
+	if count(lines, "sitting") != 1 || time.Since(start) > testtime.Scaled(10*time.Second) {
 		t.Fatalf("%d sitting lines after %v", count(lines, "sitting"), time.Since(start))
 	}
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
@@ -130,7 +134,7 @@ func TestAR13_2_NextStartReaps(t *testing.T) {
 	runNight(t, w, q, o)
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testtime.Scaled(5 * time.Second)):
 		t.Fatal("the dead night's group was not reaped")
 	}
 	r := lastOf(w.ledger.Written(), "reaped")

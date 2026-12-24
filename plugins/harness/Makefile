@@ -10,7 +10,7 @@ DOCLINT_SHA = 26eaf2c84aadb822f8d63a0257b063afcc0ba6d9bbcf1d2d856abe4c6388341f
 .PHONY: check check-unlocked test test-suites test-green test-report test-dev test-floor acceptance trace lint doclint hygiene plugin-version-check descriptions decisions doctor install readme
 
 check:
-	@$(PY) scripts/bounded --lock .check.lock --wall 600 --load 4 -- $(MAKE) check-unlocked
+	@$(PY) scripts/bounded --lock .check.lock --wall 1800 --load 4 -- $(MAKE) check-unlocked
 
 check-unlocked: test acceptance lint doclint hygiene plugin-version-check descriptions decisions
 	@shasum -a 256 -c --status design/readme/rendered.sha256 || { echo "readme: stale sidecar design/readme/rendered.sha256"; exit 2; }

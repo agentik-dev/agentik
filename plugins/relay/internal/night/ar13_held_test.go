@@ -11,6 +11,7 @@ import (
 
 	"github.com/agentik-dev/agentik-relay/internal/effects"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // heldSpawner starts a child whose stream no one ever closes (a holder
@@ -47,7 +48,7 @@ func (p heldProc) Pid() int           { return 4242 }
 // TestAR13_3_HeldStreamIsOrphans (ADV6-7): the wall kills a child whose
 // stdout a holder keeps open: after the kill, KillGrace, the exit, the
 // sweep and PipeGrace the stream is closed from the read end; RunRow
-// returns within KillGrace + PipeGrace + 1 s of the kill, the row failed
+// returns within KillGrace + PipeGrace + 1 s (testtime.Scaled) of the kill, the row failed
 // `orphans`, the sitting line `stop: orphans`.
 func TestAR13_3_HeldStreamIsOrphans(t *testing.T) {
 	repo, _ := fixture(t)
@@ -71,13 +72,13 @@ func TestAR13_3_HeldStreamIsOrphans(t *testing.T) {
 	var r ret
 	select {
 	case r = <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testtime.Scaled(5 * time.Second)):
 		sp.w.Close() // free the hung RunRow
-		t.Fatal("RunRow still running 5 s after its wall: the held stream was never closed")
+		t.Fatalf("RunRow still running %s after its wall: the held stream was never closed", testtime.Scaled(5*time.Second))
 	}
 	kill := <-sp.at
-	if d := r.at.Sub(kill); d > effects.PipeGrace+time.Second {
-		t.Fatalf("RunRow returned %s after the SIGKILL, want under PipeGrace + 1 s", d)
+	if d := r.at.Sub(kill); d > effects.PipeGrace+testtime.Scaled(time.Second) {
+		t.Fatalf("RunRow returned %s after the SIGKILL, want under PipeGrace + %s", d, testtime.Scaled(time.Second))
 	}
 	if r.s.State != relay.Failed || r.s.Reason != relay.Orphans {
 		t.Fatalf("sitting %+v, want failed orphans", r.s)

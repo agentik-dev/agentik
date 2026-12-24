@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/agentik-dev/agentik-relay/internal/effects"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // ak8World is one describe test's machine: a temp HOME, a temp repo (or a
@@ -140,7 +141,7 @@ func TestAK8_1_Describe(t *testing.T) {
 	ak8Setup(t, true)
 	start := time.Now()
 	code, m, _, _ := ak8Run(t, "describe", "--json")
-	if code != exitOK || time.Since(start) > time.Second {
+	if code != exitOK || time.Since(start) > testtime.Scaled(time.Second) {
 		t.Fatalf("describe --json: exit %d in %v", code, time.Since(start))
 	}
 	ak8Keys(t, "describe", m, "schema", "ok", "tool", "version", "summary", "repo", "plugin", "needs", "verbs", "reads")

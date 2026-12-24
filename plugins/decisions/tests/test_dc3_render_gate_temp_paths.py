@@ -23,6 +23,7 @@ from unittest import mock
 import decisions
 from decisions import render
 from decisions.render import BEGIN, END
+from tests._timing import scaled
 from tests.hermetic import SAMPLE, Hermetic
 from tests.test_d48_format2_writes import DRAFTS_PROSE
 
@@ -343,14 +344,14 @@ class R8HomeRoot(Base):
         ledger = os.path.join(self.scratch, "DECISIONS.md")
 
         def hung(signum, frame):
-            raise Hung("gate_warnings did not end within 5 s")
+            raise Hung("gate_warnings did not end within %g s" % scaled(5))
 
         old = signal.signal(signal.SIGALRM, hung)
         self.addCleanup(signal.signal, signal.SIGALRM, old)
         self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
 
         def lint():
-            signal.setitimer(signal.ITIMER_REAL, 5)
+            signal.setitimer(signal.ITIMER_REAL, scaled(5))
             try:
                 return render.gate_warnings(ledger)
             except Hung as why:

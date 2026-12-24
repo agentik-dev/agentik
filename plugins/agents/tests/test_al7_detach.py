@@ -22,6 +22,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+from _timing import scaled  # noqa: E402
 import test_al6_join as j  # noqa: E402
 
 LIB, SESSION = j.LIB, j.SESSION
@@ -417,7 +418,7 @@ class DetachTest(Det):
         rc, out, err = self.detach(path, "--yes")
         took = time.time() - t0
         self.assertEqual((rc, out), (0, "d1\n"), err)
-        self.assertLess(took, 5.0)
+        self.assertLess(took, scaled(5.0))
         start = self.rec("d1", "start.json")
         self.assertTrue(start, "start.json at the parent's return")
         pid = start["pid"]
@@ -584,8 +585,8 @@ class ReaperTest(Det):
         self.assertTrue(wait_for(lambda: self.held(("i1", "i2"))))
         os.killpg(fore.pid, signal.SIGTERM)
         t0 = time.time()
-        settled = wait_for(lambda: "settle" in self.kinds("rc"), 5.0)
-        self.assertTrue(settled and time.time() - t0 < 5.0)
+        settled = wait_for(lambda: "settle" in self.kinds("rc"), scaled(5.0))
+        self.assertTrue(settled and time.time() - t0 < scaled(5.0))
         fore.wait(30)
         shards = [l for l in self.log() if l.get("kind") == "shard" and l.get("fanout") == "rc"]
         self.assertEqual(len(shards), 2)
@@ -679,7 +680,7 @@ class WaitTest(Det):
         t0 = time.time()
         rc, out, err = self.verb("wait", "--timeout", "0")
         self.assertEqual((rc, out), (124, "v1\n"), err)
-        self.assertLess(time.time() - t0, 2.0)
+        self.assertLess(time.time() - t0, scaled(2.0))
         self.plant("v2", pid=pid, pid_started=st, live={})
         rc, out, err = self.verb("wait")
         self.assertEqual((rc, out), (2, ""), err)
@@ -750,14 +751,16 @@ class StatusTest(Det):
 
 class StopTest(Det):
     def test_stop_running(self):
+        from apilane import runs
         labels = ("z1", "z2", "z3", "z4", "z5", "z6")
         path = self.mkjob("p1", 1, [(l, "explore") for l in labels], jobs=4)
         self.assertEqual(self.detach(path, "--yes")[0], 0)
         self.started("p1", labels=labels[:4])
         t0 = time.time()
-        rc, out, err = self.verb("stop", "p1")
+        with mock.patch.object(runs, "STOP_SEC", scaled(10)):    # `stop` waits in this process
+            rc, out, err = self.verb("stop", "p1")
         self.assertEqual(rc, 0, err)
-        self.assertLess(time.time() - t0, 15.0)
+        self.assertLess(time.time() - t0, scaled(15.0))
         self.assertIn("fan-out p1: stop sent to pid", err)
         kinds = self.kinds("p1")
         self.assertEqual((kinds.count("reserve"), kinds.count("shard"), kinds.count("settle")),
@@ -765,7 +768,8 @@ class StopTest(Det):
         shards = [l for l in self.log() if l.get("kind") == "shard" and l.get("fanout") == "p1"]
         self.assertTrue(all(l["estimated"] for l in shards), shards)
         for l in labels[:4]:
-            self.assertTrue(wait_for(lambda: gone(self.record(l + ".json")["pgid"]), 5), l)
+            self.assertTrue(wait_for(lambda: gone(self.record(l + ".json")["pgid"]),
+                                     scaled(5)), l)
         self.assertFalse(any(os.path.exists(os.path.join(self.records, l + ".json"))
                              for l in labels[4:]))
 

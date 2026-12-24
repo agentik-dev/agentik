@@ -14,6 +14,8 @@ import sys
 import time
 import unittest
 
+from tests._timing import scaled
+from tests.test_c0_skeleton import describe_inside_1s
 from tests.test_c1_check import CLEAN, CLEAN_SPEC, ROOT, Base
 from consult import cli, review, table  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
 from consult.review import subfolder as folder_of  # noqa: E402
@@ -275,11 +277,11 @@ class Reply(ReviewBase):
         p, got = self.review_json("--yes", "--out", self.out, os.path.join(top, "CLAUDE.md"))
         self.assertEqual(p.returncode, 3)
         self.assertIn("exited 1: exec: the lane refused", got["checks"][0]["detail"])
-        self.harness(sleep=30, stdout=answer(fenced(GOOD)))
+        self.harness(sleep=scaled(30), stdout=answer(fenced(GOOD)))
         began = time.time()
         code, got = self.in_process([os.path.join(top, "CLAUDE.md")], yes=True, out=self.out,
                                     wall=1)
-        self.assertLess(time.time() - began, 20)
+        self.assertLess(time.time() - began, scaled(20))
         self.assertEqual(code, 3)
         self.assertIn("inside its wall of 1 s", got["checks"][0]["detail"])
 
@@ -389,9 +391,7 @@ class Report(ReviewBase):
         self.assertIn("output folder: %s" % self.out, p.stdout)
 
     def test_report_describe_lists_review_inside_a_second(self):
-        began = time.time()
-        p = self.run_tool("describe", "--json")
-        self.assertLess(time.time() - began, 1.0)
+        p = describe_inside_1s(self)
         got = json.loads(p.stdout)
         self.assertIn("review", [v["name"] for v in got["verbs"]])
         self.assertIn("review", cli.NAMES)

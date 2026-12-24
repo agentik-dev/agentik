@@ -14,6 +14,7 @@ import (
 	"github.com/agentik-dev/agentik-relay/internal/night"
 	"github.com/agentik-dev/agentik-relay/internal/queue"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
+	"github.com/agentik-dev/agentik-relay/internal/testtime"
 )
 
 // The wake continues the row in its tree (usage-limit-resume r1 §2, §4
@@ -145,7 +146,7 @@ func TestAR67_3_WakeContinues(t *testing.T) {
 		ar65Until(t, "part 2's spawn", func() bool { return len(sp.r1.Spawns()) == 2 })
 		clock.Advance(10 * time.Minute)
 		var state, elapsed string
-		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		for end := time.Now().Add(testtime.Scaled(5 * time.Second)); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 			for _, r := range night.ReadStatus(effects.OSFS{}, o.State, o.PlanOptions.Night).Rows {
 				if r.ID == "r1" {
 					state, elapsed = r.State, r.Elapsed

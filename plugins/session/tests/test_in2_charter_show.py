@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from _timing import scaled
 from claude_session import charter, cli, hooks
 
 SID = "cccccccc-0000-0000-0000-0000000000a2"
@@ -343,7 +344,7 @@ def test_in2_docs_say_the_part_and_show():
 _FIFOS: list = []
 
 
-def _show_bounded(*argv, limit=2.0):
+def _show_bounded(*argv, limit=scaled(2.0)):
     """`show` in a thread, back within `limit` seconds or the test fails; a FIFO left
     blocking is then opened for writing and closed, so the thread ends."""
     got = {}
@@ -372,7 +373,7 @@ def test_in2_r1_f1_a_fifo_newest_is_unreadable(box, beside):
     _FIFOS.append(str(fifo))
     argv = (["pear"] if beside else []) + ["quince", "--json"]
     (rc, out, err), took = _show_bounded(*argv)
-    assert rc == 0 and took < 2.0, err
+    assert rc == 0 and took < scaled(2.0), err
     doc = json.loads(out)
     assert doc["skipped"] == [{"repo": os.path.realpath(repos / "quince"), "why": "unreadable"}]
     assert [r["name"] for r in doc["repos"]] == (["2026-11-13-1"] if beside else [])

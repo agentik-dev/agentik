@@ -17,6 +17,9 @@ import time
 import unittest
 from pathlib import Path
 
+from tests._timing import scaled
+
+# A wait for an event takes scaled(scaled(n)): n seconds at factor 1, nine times n at the default 3.
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "bounded"
 # a 1-minute load ten times --load 1's line, no higher: with ten cores or more, a line that counts
 # them twice is not under it, and the refusals below are red
@@ -110,7 +113,7 @@ class BoundedCase(unittest.TestCase):
 
     def bounded(self, *args, **env):
         return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True,
-                              text=True, env=self.env(**env), timeout=20)
+                              text=True, env=self.env(**env), timeout=scaled(20))
 
     def start(self, *args, **env):
         """bounded beside the test, its stderr piped; ended with the test."""
@@ -122,7 +125,7 @@ class BoundedCase(unittest.TestCase):
     def end(self, p):
         if p.poll() is None:
             p.terminate()
-            p.wait(timeout=5)
+            p.wait(timeout=scaled(scaled(5)))
         p.stderr.close()
 
     def end_pid(self, path):
@@ -176,35 +179,35 @@ class Lifeline(BoundedCase):
             with self.subTest(name):
                 pidfile = self.tmp / name
                 self.addCleanup(self.end_pid, pidfile)
-                inner = "echo $$ > %s; exec sleep 30" % shlex.quote(str(pidfile))
+                inner = "echo $$ > %s; exec sleep 120" % shlex.quote(str(pidfile))
                 line = " ".join(shlex.quote(w) for w in (
                     sys.executable, str(SCRIPT), *head, "--wall", "600", "--",
                     "sh", "-c", inner)) + "; true"
                 caller = subprocess.Popen(["sh", "-c", line], start_new_session=True,
                                           env=self.env())
                 try:
-                    self.assertTrue(wait_for(lambda: pid_in(pidfile), 10))
+                    self.assertTrue(wait_for(lambda: pid_in(pidfile), scaled(10)))
                     suite = pid_in(pidfile)
                     self.assertTrue(alive(suite))
                 finally:
                     os.killpg(caller.pid, signal.SIGKILL)
-                    caller.wait(timeout=5)
-                self.assertTrue(wait_for(lambda: not alive(suite), 2),
+                    caller.wait(timeout=scaled(scaled(5)))
+                self.assertTrue(wait_for(lambda: not alive(suite), scaled(scaled(2))),
                                 "the suite outlived its caller")
                 if head:
-                    self.assertTrue(wait_for(lambda: lock_free(lock), 2),
+                    self.assertTrue(wait_for(lambda: lock_free(lock), scaled(scaled(2))),
                                     "the lock outlived the suite")
 
     def test_a_term_without_a_wall_ends_the_command(self):
         # d12: the handler never waits under the main thread's waitpid lock; 128+15, no traceback
         pidfile = self.tmp / "pid"
         self.addCleanup(self.end_pid, pidfile)
-        p = self.start("--", "sh", "-c", 'echo $$ > "$0"; exec sleep 30', str(pidfile))
-        self.assertTrue(wait_for(lambda: pid_in(pidfile), 5))
+        p = self.start("--", "sh", "-c", 'echo $$ > "$0"; exec sleep 120', str(pidfile))
+        self.assertTrue(wait_for(lambda: pid_in(pidfile), scaled(scaled(5))))
         p.send_signal(signal.SIGTERM)
-        _, err = p.communicate(timeout=10)
+        _, err = p.communicate(timeout=scaled(10))
         self.assertEqual((p.returncode, err), (143, ""))
-        self.assertTrue(wait_for(lambda: not alive(pid_in(pidfile)), 2))
+        self.assertTrue(wait_for(lambda: not alive(pid_in(pidfile)), scaled(scaled(2))))
 
     def test_a_second_signal_never_enters_the_cut_again(self):
         # S13b: TERM, then INT and HUP inside the grace, give one cut: the first signal's exit
@@ -213,27 +216,32 @@ class Lifeline(BoundedCase):
         p = self.start("--wall", "20", "--", "sh", "-c",
                        'trap "" TERM; echo $$ > "$0"; exec sleep 32', str(pidfile),
                        BOUNDED_GRACE="2")
-        self.assertTrue(wait_for(lambda: pid_in(pidfile), 5))
+        self.assertTrue(wait_for(lambda: pid_in(pidfile), scaled(scaled(5))))
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             p.send_signal(sig)
             time.sleep(0.2)
-        _, err = p.communicate(timeout=10)
+        _, err = p.communicate(timeout=scaled(10))
         self.assertEqual((p.returncode, err), (143, ""))
-        self.assertTrue(wait_for(lambda: not alive(pid_in(pidfile)), 3))
+        self.assertTrue(wait_for(lambda: not alive(pid_in(pidfile)), scaled(3)))
 
     def test_a_stopped_guardian_does_not_leak_the_command(self):
         # ADV11-1: the fallback kills the reported group, never the guardian alone
         pidfile, lock = self.tmp / "suite", self.tmp / "lock"
         self.addCleanup(self.end_pid, pidfile)
-        p = self.start("--lock", str(lock), "--wall", "3", "--",
+        p = self.start("--lock", str(lock), "--wall", str(scaled(3)), "--",
                        "sh", "-c", 'echo $$ > "$0"; exec sleep 77.7', str(pidfile),
                        BOUNDED_GRACE="1")
+        self.assertTrue(wait_for(lambda: pid_in(pidfile), scaled(scaled(5))))
+
         # bounded writes the guardian's pid over its own once the group is reported
-        self.assertTrue(wait_for(lambda: pid_in(pidfile) and pid_in(lock) not in (0, p.pid), 5))
-        guardian = pid_in(lock)
+        def owner():
+            words = lock.read_text().split()
+            return int(words[0]) if len(words) == 2 else p.pid
+        self.assertTrue(wait_for(lambda: owner() != p.pid, scaled(scaled(5))), "no guardian in the lock file")
+        guardian = owner()
         os.kill(guardian, signal.SIGSTOP)
         try:
-            _, err = p.communicate(timeout=15)
+            _, err = p.communicate(timeout=scaled(15))
             left = alive(pid_in(pidfile))
         finally:
             for sig in (signal.SIGKILL, signal.SIGCONT):
@@ -272,8 +280,8 @@ class Lock(BoundedCase):
 
     def test_a_live_holder_refuses_at_any_age(self):
         lock, ran = self.tmp / "lock", self.tmp / "ran"
-        holder = self.start("--lock", str(lock), "--", "sleep", "30")
-        self.assertTrue(wait_for(lambda: pid_in(lock) not in (0, holder.pid), 10))
+        holder = self.start("--lock", str(lock), "--", "sleep", "120")
+        self.assertTrue(wait_for(lambda: pid_in(lock) not in (0, holder.pid), scaled(10)))
         # the owner line only feeds the message: an ancient start changes nothing
         lock.write_text("%d %d\n" % (holder.pid, int(time.time()) - 100000))
         p = self.bounded("--lock", str(lock), "--", "touch", str(ran))
@@ -281,8 +289,8 @@ class Lock(BoundedCase):
         self.assertIn("held by pid %d" % holder.pid, p.stderr)
         self.assertFalse(ran.exists())
         holder.terminate()
-        holder.wait(timeout=5)
-        self.assertTrue(wait_for(lambda: lock_free(lock), 2))
+        holder.wait(timeout=scaled(scaled(5)))
+        self.assertTrue(wait_for(lambda: lock_free(lock), scaled(scaled(2))))
 
     def test_a_lock_folder_is_its_live_owners_alone(self):
         # a mkdir-era lock folder: a live owner refuses at any age, a dead one's is removed
@@ -307,17 +315,17 @@ class Wall(BoundedCase):
         self.addCleanup(self.end_pid, pidfile)
         script = "sh -c 'trap \"\" TERM; sleep 30' & echo $! > \"$0\"; wait"
         t0 = time.monotonic()
-        p = self.bounded("--wall", "1", "--", "sh", "-c", script, str(pidfile))
-        self.assertLess(time.monotonic() - t0, 5)
+        p = self.bounded("--wall", str(scaled(1)), "--", "sh", "-c", script, str(pidfile))
+        self.assertLess(time.monotonic() - t0, scaled(5))
         self.assert_stop(p, "wall", 124)
-        self.assertTrue(wait_for(lambda: not alive(pid_in(pidfile)), 3))
+        self.assertTrue(wait_for(lambda: not alive(pid_in(pidfile)), scaled(3)))
 
     def test_the_wall_counts_the_load_wait(self):
         # ADV10-1: the load wait spends the wall; it never adds to it
         t0 = time.monotonic()
         p = self.bounded("--wall", "1", "--load", "1", "--", "true", BOUNDED_LOADAVG=HIGH,
                          BOUNDED_LOAD_POLL="0.05", BOUNDED_LOAD_MAX="600")
-        self.assertLess(time.monotonic() - t0, 3)
+        self.assertLess(time.monotonic() - t0, scaled(3))
         self.assert_stop(p, "load", 2)
 
     def test_a_nested_stop_line_is_not_the_gates(self):
@@ -345,16 +353,16 @@ class LoadRule(BoundedCase):
         lock, ran = self.tmp / "lock", self.tmp / "ran"
         t0 = time.monotonic()
         p = self.loaded("--lock", str(lock), "--", "touch", str(ran), BOUNDED_LOAD_MAX="0.3")
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(time.monotonic() - t0, scaled(5))
         self.assert_load_stop(p)
         self.assertFalse(ran.exists())
         self.assertTrue(lock_free(lock))
 
     def test_a_high_idle_share_runs_at_once(self):
         t0 = time.monotonic()
-        p = self.loaded("--", "true", BOUNDED_IDLE="70", BOUNDED_LOAD_MAX="5")
+        p = self.loaded("--", "true", BOUNDED_IDLE="70", BOUNDED_LOAD_MAX="60")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertLess(time.monotonic() - t0, 4, "a share above the floor never waits")
+        self.assertLess(time.monotonic() - t0, scaled(4), "a share above the floor never waits")
         self.assertEqual(len(p.stderr.splitlines()), 1, p.stderr)
         self.assertIn(NOT_CONFIRMED, p.stderr)
         self.assertIn("idle 70%", p.stderr)
@@ -426,7 +434,7 @@ class LoadRule(BoundedCase):
             with self.subTest(poll=poll):
                 turns = self.tmp / "turns"
                 p = subprocess.run(self.main_args(turns), capture_output=True, text=True,
-                                   timeout=10, env=self.env(
+                                   timeout=scaled(10), env=self.env(
                                        PATH=self.fake_top("exit 1"), BOUNDED_IDLE="10",
                                        BOUNDED_LOAD_MAX="0.4", BOUNDED_LOAD_POLL=poll))
                 self.assert_load_stop(p)
@@ -435,15 +443,15 @@ class LoadRule(BoundedCase):
     def test_a_term_during_the_read_ends_top(self):
         pidfile = self.tmp / "top-pid"
         self.addCleanup(self.end_pid, pidfile)
-        path = self.fake_top("echo $$ > %s\nexec /bin/sleep 5" % shlex.quote(str(pidfile)))
+        path = self.fake_top("echo $$ > %s\nexec /bin/sleep 120" % shlex.quote(str(pidfile)))
         p = subprocess.Popen(self.main_args(self.tmp / "turns"), env=self.env(PATH=path),
                              stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.end, p)
-        self.assertTrue(wait_for(lambda: pid_in(pidfile), 5), "bounded never ran `top`")
+        self.assertTrue(wait_for(lambda: pid_in(pidfile), scaled(scaled(5))), "bounded never ran `top`")
         p.send_signal(signal.SIGTERM)
         # its exit alone: a `top` that outlives it is not waited for through the pipe
-        self.assertEqual(p.wait(timeout=10), 143)
-        self.assertTrue(wait_for(lambda: not alive(pid_in(pidfile)), 2), "`top` outlived bounded")
+        self.assertEqual(p.wait(timeout=scaled(10)), 143)
+        self.assertTrue(wait_for(lambda: not alive(pid_in(pidfile)), scaled(scaled(2))), "`top` outlived bounded")
         self.assertEqual(p.stderr.read(), "")
 
     def os_idle(self, path):

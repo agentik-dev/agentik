@@ -8,12 +8,15 @@ interpreter and again under /usr/bin/python3 tests each.
 
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-consult")
@@ -32,6 +35,28 @@ esac
 """
 LISTED = '[{"name": "other", "source": "github"}, {"name": "agentik", "source": "github"}]'
 INSTALLED = '[{"id": "consult@agentik", "version": "0.1.0", "enabled": true}]'
+
+
+def children_cpu():
+    """The processor time of the children this process has waited for."""
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return used.ru_utime + used.ru_stime
+
+
+def describe_inside_1s(test):
+    """`describe --json` twice in a home with no bytecode cache: the cold call's own processor
+    time, which the work beside it does not stretch, then the warm call's wall time. The second
+    call's process, its output the first's."""
+    test.assertFalse(os.path.exists(os.path.join(test.home, ".cache")))
+    before = children_cpu()
+    cold = test.run_tool("describe", "--json")
+    test.assertLess(children_cpu() - before, 1.0)
+    start = time.monotonic()
+    warm = test.run_tool("describe", "--json")
+    test.assertLess(time.monotonic() - start, scaled(1.0))
+    test.assertEqual((warm.returncode, warm.stdout, warm.stderr),
+                     (cold.returncode, cold.stdout, cold.stderr))
+    return warm
 
 
 class Home(unittest.TestCase):
@@ -95,11 +120,8 @@ class Row1Surface(Home):
 class Row2Describe(Home):
     def test_describe_json_is_one_object_inside_1s_writing_only_the_cache(self):
         before = self.files()
-        start = time.monotonic()
-        p = self.run_tool("describe", "--json")
-        took = time.monotonic() - start
+        p = describe_inside_1s(self)
         self.assertEqual((p.returncode, p.stderr), (0, ""))
-        self.assertLess(took, 1.0)
         self.assertTrue(p.stdout.endswith("}\n") and p.stdout.count("\n") == 1)
         got = json.loads(p.stdout)
         self.assertEqual(got["schema"], "agentik.describe/1")

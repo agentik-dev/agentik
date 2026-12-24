@@ -117,10 +117,10 @@ class MergeSize(unittest.TestCase):
         src = {"u%d" % i: 1 for i in range(20000)}
         nested = {"narrative": {"t%d" % i: {"x": i} for i in range(5000)}}
         cfg, origins, warnings = {}, {}, []
-        start = time.monotonic()
+        start = time.process_time()
         self.rc.merge(cfg, src, "", self.layer("one"), origins, warnings)
         self.rc.merge(cfg, nested, "", self.layer("two"), origins, warnings)
-        self.assertLess(time.monotonic() - start, 3)
+        self.assertLess(time.process_time() - start, 3)
         self.assertEqual((origins["u19999"], origins["narrative.t4999.x"]), ("one", "two"))
 
     def test_n23_a_scalar_over_a_mapping_keeps_its_children(self):

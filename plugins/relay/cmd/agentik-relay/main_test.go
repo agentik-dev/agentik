@@ -1053,7 +1053,8 @@ func TestNested(t *testing.T) {
 			env = append(env, kv) // never RELAY_*, CLAUDE*, the real HOME or state
 		}
 	}
-	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"add", "."}, {"commit", "-qm", "fixture"}} {
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"config", "maintenance.auto", "false"}, {"config", "gc.auto", "0"},
+		{"add", "."}, {"commit", "-qm", "fixture"}} {
 		c := exec.Command("git", args...)
 		c.Dir, c.Env = root, env
 		if out, err := c.CombinedOutput(); err != nil {
