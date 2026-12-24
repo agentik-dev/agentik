@@ -214,3 +214,6 @@ tests/*: sibling                        # the tests import the package and name 
 # d4b5e013a checks the public decisions component and its batchaccept.py owner guard.
 plugin/lib/claude_session/codex_ready.py: sibling
 plugin/lib/claude_session/codex_countdown.py: sibling
+# row s2-cutover-ancestry-refusal: the refusal's fixtures name a root ledger's file, its folder
+# and its log, as the check reads them
+tests/test_s2_ancestry_refusal.py: sibling

@@ -6,7 +6,17 @@ status reads hold one named `run`, and every tool whose status reads hold one na
 in name order. A runner's `run`, `gate` or `plan` in the
 process list, read by the program's name and never by a path's or a value's text, or an
 `unattended` read that answers other than `null` inside SESSION_WALL, holds the update, as does a
-process list that cannot be read; then nothing runs and nothing is written. Then the plan of five
+process list that cannot be read; then nothing runs and nothing is written. Next the ancestry
+(hq ADR 146; row s2-cutover-ancestry-refusal R6): each repository on this machine that the update
+would install from is judged at its HEAD, and a refusal runs nothing, exit 1, or 2 where something
+it reads cannot be read, under --dry-run too. An install goes on unjudged only where its own record
+names a GitHub or packaged release: one line says so, and its package is held to its own file hashes
+and to no lower version (R27; hq ADR 163). A recorded local source that is no repository here, or an
+install whose record is absent, damaged or names no origin, is a refusal, exit 1 (R28); the folder
+the command runs in decides nothing. A source checkout is judged again at the HEAD
+its pull brought, before any install from it: a refusal there ends the run, the checkout pulled
+and nothing installed from it, with the same exits (R14), and so does a repository that is not as it
+was judged when an install from it is about to run (R30). Then the plan of five
 steps (R4): each marketplace once, `agentik` first; `claude plugin update T@M` for each tool the
 finder gives a standing source of the user's (`own` or `plugin`), the suite last; setup's step 4
 rows; setup's step 5 rows for the suite's own command and the door, where the suite stands, else
@@ -17,16 +27,21 @@ once after step 4 and its rows close the screen; the exit is the update's (R7). 
 list's settings file itself: a plugin update moves installed_plugins.json alone (R9, hq measured).
 """
 import datetime
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import urllib.parse
 
 import agentik_install
+
+from agentik_harness.yaml_lite import _config_home, find_git_top, load_yaml_file
 
 from . import apply, checkouts, doctor, plan, prog, term, tools
 
@@ -60,6 +75,16 @@ SAYS = {"setup." + k: "update.say." + k for k in (
     "suite.behind", "suite.unread", "suite.missing", "door.blocked", "door.link", "door.unversioned",
     "host.sync")}
 PART = re.compile(r"[a-z0-9][a-z0-9-]*\Z")  # a plugin id's name and its marketplace (review 1 F2)
+
+# what a record names as a release (R27): a repository on GitHub, or a package's name
+REPO = r"[a-z0-9][a-z0-9-]*/(?!\.{1,2}\Z)[a-z0-9._-]+"
+SHORT = re.compile(REPO + r"\Z", re.I)
+GITHUB = re.compile(r"(?:(?:https|ssh)://(?:[^/@\s]+@)?github\.com/|(?:[^/@:\s]+@)?github\.com:)(%s?)(?:\.git)?/?\Z"
+                    % REPO, re.I)
+PACKAGE = re.compile(r"(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9._-]*\Z", re.I)
+VENDOR = os.path.join("lib", "_vendor")
+HASHES = "MANIFEST.sha256"
+HASH_ROW = re.compile(r"([0-9a-f]{64})  (\S.*)\Z")
 
 
 def readers(answers, read):
@@ -174,6 +199,20 @@ def _market(pid):
     return pid.rpartition("@")[2]
 
 
+class Unread(Exception):
+    """Something the ancestry check needs that is here and cannot be read."""
+
+
+def _object(path, absent=False):
+    """The JSON object at `path`; with `absent`, {} where nothing stands there."""
+    if absent and not os.path.lexists(path):
+        return {}
+    found = plan._read_json(path)
+    if not isinstance(found, dict):
+        raise Unread("%s is no JSON object that can be read" % path)
+    return found
+
+
 def plugin_id(pid):
     """True where the id is `name@market`, each part lowercase letters, digits and dashes that
     begins with a letter or a digit, so no word read from the file is ever a command's option
@@ -182,7 +221,123 @@ def plugin_id(pid):
     return bool(at and PART.match(name) and PART.match(market))
 
 
+# R35: the closed table of a record's kinds, each with the keys it may carry beside `source`, every
+# value a string, as the host writes them (read from its files by their keys alone). A kind outside
+# it, a key outside its kind's or a value of another type is no release and no local source: R28's.
+KINDS = {"github": {"repo", "ref", "sha"}, "git": {"url", "ref", "sha"}, "url": {"url", "ref", "sha", "path"},
+         "git-subdir": {"url", "path", "ref", "sha"}, "npm": {"package", "version", "registry"},
+         "directory": {"path"}, "file": {"path"}}
+LOCAL = ("directory", "file")
+
+
+def inside(path):
+    """True where `path` is relative and stays inside the folder it is read from (R36)."""
+    return bool(path) and not os.path.isabs(path) and ".." not in path.replace("\\", "/").split("/")
+
+
+def origin(source):
+    """(the local path, the release) a `source` object names, each None where it names none (R27).
+    A url on any host but GitHub is neither: it cannot be told from a checkout served there. A
+    record outside KINDS, or a release that also names a path that is not its own repository's,
+    is neither (R35, R36)."""
+    if not isinstance(source, dict):
+        return None, None
+    kind = source.get("source")
+    keys = KINDS.get(kind) if isinstance(kind, str) else None
+    if keys is None or set(source) - keys - {"source"} or not all(isinstance(v, str) for v in source.values()):
+        return None, None
+    url, path = source.get("url"), source.get("path")
+    if kind in LOCAL:
+        return (path if path and os.path.isabs(path) else None), None
+    if path is not None and not inside(path):
+        return None, None
+    if kind == "npm":
+        name = source.get("package")
+        return None, "npm " + name if name and PACKAGE.match(name) else None
+    if kind == "github":
+        repo = source.get("repo")
+        return None, "GitHub " + repo if repo and SHORT.match(repo) else None
+    if not url:
+        return None, None
+    if kind == "git-subdir" and SHORT.match(url):
+        return None, "GitHub " + url
+    if url.lower().startswith("file://"):
+        return urllib.parse.unquote(urllib.parse.urlsplit(url).path) or None, None
+    if os.path.isabs(url):
+        return url, None
+    found = GITHUB.match(url)
+    return None, "GitHub " + found.group(1) if found else None
+
+
+def sources(listed):
+    """A catalogue's {plugin: source} as one text, to be compared whole (R42); None where unread."""
+    if listed is None:
+        return None
+    return json.dumps(sorted(([str(k), v] for k, v in listed.items()), key=lambda x: x[0]), sort_keys=True)
+
+
+def unlisted(root):
+    """None where the package's vendored files are the ones its manifest lists, each by its hash;
+    else what is not. The manifest covers no other file of the package."""
+    vendor = os.path.join(root, VENDOR)
+    data, rows, here = agentik_install.read_regular(os.path.join(vendor, HASHES)), {}, {}
+    for line in (data or b"").decode("utf-8", "replace").splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        row = HASH_ROW.match(line)
+        if not row or os.path.isabs(row.group(2)) or ".." in row.group(2).split("/"):
+            return "%s holds a line that lists no file" % HASHES
+        rows[row.group(2)] = row.group(1)
+    if not rows:
+        return "%s lists no file, or cannot be read" % HASHES
+    for at, dirs, files in os.walk(vendor):
+        links = [d for d in dirs if os.path.islink(os.path.join(at, d))]
+        dirs[:] = [d for d in dirs if d not in agentik_install.SKIP_DIRS]
+        for name in files + links:
+            if name not in agentik_install.SKIP_FILES and not name.endswith(".pyc"):
+                path = os.path.join(at, name)
+                here[os.path.relpath(path, vendor)] = path
+    here.pop(HASHES, None)
+    for rel in sorted(set(rows) | set(here)):
+        data = None if rel not in here or os.path.islink(here[rel]) else agentik_install.read_regular(here[rel])
+        if rel not in rows or data is None or hashlib.sha256(data).hexdigest() != rows[rel]:
+            return "%s is not as %s lists it" % (os.path.join(VENDOR, rel), HASHES)
+    return None
+
+
+# R35: the keys of uv's requirement row, by where it is from; each value a double-quoted string
+RECEIPT_KEYS = {None: {"specifier", "index"}, "git": {"subdirectory", "rev", "tag", "branch"},
+                "url": {"subdirectory"}, "directory": set(), "editable": set(), "path": set()}
+RECEIPT_PAIR = re.compile(r'\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*("(?:[^"\\\n]|\\.)*"|\[\s*(?:"[^"\n]*"\s*,?\s*)*\])\s*(?:,|\Z)')
+
+
+def receipt_row(row):
+    """{key: value} of one inline table of uv's receipt, or None where it cannot be read whole:
+    a value that is no double-quoted string (or `extras`' list of them), or a key outside its
+    kind's (R35)."""
+    body, found, at = row.strip()[1:-1], {}, 0
+    while body[at:].strip():
+        pair = RECEIPT_PAIR.match(body, at)
+        if not pair or pair.group(1) in found:
+            return None
+        key, value = pair.group(1), pair.group(2)
+        if value.startswith("[") != (key == "extras"):
+            return None
+        try:
+            found[key] = value if key == "extras" else json.loads(value)
+        except ValueError:
+            return None
+        at = pair.end()
+    kinds = [k for k in RECEIPT_KEYS if k and k in found]
+    if len(kinds) > 1 or "name" not in found:
+        return None
+    allowed = {"name", "extras", "marker"} | RECEIPT_KEYS[kinds[0] if kinds else None] | set(kinds)
+    return found if not set(found) - allowed else None
+
+
 class Update:
+    bound, tied, catalogues, kept, copies = {}, {}, {}, {}, {}  # see __init__; an update that judged nothing has none
+
     def __init__(self, cmd, nouns):
         self.cmd, self.t, self.env, self.o = cmd, cmd.t, cmd.env, cmd.opts
         self.hosts = plan.resolve_hosts(self.o.get("host"), self.env)
@@ -198,6 +353,13 @@ class Update:
         self.names, self.tools, self.skips, self.shown, self.absent, self.gone = [], [], {}, [], [], []
         self.suite, self.order = None, []  # a held run's JSON reads no scope (review 1 F1)
         self.current = None  # the row whose command runs now (up4 R5)
+        self.told = set()  # the guard's lines said, so a second verdict repeats none
+        self.unfit = None  # the failure of a checkout pulled and not installed (R14)
+        # a judged repo's identity -> (its top, its HEAD at the verdict, {a folder installed from:
+        # its changes then}), and -> those folders, of each that a plugin is installed from (R30)
+        self.bound, self.tied, self.catalogues, self.kept, self.copies = {}, {}, {}, {}, {}
+        self.astray = []  # the findings of R28
+        self.released, self.free, self.bare = [], {}, []  # R27: what is a release; its plugins; no hashes
 
     # ---- the scope (R2) ---------------------------------------------------------------------
 
@@ -312,17 +474,18 @@ class Update:
                 steps.append(self.skips[name])
         return steps
 
-    def selected_sources(self):
-        if not self.sources:
+    def selected_sources(self, table=None):
+        table = self.sources if table is None else table
+        if not table:
             return []
         if not self.nouns:
-            return [(n, self.sources[n]) for n in checkouts.TRACKED_TOOLS if n in self.sources]
+            return [(n, table[n]) for n in checkouts.TRACKED_TOOLS if n in table]
         picked = []
-        if any(n in ("agentik-observer", "observer") for n in self.nouns) and "agentik-observer" in self.sources:
-            picked.append(("agentik-observer", self.sources["agentik-observer"]))
+        if any(n in ("agentik-observer", "observer") for n in self.nouns) and "agentik-observer" in table:
+            picked.append(("agentik-observer", table["agentik-observer"]))
         if (any(n in (self.suite_name, "agentik-harness", LEGACY_SUITE) for n in self.nouns)
-                and "agentik-harness" in self.sources):
-            picked.append(("agentik-harness", self.sources["agentik-harness"]))
+                and "agentik-harness" in table):
+            picked.append(("agentik-harness", table["agentik-harness"]))
         return picked
 
     def _observer_https_fallback(self):
@@ -484,6 +647,8 @@ class Update:
                  "verb": "update", "version": self.cmd.version, "plugins": self.names,
                  "ran": [{k: r[k] for k in ("n", "command", "exit")} for r in ran],
                  "wrote": wrote + [path], "exit": code}
+        if self.kept:
+            entry["versions"] = dict(self.kept)
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             term.append(path, json.dumps(entry) + "\n")
@@ -497,6 +662,570 @@ class Update:
             )
             return wrote
         return wrote + [path]
+
+    # ---- where each install came from (R27, R28) ---------------------------------------------
+
+    def refuse(self, reason, subject, detail):
+        line = "ancestry: refused: %s: %s %s" % (reason, subject, detail)
+        if line not in self.astray:
+            self.astray.append(line)
+
+    def here(self, path, exact=False, checkout=False):
+        """(the git top of the local `path` a record names, None), or (None, why there is none).
+        `exact`: what is cloned is the path itself, so it is a top or its `.git`, as a bare
+        repository is not. `checkout`: a tool's, as checkouts knows one."""
+        try:
+            if not stat.S_ISDIR(os.stat(path).st_mode):
+                return None, "is no folder"
+            os.listdir(path)
+        except FileNotFoundError:
+            return None, "is not there"
+        except (OSError, ValueError) as e:
+            return None, "cannot be read (%s)" % (getattr(e, "strerror", None) or e)
+        top = find_git_top(os.path.realpath(path))
+        if top is None or (checkout and not checkouts._is_git_checkout(path)):
+            return None, "is no repository"
+        if exact and not any(checkouts._same_folder(path, x) for x in (top, os.path.join(top, ".git"))):
+            return None, "is no repository with files checked out"
+        said = self._git(top, "rev-parse", "--show-toplevel")
+        if not said or not checkouts._same_folder(said.rstrip("\n"), top):
+            return None, "is no repository that git can read"
+        return top, None
+
+    def recorded(self):
+        """{tool: (its checkout's path, or None where the record gives none; the record)}, as
+        checkouts.load_recorded_sources reads them, with what it passes over kept (R28)."""
+        found, home = {}, self.home  # AGENTIK_SKIP_SOURCE_PULL skips the pull alone, never this (R40)
+        path = checkouts.state_sources_path(self.env)
+        try:
+            for name, raw in _object(path, absent=True).items():
+                if name in checkouts.TRACKED_TOOLS:
+                    found[name] = (checkouts._expand_path(raw, home), path)
+        except Unread as e:
+            self.refuse("no-record", str(e), "so nothing says where a source checkout is")
+        path = os.path.join(_config_home(self.env), "agentik", "config.yaml")
+        if not os.path.lexists(path):
+            return found
+        try:
+            if not os.path.isfile(path):
+                raise ValueError("not a regular file")
+            block = load_yaml_file(path).get("sources")
+            if not isinstance(block, (dict, type(None))):
+                raise ValueError("its `sources` is no table")
+        except Exception as e:  # a record that cannot be read is no pass, whatever the reader raised
+            self.refuse("no-record", path, "cannot be read (%s)" % e)
+            return found
+        for key, raw in (block or {}).items():
+            name = key if str(key).startswith("agentik-") else "agentik-%s" % key
+            if name in checkouts.TRACKED_TOOLS and not plugin_id(raw):  # a plugin's id is the finder's line
+                found[name] = (checkouts._expand_path(raw, home), path)
+        return found
+
+    def receipt(self):
+        """What uv's own record says of the observer it placed: a release, or a refusal."""
+        data = self.env.get("XDG_DATA_HOME") or os.path.join(self.home, ".local", "share")
+        path = os.path.join(self.env.get("UV_TOOL_DIR") or os.path.join(data, "uv", "tools"),
+                            "agentik-observer", "uv-receipt.toml")
+        text = (agentik_install.read_regular(path) or b"").decode("utf-8", "replace")
+        text = "\n".join(x for x in text.splitlines() if not x.lstrip().startswith("#"))  # R52: no comment
+        rows = re.findall(r'\{[^{}]*\bname\s*=\s*"agentik-observer"[^{}]*\}', text.split("entrypoints")[0])
+        said = receipt_row(rows[0]) if len(rows) == 1 else None  # R52: the one row that carries the name
+        row = said is not None
+        if said is None:  # R35: a row read only in part is no release
+            said = {}
+        local = said.get("directory") or said.get("editable") or said.get("path")
+        release = row and not local
+        if said.get("git") or said.get("url"):
+            url = (said.get("git") or said["url"]).split("?")[0].split("#")[0]
+            at, release = origin({"source": "git", "url": url}) if said.get("git") else (None, None)
+            local = local or at
+        if local:
+            self.refuse("local-source", local, "is where uv has agentik-observer from, and no source "
+                        "checkout is recorded for it; %s names it" % path)
+        elif not release:
+            self.refuse("no-record", "agentik-observer:", "%s is absent, unreadable or names no GitHub or "
+                        "packaged release" % path)
+        else:
+            self.released.append("agentik-observer")
+
+    def repositories(self):
+        """[(the git top of each repository here that the update would install from, its identity)],
+        each once. The tops: of a marketplace registered as a folder, the folder's and each
+        `file://` url's of its marketplace file, and each selected source checkout's. `astray` has
+        a finding for each that its record puts here and that is none, and for each install with
+        no record of its origin; `released` and `free` hold what its record calls a release."""
+        tops = {}
+
+        def add(path, record, exact=False, checkout=False, folders=(), market=False):
+            top, why = self.here(path, exact, checkout)
+            if why:
+                if record:
+                    self.refuse("local-source", path, "%s; %s names it" % (why, record))
+                return
+            key = checkouts.repo_key(top) or top
+            tops.setdefault(key, top)
+            if market:
+                self.tied.setdefault(key, []).extend(folders)
+            return key
+
+        if self.has_claude:
+            self.marketplaces(add)
+        table = self.recorded()
+        for name, (path, record) in self.selected_sources(table):
+            if path is None:
+                self.refuse("no-record", name + ":", "%s names no folder for it" % record)
+            else:
+                add(path, record, checkout=True)
+        if self.suite is None or self.suite in self.gone:  # R40: step 4 places the suite's command from here
+            _, folder = self.own()
+            cache = os.path.realpath(os.path.join(self.config, "plugins", "cache"))
+            if folder and not folder.startswith(cache + os.sep) and find_git_top(folder):
+                add(folder, getattr(self.cmd, "lib", None))
+        if self._observer_https_fallback() and "agentik-observer" not in table:
+            if checkouts.observer_installed(self.env):
+                self.receipt()
+            else:
+                self.released.append("agentik-observer")  # a first install, from the url it runs
+        return [(top, key) for key, top in tops.items()]
+
+    def marketplaces(self, add):
+        """repositories' marketplaces: agentik's and each that a plugin of the scope is from,
+        whatever project the command runs in."""
+        record = os.path.join(self.config, "plugins", "known_marketplaces.json")
+        rows = tools.rows(self.env, self.cmd.lib, "", names=self.names)
+        ids = {r["plugin"]: r for n, r in rows.items() if _standing(r) and plugin_id(r["plugin"])
+               and (n != LEGACY_SUITE or self.own_short == LEGACY_SUITE)}
+        try:
+            known, why = _object(record, absent=True), "%s has no row for it" % record
+        except Unread as e:
+            known, why = None, str(e)
+        for name in dict.fromkeys([plan.MARKETPLACE] + [_market(i) for i in ids]):
+            mine = [i for i in ids if _market(i) == name]
+            entry = (known or {}).get(name)
+            if entry is None:
+                if known is None or mine:
+                    self.refuse("no-record", "the marketplace %s:" % name, why)
+                continue
+            entry = entry if isinstance(entry, dict) else {}
+            source, at = entry.get("source"), entry.get("installLocation")
+            if not isinstance(at, str) or not os.path.isabs(at):  # R38: never joined to the working folder
+                self.refuse("no-record", "the marketplace %s:" % name,
+                            "%s gives no absolute installLocation for it" % record)
+                continue
+            local, release = origin(source)
+            kind = source.get("source") if isinstance(source, dict) else None
+            if kind == "directory" and set(source) == {"source"}:
+                local = at
+            if not local and not release:
+                self.refuse("no-record", "the marketplace %s:" % name,
+                            "%s names no GitHub or packaged release and no local folder for it" % record)
+                continue
+            folder = at if release or kind not in ("directory", "file") else local
+            if kind == "file":
+                folder = os.path.dirname(local)
+                if os.path.basename(folder) == ".claude-plugin":
+                    folder = os.path.dirname(folder)
+            page = local if kind == "file" else os.path.join(folder, ".claude-plugin", "marketplace.json")
+            listed = self.listed(page)
+            if release or kind not in ("directory", "file"):
+                if local:
+                    key = add(local, record, exact=True, market=True)
+                    self.catalogues[page] = sources(listed)
+                    if key and kind == "git":  # R50: step 1 brings this copy to its repository's HEAD
+                        self.copies[page] = (at, key, {i.partition("@")[0]: i for i in mine},
+                                             list((listed or {}).values()))
+                else:
+                    self.released.append("the marketplace %s" % name)
+                for src in (listed or {}).values():
+                    path = origin(src)[0]
+                    if path:
+                        add(path, page, exact=True, market=True)
+                if not local:
+                    self.entries(at, page, listed, {i: ids[i] for i in mine}, add)
+                continue
+            if listed is None:
+                why = None if os.path.lexists(page) else self.here(folder)[1]  # a damaged file is its own
+                self.refuse("local-source", folder if why else page,
+                            "%s; %s names it" % (why or "cannot be read", record))
+                continue
+            self.catalogues[page] = sources(listed)
+            paths = [p for p in (origin(src)[0] for src in listed.values()) if p]
+            for path in paths:
+                add(path, page, exact=True, market=True)
+            whole = any(not isinstance(src, dict) for src in listed.values())  # served from the folder itself
+            taken = [page] + [os.path.realpath(os.path.join(folder, src))  # R49: what an install takes, no more
+                              for src in listed.values() if isinstance(src, str) and src]
+            add(folder, record if whole or not paths else None, market=True, folders=taken if whole else ())
+            for i in mine:
+                src = listed.get(i.partition("@")[0], False)
+                path, release = origin(src)
+                if src is False or (isinstance(src, dict) and not path and not release):
+                    self.refuse("no-record", i + ":", "%s names no source for it that is a release or is here" % page)
+                elif release:
+                    self.released.append(i)
+                    self.free[i] = ids[i]
+
+    def entries(self, at, page, listed, mine, add):
+        """R37: each plugin of a release's scope held to its own catalogue entry. A relative path
+        that stays inside the marketplace's copy once links are resolved, or an entry that names a
+        release, is one; a folder outside the copy is a local source, judged or refused; any other
+        entry is no record of where the plugin comes from."""
+        copy = os.path.realpath(at)
+        for i, row in mine.items():
+            src = (listed or {}).get(i.partition("@")[0], False)
+            if isinstance(src, str) and src:
+                path = os.path.realpath(os.path.join(at, src))
+                if path != copy and not path.startswith(copy.rstrip(os.sep) + os.sep):
+                    add(path, page, market=True)
+                    continue
+                release = True
+            else:
+                path, release = origin(src)
+            if release:
+                self.free[i] = row  # the marketplace's own line names it
+            elif not path:
+                self.refuse("no-record", i + ":", "%s names no source for it that is a release or is here" % page)
+
+    @staticmethod
+    def listed(page, text=None):
+        """{plugin: its `source`} of a marketplace file (or of `text`, one's bytes), or None where
+        it cannot be read."""
+        try:
+            plugins = (_object(page) if text is None else json.loads(text)).get("plugins")
+        except (Unread, ValueError, AttributeError):
+            return None
+        if not isinstance(plugins, list):
+            return None
+        # two entries of one name are both kept, the second under its place
+        found = {}
+        for k, p in enumerate(plugins):
+            if isinstance(p, dict):
+                name = p.get("name")
+                found[name if isinstance(name, str) and name not in found else k] = p.get("source")
+        return found
+
+    def unchecked(self):
+        """The one line of R27: what is a release, and what of its package there is no record to
+        check by; None where nothing is."""
+        if not self.released:
+            return None
+        hashed = [i for i, r in self.free.items() if isinstance(r["root"], str)
+                  and os.path.lexists(os.path.join(r["root"], VENDOR, HASHES))]
+        self.bare = [i for i in self.free if i not in hashed]
+        observer = [n for n in self.released if n == "agentik-observer"]
+        loose = [i for i, r in self.free.items() if agentik_install.order(r["version"]) is None]
+        rest = [self.t.text(mid, names=", ".join(n.partition("@")[0] for n in names))
+                for mid, names in (("update.ancestry.nohash", self.bare + observer),
+                                   ("update.ancestry.noversion", loose + observer)) if names]
+        return self.t.text("update.ancestry.unchecked", names=", ".join(dict.fromkeys(self.released)),
+                           rest="; ".join([""] + rest))
+
+    def package(self, i, root, version):
+        """The finding on the package of plugin `i` at `root`, or None: a lower version than the
+        installed one, or vendored files that are not its manifest's (R27)."""
+        have, at = self.highest(i), "ancestry: refused: %s: " + i + ": "
+        if version and have:
+            if agentik_install.order(version) is None:
+                self.kept[i] = have
+                return at % "version-down" + "%s cannot be compared with %s, the highest this machine " \
+                    "has a record of" % (version, have)
+            if agentik_install.newer(have, version):
+                self.kept[i] = have  # the journal's row is the record where no other survives (R39)
+                return at % "version-down" + "%s is lower than %s, the highest this machine has a " \
+                    "record of" % (version, have)
+        if os.path.lexists(os.path.join(root, VENDOR, HASHES)):
+            why = unlisted(root)
+            return at % "package-hash" + why if why else None
+        return None
+
+    def highest(self, i):
+        """The highest version this machine's records name for plugin `i`, or None: the installed
+        copy as this run first read it, its launcher's `VERSION=`, and each version an earlier
+        run's journal row kept on a refusal (R39)."""
+        found = [self.free[i]["version"], self.launcher(i.partition("@")[0])]
+        try:
+            with open(apply.journal_path(self.env, self.home), encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    kept = row.get("versions") if isinstance(row, dict) else None
+                    found.append(kept.get(i) if isinstance(kept, dict) else None)
+        except OSError:
+            pass
+        best = None
+        for version in found:
+            if isinstance(version, str) and agentik_install.order(version) is not None:
+                if best is None or agentik_install.newer(version, best):
+                    best = version
+        return best
+
+    def offered(self, i):
+        """package's finding on a release as the marketplace's own copy holds it, before the install;
+        None where the copy holds no package. A catalogue that now names a local source is one too."""
+        if i not in self.free:
+            return None
+        known = plan._read_json(os.path.join(self.config, "plugins", "known_marketplaces.json"))
+        entry = known.get(_market(i)) if isinstance(known, dict) else None
+        at = entry.get("installLocation") if isinstance(entry, dict) else None
+        if not isinstance(at, str) or not os.path.isabs(at):
+            return None
+        page = os.path.join(at, ".claude-plugin", "marketplace.json")
+        src = (self.listed(page) or {}).get(i.partition("@")[0])
+        path = origin(src)[0]
+        if path:
+            return "ancestry: refused: local-source: %s is what the updated %s names for %s" % (path, page, i)
+        root = os.path.join(at, src) if isinstance(src, str) else None
+        if root is None or not os.path.isdir(root):
+            return None
+        page = plan._read_json(os.path.join(root, ".claude-plugin", agentik_install.MANIFEST))
+        version = page.get("version") if isinstance(page, dict) else None
+        return self.package(i, root, version if isinstance(version, str) else None)
+
+    def arrived(self, i):
+        """package's finding on a release as it was just installed."""
+        if i not in self.free:
+            return None
+        name = i.partition("@")[0]
+        row = tools.rows(self.env, self.cmd.lib, "", names=[name])[name]
+        if not isinstance(row["root"], str):
+            return None
+        if i not in self.bare and not os.path.lexists(os.path.join(row["root"], VENDOR, HASHES)):
+            self.say_named([self.t.text("update.ancestry.nohash", names=name)])
+        return self.package(i, row["root"], row["version"] if isinstance(row["version"], str) else None)
+
+    # ---- the install is bound to the commit judged (R30) ----------------------------------------
+
+    def _git(self, at, *args):
+        """git's output at `at`, writing nothing there; None where it gives none."""
+        git = shutil.which("git", path=self.env.get("PATH", ""))
+        try:
+            p = subprocess.run([git, "-c", "core.fsmonitor=false", "-C", at, *args],
+                               env=dict(checkouts._git_env(self.env), GIT_OPTIONAL_LOCKS="0"),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=10) if git else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        return p.stdout.decode("utf-8", "surrogateescape") if p and p.returncode == 0 else None
+
+    def _content(self, folder):
+        """{path below `folder`: (mode, git's blob id)} of each file an install takes from it (or of
+        `folder`, where it is one file), read from its bytes and mode on disk (`__pycache__`, `*.pyc`
+        and `.DS_Store` aside, as agentik_install leaves them). Marks in the index, ignored and
+        untracked files count as any other (R41). A file whose bytes cannot be read (a FIFO, a
+        socket, a device, one that cannot be opened) has its kind and mode and no blob (R49)."""
+        found = {}
+        try:
+            one = os.path.lexists(folder) and not os.path.isdir(folder)
+            for at, dirs, files in [("", [], [folder])] if one else os.walk(folder):
+                links = [d for d in dirs if os.path.islink(os.path.join(at, d))]
+                dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git") and d not in links)
+                for name in files + links:
+                    if name in (".git", ".DS_Store") or name.endswith(".pyc"):
+                        continue
+                    path = os.path.join(at, name)
+                    st = os.lstat(path)
+                    if stat.S_ISLNK(st.st_mode):
+                        mode, data = "120000", os.fsencode(os.readlink(path))
+                    else:
+                        mode, data = "100755" if st.st_mode & 0o111 else "100644", None
+                        try:
+                            if stat.S_ISREG(st.st_mode):
+                                with open(path, "rb") as fh:
+                                    data = fh.read()
+                        except OSError:
+                            pass
+                    if data is None:
+                        mode, blob = "%06o" % st.st_mode, None
+                    else:
+                        blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+                    found[os.path.relpath(path, folder).replace(os.sep, "/")] = (mode, blob)
+        except (OSError, ValueError):
+            return None
+        return found
+
+    def own(self):
+        """(the identity of the repository this command runs from, its plugin's folder there)."""
+        lib = getattr(self.cmd, "lib", None)
+        return (checkouts.repo_key(lib), os.path.dirname(os.path.realpath(lib))) if lib else (None, None)
+
+    def bind(self, key, top, folders=()):
+        """Keep what the verdict that follows is on: a change after this is seen by `shifted`."""
+        self.bound = dict(self.bound)
+        self.bound[key] = (top, self._head(top), {f: self._content(f) for f in folders})
+
+    def shifted(self, key, folder=None):
+        """None where the judged repository stands at the commit judged and `folder`, which is
+        installed from it, has the changes it had then (none, after a pull); else the finding."""
+        if key not in self.bound:
+            return None
+        top, head, then = self.bound[key]
+        now = self._head(top)
+        if now != head:  # R51: a repository with no commit, then and now, has no HEAD that moved
+            return "ancestry: refused: moved: %s: its HEAD is %s, and %s was judged" % (
+                top, (now or "unreadable")[:12], (head or "nothing")[:12])
+        if folder is not None:  # as at the verdict; a folder with no fingerprint is never passed (R53)
+            now, was = self._content(folder), then.get(folder)
+            if now is None or was is None or now != was:
+                return "ancestry: refused: not-as-judged: %s: %s was changed after the verdict" % (top, folder)
+        return None
+
+    def adrift(self):
+        """The first finding on a repository that a marketplace here is served from, or None; also
+        where a local marketplace's catalogue now names other sources than those judged (R42). A
+        release's catalogue is read again by `offered`."""
+        for page, then in self.catalogues.items():
+            now = self.listed(page)
+            if sources(now) != then:
+                line = self.brought(page, now) if page in self.copies and now is not None else True
+                if line:
+                    return line if line is not True else \
+                        "ancestry: refused: not-as-judged: %s: it names other sources than those judged" % page
+        for key, folders in self.tied.items():
+            for folder in folders or [None]:
+                line = self.shifted(key, folder)
+                if line:
+                    return line
+        return None
+
+    def brought(self, page, now):
+        """R50: None where step 1 itself brought a `git` marketplace's copy to the catalogue of the
+        commit judged, each source that the verdict did not judge held to R37 here: a path inside
+        the copy or a release goes on, a local folder is judged where a repository is there. Else
+        True where the catalogue is not that commit's, or the finding (the guard's: its lines)."""
+        at, key, mine, then = self.copies[page]
+        top, head, _ = self.bound.get(key) or (None, None, None)
+        said = self._git(top, "show", head + ":.claude-plugin/marketplace.json") if head else None
+        if said is None or sources(self.listed(page, said)) != sources(now):
+            return True
+        copy = os.path.realpath(at)
+        for name, src in now.items():
+            if src in then:
+                continue
+            if isinstance(src, str) and src:
+                path = os.path.realpath(os.path.join(at, src))
+                path, release = (None, True) if (path + os.sep).startswith(copy.rstrip(os.sep) + os.sep) \
+                    else (path, None)
+            else:
+                path, release = origin(src)
+            if not path:
+                if release or name not in mine:
+                    continue
+                return "ancestry: refused: no-record: %s: %s names no source for it that is a release or " \
+                    "is here" % (mine[name], page)
+            new, why = self.here(path, exact=not isinstance(src, str))
+            if why:
+                return "ancestry: refused: local-source: %s %s; %s names it" % (path, why, page)
+            k = checkouts.repo_key(new) or new
+            if k not in self.bound:
+                self.bind(k, new)
+                try:
+                    got = self.judge(new)
+                    code, lines = got.code, list(got.lines)
+                except Exception as e:  # fail closed: a check that did not run is no pass
+                    code, lines = 2, ["ancestry: error: %s: %s" % (type(e).__name__, e)]
+                if code:
+                    return lines
+                self.say_named(lines)
+            self.tied.setdefault(k, [])
+        self.catalogues[page] = sources(now)
+        self.copies[page] = (at, key, mine, list(now.values()))
+        return None
+
+    def stop(self, mid, line, **values):
+        """The failure that ends the run on `line` (or on the guard's lines)."""
+        return mid, values, 1, {"findings": line if isinstance(line, list) else [line],
+                                "again": self.cmd.say("update", "--dry-run")}
+
+    # ---- the ancestry (row s2-cutover-ancestry-refusal R6) ------------------------------------
+
+    def judge(self, top):
+        """The guard's answer on the repository at `top`, read at HEAD."""
+        from agentik_core import ancestry as core
+        return core.guard(top, os.path.join(self.config, "plugins", "installed_plugins.json"),
+                          bindir=self.bindir, env=self.env)
+
+    def remedy(self, top, lines):
+        """The line to run next: the fetch where a final tag is missing, else the plan again."""
+        if any(": final-tag-missing: " in x for x in lines):
+            return "git -C %s fetch origin --tags" % shlex.quote(top)
+        return self.cmd.say("update", "--dry-run")
+
+    def say_named(self, lines):
+        for line in lines:
+            if line not in self.told and not (self.o["json"] or self.o["quiet"]):
+                self.t.line("update.ancestry.named", err=True, style="hint", line=line)
+            self.told.add(line)
+
+    def judge_pulled(self, path, folders=()):
+        """Judge a checkout at the HEAD its pull brought (R14). True where what it holds may be
+        installed; else `unfit` is the failure that ends the run, with the findings."""
+        top = find_git_top(os.path.realpath(path)) or path
+        self.bind(checkouts.repo_key(path) or path, top, folders)  # what each install takes, as judged
+        try:
+            got = self.judge(top)
+            code, lines = got.code, list(got.lines)
+        except Exception as e:  # fail closed: a check that did not run is no pass
+            code, lines = 2, ["ancestry: error: %s: %s" % (type(e).__name__, e)]
+        if not code:
+            self.say_named(lines)
+            return True
+        self.unfit = ("err.update.ancestry.pulled" if code == 1 else "err.update.ancestry.pulled.unread",
+                      {"top": top}, code, {"findings": lines, "again": self.remedy(top, lines)})
+        return False
+
+    def ancestry(self):
+        """0 where the update may go on, its notes said; else the exit, the refusal said. Each
+        repository is judged at HEAD, what a clone of its `file://` url with no ref checks out."""
+        quiet = self.o["json"] or self.o["quiet"]
+        code, bad, found, named, again = 0, [], [], [], None
+        dry = self.cmd.say("update", "--dry-run")
+        own, folder = self.own()
+        try:
+            for top, key in self.repositories():
+                self.bind(key, top, dict.fromkeys(self.tied.get(key, []) + ([folder] if key == own else [])))
+                got = self.judge(top)
+                if got.code:
+                    code = max(code, got.code)
+                    bad.append(top)
+                    found += got.lines
+                    if again in (None, dry):
+                        again = self.remedy(top, got.lines)
+                else:
+                    named += got.lines
+            if not code and self.has_claude:  # the guard reads it only where there is an import
+                from agentik_core import ancestry as core
+                path = os.path.join(self.config, "plugins", "installed_plugins.json")
+                try:
+                    os.path.lexists(path) and core.read_installed(path)
+                except core.InputError as e:
+                    self.refuse("no-record", str(e), "so nothing says what is installed")
+        except Exception as e:  # fail closed: a check that did not run is no pass
+            code, bad = 2, []
+            found.append("ancestry: error: %s" % (e if isinstance(e, Unread) else
+                                                  "%s: %s" % (type(e).__name__, e)))
+        if not code and not self.astray:
+            self.say_named(named)
+            line = self.unchecked()
+            if line and not quiet:
+                self.t.line("update.ancestry.named", err=True, style="hint", line=line)
+            return 0
+        if self.astray:  # R28: exit 1, whatever else was found
+            code, found, again = 1, self.astray + found, dry
+            why = self.t.text("err.update.ancestry.origin")
+        else:
+            why = self.t.text("err.update.ancestry", top=", ".join(bad)) if code == 1 else \
+                self.t.text("err.update.ancestry.unread")
+        again = again or dry
+        if self.o["json"]:
+            self.json(False, [], error={"code": "ancestry", "message": why, "remedy": again,
+                                        "findings": found})
+        else:
+            self.t.refusal_card(label="update", state="refused", why=why,
+                                rows=[("note", line) for line in found], fix=again,
+                                next_command=True, err=True)
+        return code
 
     # ---- the verb ---------------------------------------------------------------------------
 
@@ -536,6 +1265,10 @@ class Update:
         blocked = [s for s in self.prereqs if s["state"] == "blocked"]
         if blocked:
             steps = self.detail(blocked) + steps
+        else:
+            code = self.ancestry()
+            if code:
+                return code
         t, o = self.t, self.o
         if o["dry_run"]:
             if o["json"]:
@@ -624,6 +1357,15 @@ class Update:
             for sig, handler in saved.items():
                 signal.signal(sig, handler)
 
+    def barred(self, row, look):
+        """The failure that keeps a step 1 or 2 row from running, or its plugin's command from being
+        placed: a marketplace's repository that moved (R30), or a release that `look` finds (R27)."""
+        line = self.adrift()
+        if line:
+            return self.stop("err.update.ancestry.moved", line, top=row["subject"])
+        line = look(row["subject"]) if row["n"] == 2 else None
+        return self.stop("err.update.ancestry.package", line, name=row["subject"]) if line else None
+
     def _run_source_cmd(self, name, command, ran, wrote):
         """Execute a source refresh/reinstall command, warning cleanly on failure."""
         res = self.execute({"n": 4, "command": command}, ran, wrote)
@@ -634,8 +1376,15 @@ class Update:
             return False
         return True
 
+    def _head(self, repo_path):
+        """The commit at HEAD of a checkout, or None where git gives none."""
+        return (self._git(repo_path, "rev-parse", "--verify", "--quiet", "HEAD") or "").strip() or None
+
     def _pull_source(self, repo_path, ran):
-        """Pull one checkout, fast-forward only, and log the command in `ran`; `(rc, why)`."""
+        """Pull one checkout, fast-forward only, and log the command in `ran`; `(rc, why, moved)`.
+        `moved`: whether what is at HEAD may be new, which a pull that failed can leave too (R22):
+        it was cut, or ended non-zero, after its merge. A HEAD that cannot be read may be."""
+        old = self._head(repo_path)
         pull_cmd = "git -C %s pull --ff-only" % shlex.quote(repo_path)
         region = None
         if not self.t.quiet and not self.o["json"]:
@@ -649,36 +1398,59 @@ class Update:
             if region is not None:
                 region.clear() if apply.drawn(self.cmd) else region.close()
         ran.append({"n": 4, "command": pull_cmd, "exit": rc})
-        return rc, why
+        return rc, why, rc == 0 or old is None or self._head(repo_path) != old
 
     def _refresh_sources(self, ran, wrote):
-        """Pull clean source-backed checkouts with upstreams and reinstall observer/harness."""
-        did_any = False
-        pulled = {}  # a repo's identity -> its pull's (rc, why): two tools of one repo, one pull (N3)
+        """Pull clean source-backed checkouts with upstreams and reinstall observer/harness, each
+        repository judged once between its pull and the first install from it (R14), the suite's
+        own later install included where this command runs from it. A pull that failed and moved
+        HEAD is judged the same (R22), and nothing here is installed from it. Where a verdict
+        refuses, `unfit` says why, and nothing more is pulled or installed."""
+        did_any, fit = False, set()
+        own = checkouts.repo_key(getattr(self.cmd, "lib", None))
+        pulled = {}  # a repo's identity -> its pull's (rc, why, moved): two tools of one repo, one pull (N3)
         for name, repo_path in self.selected_sources():
             clean, _ = checkouts.git_clean_and_upstream(repo_path, self.env)
             if not clean:
                 continue
             key = checkouts.repo_key(repo_path)
             if key is not None and key in pulled:
-                rc, why = pulled[key]
+                rc, why, moved = pulled[key]
             else:
-                rc, why = self._pull_source(repo_path, ran)
+                rc, why, moved = self._pull_source(repo_path, ran)
                 if key is not None:
-                    pulled[key] = (rc, why)
+                    pulled[key] = (rc, why, moved)
             if rc != 0:
                 if not self.t.quiet:
                     self.t.line("update.source.warn", err=True, style="hint",
                                 name=name, why=why or ("exit %d" % rc))
-                continue
-            did_any = True
+                if not moved:
+                    continue
+            did_any, install = did_any or rc == 0, None
             if name == "agentik-observer":
                 if shutil.which("uv", path=self.env.get("PATH", "")) and checkouts.observer_installed(self.env):
-                    self._run_source_cmd(name, "uv tool install --force %s" % shlex.quote(repo_path), ran, wrote)
+                    install = "uv tool install --force %s" % shlex.quote(repo_path)
             elif name == "agentik-harness":
                 installer = os.path.join(repo_path, "plugin", "bin", "agentik-harness")
                 if os.path.isfile(installer) and os.access(installer, os.X_OK):
-                    self._run_source_cmd(name, "%s install-cli" % shlex.quote(installer), ran, wrote)
+                    install = "%s install-cli" % shlex.quote(installer)
+            if (install or (key is not None and key == own)) and (key is None or key not in fit):
+                folders = [p if n == "agentik-observer" else os.path.join(p, "plugin")
+                           for n, p in self.selected_sources() if checkouts.repo_key(p) == key]
+                if key is not None and key == own:
+                    folders.append(self.own()[1])
+                if not self.judge_pulled(repo_path, dict.fromkeys(folders)):
+                    return did_any
+                fit.add(key)
+            elif not install:  # it moved, and nothing that follows is installed from it
+                self.bound.pop(key, None)
+            if install and rc == 0:
+                moved = self.shifted(key or repo_path, repo_path if name == "agentik-observer"
+                                     else os.path.join(repo_path, "plugin"))
+                if moved:
+                    self.unfit = self.stop("err.update.ancestry.moved", moved, top=repo_path)
+                    return did_any
+                self._run_source_cmd(name, install, ran, wrote)
         if self._observer_https_fallback():
             if self._run_source_cmd("agentik-observer", OBSERVER_HTTPS_INSTALL, ran, wrote):
                 did_any = True
@@ -691,9 +1463,15 @@ class Update:
         try:
             for row in [s for s in steps if s["n"] in (1, 2) and s["command"]]:  # always run (R5)
                 old = self.root(row) if row["n"] == 2 else None
+                failure = self.barred(row, self.offered)
+                if failure:
+                    break
                 result = self.execute(row, ran, wrote)
                 if result["why"] or result["exit"] != 0:
                     failure = apply._failure(row["command"], result)
+                    break
+                failure = self.barred(row, self.arrived) if row["n"] == 2 else None
+                if failure:  # what came is not what was judged: its command is not placed
                     break
                 new = self.root(row) if row["n"] == 2 else None
                 if new and new != old:
@@ -705,6 +1483,9 @@ class Update:
                 broke = self.place(moved, ran, wrote, before)
             if failure is None and self._refresh_sources(ran, wrote):
                 placed = True
+            if failure is None and self.unfit:  # the plugins step 2 moved still get their commands
+                failure = self.unfit
+                broke = self.place(moved, ran, wrote, before) if moved else None
             done = set()
             while failure is None:  # steps 3 and 4 from the finder read again, after each command
                 rows = self.runnable(self.detail(self.tail(include_sources=False)))
@@ -713,6 +1494,12 @@ class Update:
                 if rows[0]["command"] in done:
                     failure = ("err.setup.todo", {"command": rows[0]["command"], "n": rows[0]["n"]})
                     break
+                key, folder = self.own()
+                if rows[0]["n"] == 4 and key is not None and (self.suite is None or self.suite in self.gone):
+                    line = self.shifted(key, folder)  # the suite's own command, from this checkout (R30)
+                    if line:
+                        failure = self.stop("err.update.ancestry.moved", line, top=folder)
+                        break
                 done.add(rows[0]["command"])
                 placed = True
                 result = self.execute(rows[0], ran, wrote)
@@ -740,10 +1527,14 @@ class Update:
             mid = FAILS.get(failure[0], failure[0])
             said = failure[1].get("last") if mid in SAID else None  # the child's own line (sc18 R1)
             message = t.text(mid, **dict(self.slots, **failure[1]))
+            judged = failure[3] if len(failure) > 3 else None  # R14: the findings, and what to run next
             if self.o["json"]:
                 if said:  # its line stays in the message, as setup's JSON keeps it
                     message = t.text("err.setup.last", message=message, last=said)
                 error = {"code": "step_failed", "message": message, "remedy": self.cmd.say("update")}
+                if judged:
+                    error = {"code": "ancestry", "message": message, "remedy": judged["again"],
+                             "findings": judged["findings"]}
                 if mid in CODED:  # the code the message held, as setup's `ran` rows name it (R8)
                     error["exit"] = failure[1].get("exit", 0)
                 self.json(False, steps, after, commands, wrote, error=error)
@@ -751,9 +1542,10 @@ class Update:
                 self.restart(moved)
                 t.flush()
                 again = self.cmd.say("update", "--dry-run") if mid == "err.update.todo" else \
-                    self.cmd.say("update") if mid in AGAIN else None
+                    self.cmd.say("update") if mid in AGAIN else judged["again"] if judged else None
                 below = self.placing(before, cause if cause is not failure else None, broke)
                 rows = [("said", said)] if said else []
+                rows += [("note", line) for line in judged["findings"]] if judged else []
                 t.refusal_card(
                     label="update",
                     state="failed",
