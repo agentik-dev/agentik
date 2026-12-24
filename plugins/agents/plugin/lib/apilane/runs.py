@@ -779,10 +779,19 @@ def wait(roots, word, *, session, timeout=WAIT_SEC, alive=None, clock=time.monot
         sleep(max(0.0, min(0.2, deadline - clock())))
 
 
+def turn_at(run_dir):
+    """R41: the lane's record of `run_dir`'s running turn, its process's pid and start time,
+    beside the run's folder in the folder that holds it, which a turn and its check never write
+    (as `check.group_at`). The lane writes it as the turn's process starts and removes it at the
+    turn's end; a detached stop and a resume read it, never a pid in `run.json`."""
+    return os.path.join(os.path.dirname(run_dir), ".%s.turn.json" % os.path.basename(run_dir))
+
+
 def running_runs(roots, fid, alive, own=False):
-    """The `run.json` of each run of this fan-out that reads running and lives with its start
-    time: the runs `end_groups` ends, and `fanout resume` waits for (adv-cli B4), that one read
-    as `_read_own` reads (`own`)."""
+    """The `run.json` of each run of this fan-out whose turn's process, as the lane's own record
+    of it names it (`turn_at`, R41), lives with its start time, its `pid` and `pid_started` that
+    record's: the runs `end_groups` ends, and `fanout resume` waits for (adv-cli B4), that one
+    read as `_read_own` reads (`own`)."""
     base = os.path.join(roots.state, "runs")
     try:
         names = sorted(os.listdir(base))
@@ -792,11 +801,15 @@ def running_runs(roots, fid, alive, own=False):
     for name in names:
         if not name.startswith(fid + "-") or not _job.ID_RE.match(name):
             continue
-        rec = (_read_own if own else _read)(os.path.join(base, name, "run.json")) or {}
-        if rec.get("fanout") != fid or rec.get("state") != "running":
+        turn = _read_own(turn_at(os.path.join(base, name))) or {}
+        pid, known = turn.get("pid"), turn.get("pid_started")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or not known \
+                or not alive(pid, known):
             continue
-        if isinstance(rec.get("pid"), int) and alive(rec.get("pid"), rec.get("pid_started")):
-            found.append(rec)
+        rec = (_read_own if own else _read)(os.path.join(base, name, "run.json")) or {}
+        rec = dict(rec if isinstance(rec, dict) else {}, pid=pid, pid_started=known)
+        rec.setdefault("id", name)
+        found.append(rec)
     return found
 
 

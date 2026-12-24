@@ -52,9 +52,17 @@ GRACE_SEC = 5
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 # al14's watcher: an end of file on its stdin, the fan-out gone, ends the group; a byte, no one.
-WATCHER = ("import os,sys,time\ng,s=int(sys.argv[1]),float(sys.argv[2])\nif not os.read(0,1):\n"
-           " try:\n  os.killpg(g,15);t=time.time()+s\n  while time.time()<t:os.killpg(g,0)"
-           ";time.sleep(.1)\n  os.killpg(g,9)\n except OSError:pass\n")
+# S3: before each signal it reads the start time of the process with the group's number, where there
+# is one (argv 3, as `proc.started` prints it); another's, it signals nothing.
+WATCHER = ("import os,subprocess,sys,time\ng,s,k=int(sys.argv[1]),float(sys.argv[2]),sys.argv[3]\n"
+           "def mine():\n try:r=subprocess.run(['ps','-o','lstart=','-p',str(g)],stdout=subproc"
+           "ess.PIPE,stderr=subprocess.DEVNULL,timeout=10,universal_newlines=True,env={'PATH':'/b"
+           "in:/usr/bin','LC_ALL':'C','TZ':'UTC'})\n except Exception:return False\n n=' '.join"
+           "(r.stdout.split())\n return bool(k) and (n==k if r.returncode==0 and n else r.returnc"
+           "ode==1 and not n)\nif not os.read(0,1):\n"
+           " try:\n  if not mine():sys.exit()\n  os.killpg(g,15);t=time.time()+s\n"
+           "  while time.time()<t:os.killpg(g,0);time.sleep(.1)\n  mine() and os.killpg(g,9)\n"
+           " except OSError:pass\n")
 
 
 # al24: the shard's thread wakes at least this often while a turn runs (the `tick` seam, al22)
@@ -290,6 +298,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
 
     def finish(state, reason, rc, cost_usd, estimated, result_path, envelope=None):
         ended = _now()
+        _unlink(_runs.turn_at(run_dir))
         record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
         if provider is not None:
             count(counts + [dict(turn_tokens(usage, last), turn=turn if suffix else 1)])
@@ -348,9 +357,13 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         began(child)
     record["pid"] = child.pid
     record["pid_started"] = _proc.started(child.pid)
+    if record["pid_started"]:   # R41: what a detached stop reads, never run.json
+        _write_json(_runs.turn_at(run_dir), {"pid": child.pid,
+                                             "pid_started": record["pid_started"]})
     try:   # outside the wall; it gets the group id and the grace alone (O3)
         watch, note_text = subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(child.pid),
-                                        _seconds(GRACE_SEC)], stdin=subprocess.PIPE, env={},
+                                        _seconds(GRACE_SEC), record["pid_started"] or ""],
+                                       stdin=subprocess.PIPE, env={},
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        start_new_session=True), ""
     except OSError as e:   # a soft fault (O3): the shard runs as before, said in stderr.txt
@@ -551,7 +564,10 @@ def read_line(data, box, tree=None):
 def _pump(fd, q, done):
     """The reader thread: stdout's bytes cut at each newline, a read's lines handed on as one
     list into a bounded queue, so a fast stream waits in its pipe (n187); a line past PIECE is
-    handed on in pieces, each marked not whole. It leaves once `done` is set (n191)."""
+    handed on in pieces, each marked not whole. Each line carries whether the queue's `late()`
+    held when its read ended (R40: a line read out of the pipe before the stop counts, though it
+    is handled after it). It leaves once `done` is set (n191)."""
+    late = getattr(q, "late", None)
     held, poll = b"", select.poll()
     poll.register(fd, select.POLLIN)
 
@@ -571,17 +587,18 @@ def _pump(fd, q, done):
                 continue
             if not chunk:
                 break
+            was = bool(late and late())
             held += chunk
             i = held.rfind(b"\n") + 1
-            items = [(x + b"\n", True) for x in held[:i].split(b"\n")[:-1]]
+            items = [(x + b"\n", True, was) for x in held[:i].split(b"\n")[:-1]]
             held = held[i:]
             if len(held) > PIECE:
-                items, held = items + [(held, False)], b""
+                items, held = items + [(held, False, was)], b""
             if items:
                 put(items)
     finally:
         if held:
-            put([(held, True)])
+            put([(held, True, bool(late and late()))])
         put(None)
 
 
@@ -606,6 +623,8 @@ def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
     takes each message's own; past `ceiling` tokens in all the group is ended too, and `free`
     keeps the CLI's figure from `note`."""
     q, done, backlog = queue.Queue(4), threading.Event(), collections.deque()
+    cut_at = threading.Event()      # R40: set as the lane ends the turn, read by the reader
+    q.late = lambda: cut_at.is_set() or (stop is not None and stop.is_set())
     reader = threading.Thread(target=_pump, args=(child.stdout.fileno(), q, done), daemon=True)
     reader.start()
     feeder = threading.Thread(target=_feed, args=(child.stdin, prompt), daemon=True)
@@ -625,6 +644,7 @@ def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
     def end():
         # review 1 F1: TERM now, the KILL owed at the grace, read at each wake, so stdout is
         # still drained while the group ends
+        cut_at.set()
         return time.monotonic() + GRACE_SEC if _signal_group(child, signal.SIGTERM) else None
     try:
         while True:
@@ -650,7 +670,7 @@ def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
                 continue
             heard = time.monotonic() if item else heard
             if item and not box["leak"]:
-                data, whole = item
+                data, whole, after = item[0], item[1], len(item) > 2 and item[2]
                 if data.strip():
                     box["seen"] = True
                 if any(n in carry + data for n in needles):
@@ -684,12 +704,14 @@ def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
                         note(turns=box["turns"], last=box["last"])
                     except Exception:   # noqa: BLE001 -- a view's fault never ends a turn
                         pass
-                if not ended:       # one read after the lane ended the turn counts for nothing
+                # R40: a line read out of the pipe after the lane's stop or end counts for
+                # nothing; one read before counts, though it is handled after it
+                if not after:
                     box["last_result"] = box["envelope"]
                 if box["own"] is None and box["envelope"] is not None:
                     # tw4 n233: a result line read before the lane ended the group is the
                     # turn's own end, so its billed figure is all the turn spent
-                    box["own"] = not ended
+                    box["own"] = not after
                     billed = _cost(box["envelope"]) if box["own"] else None
                     if billed is not None and note is not None and not free:
                         try:
