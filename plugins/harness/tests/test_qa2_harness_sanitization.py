@@ -731,6 +731,46 @@ class SyncStatusLineTest(unittest.TestCase):
             with self.subTest(word=word):
                 self.assert_kept_without_force("bash " + word + script)
 
+    def test_r24_the_scripts_word_is_the_variable_and_the_scripts_path_alone(self):
+        """Review 4's F1: a path of the user's before the variable, after it or between, runs the
+        user's own file where the variable is unset (or, for the last three, in one shell)."""
+        script = "/hooks/band-statusline.sh"
+        for cmd in ("bash /opt/mine${CLAUDE_PLUGIN_ROOT}" + script,
+                    "bash ${CLAUDE_PLUGIN_ROOT}/opt/mine" + script,
+                    "sh /opt/mine$CLAUDE_PLUGIN_ROOT" + script,
+                    "bash ~/mine${CLAUDE_PLUGIN_ROOT}" + script,
+                    "bash ./mine${CLAUDE_PLUGIN_ROOT}" + script,
+                    "bash /opt/mine/${CLAUDE_PLUGIN_ROOT}" + script,
+                    "bash ${CLAUDE_PLUGIN_ROOT}/../mine" + script,
+                    "bash ${CLAUDE_PLUGIN_ROOT}/" + script,
+                    "bash $CLAUDE_PLUGIN_ROOT:h/mine" + script,
+                    "bash $CLAUDE_PLUGIN_ROOT\u00e9" + script,
+                    "bash -c${CLAUDE_PLUGIN_ROOT}" + script,
+                    "bash /opt/mine\\ ${CLAUDE_PLUGIN_ROOT}" + script,
+                    "bash '/opt/mine '${CLAUDE_PLUGIN_ROOT}" + script):
+            with self.subTest(cmd=cmd):
+                self.assert_kept_without_force(cmd)
+
+    def test_r25_a_naming_the_shell_does_not_expand_is_the_users(self):
+        """Review 4's N1: in single quotes, or after a backslash, the word names a folder whose
+        name is the variable's text."""
+        script = "/hooks/band-statusline.sh"
+        for var in ("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PLUGIN_ROOT"):
+            for word in ("'%s%s'" % (var, script), "'%s'%s" % (var, script), "\\" + var + script,
+                         '"\\%s%s"' % (var, script), "'$'" + var[1:] + script):
+                with self.subTest(word=word):
+                    self.assert_kept_without_force("bash " + word)
+                    self.assert_kept_without_force("/bin/sh " + word + " ")
+
+    def test_r24_the_scripts_word_as_the_shell_expands_it_is_agentiks(self):
+        script = "/hooks/band-statusline.sh"
+        for var in ("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PLUGIN_ROOT"):
+            for word in (var + script, '"%s%s"' % (var, script), '"%s"%s' % (var, script)):
+                for cmd in ("bash " + word, "/bin/sh  " + word + " ", "'/bin/bash'\t" + word):
+                    with self.subTest(cmd=cmd):
+                        got, line = self.sync({"type": "command", "command": cmd})
+                        self.assertEqual((got, line["command"]), ("wrote", self.want))
+
     def test_r13_null_is_not_an_object(self):
         got, line = self.sync(None)
         self.assertEqual((got, line), ("preserved_custom", None))
