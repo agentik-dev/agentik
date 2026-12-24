@@ -259,11 +259,11 @@ def test_c3_an_entry_queued_while_it_sweeps_keeps_its_folder(box, monkeypatch):
     path.unlink()
     real, swept = checkout.sweep, []
 
-    def sweep(root, live, note=None):
+    def sweep(root, live, note=None, made=None):
         def late():
             path.write_text(json.dumps(entry))
             return live()
-        swept.append(real(root, late, note))
+        swept.append(real(root, late, note, made))
         return swept[-1]
 
     monkeypatch.setattr(checkout, "sweep", sweep)
@@ -320,6 +320,13 @@ def held_job(pub, capsys):
     return held(pub, out), err
 
 
+def remote_main(pub):
+    """What a check of an unpublished S is pinned at (P4-2): the remote's own main, behind S."""
+    at = git(pub.path, "rev-parse", "refs/remotes/origin/main")
+    assert at != pub.main()
+    return at
+
+
 def unserved(pub, monkeypatch, capsys):
     monkeypatch.setattr(gate, "spawn_serve", lambda root, popen=None: False)
     gid, _ = held_job(pub, capsys)
@@ -332,6 +339,7 @@ COMPONENT = (("components.tsv", "one\tsub\tx\n"), ("sub/f", "f\n"))
 
 def test_c4_the_check_runs_in_a_checkout_and_the_next_publish_takes_it(pub, capsys):
     s = ready(pub, ON, *COMPONENT)
+    base = remote_main(pub)
     pub.venv()
     pub.venv(at=pub.path / "sub")
     listed = git(pub.path, "worktree", "list", "--porcelain")
@@ -340,11 +348,11 @@ def test_c4_the_check_runs_in_a_checkout_and_the_next_publish_takes_it(pub, caps
     gid, _ = held_job(pub, capsys)
     assert pub.result(gid)["exit"] == 0, pub.log(gid)
     assert gate.publish_check(pub.result(gid)["command"]) == (str(pub.path), s)
-    assert pub.said("pwd") == [str(top(pub) / gid / "tree")] and pub.said("revs") == [s, s]
+    assert pub.said("pwd") == [str(top(pub) / gid / "tree")] and pub.said("revs") == [s, base]
     rec = pub.record(gid)
     assert set(rec) == FORM_KEYS and rec["checkout"]["form"] == 1
     assert sorted(rec["checkout"]["venvs"]) == [".venv", "sub/.venv"]
-    assert (rec["head"], rec["main"], rec["worktree"]) == (s, s, os.path.realpath(pub.path))
+    assert (rec["head"], rec["main"], rec["worktree"]) == (s, base, os.path.realpath(pub.path))
     assert (rec["exit"], rec["clean"]) == (0, True)
     assert sorted(pub.said("beside")) == sorted([".", "..", *beside]) and pub.folders() == []
     assert sorted(os.listdir(pub.path / ".claude" / "worktrees")) == beside
@@ -354,12 +362,13 @@ def test_c4_the_check_runs_in_a_checkout_and_the_next_publish_takes_it(pub, caps
     assert "the check record %s of main's tree, main's head its checked head" % gid in err
 
 
-def test_c4_main_is_pinned_at_the_sha_though_it_moved(pub, monkeypatch, capsys):
+def test_c4_main_is_pinned_behind_the_sha_though_it_moved(pub, monkeypatch, capsys):
     s = ready(pub)
+    base = remote_main(pub)
     gid = unserved(pub, monkeypatch, capsys)
     assert pub.commit("later", "x\n", cwd=pub.path) != s
     gate.serve(pub.root, fx())
-    assert pub.said("revs") == [s, s] and pub.record(gid)["main"] == s
+    assert pub.said("revs") == [s, base] and pub.record(gid)["main"] == base
 
 
 def test_c4_the_key_is_read_at_the_sha(pub, monkeypatch, capsys):

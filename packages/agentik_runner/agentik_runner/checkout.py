@@ -4,6 +4,7 @@ decide a landing (row s2aa-gate-checkout). Session's check job makes one where m
 
     <cache>/agentik/gate-checkouts/<state>/<name>/repo.git    bare, refs/heads/main alone
     <cache>/agentik/gate-checkouts/<state>/<name>/tree        a detached worktree of the commit
+    <cache>/agentik/gate-checkouts/<state>.refs/<name>        which source holds the job's ref
 
 `<cache>` is `$XDG_CACHE_HOME`, else `~/.cache`; `<state>` the first 16 hex digits of the SHA-256
 of the gate's state root's real path, so a runner sweeps its own checkouts alone; `<name>` the
@@ -23,11 +24,13 @@ what was judged is still what was made: a check's record is clean by it, and a l
 batch-merge read it after each step that runs the commit's own code. `remove` takes one folder
 of the shape above and nothing else, relative to descriptors, so no folder that another process
 swaps for a link leads it out, nor into a volume mounted there (one that Linux binds from the
-same volume has no device of its own and is not told apart); `sweep` takes what a kill left.
+same volume has no device of its own and is not told apart); `sweep` takes what a kill left, and
+each ref in a source that a removal could not take.
 
 The Python standard library alone; Python 3.9.
 """
 
+import contextlib
 import errno
 import fnmatch
 import functools
@@ -45,6 +48,7 @@ PID_NAME = re.compile(r"pid-([1-9][0-9]*)")                     # a run with no 
 SHAPE = ("agentik", "gate-checkouts")                           # below the cache folder
 STATE_KEY = re.compile(r"[0-9a-f]{16}")
 GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+HELD = "refs/agentik/gate/"     # P4-8: the source's refs that hold a job's sha: `_ref`
 STEPS = ("folder", "repository", "objects", "main", "worktree", "confirmed", "virtualenvs")
 
 # ---- the environment's names (design/62 section 4, with F6 to F8) ---------------------------
@@ -376,10 +380,122 @@ def _rmtree(root, parts):
         os.close(up)
 
 
+# ---- the source's ref (P4-8) -----------------------------------------------------------------
+#
+# A ref is `HELD + <name>/<state>`, so its name says which state root's job wrote it, and no two
+# state roots write one ref: a removal and a sweep take their own state root's alone, whatever a
+# kill left. It does not say, once the folder is gone, in which source it is. So each state root
+# keeps a record of each ref it writes, outside the checkout: the file `<root>.refs/<name>`, the
+# sha in its first line and the source's common directory after it. It is written before the ref,
+# so it may name one that a kill kept from being written, and goes after it. Nothing here removes
+# a ref with no record.
+
+def _ref(root, name):
+    """The ref that holds the sha of `<root>/<name>` in its source."""
+    return "%s%s/%s" % (HELD, name, os.path.basename(root))
+
+
+def _records(root, make=False):
+    """A descriptor of the folder of the records of `root`'s refs, made first with `make`."""
+    cache, *levels = _chain(root)
+    parts = [os.path.basename(path) for path in levels]
+    parts[-1] += ".refs"
+    if make:
+        up = _open_way(cache, parts[:-1])
+        try:
+            os.mkdir(parts[-1], 0o700, dir_fd=up)
+        except FileExistsError:
+            pass
+        finally:
+            os.close(up)
+    return _open_way(cache, parts)
+
+
+def _hold(made, env):
+    """Write the ref that holds `made.sha` in the source, and its record. A ref of the same name
+    that is there already, whichever state root's, is another job's: it stays, no record of it is
+    left, and that is an error. The folder `made.path` is new, so a record of its name is an
+    earlier job's, which is over."""
+    ref = _ref(made.root, made.name)
+    if not _unhold(made.root, made.name, made._note):
+        raise CheckoutError(1, "%s of an earlier job is still in %s" % (ref, made.common))
+    there = _must(made.common, "for-each-ref", "--count=1", "--format=%(refname)",
+                  HELD + made.name, env=env)
+    if there:
+        raise CheckoutError(1, "%s is in %s already: another job's" % (there, made.common))
+    here = _records(made.root, make=True)
+    try:
+        fd = os.open(made.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600,
+                     dir_fd=here)
+        with open(fd, "wb") as fh:
+            fh.write(os.fsencode("%s\n%s" % (made.sha, made.common)))
+        code, _, err = _git(made.common, "update-ref", ref, made.sha, "", env=env)
+        if code > 0:        # git's own refusal: it wrote none. One that was killed may have
+            os.unlink(made.name, dir_fd=here)
+        if code != 0:
+            raise CheckoutError(1, "git update-ref exit %d: %s" % (code, err))
+    finally:
+        os.close(here)
+
+
+def _unhold(root, name, note=None):
+    """Remove the ref that `_hold` wrote for `<root>/<name>`, then its record: whether no record
+    is left. The source itself says whether the ref is there and holds the sha that was written.
+    A failure is one log line; the record stays, and the next sweep tries again."""
+    ref, common, here = _ref(root, name), "", None
+    try:
+        try:
+            here = _records(root)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=here)
+        except FileNotFoundError:
+            return True         # no record
+        with open(fd, "rb") as fh:
+            sha, _, common = os.fsdecode(fh.read()).partition("\n")
+        why = _unref(ref, sha, common, note)
+        if not why:
+            with contextlib.suppress(FileNotFoundError):    # another process took it meanwhile
+                os.unlink(name, dir_fd=here)
+    except land.Red:
+        raise
+    except Exception as err:
+        why = str(err) or type(err).__name__
+    finally:
+        if here is not None:
+            os.close(here)
+    if why:
+        _tell(note, "checkout: %s not removed from %s: %s" % (ref, common or "its source", why))
+    return not why
+
+
+def _unref(ref, sha, common, note):
+    """Why `ref` still holds `sha` in the repository at `common`, or may; "" where it does not.
+    `--git-dir` keeps git from a repository above a folder that is one no more."""
+    if not os.path.isabs(common):
+        return ""       # a kill cut the record short, before the ref was written
+    try:
+        os.stat(common)
+    except (FileNotFoundError, NotADirectoryError):
+        _tell(note, "checkout: %s: its source %s is gone" % (ref, common))
+        return ""
+    env, at_ = environment(os.environ, None, ()), "--git-dir=" + common
+    code, held, err = _git(common, at_, "for-each-ref", "--format=%(objectname)", ref, env=env)
+    if code == 0 and held == sha:
+        code, _, err = _git(common, at_, "update-ref", "-d", ref, sha, env=env)
+    return "" if code == 0 else "git exit %d: %s" % (code, err)
+
+
 def remove(root, name, note=None):
     """Remove `<root>/<name>`: whether nothing is there now, whoever took it. A refusal or a
     failure of any kind is one log line and no error, so it never changes a job's result (F12);
-    a cut goes on to the caller."""
+    a cut goes on to the caller. The ref that held its sha in the source goes first (P4-8); one
+    that stays is the next sweep's. Under a root that is refused neither goes, and the one line
+    is the folder's."""
+    if _named(name) and not (os.path.lexists(root) and _bad_root(root)):
+        _unhold(root, name, note)
+    return _remove_folder(root, name, note)
+
+
+def _remove_folder(root, name, note):
     if _named(name) and not os.path.lexists(os.path.join(root, name)):
         return True
     why = _refusal(root, name)
@@ -407,21 +523,52 @@ def _runs(pid):
     return True
 
 
-def sweep(root, live, note=None):
+def _seen(path):
+    """Whether anything is at `path`, a link that leads nowhere too; None where a folder on the
+    way refuses the look, so that it is not known."""
+    try:
+        os.lstat(path)
+    except PermissionError:
+        return None
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def sweep(root, live, note=None, made=None):
     """The names removed from `root`: each gate id `live()` does not hold, and each `pid-<n>`
     whose process is gone. `live` gives the ids queued or running, and is called once the
-    folders are listed, so a job that starts meanwhile keeps its own."""
-    if not os.path.lexists(root):
+    folders are listed, so a job that starts meanwhile keeps its own. Before them goes, by the
+    same rule, each ref that this state root has a record of, whether or not its folder is there
+    (P4-8). Where neither the root nor its records are there no checkout was made, so nothing
+    is opened, asked or said, whatever is in the place of the cache's folders. Where a folder
+    refuses the look at either, that look says nothing, and `made()` says whether checkouts are
+    made here: only then is the place opened, and what is met there now is the answer, one line
+    for a refusal and none where nothing is."""
+    def names(opened):
+        try:
+            fd = opened(root)
+        except FileNotFoundError:
+            return []
+        try:
+            return sorted(os.listdir(fd))
+        finally:
+            os.close(fd)
+
+    there, kept = _seen(root), _seen(root + ".refs")
+    if not there and None in (there, kept) and (made is None or not made()):
+        there, kept = False, bool(kept)
+    if there is False and kept is False:
         return []
-    why = _bad_root(root)
+    why = _bad_root(root) if there is not False else ""
+    if why and _seen(root) is False:
+        there, why = False, ""  # the folder that refused was opened since, and nothing is there
     if not why:
         try:
-            cache, *levels = _chain(root)
-            fd = _open_way(cache, [os.path.basename(path) for path in levels])
-            try:
-                names = sorted(os.listdir(fd))
-            finally:
-                os.close(fd)
+            folders = names(_open_below) if there is not False else []
+            refs = names(_records) if kept is not False else []
+            if there is False and not refs:
+                return []
             ids = set(live())
         except land.Red:
             raise
@@ -430,13 +577,14 @@ def sweep(root, live, note=None):
     if why:
         _tell(note, "checkout: not swept: " + why)
         return []
-    gone = []
-    for name in names:
+
+    def over(name):
         pid = PID_NAME.fullmatch(name)
-        if pid and not _runs(pid.group(1)) or GATE_ID.fullmatch(name) and name not in ids:
-            if remove(root, name, note):
-                gone.append(name)
-    return gone
+        return not _runs(pid.group(1)) if pid else GATE_ID.fullmatch(name) and name not in ids
+
+    for name in filter(over, refs):
+        _unhold(root, name, note)
+    return [name for name in folders if over(name) and _remove_folder(root, name, note)]
 
 
 # ---- the environment (section 4) -------------------------------------------------------------
@@ -629,9 +777,80 @@ def _reaches(source):
     return test
 
 
-def _cut_loose(source, target, opened):
+_QUOTED = re.compile(r"""(['"])(/[^'"\n]*)\1""")
+
+
+def _named_paths(path, name):
+    """The paths a virtualenv's text file `name` at `path` leads to (P4-6): a `.pth` file's path
+    lines and each absolute path quoted in its `import` lines, which `site` runs; an
+    `.egg-link`'s first line; an editable `direct_url.json`'s `file:` URL; and each absolute path
+    quoted in an `__editable__*` finder. [] for any other file."""
+    import json
+    from urllib.parse import unquote, urlsplit
+    if not (name.endswith((".pth", ".egg-link")) or name == "direct_url.json"
+            or name.startswith("__editable__")):
+        return []
+    with open(path, "rb") as fh:
+        body = fh.read().decode("utf-8", "surrogateescape")
+    here = os.path.dirname(path)
+    if name.endswith(".pth"):
+        lines = [ln for ln in body.splitlines() if ln.strip() and not ln.startswith("#")]
+        runs = [ln for ln in lines if ln.startswith(("import ", "import\t"))]
+        return [os.path.join(here, ln.strip()) for ln in lines if ln not in runs] \
+            + [m.group(2) for ln in runs for m in _QUOTED.finditer(ln)]
+    if name.endswith(".egg-link"):
+        first = body.splitlines()[:1]
+        return [os.path.join(here, first[0].strip())] if first and first[0].strip() else []
+    if name == "direct_url.json":
+        try:
+            doc = json.loads(body)
+        except ValueError:
+            return []
+        info = doc.get("dir_info") if isinstance(doc, dict) else None
+        url = doc.get("url") if isinstance(doc, dict) else None
+        if isinstance(info, dict) and info.get("editable") is True and isinstance(url, str) \
+                and urlsplit(url).scheme == "file":
+            return [unquote(urlsplit(url).path)]
+        return []
+    return [m.group(2) for m in _QUOTED.finditer(body)]
+
+
+def _leads_back(target, checkouts):
+    """P4-6: `CheckoutError` naming the first text file of the copy `target` that leads into one
+    of `checkouts`, the source repository's own."""
+    within = _within(checkouts)
+    for top, dirs, names in os.walk(target):
+        dirs.sort()
+        for name in sorted(names):
+            path = os.path.join(top, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            try:
+                led = [p for p in _named_paths(path, name) if within(p)]
+            except OSError as err:
+                raise CheckoutError(1, "%s cannot be read: %s" % (path, err))
+            if led:
+                raise CheckoutError(1, "%s leads into a checkout of the repository, %s: a copy "
+                                       "would run the source's code" % (path, led[0]))
+
+
+def _names_a_checkout(path, within):
+    """Whether the file `path` is one whose first line, `#!...`, names a path in a checkout."""
+    try:
+        with open(path, "rb") as fh:
+            first = fh.readline(4096)
+    except OSError:
+        return False
+    if not first.startswith(b"#!"):
+        return False
+    words = os.fsdecode(first[2:]).split()
+    return any(os.path.isabs(w) and within(w) for w in words)
+
+
+def _cut_loose(source, target, opened, checkouts=()):
     """Make the copy its own: a link that leads into the source leads into the copy, and no
-    `bin/pip*` is left, whose first line names the source's interpreter. A link to a folder
+    `bin/pip*` is left, whose first line names the source's interpreter, nor any other file of
+    `bin` whose first line names a path in one of `checkouts` (P4-6). A link to a folder
     outside the copy is an error, whatever the folder holds (P2-5), and so is one to a file
     through which a write still reaches the source. `opened(*parts)` gives a descriptor of a
     folder of the copy: what goes or is replaced is named relative to one."""
@@ -660,10 +879,12 @@ def _cut_loose(source, target, opened):
     if not _inside(bin_, whole):
         raise CheckoutError(1, "%s: its bin is a link out of it" % source)
     if os.path.isdir(bin_):
-        here = opened(*parts(bin_, whole))
+        here, within = opened(*parts(bin_, whole)), _within(checkouts)
         try:
             for name in os.listdir(here):
-                if name.startswith("pip"):
+                path = os.path.join(bin_, name)
+                if name.startswith("pip") or not os.path.islink(path) \
+                        and os.path.isfile(path) and _names_a_checkout(path, within):
                     os.unlink(name, dir_fd=here)
         finally:
             os.close(here)
@@ -677,10 +898,11 @@ def _cut_loose(source, target, opened):
                                 % (source, os.path.relpath(path, target)))
 
 
-def copy_venv(source, target, clear, opened):
+def copy_venv(source, target, clear, opened, checkouts=()):
     """Copy the folder `source` to `target`, which is not there: the source's digest, read
     before and after; `opened` is `_cut_loose`'s. Where the two differ, `clear()` removes the
-    copy and one more is made; where they differ again, an error."""
+    copy and one more is made; where they differ again, an error. `checkouts` are the source
+    repository's: a text file of the copy that leads into one is an error (P4-6)."""
     source = os.path.realpath(source)
     before = digest(source)
     for _ in range(2):
@@ -689,7 +911,8 @@ def copy_venv(source, target, clear, opened):
         if after == before:
             if code != 0:
                 raise CheckoutError(1, "the copy of %s exit %d: %s" % (source, code, why))
-            _cut_loose(source, target, opened)
+            _cut_loose(source, target, opened, checkouts)
+            _leads_back(target, checkouts)
             return before
         before = after
         if os.path.lexists(target):
@@ -716,7 +939,7 @@ def _ignored(tree, name, env):
     return _git(tree, "check-ignore", "-q", "--", name + "/pyvenv.cfg", env=env)[0] == 0
 
 
-def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None):
+def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None, checkouts=()):
     """Copy each of `names`, `gate.check_links`, from the main checkout's folder into `tree`, out
     of which `clear(name)` removes one and `opened(name, *parts)` opens a folder of one:
     {name: digest}. One that is absent there, is already in the tree, or that the commit does
@@ -736,7 +959,8 @@ def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None):
             say("checkout: %s not copied: %s" % (name, why))
             continue
         out[name] = copy_venv(os.path.join(main_checkout, name), os.path.join(tree, name),
-                              functools.partial(clear, name), functools.partial(opened, name))
+                              functools.partial(clear, name), functools.partial(opened, name),
+                              checkouts)
     return out
 
 
@@ -949,6 +1173,7 @@ def _fill(made, read, links, env, note):
         os.close(info)
     with open(fd, "wb") as fh:
         fh.write(os.fsencode(read["objects"]) + b"\n")
+    _hold(made, env)        # P4-8: a `gc` in the source cannot take the sha now
     at("objects")
     _must(made.repo, "update-ref", "refs/heads/main", made.main, env=env)
     made.empty_tree = _must(made.repo, "hash-object", "-t", "tree", "--stdin", env=env)
@@ -971,5 +1196,5 @@ def _fill(made, read, links, env, note):
             return _open_below(made.root, made.name, "tree", *name.split("/"), *parts)
 
         made.venvs = copy_venvs(read["main_checkout"], made.tree, links(made.tree), env, clear,
-                                opened, note)
+                                opened, note, read["checkouts"])
     at("virtualenvs")

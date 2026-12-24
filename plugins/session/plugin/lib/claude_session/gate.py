@@ -66,6 +66,10 @@ two more words, the commit and the repository's common directory (row s2aa-gate-
 `commit_check`): the runner starts it in that directory, and it checks a checkout of that commit,
 so what becomes of the queued folder moves neither the check nor its result.
 
+Where the checked commit's `make check` selects components, check.json also holds `land.COVERAGE`:
+the tree the selection is counted from, the head's, why, and the components completed; the job's
+result.json holds the same four (item 1.4b). The store's row has no column for them.
+
 The job removes its checkout; the runner removes what a job could not, one ended by SIGKILL or
 by its runner's death. `_finish` and `_recover` take the folder of the job they end
 (`_drop_checkout`), once its process group is gone, after the result, the inbox line and the
@@ -2014,15 +2018,49 @@ def _queued_ids(root) -> set:
             if n.endswith(".json") and ID.match(n[:-5])}
 
 
+def _makes_checkouts(root) -> bool:
+    """Whether a queued job checks a checkout: its command names a commit (`commit_check`), or
+    main of its repository holds `gate.checkout: commit`. A key that cannot be read, or that is
+    refused, is not on: the job that needs it says so itself. Nor is one that all the reads of
+    this start, one after another, do not reach within `GIT_WAIT`: no job starts before."""
+    from . import land
+    seen, key_on = set(), land.key_reader(GIT_WAIT)
+    for e in entries(root):
+        if commit_check(e.get("command")):
+            return True
+        repo = e.get("repo")
+        if not isinstance(repo, str) or repo in seen:
+            continue
+        seen.add(repo)
+        try:
+            if key_on(repo):
+                return True
+        except Exception:                               # noqa: BLE001 - see above
+            continue
+    return False
+
+
 def _sweep_checkouts(root, fx: Fx) -> None:
     """Remove what a kill left of this state root's checkouts, by the runner's own environment.
-    The queue is read once the folders are listed, so an entry queued meanwhile keeps its own."""
+    The queue is read once the folders are listed, so an entry queued meanwhile keeps its own.
+    Where the cache folder cannot be entered, one line says so while checkouts are made
+    (`_makes_checkouts`, read in that case alone), and none while they are not."""
     try:
         from agentik_runner import checkout
         checkout.sweep(checkout.root_for(str(root), fx.env), lambda: _queued_ids(root),
-                       lambda text: fx.log(f"gate: {text}"))
+                       lambda text: fx.log(f"gate: {text}"), lambda: _makes_checkouts(root))
     except Exception as err:                            # noqa: BLE001 - the queue runs
         fx.log(f"gate: checkout: not swept: {err}")
+
+
+def _covered(root, gid) -> dict:
+    """What the check that job `gid` ran covers, by its record (`land.COVERAGE`, item 1.4b), for
+    its result; {} for a job that kept no record, or none that says so."""
+    if not os.path.lexists(entry_dir(root, gid) / "check.json"):
+        return {}
+    from . import land
+    rec = land._regular_record(land.check_path(root, gid))
+    return (land.coverage(rec) or {}) if isinstance(rec, dict) else {}
 
 
 def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
@@ -2052,6 +2090,7 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
         result.update({"chain": chain, "label": e.get("label") or ""})
         result.update({k: e[k] for k in ("branch", "expected_sha") if k in e})
     result.update(_measures(e))                               # hw1 W2: after every pin's key
+    result.update(_covered(root, gid))
     if flake is not None:                     # hw5 F3: a red whose second test was asked
         ceiling, along = e.get("ceiling"), e.get("alongside")
         result.update({"ceiling": ceiling if _number(ceiling) else None,
