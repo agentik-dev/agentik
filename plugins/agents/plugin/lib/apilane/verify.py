@@ -153,10 +153,13 @@ class Context(object):
     """What every shard's steps share: the job's check, the run's stop, the lock, the key."""
 
     def __init__(self, *, job, lane, roots, key, wrap, lock, stop, run_shard, kwargs, settle,
-                 bounded=None, emit=None, check_run=None, progress=None, events=None):
+                 bounded=None, emit=None, check_run=None, progress=None, events=None, free=False):
         from apilane import runs as _runs
         self.job, self.lane, self.roots, self.key, self.wrap = job, lane, roots, key, wrap
         self.lock, self.stop, self.run_shard, self.kwargs = lock, stop, run_shard, kwargs
+        # a job on an endpoint has no price: `key` is its providers' secrets, and no grant ends a
+        # helper's rounds; the check, its `rounds` and the clock do
+        self.free = free
         self.settle, self.emit = settle, emit or (lambda *a, **k: None)
         self.bounded = bounded or (lambda: False)
         # al24 R5, R6: the helper's phase in the live record, and the job's events
@@ -164,7 +167,8 @@ class Context(object):
         self.event = events or (lambda *a, **k: None)
         c = getattr(job, "check", None) or {}
         self.rounds, self.wall_sec, self.memory_mb, cjobs = _runs.check_caps(job, lane)
-        self.env = dict(c.get("env") or {})
+        from apilane import job as _job
+        self.reads, self.env = _job.check_view(job)     # the check's alone (`check.read`)
         self.sem = threading.BoundedSemaphore(cjobs)
         if check_run is None:
             from apilane import check as _check
@@ -177,8 +181,10 @@ class Context(object):
         self.count_lock = threading.Lock()
 
 
-def _cost(raw, grant):
+def _cost(raw, grant, free=False):
     import math
+    if free:
+        return 0.0, False
     cost = getattr(raw, "cost_usd", None)
     est = bool(getattr(raw, "estimated", False))
     if (not isinstance(cost, (int, float)) or isinstance(cost, bool) or not math.isfinite(cost)
@@ -249,7 +255,7 @@ def _steps(ctx, slot, state, box):
     run_dir = os.path.realpath(os.path.join(ctx.roots.state, "runs", slot.run))
     commands = [list(a) for a in slot.cmds]
     raw, error = slot.turn if slot.turn is not None else (None, None)
-    spent, est = _cost(raw, slot.grant) if slot.turn is not None else (float(slot.grant), True)
+    spent, est = _cost(raw, slot.grant, ctx.free)   # no turn told of: the whole grant
     serve = getattr(slot, "serve", None)
     end = {"state": state, "raw": raw, "turns": 1, "made": 0, "last": [], "fails": 0,
            "keep": None, "head": None, "check": "not run", "resumed": 0, "fresh": []}
@@ -430,7 +436,7 @@ def _steps(ctx, slot, state, box):
             return done(crec, "cut:%s" % cut if cut in ("wall", "memory") else "failed")
         left = float(slot.grant) - spent
         floor = _types.floor(slot.shard.type, getattr(slot.shard, "fable", False) is True)
-        if left < floor * FLOOR_PART:
+        if left < floor * FLOOR_PART and not ctx.free:
             return done(crec, "budget")
         if stopped():
             return done(crec, "stopped")
@@ -472,7 +478,7 @@ def _steps(ctx, slot, state, box):
             finally:
                 if serve is not None:
                     serve.close()
-            c, e = _cost(got, grant)
+            c, e = _cost(got, grant, ctx.free)
             ctx.progress(slot, cost_usd=round(spent + c, 6))
             ctx.event("turn.end", run=slot.run, round=end["turns"], state=getattr(
                 got, "state", None) or "failed", cost_usd=c, turns=getattr(
@@ -487,8 +493,8 @@ def _steps(ctx, slot, state, box):
         if sid:
             end["resumed"] += 1
             left = float(slot.grant) - spent
-            if (getattr(raw2, "resumed", None) is not True and left > 0
-                    and left >= floor * FLOOR_PART and not stopped()):
+            if (getattr(raw2, "resumed", None) is not True and (ctx.free or (
+                    left > 0 and left >= floor * FLOOR_PART)) and not stopped()):
                 # it did not start (a resume that finds no session, cost 0): once more, fresh,
                 # in the same round, with the whole prompt. Review 2 B1: a resumed turn booked
                 # at its whole grant (no result line, or cut at its timeout) leaves nothing for
@@ -556,7 +562,7 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, sto
     outer, _LIVE.raised = getattr(_LIVE, "raised", None), []
     try:
         return ctx.check_run(commands, worktree=os.path.realpath(tree), run_dir=run_dir,
-                             dirs=list(getattr(ctx.job, "dirs", ()) or ()), env=ctx.env,
+                             dirs=list(ctx.reads), env=ctx.env,
                              wall_sec=wall_sec or ctx.wall_sec, memory_mb=ctx.memory_mb,
                              round_no=round_no, key=ctx.key, wrap=ctx.wrap,
                              stop=stop if stop is not None else ctx.stop,
@@ -900,7 +906,7 @@ def tool_text(idx, cmds, results, code, key=None, short=False, started=None):
             parts[-1] += "\n" + NO_START_TOOL
     text = ("%s. The lane's run after your turn still decides.\n\n" % (
         "Every command passed" if ok else "The check did not pass")) + "\n\n".join(parts)
-    if key and classify.holds_secret(text, key):
+    if (key or isinstance(key, tuple)) and classify.holds_secret(text, key):
         text = "refused: leak: the commands' output holds the lane's key, so it is withheld"
         ok = False
     return text, not ok

@@ -36,6 +36,10 @@ FanoutResult = collections.namedtuple(
     defaults=(None, None, None))
 ShardResult = collections.namedtuple(
     "ShardResult", "label type state cost_usd estimated result_path reason model")
+# a shard's result in a job that names a provider: its name, and on an endpoint the sum of its
+# turns' tokens, by kind
+ProviderResult = collections.namedtuple(
+    "ProviderResult", ShardResult._fields + ("provider", "tokens"), defaults=(None, None))
 
 
 class FanoutError(Exception):
@@ -135,6 +139,16 @@ def _collect(refusals, fn, default=None):
         return default
 
 
+def provider_of(p):
+    """What a job's records say of its provider, from its plan `p`: {} where nothing named one;
+    else `provider`, the name (several joined by a comma), and on an endpoint `kind`."""
+    names = [s["provider"] for s in (p or {}).get("shards") or [] if s.get("provider")]
+    if not names:
+        return {}
+    return dict({"provider": ", ".join(dict.fromkeys(names))},
+                **({"kind": "endpoint"} if p.get("kind") == "endpoint" else {}))
+
+
 def _refuse(refusals, e):
     """Tw4 n219: a refusal equal to one listed, by code and fields, is one fault, listed once."""
     if refusals is None:
@@ -157,15 +171,42 @@ def capped(job, lane):
     return job._replace(check=dict(c, **over)) if over else job
 
 
-def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=None, start=None):
+def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=None, start=None,
+         keep=None):
     """The dry run: refuse in R6's order, or return what would run. It opens no key, runs no
     probe, writes no file and makes no folder; it starts the check's commands once each, where
     the probe record holds a proved check pass, and nothing else (al28; `start` as `check_plan`
     takes it). With a list for `refusals` (al26 R1) every refusal is appended in that order and
-    the plan is returned."""
-    if lane.enabled is not True:
-        raise FanoutError("lane.off", config=roots.config)
-    job, raised = floored(job)
+    the plan is returned.
+
+    Each shard's provider is chosen first (`choose.choices`). Shards that are all key-billed are
+    planned as before, under `api.enabled` and the ceilings; on an endpoint, which has no price,
+    the plan reads no day's and no month's sum, applies no floor and shows no grant, and its `kind`
+    is `endpoint` (`mixed`, or `unknown` where a choice was refused, beside the refusals alone).
+    `keep`, a list, takes the choices: the run starts its workers on them, never on a second read."""
+    from apilane import choose as _choose
+    off = FanoutError("lane.off", config=roots.config)
+    if lane.enabled is not True and not _choose.endpoints(roots):
+        raise off
+    chosen = _choose.choices(job, roots=roots, refuse=lambda e: _refuse(refusals, e))
+    if keep is not None:
+        keep.extend(chosen)
+    kinds = {c.kind for c in chosen}
+    if {"anthropic", "endpoint"} <= kinds:
+        _refuse(refusals, FanoutError("provider.kinds", **{
+            k: ", ".join(sorted({c.name for c in chosen if c.kind == k}))
+            for k in ("anthropic", "endpoint")}))
+    if "anthropic" in kinds and lane.enabled is not True:
+        raise off
+    billed = kinds == {"anthropic"}
+    kind = None if billed else "endpoint" if kinds == {"endpoint"} else \
+        "unknown" if None in kinds else "mixed"
+    raised = None
+    if billed and job.budget_usd is None:
+        _refuse(refusals, _job.JobError("job.shape", field="budget_usd", why="missing"))
+        billed = False
+    if billed:
+        job, raised = floored(job)
     w = None
     from apilane import write as _write
     if _write.writing(job):
@@ -180,6 +221,66 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=N
                     list(job.dirs))
     # al21b R2, R3, R9: before the money checks
     ck = check_plan(job, lane, roots, refusals=refusals, start=start)
+    if models is None:
+        from apilane import types as _types
+        models = {name: _types.model(name, lane=lane) for name in _types.TYPES}
+    out = {"id": job.id}
+    warn, said = [], None
+    if billed:
+        spend, grants, warn = _money(job, raised, lane, roots, now, refusals)
+        out.update(spend)
+    out["dirs"] = dirs
+    out["shards"] = [_shard_plan(s, c, models) for s, c in zip(job.shards, chosen)]
+    if billed:
+        for row, grant in zip(out["shards"], grants):
+            row.update(grant)
+    if any(c.by != _choose.DEFAULT for c in chosen):
+        for row, c in zip(out["shards"], chosen):
+            row.update(provider=c.name, chosen_by=c.by)
+    if kind is not None:
+        out["kind"] = kind
+        unused = {k: getattr(job, k) for k in ("budget_usd", "max_shard_usd")
+                  if getattr(job, k) is not None}
+        if unused and kind == "endpoint":
+            out["unused"] = unused
+    elif any(c.idle for c in chosen):       # R29: today's models and limits stand
+        out["unused"] = {c.name: list(c.idle) for c in chosen if c.idle}
+    if w is not None:
+        out["write"] = w
+    if ck is not None:
+        out["check"] = ck
+    if raised:
+        out["raised"] = raised
+    if warn:
+        out["warn"] = warn
+    if billed:
+        from apilane import month as _month
+        said = _month.notices(roots, lane, now=now)     # al17 B3: read here, marked by a run
+    if said:
+        out["month"] = [dict(f, code=c) for c, f in said]
+    return out
+
+
+def _shard_plan(shard, choice, models):
+    """A shard's line of the plan, its money and its provider aside: on an endpoint the model and
+    the tokens a turn that `provider.make` gives, else the type's model, or Fable where asked."""
+    row = {"label": shard.label, "type": shard.type}
+    if choice.kind == "endpoint":
+        row["model"] = choice.endpoint.model
+        if choice.endpoint.max_total_tokens is not None:
+            row["max_total_tokens"] = choice.endpoint.max_total_tokens
+    elif choice.kind is None:
+        row["model"] = None
+    else:
+        row["model"] = models.get(shard.type)
+        if getattr(shard, "fable", False) is True:      # al16 T3: the shard asked for Fable
+            from apilane import types as _types
+            row["model"] = _types.FABLE
+    return row
+
+
+def _money(job, raised, lane, roots, now, refusals):
+    """(the plan's sums, each shard's grant and ceiling, its warnings) of a key-billed job."""
     from apilane.config import SOFT
     asked = asked_usd(job, raised)
     warn = []       # al17 B2: past a ceiling warns, past SOFT times it refuses
@@ -201,38 +302,17 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=N
                                       max_day_usd=lane.max_day_usd, hard_usd=hard))
     else:
         warn.extend(day_warn(job.budget_usd, asked, day_sum, lane.max_day_usd, hard))
-    if models is None:
-        from apilane import types as _types
-        models = {name: _types.model(name, lane=lane) for name in _types.TYPES}
     worst = pools.BudgetPool(job.budget_usd)
     floors = _floors(job)
     asks = pools.wants(job.max_shard_usd, job.budget_usd, floors)
-    shards = []
-    for n, (s, asked) in enumerate(zip(job.shards, asks)):
+    grants = []
+    for n, asked in enumerate(asks):
         grant = worst.reserve(pools.capped(asked, worst.available, sum(floors[n + 1:]), floors[n]))
         worst.settle(grant, grant)
-        model = models.get(s.type)
-        if getattr(s, "fable", False) is True:      # al16 T3: the shard asked for Fable
-            from apilane import types as _types
-            model = _types.FABLE
-        shards.append({"label": s.label, "type": s.type, "model": model,
-                       "grant_usd": round(grant, 6),
+        grants.append({"grant_usd": round(grant, 6),
                        "ceiling_usd": round(grant / pools.OVERSHOOT, 6)})
-    out = {"id": job.id, "budget_usd": job.budget_usd, "day_sum_usd": day_sum,
-           "worst_usd": round(worst.settled, 6), "dirs": dirs, "shards": shards}
-    if w is not None:
-        out["write"] = w
-    if ck is not None:
-        out["check"] = ck
-    if raised:
-        out["raised"] = raised
-    if warn:
-        out["warn"] = warn
-    from apilane import month as _month
-    said = _month.notices(roots, lane, now=now)     # al17 B3: read here, marked by a run
-    if said:
-        out["month"] = [dict(f, code=c) for c, f in said]
-    return out
+    return ({"budget_usd": job.budget_usd, "day_sum_usd": day_sum,
+             "worst_usd": round(worst.settled, 6)}, grants, warn)
 
 
 def check_plan(job, lane, roots, refusals=None, start=None):
@@ -258,7 +338,12 @@ def check_plan(job, lane, roots, refusals=None, start=None):
     # al21b review 1 B2: what `check.run` would refuse from the job's own words is refused here,
     # before anything is reserved: each variable (`check.env`), each command (`check.command`),
     # and a command whose argv and variables alone pass the system's limit
-    extra = _collect(refusals, lambda: _check.pairs(c.get("env") or {}), [])
+    reads, env = _job.check_view(job)
+    extra = _collect(refusals, lambda: _check.pairs(env), [])
+    if c.get("read"):       # refused as a job's folder is, and before anything is reserved
+        from apilane import wall as _wall
+        _collect(refusals, lambda: _wall.check_dirs(list(c["read"].values()), home=roots.home),
+                 None)
     from apilane import probe as _probe
     py = _probe._launch_python()
     shards = []
@@ -271,13 +356,15 @@ def check_plan(job, lane, roots, refusals=None, start=None):
             roots.state, "runs", "%s-%02d" % (job.id, n))), _check.CHECK)
         words = [x for pair in _check.variables(check_dir, entries, extra) for x in pair]
         for a in cmds or ():
-            argv = _collect(refusals, lambda: _command(job, roots, a, entries, words, py))
+            argv = _collect(refusals, lambda: _command(reads, roots, a, entries, words, py))
             if argv is not None:
                 got.append(argv)
         shards.append(got if cmds else None)
     n, sec = _collect(refusals, lambda: _runs.check_bound(capped(job, lane), lane), (None, None))
     out = {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
            "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
+    if c.get("read"):
+        out["read"] = {k: env[k] for k in c["read"]}
     if start is not False and check_on_file(roots) == []:
         check_starts(job, roots, out, refusals=refusals, start=start, keep=True)
     return out
@@ -315,9 +402,10 @@ def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
 
 def _starts(job, roots, ck, refusals, start, keep):
     from apilane import check as _check
-    c = getattr(job, "check", None) or {}
-    dirs, env = list(getattr(job, "dirs", ()) or ()), c.get("env") or {}
+    dirs, env = _job.check_view(job)
     seen, trees = [], {}
+    if getattr(job, "providers", None) is not None:     # what the plan showed, no part of the job
+        job = job._replace(providers=None, kinds=None)
     for shard, got in zip(job.shards, ck.get("shards") or ()):
         base = _start_base(job, shard) if got else None
         if base is None:
@@ -378,12 +466,12 @@ def _start_tree(job, sha):
     return tree
 
 
-def _command(job, roots, a, entries, words, py):
+def _command(reads, roots, a, entries, words, py):
     """One check command resolved as the runner resolves it, or its `check.command` refusal."""
     from apilane import check as _check
     argv, folder = _check.resolve(list(a), entries, roots.home)
     size = _check.exec_bytes(argv, words=words, python=py, entries=entries,
-                             reads=list(getattr(job, "dirs", ()) or ()) + [folder])
+                             reads=list(reads) + [folder])
     if size > _check.ARG_ROOM:
         raise _check.CheckError(
             "check.command", command=_check._shown(list(a))[:200],
@@ -420,39 +508,28 @@ def probes_on_file(roots, job, check):
 
 def check_on_file(roots):
     """What the probe record says of the check pass, running nothing (al21b review 1 N4, N5):
-    None where it holds no pass of this platform, backend and plugin version (the run makes it
-    first), else the names that failed, empty where it is proved."""
-    import sys
-    from apilane import probe, wall
+    None where a pass is owed (`probe.check_owed`; the run makes it first), else the names that
+    failed, empty where it is proved."""
+    from apilane import probe
     rec = probe.read(roots) or {}
-    c = rec.get("check")
-    if not (isinstance(c, dict) and c.get("platform") == sys.platform
-            and c.get("backend") == wall.backend() and c.get("version") == probe.plugin_version()):
+    if probe.check_owed(rec):
         return None
     if probe.check_verdict(rec):
         return []
-    return list(probe.check_failed(rec) or []) or ["the pass"]
+    return probe.check_failed(rec) or ["the pass"]
 
 
 def check_probe(roots, wrap):
     """The names of the probe's check pass that failed, empty where it is proved (al21b R3). The
-    pass is run where the record holds none of this platform, backend and plugin version, and
-    kept in the record where there is one. Tw4 n239: an owed pass is made under the probe's
+    pass is run where one is owed (`probe.check_owed`), and kept in the record where there is one. Tw4 n239: an owed pass is made under the probe's
     lock, after a second read under it, so jobs started together make it once, whatever the
     record held before (n243)."""
-    import sys
-    from apilane import probe, wall
-
-    def owed(rec):
-        c = rec.get("check")
-        return not (isinstance(c, dict) and c.get("platform") == sys.platform
-                    and c.get("backend") == wall.backend()
-                    and c.get("version") == probe.plugin_version())
+    from apilane import probe
     rec = probe.read(roots) or {}
-    if owed(rec):
+    if probe.check_owed(rec):
         with probe.locked(roots):
             rec = probe.read(roots) or {}
-            if owed(rec):
+            if probe.check_owed(rec):
                 rec = dict(rec, check=probe.check_pass(roots, wrap=wrap))
                 # n243: a missing record, or one of another schema, keeps the pass alone
                 kept = rec if rec.get("schema") == probe.SCHEMA else {"check": rec["check"]}
@@ -497,6 +574,22 @@ def _state(raw, error):
     return "failed" if error is not None else (getattr(raw, "state", None) or "failed")
 
 
+class _NoMoney(object):
+    """The pool of a job whose providers have no price: it grants, holds and counts nothing."""
+
+    available = settled = 0.0
+
+    def reserve(self, _want):
+        return 0.0
+
+    def settle(self, _grant, _actual):
+        return None
+
+
+def _no_key():
+    raise RuntimeError("a job on an endpoint asked for the lane's key")
+
+
 class _Slot(object):
     def __init__(self, number, shard, run, model):
         self.number = number
@@ -526,6 +619,10 @@ class _Slot(object):
         self.check_t0 = None    # when its check began (al24 R5)
         self.billed = None      # tw4 n233: its turn's billed figure, read before any end
         self.begun = False      # n290: its thread passed its stop check and runs its turn
+        self.choice = None      # its provider (`choose.Choice`), where the job names one
+        self.child = None       # on an endpoint, the process of its turn, while it holds a place
+        self.waiting = False    # its turn waits for a place of its provider's, or a stop ended that
+        self.place = None       # the place its first turn holds
         self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
                      "round": 0, "rounds": None, "check": None, "check_sec": None, "turns": 0,
                      "cost_usd": 0.0, "last": None, "branch": None, "head": None,
@@ -533,7 +630,16 @@ class _Slot(object):
 
 
 class _Run(object):
-    def __init__(self, job, lane, roots, session, emit, now, started, pid_started, cwd=None):
+    free = False        # every provider of the job is an endpoint, so it has no price (R19)
+    provider = {}       # `provider_of` its plan, in each record the run writes
+    places = None       # an endpoint job's `places.Places`
+    waits = 0           # how many of its turns wait for a place, since when, and the time
+    waits_t0 = None     # already waited, which the job's bound does not count (R20)
+    waited = 0.0
+
+    def __init__(self, job, lane, roots, session, emit, now, started, pid_started, cwd=None,
+                 free=False):
+        self.free = free
         self.job = job
         self.lane = lane
         self.roots = roots
@@ -545,7 +651,7 @@ class _Run(object):
         self.pid_started = pid_started
         self.cwd = (cwd if cwd is not None
                     else _runs.cwd_for(getattr(job, "repo", None), getattr(job, "dirs", None)))
-        self.pool = pools.BudgetPool(job.budget_usd)
+        self.pool = _NoMoney() if free else pools.BudgetPool(job.budget_usd)
         self.cond = threading.Condition()
         self.stop = threading.Event()
         self.signame = None
@@ -574,13 +680,18 @@ class _Run(object):
                 "spent_usd": round(self.pool.settled, 6),
                 "queued": sum(1 for s in slots if s.state == "queued"),
                 "running": [{"run": s.run, "type": s.shard.type}
-                            for s in slots if s.state == "running"],
+                            for s in slots if s.state == "running"
+                            and not getattr(s, "waiting", False)],
                 "ok": sum(1 for s in slots if s.state == "done"
                           and s.result.state == "ok"),
                 "failed": sum(1 for s in slots if s.state == "done"
                               and s.result.state != "ok"),
                 "beat": ledger.stamp(ledger.utcnow()), "ended": ended,
-                "shards": [self._view(s) for s in slots], **self._job_view()}
+                "shards": [self._view(s) for s in slots], **self._job_view(), **self.provider,
+                **({"waiting": [{"run": s.run, "type": s.shard.type, "label": s.shard.label,
+                                 "provider": s.choice.name}
+                                for s in slots if s.waiting and s.state == "running"]}
+                   if self.free else {})}
 
     def _job_view(self):
         """The job-level phase, only while the trial merge runs: `phase` `trial`, the trial's
@@ -649,7 +760,9 @@ class _Run(object):
     @staticmethod
     def _checkpoint_of(slot):
         v = slot.view
-        return {"phase": v.get("phase"), "round": v.get("round") or 0, "head": v.get("head"),
+        # a turn that waits for its place has not run: to a resume it is a turn that was cut
+        phase = "turn" if v.get("phase") == "place" else v.get("phase")
+        return {"phase": phase, "round": v.get("round") or 0, "head": v.get("head"),
                 "cost_usd": v.get("cost_usd") or 0.0, "at": v.get("changed")}
 
     def _rewrite_run(self, run, change):
@@ -787,7 +900,23 @@ class _Run(object):
             self.closed = True
 
     # -- booking ----------------------------------------------------------
+    def _at_grant(self, slot):
+        """(cost, estimated) of a shard that told no cost: its grant, or 0 with no price."""
+        return (0.0, False) if self.free else (slot.grant, True)
+
+    def _named(self, slot, result):
+        """The result with its provider's name, where the job names one, and the tokens its
+        run.json holds, where that is an endpoint."""
+        if getattr(slot, "choice", None) is None:
+            return result
+        rec = _runs._read_own(os.path.join(self.roots.state, "runs", slot.run, "run.json")) or {}
+        return ProviderResult(*result[:len(ShardResult._fields)], provider=slot.choice.name,
+                              tokens=rec.get("tokens") if self.free else None)
+
     def _book(self, slot, result):
+        if self.free:       # R19: no line of the day's log, and no pool
+            slot.counted = True
+            return
         r = result
         try:
             ledger.book(self.roots, fanout=self.job.id, run=slot.run, type=r.type,
@@ -799,7 +928,10 @@ class _Run(object):
         slot.counted = True
 
     def _end(self, slot, result, phase="done"):
+        result = self._named(slot, result)
         with self.cond:
+            if slot.view.get("waits"):
+                slot.view["waits"] = None
             slot.result = result
             slot.state = "done"
             slot.view.update(phase=phase, check=None, check_sec=None, state=result.state,
@@ -825,7 +957,7 @@ class _Run(object):
         estimated = bool(getattr(raw, "estimated", False))
         if (not isinstance(cost, (int, float)) or isinstance(cost, bool)
                 or not math.isfinite(cost) or cost < 0):
-            cost, estimated = slot.grant, True
+            cost, estimated = self._at_grant(slot)
         state = getattr(raw, "state", None) or "failed"
         reason = getattr(raw, "reason", None)
         if error is not None:
@@ -838,6 +970,13 @@ class _Run(object):
 
     # -- a stop -----------------------------------------------------------
     def _group(self, slot):
+        """The process group of the slot's running turn, or None. On an endpoint it is that of the
+        child the lane started, never what run.json names, which the worker may write; what that
+        child left in its group is the turn's until its place is given back."""
+        if self.free:
+            from apilane import places as _places
+            child = slot.child
+            return _places.group_of(child) if child is not None else None
         try:
             with open(os.path.join(self.roots.state, "runs", slot.run, "run.json")) as f:
                 rec = json.load(f)
@@ -891,7 +1030,8 @@ class _Run(object):
                         except OSError:
                             pass
             if time.time() >= end or not any(
-                    s.signalled is None or self._alive(s.signalled) for s in running):
+                    s.signalled is None and not getattr(s, "waiting", False)
+                    or s.signalled is not None and self._alive(s.signalled) for s in running):
                 break
             time.sleep(0.05)
         for s in running:
@@ -901,8 +1041,8 @@ class _Run(object):
                 except OSError:
                     pass
         results = [ShardResult(s.shard.label, s.shard.type, "failed",
-                               s.grant if c is None else c, c is None, None, reason, s.model)
-                   for s, c in zip(running, spent)]
+                               *(self._at_grant(s) if c is None else (c, False)), None, reason,
+                               s.model) for s, c in zip(running, spent)]
         for s, result in zip(running, results):   # each booked before any line (review 3 B1)
             self._book(s, result)
         for s, result in zip(running, results):
@@ -957,12 +1097,90 @@ class _Run(object):
                   if s.grant and not s.counted)
         return self.pool.settled + out
 
+    # -- a named provider ---------------------------------------------------
+    def take(self, slot):
+        """A place of the slot's provider for one turn (`places.Places.take`), None on a stop.
+        While it waits the helper's phase is `place`, and its view's `waits` the provider."""
+        from apilane import places as _places
+
+        def waiting():
+            with self.cond:
+                slot.waiting = True
+                if not self.waits:
+                    self.waits_t0 = time.monotonic()
+                self.waits += 1
+            self.phase(slot, phase="place", waits=slot.choice.name)
+        got = None
+        try:
+            got = self.places.take(
+                _places.server(slot.choice.endpoint), slot.choice.places, stop=self.stop,
+                waiting=waiting)
+        finally:
+            with self.cond:
+                waited = slot.waiting
+                # one a stop ended stays marked: it has no process for the stop to wait on
+                slot.waiting = waited and got is None and self.stop.is_set()
+                if waited:
+                    self.waits -= 1
+                    if not self.waits:
+                        self.waited += time.monotonic() - self.waits_t0
+        if waited and got is not None:
+            self.phase(slot, phase="turn", waits=None)
+        return got
+
+    def elapsed(self):
+        """The seconds the job ran, less those in which a turn of it waited for a place."""
+        with self.cond:
+            now = time.monotonic()
+            return now - self.t0 - self.waited - (now - self.waits_t0 if self.waits else 0.0)
+
+    def turn(self, slot, place, run_shard, shard, kwargs):
+        """One turn of a shard whose job names a provider: on an endpoint its own value, no
+        grant, and `place` given back once the turn's process group has ended. run.json names the
+        provider from the first wake of the turn on."""
+        inner, named = kwargs.get("tick"), []
+
+        def name():
+            self._rewrite_run(slot.run, lambda rec: False if rec.get("provider") ==
+                              slot.choice.name else rec.update(provider=slot.choice.name))
+
+        def tick():
+            if not named:
+                named.append(name())
+            return inner() if inner is not None else 0.0
+        kwargs = dict(kwargs, tick=tick)
+        if self.free:
+            def began(child):
+                slot.child = child
+                place.began(child)
+            kwargs.update(provider=slot.choice.endpoint, grant_usd=0.0)
+            kwargs.update(began=began)
+        try:
+            return run_shard(shard, **kwargs)
+        finally:
+            if place is not None:
+                place.free()
+                slot.child = None
+            name()
+
+    def mend(self, run_shard):
+        """`run_shard` for a helper's later turns, each with a place of its own; a stop in the
+        wait for one starts no process and the turn reads `failed`, `stopped`."""
+        def go(shard, **kwargs):
+            slot = self.slots[kwargs["number"] - 1]
+            place = self.take(slot) if self.free else None
+            if self.free and place is None:
+                return ShardResult(shard.label, shard.type, "failed", 0.0, False, None, "stopped",
+                                   slot.model)
+            return self.turn(slot, place, run_shard, shard, kwargs)
+        return go
+
     # -- the loop ---------------------------------------------------------
     def wait(self, ready):
         """Wait until ready() or a stop; beat at least every BEAT_SEC."""
         while True:
             if (self.bound_sec is not None and not self.stop.is_set()
-                    and time.monotonic() - self.t0 > self.bound_sec):
+                    and self.elapsed() > self.bound_sec):
                 self.bound_hit, self.signame = True, "bound"     # al21b R9, the refuter's B3
                 self.stop.set()
             with self.cond:
@@ -983,8 +1201,9 @@ class _Run(object):
     def go(self, slots, run_shard, kwargs):
         self.slots = slots
         job = self.job
-        floors = _floors(job)
-        asks = pools.wants(job.max_shard_usd, job.budget_usd, floors)
+        floors = [] if self.free else _floors(job)
+        asks = [None] * len(slots) if self.free else pools.wants(job.max_shard_usd,
+                                                                 job.budget_usd, floors)
         self.lane_thread = threading.current_thread()     # n249: write_live's raise is this one's
         with self.cond:
             self.write_live()
@@ -994,8 +1213,9 @@ class _Run(object):
                 break
             free = self.pool.available
             # the shards after this one keep their floors (review 1 F2)
-            grant = self.pool.reserve(pools.capped(asked, free, sum(floors[n + 1:]), floors[n]))
-            if not grant:
+            grant = 0.0 if self.free else self.pool.reserve(
+                pools.capped(asked, free, sum(floors[n + 1:]), floors[n]))
+            if not grant and not self.free:
                 result = ShardResult(slot.shard.label, slot.shard.type, "skipped", 0.0,
                                      False, None, pools.skip_reason(asked, free),
                                      slot.model)
@@ -1046,9 +1266,9 @@ class _Run(object):
                 late = []
                 for slot in slots:
                     if slot.state != "queued" and slot.result is None:
-                        slot.result = ShardResult(slot.shard.label, slot.shard.type,
-                                                  "failed", slot.grant, True, None,
-                                                  "signal:%s" % self.signame, slot.model)
+                        slot.result = self._named(slot, ShardResult(
+                            slot.shard.label, slot.shard.type, "failed", *self._at_grant(slot),
+                            None, "signal:%s" % self.signame, slot.model))
                         if not slot.booked:
                             slot.booked = True
                             late.append(slot)
@@ -1067,6 +1287,8 @@ class _Run(object):
         try:
             self._work_steps(slot, run_shard, kwargs)
         finally:
+            if slot.place is not None:      # a stop between the place and its turn
+                slot.place.free()
             self.shard_end(slot)
 
     def turn_end(self, slot, raw, turn=1):
@@ -1083,6 +1305,11 @@ class _Run(object):
 
     def _work_steps(self, slot, run_shard, kwargs):
         raw = error = None
+        if self.free and slot.result is None:
+            try:            # a stop while it waits gives none, and the turn is skipped below
+                slot.place = self.take(slot)
+            except Exception as e:  # noqa: BLE001 -- no safe place: a failed shard, no worker
+                error = e
         with self.cond:     # n290: a stop that came before this thread starts no turn
             if slot.result is not None:     # n305: the stop's bound ended it; ended once only
                 return
@@ -1121,8 +1348,11 @@ class _Run(object):
                     slot.prompt0, slot.cmds, self.ctx.rounds, tool=False))
         self.event("turn.start", run=slot.run, round=1)
         try:
-            raw = run_shard(slot.shard, grant_usd=slot.grant, fanout=self.job.id,
-                            number=slot.number, **kwargs)
+            if error is not None:
+                raise error
+            kwargs = dict(kwargs, grant_usd=slot.grant, fanout=self.job.id, number=slot.number)
+            raw = run_shard(slot.shard, **kwargs) if slot.choice is None else self.turn(
+                slot, slot.place, run_shard, slot.shard, kwargs)
         except Exception as e:  # a shard that raises is a failed shard
             error = e
         finally:
@@ -1233,11 +1463,23 @@ def _write_end(slot, settle_one):
     return rec
 
 
+def _sent(run_shard, key):
+    """`run_shard` whose shard's prompt, the text a turn hands the model, first and mend turns
+    alike, goes through `messages.to_model` just before it is sent."""
+    from apilane import messages as _messages
+
+    def send(shard, **kw):
+        return run_shard(shard._replace(prompt=_messages.to_model(shard.prompt, key)), **kw)
+    return send
+
+
 def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=None,
         ensure_probe=None, started=None, emit=None, now=None, check_dirs=None,
         models=None, settle_write=None, mark=True, check_probe=None, bound_sec=None,
         check_start=None):
-    """Plan, probe, key, reserve, then the shards; settle at the end. `mark` False leaves the
+    """Plan, probe, key, reserve, then the shards; settle at the end. A job on an endpoint asks for
+    no key and touches no money record: where the others reserve it refuses a used id and says
+    `started`, and each turn takes a place of its provider (`places`). `mark` False leaves the
     month's notices unmarked, for a caller that marks them once it has shown them (review 1 F4)."""
     told = emit or _quiet
     session = session_name(session)
@@ -1249,8 +1491,11 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         if event in ("plan", "reserved", "done"):
             _progress.add(events, event, **fields)
         told(event, **fields)
+    chosen = []
     p = plan(job, lane=lane, roots=roots, models=models, check_dirs=check_dirs, now=now,
-             start=False)
+             start=False, keep=chosen)
+    job = job._replace(providers=tuple(c.name for c in chosen), kinds=tuple(c.kind for c in chosen))
+    free = p.get("kind") == "endpoint"
     if events is not None:
         # al25 R3: the job as it was read, before its floors and the reservation, kept for a
         # resume; where it cannot be written the job runs, and `resume` reads `run.path`
@@ -1258,7 +1503,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             _runs.write(roots, job.id, "job.json", _job.to_obj(job))
         except _runs.RunError:
             pass
-    job = floored(job)[0]       # the plan's job, raised to its floors (al17 B1)
+    if not free:                # the plan's job, raised to its floors (al17 B1)
+        job = floored(job)[0]
     emit("plan", plan=p)
     if wrap is None:
         from apilane import wall
@@ -1272,6 +1518,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         # al28, n293: on the pass this call returned, each command is started once under the
         # platform's own wall, before the key and the reservation
         check_starts(job, roots, p["check"], start=check_start)
+    if free:                    # it has no price, so no budget of it is read from here on
+        job = job._replace(budget_usd=None, max_shard_usd=None)
     ws = writes_of(p)
     if ensure_probe is None:
         from apilane import probe
@@ -1292,26 +1540,39 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
 
         def key():
             return _key.load(roots)
-    value = key()
+    # an endpoint's worker has no lane key: what no commit and no output may hold is each value
+    # the job's providers send (R21)
+    value = key() if not free else tuple(sorted(
+        {s for c in chosen for s in c.endpoint.secrets}, key=len, reverse=True))
     if started is None:
         from apilane import proc
         started = proc.started
     if run_shard is None:
         from apilane import run as _run
         run_shard = _run.run_shard
+    run_shard = _sent(run_shard, value)     # design/66 2.6: each turn's text, scanned at one place
     pid_started = started(os.getpid())
     from apilane.config import SOFT
     planned = [w["code"] for w in p.get("warn") or []]
     asked = asked_usd(job, p.get("raised"))
+    places = None
+    if free:
+        from apilane import places as _places
+        was = _runs.begun(roots, job.id)
+        if was is not None:
+            raise was
+        places = _places.Places(roots.state)
+        places.check({_places.server(c.endpoint) for c in chosen})
     # tw17 B3: a stop signal from the reservation on is caught, kept until the run's own
     # handler is set, and the caller's handlers are back at every way out
     early = []
     previous = _catch_signals(lambda signum, _frame: early.append(signum))
     try:
-        held = ledger.reserve(roots, fanout=job.id, budget_usd=job.budget_usd, asked_usd=asked,
-                              max_day_usd=lane.max_day_usd, session=session, pid=os.getpid(),
-                              pid_started=pid_started, now=now, soft=SOFT, warn=planned,
-                              max_month_usd=getattr(lane, "max_month_usd", None))
+        held = {"warn": []} if free else ledger.reserve(
+            roots, fanout=job.id, budget_usd=job.budget_usd, asked_usd=asked,
+            max_day_usd=lane.max_day_usd, session=session, pid=os.getpid(),
+            pid_started=pid_started, now=now, soft=SOFT, warn=planned,
+            max_month_usd=getattr(lane, "max_month_usd", None))
     except BaseException:
         _restore_signals(previous)
         raise
@@ -1323,10 +1584,10 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     try:
         warned = held["warn"]
         # review 1 F3: a day warning the plan did not print, said at the reserve, before any shard
-        late = [w for w in day_warn(job.budget_usd, asked, held["day_sum_usd"], lane.max_day_usd,
+        late = [] if free else [w for w in day_warn(job.budget_usd, asked, held["day_sum_usd"], lane.max_day_usd,
                                     held["hard_usd"]) if w["code"] in warned and w["code"] not in planned]
         from apilane import month as _month
-        if mark:
+        if mark and not free:
             _month.mark(roots, levels(p), now=now)
         # n210: the check groups the killed lane of the job this one resumes left, ended here
         from apilane import proc as _proc
@@ -1335,14 +1596,19 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             left = _runs.left_checks(roots, was, _proc.alive) if _job.ID_RE.match(str(was)) else []
         except Exception:   # noqa: BLE001 -- a fault here never stops the job
             left = []
-        emit("reserved", fanout=job.id, budget_usd=job.budget_usd,
-             day_sum_usd=ledger.day(roots, now=now)["sum_usd"], **({"warn": warned} if warned else {}),
-             **({"late": late} if late else {}), **({"checks_left": left} if left else {}))
+        if free:
+            emit("started", fanout=job.id, **({"checks_left": left} if left else {}))
+        else:
+            emit("reserved", fanout=job.id, budget_usd=job.budget_usd,
+                 day_sum_usd=ledger.day(roots, now=now)["sum_usd"],
+                 **({"warn": warned} if warned else {}), **({"late": late} if late else {}),
+                 **({"checks_left": left} if left else {}))
 
         cwd = _runs.cwd_for((ws or [{}])[0].get("repo") or getattr(job, "repo", None),
                             p.get("dirs") or getattr(job, "dirs", None))
-        state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd)
-        state.events = events
+        state = _Run(job, lane, roots, session, emit, now, started, pid_started, cwd=cwd,
+                     free=free)
+        state.events, state.places, state.provider = events, places, provider_of(p)
         for sig in previous:
             signal.signal(sig, state.on_signal)
         if early:   # a stop at the reservation: no shard starts, the job settles what it spent
@@ -1354,7 +1620,10 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                  for n, s in enumerate(job.shards, start=1)]
         kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
                       dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
-                      wrap=wrap, key=lambda: value)
+                      wrap=wrap, key=_no_key if free else lambda: value)
+        for slot, choice in zip(slots, chosen if state.provider else ()):
+            slot.choice = choice
+            slot.view.update(provider=choice.name, **({"waits": None} if free else {}))
         wrecs = excl = over = tried = None
         if ws is not None:
             from apilane import run as _run, write as _write
@@ -1365,7 +1634,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
             from apilane import job as _jobmod, verify as _verify
             ctx = _verify.Context(job=job, lane=lane, roots=roots, key=value, wrap=wrap,
-                                  lock=lock, stop=state.stop, run_shard=run_shard, kwargs=kwargs,
+                                  lock=lock, stop=state.stop, kwargs=kwargs, free=free,
+                                  run_shard=state.mend(run_shard) if state.provider else run_shard,
                                   settle=settle_write, bounded=lambda: state.bound_hit, emit=emit,
                                   progress=state.phase, events=state.event)
             state.ctx = ctx
@@ -1483,10 +1753,13 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                     finally:
                         state.trial_phase(None)
                     _progress.trial(events, tried)
+            for slot in slots if free else ():      # a stopped turn's tokens, its record whole
+                slot.result = state._named(slot, slot.result)
             spent = round(state.pool.settled, 6)
             booked[0] = None     # the settle below is the one; a raise in it is not settled twice
-            ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,
-                          max_month_usd=getattr(lane, "max_month_usd", None))
+            if not free:
+                ledger.settle(roots, fanout=job.id, spent_usd=spent, now=now,
+                              max_month_usd=getattr(lane, "max_month_usd", None))
             state.close_live()
         finally:
             _restore_signals(previous)
@@ -1502,8 +1775,9 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
                     except BaseException:   # noqa: BLE001 -- the settle below still runs
                         pass
                 try:
-                    ledger.settle(roots, fanout=job.id, spent_usd=round(booked[0](), 6),
-                                  now=now, max_month_usd=getattr(lane, "max_month_usd", None))
+                    if not free:
+                        ledger.settle(roots, fanout=job.id, spent_usd=round(booked[0](), 6),
+                                      now=now, max_month_usd=getattr(lane, "max_month_usd", None))
                 except BaseException:   # noqa: BLE001 -- the first fault is the one that goes up
                     pass
             finally:
@@ -1593,7 +1867,7 @@ def _trial_of(job, w, done, ctx, lock, roots, key, state, proved):
             key=key, ctx=ctx, check=c.get("commands") if proved else None,
             stopped=state.stop.is_set,
             bounded=lambda: state.bound_hit or (state.bound_sec is not None and
-                                                time.monotonic() - state.t0 > state.bound_sec),
+                                                state.elapsed() > state.bound_sec),
             run_dir=os.path.realpath(os.path.join(roots.state, "runs", job.id + _trial.SUFFIX)),
             kept=kept)
     except Exception as e:  # noqa: BLE001 -- the record says it; the exit code reads no trial

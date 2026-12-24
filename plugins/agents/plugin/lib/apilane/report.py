@@ -120,6 +120,7 @@ def _types(names, phases=None):
 
 
 PHASES = ("queued", "worktree", "turn", "screen", "check", "commit", "done")
+PLACE = "place"     # an endpoint's helper alone: its turn waits for a place of the server's
 
 
 def view(rec, run_id):
@@ -127,13 +128,24 @@ def view(rec, run_id):
     is main's (al24 R10)."""
     for v in rec.get("shards") or [] if isinstance(rec, dict) else []:
         if isinstance(v, dict) and v.get("run") == run_id and v.get("branch") \
-                and v.get("phase") in PHASES:
+                and v.get("phase") in PHASES + (PLACE,):
             return v
     return None
 
 
 def _money(v):
     return "$%.2f" % v
+
+
+def free(rec):
+    """True for a record of a job on an endpoint, which has no price."""
+    return rec.get("kind") == "endpoint"
+
+
+def waiting_text(waits):
+    """`2 waiting for a place on box`, the shards that wait for a turn of their provider's."""
+    return "%d waiting for a place on %s" % (len(waits), ", ".join(
+        sorted({str(w.get("provider")) for w in waits})))
 
 
 def line(session, roots, *, consume=False, alive=None, now=None, starting=None):
@@ -176,8 +188,14 @@ def line(session, roots, *, consume=False, alive=None, now=None, starting=None):
         queued = sum(_count(rec.get("queued")) for rec in live if not any(rec is g for g in gone))
         if queued:
             text += ", %d queued" % queued
-        text += ", %s of %s spent" % (_money(sum(_usd(r.get("spent_usd")) for r in live)),
-                                      _money(sum(_usd(r.get("budget_usd")) for r in live)))
+        waits = [w for rec in live if not any(rec is g for g in gone)
+                 for w in rec.get("waiting") or [] if isinstance(w, dict)]
+        if waits:
+            text += ", " + waiting_text(waits)
+        priced = [r for r in live if not free(r)]
+        if priced:      # a job on an endpoint has no price
+            text += ", %s of %s spent" % (_money(sum(_usd(r.get("spent_usd")) for r in priced)),
+                                          _money(sum(_usd(r.get("budget_usd")) for r in priced)))
         if len(live) > 1:
             text += " in %d fan-outs" % len(live)
         for rec in gone:
@@ -187,7 +205,11 @@ def line(session, roots, *, consume=False, alive=None, now=None, starting=None):
     head = "api lane: " if live else "api lane: 0 agents running; "
     for path, rec, kind in sorted(closed, key=lambda c: str(c[1].get("fanout"))):
         name = rec.get("fanout") or os.path.basename(path)[:-len(".json")]
-        if kind == "ended":
+        if free(rec):
+            out.append("%sfan-out %s %s" % (head, name, "ended: %d ok, %d failed" % (
+                _count(rec.get("ok")), _count(rec.get("failed"))) if kind == "ended" else
+                "stopped without a close; its provider has no price, so nothing counts today"))
+        elif kind == "ended":
             out.append("%sfan-out %s ended: %d ok, %d failed, %s of %s spent" % (
                 head, name, _count(rec.get("ok")), _count(rec.get("failed")),
                 _money(_usd(rec.get("spent_usd"))), _money(_usd(rec.get("budget_usd")))))
@@ -288,6 +310,8 @@ def rows(roots, *, alive=None, now=None):
                          state="orphan" if gone else "running",
                          what="api %s: %s" % (kind, run.get("label") or ""))
                 v = view(rec, run_id)
+                if isinstance(run.get("provider"), str):
+                    r["provider"] = run["provider"]
                 if v is not None:   # al24 R5: a writing helper's row gains its phase
                     r.update(what="%s (%s)" % (r["what"], v["phase"]),
                              turns=v.get("turns") if isinstance(v.get("turns"), int) else None,

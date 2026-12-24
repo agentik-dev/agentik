@@ -343,6 +343,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     if len(same) > 1:   # review 1 note 4: `--only` names one helper
         raise ResumeError("resume.only", id=old.id, label=only, count=len(same))
     keep, shards, notes, spent = [], [], [], 0.0
+    shown, was = _shown(old, run), []
     for i, (s, run_id) in enumerate(zip(old.shards, run_ids)):
         rec, end, w = _rec(roots, run_id), end_of[i], wrec[i]
         cost = end.get("cost_usd")
@@ -373,11 +374,13 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         if tip:
             shard["from"] = tip
         shards.append(shard)
+        was.append(shown[i])
         notes.append({"label": s.label, "from": tip or base, "note": note, "cut": cut})
     gone = None
     if only is not None and not shards:     # adv-cli B7: a label an earlier job kept
-        gone, shard, note = earlier(roots, res, only, repo, base, prompt)
+        gone, shard, note, one = earlier(roots, res, only, repo, base, prompt)
         shards.append(shard)
+        was.append(one)
         notes.append(note)
     if notes:
         left(roots, old.id, alive, notes, dict(zip(run_ids, (s.label for s in old.shards))))
@@ -385,11 +388,19 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         groups = _runs.left_checks(roots, old.id, alive, end=False)
         raise ResumeError("resume.done", id=old.id, kept=", ".join(k["label"] for k in keep),
                           **({"checks_left": groups} if groups else {}))
+    from apilane import choose as _choose
     start = run.get("start") or {}
     total = start.get("budget_usd") if isinstance(start.get("budget_usd"), (int, float)) \
         else old.budget_usd
-    budget = float(budget_usd) if budget_usd is not None else round(max(total - spent, 0.0), 6)
-    if budget_usd is None:      # build 2: the budget left is refused as itself, never job.shape
+    # on an endpoint nothing is spent: the old job's own budget, or none, stands, with no floor
+    # R27: each helper on the provider its job recorded, of that kind, or the resume is refused
+    was, kinds = [n for n, _k in was], [k for _n, k in was]
+    free = _choose.on_endpoint(old._replace(providers=tuple(was), kinds=tuple(kinds), shards=tuple(
+        _job.Shard(s["label"], s["type"], s["prompt"], bool(s.get("fable"))) for s in shards)),
+        roots) or old.budget_usd is None
+    budget = float(budget_usd) if budget_usd is not None else old.budget_usd if free else round(
+        max(total - spent, 0.0), 6)
+    if budget_usd is None and not free:     # build 2: refused as itself, never job.shape
         from apilane import types as _types
         need = round(sum(_types.floor(s["type"], bool(s.get("fable"))) for s in shards), 6)
         if budget <= 0 or budget < need - 1e-9:
@@ -407,8 +418,24 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     new = dict(_job.to_obj(old), id=new_id, budget_usd=budget, shards=shards,
                tag=None, resume={"from": old.id, "first": first, "base": base,
                                  "kept": kept_all, "labels": labels, "order": order})
+    for key in _job.LANE_KEYS:
+        new.pop(key, None)
+    if any(n != _choose.ANTHROPIC for n in was):
+        new.update(providers=was, kinds=kinds)
     return new, {"from": old.id, "first": first, "base": base, "kept": keep, "notes": notes,
                  "budget_usd": budget, "spent_usd": round(spent, 6)}
+
+
+def _shown(job, run):
+    """(name, kind) of the provider each shard of a job on record ran on: `anthropic` where it
+    names none. Where the job was written before it held `kinds`, its start record says which the
+    job ran on, and None is the kind where that names no provider either."""
+    names = list(getattr(job, "providers", None) or [job.provider or "anthropic"] * len(job.shards))
+    start = run.get("start") or {}
+    said = None if not start.get("provider") else \
+        "endpoint" if start.get("kind") == "endpoint" else "anthropic"
+    kinds = getattr(job, "kinds", None) or [said] * len(names)
+    return [(n, "anthropic" if n == "anthropic" else k) for n, k in zip(names, kinds)]
 
 
 def brief(old, s):
@@ -461,7 +488,7 @@ def first_since(roots, first, label, base):
 
 
 def earlier(roots, res, label, repo, base, prompt):
-    """(its index in `res["kept"]`, the shard, the plan's note) for `--only LABEL` where an
+    """(its index in `res["kept"]`, the shard, the plan's note, its provider) for `--only LABEL` where an
     earlier job of the chain kept LABEL (adv-cli B7): the shard as that job read it, `from` the
     kept branch's head, the prompt `prompt` (else its own) and a section; else job.shape."""
     from apilane import write as _write
@@ -496,7 +523,8 @@ def earlier(roots, res, label, repo, base, prompt):
             shard["from"] = tip
         note = "from kept branch %s at %s" % (branch, tip[:12]) if tip else \
             "kept branch %s is gone; it starts from the base" % branch
-        return k, shard, {"label": label, "from": tip or base, "note": note, "cut": []}
+        return k, shard, {"label": label, "from": tip or base, "note": note, "cut": []}, \
+            _shown(src, run)[n - 1]
     raise _job.JobError("job.shape", field="only", why="label")
 
 

@@ -27,6 +27,7 @@ STATUS_OK = "ok"
 STATUS_DEGENERATE = "degenerate"
 STATUS_ERROR = "error"
 STATUS_BUDGET = "budget_exhausted"
+STATUS_TURNS = "turns_exhausted"
 STATUS_UNPARSEABLE = "unparseable"
 
 # The prefix an age secret key starts with, written in two parts so no file holds it whole.
@@ -141,6 +142,9 @@ def classify(envelope, raw_rc, roots, structured):
     if terminal == "budget_exhausted":
         return STATUS_BUDGET, ["shard hit its own ceiling; result discarded"]
 
+    if envelope.get("subtype") == "error_max_turns":
+        return STATUS_TURNS, ["shard hit its ceiling of turns; result discarded"]
+
     # `subtype` reports "success" even on an API error, so it is never a success signal.
     if envelope.get("is_error"):
         detail = str(envelope.get("result") or "").strip()[:200]
@@ -158,11 +162,17 @@ def classify(envelope, raw_rc, roots, structured):
     return (STATUS_OK if ok else STATUS_DEGENERATE), reasons
 
 
+def values(key):
+    """The strings a scan for `key` looks for: the lane's key, or each string a job's providers
+    send (`Provider.secrets`); none where there is neither."""
+    return tuple(k for k in ((key,) if isinstance(key, str) else key or ()) if k)
+
+
 def holds_secret(text, key):
-    """True when `text` holds the key's value or an age secret key's prefix."""
+    """True when `text` holds the key's value, or one of several, or an age secret key's prefix."""
     if not text:
         return False
-    if key and key in text:
+    if any(k in text for k in values(key)):
         return True
     return AGE_PREFIX in text.upper()
 
@@ -192,6 +202,8 @@ def verdict(envelope, raw_rc, roots, structured, *, raw, key):
         return "ok", None
     if status == STATUS_BUDGET:
         return "ceiling", None
+    if status == STATUS_TURNS:
+        return "ceiling", "ceiling:turns"
     if status in (STATUS_UNPARSEABLE, STATUS_ERROR):
         if raw_rc:
             return "failed", "exit:%s" % raw_rc

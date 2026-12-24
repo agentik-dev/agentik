@@ -29,10 +29,11 @@ absolute path), then `wall.wrap(..., net="none")` of a lane-written argv with no
 launcher's interpreter with a fixed `-c` body that takes the variables as words, sets them, and
 `exec`s the resolved argv; where the `exec` fails the body prints one line and exits 127 (not
 found) or 126 (found, not runnable). Its `cwd` is the worktree, its `read` the job's `dirs` and the
-command's folder, its `write` the worktree and `<run>/check`, its standard input `/dev/null`, and
-the `Popen` gets `PATH` alone, never the lane's environment, so the sandbox's wrapper holds no
-secret. Inside, the variables are `PATH`, `HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `GOCACHE`,
-`PYTHONPYCACHEPREFIX` (each a folder under `<run>/check`), `LANG=C.UTF-8`, then the caller's.
+command's folder, its `write` the worktree, `<run>/check` and the caller's `write` list (empty
+by default), its standard input `/dev/null`, and the `Popen` gets `PATH` alone, never the lane's
+environment, so the sandbox's wrapper holds no secret. Inside, the variables are `PATH`, `HOME`,
+`TMPDIR`, `XDG_CACHE_HOME`, `GOCACHE`, `PYTHONPYCACHEPREFIX` (each a folder under `<run>/check`;
+no `GOTMPDIR`, so Go's own temp folder is `TMPDIR`'s), `LANG=C.UTF-8`, then the caller's.
 
 The folders (the refuter's B1): `<run>/check` holds only what the check owns; the lane makes it
 and its folders once, mode 0700, at round 1 before the first command, and after that never makes,
@@ -378,8 +379,8 @@ class _Sink:
     The stream is decoded as UTF-8 with replacement by an incremental decoder, so a character
     split between two reads is decoded whole, and each read's text is scanned by
     `classify.holds_secret` behind a carry of the last `keep` characters of the text before it.
-    `keep` is one less than the longest text a pattern can match: the caller's key (`key in
-    text`, its own length) and the age key's prefix (`AGE_PREFIX in text.upper()`, at most its
+    `keep` is one less than the longest text a pattern can match: the caller's key, or the
+    longest of several (`key in text`, its own length) and the age key's prefix (`AGE_PREFIX in text.upper()`, at most its
     own length of characters, since `upper` never turns one character into none). A match that
     ends in a read then starts in the carry or the read, so no match falls between two reads,
     and the stream is never held whole. On a hit the sink keeps nothing more and drops what it
@@ -392,7 +393,7 @@ class _Sink:
         self.tail = bytearray()
         self.size = 0
         self.key = key or None
-        self.keep = max(len(key or ""), len(classify.AGE_PREFIX)) - 1
+        self.keep = max(map(len, classify.values(key) + (classify.AGE_PREFIX,))) - 1
         self.carry = ""
         self.leaked = False
         self._holds = classify.holds_secret
@@ -869,8 +870,11 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
 
 def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round_no, key=None,
         wrap=None, stop=None, home=None, path=None, grace_sec=None, sample_sec=SAMPLE_SEC,
-        python=None, started=None):
+        python=None, started=None, write=()):
     """Run `commands` in order in `worktree`, each inside the sandbox; the list of records.
+    `write` is the sandbox's extra write list, empty unless a caller names folders (design/67's
+    run folders of a host cache): each is refused where a job's folder is, and joins the wall's
+    `write` after the worktree and `<run>/check`, so the `.git`, state and secret rules still win.
     `started`, where given, is called at each command's start with its number (from 1) and its
     argv (al24 review 1 B6); a fault of it never stops the check."""
     from apilane import probe, run as _run, wall
@@ -927,6 +931,10 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
         if not isinstance(d, str):
             raise CheckError("check.folder", path=repr(d)[:200], why="a read folder that is no string")
     reads = wall.check_dirs(list(dirs or ()), home=home)
+    if not isinstance(write, (list, tuple)) or not all(isinstance(d, str) for d in write):
+        raise CheckError("check.folder", path=repr(write)[:200],
+                         why="the extra write folders are no list of paths")
+    writes_more = wall.check_dirs(list(write), home=home)
     check_dir = os.path.join(run_dir, CHECK)
     log_dir = os.path.join(run_dir, LOG)
     tag_dir = os.path.join(run_dir, TAG)
@@ -952,13 +960,16 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     # mc2: a fresh tag a command, where the call is to macOS's own wall
     tagged = sys.platform == "darwin" and wrap is wall.wrap
     tags = [os.path.join(tag_dir, secrets.token_hex(16)) if tagged else None for _ in plan]
+    marks = list(tags)      # the profile's: its rules stay where the sweep's tag cannot be made
+
+    writes = [worktree, check_dir] + [d for d in writes_more if d not in (worktree, check_dir)]
 
     def build(argv, folder, n):
         inner = inner_argv(argv, words, py)
         rd = list(reads) + ([folder] if folder not in reads else [])
-        contain = {"contain": tags[n - 1]} if tags[n - 1] else {}
+        contain = {"contain": marks[n - 1]} if marks[n - 1] else {}
         try:
-            cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
+            cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=writes,
                                                      net="none", home=home, **contain))
         except (OSError, ValueError, wall.WallError) as e:
             # the wall reads the worktree's `.git`, which a command may have made a link

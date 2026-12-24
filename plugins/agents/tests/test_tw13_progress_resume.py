@@ -702,6 +702,7 @@ class ProbesTest(Fg):
         self.assertEqual(self.probes()["writer"], "failed")
         self.record(check={"platform": sys.platform, "backend": WALL.backend(),
                            "version": P.plugin_version(), "ok": False,
+                           "macos": P.macos_version(),
                            "checks": [{"name": n, "ok": n != "net"} for n in P.CHECK_CHECKS]})
         got = self.probes()
         self.assertEqual((got["check"], got["writer"]), ("failed", "owed"))
