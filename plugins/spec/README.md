@@ -98,7 +98,7 @@ The repository follows the suite's layout: the plugin under `plugin/`, its code 
 
 ## Status
 
-Status: version `0.18.13`. The format, its page, its lint, the intake, `status --check`, the spec store with its five verbs, the proof (`trace`, `milestone`, `log`), `adopt`, and the statements on the command line with the vocabulary's retired terms; the tests that prove each statement come next.
+Status: version `0.18.14`. The format, its page, its lint, the intake, `status --check`, the spec store with its five verbs, the proof (`trace`, `milestone`, `log`), `adopt`, and the statements on the command line with the vocabulary's retired terms; the tests that prove each statement come next.
 
 ## Layout
 
