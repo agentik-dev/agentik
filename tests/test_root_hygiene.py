@@ -465,6 +465,91 @@ class RangeTest(RootHygieneBase):
         self.assertTrue((self.mono / "plugins/one/HEAD").is_file())
         self.assert_no_fetch_runs(marker)
 
+    def assert_a_doubled_name_is_refused(self, folder):
+        """A merge whose tree of `folder`, made by `git mktree`, names note.txt twice, the blob
+        with a term first: a map by path holds the second alone, so the scan refuses the merge."""
+        self.conflict({"main.md": "one of both\n"})
+
+        def made(*args, data):
+            return subprocess.run(["git", *args], cwd=str(self.mono), env=ENV, input=data,
+                                  text=True, stdout=subprocess.PIPE, check=True).stdout.strip()
+        blobs = [made("hash-object", "-w", "--stdin", data=text)
+                 for text in ("ask %s\n" % TERM, "fine\n")]
+        pair = "".join("100644 blob %s\tnote.txt\n" % blob for blob in blobs)
+        tree = made("mktree", data=git(self.mono, "ls-tree", "HEAD:" + folder) + "\n" + pair)
+        above = folder
+        while above:
+            above, _, name = above.rpartition("/")
+            rows = [row for row in git(self.mono, "ls-tree", "HEAD:" + above).splitlines()
+                    if row.partition("\t")[2] != name]
+            tree = made("mktree", data="\n".join(rows + ["040000 tree %s\t%s\n" % (tree, name)]))
+        parents = git(self.mono, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+        sha = made("commit-tree", tree, *(a for p in parents for a in ("-p", p)), data="crafted\n")
+        git(self.mono, "update-ref", "HEAD", sha)
+        path = (folder + "/note.txt").lstrip("/")
+        held = [row.split()[2] for row in git(self.mono, "ls-tree", "-r", "HEAD").splitlines()
+                if row.partition("\t")[2] == path]
+        self.assertEqual(held, blobs)
+        scratch = self.tmp / "scans"
+        scratch.mkdir()
+        self.env["TMPDIR"] = str(scratch)
+        self.assert_refused(sha, scratch, path)
+
+    def test_a_merge_that_names_a_root_file_twice_is_refused(self):
+        self.assert_a_doubled_name_is_refused("")
+
+    def test_a_merge_that_names_a_components_file_twice_is_refused(self):
+        self.assert_a_doubled_name_is_refused("plugins/one")
+
+    def merge_of_bytes(self, files):
+        """A merge resolved by hand that also writes `files`, {path: bytes}."""
+        self.conflict({"main.md": "one of both\n"})
+        for name, data in files.items():
+            (self.mono / name).write_bytes(data)
+            git(self.mono, "add", "--", name)
+        me = dict(ENV, GIT_AUTHOR_EMAIL=NOREPLY, GIT_COMMITTER_EMAIL=NOREPLY)
+        subprocess.run(["git", "commit", "-q", "--amend", "--no-edit"], cwd=str(self.mono), env=me,
+                       check=True)
+        return self.head()
+
+    def assert_unread_bytes_are_red(self, data):
+        """The scratch commit holds the file whole and the scanner finds no term in it: no row
+        names the file, and the merge is not clean."""
+        sha = self.merge_of_bytes({"note.bin": data})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertNotIn("note.bin", out.stdout)
+        self.assertEqual(self.last(out), "commits: 4 scanned, 1 with a hit: %s" % sha[:12])
+
+    def test_a_merges_utf16_file_git_shows_as_text_is_red(self):
+        """A byte-order mark and no NUL in the 8000 bytes git looks at: its diff is no UTF-8."""
+        data = b"\xff\xfe" + ("\u4e2d" * 4200 + " ask %s\n" % TERM).encode("utf-16-le")
+        self.assertNotIn(b"\0", data[:8000])
+        self.assert_unread_bytes_are_red(data)
+
+    def test_a_merges_binary_the_scanner_takes_for_utf16_is_red(self):
+        self.assert_unread_bytes_are_red(b"\0\1" * 5000 + b"ask %s\n" % TERM.encode())
+
+    def test_a_merges_binary_with_a_generic_groups_match_is_red(self):
+        """The bytes decode as UTF-8, and a binary's lines are not read for every group."""
+        self.assert_unread_bytes_are_red(b"x\0y host nas.la" + b"n now\n")
+
+    def test_a_merges_term_in_another_encoding_is_red(self):
+        """No NUL and no UTF-16: a term with a letter outside ASCII, written in Latin-1."""
+        term = "zorbl\u00e4x"
+        with open(str(self.tmp / "private.tsv"), "a", encoding="utf-8") as f:
+            f.write("person\t%s\n" % term)
+        self.assert_unread_bytes_are_red(("ask %s\n" % term).encode("latin-1"))
+
+    def test_a_merges_plain_text_of_every_kind_is_clean(self):
+        """CRLF line ends, letters outside ASCII, an empty file and a name git quotes."""
+        self.merge_of_bytes({"crlf.txt": b"fine\r\nand fine\r\n", "empty.txt": b"",
+                             "caf\u00e9.txt": "a caf\u00e9, \u4e2d\n".encode("utf-8"),
+                             'a "quoted"\tname.txt': b"fine\n"})
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), ["commits: 4 scanned, 0 with a hit"])
+
     def test_a_merge_that_brings_its_parents_lines_alone_is_clean(self):
         git(self.mono, "checkout", "-q", "-b", "side")
         side = commit(self.mono, {"side.md": "ask %s\n" % TERM}, "a side hit")
