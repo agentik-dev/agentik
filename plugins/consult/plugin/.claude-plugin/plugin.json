@@ -1,6 +1,6 @@
 {
   "name": "consult",
-  "version": "0.7.14",
+  "version": "0.7.15",
   "description": "Checks the files agents load and keep (CLAUDE.md, AGENTS.md, skills, agent definitions, decision ledgers) with the suite's own checkers, one report a repo; it reads and never edits.",
   "author": {"name": "Kevin Tegtmeier"},
   "homepage": "https://github.com/agentik-dev/agentik-consult",

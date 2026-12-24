@@ -15,7 +15,7 @@ One of the agentik tools: [github.com/agentik-dev](https://github.com/agentik-de
 
 ## Status
 
-Status: version `0.7.14`. It has:
+Status: version `0.7.15`. It has:
 
 - `agentik consult check [PATH...] [--json]`: the suite's own checkers over each repository, one report (below);
 - `agentik consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes]`: a model's review of each instruction file and a proposed rewrite, and of a format-2 decision ledger with its proposals proved by the ledger tool, written outside the repository, on a person's command (below);
@@ -47,7 +47,7 @@ A clean repository prints its counting line alone, and the text form cuts a row'
 
 ## What review does
 
-`review` reads the files of four kinds, `claude-md`, `agents-md`, `skill` and `agent`, found as `check` finds them: a PATH that is a repository or a folder of checkouts gives each of its files of those kinds, and a file PATH gives that file. A repository's format-2 ledger file is one of its files, of the kind `ledger` (below); a ledger of another format is left out with one line naming the ledger tool's `migrate --plan`. A file PATH naming the top's `SPEC.md` gives it as the kind `spec`: the rubric `rubrics/spec.md` reads it statement by statement, by statement id, for statements to process, merge, shorten, retire or clarify; its rewrite is always null, each finding names the proposal to make with the spec tool's `agentik spec propose`, and review starts no spec tool. A file of another kind is refused, and so is a run of more than 10 files.
+`review` reads the files of four kinds, `claude-md`, `agents-md`, `skill` and `agent`, found as `check` finds them: a PATH that is a repository or a folder of checkouts gives each of its files of those kinds, and a file PATH gives that file. A repository's format-2 ledger file is one of its files, of the kind `ledger` (below); a ledger of another format is left out with one line naming the ledger tool's `migrate --plan`. A file PATH naming the top's `SPEC.md` gives it as the kind `spec`: the rubric `rubrics/spec-md.md` reads it statement by statement, by statement id, for statements to process, merge, shorten, retire or clarify; its rewrite is always null, each finding names the proposal to make with the spec tool's `agentik spec propose`, and review starts no spec tool. A file of another kind is refused, and so is a run of more than 10 files.
 
 It starts only from a terminal or with `--yes`, never from a hook, a schedule or another tool; the `/consult:review` command passes `--yes` and no model can start it by itself. For each file it builds one prompt: this tool's rubric for the kind (`plugin/lib/consult/rubrics/`), the file's path and kind, `check`'s rows for the file, so the model judges only what a script cannot, and the file's text whole. The prompt runs as `agentik-harness exec --json` in a new empty temp folder, with a wall of 600 s; the harness's own defaults choose the lane, the host and the model. A prompt longer than one command word can hold here (the system's `ARG_MAX` less the command and the environment, and on Linux at most 128 KiB) is not started, and its row is `unknown` and says so, since `agentik-harness exec` takes its prompt only as a command word. `--dry-run` prints each file's kind, rubric, prompt size and command, and starts nothing but a ledger's read-only audit.
 

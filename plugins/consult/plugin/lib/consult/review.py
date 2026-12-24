@@ -2,7 +2,7 @@
 for (packet c3-review R1 to R8; ADR 1.1, 1.5 and 1.6). A format-2 ledger is reviewed by
 `ledger.py` (packet c4-ledger-review), through this module's scope, harness run and reply reading.
 The top's SPEC.md, named as a file PATH, is the kind `spec`, reviewed by statement id with the
-rubric `rubrics/spec.md`; its proposals are the spec tool's to make (cn1-consult-inprocess-m2 R4).
+rubric `rubrics/spec-md.md`; its proposals are the spec tool's to make (cn1-consult-inprocess-m2 R4).
 
 Each file of the four kinds review reads gets one prompt: its rubric (a file under `rubrics/`,
 read at run time), the file's path and kind, `check`'s rows for it, and its text whole. The
@@ -32,9 +32,9 @@ from . import check, discover, gaps, table
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUBRICS = os.path.join(HERE, "rubrics")
-# the kinds review reads, each with its rubric's file (R1, R3)
+# the kinds review reads, each with its rubric's file (R1, R3), none under a structural file's name
 RUBRIC_OF = {"claude-md": "claude-md.md", "agents-md": "claude-md.md", "skill": "skill.md",
-             "agent": "agent.md", "ledger": "ledger.md", "spec": "spec.md"}
+             "agent": "agent.md", "ledger": "ledger.md", "spec": "spec-md.md"}
 # the four kinds of file c3 reads; a format-2 ledger is the kind LEDGER (c4 R1)
 # and a ledger of another format is left out naming the ledger tool's MIGRATE
 KINDS = ("claude-md", "agents-md", "skill", "agent")

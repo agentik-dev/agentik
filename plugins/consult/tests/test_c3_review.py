@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+import unicodedata
 import unittest
 
 from tests._timing import scaled
@@ -362,6 +363,15 @@ class Rubrics(unittest.TestCase):
             for f in got["findings"]:
                 self.assertEqual(sorted(f), sorted(review.FIELDS))
                 self.assertIn(f["name"], review.names(text))
+
+    def test_rubrics_no_files_name_folds_to_a_structural_files(self):
+        # a rubric is prompt text: under a structural file's name the repo would hold it edit-gated
+        structural = {"claude.md", "agents.md", "spec.md", table.LEDGER_FOLDER + ".md",
+                      "preferences.md"}
+        found = sorted(set(os.listdir(review.RUBRICS)) | set(review.RUBRIC_OF.values()))
+        self.assertIn("claude-md.md", found)
+        self.assertEqual([name for name in found
+                          if unicodedata.normalize("NFD", name).casefold() in structural], [])
 
     def test_rubrics_claude_md_holds_the_eight_names_and_the_eight_tests(self):
         _, text = review.rubric("claude-md")
