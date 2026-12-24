@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -182,14 +183,24 @@ def spaced_script(tmp, interpreter, name, argv):
     return [interpreter, script]
 
 
-WHOLE = ["-c", "import sys; sys.stdin.read()", "/x/my tools/s/codex", "two  spaces", ""]
+WHOLE = ["-c", "import sys; print('up', flush=True); sys.stdin.read()",
+         "/x/my tools/s/codex", "two  spaces", ""]
+UP_WALL = 30     # seconds for the child to say `up`
 
 
 def argv_read(reader):
-    """What `reader` gives for a child whose argv holds words with spaces, and that argv."""
+    """What `reader` gives for a child whose argv holds words with spaces, and that argv. The read
+    waits for the child's own `up`: macOS's python3 launcher execs the real interpreter after
+    `Popen` returns, and the kernel gives no argv while that exec runs."""
     argv = [sys.executable] + WHOLE
-    with subprocess.Popen(argv, stdin=subprocess.PIPE) as p:
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         try:
+            ready = select.select([p.stdout], [], [], UP_WALL)[0]
+            said = p.stdout.readline() if ready else None
+            if said != b"up\n":
+                p.kill()
+                raise AssertionError("the child never said `up` (wall %s s), its output %r: "
+                                     "no argv was read" % (UP_WALL, said))
             return reader(p.pid), argv
         finally:
             p.stdin.close()
