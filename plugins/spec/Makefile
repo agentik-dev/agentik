@@ -37,7 +37,7 @@ TEST_ALONE = tests.test_s1a_skeleton tests.test_s2_intake tests.test_s4a_allocat
 	tests.test_s4c_intake_closes tests.test_sb1_store tests.test_sb2_gherkin_and_results \
 	tests.test_sb2_trace
 test:
-	@[ -x "$(FLOOR)" ] || { printf 'test: minimum-Python check skipped, %s not found. Build it with:\n    make floor\n' "$(FLOOR)" >&2; exit 2; }
+	@[ -x "$(FLOOR)" ] || { printf 'test: minimum-Python check skipped, %s not found. Retry with Python 3.9:\n    make test FLOOR=/path/to/python3.9\n' "$(FLOOR)" >&2; exit 2; }
 	@echo "test: $(PY) and the floor, $(FLOOR)"
 	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) scripts/test-suite $(foreach m,$(TEST_ALONE),--alone $(m)) -s tests -t . -- $(PY) $(FLOOR)
 

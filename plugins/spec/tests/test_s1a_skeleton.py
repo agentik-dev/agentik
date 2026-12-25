@@ -60,6 +60,22 @@ raise SystemExit(main(["describe", "--json"]))
 INSTALLED = '[{"id": "spec@agentik", "version": "0.1.0", "enabled": true}]'
 
 
+class BuildInstructions(unittest.TestCase):
+    def test_missing_python_targets_exist(self):
+        with open(os.path.join(ROOT, "Makefile"), encoding="utf-8") as fh:
+            rules = fh.read()
+        messages = [line for line in rules.splitlines() if "minimum-Python check" in line]
+        expected = ("test",)
+        self.assertEqual(len(messages), len(expected))
+        for rule, message in zip(expected, messages):
+            with self.subTest(rule=rule):
+                targets = re.findall(r"\bmake ([\w-]+)", message)
+                for target in targets:
+                    self.assertRegex(rules, rf"(?m)^{re.escape(target)}:")
+                self.assertEqual(targets, [rule])
+                self.assertIn(f"make {rule} FLOOR=/path/to/python3.9", message)
+
+
 class Home(unittest.TestCase):
     """A temp home with a stub `claude` first on PATH."""
 

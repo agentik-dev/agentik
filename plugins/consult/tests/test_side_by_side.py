@@ -5,6 +5,7 @@ launchers of this interpreter that tell the suite which of the two it is, `live`
 """
 import contextlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -63,6 +64,22 @@ class MadeUp(unittest.TestCase):
         print(RUN, "last", file=sys.stderr, flush=True)
         self.assertNotIn(RUN, os.environ.get("MADE_UP_RED", ""), RUN + " is red")
 '''
+
+
+class BuildInstructions(unittest.TestCase):
+    def test_missing_python_targets_exist(self):
+        with open(os.path.join(ROOT, "Makefile"), encoding="utf-8") as fh:
+            rules = fh.read()
+        messages = [line for line in rules.splitlines() if "minimum-Python check" in line]
+        expected = ("test", "acceptance")
+        self.assertEqual(len(messages), len(expected))
+        for rule, message in zip(expected, messages):
+            with self.subTest(rule=rule):
+                targets = re.findall(r"\bmake ([\w-]+)", message)
+                for target in targets:
+                    self.assertRegex(rules, rf"(?m)^{re.escape(target)}:")
+                self.assertEqual(targets, [rule])
+                self.assertIn(f"make {rule} FLOOR=/path/to/python3.9", message)
 
 
 class SideBySide(unittest.TestCase):
@@ -220,7 +237,7 @@ class SideBySide(unittest.TestCase):
                 self.assertEqual(rc, 2, log)
                 self.assertEqual(self.words(log), ["live first", "live last"], log)
                 self.assertIn(
-                    f"test: minimum-Python check skipped, {missing} not found. Build it with:\n    make floor",
+                    f"test: minimum-Python check skipped, {missing} not found. Retry with Python 3.9:\n    make test FLOOR=/path/to/python3.9",
                     log,
                 )
 

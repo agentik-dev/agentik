@@ -106,7 +106,7 @@ else
 test:
 	@echo "test: $(PY)"
 	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) -m unittest discover -s tests -t .
-	@[ -x "$(FLOOR)" ] || { printf 'test: minimum-Python check skipped, %s not found. Build it with:\n    make floor\n' "$(FLOOR)" >&2; exit 2; }
+	@[ -x "$(FLOOR)" ] || { printf 'test: minimum-Python check skipped, %s not found. Retry with Python 3.9:\n    make test FLOOR=/path/to/python3.9\n' "$(FLOOR)" >&2; exit 2; }
 	@echo "test: the floor, $(FLOOR)"
 	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) -m unittest discover -s tests -t .
 endif
@@ -118,7 +118,7 @@ ACCEPTANCE_REPORT = dist/acceptance-cucumber.json
 acceptance:
 	@echo "acceptance: $(PY)"
 	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
-	@[ -x "$(FLOOR)" ] || { printf 'acceptance: minimum-Python check skipped, %s not found. Build it with:\n    make floor\n' "$(FLOOR)" >&2; exit 2; }
+	@[ -x "$(FLOOR)" ] || { printf 'acceptance: minimum-Python check skipped, %s not found. Retry with Python 3.9:\n    make acceptance FLOOR=/path/to/python3.9\n' "$(FLOOR)" >&2; exit 2; }
 	@echo "acceptance: the floor, $(FLOOR)"
 	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
 
