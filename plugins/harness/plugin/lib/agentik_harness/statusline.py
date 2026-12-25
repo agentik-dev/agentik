@@ -1146,13 +1146,13 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
 
     if used_usd is not None and limit_usd > 0:
         frac = max(0.0, min(1.0, float(used_usd) / float(limit_usd)))
-        bname = _classify_fractions(None, frac, None, None, prefs, now)
+        bname = classify_auggie_band(frac, prefs=prefs)["band"]
         quota_txt = "$%d/$%d mo · %d%%" % (
             int(round(float(used_usd))), int(round(limit_usd)), int(round(frac * 100))
         )
     elif used_pct is not None:
         frac = max(0.0, min(1.0, float(used_pct) / 100.0))
-        bname = _classify_fractions(None, frac, None, None, prefs, now)
+        bname = classify_auggie_band(frac, prefs=prefs)["band"]
         quota_txt = "mo %d%% of $%d" % (
             int(round(frac * 100)), int(round(limit_usd))
         )

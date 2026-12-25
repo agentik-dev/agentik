@@ -293,7 +293,7 @@ func buildStatus(n *Night, ids []string, rows map[string]*RowStatus, burn Burn, 
 	if relay.NightTerminal(n.State) {
 		next = nil
 	} else if n.State == relay.Draining {
-		next = []string{"owner-stop when the running sittings finish"}
+		next = []string{"owner-stop when the running sessions finish"}
 	}
 	st.Next = strings.Join(next, "; ")
 	return st

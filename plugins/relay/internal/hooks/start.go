@@ -59,7 +59,7 @@ func sessionStart(b []byte, env func(string) string, fx Effects) any {
 	if err != nil {
 		return nil
 	}
-	text := "relay: this sitting builds " + packet + "; commit per act; never push, amend or rebase; never a device"
+	text := "relay: this session builds " + packet + "; commit per act; never push, amend or rebase; never a device"
 	if sitting {
 		text += "; the Stop guard blocks a dirty tree"
 	}

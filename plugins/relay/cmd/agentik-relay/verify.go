@@ -75,7 +75,7 @@ func doctorVerify(dir, line string, asJSON bool, stdout, stderr io.Writer) int {
 			if rep.Limit == 0 {
 				limit = "unknown (" + from + ")"
 			}
-			fmt.Fprintf(stdout, "verify %s (%s at %.12s): `%s` in a fresh clone under the pin\nexit %d in %.0f s; limit: %s; suggest: %s\nlast: %s\n",
+			fmt.Fprintf(stdout, "verify %s (%s at %.12s): `%s` in a fresh clone under the pinned environment\nexit %d in %.0f s; limit: %s; suggest: %s\nlast: %s\n",
 				rep.Dir, rep.Branch, rep.Sha, rep.Line, rep.Exit, rep.Seconds, limit, suggest, rep.Last)
 			if rep.Log != "" {
 				fmt.Fprintf(stdout, "log: %s\n", rep.Log)

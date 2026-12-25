@@ -382,11 +382,74 @@ def test_a5_every_other_reason_holds_on_a_dry_run(desk, monkeypatch, case):
 
 # ---- R4, R7: the words -----------------------------------------------------------------------
 
+@pytest.mark.parametrize("options", [
+    [], ["-n"], ["--no-launcher"], ["--max-turns", "5"],
+    ["-n", "--no-launcher"], ["-n", "--max-turns", "5"],
+    ["--no-launcher", "--max-turns", "5"], ["-n", "--no-launcher", "--max-turns", "5"],
+])
+@pytest.mark.parametrize("suffix", [[], ["--", "--model", "two words"]])
+def test_nested_fix_keeps_arguments(desk, monkeypatch, options, suffix):
+    monkeypatch.setenv(DEPTH, "1")
+    rc, out, err = _start(*options, "orchestrator", *suffix)
+    assert rc == 2 and out == "" and desk.execs == desk.chains == []
+    reason, fix = err.split("\n", 1)
+    assert "depth 2" in reason
+    label, command = fix.split(maxsplit=1)
+    assert label == "fix"
+    assert shlex.split(command) == [
+        "agentik", "session", "start", *options, "--nested", "orchestrator", *suffix,
+    ]
+
+
+def test_nested_fix_keeps_options_after_config(desk, monkeypatch):
+    monkeypatch.setenv(DEPTH, "1")
+    args = ["orchestrator", "--no-launcher", "--max-turns", "5", "--", "--model", "two words"]
+    rc, out, err = _start("--plain", *args)
+    assert rc == 2 and out == "" and desk.execs == desk.chains == []
+    assert shlex.split(err.split("fix", 1)[1]) == [
+        "agentik", "session", "start", "--plain", "--nested", *args,
+    ]
+
+
+def test_nested_fix_preserves_numeric_profile(desk, monkeypatch):
+    monkeypatch.setenv(DEPTH, "1")
+    _user("profiles:\n  5: {description: numeric}\n")
+    rc, out, err = _start("--max-turns", "5", "5")
+    assert rc == 2 and out == "" and desk.execs == desk.chains == []
+    assert shlex.split(err.split("fix", 1)[1]) == [
+        "agentik", "session", "start", "--nested", "--max-turns", "5", "5",
+    ]
+
+
+def test_nested_fix_keeps_repeated_turn_limits(desk, monkeypatch):
+    monkeypatch.setenv(DEPTH, "1")
+    _user("profiles:\n  5: {description: numeric}\n")
+    args = ["--max-turns", "5", "--max-turns", "5", "5"]
+    rc, out, err = _start(*args)
+    assert rc == 2 and out == "" and desk.execs == desk.chains == []
+    assert shlex.split(err.split("fix", 1)[1]) == [
+        "agentik", "session", "start", "--nested", *args,
+    ]
+
+
+def test_nested_fix_never_changes_a_multiline_prompt(desk, monkeypatch):
+    monkeypatch.setenv(DEPTH, "1")
+    rc, out, err = _start("-n", "orchestrator", "--", "line 1\nline 2")
+    assert rc == 2 and out == "" and desk.execs == desk.chains == []
+    assert "Add --nested after start in your original command." in err
+    assert "agentik session start" not in err and "line 1" not in err
+
+
 def test_r4_the_help_says_it(desk, capsys):
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as result:
         cli.main(["start", "--help"])
-    text = " ".join(capsys.readouterr().out.split())
-    assert "--no-launcher" in text and "RESPAWN close" in text
+    output = capsys.readouterr()
+    assert result.value.code == 0 and output.err == ""
+    text = " ".join(output.out.split())
+    assert "outside any session, with no local models" in text
+    assert "restarts the session on each RESPAWN close" in text
+    assert "--no-launcher run claude in this process's place" in text
+    assert "nothing restarts the session on a RESPAWN close" in text
 
 
 # ---- B1: a launched start whose chain cannot begin --------------------------------------------

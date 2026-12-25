@@ -349,3 +349,62 @@ def test_7_record_notice_then_the_close_passes_first_time(hk):
     _prompt(_notice())
     assert _jobs() == {}
     assert _reason(_close()) is None
+
+
+def test_close_names_only_unconfirmed_tasks_before_stop(hk):
+    _post()
+    _post(tid="toolu_02", resp={"backgroundTaskId": "other-2"})
+    _prompt(_notice())
+    reason = _reason(_close())
+    assert "task other-2" in reason and TASK not in reason
+    assert "Check" in reason and "again" in reason
+    assert _reason(_close()) is None
+    _post(tid="toolu_03", resp={"backgroundTaskId": "other-2"})
+    assert _reason(_close()) is not None  # a new call after a refusal still counts
+
+
+@pytest.mark.parametrize("task", [None, "bad\ncontrol", "bad\x1b[31m", "a" * 41, ["x"]])
+def test_close_never_prints_a_partial_or_unsafe_id(hk, task):
+    _job(TID, time.time(), task)
+    reason = _reason(_close())
+    assert reason and "bad" not in reason and "a" * 40 not in reason
+    assert "\n" not in reason and "\x1b" not in reason and len(reason) < 900
+
+
+def test_close_keeps_unverified_transcript_jobs(hk, tmp_path):
+    """Neither a transcript echo nor an old task ID proves this shell has ended."""
+    tp = tmp_path / "log.jsonl"
+    _prompt(_notice())  # task ID seen before this call
+    _post()
+    text = _notice()
+    entries = [
+        {"type": "user", "message": {"content": text}},
+        {"type": "assistant", "message": {"content": text}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}},
+        {"type": "queue-operation", "operation": "enqueue", "content": text},
+        {"type": "attachment", "attachment": {"type": "queued_command", "prompt": text}},
+        {"type": "system", "subtype": "task_notification", "task_id": TASK,
+         "tool_use_id": TID, "session_id": "elsewhere", "status": "completed"},
+    ]
+    tp.write_text("broken\n" + "".join(json.dumps(row) + "\n" for row in entries))
+    reason = _reason(_close(transcript_path=str(tp), background_tasks=[]))
+    assert reason and "task " + TASK in reason
+    assert _jobs()[TID]["task"] == TASK
+
+
+def test_close_missing_transcript_and_old_record_still_ask_once(hk, tmp_path):
+    _job(TID, 1, None)
+    absent = str(tmp_path / "gone")
+    assert _reason(_close(transcript_path=absent))
+    assert _reason(_close(transcript_path=absent)) is None
+
+
+def test_close_keeps_task_ids_paired_with_times_and_bounds_output(hk):
+    now = time.time()
+    for i in range(6):
+        _job(f"call{i}", now - i * 60, str(i) * 40)
+    reason = _reason(_close())
+    assert reason and len(reason) < 900 and "and 1 more" in reason
+    assert "0" * 40 not in reason
+    for i in range(1, 6):
+        assert f"{_hhmm(now - i * 60)} task {str(i) * 40}" in reason

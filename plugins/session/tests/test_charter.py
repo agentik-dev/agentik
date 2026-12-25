@@ -328,7 +328,7 @@ def test_s52_continue_records_the_adopted_file(tmp_path, monkeypatch):
 @pytest.mark.parametrize("verb", [("check", "x.md"), ("close",)])
 def test_s52_continue_is_read_only_with_open(verb):
     rc, _, err = run("charter", *verb, "--continue")
-    assert rc == 2 and "--continue is read only with open" in err
+    assert rc == 2 and "--continue works only with `open`" in err
 
 
 def test_close_appends_one_line(tmp_path):

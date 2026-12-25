@@ -106,7 +106,8 @@ class StopHandoverTest(HookHandoverBase):
         self.assertIn("`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`", reason)
         self.assertIn("`manage_task`", reason)
         self.assertIn("Run `agentik harness respawn --ephemeral --mode interactive`.", reason)
-        self.assertIn("agentik harness respawn --done", reason)
+        self.assertNotIn("--done", reason)
+        self.assertIn("Wait for the next user request.", reason)
         self.assertNotIn("wave-state.json", reason)
         meter = read_meter(CID)
         self.assertEqual(meter["handover_state"], "requested")
@@ -130,6 +131,7 @@ class StopHandoverTest(HookHandoverBase):
             ("latched", {"handover_state": "requested"}, {}),
             ("latched", {"handover_state": "completed", "successor_cid": SUCC}, {}),
             ("latched", {"successor_cid": SUCC}, {}),
+            ("pending-approval", {}, {"tool_confirmation_pending": True}),
             ("swarm-active", {"swarm_active": True, "swarm_worker_names": ["w"]}, {}),
         ]
         for idx, (why, meter_over, payload_over) in enumerate(cases):
@@ -220,6 +222,7 @@ class StopHandoverTest(HookHandoverBase):
         self.seed(session_mode="unattended")
         reason = self.stop()["reason"]
         self.assertIn("--mode unattended", reason)
+        self.assertIn("--done", reason)
         self.assertIn("the successor resumes `Next act` on its own", reason)
         os.environ["AGENTIK_SESSION_MODE"] = "interactive"
         self.seed("conv-env", session_mode="unattended")
@@ -289,6 +292,7 @@ class StopHandoverTest(HookHandoverBase):
                 rc, out, err = self.run_cli("respawn", "--ephemeral", "--mode", "interactive")
         self.assertEqual(rc, 0, err)
         paste = out.split("attach this terminal to the successor:\n    ", 1)[1].splitlines()[0]
+        self.assertIn("agentik session run --host agy", out)
         self.assertEqual(paste, cc.attach_command(self.repo, SUCC, prompt))
         self.assertIn(paste.split(" -i ", 1)[1], reason)
 
@@ -393,6 +397,14 @@ class StopHandoverTest(HookHandoverBase):
         # each key reads only its own mode
         self.assertEqual(evaluate_stop_handover(
             self.stop_payload(), meter, {"auto_handover_interactive": "no"}, env={}), (True, "respawn"))
+
+    def test_unattended_opt_out_notice_matches_stop(self):
+        self.write_config("context:\n  auto_handover_unattended: off\n")
+        self.seed(session_mode="unattended")
+        self.assertEqual(self.stop()["decision"], "stop")
+        notice = json.dumps(self.pre_invocation())
+        self.assertIn("context.auto_handover_unattended: false", notice)
+        self.assertNotIn("automatically when", notice)
 
     def test_opt_out_tab_stops_quietly_and_shows_banner_hint(self):
         self.write_config("context:\n  auto_handover_interactive: false\n")
@@ -1127,4 +1139,7 @@ class SuccessorRuleTextTest(HarnessBase):
                            ("agentik-session.md", auggie)):
             with self.subTest(asset=name):
                 self.assertEqual(text.count(SUCCESSOR_RULE), 1)
+                self.assertIn("Wait for the next user request.", text)
+        self.assertIn("full attach line including `-i`", rendered["skills/session/SKILL.md"])
+        self.assertIn("respawn --handover FILE", auggie)
         self.assertNotIn("agy -r", auggie)

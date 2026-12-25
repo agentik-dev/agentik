@@ -24,6 +24,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agentik-dev/cli-base/render"
+	"github.com/agentik-dev/cli-base/term"
+
 	"github.com/agentik-dev/agentik-relay/internal/effects"
 	"github.com/agentik-dev/agentik-relay/internal/gate"
 	"github.com/agentik-dev/agentik-relay/internal/hooks"
@@ -91,6 +94,16 @@ func stderrTerminal() bool {
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	uxFlags, args := splitUXArgs(args)
+	if uxFlags.Plain && asksJSON(args) {
+		writeRefusal(stderr, term.Flags{Plain: true}, render.Refusal{
+			Label:       "relay",
+			State:       "refused: --json and --plain are two surfaces; give one",
+			Fix:         "agentik relay " + night.Quote(args),
+			NextCommand: true,
+		})
+		return exitUsage
+	}
 	if len(args) == 0 {
 		usage(stderr)
 		return exitUsage
@@ -108,9 +121,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// measure or spawn: absolute git, make, sh and ps from dirs the account
 	// cannot write, the relay home, and the committer read (Identity);
 	// every gate line and runner git runs under it. None is exit 2,
-	// unpinned-tool. The hook (inside a sitting), version and describe
+	// unpinned-tool. The hook (inside a session), version, help, and describe
 	// (AK8 R2: it starts no process) need none.
-	if verb != "version" && verb != "--version" && verb != "hook" && verb != "describe" && !stubs[verb] {
+	if verb != "version" && verb != "--version" && verb != "-h" && verb != "--help" && verb != "help" && verb != "hook" && verb != "describe" && !stubs[verb] {
 		release, err := pinFor()
 		if err != nil {
 			fmt.Fprintf(stderr, "relay %s: %v\n", verb, err)
@@ -125,7 +138,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case verb == "describe":
 		return describeVerb(args[1:], stdout, stderr)
 	case verb == "doctor":
-		f, _, err := flagSet(args[1:], []string{"--verify", "--line", "--plugin-root"}, []string{"--json"}, false)
+		f, _, err := flagSet(args[1:], valueFlags["doctor"], []string{"--json"}, false)
 		if err == nil && f["--line"] != "" && f["--verify"] == "" {
 			err = fmt.Errorf("--line needs --verify")
 		}
@@ -142,7 +155,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case verb == "run":
 		return runVerb(args[1:], stdout, stderr)
 	case verb == "status":
-		return statusVerb(args[1:], stdout, stderr)
+		return statusVerb(args[1:], uxFlags, stdout, stderr)
 	case verb == "stop" || verb == "kill":
 		return controlVerb(verb, args[1:], stdout, stderr)
 	case verb == "resume":
@@ -965,13 +978,13 @@ func writeJSON(w io.Writer, v any) {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage: relay <verb> [--json] [args]
   status  [--night D]                 the night once: state, rows, burn, resume lines
-  resume  [<row>]                     reopen a red or failed row's sitting (claude --resume)
+  resume  [<row>]                     reopen a red or failed row's session (claude --resume)
   report  [--night D] [--write PATH]  the morning read, in markdown
   attach  [<row>] [--print]           watch the night: its tmux window, or tail -f a row's log
   plan    [--rows a,b] [--until HH:MM]  what a night would run, and whether it is valid
   run     [--rows a,b] [--until HH:MM] [--dry]  the night
           [--max-sittings N] [--max-usd X] [--parallel N] [--words T] [--no-tmux]
-  stop                                ask the night to stop after the running sittings
+  stop                                ask the night to stop after the running sessions
   serve   <checkout> --profile service --foreground  run a checkout's service session
   ps      [--json]                    the service sessions, one row per chain
   say     <chain> <text>              leave the owner's message for a chain's service session
@@ -1031,7 +1044,7 @@ func serveSide(args []string, stderr io.Writer) int {
 		}
 	}
 	if bin == "" {
-		fmt.Fprintf(stderr, "relay %s: %s is not installed; run make install in the relay's checkout\n", args[0], serveName)
+		fmt.Fprintf(stderr, "relay %s: %s is not installed; nothing started. Build and install it from the relay checkout:\n    make install\n", args[0], serveName)
 		return exitNotBuilt
 	}
 	err := execServe(bin, append([]string{bin}, args...))
@@ -1427,7 +1440,7 @@ func runVerb(args []string, stdout, stderr io.Writer) int {
 	// AR21 act 0 (ADV12-1): the merge's committer was read at start, by
 	// Pin (AR22 act 1), before any measure or spawn, while ~/.gitconfig is
 	// still the owner's; the runner reads no global config after.
-	f, _, err := flagSet(args, []string{"--rows", "--until", "--max-sittings", "--max-usd", "--parallel", "--words", "--measure-seconds", "--stall-seconds"},
+	f, _, err := flagSet(args, valueFlags["run"],
 		[]string{"--no-tmux", "--dry", "--json", "--orchestrate", "--no-notify"}, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "relay run: %v\n%s\n", err, use)
@@ -1680,9 +1693,9 @@ func stateAndNight(f map[string]string) (string, string) {
 // maxWatch) until the night stops or its relay is gone, prints it once more and
 // exits 0; --hold then waits for a signal so the pane keeps the last table
 // (AR33 act 1, the session's first window).
-func statusVerb(args []string, stdout, stderr io.Writer) int {
+func statusVerb(args []string, uxFlags term.Flags, stdout, stderr io.Writer) int {
 	const use = "usage: relay status [--night D] [--json] [--watch N [--hold]]"
-	f, _, err := flagSet(args, []string{"--night", "--watch"}, []string{"--json", "--hold"}, false)
+	f, _, err := flagSet(args, valueFlags["status"], []string{"--json", "--hold"}, false)
 	every := 0
 	if err == nil {
 		switch w, watching := f["--watch"]; {
@@ -1702,7 +1715,8 @@ func statusVerb(args []string, stdout, stderr io.Writer) int {
 	}
 	state, n := stateAndNight(f)
 	if every > 0 {
-		night.Watch(stdout, effects.OSFS{}, state, n, time.Duration(every)*time.Second, watchSleep, watchLive())
+		m, _ := relayMode(uxFlags, stdout, true)
+		night.WatchWith(stdout, effects.OSFS{}, state, n, time.Duration(every)*time.Second, watchSleep, watchLive(), m)
 		if f["--hold"] != "" {
 			watchHold()
 		}
@@ -1998,7 +2012,7 @@ func resumeVerb(args []string, stdout, stderr io.Writer) int {
 	}
 	session, tree := resumeTarget(lines, row)
 	if session == "" || tree == "" {
-		fmt.Fprintf(stderr, "relay resume: row %s: no sitting in the ledger\n", row)
+		fmt.Fprintf(stderr, "relay resume: row %s: no session in the ledger\n", row)
 		return exitUsage
 	}
 	dir, argv, err := resumeDoor(effectsFor(state, "").Git, row)
@@ -2132,7 +2146,7 @@ func newestTranscript(home, dir string) string {
 // into a repo. A night with no `night-open` line takes its state from its
 // status (TakeStatus): `planning`, or its mark's end (AR60 act 2).
 func reportVerb(args []string, stdout, stderr io.Writer) int {
-	f, _, err := flagSet(args, []string{"--night", "--write"}, []string{"--json"}, false)
+	f, _, err := flagSet(args, valueFlags["report"], []string{"--json"}, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "relay report: %v\nusage: relay report [--night D] [--write PATH] [--json]\n", err)
 		return exitUsage

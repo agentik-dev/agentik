@@ -262,6 +262,27 @@ def test_config_ceilings_and_gate(box):
     assert s["value"] == 900 and s["source"] == {"layer": "user", "path": str(u), "line": 2}
 
 
+def test_gate_load_settings(box):
+    home, cwd = box
+    repo_file(cwd, "gate:\n  load_ceiling: 99\n  load_hold_max: 999\n")
+    for key, default, kind in (("load_ceiling", f"{gate.LOAD_SHARE:.0%}", "number"),
+                               ("load_hold_max", str(gate.HOLD_MAX), "integer")):
+        s = one(box, "gate." + key)
+        assert s["type"] == kind
+        assert s["source"]["layer"] == "default"
+        assert s["value"] is s["default"] is None  # the scheduler applies its defaults
+        assert default in s["summary"]
+    path = user_file(home, "gate:\n  load_ceiling: 8.5\n  load_hold_max: 300\n")
+    for key, value, line in (("load_ceiling", 8.5, 2), ("load_hold_max", 300, 3)):
+        s = one(box, "gate." + key)
+        assert s["source"] == {"layer": "user", "path": str(path), "line": line}
+        assert s["value"] == value and s["live"]
+        assert s["change"]["path"] == str(path)
+        assert s["change"]["block"] == f"gate:\n  {key}: {value}"
+    user_file(home, "gate:\n  load_hold_max: 0\n")
+    assert one(box, "gate.load_hold_max")["value"] is None
+
+
 # ---- review 1, R1-F1: a secret's text is in no output of any read the plug adds --------------
 
 SECRET = "s3cr3t-topic-xyz"

@@ -567,7 +567,7 @@ def build_parser():
     p_respawn.add_argument("--environment-id", default=None)
     p_respawn.add_argument("--archive", action="store_true", help="also archive the predecessor")
     p_respawn.add_argument("--done", action="store_true",
-                           help="mark handover completed with no pending work and spawn no successor")
+                           help="end the session deliberately, without creating a successor")
     p_respawn.add_argument("--force", action="store_true",
                            help="start a successor even if one is recorded or Next act looks done")
     p_respawn.add_argument("--dry-run", action="store_true")
@@ -629,7 +629,9 @@ def build_parser():
             "defaults.host in config > auto). On Antigravity, runs on this terminal with "
             "AGENTIK_INTERACTIVE_WRAPPER=1 and re-attaches in place to `agy -r <successor_cid>` "
             "after a 315K RESPAWN handover (/exit, --auto-rotate, or --exec). On Claude Code, "
-            "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`."
+            "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`. "
+            "For automatic handoffs, use agentik session run --host agy or "
+            "agentik session run --host auggie."
         ),
     )
     _add_driver_flag(
@@ -664,6 +666,7 @@ def build_parser():
     )
     p_sess.add_argument("--handover", "--charter", metavar="FILE",
                         help="start fresh Auggie work from a handover's Next act")
+    p_sess.add_argument("--session-style", help=argparse.SUPPRESS)
     p_sess.add_argument("--auto-rotate", action="store_true",
                         help="also switch hands-free after the handover sits idle (default: "
                              "context.auto_rotate_tui)")
@@ -772,7 +775,8 @@ def build_parser():
     for wsub in ("list", "status"):
         p_wls = wsubs.add_parser(wsub, help="show SQLite work items joined with live worktrees and gate_jobs")
         p_wls.add_argument("--all", action="store_true", default=False)
-        p_wls.add_argument("--status", default=None)
+        p_wls.add_argument("--status", default=None,
+                           help=argparse.SUPPRESS if wsub == "status" else None)
         p_wls.add_argument("--repo", default=None)
         p_wls.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
         p_wls.add_argument("--db", default=None)
@@ -904,7 +908,7 @@ def _insert_passthrough_separator(argv):
     """
     sess_own = (
         {"--auto-rotate", "--headless", "--exec", "--harness-help", "--park", "-h", "--help"},
-        {"--driver", "--host", "--handover", "--charter", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
+        {"--driver", "--host", "--session-style", "--handover", "--charter", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
     )
     own = {
         "session": sess_own,

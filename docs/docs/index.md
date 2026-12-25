@@ -11,7 +11,7 @@ description: What goes wrong when Claude Code runs for hours, for days or unatte
 
 # Long-running Claude Code
 
-<p class="ak-lede">This site covers what goes wrong when a Claude Code session runs for hours, for days or with nobody watching, what the published evidence says helps, and the small tools one owner built in answer. Read it if you use Claude Code and want that evidence, with its limits, before you change how you work.</p>
+<p class="ak-lede">Long and unattended Claude Code runs fail in predictable ways. This site reviews the published evidence, its limits, and the small tools one owner built in response.</p>
 
 <p class="ak-actions" markdown>[The five findings](#five-findings-that-matter-most){ .md-button .md-button--primary } [The two-page summary](summary.md){ .md-button }</p>
 
@@ -24,7 +24,7 @@ description: What goes wrong when Claude Code runs for hours, for days or unatte
 
 ## [The field](field/index.md)
 
-What goes wrong in long sessions and unattended runs, and what studies, vendor documentation and practitioners say helps.
+What fails in long sessions and unattended runs, and what studies, vendor docs, and practitioners report.
 
 <p class="ak-door-go">Read the field →</p>
 </div>
@@ -34,7 +34,7 @@ What goes wrong in long sessions and unattended runs, and what studies, vendor d
 
 ## [The tools](tools/index.md)
 
-Why each agentik tool exists: the problem, the design, the alternatives it rejected, and what is still unproven.
+Why each agentik tool exists: its problem, design, rejected alternatives, and open gaps.
 
 <p class="ak-door-go">Meet the tools →</p>
 </div>
@@ -44,7 +44,7 @@ Why each agentik tool exists: the problem, the design, the alternatives it rejec
 
 ## [The journal](journal/index.md)
 
-What we tried, what worked, what did not, and what changed because of it. The site evolves here.
+What we tried, what worked, what failed, and what changed. The site evolves here.
 
 <p class="ak-door-go">Read the journal →</p>
 </div>
@@ -53,15 +53,17 @@ What we tried, what worked, what did not, and what changed because of it. The si
 
 ## Five findings that matter most
 
-Long Claude Code sessions fail in ways that studies have measured, mostly on benchmarks. This site found no independent study that measures a Claude 5.x model at length. Nor did it find one that measures a Claude Code session decaying as it fills. These five findings matter most. Each comes with its number, its source and what to do about it. This site cites vendor documentation as read on 2026-10-14, and each vendor post with its own date. The agentik tools are early and built for their author's own daily use.[^profile] This site found no source that measures them against the alternatives. The [method](method.md) page gives the limits.
+Long Claude Code sessions fail in ways that benchmark studies have measured. No independent study found here measures a Claude 5.x model at length. None measures a Claude Code session decaying as context fills.
+
+These five findings matter most. Each includes its number, source, and action. Vendor docs reflect 2026-10-14; vendor posts use their own dates. The agentik tools are early and built for one author's daily use[^profile]. No source here measures them against alternatives. See [method](method.md) for limits.
 
 <div class="ak-findings" markdown>
 
-1. **Length alone lowers accuracy, even when the fact the model needs is in the window, and so does the number of instructions.** Reasoning accuracy fell from 0.92 to 0.68 when inputs were padded to 3,000 tokens. Claude 3.5 Sonnet fell from 87.5 to 29.8 percent at 32K tokens on low-overlap retrieval.[^levy][^modarressi] Claude Opus 4 followed 44.6 percent of 500 simultaneous instructions.[^ifscale] Anthropic's documentation names the effect: context rot.[^ctxdoc] So start long work from a short written brief in a fresh context, and keep the always-loaded instructions short. See [Length and compaction](field/length-and-compaction.md).
-2. **Compaction keeps the gist and loses the specifics, and nothing shows a restart does better.** The artifact trail, which files were touched and how, scored lowest for every compressor tested: 2.19 to 2.45 of 5. One compaction kept 3 of 3 high-level facts and lost 3 of 3 obscure values.[^factory][^cookbook] Anthropic's harness post of November 2025 says compaction alone is not sufficient. Its harness starts each new session from the git log and a progress file in which the agent summarizes its work.[^harnesses] This site found no controlled comparison of compaction with a restart from a written handoff in a coding session. The nearest evidence is Anthropic's report of March 2026: resets were needed on one model and dropped on the next.[^harnessdesign] So write the handoff to a file before the window fills, and keep exact values in files.
-3. **Many agents help decomposable work and hurt sequential work.** With matched token budgets, multi-agent designs gained up to 80.8 percent on decomposable tasks. They lost 39 to 70 percent on sequential planning.[^kim] Anthropic's guidance of January 2026 is to expect 3 to 10 times the tokens.[^multiagentblog] So fan out decomposable work, keep sequential work in one agent, and give each parallel writer its own worktree. See [Many agents](field/many-agents.md).
-4. **Review needs an outside signal and a cap.** A model correcting its own reasoning with no outside signal fell from 95.5 to 89.0 percent over two rounds. Review rounds on one small model returned +5.8, +2.4, +0.4 and +0.6 points. Claude Code overrides a Stop hook after eight consecutive blocks with no tool call between them, and `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` raises that default.[^huang][^wang][^hooks] So put sign-off in a check the reviewer does not control, and cap the rounds. See [Review that ends](field/review.md).
-5. **An unattended run's success is unproven until you read the denials, cap the money and the turns, and watch from outside.** In print mode, an unanswered permission prompt is denied and the run continues.[^headless] The budget cap can overshoot by a response.[^agentloop] Claude Code's stream watchdogs abort a stalled API response, and this site found no documented main-session progress watchdog.[^network] One benchmark found that 75.8 percent of failed runs with an explicit status claim claimed success.[^advani] See [Unattended runs and guardrails](field/unattended-and-guardrails.md) and [Telling people what happened](field/telling-people.md).
+1. **Length and instruction count lower accuracy, even with the fact in context**. Reasoning accuracy fell from 0.92 to 0.68 when inputs were padded to 3,000 tokens. Claude 3.5 Sonnet fell from 87.5 to 29.8 percent at 32K tokens on low-overlap retrieval[^levy][^modarressi]. Claude Opus 4 followed 44.6 percent of 500 simultaneous instructions[^ifscale]. Anthropic's documentation calls this context rot[^ctxdoc]. Start long work from a short brief in a fresh context, and keep always-loaded instructions short. See [Length and compaction](field/length-and-compaction.md).
+2. **Compaction keeps the gist and drops specifics, and no study proves restarts win**. The artifact trail, which files changed and how, scored lowest for every compressor tested: 2.19 to 2.45 of 5. One compaction kept 3 of 3 high-level facts and lost 3 of 3 obscure values[^factory][^cookbook]. Anthropic's November 2025 harness post says compaction alone is not sufficient. Its harness starts each new session from the git log and an agent progress file[^harnesses]. No controlled study compares compaction with a written-handoff restart in coding sessions. Anthropic's March 2026 report notes resets were needed on one model and dropped on the next[^harnessdesign]. Write handoffs to files before the window fills, and store exact values in files.
+3. **Many agents help decomposable work and hurt sequential work**. At matched token budgets, multi-agent designs gained up to 80.8 percent on decomposable tasks. They lost 39 to 70 percent on sequential planning[^kim]. Anthropic's January 2026 guidance expects 3 to 10 times the tokens[^multiagentblog]. Fan out decomposable work, keep sequential work in one agent, and isolate each parallel writer in a worktree. See [Many agents](field/many-agents.md).
+4. **Review needs an outside signal and a cap**. Self-correction with no outside signal fell from 95.5 to 89.0 percent over two rounds. Review rounds on one small model returned +5.8, +2.4, +0.4, and +0.6 points. Claude Code overrides a Stop hook after eight consecutive blocks without a tool call. Setting `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` raises that default[^huang][^wang][^hooks]. Put sign-off in a check outside the reviewer's control, and cap review rounds. See [Review that ends](field/review.md).
+5. **Unattended success is unproven until you inspect denials, cap spend and turns, and watch externally**. In print mode, unanswered permission prompts are denied and the run continues[^headless]. The budget cap can overshoot by one response[^agentloop]. Stream watchdogs abort stalled API responses, but no documented main-session progress watchdog exists[^network]. One benchmark found 75.8 percent of failed runs with an explicit status claim claimed success[^advani]. See [Unattended runs and guardrails](field/unattended-and-guardrails.md) and [Telling people what happened](field/telling-people.md).
 
 </div>
 
@@ -71,27 +73,27 @@ Long Claude Code sessions fail in ways that studies have measured, mostly on ben
 
 ## The tools, in one line each
 
-- [agentik-session](tools/session.md) meters a session, has it write a charter at 80 percent, and restarts the next sitting from the charter instead of compacting.
-- [agentik-relay](tools/relay.md) runs a night of queued packets headless, one worktree and one child per row, with a deterministic gate, thirty stop reasons and two money caps.
-- [agentik-decisions](tools/decisions.md) keeps one capped decision ledger per repository and renders a small block of it into CLAUDE.md.
-- [agentik-respeak](tools/respeak.md) splits agent shorthand from the prose a person reads, and gates the prose.
-- [agentik-agents](tools/agents.md) routes delegated work to the API, the subscription or a local model.
-- [agentik-commons](tools/index.md) is the front door and the conventions.
+- [agentik-session](tools/session.md) meters a session, writes a charter at 80 percent, and restarts the next run from that charter instead of compacting.
+- [agentik-relay](tools/relay.md) runs queued packets headless in isolated worktrees, with a deterministic gate, thirty stop reasons, and two spend caps.
+- [agentik-decisions](tools/decisions.md) keeps one capped decision ledger per repository and renders a short block into CLAUDE.md.
+- [agentik-respeak](tools/respeak.md) separates agent shorthand from human prose and gates the prose.
+- [agentik-agents](tools/agents.md) routes delegated work to the API, the subscription, or a local model.
+- [agentik-commons](tools/index.md) provides the shared CLI entry point and repository conventions.
 
-This site does not claim that any tool is proven. The tools' evidence is one owner's record, read at fixed commits and labelled "our use" throughout. This site's first review found numbers stated wrongly or without their conditions in two repositories. In agentik-session they were the default hook timeout, the cache read rate and the terms of the one-hour cache. In agentik-agents it was Sonnet 5.5's cache read rate. Both repositories corrected them on 2026-10-14, in merges `86ac60a` and `f986500`. Neither merge records a new run of a tool.[^sessionhead][^agentshead] One price stays on purpose: agentik-agents keeps Sonnet 5 at the 3 and 15 dollars per million tokens the account was billed, not the 2 and 10 the pricing page lists.[^agentshead]
+This site does not claim any tool is proven. The evidence is one owner's record at fixed commits, labelled "our use" throughout. The first review found wrong or unqualified numbers in two repositories. In agentik-session, those were the default hook timeout, cache read rate, and one-hour cache terms. In agentik-agents, it was Sonnet 5.5's cache read rate. Both repositories fixed them on 2026-10-14 in merges `86ac60a` and `f986500`. Neither merge records a new tool run[^sessionhead][^agentshead]. One price stays intentional: agentik-agents keeps Sonnet 5 at the billed 3 and 15 dollars per million tokens, not the listed 2 and 10[^agentshead].
 
 ## Where to start
 
-- If you run Claude Code, read the [practices](practices.md), then the chapter behind any practice you doubt.
-- If you want to see the practices fail and change, read the [journal](journal/index.md).
-- If you are evaluating the tools, read [the tools](tools/index.md), then each page's "What the research teaches" and "What has not worked, and what is open" sections.
-- If you are checking the evidence, read [the field](field/index.md), the [method](method.md) and its limits, and the [sources](sources.md).
+- If you run Claude Code, read [practices](practices.md), then the chapter behind any practice you doubt.
+- If you want to see practices fail and change, read the [journal](journal/index.md).
+- If you are evaluating tools, read [the tools](tools/index.md). Check each page's research and open-issues sections.
+- If you are auditing evidence, read [the field](field/index.md), [method](method.md), and [sources](sources.md).
 
 ## Sources
 
 [^profile]: agentik-dev, ".github/profile/README.md", commit 8a0a188, <https://github.com/agentik-dev/.github/blob/8a0a188/profile/README.md>.
-[^sessionhead]: agentik-dev/agentik-session, "design/review-r6.md", "NICE_TO_HAVE.md" and the merge rf1-research-fixes (86ac60a), commit e8477a7, read 2026-10-14, <https://github.com/agentik-dev/agentik-session/blob/e8477a7/NICE_TO_HAVE.md>.
-[^agentshead]: agentik-dev/agentik-agents, "bin/", the cost tool's price table, and the merge rf1-research-fixes, commit f986500, read 2026-10-14, <https://github.com/agentik-dev/agentik-agents/tree/f986500/bin>.
+[^sessionhead]: agentik-dev/agentik-session, "design/review-r6.md", "NICE_TO_HAVE.md" and merge rf1-research-fixes (86ac60a), commit e8477a7, read 2026-10-14, <https://github.com/agentik-dev/agentik-session/blob/e8477a7/NICE_TO_HAVE.md>.
+[^agentshead]: agentik-dev/agentik-agents, "bin/", cost price table and merge rf1-research-fixes, commit f986500, read 2026-10-14, <https://github.com/agentik-dev/agentik-agents/tree/f986500/bin>.
 [^levy]: Mosh Levy, Alon Jacoby and Yoav Goldberg, "Same Task, More Tokens: the Impact of Input Length on the Reasoning Performance of Large Language Models", February 2024, <https://arxiv.org/abs/2402.14848>.
 [^modarressi]: Ali Modarressi et al., "NoLiMa: Long-Context Evaluation Beyond Literal Matching", February 2025, <https://arxiv.org/abs/2502.05167>.
 [^ifscale]: Jaroslawicz et al., "How Many Instructions Can LLMs Follow at Once?", July 2025, <https://arxiv.org/abs/2507.11538>.

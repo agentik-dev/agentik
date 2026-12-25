@@ -209,13 +209,25 @@ def _counter():
     return sessionconfig.load_overlay().get("_prompts_since_checkpoint")
 
 
+def test_checkpoint_help_names_the_respawn_token(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rc, out, err = run("checkpoint", "--help")
+    assert rc == 0 and err == ""
+    token = " ".join(out.split()).split("Next act must open on ")[1].split()[0]
+    assert token == "RESPAWN"
+    for first, expected in ((token.lower(), 2), (token, 0)):
+        f = _charter_file(tmp_path / "c.md", f"## Next act\n{first}: the next act\n")
+        rc, _, err = run("checkpoint", "--respawn", "--charter", str(f))
+        assert rc == expected and _marker().exists() == (expected == 0), err
+
+
 def test_s19_respawn_needs_its_charter(tmp_path, monkeypatch):
     f = _charter_file(tmp_path / "c.md")
     monkeypatch.chdir(tmp_path)        # rs1 R3: no records state of the clone, as its siblings
     rc, _, err = run("checkpoint", "--respawn")
-    assert rc == 2 and "--charter" in err and len(err.splitlines()) == 1
+    assert rc == 2 and "--charter" in err and "fix" in err
     rc, _, err = run("checkpoint", "--charter", str(f))
-    assert rc == 2 and "--respawn" in err and len(err.splitlines()) == 1
+    assert rc == 2 and "--respawn" in err and "fix" in err
     assert not _marker().exists()
     rc, _, err = run("checkpoint", "--respawn", "--charter", str(f))  # the positive control
     assert rc == 0 and _marker().exists(), err
@@ -455,8 +467,10 @@ def _s22_closed(f):
 
 
 def _s22_refused(rc, err, f, g):
-    assert rc == 2 and len(err.splitlines()) == 1, err
-    assert err.strip().endswith(f"{f} is not committed; commit it first: {_s22_remedy(f)}"), err
+    lines = err.splitlines()
+    assert rc == 2 and len(lines) == 2, err
+    assert lines[0].endswith(f"{f} is not committed; nothing recorded."), err
+    assert _s22_remedy(f) in lines[1], err
     assert not _marker().exists() and _counter() == 5
     assert g("rev-list", "--count", "HEAD").strip() == "1"
 
@@ -525,7 +539,7 @@ def test_s22_refusal_remedy_runs_verbatim(tmp_path, monkeypatch, where):
     rel = os.path.relpath(f, cwd)
     rc, _, err = run("checkpoint", "--respawn", "--charter", rel)
     assert rc == 2 and not _marker().exists(), err
-    remedy = err.strip().split("commit it first: ", 1)[1]
+    remedy = err.splitlines()[1].split("fix", 1)[1].strip()
     r = subprocess.run(["sh", "-c", remedy], cwd=cwd, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert g("status", "--porcelain", "--", f.name) == ""
@@ -638,7 +652,7 @@ def test_s39_a_faulty_state_refuses_the_checkpoint(tmp_path, monkeypatch, text, 
 def test_s39_state_refusals_write_nothing(tmp_path, monkeypatch):
     f, s = _s39_files(tmp_path, monkeypatch)
     rc, _, err = run("checkpoint", "--state", s)
-    assert rc == 2 and "--respawn" in err and len(err.splitlines()) == 1, err
+    assert rc == 2 and "--respawn" in err and "fix" in err, err
     rc, _, err = run("checkpoint", "--respawn", "--charter", f, "--state",
                      str(tmp_path / "missing.md"))
     assert rc == 2 and "missing.md" in err and len(err.splitlines()) == 1, err
@@ -693,6 +707,9 @@ def test_s39_a_respawn_close_names_the_state_as_optional(tmp_path, monkeypatch):
                                     + str(p.resolve()))
     assert "--state <file>" in err and "optional" in err
     assert 'RUNBOOK "Restarting a sitting"' in err and "--help" not in err
+    from claude_session import state
+    assert state.check(err[err.index("# State for the successor of "):]) == []
+    assert "# State for" not in out
 
 
 # ---- gate run, wait, status (S38) --------------------------------------------
@@ -730,3 +747,29 @@ def test_gate_refusals_exit_2(tmp_path, monkeypatch):
     assert run("gate", "run", str(tmp_path / "gone"), "--", "true")[0] == 2
     assert run("gate", "run", str(tmp_path), "--session", "../x", "--", "true")[0] == 2
     assert run("gate", "run", str(tmp_path))[0] == 2
+
+
+# The displayed state must be usable verbatim, including the colon in its timestamp.
+@pytest.mark.parametrize("args", [("checkpoint", "--help"), ("help", "checkpoint"),
+                                  ("help", "all"), ("checkpoint", "--color", "--help")])
+def test_copy_checkpoint_example(tmp_path, monkeypatch, args):
+    from claude_session import state
+    monkeypatch.setenv("COLUMNS", "52")
+    rc, out, err = run(*args)
+    assert rc == 0 and not err
+    start = out.index("# State for the successor of ")
+    example = out[start:out.index(state.LAST, start) + len(state.LAST)] + "\n"
+    assert state.check(example) == []
+    f, s = _s39_files(tmp_path, monkeypatch, example)
+    monkeypatch.setenv("CLAUDE_SESSION_CHAIN", "s39-chain")
+    rc, _, err = run("checkpoint", "--respawn", "--charter", f, "--state", s)
+    assert rc == 0 and (_s39_home() / "state.md").read_text() == example, err
+
+
+def test_codex_checkpoint_keeps_its_own_state_contract(tmp_path, monkeypatch):
+    f, s = _s39_files(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENTIK_HOST", "codex")
+    rc, out, err = run("checkpoint", "--commit", f, "--respawn", "--charter", f, "--state", s)
+    assert rc == 2 and "Codex checkpoint needs" in err and not _marker().exists()
+    rc, out, err = run("charter", "close", "--exit", "RESPAWN", f)
+    assert rc == 0 and "--state" not in err and "# State for" not in out

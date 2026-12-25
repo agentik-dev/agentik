@@ -2134,17 +2134,20 @@ def _parse_row(text: str, key: str) -> tuple:
 def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float,
               has_row_file: int = 1) -> bool:
     """Insert or refresh one work item; whether a row was added. An unchanged file is left,
-    unless a `handoff-done.md` line closes it now or gives it another sha or reason (W14).
+    unless a `handoff-done.md` line closes it now or gives it another sha or reason (W14),
+    or its file-derived fields still need to be filled after the schema 2 upgrade.
     A closure the store made (status not open, no `done` cell stored) is kept while the
     file's `done` cell stays empty; a row its own file closed reopens when the cell empties."""
     old = conn.execute("SELECT id, source_sha256, status, done_raw, closed_at, done_date, "
-                       "landed_sha, close_reason, handoff_level FROM work_items "
+                       "landed_sha, close_reason, handoff_level, target_repo, depends_on, statements "
+                       "FROM work_items "
                        "WHERE records_repo = ? AND key = ?", (repo, rec["key"])).fetchone()
     line_news = old is not None and (
         (old[2] == "open" and rec["status"] != "open")
         or (rec["landed_sha"] is not None and old[6] != rec["landed_sha"])
         or (rec["close_reason"] is not None and old[7] != rec["close_reason"]))
-    if old and old[1] == digest and not line_news:
+    derived = (rec["target_repo"], rec["depends_on"], rec["statements"])
+    if old and old[1] == digest and old[9:] == derived and not line_news:
         return False
     status, done_date = rec["status"], rec["done_date"]
     closed = None if status == "open" else (done_date or iso(now))

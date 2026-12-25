@@ -35,7 +35,7 @@ const deviceVerbs = "ssh|scp|sftp|rsync|mosh|telnet"
 // Push is the push guard (relay-r1 §10): a sitting (RELAY_ROW set, as
 // ChildEnv sets it) never pushes; outside one the owner may (the owner,
 // 2026-09-24), so guards adds it only in a row, ahead of every other.
-var Push = Guard{"push", regexp.MustCompile(`^(git (push|send-pack|http-push|subtree push)|git-(push|send-pack|http-push))(\s|$)`), "pushing is the owner's act, never a sitting's", nil, nil}
+var Push = Guard{"push", regexp.MustCompile(`^(git (push|send-pack|http-push|subtree push)|git-(push|send-pack|http-push))(\s|$)`), "pushing is the owner's act, never a session's", nil, nil}
 
 // Guards is the one table; device is widened by RELAY_DEVICE_VERBS in guards.
 var Guards = []Guard{
@@ -45,7 +45,7 @@ var Guards = []Guard{
 	{"no-verify", regexp.MustCompile(`^git (\S+(\s.*)?\s--no-veri(f|fy)?(\s|=|$)|commit(\s.*)?\s-[aeiopqsvz]*n[a-zA-Z]*(\s|$))`), "the hooks are the relay's checks, so let them run", nil, nil},
 	{"alias", regexp.MustCompile(`^git (-c (?i:alias|include|includeif)\.|config(\s.*)?\s(?i:alias|include|includeif)\.)`), "an alias hides the verb from these guards", nil, nil},
 	{"interpreter", regexp.MustCompile(`^(python[0-9.]*|perl[0-9.]*|ruby|node|nodejs|bun|php|lua|osascript|tclsh)\s(.*\s)?-[a-zA-Z]*[ceE]\S*\s(.*[^A-Za-z0-9-])?git([^A-Za-z0-9-]|$)`), "a one-liner that runs git hides it from these guards, so run git itself", nil, nil},
-	{"device", devicePattern(nil), "a sitting never touches a device", nil, nil},
+	{"device", devicePattern(nil), "a session never touches a device", nil, nil},
 }
 
 // NestedRun is the run guard's hook (relay-r1 §15, AR11, AR17B; C4): in a
@@ -57,7 +57,7 @@ var Guards = []Guard{
 // path that cleans to cmd/relay are denied whatever follows, since the
 // binary may run under any name (ADV11-9). The binary refuses too
 // (night.PidFile); this denies the call before it is made.
-var NestedRun = Guard{"nested-run", nil, "a sitting never builds the relay, starts a night, gates, resumes, nor plans without --rows", nil, nestedRun}
+var NestedRun = Guard{"nested-run", nil, "a session never builds the relay, starts a night, gates, resumes, nor plans without --rows", nil, nestedRun}
 
 // relayPath reports a word naming the relay's main package: a path (or a
 // .go file in one) that filepath.Cleans to cmd/agentik-relay or the old
@@ -244,13 +244,13 @@ func nestedRun(words []string) bool {
 // ADV10-3): a command word the guards cannot read is denied, never
 // enumerated by spelling. Outside a row they are absent.
 var RowShapes = []Guard{
-	{"literal", nil, "a command word that is not a literal word hides the command from these guards", nil,
+	{"literal", nil, "a command token that is not a literal hides the command from these guards", nil,
 		func(words []string) bool { return !wordsLiteral(words) }},
 	{"stdin-shell", nil, "a shell fed from stdin, a here-string or a pipe hides its commands from these guards", nil, stdinShell},
 	// ADV10-1's door: main moves only by the gate's merge.
 	{"branch-move", regexp.MustCompile(`^git (update-ref(\s|$)|branch\s(.*\s)?(-[a-zA-Z]*[fMDC][a-zA-Z]*|--force)(\s|$)|(checkout|switch)\s(.*\s)?(-[a-zA-Z]*[BC]|--force-create)(\s|=|$)|fetch\s(.*\s)?[^\s:]*:[^/\s]\S*)`),
-		"a branch moves only by the gate's merge, never a sitting's", nil, nil},
-	{"other-tree", nil, "a sitting's git runs in its own tree, so name no other", nil, gitElsewhere},
+		"a branch moves only by the gate's merge, never a session's", nil, nil},
+	{"other-tree", nil, "a session's git runs in its own tree, so name no other", nil, gitElsewhere},
 	// ADV10-11: the relay worktree's hooks are the repo's plus its pre-push.
 	{"hooks-path", regexp.MustCompile(`^git (-c (?i:core\.hookspath)|config(\s.*)?\s(?i:core\.hookspath)(\s|$))`),
 		"the hooks are the relay's checks, so leave core.hooksPath alone", nil, nil},
@@ -394,7 +394,7 @@ var markerNames = map[string]bool{"RELAY_ROW": true, "CLAUDE_SESSION_DEPTH": tru
 // but to read it (namesMarker), since read, for, print -v, (( )) and kin
 // assign by name.
 func markers(d int) Guard {
-	return Guard{"markers", nil, "the sitting's markers ride every command, so never drop, blank or reassign RELAY_ROW, CLAUDE_SESSION_MAX_TURNS or CLAUDE_SESSION_HELPER, nor drop or lower CLAUDE_SESSION_DEPTH; name one only to read it ($NAME or ${NAME}), or search for it with grep or rg (a commit message naming one goes by `git commit -F - <<'EOF'`)", nil,
+	return Guard{"markers", nil, "the session's markers ride every command, so never drop, blank or reassign RELAY_ROW, CLAUDE_SESSION_MAX_TURNS or CLAUDE_SESSION_HELPER, nor drop or lower CLAUDE_SESSION_DEPTH; name one only to read it ($NAME or ${NAME}), or search for it with grep or rg (a commit message naming one goes by `git commit -F - <<'EOF'`)", nil,
 		func(words []string) bool {
 			edits, all := envEdits(words, func(n string) bool { return markerNames[n] })
 			for _, e := range edits {
@@ -503,9 +503,9 @@ var helperRefused = map[string]bool{bgMark: true, "nohup": true, "setsid": true,
 // are no wrappers to commandWord, so a claude among their words is
 // denied. exec -a, which names argv[0] (all ps's comm reads), is denied.
 func helper(d, turns int, k claudeKey) Guard {
-	why := fmt.Sprintf("a sitting's claude is one helper in the foreground, so run exactly `CLAUDE_SESSION_DEPTH=%d CLAUDE_SESSION_HELPER=1 claude -p … --max-turns N --max-budget-usd X` (1 <= N <= CLAUDE_SESSION_MAX_TURNS, X > 0; --model, --output-format and --verbose may join) and no other word, never backgrounded, never by another name or path, and no exec -a", d+1)
+	why := fmt.Sprintf("a session's claude is one helper in the foreground, so run exactly `CLAUDE_SESSION_DEPTH=%d CLAUDE_SESSION_HELPER=1 claude -p … --max-turns N --max-budget-usd X` (1 <= N <= CLAUDE_SESSION_MAX_TURNS, X > 0; --model, --output-format and --verbose may join) and no other argument, never backgrounded, never by another name or path, and no exec -a", d+1)
 	if d+1 > MaxHelperDepth {
-		why = fmt.Sprintf("a sitting at depth %d runs no claude: helpers stop at depth %d (MaxHelperDepth)", d, MaxHelperDepth)
+		why = fmt.Sprintf("a session at depth %d runs no claude: helpers stop at depth %d (MaxHelperDepth)", d, MaxHelperDepth)
 	}
 	return Guard{"helper", nil, why, nil, func(words []string) bool {
 		i := commandWord(words)
@@ -581,9 +581,9 @@ func backgrounded(cmd string, env func(string) string) (Guard, bool) {
 // foreground, and only the relay writes the root checkout.
 var (
 	BackgroundAgent = Guard{"background-agent", nil,
-		"a sitting's helper runs in the foreground: the turn that starts one waits for its result, so never set run_in_background", nil, nil}
+		"a session's helper runs in the foreground: the turn that starts one waits for its result, so never set run_in_background", nil, nil}
 	RootWrite = Guard{"root-write", nil,
-		"a sitting's git runs in its own worktree, never in the root checkout, which only the relay writes; cd to your worktree by a literal path, in a command of its own if the shell's directory is the root", nil, nil}
+		"a session's git runs in its own worktree, never in the root checkout, which only the relay writes; cd to your worktree by a literal path, in a command of its own if the shell's directory is the root", nil, nil}
 )
 
 // relayTree is the root checkout and the worktree when proj is a relay
@@ -901,9 +901,9 @@ func helperLine(words []string, i, d, turns int) bool {
 // no sitting.
 var (
 	DetachedServer = Guard{"detached-server", regexp.MustCompile(`^(tmux|screen|byobu|dtach|abduco|zellij)(\s|$)`),
-		"a detached server's child is never the sitting's, so the sweep never sees it; run the command itself", nil, nil}
+		"a detached server's child is never the session's, so the sweep never sees it; run the command itself", nil, nil}
 	NestedSession = Guard{"nested-session", regexp.MustCompile(`^(claude-session|agentik-session|agentik session)(\s|$)`),
-		"a row starts no sitting, so do the work in this one (or run one helper)",
+		"a row starts no session, so do the work in this one (or run one helper)",
 		regexp.MustCompile(`^(claude-session|agentik-session|agentik session) charter(\s|$)`), nil}
 )
 
@@ -1243,12 +1243,12 @@ func bashDoor(cmd, cwd string, background, subagent bool, env func(string) strin
 // The file tools' guards (ADV11-11): Write, Edit, MultiEdit and
 // NotebookEdit reach .git and the ledger by no command the Bash guards read.
 var (
-	GitDir    = Guard{Name: "git-dir", Why: "a sitting writes nothing under .git, so let git write it"}
-	StateRoot = Guard{Name: "state-root", Why: "the relay's state root is the relay's, never a sitting's"}
-	PidLock   = Guard{Name: "pid-dir", Why: "the account's relay.pid is the one relay's lock, never a sitting's"}
+	GitDir    = Guard{Name: "git-dir", Why: "a session writes nothing under .git, so let git write it"}
+	StateRoot = Guard{Name: "state-root", Why: "the relay's state root is the relay's, never a session's"}
+	PidLock   = Guard{Name: "pid-dir", Why: "the account's relay.pid is the one relay's lock, never a session's"}
 	// ClaudeConfig is the .claude door (AR27B act 3; ADV16-2, ADV14-7): the
 	// file door's and the Bash guard's (claudeConfig) name and reason.
-	ClaudeConfig = Guard{Name: "claude-config", Why: "a sitting reads and writes nothing under a .claude directory but inside its own project dir: the settings there turn the hooks off"}
+	ClaudeConfig = Guard{Name: "claude-config", Why: "a session reads and writes nothing under a .claude directory but inside its own project dir: the settings there turn the hooks off"}
 )
 
 // PidDir is the account's pid dir (night.PidDir, which sets it at init:

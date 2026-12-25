@@ -10,12 +10,15 @@ import (
 	"syscall"
 	"time"
 
+	clilive "github.com/agentik-dev/cli-base/live"
+	"github.com/agentik-dev/cli-base/term"
+
 	"github.com/agentik-dev/agentik-relay/internal/effects"
 	"github.com/agentik-dev/agentik-relay/internal/relay"
 )
 
 // Clear is the watch's redraw (AR33 act 1): the cursor home and the screen
-// erased, ANSI, never a `clear` process.
+// erased, ANSI, never a `clear` process. Emitted only when m.Redraw is true.
 const Clear = "\x1b[H\x1b[2J"
 
 // StatusArgv is the session's first window (AR33 act 1): `<relay> status
@@ -84,18 +87,36 @@ func Liveness() func(pid int, started string) bool {
 // RelayOf's pid); then the dashboard once more, the relay's last write, and
 // Watch returns it. A night with no status yet is watched while its relay
 // is live. sleep and live are the caller's, so a test needs no real time.
-func Watch(w io.Writer, fs effects.FS, state, night string, every time.Duration, sleep func(time.Duration), live func(pid int, started string) bool) Status {
+func Watch(w io.Writer, fs effects.FS, state, night string, every time.Duration, sleep func(time.Duration), liveFn func(pid int, started string) bool) Status {
+	return WatchWith(w, fs, state, night, every, sleep, liveFn, term.Mode{Surface: term.Screen, Redraw: true})
+}
+
+// WatchWith runs Watch under mode m: when m.Redraw is true, each frame is
+// bracketed in DEC Mode 2026 synchronized update around Clear; when m.Redraw
+// is false (--plain, TERM=dumb, CI, or accessible mode), frames print without
+// ANSI escape sequences.
+func WatchWith(w io.Writer, fs effects.FS, state, night string, every time.Duration, sleep func(time.Duration), liveFn func(pid int, started string) bool, m term.Mode) Status {
+	first := true
 	for {
 		st := ReadStatus(fs, state, night)
 		ended := relay.NightTerminal(relay.NightState(st.State))
 		if !ended {
-			if pid, started := RelayOf(fs, state, st); !live(pid, started) {
+			if pid, started := RelayOf(fs, state, st); !liveFn(pid, started) {
 				ended = true
 				st = ReadStatus(fs, state, night) // a last write after the read above
 			}
 		}
-		fmt.Fprint(w, Clear)
-		PrintStatus(w, st)
+		if m.Redraw {
+			fmt.Fprint(w, clilive.SyncBegin, Clear)
+			PrintStatus(w, st)
+			fmt.Fprint(w, clilive.SyncEnd)
+		} else {
+			if !first {
+				fmt.Fprintln(w)
+			}
+			PrintStatus(w, st)
+		}
+		first = false
 		if ended {
 			return st
 		}

@@ -83,6 +83,8 @@ def _die(msg: str, code: int = 1, fix: str = ""):
             _ux_term().refusal_card(label="error", state=msg, fix=fix, next_command=bool(fix))
     else:
         print(f"error: {msg}", file=sys.stderr)
+        if fix:
+            print(f"    {fix}", file=sys.stderr)
     raise SystemExit(code)
 
 
@@ -392,7 +394,8 @@ def cmd_start(args) -> int:
         _die(str(e), 2)
     if not cfg:
         _die(f"unknown profile {args.config!r}. Known: "              # ss4 R5
-             f"{resolver.known(known, os.environ)}  (agentik session profile)")
+             f"{resolver.known(known, os.environ)}",
+             fix="agentik session profile")
     if _on_line(args.claude_args, "--model"):           # mt1 R7: the line's model wins
         cfg.model = cfg.effort = None
     elif _on_line(args.claude_args, "--effort"):
@@ -400,12 +403,24 @@ def cmd_start(args) -> int:
     here = launch.depth(os.environ)
     if here is None:
         _die(f"{launch.DEPTH_VAR}={os.environ[launch.DEPTH_VAR]!r} is not a depth; "
-             "refusing to start (unset it at a terminal).", 2)
+             "nothing started.", 2, fix=f"unset {launch.DEPTH_VAR}")
     child = here + 1
     if child > launch.MAX_DEPTH and not args.nested:
-        _die(f"this would start a session at depth {child} ({launch.DEPTH_VAR}="
-             f"{child - 1} here); a started session does not start another. "
-             "Pass --nested to allow it.", 2)
+        # A profile can also be an option value. If ambiguous, insert after the
+        # verb so we never split an option from its value or cross a separator.
+        given = args.start_argv
+        first = given.index("start") + 1
+        at = first
+        if given[first:].count(args.config) == 1:
+            at = given.index(args.config, first)
+            if "--" in given[first:at]:
+                at = first
+        fix = shlex.join(["agentik", "session", *given[:at], "--nested", *given[at:]])
+        reason = (f"this would start a session at depth {child} ({launch.DEPTH_VAR}="
+                  f"{child - 1} here); a started session does not start another.")
+        if term.clean(fix) != fix:
+            _die(reason + " Add --nested after start in your original command.", 2)
+        _die(reason, 2, fix=fix)
     try:
         l = launch.build(cfg, args.claude_args)
     except (launch.LaunchError, ValueError) as e:
@@ -993,13 +1008,16 @@ def cmd_rules(args) -> int:
 
 
 def cmd_charter(args) -> int:
-    """The sitting's charter: open, check, close (the shape of D10); show reads (in2)."""
+    """The session's charter: open, check, close (the shape of D10); show reads (in2)."""
     if getattr(args, "cont", False) and args.action != "open":
-        _die(f"charter --continue is read only with open, not {args.action}", 2)
+        _die(f"charter --continue works only with `open`, not `{args.action}`.", 2,
+             fix='agentik session charter open --continue "<goal>"')
     if getattr(args, "replace", False) and args.action != "open":
-        _die(f"charter --replace is read only with open, not {args.action}", 2)
+        _die(f"charter --replace works only with `open`, not `{args.action}`.", 2,
+             fix='agentik session charter open --replace "<goal>"')
     if getattr(args, "json", False) and args.action != "show":
-        _die(f"charter --json is read only with show, not {args.action}", 2)
+        _die(f"charter --json works only with `show`, not `{args.action}`.", 2,
+             fix="agentik session charter show --json")
     if args.action == "show":
         return _charter_show(args)
     if args.action == "check":
@@ -1096,8 +1114,9 @@ def cmd_charter(args) -> int:
               + shlex.quote(os.path.abspath(path)))
         # S39: the then: line stays byte-stable for its callers; the optional state is said
         # beside it, on stderr.
-        print("note: add --state <file> to that checkpoint to hand the successor its state "
-              "(optional; its shape is in RUNBOOK \"Restarting a sitting\")", file=sys.stderr)
+        if not _codex_checkpoint():
+            print('See RUNBOOK "Restarting a sitting" for the state file rules.',
+                  statefile.ADVICE, sep="\n", file=sys.stderr)
     return 0
 
 
@@ -1462,7 +1481,7 @@ def _set_fill(args) -> int:
     word = args.value
     if args.save or args.config:
         _die("fill is this session's alone: --save and --config are refused, and no "
-             "configuration, profile or config layer keeps a fill word")
+             "configuration, profile or config layer keeps a fill override")
     if word not in fill.WORDS + ("off",):
         _die("fill takes reset, opus or off", 2)
     if word == "off" and args.until is not None:
@@ -1477,7 +1496,7 @@ def _set_fill(args) -> int:
     sid = sessionconfig.session_id()
     if not sid:
         _die("not inside a Claude Code session ($CLAUDE_CODE_SESSION_ID is unset), so "
-             "there is no session to scope a fill word to")
+             "there is no session to scope a fill override to")
     name = _chain_name()
     home = chain.home(resolver.state_dir(os.environ), name) if name else None
     if word == "off":
@@ -1562,7 +1581,7 @@ def _family_or_die(value: str) -> None:
     """Round 1 F7: a model word is letters, digits and `._/[]-` alone, and names a family;
     refused before any write."""
     if not tiers.MODEL_WORD.fullmatch(value) or tiers.family(value) is None:
-        _die(f"{value[:40]!r} names no model: a model word is letters, digits and . _ / [ ] - "
+        _die(f"{value[:40]!r} names no model: a model name uses letters, digits and . _ / [ ] - "
              f"and names a family ({', '.join(tiers.ORDER)})", 2)
 
 
@@ -1892,22 +1911,25 @@ def _respawn_check(args) -> tuple[str, str, str, str | None] | None:
     if not (args.respawn or args.charter or args.state):
         return None
     if args.state and not args.respawn:
-        _die("checkpoint --state FILE is read only with --respawn; add --respawn", 2)
+        _die("checkpoint --state FILE works only with `--respawn`.", 2,
+             fix="agentik session checkpoint --respawn --charter <file> --state <file>")
     if not args.charter:
         a = records.answer(os.getcwd())             # rr5a R5: no charter to name
         if records.state(a) in ("unset", "broken"):
             _die(f"checkpoint --respawn: {records.line(a)}", 2)
-        _die("checkpoint --respawn needs --charter FILE, the sitting's charter "
-             "(there is no default)", 2)
+        _die("checkpoint --respawn needs --charter FILE, the session's charter "
+             "(there is no default).", 2,
+             fix="agentik session checkpoint --respawn --charter <file>")
     if not args.respawn:
-        _die("checkpoint --charter FILE is read only with --respawn; add --respawn", 2)
+        _die("checkpoint --charter FILE works only with `--respawn`.", 2,
+             fix="agentik session checkpoint --respawn --charter <file>")
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     if not hooks._SID.match(sid):
         _die("checkpoint --respawn: $CLAUDE_CODE_SESSION_ID is not a session id; "
-             "only a sitting marks its own close", 2)
+             "only a session marks its own close.", 2)
     if os.environ.get("CLAUDE_SESSION_HELPER") == "1":
         _die("checkpoint --respawn is refused in a helper (CLAUDE_SESSION_HELPER=1); "
-             "only the sitting marks its own close", 2)
+             "only the main session marks its own close.", 2)
     path = os.path.abspath(args.charter)
     try:
         with open(path, "rb") as fh:
@@ -1934,8 +1956,8 @@ def _respawn_check(args) -> tuple[str, str, str, str | None] | None:
               "(git status failed or timed out); the respawn goes on", file=sys.stderr)
     elif st and st is not gitinfo._NOT_A_REPO and (
             st == "??" or not (args.commit and _named(path, getattr(args, "paths", None)))):
-        _die(f"checkpoint --respawn: {path} is not committed; commit it first: "
-             f"{_commit_line(path)}", 2)
+        _die(f"checkpoint --respawn: {path} is not committed; nothing recorded.", 2,
+             fix=_commit_line(path))
     src = _state_check(args.state) if args.state else None
     return sid, path, hashlib.sha256(raw).hexdigest(), src
 
@@ -2220,6 +2242,11 @@ def _commit_named(workdir: str, paths: list, msg: str, given=None) -> str | None
          f"checkpoint --commit {again}", code)
 
 
+def _codex_checkpoint() -> bool:
+    return bool(os.environ.get("AGENTIK_HOST") == "codex" or os.environ.get("AGENTIK_CODEX_CHAIN")
+                or os.environ.get("CODEX_THREAD_ID"))
+
+
 def cmd_checkpoint(args) -> int:
     paths = list(getattr(args, "paths", None) or [])
     if args.commit and not paths:
@@ -2230,8 +2257,7 @@ def cmd_checkpoint(args) -> int:
     if getattr(args, "waiting_owner", False) and args.respawn:
         _die("checkpoint --waiting-owner marks a pause for the owner and is never a RESPAWN "
              "close; drop one of the two flags", 2)
-    if (os.environ.get("AGENTIK_HOST") == "codex" or os.environ.get("AGENTIK_CODEX_CHAIN")
-            or os.environ.get("CODEX_THREAD_ID")):
+    if _codex_checkpoint():
         from . import codex_chain
         if not args.commit or args.state or args.waiting_owner:
             _die("Codex checkpoint needs --commit FILE --respawn --charter FILE", 2)
@@ -2299,6 +2325,7 @@ def cmd_checkpoint(args) -> int:
     if respawn:                                         # s2-stop-hook-names-respawn R3
         print(f"past the checkpoint line: close with `{respawn}` in a foreground call of its "
               "own, the charter's Next act opening RESPAWN:")
+        print(statefile.ADVICE, file=sys.stderr)
     if mark:
         sid, path, sha, src = mark
         _state_handoff(sid, src)
@@ -2500,6 +2527,39 @@ def _rejoin(args) -> int:
                        unsent=unsent, look=lambda: _charter_folder_now(cwd)).run()
 
 
+def cmd_style(args) -> int:
+    from . import styles
+    cwd, env = os.getcwd(), os.environ
+    try:
+        if args.action == "init":
+            if args._ux_flags.get("no_input"):
+                _die("session style init requires confirmation at a terminal", 2)
+            styles.init(args.name, cwd, env)
+        else:
+            selected = (styles.resolve(args.name, cwd, env) if args.pinned is None else
+                        styles.pinned(args.name, args.pinned, cwd, env))
+            print(selected.text, end="" if selected.text.endswith("\n") else "\n")
+    except styles.StyleError as exc:
+        _die(str(exc), 2)
+    return 0
+
+
+def _style_preview(args, env, role, mode):
+    from . import styles
+    try:
+        selected = styles.resolve(args.style, os.getcwd(), env)
+    except styles.StyleError as exc:
+        _die(str(exc), 2)
+    print(f"host={args.host} role={role} mode={mode} style={selected.name} "
+          f"version={selected.version} sources={','.join(selected.sources)}")
+    return 0
+
+
+def _offer_style(args, env, profile=None):
+    from . import styles
+    return not args._ux_flags.get("no_input") and styles.eligible(env, profile)
+
+
 def _codex_session(cwd, env) -> dict:
     """The resolved session section a Codex chain reads, as its chain resolves it."""
     from . import chain
@@ -2555,11 +2615,26 @@ def _run_codex(args) -> int:
     except resolver.ResolveError as e:
         _die(f"{RUN}: {e}", 2)
     text = codex_chain.prompt(sect["run"]["prompt"])
+    style = getattr(args, "style", None)
+    offer = False
+    if style:
+        from . import style_args
+        try:
+            style_args.codex(given)
+        except ValueError as exc:
+            _die(str(exc), 2)
+        # Include the guidance and the fixed-size chain tag in the styled prompt bound.
+        reserve = len(style_args.guidance(style, "0" * 64)) + 1 + len(codex_chain.tag(name))
+        if len(text) + reserve > codex_chain.PROMPT_MAX:
+            _die(f"{RUN}: styled prompt exceeds {codex_chain.PROMPT_MAX} characters", 2)
+        offer = _offer_style(args, env, sect["profile"])
     if "\0" in text or len(text) > codex_chain.PROMPT_MAX:
         _die(f"{RUN}: run.prompt is longer than {codex_chain.PROMPT_MAX} characters or holds "
              "a NUL", 2)
     d = (sect.get("charter") or {}).get("dir") or "history/sittings"
     if dry:
+        if style:
+            return _style_preview(args, env, sect["profile"], "interactive")
         import shutil
         program = shutil.which("codex", path=env.get("PATH")) or "codex"
         if unattended:
@@ -2577,6 +2652,7 @@ def _run_codex(args) -> int:
     return codex_chain.Chain(name, given, text, resolver.state_dir(env), codex_chain.Effects(),
                              lambda: chain.run_guards(cwd, env, flags), cwd=cwd,
                              charter_dir=d, flags=flags, unattended=unattended,
+                             style=style, offer_style=offer,
                              argv=["agentik", "session", *args.raw_argv]).run()
 
 
@@ -2607,16 +2683,89 @@ def _status_codex(args) -> int:
     return code
 
 
+def _run_harness(args) -> int:
+    """Give the existing interactive supervisor the terminal and the host's arguments."""
+    import shutil
+    from . import chain, codex_chain
+
+    host = args.host
+    for name in ("chain", "profile", "floor", "rejoin"):
+        if getattr(args, name, None) is not None:
+            _die(f"session run: --{name} is unsupported for --host {host}", 2)
+    argv = ["agentik-harness", "session", "--driver", host, "--auto-rotate"]
+    for name, flag in (("cap", "--max-rotations"), ("settle", "--quiet-seconds")):
+        value = getattr(args, name, None)
+        if value is not None:
+            argv.extend([flag, str(_respawn_flag(name, value))])
+    style = getattr(args, "style", None)
+    env = dict(os.environ)
+    if style:
+        from . import style_args
+        try:
+            mode = style_args.agy(args.claude_args)
+        except ValueError as exc:
+            _die(str(exc), 2)
+        if args.dry_run:
+            return _style_preview(args, env, "driver", mode)
+    elif args.claude_args:
+        argv.extend(["--", *args.claude_args])
+    if args.dry_run:
+        print(shlex.join(argv))
+        return 0
+
+    marks = ("AGENTIK_CHAIN", "AGENTIK_SUPERVISOR_PID", "AGENTIK_LAUNCH_ID",
+             "AGENTIK_SESSION_ID", "AGENTIK_INTERACTIVE_WRAPPER", "AGENTIK_AUGGIE_LAUNCH",
+             "ANTIGRAVITY_CONVERSATION_ID", "AUGGIE_SESSION_ID", "AUGMENT_SESSION_ID")
+    if (codex_chain.marks(env) or any(env.get(key) for key in marks)
+            or env.get("AGENTIK_ROLE") not in (None, "", "driver")):
+        _die("session run: inside an agent session. Start from a plain terminal", 2)
+    if not chain.on_tty():
+        _die("session run: stdin and stdout must be a terminal", 2)
+    search = os.pathsep.join([env.get("PATH", os.defpath), str(Path.home() / ".local/bin")])
+    binary = shutil.which(argv[0], path=search)
+    if not binary:
+        _die("session run: cannot find agentik-harness. Install the harness or check PATH", 2)
+    key = host.upper() + "_BIN"
+    command = env.get(key) or host
+    executable = shutil.which(command, path=search)
+    if not executable:
+        _die(f"session run: cannot find {host} executable {command!r}. Check {key} and PATH", 2)
+    if style:
+        from . import styles
+        offer = (mode == "interactive" and _offer_style(args, env)
+                 and "--" not in args.claude_args)
+        try:
+            selected = styles.resolve(style, os.getcwd(), env, offer=offer, pin=True)
+        except styles.StyleError as exc:
+            _die(str(exc), 2)
+        # Keep the wrapper delimiter even when agy has no options. An older harness
+        # must refuse the internal option instead of sending it on to the host.
+        argv.extend([f"--session-style={style}:{selected.version}", "--", *args.claude_args])
+    env.update(AGENTIK_HOST=host, AGENTIK_DRIVER=host, AGENTIK_SESSION_MODE="interactive")
+    env[key] = executable
+    try:
+        os.execve(binary, argv, env)
+    except OSError as exc:
+        _die(f"session run: cannot start agentik-harness: {exc}", 2)
+
+
 def cmd_run(args, extra_env=None) -> int:
     """`agentik session run`: start claude, and restart it at each confirmed RESPAWN
     close (respawn-r1 §3). Every refusal before the first start exits 2 with one line.
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
     every start carries; None, as `run` itself passes, changes nothing."""
     from . import chain
+    if getattr(args, "style", None):
+        if args.host not in ("codex", "agy"):
+            _die("--style requires --host codex or --host agy", 2)
+        if args.unattended or args.diagnose:
+            _die("--style is unsupported with --unattended or --diagnose", 2)
     if getattr(args, "host", None) == "codex":          # row s2-codex-respawn K1
         return _run_codex(args)
     if getattr(args, "unattended", False) or getattr(args, "diagnose", False):
         _die("--unattended and --diagnose require --host codex", 2)
+    if getattr(args, "host", None) in ("agy", "auggie"):
+        return _run_harness(args)
     if getattr(args, "rejoin", None) is not None:
         return _rejoin(args)
     env = dict(os.environ)
@@ -2700,8 +2849,9 @@ def _security_models(args) -> int:
     session's resolved `helpers.model`, then `pin <id>: <n> helpers, <k> differ`. The session
     is this one (`CLAUDE_CODE_SESSION_ID`, no newest-session fallback), its transcript
     meter.json's; with --transcript, that file and its stem's session. Exit 0 where one or
-    more helper is found and all match, 1 where any differs or none is found, 2 with one line
-    for no session, no transcript, no pin or a read that fails."""
+    more helper is found and all match, 1 where any differs or none is found, 2 for no session,
+    no transcript, no configured model or a read that fails. With no session the error
+    includes a fix line naming --transcript."""
     from . import security
     name = "security-review models"
     if args.harden or args.areas or args.dry_run or len(args.claude_args) > 1:
@@ -2713,8 +2863,9 @@ def _security_models(args) -> int:
     else:
         sid = sessionconfig.session_id()
         if not sid:
-            _die(f"{name}: no session id (CLAUDE_CODE_SESSION_ID is not set): run it in the "
-                 "review's session, or give --transcript <path>", 2)
+            _die(f"{name}: no session id (CLAUDE_CODE_SESSION_ID is not set); run inside "
+                 "the review session or pass --transcript.", 2,
+                 fix="agentik session security-review models --transcript <path>")
         m = meter.load(resolver.session_dir(resolver.state_dir(env), sid)) or {}
         t = m.get("transcript") if isinstance(m, dict) else None
         tp = t.get("path") if isinstance(t, dict) else None
@@ -2724,8 +2875,8 @@ def _security_models(args) -> int:
                                           "named by this session's meter.json"), 2)
     pin = hooks._session_pin(sid, env)
     if not pin:
-        _die(f"{name}: no pin: session {hooks._token(sid)}'s resolved profile sets no "
-             "helpers.model", 2)
+        _die(f"{name}: no configured model: session {hooks._token(sid)}'s resolved profile "
+             "sets no helpers.model", 2)
     try:
         seen = security.helper_models(tp)
     except security.Unread as e:
@@ -2754,8 +2905,8 @@ def cmd_security_review(args) -> int:
     if args.claude_args[:1] == ["models"] and raw[at:at + 1] == ["models"]:
         return _security_models(args)
     if args.transcript:
-        _die(f"{name}: --transcript is read only with models: agentik session security-review "
-             "models --transcript <path>", 2)
+        _die(f"{name}: --transcript works only with `models`.", 2,
+             fix="agentik session security-review models --transcript <path>")
     dry = bool(args.dry_run)
     try:
         picked = security.areas(args.areas)
@@ -2971,7 +3122,8 @@ def cmd_gate(args) -> int:
     if verb == "wait" and args.chain:
         return _gate_wait_chain(root, args, env)
     if verb == "wait" and args.id is None:
-        _die("gate wait: an id is wanted, or --chain", 2)
+        _die("gate wait requires a gate id or --chain.", 2,
+             fix="agentik session gate status")
     if verb == "wait":
         own = _own_entry(root, env)
         target = next((e for e in gate.entries(root) if e["id"] == args.id), None)
@@ -2996,8 +3148,8 @@ def cmd_gate(args) -> int:
     if verb == "show":                                    # gs1-gate-env, G4
         doc = gate.show(root, args.id)
         if doc is None:
-            _die(f"gate show: no gate {args.id[:40]!r} under {gate.gate_dir(root)}; "
-                 "agentik session gate status lists them", 2)
+            _die(f"gate show: no gate {args.id[:40]!r} under {gate.gate_dir(root)}.", 2,
+                 fix="agentik session gate status")
         print(json.dumps(doc, indent=2), flush=True)
         return 0
     if verb == "import-results" and args.check:           # s2-gate-import-drift R3, R5
@@ -3624,15 +3776,15 @@ def _gate_wait_chain(root, args, env) -> int:
     sid = env.get("CODEX_THREAD_ID" if (name or "").startswith(gate.CODEX_PREFIX)
                   else "CLAUDE_CODE_SESSION_ID") or ""
     if gate.chain_taker(root, env, sid) != name or not name:
-        _die("gate wait --chain: this session is not its chain's sitting; wait by id: "
-             "agentik session gate wait <id>", 2)
+        _die("gate wait --chain: this session is not its chain's active session.", 2,
+             fix="agentik session gate wait <id>")
     from . import codex_process
     with codex_process.awake(name.startswith(gate.CODEX_PREFIX)):
         rc, n = gate.wait_chain(root, name, sid, timeout=args.timeout)
     if rc == 2:
         _die(f"gate wait --chain: chain {name} has no open job and no line", 2)
     if rc == 1 and gate.sitting_closed(root, sid):      # brief 2, R4: a line may wait
-        _die("gate wait --chain: this sitting has closed; the chain's lines wait for the "
+        _die("gate wait --chain: this session has closed; the chain's messages wait for the "
              "successor", 1)
     if rc == 1:
         _die(f"gate wait --chain: no line of chain {name} after {args.timeout:g} s", 1)
@@ -3648,11 +3800,11 @@ def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False, *, 
                                   os.environ.get("AGENTIK_CODEX_CHAIN"))):
         rc, result = gate.wait(root, gid, timeout=timeout, follow=True, observe=observe)
     if rc == 2:
-        _die(f"gate wait: no gate {gid[:40]!r} under {gate.gate_dir(root)}; "
-             "agentik session gate status lists them", 2)
+        _die(f"gate wait: no gate {gid[:40]!r} under {gate.gate_dir(root)}.", 2,
+             fix="agentik session gate status")
     if rc == 1:
-        _die(f"gate wait: {gid} is still queued or running after {timeout:g} s; "
-             "agentik session gate status shows it", 1)
+        _die(f"gate wait: {gid} is still queued or running after {timeout:g} s.", 1,
+             fix="agentik session gate status")
     print(json.dumps(result, indent=2) if as_json else gate.wait_line(result), flush=True)
     gate.say_store_failed(result)
     # Packet FW2 R1: wait's own 2 and 1 print nothing on stdout, so a line there marks the
@@ -3685,7 +3837,7 @@ class _Parser(argparse.ArgumentParser):
     def print_help(self, file=None):
         target = sys.stdout if file is None else file
         t = _make_term(_ACTIVE_FLAGS, out=target, err=sys.stderr)
-        t.help_page(self.format_help(), version=SEMVER, tool_name="agentik session")
+        _show_help(t, self.format_help())
 
     def _get_value(self, action, arg_string):
         return super()._get_value(action, arg_string.lstrip("\0"))
@@ -3820,12 +3972,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
     st2 = sub.add_parser("start", help="launch claude with a named configuration, and "
-                                       "restart it at each RESPAWN close",
+                                       "restart it on each RESPAWN close",
                          description="Launch claude with a named configuration. At a "
-                                     "terminal, on the seat lane, outside any session, start "
-                                     "also restarts the sitting at each RESPAWN close, as run "
-                                     "does: a restart sends run.prompt, never the first "
-                                     "prompt. Any other start runs claude with no launcher.")
+                                     "terminal, outside any session, with no local models, "
+                                     "start also restarts the session on each RESPAWN close, "
+                                     "as run does. A restart sends run.prompt, never the first prompt. "
+                                     "Any other start runs claude with no launcher.")
     st2.add_argument("config")
     st2.add_argument("-n", "--dry-run", action="store_true",
                      help="print the command instead of running it")
@@ -3833,7 +3985,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="allow a start from inside a started session (depth 2 or more)")
     st2.add_argument("--no-launcher", action="store_true",
                      help="run claude in this process's place, so nothing restarts the "
-                          "sitting at a RESPAWN close")
+                          "session on a RESPAWN close")
     st2.add_argument("--max-turns", type=_positive_int, metavar="N",
                      help="pass --max-turns N to claude; the meter's turn ceiling "
                           "becomes the smaller of N and the profile's")
@@ -3865,7 +4017,7 @@ def build_parser() -> argparse.ArgumentParser:
     ds.set_defaults(func=cmd_describe)
 
     ic = sub.add_parser("install-cli", help="give the terminal the CLI: freeze this code, write "
-                        "the launcher in ~/.local/bin and the agentik door, refresh the old "
+                        "the launcher and agentik wrapper in ~/.local/bin, refresh the old "
                         "name's link where one of ours stands, and prune")
     ic.add_argument("--prefix", help="instead of $HOME/.local")
     ic.add_argument("--force", action="store_true", help="place this tree even over a newer "
@@ -3897,15 +4049,15 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--config", metavar="NAME")
     se.add_argument("--until", metavar="TIME",
                     help="with fill reset or fill opus, never with fill off; with cap or "
-                         "tier.<role>: the zoned ISO time the word ends at, as "
+                         "tier.<role>: the zoned ISO time the override ends at, as "
                          "2026-11-10T18:00-08:00")
     se.set_defaults(func=cmd_set)
 
     cm = sub.add_parser("commit", help="add by explicit path, run the check, commit on green")
     cm.add_argument("paths", nargs="*", help="each path to commit, as git takes it from the cwd")
     cm.add_argument("--check", required=True, metavar="CMD",
-                    help="the check, one string split as a shell would (no shell); its first "
-                         "word make or gmake runs it as a gate job")
+                    help="the check, one string split as a shell would (no shell); a leading "
+                         "make or gmake runs it as a gate job")
     cm.add_argument("--message-file", required=True, metavar="FILE", help="the commit message")
     cm.add_argument("--session", metavar="SID",
                     help="the session told of a gate check (default: $CLAUDE_CODE_SESSION_ID)")
@@ -3914,7 +4066,9 @@ def build_parser() -> argparse.ArgumentParser:
     cm.add_argument("--in-job", metavar="DIR", help=argparse.SUPPRESS)  # the queued call's job
     cm.set_defaults(func=cmd_commit)
 
-    cp = sub.add_parser("checkpoint", help="mark a handoff-ready point")
+    cp = sub.add_parser("checkpoint", help="mark a handoff-ready point",
+                        formatter_class=argparse.RawDescriptionHelpFormatter,
+                        epilog="Codex checkpoints do not accept --state.\n" + statefile.ADVICE)
     cp.add_argument("paths", nargs="*",
                     help="with --commit, each path to commit, as git takes it from the cwd")
     cp.add_argument("-m", "--message")
@@ -3924,19 +4078,19 @@ def build_parser() -> argparse.ArgumentParser:
                          "outside the clone, the record paths are a second commit, in the "
                          "records folder's own repository")
     cp.add_argument("--respawn", action="store_true",
-                    help="mark a RESPAWN close, the sitting's last act: the charter's "
+                    help="mark a respawn close, the session's last act: the charter's "
                          "Next act must open on RESPAWN (needs --charter)")
     one = cp.add_mutually_exclusive_group()     # mh1c R3 (design/48 1.1): --handoff is --charter
     one.add_argument("--charter", dest="charter", metavar="FILE",
-                     help="the sitting's charter, read for --respawn")
+                     help="the session's charter, read for --respawn")
     one.add_argument("--handoff", dest="charter", metavar="FILE",
                      help="the same as --charter: the handoff note, read for --respawn")
     cp.add_argument("--h", action="help", help=argparse.SUPPRESS)  # fix 1 F3: help, as at main
     cp.add_argument("--waiting-owner", action="store_true",
-                    help="mark the sitting as paused for the owner's reply or a command in the "
+                    help="mark the session as paused for the owner's reply or a command in the "
                          "owner's terminal, so the next Stop below the handover line passes")
     cp.add_argument("--state", metavar="FILE",
-                    help="with --respawn, optional: the sitting's state for its successor "
+                    help="Claude Code only, optional with --respawn: state for the successor "
                          "(a title line, then ## Helpers, ## Gates, ## Last acts and ## Read "
                          "first, under 8192 bytes), checked, then copied to the chain home")
     cp.add_argument("--pending-gate", action="append", default=[], metavar="ID",
@@ -3959,13 +4113,13 @@ def build_parser() -> argparse.ArgumentParser:
     one.add_argument("--transcript", metavar="PATH",
                      help="parse this transcript once; write nothing")
     one.add_argument("--all", action="store_true",
-                     help="every sitting a hook stamped in the last 30 min: its id, zone, "
-                          "percents and profile, newest first; --json the sittings read")
+                     help="every session a hook stamped in the last 30 min: its id, zone, "
+                          "percents and profile, newest first; --json the sessions read")
     sm.set_defaults(func=cmd_status)
 
     sd = sub.add_parser("schedule", help="advice, a read: each login's balance of Fable and "
                         "Opus and its rate, who spent it by tree, the gate's queue by repo, "
-                        "and a word for each tree that ran a coordinator this week")
+                        "and a summary for each tree that ran a coordinator this week")
     sd.add_argument("--json", action="store_true", help="print agentik.session.schedule/1")
     sd.set_defaults(func=cmd_schedule)
 
@@ -4018,7 +4172,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "then claude_md_bytes (--since reads the rows only; a hook row has no time)")
     rp.set_defaults(func=cmd_report)
 
-    ch = sub.add_parser("charter", help="the sitting's charter: open, check, close; show "
+    ch = sub.add_parser("charter", help="the session's charter: open, check, close; show "
                                          "reads each repo's newest, writing nothing")
     ch.add_argument("action", choices=["open", "check", "close", "show"])
     ch.add_argument("args", nargs="*", metavar="GOAL|FILE|REPO")
@@ -4031,7 +4185,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="open: adopt today's newest charter of the same suffix while under "
                          "3,584 bytes, writing nothing to it; else open the next")
     ch.add_argument("--replace", action="store_true",
-                    help="open: take this sitting's record off a charter still open in the "
+                    help="open: take this session's record off a charter still open in the "
                          "same directory, recording the file it replaced")
     ch.set_defaults(func=cmd_charter)
 
@@ -4058,7 +4212,7 @@ def build_parser() -> argparse.ArgumentParser:
     sr.add_argument("claude_args", nargs="*",
                     help="claude's options after --, sent the same at every start; no prompt; "
                          "or `models` alone, first: print each helper's model ids against the "
-                         "pin and exit 0, 1 on a mismatch or none found, 2 on no session")
+                         "configured model and exit 0, 1 on a mismatch or none found, 2 on no session")
     sr.set_defaults(func=cmd_security_review)
 
     cs = sub.add_parser("codex-statusline", help="a Codex status line provider (a stdio MCP "
@@ -4066,22 +4220,38 @@ def build_parser() -> argparse.ArgumentParser:
                         "and pick it in /statusline")
     cs.set_defaults(func=cmd_codex_statusline)
 
-    rn = sub.add_parser("run", help="start claude, and restart it at each RESPAWN "
-                                     "close (the chain); `akt` is `run` with its words as "
-                                     "claude's")
+    from .styles import NAMES as style_names
+    style = sub.add_parser("style", help="preview or tailor design and execution guidance",
+                           description="Preview or tailor design and execution guidance for "
+                                       "this project. Select it explicitly with run --style.")
+    actions = style.add_subparsers(dest="action", required=True)
+    show = actions.add_parser("show", help="print the effective style without changing files")
+    show.add_argument("name", choices=style_names)
+    show.add_argument("--pinned", metavar="VERSION", help="read the version used by a session")
+    init = actions.add_parser("init", help="preview and confirm a project focus without overwriting")
+    init.add_argument("name", choices=style_names)
+    style.set_defaults(func=cmd_style)
+
+    rn = sub.add_parser("run", help="start a supervised session (default claude)",
+                        description="Start Claude, Codex, agy or Auggie. For agy and Auggie "
+                                    "the harness switches after an idle handoff. Use --cap and "
+                                    "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",
                     help="print the first start's command instead of starting the chain")
     rn.add_argument("--rejoin", nargs="?", const=True, metavar="SID",
-                    help="alone: resume the sitting a closed window left, under its chain's "
+                    help="alone: resume the session a closed window left, under its chain's "
                          "saved start (default: the chain of this folder that stopped last, "
                          "within 24 h)")
     rn.add_argument("--unattended", action="store_true",
                     help="require verified Codex guards and disable prompts")
     rn.add_argument("--diagnose", action="store_true",
                     help="print read-only Codex readiness checks, without launching")
-    rn.add_argument("--host", choices=("claude", "codex"),
-                    help="codex: start `codex` and restart it at each RESPAWN charter "
-                         "(the arguments after -- are codex's options)")
+    rn.add_argument("--host", choices=("claude", "codex", "agy", "auggie"),
+                    help="choose the host. agy and auggie enable automatic rotation. "
+                         "Give host arguments after --")
+    rn.add_argument("--style", choices=style_names,
+                    help="use design or execution guidance with interactive codex or agy "
+                         "(including agy print). Dry runs list sources without project text.")
     rn.add_argument("--chain", metavar="NAME",
                     help="the chain's name (default: <cwd name>-<profile or none>)")
     rn.add_argument("--profile", metavar="NAME",
@@ -4090,11 +4260,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "is under starter, which never restarts")
     rn.add_argument("--cap", metavar="N", help="restarts in any 24 h (respawn.cap)")
     rn.add_argument("--floor", metavar="S",
-                    help="seconds a sitting runs before it may restart (respawn.floor)")
+                    help="seconds a session runs before it may restart (respawn.floor)")
     rn.add_argument("--settle", metavar="S",
                     help="seconds the turn's end stands before the signal (respawn.settle)")
     rn.add_argument("claude_args", nargs="*",
-                    help="claude's arguments after --, sent the same at every start")
+                    help="host arguments after --")
     rn.set_defaults(func=cmd_run)
 
     gt = sub.add_parser("gate", help="the gate queue: one running per repo under a load "
@@ -4149,14 +4319,15 @@ def build_parser() -> argparse.ArgumentParser:
     gd = gsub.add_parser("drop", help="take a queued gate job out, its result exit 130 and its "
                                        "line 'dropped'; a running job is not touched (exit 1)")
     gd.add_argument("id")
-    gs = gsub.add_parser("show", help="print one queued or running entry as JSON, the names "
-                                      "and no value of the environment; a command's own "
-                                      "words are kept; a done job's result")
+    gs = gsub.add_parser("show", help="print one queued or running entry as JSON, showing "
+                                      "environment variable names without their values. A "
+                                      "command's own arguments are kept as typed. For a "
+                                      "completed job, print its result")
     gs.add_argument("id")
     gw = gsub.add_parser("wait", help="wait for a gate's result and print its line")
     gw.add_argument("id", nargs="?")
     gw.add_argument("--chain", action="store_true",
-                    help="wait for a line of this chain's inbox (the chain's sitting alone)")
+                    help="wait for a line of this chain's inbox (the chain's session alone)")
     gw.add_argument("--timeout", type=float, metavar="SECONDS",
                     help="give up after SECONDS (exit 1)")
     gw.add_argument("--json", action="store_true", help="print result.json")
@@ -4204,7 +4375,7 @@ def build_parser() -> argparse.ArgumentParser:
     _wall_or_timeout(gn, "cut the train after SECONDS (default: gate.wall, 5400)")
     gn.add_argument("--push", action="store_true",
                     help="after an ok train line, push main's head as gate publish does; a "
-                         "main sitting alone")
+                         "main session alone")
     gn.add_argument("--install", action="store_true",
                     help="after the push, or an ok train line with no --push, install the "
                          "plugin as gate land --install does")
@@ -4214,7 +4385,7 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--in-job", action="store_true", help=argparse.SUPPRESS)
     gp = gsub.add_parser("publish", help="prove main's head checked green by a gate result, run "
                                           "the repo's hygiene on it and its range, and push that "
-                                          "sha to main's upstream; a main sitting alone")
+                                          "sha to main's upstream; a main session alone")
     gp.__class__ = _PublishParser    # R1: its own errors are the usage line
     gp.add_argument("repos", nargs="*", metavar="repo",
                     help="a bare name is that checkout in ~/code, else the one a folder below")
@@ -4245,11 +4416,11 @@ def build_parser() -> argparse.ArgumentParser:
     gv.add_argument("--root", help=argparse.SUPPRESS)
     gt.set_defaults(func=cmd_gate)
 
-    ln = sub.add_parser("line", help="a line between sittings: send a file's pointer, or one "
+    ln = sub.add_parser("line", help="a message between sessions: send a file's pointer, or one "
                                       "line of text, to a checkout; list, show, close")
     lsub = ln.add_subparsers(dest="line_verb", required=True, metavar="send|list|inbox|show|close")
     ls_ = lsub.add_parser("send", help="send a file of this checkout, or one line of text, "
-                                       "to another checkout's sitting; print the line's id")
+                                       "to another checkout's session; print the line's id")
     ls_.add_argument("checkout", help="the checkout's top level the line is addressed to")
     lsg = ls_.add_mutually_exclusive_group(required=True)
     lsg.add_argument("--file", metavar="PATH",
@@ -4695,6 +4866,17 @@ exit codes:
 """
 
 
+def _show_help(t: term.Term, text: str) -> None:
+    # On a terminal, help_page treats the timestamp's colon as a section heading.
+    # Print the example literally in both checkpoint help and the combined page.
+    before, example, after = text.partition(statefile.EXAMPLE)
+    t.help_page(before, version=SEMVER, tool_name="agentik session")
+    if example:
+        t.put(example + "\n", err=False)
+        if after.strip():
+            t.help_page(after.removeprefix("\n"), version=SEMVER, tool_name="agentik session")
+
+
 def _run_help(rest: list[str], parser: argparse.ArgumentParser, t: term.Term) -> int:
     topic = rest[1] if len(rest) > 1 else ""
     if not topic:
@@ -4708,7 +4890,7 @@ def _run_help(rest: list[str], parser: argparse.ArgumentParser, t: term.Term) ->
         for name, sp in _verbs(parser).items():
             if name not in HIDDEN_VERBS:
                 chunks.append(sp.format_help().rstrip())
-        t.help_page("\n\n".join(chunks), version=SEMVER, tool_name="agentik session")
+        _show_help(t, "\n\n".join(chunks))
         return 0
     if topic in _verbs(parser):
         parser.parse_args([topic, "--help"])
@@ -4775,6 +4957,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(2)
         args = parser.parse_args(rest)
         args.raw_argv = rest             # `run` prints its own start line from it
+        if args.func is cmd_start:
+            args.start_argv = raw
         args._ux_flags = flags
         return args.func(args)
     finally:

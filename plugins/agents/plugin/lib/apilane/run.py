@@ -356,37 +356,47 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         return finish("wall", "wall:127", 127, 0.0, False, None)
     finally:
         child_env = None
-    if began is not None:
-        began(child)
-    record["pid"] = child.pid
-    record["pid_started"] = _proc.started(child.pid)
-    if record["pid_started"]:   # R41: what a detached stop reads, never run.json
-        _write_json(_runs.turn_at(run_dir), {"pid": child.pid,
-                                             "pid_started": record["pid_started"]})
-    try:   # outside the wall; it gets the group id and the grace alone (O3)
-        watch, note_text = subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(child.pid),
-                                        _seconds(GRACE_SEC), record["pid_started"] or ""],
-                                       stdin=subprocess.PIPE, env={},
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                       start_new_session=True), ""
-    except OSError as e:   # a soft fault (O3): the shard runs as before, said in stderr.txt
-        watch, note_text = None, "apilane: no watcher on the shard's group: %s\n" % e
-    _write_json(run_json, record)
-    if stop is not None and stop.is_set():
-        # al21b N8: a stop that came before this process was recorded ends its group now
-        _end_group(child)
-
+    watch, note_text = None, ""
     try:
+        if began is not None:
+            began(child)
+        record["pid"] = child.pid
+        record["pid_started"] = _proc.started(child.pid)
+        if record["pid_started"]:   # R41: what a detached stop reads, never run.json
+            _write_json(_runs.turn_at(run_dir), {"pid": child.pid,
+                                                 "pid_started": record["pid_started"]})
+        try:   # outside the wall; it gets the group id and the grace alone (O3)
+            watch = subprocess.Popen(
+                [sys.executable, "-I", "-c", WATCHER, str(child.pid), _seconds(GRACE_SEC),
+                 record["pid_started"] or ""], stdin=subprocess.PIPE, env={},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:   # a soft fault (O3): the shard runs as before, said in stderr.txt
+            note_text = "apilane: no watcher on the shard's group: %s\n" % e
+        _write_json(run_json, record)
+        if stop is not None and stop.is_set():
+            # al21b N8: a stop that came before this process was recorded ends its group now
+            _end_group(child)
         got = _read_turn(child, shard.prompt.encode(), hidden, timeout_sec, events_fd,
                          tree=tree, tick=tick, note=note, stop=stop, usage=usage,
-                         free=provider is not None,
+                         close_fd=False, free=provider is not None,
                          ceiling=provider.max_total_tokens if provider is not None else None)
+    except BaseException:
+        # Setup can fail before the reader starts, even while writing the first pid record.
+        # Reap by handle before the watcher or fanout can consider this turn complete.
+        if child.returncode is None:
+            _end_group(child)
+            child.wait()
+        child.stdin.close()
+        child.stdout.close()
+        _unlink(_runs.turn_at(run_dir))
+        raise
     finally:
-        # review 2 note 13: a fault of the events' write or truncate still closes the stderr
-        # descriptor and takes the part file
-        if watch:   # the child is reaped: one byte, and the watcher signals no one (O2)
-            watch.communicate(b"x")
-        errtext = note_text + _take(err_fd, err_part)
+        try:
+            if watch:
+                watch.communicate(b"x")
+        finally:
+            os.close(events_fd)
+            errtext = note_text + _take(err_fd, err_part)
     timed_out = got["timed_out"]
     rc = child.returncode
     text = got["result"]
@@ -617,9 +627,9 @@ def _feed(stdin, data):
 
 
 def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
-               note=None, stop=None, usage=None, free=False, ceiling=None):
+               note=None, stop=None, usage=None, free=False, ceiling=None, close_fd=True):
     """The turn read as it runs (al24 R2, R3, N1, N16): each stdout line scanned for `secrets`,
-    then appended to the events file (`fd`, the lane's own, closed here; past STREAM_CAP
+    then appended to the events file (`fd`, closed here unless the caller owns it; past STREAM_CAP
     counted and dropped), then parsed.
     The shard's thread wakes on a line or each WAKE_SEC, calls `tick` (the seconds it returns
     move the deadline), and ends the group at the deadline, on a stop or on the key. `usage`
@@ -756,7 +766,8 @@ def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
                 kill_at, ended, heard = end(), True, time.monotonic()
     finally:
         done.set()
-        os.close(fd)
+        if close_fd:
+            os.close(fd)
         if kill_at is not None:     # F1: stdout's end came first, or a fault: the grace's rest
             try:
                 child.wait(max(0.0, kill_at - time.monotonic()))

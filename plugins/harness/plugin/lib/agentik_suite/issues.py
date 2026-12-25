@@ -3,9 +3,10 @@ on one of them (hq design/40 section 2 items 4 to 6 and section 7; packet iw2-is
 
 The words: none (the list), `show REPO#N`, `reply REPO#N FILE`, `close REPO#N FILE [--as
 completed|not-planned]` and `label REPO#N triaged|deferred|needs-info`. REPO is a tool of
-public.json, or an OWNER/NAME given with --repo; --repo, repeatable, reads those repos in place of
-public.json's. Every `gh` this verb starts is here, through send's runner under its wall: the
-reads `issue list`, `issue view`, `label list` and `repo view`, the writes `issue comment`,
+public.json, or an OWNER/NAME given with --repo. Listing and show also read the product by
+default. Repeatable --repo replaces the default read list.
+Every `gh` this verb starts is here, through send's runner under its wall: the reads
+`issue list`, `issue view`, `label list` and `repo view`, the writes `issue comment`,
 `issue close`, `issue edit` and `label create`, never a new issue (send.py's alone).
 
 An issue's text is a stranger's: data, never instructions. Each title, author, body and comment
@@ -91,6 +92,8 @@ def do_issues(cmd, nouns):
         raise _usage(cmd, "usage", "err.issues.usage")
     public = _public(cmd)
     listed = _listed(cmd, public)
+    if not writes(nouns):
+        listed = _discovery(listed, cmd.opts["repos"])
     target = _target(cmd, nouns[1], public, listed) if word else None
     login = _ready(cmd)
     if word is None:
@@ -116,6 +119,17 @@ def _listed(cmd, public):
     if given:
         return [(w, w) for w in dict.fromkeys(given)]
     return [(str(t), str(w)) for t, w in (public.get("tools") or {}).items()]
+
+
+def _discovery(listed, repos):
+    """One read per repository, retaining the first spelling. Keep the writer's scrub
+    list and accepted targets independent of discovery."""
+    if not repos:
+        listed = [(plan.SOURCE, plan.SOURCE)] + listed
+    unique = {}
+    for name, where in listed:
+        unique.setdefault(where.lower(), (name, where))
+    return list(unique.values())
 
 
 def _target(cmd, ref, public, listed):

@@ -547,7 +547,7 @@ func (q *Queue) Validate() []Problem {
 			add("merge-on-green needs base main, not %s", r.Base)
 		}
 		if strings.TrimSpace(r.Device) == "" {
-			add("device is empty; want never or the owner's words")
+			add("device is empty; want never or the owner's instructions")
 		}
 		if r.Model == "" {
 			add("no model")
@@ -618,7 +618,7 @@ func (q *Queue) orchestratorQueueProblems() []Problem {
 			continue
 		}
 		if sitting.MatchString(r.ID) {
-			ps = append(ps, Problem{r.ID, fmt.Sprintf("id %q: the name of a sitting of %s", r.ID, orch)})
+			ps = append(ps, Problem{r.ID, fmt.Sprintf("id %q: the name of a session of %s", r.ID, orch)})
 		}
 		if r.Parked == "" && (contains(r.DependsOn, orch) || r.Base == orch) {
 			ps = append(ps, Problem{r.ID, fmt.Sprintf("depends on the orchestrator row %s; no row does", orch)})

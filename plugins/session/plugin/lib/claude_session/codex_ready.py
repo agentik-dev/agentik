@@ -125,12 +125,25 @@ def version(env):
     return bool(found and tuple(map(int, found.groups())) >= (0, 179, 0))
 
 
+class _Diagnostic(ValueError):
+    """Only fixed, safe remediation text may go to the doctor report."""
+
+
+_INVALID = "config.toml is invalid. Check UTF-8 encoding and TOML syntax."
+_UNREADABLE = "Cannot read config.toml. Check the file and its permissions."
+_PREVIEW = "Preview setup with agentik harness sync --host codex --dry-run."
+
+
 def settings(env):
     path = codex_record.home(env) / "config.toml"
     try:
-        raw = path.read_text()
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
+    except UnicodeError:
+        raise _Diagnostic(_INVALID) from None
+    except OSError:
+        raise _Diagnostic(_UNREADABLE) from None
     simple = re.fullmatch(r"\s*\[features\]\s*\n\s*hooks\s*=\s*(true|false)\s*", raw)
     if simple:
         return {"features": {"hooks": simple.group(1) == "true"}}
@@ -138,18 +151,34 @@ def settings(env):
         return {}
     if sys.version_info >= (3, 11):
         import tomllib
-        return tomllib.loads(raw)
-    # The bare Mac launcher runs on 3.9. Do not guess at an unfamiliar TOML form.
+        try:
+            return tomllib.loads(raw)
+        except ValueError:
+            raise _Diagnostic(_INVALID) from None
+    # Keep parser errors separate from an interpreter without tomllib. Never echo stderr.
+    code = """import json,sys,tomllib
+try:
+    with open(sys.argv[1], 'rb') as f:
+        print(json.dumps(tomllib.load(f), default=str))
+except ValueError:
+    print('invalid')
+except OSError:
+    print('unreadable')
+"""
     for name in ("python3", "python3.12", "python3.11"):
         exe = shutil.which(name, path=env.get("PATH"))
         if exe:
             try:
-                return json.loads(run(env, [exe, "-I", "-B", "-c",
-                    "import json,sys,tomllib; print(json.dumps("
-                    "tomllib.load(open(sys.argv[1],'rb')), default=str))", str(path)]))
-            except subprocess.SubprocessError:
+                result = run(env, [exe, "-I", "-B", "-c", code, str(path)]).strip()
+            except (OSError, subprocess.SubprocessError):
                 continue
-    raise ValueError("reading Codex config requires a TOML reader (Python 3.11 or newer)")
+            if result == "invalid":
+                raise _Diagnostic(_INVALID)
+            if result == "unreadable":
+                raise _Diagnostic(_UNREADABLE)
+            return json.loads(result)
+    raise _Diagnostic("Cannot parse config.toml. Make Python 3.11 or newer with tomllib "
+                      "available on PATH as python3, python3.11 or python3.12.")
 
 
 def roots(env, cwd):
@@ -181,8 +210,11 @@ def roots(env, cwd):
                 trees.add(tree)
                 if "detached" in attrs:
                     detached.add(tree)
-    if base not in trees - detached or any(base in child.parents for child in trees):
-        raise ValueError("workspace must not contain nested worktrees")
+    if base not in trees - detached:
+        raise _Diagnostic("Launch from a checked-out branch at its worktree root.")
+    if any(base in child.parents for child in trees):
+        raise _Diagnostic("Workspace contains nested worktrees. Launch from a separate "
+                          "worktree without nested checkouts.")
     safe = [tree for tree in trees - detached if not any(tree in other.parents for other in trees)]
     state = config.state_dir(env).resolve()
     guards = (Path(env["HOME"]) / ".local/state/agentik/guards").resolve()
@@ -205,17 +237,35 @@ def doctor(env, cwd):
     def check(label, fn, default=False):
         try:
             return fn()
+        except _Diagnostic as exc:
+            errors.append(str(exc))
+            return default
         except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError,
                 gate.GateError, subprocess.SubprocessError) as exc:
             errors.append(f"{label} unavailable ({type(exc).__name__})")
             return default
 
     hooks_ok, rules_ok = check("configuration", lambda: configured(env), (False, False))
+    if not hooks_ok:
+        errors.append("Cannot verify current hooks.json. " + _PREVIEW)
+    if not rules_ok:
+        errors.append("Cannot verify current policy rules/agentik.rules. " + _PREVIEW)
     cfg = check("config.toml", lambda: settings(env), None)
-    allowed = check("features", lambda: cfg.get("features", {}).get("hooks", True) is True)
+    allowed = False
+    if cfg is not None:
+        features = cfg.get("features", {}) if isinstance(cfg, dict) else None
+        hooks = features.get("hooks", True) if isinstance(features, dict) else None
+        if hooks is False:
+            errors.append("Hooks disabled in config.toml. Review features.hooks = false.")
+        elif hooks is not True:
+            errors.append("config.toml is invalid. Set features.hooks to a boolean.")
+        else:
+            allowed = True
     valid = check("Codex version", lambda: version(env)) if hooks_ok else False
     confirmed = check("owner confirmation", lambda: owner_confirmation(env))
     policy = bool(rules_ok and check("rules", lambda: policy_active(env)))
+    if rules_ok and not policy:
+        errors.append("Codex did not confirm the forbidden policy. " + _PREVIEW)
     writable = check("roots", lambda: roots(env, cwd), [])
     state = config.state_dir(env)
 
@@ -228,6 +278,8 @@ def doctor(env, cwd):
     seen = observed(env, 0)
     loaded = bool(allowed and valid and confirmed and check("session runner", lambda: loadable(env)))
     ready = bool(hooks_ok and loaded and policy and writable and state_ok and not errors)
+    if ready and env.get("CODEX_THREAD_ID") and not seen:
+        errors.append("Hooks unobserved on this thread. Review /hooks and retry after a tool call.")
     return {"host": "codex", "configured": hooks_ok, "loadable": loaded, "observed": seen,
             "owner_confirmation": confirmed, "forbidden_rules": policy, "roots": writable,
             "prelaunch": ready, "ok": ready and (seen or not env.get("CODEX_THREAD_ID")),

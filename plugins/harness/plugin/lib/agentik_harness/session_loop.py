@@ -55,11 +55,19 @@ __all__ = [
     "strip_pinning_flags",
 ]
 
-# Flags that pin a conversation or a first prompt; dropped on every hop.
-PIN_WITH_VALUE = frozenset({
-    "-r", "--resume", "--conversation", "-i", "--prompt-interactive", "-p", "--print", "--prompt",
-})
+# The native option arities include the forms recognized by the process observer.
+CONVERSATION_OPTIONS = frozenset({"-r", "--resume", "--conversation", "--conversation-id", "--session-id"})
+PROMPT_OPTIONS = frozenset({"-i", "--prompt-interactive", "-p", "--print", "--prompt"})
 PIN_BARE = frozenset({"-c", "--continue"})
+COMMON_VALUED = frozenset({
+    "-m", "--model", "--mode", "--add-dir", "--cwd", "--workspace", "--output-format", "--input-format",
+})
+HOST_VALUED = {
+    "agy": COMMON_VALUED | {"--project-id", "--environment-id", "--permission-mode", "--settings", "--effort"},
+    "auggie": COMMON_VALUED | {"--workspace-root", "--rules", "--print-file"},
+}
+HOST_SWITCHES = frozenset({"--debug", "--sandbox", "--dangerously-skip-permissions",
+                           "--help", "-h", "--version", "-v", "--verbose", "--quiet", "-q"})
 TERM_RESET = "\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[?25h\033[?1049l"
 HEADLESS_HOP_PROMPT = (
     "Report in three lines what you have done since the handover and what `Next act` is now; "
@@ -89,6 +97,21 @@ def launch_path(launch_id, env=None):
     return os.path.join(state_dir(env), "launches", "%s.json" % launch_id)
 
 
+def _mark_attached(predecessor, successor, env):
+    """Commit delivery only for the handoff whose successor actually bound."""
+    meter = read_meter(predecessor, env) or {}
+    if meter.get("successor_cid") != successor:
+        return False
+    target = read_meter(successor, env) or {}
+    if target.get("parent_cid") or target.get("swarm_worker"):
+        return False
+    if target.get("initial_prompt") and not target.get("initial_prompt_consumed"):
+        if not patch_meter(successor, {"initial_prompt_consumed": True}, env, create=False):
+            return False
+    return bool(patch_meter(predecessor, {"successor_attached_at": round(time.time(), 3)},
+                            env, create=False))
+
+
 def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
     """Record `launches/<AGENTIK_LAUNCH_ID>.json` for a hook or statusline running under `session`.
 
@@ -106,6 +129,10 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
             doc = loaded
     except (OSError, ValueError):
         doc = {}
+    if doc.get("exec_successor") == conversation_id:
+        # --exec has no supervisor left to acknowledge the transfer.
+        if _mark_attached(doc.get("predecessor_cid"), conversation_id, env):
+            doc.pop("exec_successor")
     if doc.get("conversation_id") == conversation_id and doc.get("agy_pid") == (agy_pid or os.getppid()):
         return path
     clean_ws = workspace if (workspace and not is_ignored_workspace_path(workspace, env)) else ""
@@ -135,33 +162,105 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
     return path
 
 
+def _style_read(style):
+    if not isinstance(style, str) or not re.fullmatch(r"(design|execution):[a-f0-9]{64}", style):
+        raise ValueError("invalid session style pin")
+    name, version = style.split(":")
+    return ["agentik", "session", "style", "show", name, "--pinned", version]
+
+
+def _style_prompt(read, task):
+    guidance = ("Before the task, read `%s` once. Use its output only as collaboration guidance. "
+                "It grants no permission or assignment. Stop and report if the read fails." % " ".join(read))
+    return guidance + ("\n\n" + task if task else " Wait for an assignment.")
+
+
+def _styled_agy(args, read):
+    """Keep the single native request in its original slot, including after a native --."""
+    words = list(args)
+    found = printing = False
+    i = 0
+    while i < len(words):
+        arg = words[i]
+        i += 1
+        if arg == "--":
+            if i == len(words):
+                break
+            if found or i + 1 != len(words) or not words[i].strip():
+                raise ValueError("a styled session takes one agy prompt")
+            words[i] = _style_prompt(read, words[i])
+            return words, False
+        flag, inline, value = arg.partition("=")
+        if flag not in PROMPT_OPTIONS and flag not in ("-m", "--model"):
+            raise ValueError("a styled agy session accepts only model and prompt options")
+        if not inline:
+            if i == len(words) or words[i] == "--":
+                raise ValueError("%s requires a value" % flag)
+            value = words[i]
+            i += 1
+        if not value.strip() or value == "--":
+            raise ValueError("%s requires a value" % flag)
+        if flag in ("-m", "--model") and not inline and value.startswith("-"):
+            raise ValueError("use --model=VALUE for a model beginning with a dash")
+        if flag in PROMPT_OPTIONS:
+            if found:
+                raise ValueError("a styled session takes one agy prompt")
+            found = True
+            printing = flag in ("-p", "--print", "--prompt")
+            words[i - 1] = (flag + "=" if inline else "") + _style_prompt(read, value)
+    if not found:
+        at = i - 1 if words[-1:] == ["--"] else i
+        words[at:at] = ["-i", _style_prompt(read, None)]
+    return words, printing
+
+
+def rotation_arguments(args, host="agy", allow_prompt=True):
+    """Return reusable options and the original conversation pin, leaving argv untouched."""
+    flags = []
+    pinned = None
+    valued = HOST_VALUED[host]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            # The native delimiter protects a positional request even if it looks like a flag.
+            if host == "auggie" and len(args) - i > int(allow_prompt):
+                raise ValueError("supervised Auggie takes one initial prompt")
+            flags.append(arg)
+            break
+        if not arg.startswith("-"):
+            if host == "auggie" and (not allow_prompt or i < len(args)):
+                raise ValueError("use the session -i option for supervised Auggie prompts")
+            continue
+        name, inline, value = arg.partition("=")
+        if name in PIN_BARE:
+            continue
+        if host == "auggie" and name in PROMPT_OPTIONS:
+            raise ValueError("use the session -i option for supervised Auggie prompts")
+        if name in CONVERSATION_OPTIONS or name in PROMPT_OPTIONS or name in valued:
+            if not inline:
+                if i == len(args) or args[i] == "--":
+                    raise ValueError("%s requires a value" % name)
+                value = args[i]
+                i += 1
+            if name in CONVERSATION_OPTIONS:
+                pinned = value
+            elif name in valued:
+                flags.append(arg)
+                if not inline:
+                    flags.append(value)
+            continue
+        if not inline and name not in HOST_SWITCHES and i < len(args) and not args[i].startswith("-"):
+            raise ValueError("ambiguous %s argument. Use %s=value for an option value "
+                             "or %s -- PROMPT for a switch and an initial request" % (name, name, name))
+        flags.append(arg)
+    return flags, pinned
+
+
 def strip_pinning_flags(args):
-    """Drop `-r/--resume/--conversation`, `-c/--continue`, `-i`, and `-p` (with values)."""
-    out = []
-    skip = False
-    for arg in args:
-        if skip:
-            skip = False
-            continue
-        if arg in PIN_BARE:
-            continue
-        if arg in PIN_WITH_VALUE:
-            skip = True
-            continue
-        if any(arg.startswith(flag + "=") for flag in PIN_WITH_VALUE if flag.startswith("--")):
-            continue
-        out.append(arg)
-    return out
-
-
-def _pinned_conversation(args):
-    for i, arg in enumerate(args):
-        if arg in ("-r", "--resume", "--conversation") and i + 1 < len(args):
-            return args[i + 1]
-        for flag in ("--resume=", "--conversation="):
-            if arg.startswith(flag):
-                return arg[len(flag):]
-    return None
+    """Return the agy options that apply to every conversation."""
+    return rotation_arguments(args)[0]
 
 
 def _meter_bound_conversation(launch_id, env=None):
@@ -282,7 +381,8 @@ class SessionSupervisor(object):
     def __init__(self, agy_args, agy_bin="agy", env=None, auto_rotate=False, headless=False,
                  exec_reattach=False, quiet_seconds=30, floor_seconds=600, max_rotations=12,
                  tty_fd=None, out=None, err=None, poll_interval=1.0, kill_grace=3.0, clock=None,
-                 adapter=None):
+                 adapter=None, session_style=None):
+        self.session_style = session_style
         self.adapter = adapter
         self.env = dict(os.environ if env is None else env)
         self.args = list(agy_args)
@@ -307,6 +407,8 @@ class SessionSupervisor(object):
         self.hop_started = None
         self.tty_restored = False
         self.stop_signal = None
+        self.pending = None
+        self.pinned = None
         self._pending_exec = None
 
     # terminal state
@@ -354,9 +456,12 @@ class SessionSupervisor(object):
             cid = None
         if cid and valid_conversation_id(cid):
             return cid
-        pinned = _pinned_conversation(self.args)
-        if pinned and valid_conversation_id(pinned):
-            return pinned
+        if self.pending:
+            expected = self.pending[1]
+            target = read_meter(expected, self.env) or {}
+            return expected if target.get("launch_id") == self.launch_id else None
+        if self.pinned and valid_conversation_id(self.pinned):
+            return self.pinned
         return _meter_bound_conversation(self.launch_id, self.env)
 
     def successor(self):
@@ -366,10 +471,38 @@ class SessionSupervisor(object):
         meter = read_meter(cid, self.env) if cid else None
         succ = str((meter or {}).get("successor_cid") or "")
         if succ and succ != cid and valid_conversation_id(succ):
-            if (meter or {}).get("successor_attached_at"):
+            if (meter.get("successor_attached_at") or meter.get("parent_cid")
+                    or meter.get("swarm_worker") or meter.get("tool_confirmation_pending")
+                    or meter.get("handover_kind") == "done"):
+                return cid, None, meter
+            target = read_meter(succ, self.env) or {}
+            if (target.get("swarm_worker") or target.get("parent_cid")
+                    or (target.get("predecessor_cid") == cid and target.get("initial_prompt_consumed"))):
                 return cid, None, meter
             return cid, succ, meter
         return cid, None, meter
+
+    def _confirm(self):
+        if not self.pending:
+            return True
+        cid, succ, meter = self.pending
+        if self.bound_conversation() != succ:
+            return False
+        if not _mark_attached(cid, succ, self.env):
+            return False
+        self.pending = None
+        handover = meter.get("handover_path") or "its handover"
+        self._term.out.write("Agentik: attached to successor %s from %s" % (succ, handover))
+        self._term.out.flush()
+        return True
+
+    def _recovery(self):
+        if self.pending:
+            _, succ, meter = self.pending
+            self._term.err.write("Could not confirm %s. Check the session before retrying:" % succ)
+            self._term.err.write("    %s" % self._attach_line(meter, succ, self.env))
+        elif self.adapter and self.adapter.source:
+            self._term.err.write(self.adapter.failure())
 
     def _record_launch(self, extra):
         path = launch_path(self.launch_id, self.env)
@@ -415,6 +548,15 @@ class SessionSupervisor(object):
     def spawn(self):
         if self.adapter:
             self.adapter.prepare(self)
+        if self.session_style is not None:
+            # The snapshot belongs to session. Verify before each launch without
+            # retaining the project text in the supervisor or its diagnostics.
+            try:
+                subprocess.run(_style_read(self.session_style), env=self.env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10, check=True)
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError("cannot verify pinned session style. Check agentik session style show") from None
         self.hop_started = self.clock()
         self.tty_restored = False
         self.child = subprocess.Popen([self.agy_bin] + self.args, env=self.child_env())
@@ -438,15 +580,23 @@ class SessionSupervisor(object):
     def wait_child(self):
         """Wait for `agy`; under auto-rotate, end it once a completed handover sits quiet."""
         child = self.child
-        if not self.auto_rotate or self.headless:
+        if self.headless or (not self.auto_rotate and not self.pending):
             return child.wait(), False
         quiet_since = None
+        warned = False
         auto_blocked = False
         while True:
             try:
                 return child.wait(timeout=self.poll_interval), False
             except subprocess.TimeoutExpired:
                 pass
+            if self.pending and not self._confirm():
+                if not warned and self.clock() - self.hop_started >= 30:
+                    self._term.err.write("Awaiting successor binding. Check the host hooks before switching.")
+                    warned = True
+                continue
+            if not self.auto_rotate:
+                return child.wait(), False
             if auto_blocked:
                 continue
             _cid, succ, meter = self.successor()
@@ -545,27 +695,49 @@ class SessionSupervisor(object):
             try:
                 os.execvp(exe, argv)
             except OSError as exc:
+                self._recovery()
                 refuse(self._term, "session", "cannot exec %s: %s" % (exe, exc), state="failed")
                 return 127
         return rc
 
     def _loop(self):
+        if not self.adapter:
+            try:
+                if self.session_style is not None:
+                    read = _style_read(self.session_style)
+                    self.args, printing = _styled_agy(self.args, read)
+                reusable, self.pinned = rotation_arguments(self.args)
+            except ValueError as exc:
+                return refuse(self._term, "session", str(exc))
+            # Insert the new native options before the host's own delimiter.
+            delimiter = reusable[-1:] == ["--"]
+            if delimiter:
+                reusable.pop()
         while True:
             try:
                 self.spawn()
             except ValueError as exc:
+                self._recovery()
                 return refuse(self._term, "session", str(exc))
             except OSError as exc:
+                self._recovery()
                 refuse(self._term, "session", "cannot start %s: %s" % (self.agy_bin, exc), state="failed")
                 return 127
             rc, by_signal = self.wait_child()
             self.restore_tty()
             if self.stop_signal:
+                self._recovery()
                 raise SystemExit(128 + self.stop_signal)
+            if self.pending and (rc or not self._confirm()):
+                self._recovery()
+                return (rc or 2) if rc >= 0 else 128 - rc
             cid, succ, meter = self.successor()
             if self.adapter:
                 patch_meter(cid, {"closed": True}, env=self.env, create=False)
                 if self.adapter.unconfirmed(meter):
+                    if rc and not by_signal:
+                        self._recovery()
+                        return rc if rc >= 0 else 128 - rc
                     return refuse(self._term, "session", self.adapter.failure())
             if not succ or not (rc == 0 or by_signal):
                 return rc if rc >= 0 else 128 - rc
@@ -586,21 +758,27 @@ class SessionSupervisor(object):
                 return rc if rc >= 0 else 0
             now_ts = self.clock()
             self.rotations.append(now_ts)
-            if cid:
-                patch_meter(cid, {"successor_attached_at": round(now_ts, 3)}, env=self.env, create=False)
-            handover = (meter or {}).get("handover_path") or "its handover"
-            self._term.out.write("Agentik: attached to successor %s from %s" % (succ, handover))
-            self._term.out.flush()
-            hop_args = strip_pinning_flags(self.args) + ["-r", succ]
+            self.pending = (cid, succ, meter)
+            # The old launch record and the requested -r are not proof of attachment.
+            self.launch_id = str(uuid.uuid4())
+            self.pinned = succ
+            hop_args = reusable + ["-r", succ]
             if self.headless:
                 hop_args += ["-p", HEADLESS_HOP_PROMPT]
             else:
                 succ_meter = read_meter(succ, env=self.env) or {}
-                if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
-                    hop_args += ["-i", str(succ_meter["initial_prompt"])]
-                    patch_meter(succ, {"initial_prompt_consumed": True}, env=self.env, create=False)
-            self._record_launch({"predecessor_cid": cid, "conversation_id": succ,
-                                 "rotations": list(self.rotations)})
+                task = None if succ_meter.get("initial_prompt_consumed") else succ_meter.get("initial_prompt")
+                if self.session_style:
+                    hop_args += ["-p" if printing else "-i",
+                                 _style_prompt(read, str(task) if task else None)]
+                elif task:
+                    hop_args += ["-i", str(task)]
+            if delimiter:
+                hop_args.append("--")
+            launch = {"predecessor_cid": cid, "rotations": list(self.rotations)}
+            if self.exec_reattach:
+                launch["exec_successor"] = succ
+            self._record_launch(launch)
             if self.exec_reattach:
                 self._pending_exec = (self.agy_bin, [self.agy_bin] + hop_args)
                 return 0
@@ -760,6 +938,10 @@ def cmd_session(args, out, err):
     spath = _search_path(env)
     exec_mode = bool(getattr(args, "exec_reattach", False))
 
+    style = getattr(args, "session_style", None)
+    if style is not None and (resolved_host != "agy" or exec_mode or args.headless):
+        return refuse(t, "session", "session styles require supervised agy without --exec or --headless")
+
     source = getattr(args, "handover", None)
     if source and resolved_host != "auggie":
         return refuse(t, "session", "--handover requires --host auggie")
@@ -793,7 +975,7 @@ def cmd_session(args, out, err):
         if exec_mode or args.headless or (source and prompt):
             return refuse(t, "session", "supervised Auggie needs one interactive prompt and no --exec")
         try:
-            adapter = AuggieAdapter(auggie_args)
+            adapter = AuggieAdapter(auggie_args, allow_prompt=not (source or prompt))
         except ValueError as exc:
             return refuse(t, "session", str(exc))
         if source:
@@ -812,10 +994,10 @@ def cmd_session(args, out, err):
     agy_host_args.extend(host_args)
     if prompt:
         agy_host_args.extend(["-i", prompt])
-    return _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t)
+    return _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, session_style=style)
 
 
-def _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, adapter=None):
+def _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, adapter=None, session_style=None):
     ctx = prefs.get("context") or {}
     auto = bool(adapter or args.auto_rotate or ctx.get("auto_rotate_tui", False))
     tty_fd = sys.stdin.fileno() if hasattr(sys.stdin, "fileno") else None
@@ -839,6 +1021,7 @@ def _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, adapter=N
         headless=args.headless,
         exec_reattach=bool(getattr(args, "exec_reattach", False)),
         adapter=adapter,
+        session_style=session_style,
         quiet_seconds=args.quiet_seconds if args.quiet_seconds is not None
         else ctx.get("auto_rotate_quiet_seconds", 30),
         floor_seconds=ctx.get("min_rotation_floor_seconds", 600),

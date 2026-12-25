@@ -61,6 +61,7 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `config [TOOL[.KEY]] [--changed] [--user-files] [--pick] [--json]` | lists, searches, and inspects active configuration settings and layer origins across tools | `suite/` describe cache only |
 | `inbox [REPO...] [N...] \| inbox answer REPO N --pick L\|--say T` | aggregates open owner questions, charter waits, and backlog handoffs across checkouts | delegates `inbox answer` to `reply` |
 | `issue / issues / send / scrub` | drafts, scrubs, inspects, and sends privacy-checked public issue reports from a terminal | `issues/` state folder on draft/send; `scrub` writes nothing |
+| `issues [--all] [--repo OWNER/NAME]` | reads the product and historical repositories once each. Repeat `--repo` to replace the list. Use `issues show agentik-dev/agentik#1` for the product. Tool references keep their historical targets. | nothing |
 | `init --kind hq DIR \| records [DIR] \| completion zsh\|bash` | initializes a fresh `hq` repository, resolves `agentik.records/1`, or prints shell tab-completion | `init` writes `DIR` (unless `--dry-run`); `records` and `completion` write nothing |
 | `sync [--host agy\|claude\|auggie\|all] [--plugin-dir DIR] [--dry-run] [--check] [REPO...]` | compiles merged preferences into `agentik-agy`, `.augment/rules/agentik.md`, `.augment/commands/`, and dual-rendered `AGENTS.md`; `--check` writes nothing and exits `1` when a target would change or fails | target plugin/rule/command files and `AGENTS.md` (unless `--dry-run` or `--check`) |
 | `band [--repo DIR] [--model M] [--host H] [--refresh] [--json]` | reads cached `agy usage --json` (180 s TTL) and session `meter.json`, selects the active `gemini` or `claude` (`3p`) quota bucket, and prints the one-line status banner | `agy-usage.json` when refreshed |
@@ -107,6 +108,27 @@ agentik harness session --model pro                    # launch configured host 
 # inside any agy CLI session, turn on the live bottom banner:
 #   /statusline ~/.local/bin/agentik-harness statusline
 ```
+
+## Interactive handoffs
+
+Run `agentik session run --host agy` or `agentik session run --host auggie` in a terminal with
+the harness and the host's hooks installed. Each command opts into automatic rotation
+after a completed, idle handoff. The direct `agentik harness session` command retains its
+own defaults. Pass native arguments after `--`. If an unfamiliar option precedes
+a positional request, use `--option=value` for a value or `--switch -- PROMPT` for a switch
+followed by the initial request.
+
+To select collaboration guidance, start with
+`agentik session run --host agy --style execution -- -p "Read README.md and summarize setup."`
+or choose `--style design` for an interactive discussion. The supervisor verifies
+the selected version before each start. Keep the same `agentik` command and
+session state available on rotation. See [Session styles](../session/RUNBOOK.md#session-styles)
+for optional project focus and supported modes.
+
+With pending work, record the next step in `## Next act`. Otherwise write
+`Wait for the next user request.` to keep the terminal ready. Use `agentik harness respawn --done`
+to end deliberately. For a bare agy launch, copy the entire printed attach command,
+including its `-i` prompt. Check for a running successor before retrying a failed transfer.
 
 ## Declarative layers and vocabulary
 
@@ -214,7 +236,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.50`, rendered `2026-12-17`, `903` unittest cases.
+Status: version `0.5.56`, rendered `2026-12-25`, `925` unittest cases.
 
 | Surface | State |
 | --- | --- |
