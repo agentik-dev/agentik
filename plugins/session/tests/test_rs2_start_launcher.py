@@ -411,6 +411,16 @@ def test_nested_fix_keeps_options_after_config(desk, monkeypatch):
     ]
 
 
+def test_nested_fix_preserves_numeric_profile(desk, monkeypatch):
+    monkeypatch.setenv(DEPTH, "1")
+    _user("profiles:\n  5: {description: numeric}\n")
+    rc, out, err = _start("--max-turns", "5", "5")
+    assert rc == 2 and out == "" and desk.execs == desk.chains == []
+    assert shlex.split(err.split("fix", 1)[1]) == [
+        "agentik", "session", "start", "--max-turns", "5", "--nested", "5",
+    ]
+
+
 def test_r4_the_help_says_it(desk, capsys):
     with pytest.raises(SystemExit):
         cli.main(["start", "--help"])

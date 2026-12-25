@@ -410,6 +410,12 @@ def cmd_start(args) -> int:
         given = args.start_argv
         first = given.index("start") + 1
         at = given.index(args.config, first)
+        # A numeric profile can also be the preceding --max-turns value. Check the
+        # preceding option with global flags removed, just as the parser saw it.
+        parsed = args.raw_argv
+        previous = parsed[parsed.index(args.config, parsed.index("start") + 1) - 1]
+        if previous.startswith("--m") and "--max-turns".startswith(previous):
+            at = given.index(args.config, at + 1)
         if "--" in given[first:at]:
             at = given.index("--", first)
         _die(f"this would start a session at depth {child} ({launch.DEPTH_VAR}="
