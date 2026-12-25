@@ -2,6 +2,11 @@
 
 The session plugin's `run --host codex` and `status --host codex`; the [README](README.md) has the rest.
 
+For an interactive launch, use `agentik session run --host codex --style design`
+or select `execution`. See [Session styles](RUNBOOK.md#session-styles) for the
+optional focus file, preview and pinned version read on each restart. A styled
+dry run shows selection details only. The unattended startup stays separate.
+
 `agentik session run --host codex [--profile P] [-- <codex options>]` runs a Codex sitting
 that restarts from its charter, as `run` does for Claude Code. Run it at a terminal, from a
 folder with `history/sittings/`; `-n` prints the first start's command. Each start runs

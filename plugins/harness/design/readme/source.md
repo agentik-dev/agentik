@@ -118,6 +118,13 @@ own defaults. Pass native arguments after `--`. If an unfamiliar option precedes
 a positional request, use `--option=value` for a value or `--switch -- PROMPT` for a switch
 followed by the initial request.
 
+To select collaboration guidance, start with
+`agentik session run --host agy --style execution -- -p "Read README.md and summarize setup."`
+or choose `--style design` for an interactive discussion. The supervisor verifies
+the selected version before each start. Keep the same `agentik` command and
+session state available on rotation. See [Session styles](../../../session/RUNBOOK.md#session-styles)
+for optional project focus and supported modes.
+
 With pending work, record the next step in `## Next act`. Otherwise write
 `Wait for the next user request.` to keep the terminal ready. Use `agentik harness respawn --done`
 to end deliberately. For a bare agy launch, copy the entire printed attach command,
@@ -229,7 +236,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.55`, rendered `2026-12-25`, `919` unittest cases.
+Status: version `0.5.56`, rendered `2026-12-25`, `925` unittest cases.
 
 | Surface | State |
 | --- | --- |

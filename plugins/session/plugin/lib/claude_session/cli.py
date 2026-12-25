@@ -2527,6 +2527,39 @@ def _rejoin(args) -> int:
                        unsent=unsent, look=lambda: _charter_folder_now(cwd)).run()
 
 
+def cmd_style(args) -> int:
+    from . import styles
+    cwd, env = os.getcwd(), os.environ
+    try:
+        if args.action == "init":
+            if args._ux_flags.get("no_input"):
+                _die("session style init requires confirmation at a terminal", 2)
+            styles.init(args.name, cwd, env)
+        else:
+            selected = (styles.resolve(args.name, cwd, env) if args.pinned is None else
+                        styles.pinned(args.name, args.pinned, cwd, env))
+            print(selected.text, end="" if selected.text.endswith("\n") else "\n")
+    except styles.StyleError as exc:
+        _die(str(exc), 2)
+    return 0
+
+
+def _style_preview(args, env, role, mode):
+    from . import styles
+    try:
+        selected = styles.resolve(args.style, os.getcwd(), env)
+    except styles.StyleError as exc:
+        _die(str(exc), 2)
+    print(f"host={args.host} role={role} mode={mode} style={selected.name} "
+          f"version={selected.version} sources={','.join(selected.sources)}")
+    return 0
+
+
+def _offer_style(args, env, profile=None):
+    from . import styles
+    return not args._ux_flags.get("no_input") and styles.eligible(env, profile)
+
+
 def _codex_session(cwd, env) -> dict:
     """The resolved session section a Codex chain reads, as its chain resolves it."""
     from . import chain
@@ -2582,11 +2615,26 @@ def _run_codex(args) -> int:
     except resolver.ResolveError as e:
         _die(f"{RUN}: {e}", 2)
     text = codex_chain.prompt(sect["run"]["prompt"])
+    style = getattr(args, "style", None)
+    offer = False
+    if style:
+        from . import style_args
+        try:
+            style_args.codex(given)
+        except ValueError as exc:
+            _die(str(exc), 2)
+        # Include the guidance and the fixed-size chain tag in the styled prompt bound.
+        reserve = len(style_args.guidance(style, "0" * 64)) + 1 + len(codex_chain.tag(name))
+        if len(text) + reserve > codex_chain.PROMPT_MAX:
+            _die(f"{RUN}: styled prompt exceeds {codex_chain.PROMPT_MAX} characters", 2)
+        offer = _offer_style(args, env, sect["profile"])
     if "\0" in text or len(text) > codex_chain.PROMPT_MAX:
         _die(f"{RUN}: run.prompt is longer than {codex_chain.PROMPT_MAX} characters or holds "
              "a NUL", 2)
     d = (sect.get("charter") or {}).get("dir") or "history/sittings"
     if dry:
+        if style:
+            return _style_preview(args, env, sect["profile"], "interactive")
         import shutil
         program = shutil.which("codex", path=env.get("PATH")) or "codex"
         if unattended:
@@ -2604,6 +2652,7 @@ def _run_codex(args) -> int:
     return codex_chain.Chain(name, given, text, resolver.state_dir(env), codex_chain.Effects(),
                              lambda: chain.run_guards(cwd, env, flags), cwd=cwd,
                              charter_dir=d, flags=flags, unattended=unattended,
+                             style=style, offer_style=offer,
                              argv=["agentik", "session", *args.raw_argv]).run()
 
 
@@ -2648,13 +2697,22 @@ def _run_harness(args) -> int:
         value = getattr(args, name, None)
         if value is not None:
             argv.extend([flag, str(_respawn_flag(name, value))])
-    if args.claude_args:
+    style = getattr(args, "style", None)
+    env = dict(os.environ)
+    if style:
+        from . import style_args
+        try:
+            mode = style_args.agy(args.claude_args)
+        except ValueError as exc:
+            _die(str(exc), 2)
+        if args.dry_run:
+            return _style_preview(args, env, "driver", mode)
+    elif args.claude_args:
         argv.extend(["--", *args.claude_args])
     if args.dry_run:
         print(shlex.join(argv))
         return 0
 
-    env = dict(os.environ)
     marks = ("AGENTIK_CHAIN", "AGENTIK_SUPERVISOR_PID", "AGENTIK_LAUNCH_ID",
              "AGENTIK_SESSION_ID", "AGENTIK_INTERACTIVE_WRAPPER", "AGENTIK_AUGGIE_LAUNCH",
              "ANTIGRAVITY_CONVERSATION_ID", "AUGGIE_SESSION_ID", "AUGMENT_SESSION_ID")
@@ -2672,6 +2730,17 @@ def _run_harness(args) -> int:
     executable = shutil.which(command, path=search)
     if not executable:
         _die(f"session run: cannot find {host} executable {command!r}. Check {key} and PATH", 2)
+    if style:
+        from . import styles
+        offer = (mode == "interactive" and _offer_style(args, env)
+                 and "--" not in args.claude_args)
+        try:
+            selected = styles.resolve(style, os.getcwd(), env, offer=offer, pin=True)
+        except styles.StyleError as exc:
+            _die(str(exc), 2)
+        # Keep the wrapper delimiter even when agy has no options. An older harness
+        # must refuse the internal option instead of sending it on to the host.
+        argv.extend([f"--session-style={style}:{selected.version}", "--", *args.claude_args])
     env.update(AGENTIK_HOST=host, AGENTIK_DRIVER=host, AGENTIK_SESSION_MODE="interactive")
     env[key] = executable
     try:
@@ -2686,6 +2755,11 @@ def cmd_run(args, extra_env=None) -> int:
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
     every start carries; None, as `run` itself passes, changes nothing."""
     from . import chain
+    if getattr(args, "style", None):
+        if args.host not in ("codex", "agy"):
+            _die("--style requires --host codex or --host agy", 2)
+        if args.unattended or args.diagnose:
+            _die("--style is unsupported with --unattended or --diagnose", 2)
     if getattr(args, "host", None) == "codex":          # row s2-codex-respawn K1
         return _run_codex(args)
     if getattr(args, "unattended", False) or getattr(args, "diagnose", False):
@@ -4146,6 +4220,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "and pick it in /statusline")
     cs.set_defaults(func=cmd_codex_statusline)
 
+    from .styles import NAMES as style_names
+    style = sub.add_parser("style", help="preview or tailor design and execution guidance",
+                           description="Preview or tailor design and execution guidance for "
+                                       "this project. Select it explicitly with run --style.")
+    actions = style.add_subparsers(dest="action", required=True)
+    show = actions.add_parser("show", help="print the effective style without changing files")
+    show.add_argument("name", choices=style_names)
+    show.add_argument("--pinned", metavar="VERSION", help="read the version used by a session")
+    init = actions.add_parser("init", help="preview and confirm a project focus without overwriting")
+    init.add_argument("name", choices=style_names)
+    style.set_defaults(func=cmd_style)
+
     rn = sub.add_parser("run", help="start a supervised session (default claude)",
                         description="Start Claude, Codex, agy or Auggie. For agy and Auggie "
                                     "the harness switches after an idle handoff. Use --cap and "
@@ -4163,6 +4249,9 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--host", choices=("claude", "codex", "agy", "auggie"),
                     help="choose the host. agy and auggie enable automatic rotation. "
                          "Give host arguments after --")
+    rn.add_argument("--style", choices=style_names,
+                    help="use design or execution guidance with interactive codex or agy "
+                         "(including agy print). Dry runs list sources without project text.")
     rn.add_argument("--chain", metavar="NAME",
                     help="the chain's name (default: <cwd name>-<profile or none>)")
     rn.add_argument("--profile", metavar="NAME",

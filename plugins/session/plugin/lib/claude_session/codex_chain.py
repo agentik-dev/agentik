@@ -340,7 +340,9 @@ class Chain:
 
     def __init__(self, name, args, start_prompt, state, effects, guards, *, cwd=None,
                  poll=2, grace=10, kill_grace=10, record_wait=RECORD_WAIT,
-                 charter_dir=charter.DEFAULT_DIR, argv=None, flags=None, unattended=False):
+                 charter_dir=charter.DEFAULT_DIR, argv=None, flags=None, unattended=False,
+                 style=None, offer_style=False):
+        self.style, self.offer_style = style, offer_style
         self.unattended = unattended
         self.name, self.args, self.prompt = name, list(args), start_prompt
         self.key = LEDGER_PREFIX + name      # R8: the ledger's chain field, the host's own
@@ -433,6 +435,14 @@ class Chain:
         if type(gen) is not int or gen < 0:
             return self._cannot("invalid launch.json generation")
         incoming = None
+        if self.style:
+            from . import style_args, styles
+            if self.unattended:
+                return self._cannot("unattended Codex does not accept styles")
+            try:
+                selected = styles.resolve(self.style, self.cwd, env, offer=self.offer_style, pin=True)
+            except styles.StyleError as exc:
+                return self._cannot(str(exc))
         self.started = self.fx.now()
         self._save(chain.LAUNCHER, {"pid": os.getpid(), "started": self.started})
         self._save(chain.START, {
@@ -457,6 +467,14 @@ class Chain:
                 kid["AGENTIK_HANDOFF"] = str(incoming)
                 text = ("Read exactly the handoff at $AGENTIK_HANDOFF and its charter_path. "
                         "Run agentik session resume --inspect before the Next act. " + METER)
+            if self.style:
+                try:
+                    styles.pinned(selected.name, selected.version, self.cwd, env)
+                except styles.StyleError as exc:
+                    return self._cannot(str(exc))
+                text = style_args.guidance(selected.name, selected.version) + text
+                if len(text) + 1 + len(self.tag) > PROMPT_MAX:
+                    return self._cannot("styled Codex prompt exceeds the character limit")
             if self.unattended:
                 from . import codex_ready
                 if incoming:
