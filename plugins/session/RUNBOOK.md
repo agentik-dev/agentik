@@ -910,12 +910,26 @@ including that prefix into a checked item under Done-ness. Keep the original
 waiting section valid. Retry the checkpoint. If Git or predecessor evidence
 cannot be verified, restore the missing history or handoff first.
 
-A new numbered charter uses the latest committed file with the same suffix.
-Codex follows the verified predecessor across file changes and checks
-intermediate versions since launch. Reconcile long histories before restarting
-if the comparison exceeds 64 changes. Claude and agy also check the previous
-version when the charter was committed separately. Unversioned records
-outside Git have no committed baseline.
+A new numbered charter normally follows the latest committed file with the
+same suffix. To retire an open charter, select its removal and one new, later
+file of that suffix in the same commit. Carry every open item or its explicit
+outcome into the replacement. A charter with all work closed may be removed
+on its own. Each additional selected charter is checked independently.
+
+Codex follows the verified predecessor through file and suffix changes. Once
+the source is known, only it and the destination belong to this handoff.
+Inspect intermediate revisions from the reported commit through HEAD. When
+more than 64 changes prevent comparison, keep the predecessor handoff,
+review that entire range, commit a reconciled charter with every outstanding
+item and job, then start a fresh launch. Keep the previous job IDs for
+`--pending-gate`. Claude and agy check the previous committed version even
+when the latest draft has additional edits. Records outside Git have no
+committed baseline.
+
+Put an authorized Next act in its own paragraph. Checklist items, their
+continuations and fenced examples are excluded from action text. Indented
+child checkboxes under an item count independently. Keep ticket references
+and wrapped clauses with their original item.
 
 ### Priority and pacing
 

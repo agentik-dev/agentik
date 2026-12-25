@@ -42,7 +42,20 @@ def _note(cwd, launch, rel):
     return raw
 
 
-def _proof(cwd, launch, rel, sha):
+def predecessor(folder, gen, directory, expected=None):
+    """Read the immediately preceding handoff in this chain, never a sibling charter."""
+    from . import chain
+    prior = chain._json(folder / f"handoff-gen-{gen - 1}.json") or {}
+    note = prior.get("charter_path")
+    if (gen < 2 or type(prior.get("gen")) is not int or prior["gen"] != gen - 1
+            or not isinstance(note, str) or note != str(Path(directory) / Path(note).name)
+            or (expected is not None and prior.get("commit_sha") != expected)):
+        raise ValueError("invalid predecessor handoff")
+    baseline = (prior.get("commit_sha"), Path(note).name, prior.get("blob_sha"))
+    return baseline, validate(prior.get("pending_gate_jobs"))
+
+
+def _proof(cwd, launch, rel, sha, baseline=None):
     raw = _note(cwd, launch, rel)
     prefix, head, blob = _git(cwd, "rev-parse", "--show-prefix", "HEAD", f"HEAD:{rel}").splitlines()
     if prefix or not sha or sha != head:
@@ -54,7 +67,8 @@ def _proof(cwd, launch, rel, sha):
     if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob:
         raise ValueError("the charter differs from its committed blob")
     from agentik_core import continuity
-    continuity.verify(Path(cwd) / rel, raw)
+    continuity.verify(Path(cwd) / rel, raw, predecessor=baseline, published=True,
+                      base=launch.get("base"), unborn="base" in launch and launch["base"] is None)
     return blob, raw
 
 
@@ -197,7 +211,8 @@ def _completed(target, jobs, cwd):
 
 
 def _next(text, jobs, cwd):
-    lines = iter(text.splitlines())
+    from agentik_core import continuity
+    lines = iter(continuity.prose(text).splitlines())
     for line in lines:
         if line.rstrip() == charter.NEXT_ACT:
             break
@@ -244,7 +259,16 @@ def inspect(env, cwd, handoff=None, requested=()):
             if not folder or path.parent != folder or gen + 1 != int(env["AGENTIK_CHAIN_GEN"]):
                 raise ValueError("this handoff does not precede the current launch")
         note = Path(cwd) / rel
-        blob, raw = _proof(cwd, {"charter_dir": str(Path(rel).parent)}, rel, data.get("commit_sha"))
+        directory = str(Path(rel).parent)
+        launch = {"charter_dir": directory}
+        if "launch_base" in data:
+            launch["base"] = data["launch_base"]
+        baseline = None
+        if "predecessor_sha" in data:
+            if "base" in launch and launch["base"] != data["predecessor_sha"]:
+                raise ValueError("wrong predecessor commit")
+            baseline, _ = predecessor(path.parent, gen, directory, data["predecessor_sha"])
+        blob, raw = _proof(cwd, launch, rel, data.get("commit_sha"), baseline)
         if blob != data.get("blob_sha"):
             raise ValueError("wrong charter blob")
         text = raw.decode()

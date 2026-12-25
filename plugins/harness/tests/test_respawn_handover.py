@@ -282,6 +282,21 @@ class RespawnHandoverTest(HarnessBase):
             self.assertNotIn("private item", err + out)
             self.assertEqual(fake.calls, [])
 
+        git("commit", "-qm", "omitted", "--", self.charter)
+        self.write(self.charter, "## Done-ness\n## Next act\nAnother request.\n")
+        self.assertEqual(self.run_cli("respawn", "--charter", self.charter, "--dry-run")[0], 2)
+        self.write(self.charter, "## Done-ness\n- [x] private item\n## Next act\nAnother request.\n")
+        self.assertEqual(self.run_cli("respawn", "--charter", self.charter, "--dry-run")[0], 0)
+
+    def test_charter_checklist_does_not_become_the_next_act(self):
+        self.write(self.charter, "## Next act\n* [ ] private item\n  #42 status\n")
+        self.assertEqual(cc._next_act(self.charter), "")
+        rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertNotIn("private item", out + err)
+        self.write(self.charter, "## Next act\n* [ ] private item\n  #42 status\n\nReview.\n")
+        self.assertEqual(cc._next_act(self.charter), "review.")
+
     def test_charter_dry_run_defaults_to_unattended_next_act_without_writes(self):
         rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--dry-run")
         self.assertEqual(rc, 0, err)

@@ -1945,8 +1945,10 @@ def _respawn_check(args) -> tuple[str, str, str, str | None] | None:
              + ("the '## Next act' section is empty" if found else "no '## Next act' section")
              + "; a RESPAWN close opens it on RESPAWN", 2)
     if not charter.RESPAWN.match(line):
+        from agentik_core import continuity
+        opening = " ".join(continuity.prose(line).split())[:80] or "checklist or example"
         _die(f"checkpoint --respawn: {path}: the Next act opens on "
-             f"{' '.join(line.split())[:80]!r}, not RESPAWN", 2)
+             f"{opening!r}, not RESPAWN", 2)
     # Packet S22 ruling 2, in one git call: an uncommitted charter is refused (the
     # launcher's successor reads the commit, and a dirty main holds its siblings);
     # `--commit` takes a tracked one, never an untracked one. Legacy free-form
@@ -2131,34 +2133,34 @@ def _refuse_records_here(workdir: str, paths: list, a) -> None:
                  f"clone; {records.line(a)}; nothing committed", 2)
 
 
-def _guard_charter(full):
+def _guard_charters(files, top, folder, checked=None):
+    """Inspect every selected charter, including removals. Only the charter
+    already verified against the active Codex predecessor skips path lookup."""
     from agentik_core import continuity
+    selected = [Path(top) / f for f in files if charter.NAME.fullmatch(os.path.basename(f))
+                and os.path.dirname(os.path.join(top, f)) == folder]
     try:
-        continuity.verify_file(full)
+        continuity.verify_selection(selected, checked)
     except (OSError, ValueError) as e:
         _die(f"checkpoint --commit: {e}", 2)
 
 
-def _guard_named_charters(workdir, paths):
+def _guard_named_charters(workdir, paths, checked=None):
     """Ordinary checkpoints can also commit a charter before a later close."""
     from . import commit as core
-    if not any(charter.NAME.fullmatch(os.path.basename(p)) or os.path.isdir(p) for p in paths):
+    if all(os.path.isfile(p) and not charter.NAME.fullmatch(os.path.basename(p)) for p in paths):
         return
-    folder = os.path.realpath(os.path.join(workdir, _charter_dir(_session_section(workdir))))
+    try:
+        top = core._top(workdir)
+    except core.Refused as exc:
+        _die(f"checkpoint --commit: {exc}", 2)
+    folder = os.path.realpath(os.path.join(top, _charter_dir(_session_section(workdir))))
     if not any(os.path.dirname(os.path.realpath(p)) == folder for p in paths) and not _named(folder, paths):
         return
     files = core.taken(workdir, paths)
     if files is None:
         _die("checkpoint --commit: cannot verify which charters would be committed", 2)
-    try:
-        top = core._top(workdir)
-    except core.Refused as exc:
-        _die(f"checkpoint --commit: {exc}", 2)
-    for name in files:
-        full = os.path.join(top, name)
-        if (os.path.dirname(full) == folder and charter.NAME.fullmatch(os.path.basename(name))
-                and os.path.isfile(full)):
-            _guard_charter(full)
+    _guard_charters(files, top, folder, checked)
 
 
 def _charter_reds(workdir: str, a, theirs: list, hold: str, rel: list) -> list:
@@ -2173,8 +2175,9 @@ def _charter_reds(workdir: str, a, theirs: list, hold: str, rel: list) -> list:
         return []
     files = core.taken(hold, rel)
     if files is None:
-        return [f"{hold}: refused: git cannot say which files the records' commit would take"]
+        _die("checkpoint --commit: cannot verify which records would be committed", 2)
     d, out = os.path.realpath(d), []
+    _guard_charters(files, hold, d)
     said = {os.path.realpath(full): p for p, full in theirs}   # a file named keeps its spelling
     for f in files:
         full = os.path.join(hold, f)
@@ -2183,8 +2186,6 @@ def _charter_reds(workdir: str, a, theirs: list, hold: str, rel: list) -> list:
             continue
         try:
             refusals = charter.check(full)
-            if not refusals:
-                _guard_charter(full)
         except OSError as e:
             refusals = [e.strerror or str(e)]
         p = said.get(os.path.realpath(full), full)
@@ -2192,7 +2193,7 @@ def _charter_reds(workdir: str, a, theirs: list, hold: str, rel: list) -> list:
     return out
 
 
-def _commit_named(workdir: str, paths: list, msg: str, given=None) -> str | None:
+def _commit_named(workdir: str, paths: list, msg: str, given=None, *, checked=None) -> str | None:
     """Packet rr5b R1 to R5. `own`, `unset` and `broken` (and `out` with no record path named):
     the pin, `_commit_one`. In `out` each path is sorted by its real path: under the work tree
     the call stands in, the clone's; under the records folder, a record; under neither, the
@@ -2204,7 +2205,7 @@ def _commit_named(workdir: str, paths: list, msg: str, given=None) -> str | None
     if records.state(a) in ("unset", "broken"):     # rr5c R7b: no record is written in the clone
         _refuse_records_here(workdir, paths, a)
     if records.state(a) != "out" or not a.get("records"):
-        _guard_named_charters(workdir, paths)
+        _guard_named_charters(workdir, paths, checked)
         return _commit_one(workdir, paths, msg)
     try:
         top = core._top(workdir)
@@ -2305,7 +2306,8 @@ def cmd_checkpoint(args) -> int:
             _die("Codex checkpoint needs --commit FILE --respawn --charter FILE", 2)
 
         def commit():
-            return _commit_named(os.getcwd(), paths, args.message or "checkpoint", args.message)
+            return _commit_named(os.getcwd(), paths, args.message or "checkpoint", args.message,
+                                 checked=Path.cwd() / rel if rel else None)
 
         rel = args.charter
         if not rel and os.environ.get("AGENTIK_CHAIN_GEN"):

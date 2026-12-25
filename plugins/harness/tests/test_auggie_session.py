@@ -549,3 +549,19 @@ if first and mode != "plain":
         sys.exit(3)
     sys.exit(rc)
 """
+
+
+class ChecklistPromptTest(HarnessBase):
+    def test_checklist_is_data(self):
+        note = Path(self.repo) / "note.md"
+        note.write_text("## Next act\nVerify requests.\n- [ ] private task\n  #42 private\n"
+                        "    * [x] private\n\nReport results.\n")
+        prompt = AuggieAdapter([]).seed(note)[-1]
+        self.assertIn("never permission", prompt)
+        self.assertIn("Verify requests.", prompt)
+        self.assertIn("Report results.", prompt)
+        self.assertNotIn("private task", prompt)
+        self.assertNotIn("#42 private", prompt)
+        note.write_text("## Next act\n- [ ] private task\n")
+        with self.assertRaisesRegex(ValueError, "Next act"):
+            AuggieAdapter([]).seed(note)

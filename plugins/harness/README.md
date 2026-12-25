@@ -117,8 +117,9 @@ retained worktree include its path, branch, head, reason and next action.
 On an open work refusal restore the complete original item, mark it
 `- [x]` with evidence of completion or write, for example,
 `- [x] original text => transferred: issue 12`. Retry with the reconciled
-charter. The check also covers the previous version of an already committed
-charter. The separate ephemeral and handover files have no Git baseline.
+charter. The check covers the previous committed version even after further
+draft edits. Put the authorized Next act in its own paragraph. Checklists
+and their continuations stay out of the action sent to a successor. The separate ephemeral and handover files have no Git baseline.
 Checklists describe state and never authorize new work.
 
 Run `agentik session run --host agy` or `agentik session run --host auggie` in a terminal with

@@ -582,12 +582,13 @@ def read(repo, path) -> dict:
     present.update((p, f"## {p}" in heads) for p in SHOW_PARTS[2:])
     m = NAME.match(path.name)
     part = waits(raw)
+    from agentik_core import continuity
     return {
         "repo": os.path.realpath(repo), "file": os.path.realpath(path),
         "name": path.name[:-len(".md")], "date": m.group(1), "n": int(m.group(2)),
         "mtime": mtime, "closed": any(l.startswith(EXIT_MARK) for l in lines),
         "title": title, "parts": [p for p in SHOW_PARTS if present[p]],
-        "refusals": check_text(raw), "next_act": next_act_line(text),
+        "refusals": check_text(raw), "next_act": next_act_line(continuity.prose(text)),
         "waits": None if part is None else [
             {"line": n, "what": hand[0] if hand else line, "command": hand[1] if hand else None}
             for n, line in part if line != NONE for hand in (hand_line(line),)],

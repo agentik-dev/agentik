@@ -211,3 +211,182 @@ def test_claude_plain_checkpoint_holds_named_charter_and_other_path(box):
                       env={"CLAUDE_CODE_SESSION_ID": "test-session"})
     assert rc == 2 and "open work" in err
     assert git("rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("extra", ["  #42 and report status", "    - [ ] child task"])
+def test_wrapped_issue_and_nested_task_survive_a_checkpoint(box, extra):
+    text = "- [ ] Reconcile tickets"
+    head = save(text + "\n" + extra)
+    folder, env = launch(box)
+    write(note(text))
+    assert _run(box, *CHECK, env=env)[0] == 2
+    assert git("rev-parse", "HEAD") == head and not (folder / "handoff-gen-1.json").exists()
+    write(note(text + "\n" + extra + "\n\n## Handover\nreviewed"))
+    assert _run(box, *CHECK, env=env)[0] == 0
+
+
+def test_nested_context_respects_code_and_real_headings():
+    from agentik_core import continuity
+    text = note("- [ ] parent\n    - [ ] child\n        - [ ] grandchild\n"
+                "    ```md\n    - [ ] sample\n    ```\n\n    - [ ] code\n"
+                "### Heading\n- [ ] independent")
+    assert continuity.open_lines(text) == [2, 3, 4, 11]
+    continuity.check([text, note("- [ ] parent\n- [ ] child\n- [x] grandchild\n- [ ] independent")])
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_deletion_requires_a_real_selected_rollover(box, directory):
+    env = {"CLAUDE_CODE_SESSION_ID": "test-session"}
+    head = save("- [ ] " + OPEN)
+    Path(NOTE).unlink()
+    Path("staged").write_text("staged")
+    git("add", "staged")
+    selection = [str(Path(NOTE).parent) if directory else NOTE]
+    new = NOTE[:-4] + "2.md"
+    write(note("- [ ] other"), new)
+    args = ["checkpoint", "--commit", *selection]
+    rc, _, err = _run(box, *args, env=env)
+    assert rc == 2 and "open work" in err and git("rev-parse", "HEAD") == head
+    write(note("- [ ] " + OPEN), new)
+    if not directory:
+        assert _run(box, *args, env=env)[0] == 2
+        args.append(new)
+    assert _run(box, *args, env=env)[0] == 0
+    assert git("ls-tree", "-r", "--name-only", "HEAD") == new
+    assert git("diff", "--cached", "--name-only") == "staged"
+
+
+def test_completed_charter_can_be_removed(box):
+    save("- [ ] " + OPEN)
+    save("- [x] " + OPEN)
+    Path(NOTE).unlink()
+    assert _run(box, "checkpoint", "--commit", NOTE, env={"CLAUDE_CODE_SESSION_ID": "test-session"})[0] == 0
+
+
+def test_unrelated_draft_cannot_clear_a_refusal(box):
+    save("- [ ] " + OPEN)
+    head = save("")
+    env = {"CLAUDE_CODE_SESSION_ID": "test-session"}
+    assert _run(box, "checkpoint", "--respawn", "--charter", NOTE, env=env)[0] == 2
+    write(note("") + "unrelated\n")
+    assert _run(box, *CHECK, env=env)[0] == 2
+    assert git("rev-parse", "HEAD") == head
+    write(note("- [x] " + OPEN))
+    assert _run(box, *CHECK, env=env)[0] == 0
+
+
+def test_resume_keeps_checklists_out_of_the_action(box):
+    folder, env = launch(box)
+    write("## Next act\nRESPAWN:\n- [ ] private\n  #42 private\n    * [X] private\n"
+          "  private\n1. [ ] private\n\nVerify results\n")
+    assert _run(box, *CHECK, env=env)[0] == 0
+    for flags in ([], ["--json"]):
+        rc, out, err = _run(box, "resume", "--inspect", *flags,
+                            env={"AGENTIK_HANDOFF": str(folder / "handoff-gen-1.json")})
+        assert rc == 0 and "private" not in (err + out).replace("/private/", "/")
+        assert "Verify results" in out
+        if flags:
+            assert json.loads(out)["open_lines"] == [3, 7]
+
+
+def test_pinned_predecessor_across_suffix_changes_and_other_selections(box):
+    from claude_session import codex_chain
+    save("- [ ] " + OPEN)
+    folder, env = launch(box)
+    previous = NOTE[:-3] + "-topic.md"
+    write(note("- [x] " + OPEN), previous)
+    assert _run(box, "checkpoint", "--commit", previous, env=env)[0] == 0
+    path = folder / "handoff-gen-1.json"
+    env.update(AGENTIK_CHAIN_GEN="2", AGENTIK_HANDOFF=str(path))
+    state = folder / "launch.json"
+    state.write_text(json.dumps(dict(json.loads(state.read_text()), gen=2,
+                                     incoming=True, base=git("rev-parse", "HEAD"))))
+    sibling = NOTE[:-4] + "2.md"
+    head = save("- [ ] sibling", sibling)
+    write(note(""), sibling)
+    new = NOTE[:-4] + "3.md"
+    write(note(""), new)
+    args = ["checkpoint", "--respawn", "--charter", new, "--commit", new]
+    assert _run(box, *args, sibling, env=env)[0] == 2 and git("rev-parse", "HEAD") == head
+    rc, _, err = _run(box, *args, env=env)
+    assert rc == 0, err
+    assert codex_chain.verified(folder, 2, box["crate"])["charter_path"] == new
+    assert _run(box, "resume", "--inspect", "--handoff", str(folder / "handoff-gen-2.json"))[0] == 0
+    assert git("diff", "--name-only") == sibling
+
+
+def test_proof_uses_the_same_launch_range_as_preflight(box):
+    from claude_session import codex_chain
+    save("- [ ] original")
+    folder, env = launch(box)
+    sibling = NOTE[:-4] + "2.md"
+    save("- [ ] unrelated", sibling)
+    new = NOTE[:-4] + "3.md"
+    write(note("- [x] original"), new)
+    rc, _, err = _run(box, "checkpoint", "--commit", new, env=env)
+    assert rc == 0, err
+    assert codex_chain.verified(folder, 1, box["crate"])["charter_path"] == new
+    assert _run(box, "resume", "--inspect", "--handoff", str(folder / "handoff-gen-1.json"))[0] == 0
+
+
+def test_diagnostic_identifies_range_and_recovery_without_contents(box, monkeypatch):
+    from agentik_core import continuity
+    start = save("- [ ] A")
+    save("- [ ] A\n- [ ] " + OPEN)
+    save("- [ ] A")
+    with pytest.raises(ValueError) as caught:
+        continuity.verify(NOTE, note("- [ ] A").encode(), base=start)
+    assert start[:12] in str(caught.value) and "intermediate" in str(caught.value)
+    assert OPEN not in str(caught.value) and len(str(caught.value)) < 500
+    real = continuity._git
+
+    def history(folder, *args, **kw):
+        return b"commit\n" * 65 if args[0] == "log" else real(folder, *args, **kw)
+
+    monkeypatch.setattr(continuity, "_git", history)
+    with pytest.raises(ValueError, match="Preserve the predecessor"):
+        continuity.verify(NOTE, note("").encode(), base=start)
+
+
+def test_claude_show_and_refusal_do_not_print_a_checklist(box):
+    from claude_session import charter
+    write("## Next act\n- [ ] checklist only\n  #42 without authorization\n")
+    assert charter.read(box["crate"], Path(NOTE))["next_act"] is None
+    rc, _, err = _run(box, "checkpoint", "--respawn", "--charter", NOTE,
+                      env={"CLAUDE_CODE_SESSION_ID": "test-session"})
+    assert rc == 2 and "checklist only" not in err
+
+
+def test_missing_directory_cannot_hide_removals(box):
+    folder = Path(NOTE).parent
+    head = save("- [ ] " + OPEN)
+    Path(NOTE).unlink()
+    folder.rmdir()
+    rc, _, err = _run(box, "checkpoint", "--commit", str(folder),
+                      env={"CLAUDE_CODE_SESSION_ID": "test-session"})
+    assert rc == 2 and "open work" in err and git("rev-parse", "HEAD") == head
+
+
+def test_indented_paragraphs_and_plain_children_stay_with_the_task():
+    from agentik_core import continuity
+    text = "## Next act\n- [ ] pending\n\n  #42 status\n  - child detail\n\nVerify results."
+    assert continuity.prose(text).strip().splitlines()[-1] == "Verify results."
+    assert "status" not in continuity.prose(text) and "child" not in continuity.prose(text)
+    with pytest.raises(ValueError, match="open work"):
+        continuity.check([text, text.replace("  #42 status\n", "")])
+
+
+def test_selected_rollover_has_priority_over_unselected_sibling(box):
+    save("- [ ] original")
+    sibling = NOTE[:-4] + "2.md"
+    new = NOTE[:-4] + "3.md"
+    save("- [ ] independent", sibling)
+    Path(NOTE).unlink()
+    write(note("- [ ] original"), new)
+    rc, _, err = _run(box, "checkpoint", "--commit", NOTE, new,
+                      env={"CLAUDE_CODE_SESSION_ID": "test-session"})
+    assert rc == 0, err
+    assert "independent" in git("show", "HEAD:" + sibling)
+    rc, _, err = _run(box, "checkpoint", "--respawn", "--charter", new,
+                      env={"CLAUDE_CODE_SESSION_ID": "test-session"})
+    assert rc == 0, err

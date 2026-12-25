@@ -53,7 +53,7 @@ HANDOVER_HEADINGS = ("## Goal", "## Completed", "## Working tree and branches", 
 DONE_NEXT_ACT_PREFIXES = ("no pending work", "none", "nothing pending")
 
 
-def _next_act(path, include_subheadings=False):
+def _next_act(path, include_subheadings=False, *, require_prose=False):
     """Read the body of the first Next act section."""
     if not path or not os.path.isfile(path):
         return ""
@@ -74,7 +74,12 @@ def _next_act(path, include_subheadings=False):
         if re.match(end, stripped):
             break
         body_lines.append(line)
-    return "\n".join(body_lines).strip().lower()
+    from agentik_core import continuity
+    body = "\n".join(body_lines)
+    action = continuity.prose(body).strip().lower()
+    if require_prose and body.strip() and not action:
+        raise ValueError("Next act contains only checklist or example data. Give an authorized next step")
+    return action
 
 
 def _done_prefix(body):
@@ -724,7 +729,12 @@ def cmd_respawn(args, out, err):
     )
     live_sup = _has_live_interactive_supervisor(env)
     supervised = mode == "interactive" and live_sup
-    act = "" if done_flag else _next_act(source_path, include_subheadings=supervised)
+    try:
+        act = "" if done_flag else _next_act(source_path, include_subheadings=supervised,
+                                              require_prose=True)
+    except ValueError as exc:
+        err.write("respawn: %s\n" % exc)
+        return 2
     auto_done = not force and not supervised and _done_prefix(act)
     if done_flag or auto_done:
         now = round(time.time(), 3)

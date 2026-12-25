@@ -199,7 +199,14 @@ def verified(folder, gen, cwd):
         raise ValueError("stale handoff generation")
     from . import resume
     resume.validate(data.get("pending_gate_jobs"))
-    blob, _ = _proof(cwd, launch, data.get("charter_path"), data.get("commit_sha"))
+    baseline = None
+    if "base" in launch and ("launch_base" not in data or launch["base"] != data["launch_base"]):
+        raise ValueError("wrong handoff launch base")
+    if launch.get("incoming") or "predecessor_sha" in data:
+        if "base" in launch and launch["base"] != data.get("predecessor_sha"):
+            raise ValueError("wrong predecessor commit")
+        baseline, _ = resume.predecessor(folder, gen, launch["charter_dir"], data.get("predecessor_sha"))
+    blob, _ = _proof(cwd, launch, data.get("charter_path"), data.get("commit_sha"), baseline)
     if data.get("blob_sha") != blob:
         raise ValueError("wrong charter blob")
     return data
@@ -230,15 +237,7 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
         previous = handoff_path(folder, gen - 1)
         if not incoming or gen < 2 or Path(incoming) != previous:
             raise ValueError("missing or wrong predecessor handoff")
-        prior = chain._json(previous) or {}
-        note = prior.get("charter_path")
-        if (type(prior.get("gen")) is not int or prior["gen"] != gen - 1
-                or not isinstance(note, str)
-                or note != str(Path(launch["charter_dir"]) / Path(note).name)
-                or ("base" in launch and prior.get("commit_sha") != launch["base"])):
-            raise ValueError("invalid predecessor handoff")
-        predecessor = (prior.get("commit_sha"), Path(note).name, prior.get("blob_sha"))
-        inherited = resume.validate(prior.get("pending_gate_jobs"))
+        predecessor, inherited = resume.predecessor(folder, gen, launch["charter_dir"], launch.get("base"))
         carried = [j for j in inherited if not gate.result_path(root, gate.followed(root, j["job_id"])).exists()]
     try:
         jobs = resume.capture(root, env, requested, carried)
@@ -248,12 +247,16 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
                       unborn="base" in launch and launch["base"] is None,
                       predecessor=predecessor, require_change=True)
     sha = commit()
-    blob, committed = _proof(cwd, launch, rel, sha)
+    blob, committed = _proof(cwd, launch, rel, sha, predecessor)
     if raw != committed:
         raise ValueError("charter changed during checkpoint. Reconcile and retry")
     _launch(folder, gen, cwd)
     doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
            "pending_gate_jobs": jobs}
+    if "base" in launch:
+        doc["launch_base"] = launch["base"]
+    if predecessor:
+        doc["predecessor_sha"] = predecessor[0]
     store._write_private(target, json.dumps(doc) + "\n")
     print(f"checkpoint recorded at {sha} in {target}")
 

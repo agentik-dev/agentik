@@ -91,3 +91,21 @@ def test_rr5c_a6_r7b_the_list_is_the_scanners():
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     assert records.RECORD_DIRS == mod.RECORD_DIRS and records.RECORD_FILES == mod.RECORD_FILES
+
+
+@pytest.mark.parametrize("directory", [True, False])
+def test_external_charter_deletion_holds_both_commits(make, directory):
+    w = make("out")
+    original = w.charter.read_text().replace("## Done-ness", "## Done-ness\n- [ ] inspect")
+    w.charter.write_text(original)
+    git(w.hold, "commit", "-qm", "open", "--", str(w.charter))
+    w.charter.unlink()
+    heads = w.head(w.clone), w.head(w.hold)
+    args = ["checkpoint", "--commit", "a.py", str(w.charter.parent if directory else w.charter)]
+    rc, _, err = run(*args)
+    assert rc == 2 and "open work" in err and heads == (w.head(w.clone), w.head(w.hold))
+    new = w.charter.with_name("2026-11-21-2.md")
+    new.write_text(original)
+    rc, _, err = run(*args, *([] if directory else [str(new)]))
+    assert rc == 0, err
+    assert w.staged(w.hold) == ["repos/demo/x.txt"] and w.staged(w.clone) == ["s.txt"]
