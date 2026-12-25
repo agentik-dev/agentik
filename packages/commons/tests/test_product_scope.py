@@ -608,6 +608,74 @@ def version_2(db, fill):
     c.close()
 
 
+class TestUnchangedRows(ScopeBase):
+    def test_migrated_rows(self):
+        self.compare_import(False)
+
+    def test_migrated_rows_with_handoff(self):
+        self.compare_import(True)
+
+    def compare_import(self, handoff):
+        extra = {}
+        if handoff:
+            extra["HANDOFF.md"] = (
+                "# Project\n\n" + state_db.BUILD_MARKER + "\n\n## Build order\n\n"
+                "| # | item | level | repo | where | state |\n|---|---|---|---|---|---|\n"
+                "| 7 | work | S1 | alpha | history/rows/shared/row.md | open |\n")
+        alpha = self.product("alpha", {
+            "shared": row("shared", "work", repo="beta", branch="shared")
+            + "| depends on | gamma |\n| statements | beta/4.1 |\n",
+            "old": row("old", "past", repo="beta")}, more=extra)
+        beta = self.product("beta", {})
+        tree = self.tree(beta, "shared")
+        tip = self.commit(tree)
+        (tree / "dirty").write_text("new")
+        for top in (beta, alpha):
+            self.ok(self.work("import-rows", str(top)))
+        self.ok(self.work("close", "old", "--repo", "alpha"))
+
+        def rows(c):
+            return c.execute(
+                "SELECT key, target_repo, depends_on, statements, level, status, closed_at, id "
+                "FROM work_items ORDER BY key").fetchall()
+
+        def live():
+            item, = self.ok(self.work("list", "--repo", "alpha"))["rows"]
+            return item["tip"], item["dirty"]
+
+        fresh = self.raw()
+        expected = rows(fresh)
+        self.assertEqual(live(), (tip, 1))
+        self.assertEqual(expected[0][1:6], ("beta", None, None, "S2", "closed"))
+        self.assertEqual(expected[1][1:5], ("beta", "gamma", "beta/4.1", "S1" if handoff else "S2"))
+
+        def fill(c):
+            # Copy only the old schema's fields, including the actual file digests and closure.
+            bind(c, "alpha", alpha)
+            bind(c, "beta", beta)
+            names = ", ".join(r[1] for r in c.execute("PRAGMA table_info(work_items)"))
+            c.execute("ATTACH DATABASE ? AS fresh", (str(self.db),))
+            c.execute("INSERT INTO work_items (%s) SELECT %s FROM fresh.work_items" % (names, names))
+            c.execute("UPDATE work_items SET level = 'S2'")
+
+        upgraded = self.tmp / "upgrade.db"
+        version_2(upgraded, fill)
+        self.db = upgraded
+        self.env["AGENTIK_STATE_DB"] = str(upgraded)
+        c = self.open()
+        self.assertEqual(state_db.schema_version(c), 3)
+        self.assertEqual(rows(c)[1][1:4], (None, None, None))
+        for n in (1, 2):
+            self.ok(self.work("import-rows", str(alpha), now=NOW + n))
+            self.assertEqual(rows(c), expected)
+            self.assertEqual(live(), (tip, 1))
+            dates = dict(c.execute("SELECT key, imported_at FROM work_items"))
+            if n == 1:
+                first = dates
+            else:
+                self.assertEqual(dates, first)
+
+
 class TestP5Migration(ScopeBase):
     def fill(self, c):
         at = "2025-12-01T00:00:00Z"
