@@ -816,8 +816,10 @@ def test_f7_the_words_say_of_the_environment():
     doc = " ".join(gate.__doc__.split())
     assert "no file of the state root holds one of the environment" in doc
     assert "a command's own words are kept as typed" in doc
-    helped = " ".join(run("gate", "--help")[1].split())
-    assert "no value of the environment; a command's own words are kept" in helped
+    rc, out, err = run("gate", "--help")
+    assert rc == 0 and err == ""
+    assert ("environment variable names without their values. A command's own arguments "
+            "are kept as typed") in " ".join(out.split())
 
 
 @pytest.mark.parametrize("value", ["AGE-SECRET-" + "KEY-PQ-1" + "Q" * 60,

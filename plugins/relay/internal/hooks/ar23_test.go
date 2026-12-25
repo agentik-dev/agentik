@@ -140,7 +140,7 @@ func TestAR23_StartOutsideSitting(t *testing.T) {
 
 	repo, env = ar23Env(t, map[string]string{"RELAY_PACKET": "owner.txt"})
 	got := ar23Hook(t, "SessionStart", repo, env)
-	want := "relay: this sitting builds owner.txt; commit per act; never push, amend or rebase; never a device\nthe owner's work\n"
+	want := "relay: this session builds owner.txt; commit per act; never push, amend or rebase; never a device\nthe owner's work\n"
 	var out struct {
 		HookSpecificOutput contextOutput `json:"hookSpecificOutput"`
 	}

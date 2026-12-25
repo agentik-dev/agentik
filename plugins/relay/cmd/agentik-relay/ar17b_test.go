@@ -27,7 +27,7 @@ func TestAR17B_2_ResumeNested(t *testing.T) {
 	for _, args := range [][]string{{"resume"}, {"resume", "r1"}} {
 		var out, errb bytes.Buffer
 		if code := run(args, strings.NewReader(""), &out, &errb); code != exitUsage ||
-			!strings.HasPrefix(errb.String(), "relay resume: nested: ") {
+			!strings.HasPrefix(errb.String(), "relay resume: nested run refused: ") {
 			t.Fatalf("%v: exit %d, stderr %q", args, code, errb.String())
 		}
 	}

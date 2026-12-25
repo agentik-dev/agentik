@@ -103,7 +103,7 @@ func describeAnswer() describeOut {
 		Summary: "Runs a queue of rows unattended, each in its own worktree and branch.",
 		Repo:    strings.TrimPrefix(modulePath, "github.com/"), Plugin: "relay@agentik",
 		Needs: []needRow{
-			{"claude", "program", "runs each row's sitting, and must accept --max-turns 1 --version", false},
+			{"claude", "program", "runs each row's session, and must accept --max-turns 1 --version", false},
 			{"git", "program", "makes each row's worktree and branch, and reads the repo's root", false},
 			{"go", "toolchain", "builds the binary", false},
 			{"tmux", "program", "opens a run's windows; without it a run writes file windows", true},
@@ -246,7 +246,7 @@ func secret(s string) any {
 var settings = []setting{
 	{"tmux", "string", "Whether a run opens tmux windows: when tmux is there, never, or always.",
 		[]string{"auto", "never", "required"}, tmuxRead, asWritten},
-	{"allowed_tools", "string", "The tools a row's sitting may use without asking, passed to Claude Code as written.",
+	{"allowed_tools", "string", "The tools a row's session may use without asking, passed to Claude Code as written.",
 		nil, toolsRead, asWritten},
 	{"caffeinate", "boolean", "Whether a run keeps the machine awake while it works.",
 		nil, func(c effects.Config) any { return c.Caffeinate }, func(s string) any {
@@ -261,7 +261,7 @@ var settings = []setting{
 		nil, func(c effects.Config) any { return c.Queue }, asWritten},
 	{"merge", "string", "Not read by this tool: each row's own merge decides how its branch lands.",
 		nil, func(c effects.Config) any { return orNull(c.Merge) }, asWritten},
-	{"enabled", "string", "The session tool's key, read by it, whether a sitting expects a relay; the relay reads none.",
+	{"enabled", "string", "The session tool's key, read by it, whether a session expects a relay; the relay reads none.",
 		effects.EnabledChoices, func(c effects.Config) any { return orNull(c.Enabled) }, asWritten},
 	{"packets", "path", "A folder of packets the gate compares each row's committed packet against.",
 		nil, func(c effects.Config) any { return orNull(c.Packets) }, asWritten},

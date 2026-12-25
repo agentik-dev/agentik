@@ -1446,7 +1446,7 @@ func Hand(fx effects.Effects, root string, v Verify, r queue.Row, q ...*queue.Qu
 	}
 	if st.Path != "" {
 		if night.Locked(st.Path) {
-			return relay.Unrun, "", none, fmt.Errorf("gate %s: a sitting holds %s's lock (§8)", r.ID, st.Path)
+			return relay.Unrun, "", none, fmt.Errorf("gate %s: a session holds %s's lock (§8)", r.ID, st.Path)
 		}
 		if live, err := night.LiveClaude(st.Path); err != nil || live {
 			return relay.Unrun, "", none, fmt.Errorf("gate %s: a live claude in %s (%v, %v)", r.ID, st.Path, live, err)
@@ -1460,7 +1460,7 @@ func Hand(fx effects.Effects, root string, v Verify, r queue.Row, q ...*queue.Qu
 			}
 		}
 		if night.Locked(tmp) {
-			return relay.Unrun, "", none, fmt.Errorf("gate %s: %s is locked by a sitting", r.ID, tmp)
+			return relay.Unrun, "", none, fmt.Errorf("gate %s: %s is locked by a session", r.ID, tmp)
 		}
 		// AR21 act 1: nothing is checked out under a program-valued key.
 		if why, err := night.GitStateRefused(root, "", false); why != "" {
