@@ -211,9 +211,66 @@ class AuggieBandTest(HarnessBase):
         second.write_text(json.dumps(dict(b, updated_at_epoch=stamp)))
         self.assertEqual(self.snapshot()["context"]["mark"], "RESPAWN")
 
+    def test_only_the_selected_host_routes_work(self):
+        os.environ.pop("AUGGIE_SESSION_ID")
+        os.environ["AGY_BIN"] = os.path.join(self.home, "absent")
+        fields = ("band", "design_model", "build_model", "max_workers", "cooldown_seconds")
+        agy = json.dumps({"groups": [{"id": "gemini-5h", "remaining_fraction": 0.25}]})
+        unknown = ("unknown", "flash_lite", "flash_lite", 0, 0)
+        paced = ("paced", "pro", "flash_lite", 1, 90)
+        for default in ("auggie", "agy"):
+            self.write(os.path.join(self.repo, ".agentik/config.yaml"), "defaults:\n  host: %s\n" % default)
+            for usage in ("", agy):
+                os.environ["AGENTIK_AGY_USAGE_JSON"] = usage
+                for ratio, expected in ((0.05, ("steady", "pro", "flash", 1, 0)),
+                                        (0.7, paced),
+                                        (0.9, ("conserve", "flash", "flash_lite", 1, 180)),
+                                        (0.99, ("reserve", "flash_lite", "flash_lite", 0, 0)),
+                                        (None, unknown)):
+                    if ratio is None:
+                        self.credit.unlink()
+                    else:
+                        self.write(str(self.credit), json.dumps({"used_ratio": ratio}))
+                    for host in ("auggie", "agy"):
+                        with self.subTest(default=default, usage=usage, ratio=ratio, host=host):
+                            rc, out, err = self.run_cli("band", "--host", host, "--json")
+                            self.assertEqual(rc, 3 if host == "auggie" and ratio is None else 0, err)
+                            band = json.loads(out)["band"]
+                            want = expected if host == "auggie" else (paced if usage else unknown)
+                            self.assertEqual(tuple(band[k] for k in fields), want)
+                            if host == "auggie":
+                                self.assertEqual(band["buckets"], {})
+                                payload = dict(session_id="parent.1", cwd=self.repo)
+                                with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                                    rc, _, err = self.run_cli("hook", "--host", host, "SessionStart")
+                                self.assertEqual(rc, 0, err)
+                                self.assertEqual(json.loads(self.cache.read_text())["band"], want[0])
+                            else:
+                                payload = dict(conversationId="agy-parent", cwd=self.repo)
+                                with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                                        mock.patch("agentik_harness.band.read_auggie_usage",
+                                                   return_value={"used_ratio": ratio}):
+                                    rc, out, err = self.run_cli("hook", "--host", host, "SessionStart")
+                                self.assertEqual(rc, 0, err)
+                                message = json.loads(out)["injectSteps"][0]["systemMessage"]
+                                self.assertIn("band `%s`" % want[0], message["metadata"]["user_markdown"])
+                                self.assertIn("build model `%s`, max workers %d" % want[2:4],
+                                              message["systemMessage"])
+
+    def test_session_start_uses_the_same_credit_thresholds(self):
+        self.write(str(self.credit), json.dumps({"used_ratio": 0.7}))
+        self.assertEqual(self.snapshot("--host", "auggie")["band"]["band"], "paced")
+        for credits in ({}, {"used_percentage": 70}, {"used_usd": 140, "monthly_limit_usd": 200}):
+            payload = dict(session_id="parent.1", cwd=self.repo, credits=credits)
+            with self.subTest(credits=credits), mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                rc, _, err = self.run_cli("hook", "--host", "auggie", "SessionStart")
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(json.loads(self.cache.read_text())["band"], "paced")
+
     def test_explicit_agy_hook_with_auggie_default_and_partial_meter(self):
         os.environ.pop("AUGGIE_SESSION_ID")
         self.write(os.path.join(self.repo, ".agentik/config.yaml"), "defaults:\n  host: auggie\n")
+        os.environ["AGY_BIN"] = os.path.join(self.home, "absent")
         meter = self.state_root / "sessions/agy-parent/meter.json"
         payload = json.dumps(dict(conversationId="agy-parent", cwd=self.repo))
         for event in ("SessionStart", "PreInvocation"):
@@ -222,10 +279,15 @@ class AuggieBandTest(HarnessBase):
                 with self.subTest(event=event, fields=fields):
                     self.write(str(meter), json.dumps(dict(conversation_id="agy-parent", workspace=self.repo,
                                                          agent_state="working", **fields)))
-                    with mock.patch("sys.stdin", io.StringIO(payload)):
+                    with mock.patch("sys.stdin", io.StringIO(payload)), \
+                            mock.patch("agentik_harness.band.read_auggie_usage",
+                                       return_value={"used_ratio": 0.05}):
                         rc, out, err = self.run_cli("hook", "--host", "agy", event)
                     self.assertEqual(rc, 0, err)
-                    self.assertIn("injectSteps", json.loads(out))
+                    msg = json.loads(out)["injectSteps"][0]["systemMessage"]
+                    self.assertIn("band `unknown`", msg["metadata"]["user_markdown"])
+                    if event == "SessionStart":
+                        self.assertIn("build model `flash_lite`, max workers 0", msg["systemMessage"])
 
     def test_incomplete_launch_cannot_cross_direct_boundary(self):
         self.hook(175000)

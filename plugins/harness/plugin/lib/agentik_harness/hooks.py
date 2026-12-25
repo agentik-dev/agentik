@@ -729,6 +729,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
     snap = collect_band_snapshot(
         cwd=cwd,
         refresh=(event == "SessionStart"),
+        driver="agy",
         conversation_id=cid,
         transcript_path=tpath,
         env=env,
@@ -1219,6 +1220,7 @@ def _handle_stop(payload, env=None):
         collect_band_snapshot(
             cwd=cwd,
             refresh=False,
+            driver="agy",
             conversation_id=cid,
             transcript_path=tpath,
             env=env,

@@ -324,6 +324,19 @@ def write_check(path, rec):
         note("check: the record %s was not written: %s" % (path, err))
 
 
+def _below_top(tree):
+    # A failed prefix lookup must not grant a whole-tree proof.
+    return read(tree, "rev-parse", "--show-prefix", env=bare_env()) != (0, "")
+
+
+def subdirectory_check(rec):
+    """Older in-place records have no scope marker. Check the folder if it still
+    exists. A removed publish worktree remains eligible under the usual rules."""
+    where = rec.get("worktree")
+    return rec.get("subdirectory") or ("checkout" not in rec and isinstance(where, str)
+                                       and os.path.isdir(where) and _below_top(where))
+
+
 def run_check(tree, root=None, gid=None, log=None):
     """R1, the one function: `make check` in `tree`, without the eight names `main` drops, the
     fresh mark, or a name of `gate.check_drop`; its output on stderr, as every step's. With a
@@ -342,7 +355,12 @@ def run_check(tree, root=None, gid=None, log=None):
                "main": _rev(tree, MAIN + "^{commit}"), "worktree": os.path.realpath(tree),
                "links": links_of(tree, names), "exit": None, "cut": None, "clean": None,
                "uid": os.getuid(), "tools": tools_of(env), "env": env_digest(env)}
-    chosen = Selection(tree, _rev(tree, "HEAD^{commit}"), _rev(tree, MAIN + "^{commit}"))
+    # A Makefile below the root cannot select or prove the repository's components.
+    local = _below_top(tree)
+    if local and rec is not None:
+        rec["subdirectory"] = True
+    chosen = Selection(tree, None if local else _rev(tree, "HEAD^{commit}"),
+                       _rev(tree, MAIN + "^{commit}"))
     return _recorded(tree, env, path, rec, _dirt, root, gid, log, chosen)
 
 
@@ -1164,8 +1182,11 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
             return None, "%s's virtualenvs differ now" % gid
     elif rec.get("links") != links_of(tree, names):
         return None, "%s's links differ now" % gid
+    local = not form and _below_top(tree)
+    if (local and main) or local != bool(rec.get("subdirectory")):
+        return None, "%s checked only a subdirectory" % gid
     since, _, own = over(tree, head, ours if main else _rev(tree, MAIN + "^{commit}"))
-    if own or main and coverage(rec) != {}:
+    if not local and (own or main and coverage(rec) != {}):
         why = uncovered(tree, head, rec, since)
         if why:
             return None, "%s: %s" % (gid, why)
