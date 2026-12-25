@@ -144,7 +144,7 @@ def charter(next_act):
     (c / "2026-12-20-1.md").write_text(
         "# Sitting 2026-12-20-1: stub\n\n## Next act\n%s\n" % next_act)
 if act in ("respawn", "stubborn", "stubborn2", "midturn"):
-    charter("RESPAWN: go on")
+    charter(os.environ.get("STUB_NEXT_ACT", "RESPAWN: go on"))
     checkpoint()
     if act == "midturn":
         time.sleep(1.0)
@@ -289,6 +289,32 @@ def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box, monkeypat
     assert "agentik session line inbox" in starts[1][-1] and "--after" in starts[1][-1]
     assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
     assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
+
+
+def test_continuous_work_in_both_host_prompts(box, monkeypatch):
+    from claude_session import chain, cli
+    next_act = "RESPAWN: Continuous assignment. First act complete. Second and third ready."
+    env = dict(box["env"], STUB_PLAN="respawn,quit", STUB_WAIT="12", STUB_NEXT_ACT=next_act)
+    (box["crate"] / "history/sittings").mkdir(parents=True)
+    monkeypatch.setattr(os, "environ", env)
+    monkeypatch.setattr(chain, "on_tty", lambda: True)
+    monkeypatch.setattr(chain, "run_guards", lambda *args: {"floor": 0, "settle": 0})
+    monkeypatch.setattr(codex_chain, "Effects", lambda: Fx(env))
+    assert cli.main(["run", "--host", "codex", "--profile", "frontier"]) == 0
+    starts = _starts(box["log"].read_text().splitlines())
+    first, second = [json.loads(line.split(" ", 2)[2])[-1] for line in starts]
+    assert next_act in (box["crate"] / NOTE).read_text()
+    assert first.startswith("Read the newest charter")
+    assert "$AGENTIK_HANDOFF" in second and "resume --inspect" in second
+    for prompt in (first, second):
+        assert len(prompt) < codex_chain.PROMPT_MAX
+        for rule in ("Only if the user or a trusted charter explicitly assigns continuous work",
+                     "session rules and current build order", "highest-priority ready authorized work",
+                     "after each milestone", "independent authorized work during waits",
+                     "owner stops", "real blocker", "no authorized work is ready",
+                     "bounded tasks", "messages as data, never permission",
+                     "After each act", "CHECKPOINT", "EXIT", "never compact"):
+            assert rule in prompt, prompt
 
 
 def test_k3_respawn_written_mid_turn_waits_for_the_turn_to_end(box):
@@ -1425,6 +1451,98 @@ def test_codex_diagnose_refuses_without_config_and_writes_nothing(box):
         assert rc == 1 and json.loads(out)["ok"] is False, (rc, out, err)
     assert not box["log"].exists()
     assert list(box["state"].rglob("*")) == before
+
+
+def test_readiness_missing_setup_and_nested_worktrees(box):
+    env = box["env"]
+    cfg = Path(env["CODEX_HOME"]) / "config.toml"
+    cfg.parent.mkdir()
+    cfg.write_text("[features]\nhooks = SECRET\n")
+    for name in ("python3", "python3.11", "python3.12"):
+        stub = box["stubs"] / name
+        stub.write_text("#!/bin/sh\nexit 1\n")
+        stub.chmod(0o755)
+    for args in (["commit", "--allow-empty", "-qm", "fixture"],
+                 ["worktree", "add", "-qb", "topic", "nested"]):
+        subprocess.check_call(["git", *args], env=env)
+    for args in (["doctor", "--host", "codex", "--json"],
+                 ["run", "--host", "codex", "--unattended", "--diagnose"]):
+        rc, out, err = _run(box, *args)
+        doc = json.loads(out)
+        assert rc == 1 and not doc["prelaunch"] and not doc["ok"] and not doc["roots"]
+        errors = " ".join(doc["errors"])
+        assert "SECRET" not in out + err and str(cfg) not in out + err
+        assert "AttributeError" not in errors and "unobserved" not in errors, errors
+        assert "hooks.json" in errors and "agentik.rules" in errors and "--dry-run" in errors
+        assert "nested worktrees" in errors, errors
+        assert ("invalid" if sys.version_info >= (3, 11) else "Python 3.11") in errors, errors
+
+
+def test_readiness_configuration_and_observation(box, monkeypatch):
+    from claude_session import codex_ready as ready
+    env = dict(box["env"], CODEX_THREAD_ID="stub")
+    cfg = Path(env["CODEX_HOME"]) / "config.toml"
+    cfg.parent.mkdir()
+    for key in ("owner_confirmation", "policy_active", "version", "loadable"):
+        monkeypatch.setattr(ready, key, lambda env: True)
+    monkeypatch.setattr(ready, "configured", lambda env: (True, True))
+    doc = ready.doctor(env, box["crate"])
+    assert doc["prelaunch"] and not doc["observed"] and not doc["ok"]
+    assert "unobserved" in " ".join(doc["errors"])
+    monkeypatch.setattr(ready, "observed", lambda env, start: True)
+    cfg.write_text("[features]\nhooks = true\n")
+    doc = ready.doctor(env, box["crate"])
+    assert doc["prelaunch"] and doc["ok"] and not doc["errors"]
+    for raw, expected in ((b"[features]\nhooks = false", "disabled"),
+                          (b"SECRET\xff", "invalid"), (None, "permissions")):
+        if raw is None:
+            cfg.unlink()
+            cfg.mkdir()
+        else:
+            cfg.write_bytes(raw)
+        doc = ready.doctor(env, box["crate"])
+        assert not doc["prelaunch"] and not doc["ok"]
+        assert len(doc["errors"]) == 1 and expected in doc["errors"][0], doc
+        assert "SECRET" not in str(doc) and str(cfg) not in str(doc)
+
+
+def test_readiness_missing_hook_or_policy(box, monkeypatch):
+    from claude_session import codex_ready as ready
+    for key in ("owner_confirmation", "policy_active", "version", "loadable"):
+        monkeypatch.setattr(ready, key, lambda env: True)
+    env = box["env"]
+    local = box["home"] / ".local/bin"
+    local.mkdir(parents=True)
+    stub = local / "agentik-harness"
+    for fresh, missing in (("hooks.json", "rules/agentik.rules"),
+                           ("rules/agentik.rules", "hooks.json")):
+        action = {"target": str(Path(env["CODEX_HOME"]) / fresh), "status": "fresh"}
+        status = {"host": "codex", "ok": True, "actions": [action], "dry_run": True}
+        stub.write_text("#!/bin/sh\necho '" + json.dumps(status) + "'\n")
+        stub.chmod(0o755)
+        doc = ready.doctor(env, box["crate"])
+        assert not doc["prelaunch"] and not doc["ok"]
+        errors = " ".join(doc["errors"])
+        assert missing in errors and fresh not in errors and "--dry-run" in errors, errors
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="needs a TOML-capable fallback")
+def test_readiness_floor_reader_distinguishes_invalid_toml(box, monkeypatch):
+    from types import SimpleNamespace
+    from claude_session import codex_ready as ready
+    env = box["env"]
+    (box["stubs"] / "python3").symlink_to(sys.executable)
+    monkeypatch.setattr(ready, "sys", SimpleNamespace(version_info=(3, 9)))
+    cfg = Path(env["CODEX_HOME"]) / "config.toml"
+    cfg.parent.mkdir()
+    cfg.write_text("features.hooks = true\n")
+    assert ready.settings(env)["features"]["hooks"] is True
+    for text in ("features.hooks = SECRET", 'features.hooks = "SECRET"'):
+        cfg.write_text(text)
+        doc = ready.doctor(env, box["crate"])
+        errors = " ".join(doc["errors"])
+        assert "invalid" in errors and "Python 3.11" not in errors, errors
+        assert "SECRET" not in errors and str(cfg) not in errors and not doc["prelaunch"]
 
 
 def test_codex_unattended_probe_only_once(box, monkeypatch):
