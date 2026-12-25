@@ -944,3 +944,36 @@ def test_s1_a_bare_repository_of_another_owner_is_not_named(on, monkeypatch):
     monkeypatch.setattr(runner_land.os, "getuid", lambda: os.stat(bare).st_uid + 1)
     assert runner_land.own_git_dir(str(bare)) == ()
     assert land._config_read(str(bare), "rev-parse", "--git-dir", safe=False)[0] == 128
+
+
+@pytest.fixture(params=["sha1", "sha256"])
+def home_checkout(request, monkeypatch):
+    monkeypatch.setenv("GIT_DEFAULT_HASH", request.param)
+    on = request.getfixturevalue("on")
+    home = Path.home().resolve()
+    git(home, "init", "-q", "-b", "main")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / "cache"))
+    assert home in on.root.resolve().parents
+    assert git(on.path, "rev-parse", "--show-object-format") == request.param
+    return on, home
+
+
+def test_s1_enclosing_repository_explains_bare_refusal(home_checkout, monkeypatch):
+    on, home = home_checkout
+    bare = home / "store"
+    git(home, "clone", "-q", "--bare", str(on.path), str(bare))
+    on.tree = home / "linked"
+    git(home, "--git-dir", str(bare), "worktree", "add", "-q", str(on.tree), "work")
+    with pytest.raises(checkout.CheckoutError) as red:
+        land.main_commit(str(bare))
+    entry, err = queued(on, monkeypatch, rc=2)
+    assert entry is None and red.value.code == 2
+    for reason in red.value.note, err:
+        assert "enclosing repository" in reason and "cannot use bare repository" in reason
+    assert not on.folders() and not git(home, "--git-dir", str(bare), "for-each-ref", "refs/agentik/")
+
+    assert runner_land.enclosed_bare_error(str(bare), "unrelated error") == "unrelated error"
+    monkeypatch.setattr(runner_land.os, "getuid", lambda: os.stat(bare).st_uid + 1)
+    with pytest.raises(checkout.CheckoutError) as other:
+        land.main_commit(str(bare))
+    assert "enclosing repository" not in other.value.note

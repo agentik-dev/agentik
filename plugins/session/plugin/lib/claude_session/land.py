@@ -468,6 +468,7 @@ def main_commit(repo):
             return None
     except (OSError, ValueError) as gone:
         raise CheckoutError(2, "cannot read %s: %s" % (MAIN, gone))
+    err = _runner.enclosed_bare_error(repo, err)
     raise CheckoutError(2, "%s in %s names no commit that can be read%s"
                         % (MAIN, repo, err and ": " + err))
 
@@ -627,6 +628,9 @@ def queued_form(tree):
         raise Red("checkout", 2, "cannot read the head of " + tree)
     code, _, err = _config_read(common, "rev-parse", "--git-dir", safe=False)
     if code != 0:
+        why = _runner.enclosed_bare_error(common, err)
+        if why != err:
+            raise Red("checkout", 2, why)
         raise Red("checkout", 2, "main holds gate.checkout: commit, and no checkout can be made of "
                                  "%s, which git does not read without the user's configuration, as "
                                  "where it is another user's: %s" % (common, err))

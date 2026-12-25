@@ -1102,7 +1102,8 @@ def _read_source(source, sha, main, env):
     except OSError as gone:
         code, err = 1, str(gone)
     if code != 0:
-        raise CheckoutError(2, "no repository at %s: %s" % (source, err))
+        raise CheckoutError(2, "no repository at %s: %s" %
+                            (source, land.enclosed_bare_error(source, err)))
     common = os.path.realpath(common)
     shallow, _, fmt = ask("rev-parse", "--is-shallow-repository",
                           "--show-object-format")[1].partition("\n")

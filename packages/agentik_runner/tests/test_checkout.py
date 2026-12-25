@@ -560,6 +560,13 @@ class NamedTest(Base):
         text(os.path.join(self.tmp, "project", ".git"), "gitdir: ./.bare\n")
         self.held_listed_let_go(bare, bare)
 
+    def test_an_enclosing_repository_explains_the_refusal(self):
+        self.git(self.home, "init", "-q", "-b", "main")
+        bare = self.bare(os.path.join(self.home, "store"))
+        self.refused(2, "enclosing repository", source=bare)
+        self.refused(2, "cannot use bare repository", source=bare)
+        self.assertEqual(self.refs(bare), "")
+
     def test_a_bare_repository_below_a_checkout_is_no_source(self):
         """A commit may have brought it there: git refuses it, with nothing made."""
         beside = self.bare(os.path.join("repo", "part", "store"))

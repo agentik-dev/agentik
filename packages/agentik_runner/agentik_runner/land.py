@@ -286,22 +286,39 @@ def own_git_dir(folder):
     then refuses it; but where the one above is a `.git` file beside `folder` that leads to it,
     it is that checkout's own. A named repository has no owner check of git's, so the owner is
     read here."""
-    path, real = os.path.abspath(folder), os.path.realpath(folder)
-    try:
-        if not _repository_shape(real) or os.path.lexists(os.path.join(real, ".git")) \
-                or os.lstat(real).st_uid != os.getuid():
-            return ()
-    except OSError:
+    real = os.path.realpath(folder)
+    if not _owned_repository(real) or _enclosed(folder, real):
         return ()
-    for at_ in {path, real}:
+    return ("--git-dir=" + real,)
+
+
+def _owned_repository(real):
+    try:
+        return _repository_shape(real) and not os.path.lexists(os.path.join(real, ".git")) \
+            and os.lstat(real).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def _enclosed(folder, real):
+    for at_ in {os.path.abspath(folder), real}:
         beside = os.path.dirname(at_)
         while at_ != os.path.dirname(at_):
             at_ = os.path.dirname(at_)
             dot = os.path.join(at_, ".git")
             if _repository_shape(at_) \
                     or os.path.lexists(dot) and not (at_ == beside and _leads_to(dot, real)):
-                return ()
-    return ("--git-dir=" + real,)
+                return True
+    return False
+
+
+def enclosed_bare_error(folder, error):
+    """Explain this refusal only when naming an owned source failed the ancestor check."""
+    real = os.path.realpath(folder)
+    if "cannot use bare repository" in error and "safe.bareRepository" in error \
+            and _owned_repository(real) and _enclosed(folder, real):
+        return "an enclosing repository prevents using this bare source: " + error
+    return error
 
 
 def _leads_to(dot, real):
