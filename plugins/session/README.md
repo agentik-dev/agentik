@@ -114,6 +114,7 @@ House rules: by default, the plugin denies `Workflow` and denies a helper that r
 - `EXIT: ...` fires at 100%: land the act in flight, then exit.
 - A RESPAWN close is the sitting's last act, run by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act` section, which must open on `RESPAWN` (otherwise it exits 2 and writes nothing). It checkpoints, writes `sessions/<session_id>/respawn.json`, then ends the turn. Claude Code optionally hands off a checked file with `--state <s>`. See `agentik session checkpoint --help` for an example. Codex omits this flag. PostToolUse confirms the mark only for the main thread's own Bash.
 - `respawn` (`cap: 40`, `floor: 600`, `settle: 60`) holds a chain's guards and layers, like any other session key.
+- Codex and agy [session styles](RUNBOOK.md#session-styles) use `--style`.
 - `agentik session run` defaults to Claude. Each confirmed RESPAWN starts a new `--session-id` after idle `settle` and a 10 s delay. The cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` selects `run.model` and `run.prompt` defaults. A pending `draft.json` holds the end for recovery.
 - `agentik session run --host agy` and `agentik session run --host auggie` use the installed harness and host hooks to switch on idle handoff. Pass host arguments after `--`. Use `--cap` for switches per day and `--settle` for quiet seconds.
 - The spawn gate (a PreToolUse hook) acts by posture: `off` stays silent; `signal` (the default) speaks but never blocks; `ask` asks first from wind-down onward; `deny` also refuses a spawn in the reserve zone.
@@ -196,7 +197,7 @@ See `CODEX.md` for `run --host codex`, the meter, explicit continuous assignment
 
 ## Status
 
-Status: version `v2.0.0-alpha.405`, rendered `2026-12-25`, `13243` tests in the suite.
+Status: version `v2.0.0-alpha.406`, rendered `2026-12-25`, `13304` tests in the suite.
 
 ## Credit
 

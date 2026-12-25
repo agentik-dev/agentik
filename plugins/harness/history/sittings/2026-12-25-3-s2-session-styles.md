@@ -11,8 +11,8 @@
 ## Done-ness
 - [x] Identify existing launch paths and record acceptance.
 - [x] Ship two defaults and support optional confirmed focus.
-- [ ] Exercise launch and rotation with host doubles.
-- [ ] Verify the combined change and derived files.
+- [x] Exercise launch and rotation with host doubles.
+- [x] Stamp both versions and update the examples and README counts.
 
 ## Handover
 The packet is in design/packets/s2-session-styles.md.
@@ -24,4 +24,4 @@ The packet is in design/packets/s2-session-styles.md.
 - none
 
 ## Next act
-Test both host integrations against the resolver, then verify the combined build.
+Review the integrated launch and rotation behavior independently, then run the repository check.

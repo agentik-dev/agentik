@@ -1046,6 +1046,75 @@ prompt cache's lifetime.
 - Upgrade the CLI first (`/session:install-cli`): it prints the block. The plugin's
   skill names the verb. A 2.0.0-alpha.4 CLI prints no block.
 
+### Session styles
+
+Use `design` to explore a question together and `execution` to work through an
+agreed assignment with few interruptions. Select a style explicitly at launch.
+The host, role, model, workspace, permissions and required approvals stay the
+same. Without `--style`, the launcher skips the style files and setup.
+
+```sh
+agentik session style show design
+agentik session style init design
+agentik session run --host codex --style design --dry-run
+agentik session run --host codex --style design
+agentik session run --host agy --style execution -- -p "Read README.md and report one unclear step. Leave files unchanged."
+```
+
+Start the session from a terminal in the project. For exploratory Codex work,
+give the charter a conversational Next act first, such as “Discuss two possible
+layouts and wait for a choice.” A design style preserves an actionable Next act.
+Liking a proposal grants no permission to implement it. Give each worker its own
+assignment and choose its style separately.
+
+Both styles ship with the session command. A styled dry run shows host, role,
+mode, style, version and sources without printing the project text or writing
+state. Use `style show` for a local preview of the effective guidance.
+The pilot supports interactive Codex and supervised agy, including one native
+print request after `--`. Use a fresh launch. Claude, Auggie, manual reattachment,
+`--unattended` and `--diagnose` are unsupported with styles. Keep the project
+directory fixed. For agy, pass only model and single prompt options.
+
+#### Tailor the style
+
+On an eligible fresh interactive driver launch without a focus file, press
+Enter for the shipped style this time, choose `d` to draft a project focus, or
+choose `k` to keep using defaults here. The last choice is remembered locally
+for this project and style. Use `style init` to revisit it. Workers, print
+requests, restarts and dry runs skip the offer. Use `--no-input` to skip it
+on an interactive launch.
+
+A draft asks what deserves attention and which interruptions to avoid. Review
+the destination and full guidance. Choose `e` to revise or `y` to create and
+trust the focus. Agentik creates the file only if absent and never commits it.
+The location is `.agentik/styles/design.md` or `.agentik/styles/execution.md`
+under the nearest checkout root, or the launch directory outside a checkout.
+A design focus might read as follows.
+
+```markdown
+Keep the original diagram visible while comparing alternatives.
+Ask before treating a sketch as an implementation request.
+```
+
+Use up to 8,192 bytes of nonempty UTF-8 Markdown. Avoid control characters,
+links in the focus path and multiple hard links to the file. The contents
+are literal guidance. No shell expansion or file inclusion runs here.
+For an existing or edited file, run `agentik session style init design`
+(or `execution`) and review it before approving. Approval binds the exact
+file contents to this checkout and style. A committed file still needs that
+local approval. An invalid, unreadable or unapproved file blocks a styled launch.
+
+#### Restart with the same guidance
+
+A launch stores a private snapshot under `styles/` in the session state
+directory. This includes any approved project prose. Snapshots persist across
+launches. The host receives a reference and needs access to the same project,
+state and `agentik` command to read it with `style show NAME --pinned VERSION`.
+Keep session and harness current together for agy. Each successor reads the
+same version alongside the handoff. A missing or changed snapshot stops the
+launch. Edits to project focus take effect on a fresh launch after approval.
+The style feature saves no conversation.
+
 ### Restarting a sitting: `agentik session run`
 
 `agentik session run` starts Claude Code and starts it again each time a
