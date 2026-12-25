@@ -406,9 +406,15 @@ def cmd_start(args) -> int:
              "nothing started.", 2, fix=f"unset {launch.DEPTH_VAR}")
     child = here + 1
     if child > launch.MAX_DEPTH and not args.nested:
+        # Keep the original order, global flags and any separator before forwarded arguments.
+        given = args.start_argv
+        first = given.index("start") + 1
+        at = given.index(args.config, first)
+        if "--" in given[first:at]:
+            at = given.index("--", first)
         _die(f"this would start a session at depth {child} ({launch.DEPTH_VAR}="
              f"{child - 1} here); a started session does not start another.", 2,
-             fix=f"agentik session start --nested {args.config}")
+             fix=shlex.join(["agentik", "session", *given[:at], "--nested", *given[at:]]))
     try:
         l = launch.build(cfg, args.claude_args)
     except (launch.LaunchError, ValueError) as e:
@@ -4786,6 +4792,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(2)
         args = parser.parse_args(rest)
         args.raw_argv = rest             # `run` prints its own start line from it
+        if args.func is cmd_start:
+            args.start_argv = raw
         args._ux_flags = flags
         return args.func(args)
     finally:
