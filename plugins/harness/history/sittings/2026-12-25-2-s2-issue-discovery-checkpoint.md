@@ -1,0 +1,27 @@
+# Sitting 2026-12-25-2: agentik-harness, issue discovery and checkpoint instructions
+
+| item | value |
+|---|---|
+| goal | Find product issues and show how to write optional checkpoint state |
+| budget | One builder, bounded local tests |
+| pin | 9902da8dd |
+| window | 258400 |
+| agents | none |
+
+## Done-ness
+- [x] Measure the baseline and record acceptance.
+- [ ] Include the canonical issue repository and preserve historical targets.
+- [ ] Show a valid state file in checkpoint help and recommendations.
+- [ ] Document the changes and update both plugin versions.
+
+## Handover
+The packet is in design/packets/s2-issue-discovery-checkpoint.md.
+
+## Waits on the owner
+- none
+
+## While waiting
+- none
+
+## Next act
+Test issue discovery and reference resolution with a fake runner.
