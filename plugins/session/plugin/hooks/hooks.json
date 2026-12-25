@@ -7,7 +7,7 @@
       {"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run\" line-wait", "asyncRewake": true, "timeout": 86400}]}
     ],
     "PreToolUse": [
-      {"matcher": "*", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run\" PreToolUse", "timeout": 5}]}
+      {"matcher": "*", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run\" PreToolUse", "timeout": 5, "onFailure": "block"}]}
     ],
     "PostToolUse": [
       {"matcher": "*", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run\" PostToolUse", "timeout": 5}]}

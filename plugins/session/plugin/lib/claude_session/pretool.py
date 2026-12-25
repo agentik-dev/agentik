@@ -85,7 +85,10 @@ def run(guard, t0, limit, event="PreToolUse", began=None) -> int:
             "permissionDecisionReason": reason}}) + "\n", reason + "\n", CUT_DENIED
 
     def row(code, note, cut):
-        from . import harness
+        try:
+            from . import harness
+        except Exception:  # The host already has its answer. A missing logger cannot change it.
+            return
         harness.ROW.clear()
         harness.ROW.update({k: note[k] for k in ("sid", "agent") if k in note})
         harness.record_hook(t0, event, CUT_DEADLINE if code == guardproc.DEADLINE else code,
@@ -98,15 +101,31 @@ def run(guard, t0, limit, event="PreToolUse", began=None) -> int:
                          warm if measured(t0) else None)
 
 
+def unavailable():
+    """The guard process could not import its handler. Answer without reading stdin."""
+    reason = "agentik-session: call denied because the PreToolUse handler could not load."
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": reason}}))
+    print(reason, file=sys.stderr)
+    return CUT_DENIED
+
+
 def _cli():
-    from .cli import main as program
+    try:
+        from .cli import main as program
+    except Exception:
+        return unavailable()
     return program()
 
 
 def main(began=None, cli=_cli) -> None:
     """The runner's entry, before the CLI is imported: a PreToolUse hook is run here, its guard
     held, and the process ends; any other command line returns to the runner."""
-    if sys.argv[1:2] != ["hook"] or sys.argv[2:] not in [[e] for e in EVENTS]:
+    if sys.argv[1:2] != ["hook"] or "--help" in sys.argv or "-h" in sys.argv:
         return
-    code = run(cli, take_t0(os.environ), declared_wall() - MARGIN, sys.argv[2], began)
+    event = next((word for word in sys.argv[2:] if word in EVENTS), None)
+    if event is None:
+        return
+    code = run(cli, take_t0(os.environ), declared_wall() - MARGIN, event, began)
     os._exit(code & 255)        # everything is written: no teardown
