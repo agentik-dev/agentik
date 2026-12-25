@@ -977,3 +977,33 @@ def test_s1_enclosing_repository_explains_bare_refusal(home_checkout, monkeypatc
     with pytest.raises(checkout.CheckoutError) as other:
         land.main_commit(str(bare))
     assert "enclosing repository" not in other.value.note
+
+
+@pytest.mark.parametrize("apart,linked", [(False, "top"), (False, "linked"), (True, "top"),
+                                          (True, "linked"), (True, "moved"), (True, "removed")])
+def test_s1_job_under_a_home_checkout(home_checkout, monkeypatch, apart, linked):
+    on, home = home_checkout
+    top, common = home / "source", home / "metadata" if apart else home / "source" / ".git"
+    args = ["--separate-git-dir", str(common)] if apart else []
+    git(home, "clone", "-q", *args, "-b", "work", str(on.path), str(top))
+    git(top, "branch", "main", "origin/main")
+    on.tree = top
+    if linked != "top":
+        on.tree = home / "linked"
+        git(top, "worktree", "add", "-q", "--detach", str(on.tree), "HEAD")
+    key = gate.repo_key(str(on.tree))
+    entry, err = queued(on, monkeypatch)
+    assert entry["command"][-3:] == [str(on.tree), on.sha, str(common)], err
+    assert entry.get("separate_git_dir", False) is apart
+    if linked == "moved":
+        on.tree.rename(home / "elsewhere")
+    if linked == "removed":
+        git(top, "worktree", "remove", str(on.tree))
+    gate.serve(on.root, gate.Fx(idle=0, poll=0.05))
+    gid = entry["id"]
+    assert on.result(gid)["exit"] == 0, on.log(gid)
+    rec = on.record(gid)
+    assert (rec["head"], rec["main"], rec["exit"], rec["clean"]) == (on.sha, on.main(), 0, True)
+    assert on.said("revs") == [on.sha, on.main()]
+    assert rec["key"] == entry["key"] == key == gate.repo_key(str(common))
+    assert not on.folders() and not git(top, "for-each-ref", "refs/agentik/")

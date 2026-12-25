@@ -278,6 +278,28 @@ def _repository_shape(folder):
     return there("HEAD") and (there("commondir") or there("objects") and there("refs"))
 
 
+class CheckoutCommon(str):
+    """An owned non-bare checkout's separate metadata, selected before its job was queued.
+
+    Keep the identity with this path through the job's Git reads. A plain path never
+    has this meaning, including one supplied on a job's command line.
+    """
+
+    def __new__(cls, path, key):
+        common = super().__new__(cls, path)
+        common.key = key
+        return common
+
+    def matches(self):
+        try:
+            st = os.lstat(self)
+            return self == os.path.realpath(self) and _owned_repository(self) \
+                and not os.path.lexists(os.path.join(self, "commondir")) \
+                and self.key == "%s:%s" % (st.st_dev, st.st_ino)
+        except OSError:
+            return False
+
+
 def own_git_dir(folder):
     """`--git-dir` with `folder`, as a tuple for git's command line, where `folder` is itself a
     repository that this user owns, as a bare one or a git folder kept apart from its checkout;
@@ -285,7 +307,11 @@ def own_git_dir(folder):
     with a repository in a folder above it, since a commit there may have brought it, and git
     then refuses it; but where the one above is a `.git` file beside `folder` that leads to it,
     it is that checkout's own. A named repository has no owner check of git's, so the owner is
-    read here."""
+    read here. Separate metadata verified through its checkout is named by identity alone."""
+    if isinstance(folder, CheckoutCommon):
+        if not folder.matches():
+            raise OSError("the selected checkout's common directory changed: " + folder)
+        return ("--git-dir=" + folder,)
     real = os.path.realpath(folder)
     if not _owned_repository(real) or _enclosed(folder, real):
         return ()

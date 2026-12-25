@@ -1105,6 +1105,10 @@ def _read_source(source, sha, main, env):
         raise CheckoutError(2, "no repository at %s: %s" %
                             (source, land.enclosed_bare_error(source, err)))
     common = os.path.realpath(common)
+    if isinstance(source, land.CheckoutCommon):
+        if common != source or not source.matches():
+            raise CheckoutError(2, "the checkout's common directory changed: " + source)
+        common = source
     shallow, _, fmt = ask("rev-parse", "--is-shallow-repository",
                           "--show-object-format")[1].partition("\n")
     if shallow != "false":

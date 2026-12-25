@@ -606,6 +606,56 @@ def common_dir(tree):
     return os.path.realpath(common) if code == 0 and common else None
 
 
+def _nonbare_listing(repo, common):
+    """Git lists the common folder first for separate metadata, even from a linked tree.
+    The linked tree itself answers false to --is-bare-repository in both layouts."""
+    code, out, _ = _config_read(repo, "worktree", "list", "--porcelain", "-z", safe=False)
+    blocks = [b.split(b"\0") for b in out.split(b"\0\0") if b]
+    if code or not blocks or b"bare" in blocks[0] \
+            or blocks[0][0] != b"worktree " + os.fsencode(common):
+        return []
+    return [b[0] for b in blocks]
+
+
+def _separate_common(tree, common):
+    """Verify the checkout's gitfile and Git's own registration without safe.directory.
+    The primary checkout points straight at its metadata. Linked trees must also be
+    registered there, with a pointer back to the selected tree."""
+    from . import gate
+    dot = os.path.join(tree, ".git")
+    selected = _runner.CheckoutCommon(common, gate._stat_key(common))
+    try:
+        if not selected.matches() or any(os.lstat(p).st_uid != os.getuid() for p in (tree, dot)):
+            return None
+        code, out, _ = _config_read(tree, "rev-parse", "--absolute-git-dir", safe=False)
+        gitdir = os.path.realpath(os.fsdecode(out.removesuffix(b"\n")))
+        pointed = gate._common_dir(tree)
+        if code or not _runner._leads_to(dot, gitdir) \
+                or not pointed or os.path.realpath(pointed) != common:
+            return None
+        code, out, _ = _config_read(tree, "rev-parse", "--path-format=absolute",
+                                    "--git-common-dir", safe=False)
+        if code or os.path.realpath(os.fsdecode(out.removesuffix(b"\n"))) != common:
+            return None
+        listed = _nonbare_listing(tree, common)
+        if not listed:
+            return None
+        if gitdir != common:
+            registrations = os.path.join(common, "worktrees")
+            back = os.path.join(gitdir, "gitdir")
+            paths = (registrations, gitdir, back, os.path.join(gitdir, "commondir"))
+            if os.path.dirname(gitdir) != registrations \
+                    or b"worktree " + os.fsencode(tree) not in listed[1:] \
+                    or any(os.path.islink(p) or os.lstat(p).st_uid != os.getuid() for p in paths):
+                return None
+            target = (gate._short_read(back) or "").rstrip("\n")
+            if not target or os.path.realpath(os.path.join(gitdir, target)) != dot:
+                return None
+        return selected if selected.matches() else None
+    except (OSError, ValueError):
+        return None
+
+
 def queued_form(tree):
     """P2-2: what `gate run --check` puts after the worktree `tree` in its job: the head and the
     repository's common directory where the key is on at main, else nothing. `Red`, code 2, for a
@@ -630,6 +680,9 @@ def queued_form(tree):
     if code != 0:
         why = _runner.enclosed_bare_error(common, err)
         if why != err:
+            selected = _separate_common(tree, common)
+            if selected is not None:
+                return [head, selected]
             raise Red("checkout", 2, why)
         raise Red("checkout", 2, "main holds gate.checkout: commit, and no checkout can be made of "
                                  "%s, which git does not read without the user's configuration, as "
@@ -784,6 +837,25 @@ def check_commit(worktree, sha, common, root, gid, log=None, main=None):
         made.remove()                                   # one that fails is a line in the log
 
 
+def _job_common(root, gid, argv):
+    """Only the matching private queue entry can attest to a separate common directory.
+    Never look up the original worktree again: it may have moved or gone."""
+    from agentik_runner.checkout import CheckoutError
+    from . import gate
+    entry = gate._load(gate._queue(root) / (gid + ".json"))
+    if not entry or entry.get("separate_git_dir") is not True:
+        return argv[2]
+    selected = _runner.CheckoutCommon(argv[2], entry.get("key"))
+    try:
+        if entry.get("id") == gid and entry.get("repo") == argv[0] \
+                and gate.commit_check(entry.get("command")) == tuple(argv) \
+                and selected.matches() and _nonbare_listing(selected, selected):
+            return selected
+    except OSError:
+        pass
+    raise CheckoutError(2, "cannot verify the queued checkout's common directory: " + selected)
+
+
 def check_main(argv, root, gid):
     """`gate run --check --in-job <worktree>`, the job (R3): the one function there, the
     gate's SIGTERM as a landing's (124, the record's end written); exit make's code. With a sha
@@ -795,7 +867,7 @@ def check_main(argv, root, gid):
         os.environ.pop(name, None)
     try:
         if len(argv) == 3:
-            code, _ = check_commit(argv[0], argv[1], argv[2], root, gid)
+            code, _ = check_commit(argv[0], argv[1], _job_common(root, gid, argv), root, gid)
         else:
             code, _ = run_check(os.path.realpath(argv[0]), root, gid)
     except CheckoutError as err:

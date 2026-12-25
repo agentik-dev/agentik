@@ -1142,6 +1142,14 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
     if caller is not None and not _SID.match(str(caller)):
         raise GateError(f"the caller is not a session id: {str(caller)[:40]!r}")
     key = repo_key(real)                # outside the queue's lock: git may take its time
+    # Only queued_form's verified path carries this type. A plain command never does.
+    from agentik_runner.land import CheckoutCommon
+    separate = isinstance(command[-1], CheckoutCommon)
+    if separate:
+        commit = commit_check(list(command))
+        if not commit or commit[0] != real or commit[2].key != key or not commit[2].matches():
+            raise GateError("the selected checkout's common directory changed")
+        command = [*command[:-1], str(commit[2])]
     top = top_level(real)               # build 2, S3: kept only where it is not `real`
     cls = job_class(root, real, command, classes, cpu, mem_mb, jvm, light)
     kept, names = entry_env(env)
@@ -1155,6 +1163,8 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
                  "label": label or "", "caller": caller, "queued": now, "key": key,
                  "key_name": os.path.basename(real),
                  "chain": address}
+        if separate:
+            entry["separate_git_dir"] = True
         if expected:
             entry.update(branch=branch, expected_sha=expected)
         if _clean_head(tree):
@@ -1184,7 +1194,8 @@ def _requeue(root, e: dict, now) -> dict:
     def build(gid):
         entry = {k: e.get(k) for k in ENTRY_KEYS}
         entry.update({"id": gid, "queued": now})
-        entry.update({k: e[k] for k in ("tree", "top", "branch", "expected_sha", *CLASS_KEYS, "jvm", "priority", "light")
+        entry.update({k: e[k] for k in ("tree", "top", "branch", "expected_sha", "separate_git_dir",
+                                        *CLASS_KEYS, "jvm", "priority", "light")
                       if k in e})
         entry.update({"rerun_of": e["id"], "flaked": now})
         names = set(_withheld_names(e))
