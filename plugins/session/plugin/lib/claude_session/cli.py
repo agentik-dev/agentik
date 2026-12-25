@@ -2607,6 +2607,52 @@ def _status_codex(args) -> int:
     return code
 
 
+def _run_harness(args) -> int:
+    """Give the existing interactive supervisor the terminal and the host's arguments."""
+    import shutil
+    from . import chain, codex_chain
+
+    host = args.host
+    for name in ("chain", "profile", "floor", "rejoin"):
+        if getattr(args, name, None) is not None:
+            _die(f"session run: --{name} is unsupported for --host {host}", 2)
+    argv = ["agentik-harness", "session", "--driver", host, "--auto-rotate"]
+    for name, flag in (("cap", "--max-rotations"), ("settle", "--quiet-seconds")):
+        value = getattr(args, name, None)
+        if value is not None:
+            argv.extend([flag, str(_respawn_flag(name, value))])
+    if args.claude_args:
+        argv.extend(["--", *args.claude_args])
+    if args.dry_run:
+        print(shlex.join(argv))
+        return 0
+
+    env = dict(os.environ)
+    marks = ("AGENTIK_CHAIN", "AGENTIK_SUPERVISOR_PID", "AGENTIK_LAUNCH_ID",
+             "AGENTIK_SESSION_ID", "AGENTIK_INTERACTIVE_WRAPPER", "AGENTIK_AUGGIE_LAUNCH",
+             "ANTIGRAVITY_CONVERSATION_ID", "AUGGIE_SESSION_ID", "AUGMENT_SESSION_ID")
+    if (codex_chain.marks(env) or any(env.get(key) for key in marks)
+            or env.get("AGENTIK_ROLE") not in (None, "", "driver")):
+        _die("session run: inside an agent session. Start from a plain terminal", 2)
+    if not chain.on_tty():
+        _die("session run: stdin and stdout must be a terminal", 2)
+    search = os.pathsep.join([env.get("PATH", os.defpath), str(Path.home() / ".local/bin")])
+    binary = shutil.which(argv[0], path=search)
+    if not binary:
+        _die("session run: cannot find agentik-harness. Install the harness or check PATH", 2)
+    key = host.upper() + "_BIN"
+    command = env.get(key) or host
+    executable = shutil.which(command, path=search)
+    if not executable:
+        _die(f"session run: cannot find {host} executable {command!r}. Check {key} and PATH", 2)
+    env.update(AGENTIK_HOST=host, AGENTIK_DRIVER=host, AGENTIK_SESSION_MODE="interactive")
+    env[key] = executable
+    try:
+        os.execve(binary, argv, env)
+    except OSError as exc:
+        _die(f"session run: cannot start agentik-harness: {exc}", 2)
+
+
 def cmd_run(args, extra_env=None) -> int:
     """`agentik session run`: start claude, and restart it at each confirmed RESPAWN
     close (respawn-r1 §3). Every refusal before the first start exits 2 with one line.
@@ -2617,6 +2663,8 @@ def cmd_run(args, extra_env=None) -> int:
         return _run_codex(args)
     if getattr(args, "unattended", False) or getattr(args, "diagnose", False):
         _die("--unattended and --diagnose require --host codex", 2)
+    if getattr(args, "host", None) in ("agy", "auggie"):
+        return _run_harness(args)
     if getattr(args, "rejoin", None) is not None:
         return _rejoin(args)
     env = dict(os.environ)
@@ -4066,9 +4114,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "and pick it in /statusline")
     cs.set_defaults(func=cmd_codex_statusline)
 
-    rn = sub.add_parser("run", help="start claude, and restart it at each RESPAWN "
-                                     "close (the chain); `akt` is `run` with its words as "
-                                     "claude's")
+    rn = sub.add_parser("run", help="start a supervised session (default claude)",
+                        description="Start Claude, Codex, agy or Auggie. For agy and Auggie "
+                                    "the harness switches after an idle handoff. Use --cap and "
+                                    "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",
                     help="print the first start's command instead of starting the chain")
     rn.add_argument("--rejoin", nargs="?", const=True, metavar="SID",
@@ -4079,9 +4128,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="require verified Codex guards and disable prompts")
     rn.add_argument("--diagnose", action="store_true",
                     help="print read-only Codex readiness checks, without launching")
-    rn.add_argument("--host", choices=("claude", "codex"),
-                    help="codex: start `codex` and restart it at each RESPAWN charter "
-                         "(the arguments after -- are codex's options)")
+    rn.add_argument("--host", choices=("claude", "codex", "agy", "auggie"),
+                    help="choose the host. agy and auggie enable automatic rotation. "
+                         "Give host arguments after --")
     rn.add_argument("--chain", metavar="NAME",
                     help="the chain's name (default: <cwd name>-<profile or none>)")
     rn.add_argument("--profile", metavar="NAME",
@@ -4094,7 +4143,7 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--settle", metavar="S",
                     help="seconds the turn's end stands before the signal (respawn.settle)")
     rn.add_argument("claude_args", nargs="*",
-                    help="claude's arguments after --, sent the same at every start")
+                    help="host arguments after --")
     rn.set_defaults(func=cmd_run)
 
     gt = sub.add_parser("gate", help="the gate queue: one running per repo under a load "

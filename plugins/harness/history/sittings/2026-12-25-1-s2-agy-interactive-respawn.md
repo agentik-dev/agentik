@@ -10,6 +10,7 @@
 
 ## Done-ness
 - [x] Measure current behavior and record acceptance.
+- [x] Dispatch both interactive hosts through one supervisor and test the terminal boundary.
 
 ## Handover
 The packet is in design/packets/s2-agy-interactive-respawn.md.
