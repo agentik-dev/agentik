@@ -58,8 +58,9 @@ class Land2Case(LandCase):
         self.write(bindir, "git",
                    '#!/bin/sh\nREAL=%s\n_a="$1"; _b="$2"\n'
                    'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
-                   '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ]; then '
-                   '_a="$5"; _b="$6"; fi\n'
+                   '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ] && '
+                   '[ "$5" = "-c" ] && [ "$6" = "safe.bareRepository=explicit" ]; then '
+                   '_a="$7"; _b="$8"; fi\n'
                    'case "$_a $_b" in\n%s\nesac\nexec "$REAL" "$@"\n'
                    % (shutil.which("git", path=self.env["PATH"]), arms), 0o755)
         return dict(self.env, PATH=bindir + os.pathsep + self.env["PATH"])

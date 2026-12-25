@@ -492,10 +492,14 @@ def _fallback_key(repo: str) -> str:
 def repo_key(repo: str) -> str:
     """The identity of `git -C <repo> rev-parse --git-common-dir`, so a repo and its
     worktrees are one key; no git tree, or git failing, `_fallback_key`. `GIT_*` in the
-    caller's environment would name another tree, so none reaches git. Never raises."""
+    caller's environment would name another tree, so none reaches git. Git takes no bare
+    repository it finds by folder: a bare one's own folder has the same key from
+    `_fallback_key`, and a folder in the shape of one that a commit brought names no other
+    repository's key by its `commondir`. Never raises."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        p = subprocess.run(["git", "-C", repo, "rev-parse", "--git-common-dir"], env=env,
+        p = subprocess.run(["git", "-c", "safe.bareRepository=explicit", "-C", repo, "rev-parse",
+                            "--git-common-dir"], env=env,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=GIT_WAIT)
         out = p.stdout.rstrip("\n") if p.returncode == 0 else ""

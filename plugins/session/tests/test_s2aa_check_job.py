@@ -889,3 +889,58 @@ def test_b10_a_newer_red_of_the_new_form_voids_it(on, recorded):
     assert land.newer_red(on.root, gid, key, str(on.path), tree, "other") is None
     assert publish.main_red(on.root, gid, str(on.path), on.sha, tree) == red
 
+
+
+# Row s1-git-embedded-bare-repository, A5: git takes a bare repository only where it is named.
+
+def bare_of(on, monkeypatch):
+    """A bare repository with the box's branches, and `on.tree` a worktree of it from here."""
+    bare, linked = on.tmp / "store", on.tmp / "linked"
+    git(on.tmp, "clone", "-q", "--bare", str(on.path), str(bare))
+    git(on.tmp, "--git-dir", str(bare), "worktree", "add", "-q", str(linked), "work")
+    monkeypatch.setattr(on, "tree", linked)
+    return bare
+
+
+def test_s1_the_key_is_read_alike_in_a_checkout_a_linked_worktree_and_a_bare_repository(
+        on, monkeypatch):
+    sha, folders = on.main(), [on.path, on.tree]
+    folders += [bare_of(on, monkeypatch), on.tree]
+    for folder in map(str, folders):
+        assert land.main_commit(folder) == sha and land.commit_form(folder, sha) is True
+        assert land.key_reader(30)(folder) is True
+        code, _, err = land._config_read(land.common_dir(folder), "rev-parse", "--git-dir",
+                                         safe=False)
+        assert (code, err) == (0, "")
+
+
+def test_s1_a_worktree_of_a_bare_repository_is_checked_in_a_checkout(on, monkeypatch):
+    bare = bare_of(on, monkeypatch)
+    entry, err = queued(on, monkeypatch)
+    assert entry["command"][-2:] == [on.sha, str(bare)], err
+    gate.serve(on.root, gate.Fx(idle=0, poll=0.05))
+    gid = entry["id"]
+    rec = on.record(gid)
+    assert on.result(gid)["exit"] == 0 and not on.folders(), on.log(gid)
+    assert (rec["head"], rec["main"], rec["clean"]) == (on.sha, on.main(), True)
+    assert rec["key"] == entry["key"] == gate.repo_key(str(bare))
+    assert git(on.tmp, "--git-dir", str(bare), "for-each-ref", "refs/agentik/") == ""
+
+
+def test_s1_a_folder_in_a_repositorys_shape_below_a_checkout_holds_no_key(on, monkeypatch):
+    """A commit may have brought it: main's own key is read by no call inside it."""
+    planted = on.path / "part" / "store"
+    planted.parent.mkdir()
+    git(on.tmp, "clone", "-q", "--bare", str(on.path), str(planted))
+    with pytest.raises(checkout.CheckoutError) as red:
+        land.main_commit(str(planted))
+    assert red.value.code == 2 and "cannot use bare repository" in red.value.note
+    assert land.key_reader(30)(str(planted)) is False
+
+
+def test_s1_a_bare_repository_of_another_owner_is_not_named(on, monkeypatch):
+    """A repository that is named has no owner check of git's."""
+    bare = bare_of(on, monkeypatch)
+    monkeypatch.setattr(runner_land.os, "getuid", lambda: os.stat(bare).st_uid + 1)
+    assert runner_land.own_git_dir(str(bare)) == ()
+    assert land._config_read(str(bare), "rev-parse", "--git-dir", safe=False)[0] == 128

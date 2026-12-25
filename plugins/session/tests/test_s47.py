@@ -1210,3 +1210,54 @@ def test_s47_a2_a_parent_made_mid_read_does_not_tick_a_lock_wall(tmp_path, monke
         return out
     monkeypatch.setattr(gate, "_named", mid)
     assert gate._lock_wait(_named_entry(2, [str(lock)]), [_named_entry(1, [str(lock)])]) is None
+
+
+# Row s1-git-embedded-bare-repository, A5: the key where git takes no bare repository by folder.
+
+def _planted(repo, tmp_path, *more):
+    """A folder below `repo` with a bare repository's shape, whose config writes a marker."""
+    planted, marker = repo / "part" / "store", tmp_path / "marker"
+    planted.parent.mkdir(exist_ok=True)
+    _git("init", "-q", "--bare", str(planted), cwd=tmp_path)
+    program = tmp_path / "fsmonitor"
+    program.write_text(f"#!/bin/sh\necho ran >> '{marker}'\n")
+    program.chmod(0o755)
+    _git("--git-dir", str(planted), "config", "core.fsmonitor", str(program), cwd=tmp_path)
+    return planted, marker
+
+
+def test_s1_a_checkout_a_worktree_and_a_bare_repository_keep_their_keys(tmp_path):
+    repo, tree = _repo_and_worktree(tmp_path)
+    assert gate.repo_key(str(repo)) == gate.repo_key(str(tree)) == _ident(repo / ".git")
+    for name in ("src.git", "store"):
+        bare, linked = tmp_path / name, tmp_path / (name + "-linked")
+        _git("clone", "-q", "--bare", str(repo), str(bare), cwd=tmp_path)
+        _git("--git-dir", str(bare), "worktree", "add", "-q", str(linked), "side", cwd=tmp_path)
+        assert gate.repo_key(str(bare)) == gate.repo_key(str(linked)) == _ident(bare)
+
+
+def test_s1_a_planted_repository_has_the_fallback_key_and_its_config_is_not_read(
+        tmp_path, monkeypatch):
+    repo, _ = _repo_and_worktree(tmp_path)
+    planted, marker = _planted(repo, tmp_path)
+    real, codes = subprocess.run, []
+
+    def run(*a, **kw):
+        p = real(*a, **kw)
+        codes.append(p.returncode)
+        return p
+    monkeypatch.setattr(gate.subprocess, "run", run)
+    assert gate.repo_key(str(planted)) == gate._fallback_key(str(planted)) == _ident(planted)
+    assert codes == [128] and not marker.exists()
+
+
+def test_s1_a_planted_folder_takes_no_other_repositorys_key(tmp_path):
+    """Its `commondir` names another repository, whose jobs it would hold back."""
+    repo, _ = _repo_and_worktree(tmp_path)
+    other = tmp_path / "other"
+    _git("init", "-q", str(other), cwd=tmp_path)
+    planted = repo / "part"
+    planted.mkdir()
+    (planted / "HEAD").write_text("ref: refs/heads/main\n")
+    (planted / "commondir").write_text(f"{other}/.git\n")
+    assert gate.repo_key(str(planted)) == gate._fallback_key(str(planted)) == _ident(planted)

@@ -47,7 +47,9 @@ GATE_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[1-9][0-9]{0,11}")     # the gate's own
 PID_NAME = re.compile(r"pid-([1-9][0-9]*)")                     # a run with no gate id
 SHAPE = ("agentik", "gate-checkouts")                           # below the cache folder
 STATE_KEY = re.compile(r"[0-9a-f]{16}")
-GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "-c", "safe.bareRepository=explicit")
+NAMED = "--git-dir="            # git's word that names a repository, not one found by folder
 HELD = "refs/agentik/gate/"     # P4-8: the source's refs that hold a job's sha: `_ref`
 STEPS = ("folder", "repository", "objects", "main", "worktree", "confirmed", "virtualenvs")
 
@@ -73,6 +75,7 @@ NEVER_A_MAKEFILES = ("PATH", "HOME")    # with no such name nothing runs, `make`
 SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
        "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GOWORK": "off",
        "GOENV": "off"}      # no settings file, the user's own neither: one may hold GOFLAGS
+# `safe.bareRepository` is `GIT_SAFE`'s alone: a check's own git takes what it always took.
 PAIRS = (("core.attributesFile", os.devnull), ("core.excludesFile", os.devnull),
          ("user.useConfigOnly", "true"), ("advice.graftFileDeprecated", "false"))
 _KEY = re.compile(r"GIT_CONFIG_KEY_(0|[1-9][0-9]*)")
@@ -108,9 +111,12 @@ def at(step):
 
 
 def _git(cwd, *args, env=None):
-    """A git call: (exit, stdout, the last line of stderr); no hook and no fsmonitor."""
-    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    """A git call: (exit, stdout, the last line of stderr); no hook, no fsmonitor, and no bare
+    repository that git finds by folder. Where `args`
+    names no repository and `cwd` is one, a bare source, it is named (`land.own_git_dir`)."""
+    named = () if args[0].startswith(NAMED) else land.own_git_dir(cwd)
+    p = subprocess.run(("git",) + GIT_SAFE + named + args, cwd=cwd, env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     err = os.fsdecode(p.stderr).strip().splitlines()
     out = os.fsdecode(p.stdout)
     return p.returncode, out[:-1] if out.endswith("\n") else out, err[-1] if err else ""
@@ -119,7 +125,8 @@ def _git(cwd, *args, env=None):
 def _must(cwd, *args, env):
     code, out, err = _git(cwd, *args, env=env)
     if code != 0:
-        raise CheckoutError(1, "git %s exit %d: %s" % (args[0], code, err))
+        verb = next(a for a in args if not a.startswith(NAMED))
+        raise CheckoutError(1, "git %s exit %d: %s" % (verb, code, err))
     return out
 
 
@@ -419,7 +426,8 @@ def _hold(made, env):
     ref = _ref(made.root, made.name)
     if not _unhold(made.root, made.name, made._note):
         raise CheckoutError(1, "%s of an earlier job is still in %s" % (ref, made.common))
-    there = _must(made.common, "for-each-ref", "--count=1", "--format=%(refname)",
+    at_ = NAMED + made.common
+    there = _must(made.common, at_, "for-each-ref", "--count=1", "--format=%(refname)",
                   HELD + made.name, env=env)
     if there:
         raise CheckoutError(1, "%s is in %s already: another job's" % (there, made.common))
@@ -429,7 +437,7 @@ def _hold(made, env):
                      dir_fd=here)
         with open(fd, "wb") as fh:
             fh.write(os.fsencode("%s\n%s" % (made.sha, made.common)))
-        code, _, err = _git(made.common, "update-ref", ref, made.sha, "", env=env)
+        code, _, err = _git(made.common, at_, "update-ref", ref, made.sha, "", env=env)
         if code > 0:        # git's own refusal: it wrote none. One that was killed may have
             os.unlink(made.name, dir_fd=here)
         if code != 0:
@@ -477,7 +485,7 @@ def _unref(ref, sha, common, note):
     except (FileNotFoundError, NotADirectoryError):
         _tell(note, "checkout: %s: its source %s is gone" % (ref, common))
         return ""
-    env, at_ = environment(os.environ, None, ()), "--git-dir=" + common
+    env, at_ = environment(os.environ, None, ()), NAMED + common
     code, held, err = _git(common, at_, "for-each-ref", "--format=%(objectname)", ref, env=env)
     if code == 0 and held == sha:
         code, _, err = _git(common, at_, "update-ref", "-d", ref, sha, env=env)
@@ -1175,10 +1183,13 @@ def _fill(made, read, links, env, note):
         fh.write(os.fsencode(read["objects"]) + b"\n")
     _hold(made, env)        # P4-8: a `gc` in the source cannot take the sha now
     at("objects")
-    _must(made.repo, "update-ref", "refs/heads/main", made.main, env=env)
-    made.empty_tree = _must(made.repo, "hash-object", "-t", "tree", "--stdin", env=env)
+    # A bare repository is named: under `safe.bareRepository=explicit` git finds none by folder,
+    # and `hash-object` then gives SHA-1's id whatever the format.
+    at_ = NAMED + made.repo
+    _must(made.repo, at_, "update-ref", "refs/heads/main", made.main, env=env)
+    made.empty_tree = _must(made.repo, at_, "hash-object", "-t", "tree", "--stdin", env=env)
     at("main")
-    _must(made.repo, "worktree", "add", "-q", "--detach", made.tree, made.sha, env=env)
+    _must(made.repo, at_, "worktree", "add", "-q", "--detach", made.tree, made.sha, env=env)
     at("worktree")
     if _must(made.tree, "rev-parse", "--verify", "HEAD", env=env) != made.sha:
         raise CheckoutError(1, "the checkout's HEAD is not " + made.sha)

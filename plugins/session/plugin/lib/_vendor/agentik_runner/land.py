@@ -178,7 +178,10 @@ MAIN_NAME = "main"         # and its short name (F4)
 CUT = 124    # gate.py's code for its wall: SIGTERM to the job's group, SIGKILL at 5 s
 STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 NO_FSMONITOR = ("-c", "core.fsmonitor=false")   # a dirt read trusts no hook (brief 3, R2)
-GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# The last pair: git takes a bare repository only where it is named, so a folder with one's shape
+# that a commit brought is no repository, and its config is not read (`own_git_dir`).
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "-c", "safe.bareRepository=explicit")
 REACHED = "usage"   # the step this run is at, for an error that is no Red
 STANDS = ""         # once main has moved, what any red says beside its line
 LEFT = ""           # what the land line adds when a cut leaves staged paths alone
@@ -268,10 +271,59 @@ def git_env(env=None):
     return sanitized_git_env(base, {k: v for k, v in base.items() if git_config_env(k)})
 
 
+def _repository_shape(folder):
+    """Whether git may take `folder` itself for a repository, by the names it looks for."""
+    def there(name):
+        return os.path.lexists(os.path.join(folder, name))
+    return there("HEAD") and (there("commondir") or there("objects") and there("refs"))
+
+
+def own_git_dir(folder):
+    """`--git-dir` with `folder`, as a tuple for git's command line, where `folder` is itself a
+    repository that this user owns, as a bare one or a git folder kept apart from its checkout;
+    else (). Git takes no such folder unnamed under `safe.bareRepository=explicit`. () too for one
+    with a repository in a folder above it, since a commit there may have brought it, and git
+    then refuses it; but where the one above is a `.git` file beside `folder` that leads to it,
+    it is that checkout's own. A named repository has no owner check of git's, so the owner is
+    read here."""
+    path, real = os.path.abspath(folder), os.path.realpath(folder)
+    try:
+        if not _repository_shape(real) or os.path.lexists(os.path.join(real, ".git")) \
+                or os.lstat(real).st_uid != os.getuid():
+            return ()
+    except OSError:
+        return ()
+    for at_ in {path, real}:
+        beside = os.path.dirname(at_)
+        while at_ != os.path.dirname(at_):
+            at_ = os.path.dirname(at_)
+            dot = os.path.join(at_, ".git")
+            if _repository_shape(at_) \
+                    or os.path.lexists(dot) and not (at_ == beside and _leads_to(dot, real)):
+                return ()
+    return ("--git-dir=" + real,)
+
+
+def _leads_to(dot, real):
+    """Whether the `.git` file `dot` names the folder whose real path is `real`."""
+    if os.path.islink(dot) or not os.path.isfile(dot):
+        return False
+    try:
+        with open(dot, "rb") as fh:
+            key, _, named = os.fsdecode(fh.read(8192)).partition("gitdir:")
+    except OSError:
+        return False
+    named = named.strip()
+    return not key and bool(named) and "\0" not in named \
+        and os.path.realpath(os.path.join(os.path.dirname(dot), named)) == real
+
+
 def read(cwd, *args, env=None):
-    """A git read: (exit, stdout), its stderr kept out of the way."""
-    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
-                       stderr=DEVNULL, universal_newlines=True, env=git_env(env))
+    """A git read: (exit, stdout), its stderr kept out of the way. A `cwd` that is itself a
+    repository is named (`own_git_dir`)."""
+    p = subprocess.run(("git",) + GIT_SAFE + own_git_dir(cwd) + args, cwd=cwd, stdin=DEVNULL,
+                       stdout=subprocess.PIPE, stderr=DEVNULL, universal_newlines=True,
+                       env=git_env(env))
     return p.returncode, p.stdout.strip()
 
 
@@ -389,7 +441,8 @@ def worktrees(repo):
     if not os.path.isdir(repo):
         raise Red("repo", note="no such directory: " + repo)
     # -z: each line ends in a NUL and a block in an empty one, so a newline in a path is a path's.
-    p = subprocess.run(("git",) + GIT_SAFE + ("worktree", "list", "--porcelain", "-z"), cwd=repo,
+    p = subprocess.run(("git",) + GIT_SAFE + own_git_dir(repo)
+                       + ("worktree", "list", "--porcelain", "-z"), cwd=repo,
                        stdin=DEVNULL, stdout=subprocess.PIPE, stderr=DEVNULL, env=git_env())
     if p.returncode != 0:
         raise Red("repo", note="not a git repo: " + repo)

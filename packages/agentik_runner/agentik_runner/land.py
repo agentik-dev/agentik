@@ -167,7 +167,6 @@ or the cut that comes before.
 import os
 import re
 import signal
-import stat
 import subprocess
 import sys
 
@@ -307,9 +306,9 @@ def own_git_dir(folder):
 
 def _leads_to(dot, real):
     """Whether the `.git` file `dot` names the folder whose real path is `real`."""
+    if os.path.islink(dot) or not os.path.isfile(dot):
+        return False
     try:
-        if not stat.S_ISREG(os.lstat(dot).st_mode):
-            return False
         with open(dot, "rb") as fh:
             key, _, named = os.fsdecode(fh.read(8192)).partition("gitdir:")
     except OSError:

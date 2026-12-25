@@ -409,10 +409,12 @@ def _safe_directories(wait=None):
 def _config_read(repo, *args, safe=True):
     """A git read of the key's file, as bytes, in an environment that holds no other `GIT_*` name
     and nothing of the user's configuration but, with `safe`, the folders it allows
-    (`_safe_directories`, P2-12): (exit, stdout, the first line of stderr)."""
+    (`_safe_directories`, P2-12): (exit, stdout, the first line of stderr). A `repo` that is
+    itself a repository, as the common directory of a bare one, is named (`own_git_dir`)."""
     import subprocess
     from agentik_runner import checkout
-    p = subprocess.run(("git",) + _runner.GIT_SAFE + args, cwd=repo, stdin=subprocess.DEVNULL,
+    p = subprocess.run(("git",) + _runner.GIT_SAFE + _runner.own_git_dir(repo) + args, cwd=repo,
+                       stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        env=checkout.environment(os.environ, _safe_directories() if safe else None,
                                                 ()))
@@ -512,7 +514,8 @@ def key_reader(wait):
     main holds the key, as `main_commit` and `commit_form` read it, and False for whatever they
     refuse. All its reads together end within `wait` seconds, and each repository after that is
     False unread. One git process reads the user's safe directories, once, and two each
-    repository: main's commit by its full name, then the key's file at that commit."""
+    repository, three a bare one: main's commit by its full name, then the key's file at that
+    commit."""
     import subprocess
     import time
     from agentik_runner import checkout
@@ -536,12 +539,15 @@ def key_reader(wait):
     def key_on(repo):
         if not safe:
             safe.append(_safe_directories(left()))
-        p = git(repo, *_MAIN_LISTING)
+        named, p = (), git(repo, *_MAIN_LISTING)
+        if p.returncode == 128:     # git has answered, so the folder does: a bare one is named
+            named = _runner.own_git_dir(repo)
+            p = git(repo, *named, *_MAIN_LISTING) if named else p
         held = _main_held(p.stdout)
         if p.returncode != 0 or not held:
             return False
         at = held + "^{commit}:"
-        p = git(repo, "cat-file", "--batch", given="%s%s\n%s%s\n" % (at, folder, at, CONFIG))
+        p = git(repo, *named, "cat-file", "--batch", given="%s%s\n%s%s\n" % (at, folder, at, CONFIG))
         tree, rest = _batched(p.stdout, b"tree")
         blob, _ = _batched(rest, b"blob")
         # The folder's rows, `<mode> <name>\0<id>`, say whether the entry is a regular file.
