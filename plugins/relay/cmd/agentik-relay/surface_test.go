@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -266,6 +267,28 @@ func TestJSONReadsAsBefore(t *testing.T) {
 		if code := run(args, strings.NewReader(""), &out, &errb); code != exitUsage || out.Len() != 0 ||
 			!strings.Contains(errb.String(), "two surfaces") {
 			t.Errorf("run(%q) = %d, %q, %q; want the refusal", args, code, out.String(), errb.String())
+		}
+	}
+}
+
+// TestHelpNeedsNoPin (review 1, F2, ruled): where no environment can be
+// pinned, the help still prints and exits 0, since it does nothing the pin
+// guards; every verb that ran under the pin before still exits 2.
+func TestHelpNeedsNoPin(t *testing.T) {
+	oldPin := pinFor
+	t.Cleanup(func() { pinFor = oldPin })
+	pinFor = func() (func(), error) { return nil, errors.New("no pinned environment") }
+	for _, verb := range []string{"-h", "--help", "help"} {
+		var out, errb bytes.Buffer
+		if code := run([]string{verb}, strings.NewReader(""), &out, &errb); code != exitOK || errb.Len() != 0 || !strings.HasPrefix(out.String(), "usage: relay") {
+			t.Errorf("%s = %d, %q, %q; want the usage and exit 0", verb, code, out.String(), errb.String())
+		}
+	}
+	for _, verb := range []string{"status", "resume", "report", "attach", "plan", "run", "stop", "kill", "gate", "clean", "doctor", "no-such-verb"} {
+		var out, errb bytes.Buffer
+		if code := run([]string{verb}, strings.NewReader(""), &out, &errb); code != exitUsage || out.Len() != 0 ||
+			errb.String() != "relay "+verb+": no pinned environment\n" {
+			t.Errorf("%s = %d, %q, %q; want the pin's refusal and exit 2", verb, code, out.String(), errb.String())
 		}
 	}
 }

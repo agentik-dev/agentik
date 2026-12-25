@@ -98,6 +98,8 @@ Lowest first: shipped defaults; user file; repo file; session resolved file (whe
 | 2 | usage, pre-check failed, or unwell (`doctor`) |
 | 3 | not implemented |
 
+Before it does any work, a verb pins its environment: `git`, `make`, `sh` and `ps` by absolute path, from folders your account cannot write. Where that fails, the verb exits 2. `agentik relay --help`, `-h` and `help` skip the pin and exit 0, since a help text runs nothing it guards; `version`, `describe` and `hook` skip it too.
+
 ## Design
 
 - The design of record: `design/relay-r1.md` (the packet schema, the queue schema, the gate, the run's loop and its bounds).
