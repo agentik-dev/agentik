@@ -1333,11 +1333,22 @@ def handle_auggie_hook_event(event, payload, env=None):
         line, reading = statusline_with_state(payload, color=True, host="auggie", env=env)
         contract = _hook_contract("auggie", payload, env=env)
         mark = reading["mark"]
+        opted_out = False
+        if mark == "RESPAWN":
+            prefs, _ = load_merged_preferences(cwd=cwd, env=env)
+            opted_out = _handover_opted_out(prefs.get("context"), "auto_handover_interactive")
         notice = ""
         if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "UserPromptSubmit"):
             tok_k = round(reading["tokens"] / 1000)
             ceil_k = round(reading["ceiling"] / 1000)
-            if mark == "RESPAWN":
+            if opted_out:
+                notice = (
+                    "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
+                    "Auggie automatic handover is off. To switch manually, save a handover "
+                    "with ## Next act and use agentik harness respawn --handover FILE."
+                    % (tok_k, ceil_k)
+                )
+            elif mark == "RESPAWN":
                 notice = (
                     "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
                     "Write a concise handover with ## Next act and run agentik harness respawn "
@@ -1354,11 +1365,9 @@ def handle_auggie_hook_event(event, payload, env=None):
         resp = {"systemMessage": line, "continue": True}
         if env.get("AGENTIK_AUGGIE_LAUNCH"):
             from .auggie_session import observe
-            if event == "Stop" and mark == "RESPAWN":
-                prefs, _ = load_merged_preferences(cwd=cwd, env=env)
-                if _handover_opted_out(prefs.get("context"), "auto_handover_interactive"):
-                    mark = None  # Still record idle and pending approvals.
-            extra = observe(event, payload, contract.session_id, mark, env, reading["workspace"])
+            # Still observe idle and pending approvals when automatic handover is disabled.
+            extra = observe(event, payload, contract.session_id, None if opted_out else mark,
+                            env, reading["workspace"])
             if "systemMessage" in extra:
                 extra["systemMessage"] = line + " · " + extra["systemMessage"]
             resp.update(extra)

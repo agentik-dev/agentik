@@ -168,10 +168,21 @@ class AuggieSessionTest(HarnessBase):
 
     def test_interactive_opt_out_keeps_auggie_stop_manual(self):
         self.bound()
-        self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
-                   "context:\n  auto_handover_interactive: off\n")
         payload = dict(session_id="parent", cwd=self.repo, usage=dict(total_tokens=139999))
-        self.assertNotIn("hookSpecificOutput", handle_auggie_hook_event("Stop", payload))
+        for setting in ("off", "on"):
+            self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
+                       "context:\n  auto_handover_interactive: %s\n" % setting)
+            reply = handle_auggie_hook_event("UserPromptSubmit", payload)
+            notice = reply["hookSpecificOutput"]["additionalContext"]
+            stop = handle_auggie_hook_event("Stop", payload)
+            if setting == "off":
+                self.assertIn("automatic handover is off", notice)
+                self.assertIn("manually", notice)
+                self.assertNotIn("run agentik harness respawn", notice)
+                self.assertNotIn("hookSpecificOutput", stop)
+            else:
+                self.assertIn("run agentik harness respawn --handover FILE", notice)
+                self.assertEqual(stop["hookSpecificOutput"]["decision"], "block")
 
     def test_stop_latch_and_no_supervisor(self):
         adapter = AuggieAdapter([])

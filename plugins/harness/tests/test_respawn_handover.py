@@ -224,7 +224,10 @@ class RespawnHandoverTest(HarnessBase):
         os.environ.update(AGENTIK_INTERACTIVE_WRAPPER="1", AGENTIK_SUPERVISOR_PID=str(os.getpid()))
         for source in (["--charter", self.charter], ["--ephemeral"]):
             for act in ("None.", "No pending work remains.", "Wait for the next user request.",
-                        "None. Then run the tests.", "Nothing pending.\nReview changes."):
+                        "None. Then run the tests.", "Nothing pending.\nReview changes.",
+                        "None.\n### Follow-up\nRun the tests.",
+                        "None.\n## Other section\nBackground only.",
+                        "None.\n# Other document\nBackground only."):
                 with self.subTest(act=act, source=source):
                     text = HANDOVER_TEXT.replace("Review.", act)
                     self.write(self.charter, text)

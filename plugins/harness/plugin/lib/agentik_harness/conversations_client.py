@@ -53,7 +53,7 @@ HANDOVER_HEADINGS = ("## Goal", "## Completed", "## Working tree and branches", 
 DONE_NEXT_ACT_PREFIXES = ("no pending work", "none", "nothing pending")
 
 
-def _next_act(path):
+def _next_act(path, include_subheadings=False):
     """Read the body of the first Next act section."""
     if not path or not os.path.isfile(path):
         return ""
@@ -62,6 +62,7 @@ def _next_act(path):
             text = fh.read()
     except OSError:
         return ""
+    end = r"^#{1,2}\s+" if include_subheadings else r"^#{1,6}\s+"
     in_next = False
     body_lines = []
     for line in text.splitlines():
@@ -70,7 +71,7 @@ def _next_act(path):
             if re.match(r"^##\s+Next act\s*$", stripped, re.IGNORECASE):
                 in_next = True
             continue
-        if re.match(r"^#{1,6}\s+", stripped):
+        if re.match(end, stripped):
             break
         body_lines.append(line)
     return "\n".join(body_lines).strip().lower()
@@ -710,7 +711,7 @@ def cmd_respawn(args, out, err):
     )
     live_sup = _has_live_interactive_supervisor(env)
     supervised = mode == "interactive" and live_sup
-    act = "" if done_flag else _next_act(source_path)
+    act = "" if done_flag else _next_act(source_path, include_subheadings=supervised)
     auto_done = not force and not supervised and _done_prefix(act)
     if done_flag or auto_done:
         now = round(time.time(), 3)

@@ -14,6 +14,7 @@
 - [x] Separate waiting and pending interactive handovers and align the opt-out notices.
 - [x] Confirm each switch and test both hosts through two transfers on a drained terminal.
 - [x] Document session run and update both plugin versions.
+- [x] Resolve review 1. Preserve host option values across two transfers, align Auggie opt-outs and read nested Next act headings.
 
 ## Handover
 The packet is in design/packets/s2-agy-interactive-respawn.md.
@@ -25,4 +26,4 @@ The packet is in design/packets/s2-agy-interactive-respawn.md.
 - none
 
 ## Next act
-Review the branch independently and run the repository check.
+Review the fixes and run the repository check.
