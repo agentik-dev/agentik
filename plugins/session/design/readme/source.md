@@ -112,7 +112,7 @@ House rules: by default the plugin denies `Workflow` and a helper above its sess
 - Zones, by the larger share: clear from 0%, notice 80%, wind-down 90%, reserve 92%, exhausted 100%.
 - `CHECKPOINT: ...` at the profile's `checkpoint_at` (80%), then every tenth tool: bring the charter current, commit, run `agentik session checkpoint`. Under `agentik session run`, `ALL IN` past `burst.line` (50%) brings it too, with no background call of its own out.
 - `EXIT: ...`, at 100%: land the act in flight, exit.
-- A RESPAWN close is the sitting's last act, by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act`, which must open on `RESPAWN` (else exit 2, no write), checkpoints and writes `sessions/<session_id>/respawn.json`; then end the turn; `--state <s>` hands the successor a checked state file. PostToolUse confirms the mark only for the main thread's own Bash.
+- A RESPAWN close is the sitting's last act, by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act`, which must open on `RESPAWN` (else exit 2, no write), checkpoints and writes `sessions/<session_id>/respawn.json`; then end the turn. Claude Code optionally hands off a checked file with `--state <s>`. See `agentik session checkpoint --help` for an example. Codex omits this flag. PostToolUse confirms the mark only for the main thread's own Bash.
 - `respawn` (`cap: 40`, `floor: 600`, `settle: 60`) holds a chain's guards and layers like any session key.
 - `agentik session run` defaults to Claude. Each confirmed RESPAWN starts a new `--session-id` after idle `settle` and a 10 s delay. The cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` selects `run.model` and `run.prompt` defaults. A pending `draft.json` holds the end for recovery.
 - `agentik session run --host agy` and `agentik session run --host auggie` use the installed harness and host hooks to switch on idle handoff. Pass host arguments after `--`. Use `--cap` for switches per day and `--settle` for quiet seconds.
@@ -197,7 +197,7 @@ A Codex chain, `run --host codex`, and its meter: `CODEX.md`.
 
 ## Status
 
-Status: version `v2.0.0-alpha.402`, rendered `2026-12-23`, `13221` tests in the suite.
+Status: version `v2.0.0-alpha.403`, rendered `2026-12-25`, `13228` tests in the suite.
 
 ## Credit
 

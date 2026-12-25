@@ -12,7 +12,7 @@
 - [x] Measure the baseline and record acceptance.
 - [x] Include the canonical issue repository and preserve historical targets.
 - [x] Show a valid state file in checkpoint help and recommendations.
-- [ ] Document the changes and update both plugin versions.
+- [x] Document the changes and update both plugin versions.
 
 ## Handover
 The packet is in design/packets/s2-issue-discovery-checkpoint.md.
@@ -24,4 +24,4 @@ The packet is in design/packets/s2-issue-discovery-checkpoint.md.
 - none
 
 ## Next act
-Stamp both components and check the records and release files.
+Review the product changes independently and run the repository check.
