@@ -2555,10 +2555,9 @@ def _style_preview(args, env, role, mode):
     return 0
 
 
-def _offer_style(args, env, role):
-    return (not args._ux_flags.get("no_input") and role not in ("builder", "worker", "service")
-            and env.get("AGENTIK_ROLE") in (None, "", "driver")
-            and not env.get("AGENTIK_HANDOFF") and not env.get("AGENTIK_CHAIN_GEN"))
+def _offer_style(args, env, profile=None):
+    from . import styles
+    return not args._ux_flags.get("no_input") and styles.eligible(env, profile)
 
 
 def _codex_session(cwd, env) -> dict:
@@ -2733,7 +2732,7 @@ def _run_harness(args) -> int:
         _die(f"session run: cannot find {host} executable {command!r}. Check {key} and PATH", 2)
     if style:
         from . import styles
-        offer = (mode == "interactive" and _offer_style(args, env, env.get("CLAUDE_SESSION_PROFILE"))
+        offer = (mode == "interactive" and _offer_style(args, env)
                  and "--" not in args.claude_args)
         try:
             selected = styles.resolve(style, os.getcwd(), env, offer=offer, pin=True)

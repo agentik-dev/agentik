@@ -235,3 +235,50 @@ def test_shipped_prompts_are_part_of_the_frozen_library():
     files = install._walk(library)
     for name in styles.NAMES:
         assert f"claude_session/styles/{name}.md" in files
+
+
+@pytest.mark.parametrize("marker,value", [
+    ("CLAUDE_SESSION_HELPER", "1"), ("CLAUDE_SESSION_DEPTH", "1"),
+    ("CLAUDE_SESSION_DEPTH", "broken"), ("RELAY_ROW", "build"),
+    ("AGENTIK_ROLE", "worker"), ("CLAUDE_SESSION_PROFILE", "builder"),
+    ("CLAUDE_SESSION_PROFILE", "service"), ("CLAUDE_SESSION_CONFIG", "worker"),
+    ("AGENTIK_SESSION_MODE", " Unattended "), ("AGENTIK_SESSION_MODE", "print"),
+    ("AGENTIK_SUPERVISOR_PID", "25"), ("AGENTIK_LAUNCH_ID", "launch"),
+    ("AGENTIK_HANDOFF", "handoff"), ("AGENTIK_CHAIN_GEN", "2"),
+    ("AGENTIK_CHAIN", "chain"), ("AGENTIK_CODEX_CHAIN", "chain"),
+    ("CLAUDE_SESSION_CHAIN", "chain"), ("AGENTIK_SESSION_ID", "id"),
+    ("AGENTIK_INTERACTIVE_WRAPPER", "1"), ("AGENTIK_AUGGIE_LAUNCH", "launch"),
+    ("CODEX_THREAD_ID", "thread"), ("CLAUDECODE", "1"),
+    ("ANTIGRAVITY_CONVERSATION_ID", "id"), ("AUGGIE_SESSION_ID", "id"),
+    ("AUGMENT_SESSION_ID", "id"),
+])
+def test_marked_terminal_cannot_offer_create_or_approve(project, monkeypatch, capsys, marker, value):
+    repo, env, focus = project
+    env[marker] = value
+    for answer in ("k", "d"):
+        terminal(monkeypatch, answer, "a goal", "noise", "y")
+        assert styles.resolve("design", repo, env, offer=True).sources == ("shipped",)
+        assert sys.stdin.tell() == 0
+    for exists in (False, True):
+        if exists:
+            focus.parent.mkdir(parents=True)
+            focus.write_text("Unapproved project focus")
+        terminal(monkeypatch, *(("y",) if exists else ("a goal", "noise", "y")))
+        with pytest.raises(styles.StyleError, match="terminal"):
+            styles.init("design", repo, env)
+        assert sys.stdin.tell() == 0
+        assert focus.exists() == exists
+    assert not capsys.readouterr().out and not resolver.state_dir(env).exists()
+
+
+def test_fresh_driver_can_draft_then_a_running_host_can_read(project, monkeypatch):
+    repo, env, focus = project
+    env.update(AGENTIK_ROLE="driver", AGENTIK_SESSION_MODE="interactive",
+               CLAUDE_SESSION_DEPTH="0", CLAUDE_SESSION_PROFILE="frontier")
+    terminal(monkeypatch, "d", "a goal", "noise", "y")
+    chosen = styles.resolve("design", repo, env, offer=True, pin=True)
+    assert chosen.sources == ("shipped", "project") and "a goal" in focus.read_text()
+    env.update(AGENTIK_ROLE="worker", AGENTIK_LAUNCH_ID="launch")
+    assert styles.resolve("design", repo, env) == chosen
+    focus.write_text("Changed while the worker ran")
+    assert styles.pinned("design", chosen.version, repo, env) == chosen

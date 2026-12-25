@@ -165,10 +165,24 @@ def _approval(name, focus):
     return _digest(name.encode(), focus).encode()
 
 
+def eligible(env, profile=None):
+    """Only a fresh driver can answer setup questions, even on a terminal."""
+    from . import codex_chain, hooks, state
+    if not state.main_sitting(env) or codex_chain.marks(env):
+        return False
+    mode = (env.get("AGENTIK_SESSION_MODE") or "").strip().lower()
+    profile = profile or hooks.launch_profile(env)
+    return (mode in ("", "interactive") and env.get("AGENTIK_ROLE") in (None, "", "driver")
+            and profile not in ("builder", "worker", "service")
+            and not any(env.get(k) for k in (
+                "AGENTIK_CHAIN", "AGENTIK_CHAIN_GEN", "AGENTIK_HANDOFF", "AGENTIK_LAUNCH_ID",
+                "AGENTIK_SUPERVISOR_PID", "AGENTIK_SESSION_ID", "AGENTIK_INTERACTIVE_WRAPPER",
+                "AGENTIK_AUGGIE_LAUNCH", "ANTIGRAVITY_CONVERSATION_ID", "AUGGIE_SESSION_ID",
+                "AUGMENT_SESSION_ID")))
+
+
 def _interactive(env):
-    return (sys.stdin.isatty() and sys.stdout.isatty()
-            and env.get("AGENTIK_ROLE") in (None, "", "driver")
-            and not any(env.get(k) for k in ("AGENTIK_HANDOFF", "AGENTIK_CHAIN_GEN", "RELAY_ROW")))
+    return sys.stdin.isatty() and sys.stdout.isatty() and eligible(env)
 
 
 def _ask(question):
@@ -224,7 +238,7 @@ def init(name, cwd, env):
     """Preview a new draft or explicitly approve the existing file without replacing it."""
     project = _project(name, cwd)
     if not _interactive(env):
-        raise StyleError("Run session style init from an interactive driver terminal")
+        raise StyleError("Run session style init from a fresh interactive driver terminal")
     focus = _read((project, _FOLDERS), name + ".md")
     _setup(project, _location(project, env), name, _default(name), focus)
 

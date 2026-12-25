@@ -1080,9 +1080,11 @@ directory fixed. For agy, pass only model and single prompt options.
 On an eligible fresh interactive driver launch without a focus file, press
 Enter for the shipped style this time, choose `d` to draft a project focus, or
 choose `k` to keep using defaults here. The last choice is remembered locally
-for this project and style. Use `style init` to revisit it. Workers, print
-requests, restarts and dry runs skip the offer. Use `--no-input` to skip it
-on an interactive launch.
+for this project and style. Use `style init` from a fresh interactive driver
+terminal to revisit it. Helpers, workers, unattended sessions and running
+hosts cannot start setup or confirm a focus. They can still read guidance.
+Print requests, restarts and dry runs skip the offer. Use `--no-input` to
+skip it on an interactive launch.
 
 A draft asks what deserves attention and which interruptions to avoid. Review
 the destination and full guidance. Choose `e` to revise or `y` to create and

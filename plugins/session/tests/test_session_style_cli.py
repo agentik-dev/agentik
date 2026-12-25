@@ -227,3 +227,40 @@ def test_changed_pin_stops_before_restart(box, launch, monkeypatch):
     assert cli.main(["run", "--host", "codex", "--style", "execution", "--no-input"]) == 2
     assert len(_starts(box["log"].read_text().splitlines())) == 1
     assert any("missing style snapshot" in line for line in launch.said)
+
+
+@pytest.mark.parametrize("host", ["codex", "agy"])
+@pytest.mark.parametrize("marker,value", [
+    ("CLAUDE_SESSION_HELPER", "1"), ("AGENTIK_SESSION_MODE", "unattended"),
+    ("CLAUDE_SESSION_PROFILE", "builder"),
+])
+def test_marked_launch_uses_default_without_reading_the_terminal(
+        box, launch, monkeypatch, capsys, host, marker, value):
+    monkeypatch.setenv(marker, value)
+    answers = io.StringIO("d\nattention\nnoise\ny\n")
+    monkeypatch.setattr(answers, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", answers)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    args = ["run", "--host", host, "--style", "execution"]
+    if host == "agy":
+        for name in ("agentik-harness", "agy"):
+            (box["stubs"] / name).touch(mode=0o755)
+        execute = Mock(side_effect=SystemExit(17))
+        monkeypatch.setattr(os, "execve", execute)
+        with pytest.raises(SystemExit) as exc:
+            cli.main(args)
+        assert exc.value.code == 17
+        version = execute.call_args.args[1][5].split(":")[-1]
+    else:
+        monkeypatch.setenv("STUB_PLAN", "quit")
+        assert cli.main(args) == 0
+        start, = _starts(box["log"].read_text().splitlines())
+        version = re.search(r"--pinned ([a-f0-9]{64})", start)[1]
+    assert answers.tell() == 0 and not capsys.readouterr().out
+    refuse("style", "init", "execution")
+    assert answers.tell() == 0 and "terminal" in capsys.readouterr().err
+    assert not (box["crate"] / ".agentik").exists()
+    assert not list(box["state"].rglob("*.approved"))
+    assert not list(box["state"].rglob("*.defaults"))
+    assert cli.main(["style", "show", "execution", "--pinned", version]) == 0
+    assert "evidence" in capsys.readouterr().out
