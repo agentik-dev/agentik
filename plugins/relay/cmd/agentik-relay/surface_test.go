@@ -200,13 +200,18 @@ func TestSplitUXArgsPlaces(t *testing.T) {
 // TestSayTextIsWhole: the Python side gets say's text as it was typed, a
 // surface flag's spelling and --json included.
 func TestSayTextIsWhole(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, serveName), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	self := filepath.Join(dir, "agentik-relay")
+	if err := os.WriteFile(self, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	oldSelf, oldExec := selfPath, execServe
 	t.Cleanup(func() { selfPath, execServe = oldSelf, oldExec })
-	selfPath = func() (string, error) { return filepath.Join(dir, "agentik-relay"), nil }
+	selfPath = func() (string, error) { return self, nil }
 	var got []string
 	execServe = func(_ string, argv []string) error { got = argv[1:]; return nil }
 	for _, c := range []struct{ args, want []string }{
