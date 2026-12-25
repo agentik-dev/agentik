@@ -179,6 +179,8 @@ class AuggieSessionTest(HarnessBase):
         block = stop()["hookSpecificOutput"]
         self.assertEqual(block["decision"], "block")
         self.assertIn("respawn --handover", block["reason"])
+        self.assertIn("Wait for the next user request.", block["reason"])
+        self.assertNotIn("--done", block["reason"])
         self.assertEqual(adapter.successor(env)[2]["handover_requested"], 1)
         second = stop()
         self.assertNotIn("hookSpecificOutput", second)
@@ -405,9 +407,25 @@ class AuggieSessionTest(HarnessBase):
         self.assertIn("1 rotations in 24 h", err)
         self.assertEqual(len(self.calls()), 2)
 
-    def test_changed_or_done_handover_and_rotation_cap(self):
+    def test_interactive_wait_mixed_and_explicit_finish(self):
         self.fake(FAKE)
-        for mode in ("changed", "done", "cap"):
+        for mode, count in (("done", 2), ("mixed", 2), ("finish", 1)):
+            with self.subTest(mode=mode):
+                os.environ["TEST_MODE"] = mode
+                rc, out, err = self.run_cli("session", "--driver", "auggie", "--auto-rotate")
+                self.assertEqual(rc, 0, err)
+                calls = self.calls()
+                self.log.unlink()
+                self.assertEqual(len(calls), count)
+                if mode == "done":
+                    self.assertIn("wait for the next user request", calls[1]["args"][-1])
+                    self.assertNotIn("execute once", calls[1]["args"][-1])
+                if mode == "mixed":
+                    self.assertEqual(calls[1]["args"][-1].count("Check tests."), 1)
+
+    def test_changed_handover_and_rotation_cap(self):
+        self.fake(FAKE)
+        for mode in ("changed", "cap"):
             self.handover.write_text("## Next act\nRun the fixture check.\n")
             os.environ["TEST_MODE"] = mode
             rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate",
@@ -487,6 +505,10 @@ if generation == 2 and mode in ("turns", "duplicates", "no_turns"):
     Path("second.md").write_text("## Next act\nSecond check.\n")
     sys.exit(main(["respawn", "--handover", "second.md"]))
 if first and mode != "plain":
+    if mode == "finish":
+        sys.exit(main(["respawn", "--done"]))
+    if mode == "mixed":
+        Path("handover.md").write_text("## Next act\nNone. Check tests.\n")
     if mode == "done":
         Path("handover.md").write_text("## Next act\nNone.\n")
     rc = main(["respawn", "--handover", "handover.md"])

@@ -219,6 +219,42 @@ class RespawnHandoverTest(HarnessBase):
         os.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:9"
         os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "tok"
 
+    def test_supervised_completion_waits_but_mixed_text_still_executes(self):
+        self.live_env()
+        os.environ.update(AGENTIK_INTERACTIVE_WRAPPER="1", AGENTIK_SUPERVISOR_PID=str(os.getpid()))
+        for source in (["--charter", self.charter], ["--ephemeral"]):
+            for act in ("None.", "No pending work remains.", "Wait for the next user request.",
+                        "None. Then run the tests.", "Nothing pending.\nReview changes."):
+                with self.subTest(act=act, source=source):
+                    text = HANDOVER_TEXT.replace("Review.", act)
+                    self.write(self.charter, text)
+                    self.write_handover(text=text)
+                    rc, out, err = self.run_cli("respawn", *source, "--mode", "interactive", "--dry-run")
+                    self.assertEqual(rc, 0, err)
+                    doc = json.loads(out)
+                    self.assertNotIn("prompt", doc["request"])
+                    prompt = doc["initial_prompt"]
+                    if "tests" in act or "Review" in act:
+                        self.assertIn(EXECUTE_NEXT_ACT, prompt)
+                    else:
+                        self.assertIn("wait for the next user request", prompt)
+                        self.assertNotIn(EXECUTE_NEXT_ACT, prompt)
+                        self.assertIn("do not start another handover", prompt)
+
+        self.write_handover(text=HANDOVER_TEXT.replace("Review.", "None."))
+        for flags in (["--ephemeral", "--mode", "unattended"], ["--done"]):
+            rc, out, err = self.run_cli("respawn", *flags, "--dry-run")
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(json.loads(out)["done"])
+
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+        self.assertIn("wait for the next user request", read_meter(SUCC)["initial_prompt"])
+        self.assertEqual(sum(name == "CreateConversation" for name, _ in fake.calls), 1)
+
     # dry-run paths
 
     def test_charter_dry_run_defaults_to_unattended_next_act_without_writes(self):

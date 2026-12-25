@@ -567,7 +567,7 @@ def build_parser():
     p_respawn.add_argument("--environment-id", default=None)
     p_respawn.add_argument("--archive", action="store_true", help="also archive the predecessor")
     p_respawn.add_argument("--done", action="store_true",
-                           help="mark handover completed with no pending work and spawn no successor")
+                           help="end the session deliberately, without creating a successor")
     p_respawn.add_argument("--force", action="store_true",
                            help="start a successor even if one is recorded or Next act looks done")
     p_respawn.add_argument("--dry-run", action="store_true")
@@ -629,7 +629,9 @@ def build_parser():
             "defaults.host in config > auto). On Antigravity, runs on this terminal with "
             "AGENTIK_INTERACTIVE_WRAPPER=1 and re-attaches in place to `agy -r <successor_cid>` "
             "after a 315K RESPAWN handover (/exit, --auto-rotate, or --exec). On Claude Code, "
-            "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`."
+            "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`. "
+            "For automatic handoffs, use agentik session run --host agy or "
+            "agentik session run --host auggie."
         ),
     )
     _add_driver_flag(

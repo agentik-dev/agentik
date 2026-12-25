@@ -53,15 +53,15 @@ HANDOVER_HEADINGS = ("## Goal", "## Completed", "## Working tree and branches", 
 DONE_NEXT_ACT_PREFIXES = ("no pending work", "none", "nothing pending")
 
 
-def _next_act_is_done(path):
-    """True when `path`'s `## Next act` body starts with a no-pending-work marker."""
+def _next_act(path):
+    """Read the body of the first Next act section."""
     if not path or not os.path.isfile(path):
-        return False
+        return ""
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     except OSError:
-        return False
+        return ""
     in_next = False
     body_lines = []
     for line in text.splitlines():
@@ -73,13 +73,24 @@ def _next_act_is_done(path):
         if re.match(r"^#{1,6}\s+", stripped):
             break
         body_lines.append(line)
-    body = "\n".join(body_lines).strip().lower()
-    if not body:
-        return False
+    return "\n".join(body_lines).strip().lower()
+
+
+def _done_prefix(body):
     return any(
         body == prefix or (body.startswith(prefix) and not body[len(prefix)].isalnum())
         for prefix in DONE_NEXT_ACT_PREFIXES
     )
+
+
+def waiting_act(body):
+    """Only a complete marker can replace the instruction to execute pending work."""
+    return re.fullmatch(
+        r"(?:none|nothing pending|no pending work(?: remains)?|no work remains|"
+        r"wait for the next (?:user|owner) request)[.!]?", body.strip(), re.I
+    ) is not None
+
+
 HANDOVER_MAX_BYTES = 4096
 RESPAWN_MODES = ("interactive", "unattended")
 _CHARTER_MODE_RE = re.compile(
@@ -189,7 +200,7 @@ def build_respawn_prompt(charter_path, state_path=None):
 
 
 def build_handover_prompt(mode, charter_path=None, handover_path=None, state_path=None,
-                          predecessor_cid=None):
+                          predecessor_cid=None, waiting=False):
     """Successor prompt: summarize, then execute `Next act` unless an owner's decision blocks it
     (`interactive`), or the autonomous `Next act` (`unattended`)."""
     source = os.path.abspath(charter_path or handover_path or ".")
@@ -198,6 +209,14 @@ def build_handover_prompt(mode, charter_path=None, handover_path=None, state_pat
         extra = ""
         if state_path:
             extra = " and the structured state at `%s`" % os.path.abspath(state_path)
+        if waiting:
+            return (
+                "Read the predecessor handover at `%s`%s and workspace `AGENTS.md`, run "
+                "`agentik harness band`, reply with a concise 3-line readiness summary "
+                "(`Loaded from %s`, current branch/status, no pending work), then wait for the "
+                "next user request. Do not replay the original request, do not start another handover "
+                "and do not invent new work." % (source, extra, pred[:8] or "predecessor")
+            )
         return (
             "Read the predecessor handover at `%s`%s and workspace `AGENTS.md`, run "
             "`agentik harness band`, reply with a concise 3-line readiness summary "
@@ -686,7 +705,13 @@ def cmd_respawn(args, out, err):
     if not cid:
         warnings.append("no conversation id (ANTIGRAVITY_CONVERSATION_ID); meter linkage skipped")
 
-    auto_done = (not done_flag) and (not force) and _next_act_is_done(source_path)
+    mode, mode_source = resolve_respawn_mode(
+        getattr(args, "mode", None), charter_path=charter, env=env, meter=meter
+    )
+    live_sup = _has_live_interactive_supervisor(env)
+    supervised = mode == "interactive" and live_sup
+    act = "" if done_flag else _next_act(source_path)
+    auto_done = not force and not supervised and _done_prefix(act)
     if done_flag or auto_done:
         now = round(time.time(), 3)
         if not args.dry_run and cid:
@@ -726,15 +751,13 @@ def cmd_respawn(args, out, err):
             err.write("respawn: warning: %s\n" % w)
         return 0
 
-    mode, mode_source = resolve_respawn_mode(
-        getattr(args, "mode", None), charter_path=charter, env=env, meter=meter
-    )
     prompt_text = build_handover_prompt(
         mode,
         charter_path=charter,
         handover_path=handover_path,
         state_path=state_path,
         predecessor_cid=cid,
+        waiting=supervised and waiting_act(act),
     )
     if args.title:
         title = args.title
@@ -750,7 +773,6 @@ def cmd_respawn(args, out, err):
         if getattr(args, "archive", False):
             pred_update["annotations"]["archived"] = True
 
-    live_sup = _has_live_interactive_supervisor(env)
     defer_prompt = (mode == "interactive") or live_sup
     create_prompt = None if defer_prompt else prompt_text
     res, failure = create_spawned_conversation(
@@ -878,6 +900,8 @@ def cmd_respawn(args, out, err):
             "in-tab wrapper: type /exit (or Ctrl+D twice) to switch this terminal tab to %s\n"
             % new_cid
         )
+    elif mode == "interactive":
+        out.write("Next time, start with agentik session run --host agy for automatic switching.\n")
     return 0
 
 

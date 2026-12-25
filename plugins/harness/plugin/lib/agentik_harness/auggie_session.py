@@ -10,7 +10,7 @@ import uuid
 
 from . import auggie_meter, drivers
 from .band import modify_meter, patch_meter, read_meter, session_dir, state_dir, valid_conversation_id
-from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt
+from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt, waiting_act
 from .session_loop import MIN_USER_TURNS
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
@@ -21,7 +21,7 @@ def _digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _read(path):
+def _read(path, supervised=False):
     """One bounded, nonempty Next act. Never follow a replacement symlink or wait on a pipe."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as f:
@@ -35,7 +35,7 @@ def _read(path):
     if len(parts) != 2 or "\0" in text:
         raise ValueError("handover needs exactly one Next act heading")
     act = re.split(r"(?m)^#{1,2}\s+", parts[1], maxsplit=1)[0].strip()
-    if not act or re.match(r"(?i)^(none|no pending work|nothing pending)\b", act):
+    if not act or (not supervised and re.match(r"(?i)^(none|no pending work|nothing pending)\b", act)):
         raise ValueError("no pending Next act")
     return _digest(text), act
 
@@ -147,7 +147,8 @@ def observe(event, payload, sid, mark, env, workspace):
                     doc["handover_requested"] = 1
                     reason = ("RESPAWN: write a concise handover with a ## Next act section. "
                               "Run agentik harness respawn --handover FILE with its path, "
-                              "then finish this turn. If no work remains use --done.")
+                              "then finish this turn. If no work remains, write "
+                              "'Wait for the next user request.' under ## Next act.")
                     reply["hookSpecificOutput"] = {
                         "hookEventName": "Stop", "decision": "block", "reason": reason}
         return doc
@@ -223,12 +224,13 @@ def record(args, env, out, err):
             raise ValueError("use --handover FILE or --charter FILE")
         if path:
             path = os.path.abspath(path)
-        digest = None if args.done else _read(path)[0]
         key = _active(env)
+        digest = None if args.done else _read(path, supervised=bool(key))[0]
         current = (read_meter(key, env) or {}) if key else {}
         if not current.get("session_id"):
             if path and not args.done:
-                err.write("No active Auggie supervisor. Start a fresh session with:\n"
+                err.write("No active Auggie supervisor. Next time start with agentik session run --host auggie. "
+                          "Recover this handover with:\n"
                           "agentik harness session --host auggie --handover %s\n" % shlex.quote(path))
                 return 2
             raise ValueError("no active Auggie supervisor")
@@ -291,14 +293,16 @@ class AuggieAdapter:
         self.source = source
 
     def seed(self, path, digest=None):
-        got, act = _read(path)
+        got, act = _read(path, supervised=True)
         if digest is not None and got != digest:
             raise ValueError("handover changed after recording")
         if got in self.used:
             raise ValueError("this handover has already been submitted")
         self.used.add(got)
-        prompt = build_handover_prompt("interactive", handover_path=path)
-        prompt += "\nNext act (execute once):\n" + act
+        waiting = waiting_act(act)
+        prompt = build_handover_prompt("interactive", handover_path=path, waiting=waiting)
+        if not waiting:
+            prompt += "\nNext act (execute once):\n" + act
         self.expected = _digest(prompt)
         self.source = path
         return self.flags + [prompt]

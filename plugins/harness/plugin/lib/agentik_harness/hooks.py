@@ -276,11 +276,6 @@ def _handover_opted_out(ctx_cfg, key):
     return str(val).strip().lower() in _FALSE_WORDS
 
 
-def _interactive_opted_out(ctx_cfg):
-    """True only when `context.auto_handover_interactive` is false, no, off or 0, in any case."""
-    return _handover_opted_out(ctx_cfg, "auto_handover_interactive")
-
-
 def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     """Apply the `Stop` handover predicates; return `(fire, why)`.
 
@@ -322,11 +317,7 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     if swarm_active and not past_drain:
         return False, "swarm-active"
     mode = _session_mode(env, meter)
-    if mode == "unattended" and _handover_opted_out(ctx_cfg, "auto_handover_unattended"):
-        return False, "opt-out"
-    # Every interactive tab hands over (design/46 4.1a); the wrapper only changes the /exit text
-    # and the paste line. A missing or None key reads as true; only an explicit false opts out.
-    if mode == "interactive" and _interactive_opted_out(ctx_cfg):
+    if _handover_opted_out(ctx_cfg, "auto_handover_" + mode):
         return False, "opt-out"
     if past_drain:
         return True, "drain-cap"
@@ -398,12 +389,11 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
     if state_path:
         cmd += " --state %s" % shlex.quote(state_path)
     cmd += " --mode %s" % mode
-    steps.append(
-        "Run `%s`. If zero pending tasks remain on the goal or charter, run "
-        "`agentik harness respawn --done` instead so no empty successor conversation is spawned."
-        % cmd
-    )
     if mode == "interactive":
+        steps.append(
+            "If the task is finished, write `Wait for the next user request.` under `## Next act`. "
+            "Otherwise keep the actual next step. Run `%s`." % cmd
+        )
         prompt = build_handover_prompt(
             "interactive",
             charter_path=charter,
@@ -425,6 +415,11 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
                 "prompt to execute the handover's `Next act`, and stop. It reads:\n    %s" % paste
             )
     else:
+        steps.append(
+            "Run `%s`. If zero pending tasks remain on the goal or charter, run "
+            "`agentik harness respawn --done` instead so no empty successor conversation is spawned."
+            % cmd
+        )
         steps.append("Stop; the successor resumes `Next act` on its own.")
     lines.extend("%d. %s" % (i, s) for i, s in enumerate(steps, 1))
     return "\n".join(lines)
@@ -611,7 +606,7 @@ def _handover_callout(meter, workspace, env=None):
             )
         return (
             "\n\n**Handed over** to `%s`; attach this terminal to the successor:\n\n```\n"
-            "%s\n```" % (succ, paste)
+            "%s\n```\nNext time start with `agentik session run --host agy`." % (succ, paste)
         )
     if unreadable:
         return "\n\n**Handed over** to %s; do nothing further here." % _UNREADABLE_SUCCESSOR
@@ -863,10 +858,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 )
             )
     elif mark_name == "RESPAWN" and handover_state == "none" and not swarm_active:
-        opted_out = (
-            _session_mode(env, ctx_info) == "interactive"
-            and _interactive_opted_out(ctx_cfg)
-        )
+        setting = "auto_handover_" + _session_mode(env, ctx_info)
+        opted_out = _handover_opted_out(ctx_cfg, setting)
         tok_k = int(round(meter_number(ctx_info.get("estimated_tokens", 0)) / 1000.0))
         ceil_k = int(round(meter_number(ctx_info.get("ceiling_tokens", 350000), 350000) / 1000.0))
         if opted_out:
@@ -879,8 +872,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 "sitting charter current (`Done-ness`, `Handover`, `Next act`) or write the out-of-tree "
                 "handover, then run `agentik harness respawn --charter <charter.md>` or "
                 "`agentik harness respawn --ephemeral`; automatic Stop handover is off here "
-                "(`context.auto_handover_interactive: false`), so run respawn yourself when ready."
-                % (tok_k, ceil_k)
+                "(`context.%s: false`), so run respawn yourself when ready."
+                % (tok_k, ceil_k, setting)
             )
         else:
             notices.append(
