@@ -160,6 +160,19 @@ def unmark(box, gid):
     (gate.entry_dir(box.root, gid) / "check.json").write_text(json.dumps(rec))
 
 
+def forbid_push(monkeypatch):
+    """Intercept the push at publish's boundary, leaving the runner exports intact."""
+    class NoPush:
+        def __getattr__(self, name):
+            return getattr(land, name)
+
+        def run(self, *args, **kwargs):
+            pytest.fail("unexpected push")
+
+    monkeypatch.setattr(publish, "remote_of", lambda repo: "origin")
+    monkeypatch.setattr(publish, "land", NoPush())
+
+
 def test_legacy_component_after_move(box, monkeypatch):
     local_components(box, None)
     box.sha = box.commit("root.txt", "x")
@@ -178,8 +191,7 @@ def test_legacy_component_after_move(box, monkeypatch):
     assert proved(box) is None
 
     # No remote. Observe both decisions without running another job or pushing.
-    monkeypatch.setattr(publish, "remote_of", lambda repo: "origin")
-    monkeypatch.setattr(land, "run", lambda *a, **kw: pytest.fail("unexpected push"))
+    forbid_push(monkeypatch)
     monkeypatch.setattr(gate, "spawn_serve", lambda root: False)
     assert publish.turn(str(box.path), box.root, dry=True) == (
         "publish scratch: red proof exit 1", 1)
@@ -198,16 +210,19 @@ def test_root_scope_before_and_after_move(box, monkeypatch):
     unmark(box, gid)
     assert proved(box)
     assert land.kept_for_run(box.root, str(box.tree)) == (gid, "")
-    read = land.read
+    run_process = subprocess.run
+    lookups = []
 
-    def no_prefix(tree, *args, **kw):
-        if "--show-prefix" in args:
-            return 1, ""
-        return read(tree, *args, **kw)
+    def no_prefix(argv, *args, **kw):
+        if argv[0] == "git" and "--show-prefix" in argv:
+            lookups.append(kw["cwd"])
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return run_process(argv, *args, **kw)
 
     with monkeypatch.context() as m:
-        m.setattr(land, "read", no_prefix)
+        m.setattr(subprocess, "run", no_prefix)
         assert proved(box) is None
+        assert str(box.tree) in lookups
     for value in (None, 0, 1, "", "false", [], {}):
         box.rewrite(gid, subdirectory=value)
         assert proved(box) is None, value
@@ -225,8 +240,7 @@ def test_root_scope_before_and_after_move(box, monkeypatch):
 
 def test_legacy_detached_publish_requires_its_own_result(box, monkeypatch):
     s = forward(box)
-    monkeypatch.setattr(publish, "remote_of", lambda repo: "origin")
-    monkeypatch.setattr(land, "run", lambda *a, **kw: pytest.fail("unexpected push"))
+    forbid_push(monkeypatch)
     line, code = publish.turn(str(box.path), box.root)
     gid = line.split()[-1]
     assert code == 1 and "held proof: queued" in line
