@@ -197,7 +197,7 @@ See `CODEX.md` for `run --host codex`, the meter, explicit continuous assignment
 
 ## Status
 
-Status: version `v2.0.0-alpha.407`, rendered `2026-12-25`, `13336` tests in the suite.
+Status: version `v2.0.0-alpha.408`, rendered `2026-12-25`, `13357` tests in the suite.
 
 ## Credit
 
