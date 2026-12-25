@@ -130,11 +130,17 @@ def test_the_bare_machine_proof_on_the_moved_tree(tmp_path):
     assert r.returncode == 0 and r.stdout.splitlines()[-1] == "bare-proof: go", r.stdout + r.stderr
 
 
-def test_the_shipped_runner_is_five_lines_and_the_archive_keeps_the_bits(box):
-    # design/04 §2's four lines and the bundle's one (row mr3-build): lib/_vendor/ after lib/.
-    lines = (box.plugin / "lib" / "agentik-session").read_text().splitlines()
-    assert len(lines) == 5 and "from claude_session.entry import main" in lines
-    assert lines[2].startswith('sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))'), lines
+def test_the_shipped_runner_order_and_archive_bits(box):
+    # Design/04's runner now handles failure of the very first package import.
+    # Test its order and the bundle path directly. test_s2_pretool_startup covers failure.
+    text = (box.plugin / "lib" / "agentik-session").read_text()
+    steps = ("began = time.monotonic()", "sys.dont_write_bytecode",
+             "sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))",
+             "from claude_session import pretool", "pretool.main(began)",
+             'sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))',
+             "from claude_session.entry import main", "raise SystemExit(main())")
+    positions = [text.index(step) for step in steps]
+    assert positions == sorted(positions)
     for rel in ("hooks/run", "bin/agentik-session", "bin/agentik", "scripts/record"):
         assert (box.plugin / rel).stat().st_mode & stat.S_IXUSR, rel
     assert (box.plugin / "bin" / "agentik").read_bytes() == (ROOT / "scripts" / "agentik").read_bytes()
@@ -152,6 +158,9 @@ def test_no_python_a_hook_exits_0_and_says_so_at_start_other_verbs_exit_3(box, t
                                     timeout=20)
     assert "no python3" in json.loads(run("hook", "SessionStart").stdout)["systemMessage"]
     assert (run("hook", "PostToolUse").returncode, run("hook", "PostToolUse").stdout) == (0, "")
+    for event in ("PreToolUse", "pre-tool-use"):
+        r = run("hook", event)
+        assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
     assert run("status").returncode == 3
 
 

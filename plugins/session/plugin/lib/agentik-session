@@ -1,5 +1,72 @@
-import os, sys, time; began = time.monotonic(); sys.dont_write_bytecode |= sys.argv[1:2] == ["hook"] and ("PreToolUse" in sys.argv[2:] or "pre-tool-use" in sys.argv[2:])  # a hook with no valid start counts from here; a PreToolUse hook, any host's, writes no bytecode, which can outlast its deadline
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__))); from claude_session import pretool; pretool.main(began)  # a PreToolUse hook goes no further
-sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))  # the vendored bundle (make build-plugins)
+import os
+import sys
+import time
+
+began = time.monotonic()
+# A cold PreToolUse must suppress bytecode writes before the first package import.
+pre_tool = sys.argv[1:2] == ["hook"] and any(
+    word in ("PreToolUse", "pre-tool-use") for word in sys.argv[2:])
+sys.dont_write_bytecode |= pre_tool
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+
+def cache_recovery(error):
+    """Offer a command only for an identified, damaged file of this plugin."""
+    if not isinstance(error, (EOFError, ValueError)) or not sys.pycache_prefix:
+        return ""
+    tb = error.__traceback__
+    while tb.tb_next:
+        tb = tb.tb_next
+    frame = tb.tb_frame
+    if (frame.f_code.co_filename != "<frozen importlib._bootstrap_external>"
+            or frame.f_code.co_name != "_compile_bytecode"):
+        return ""
+    from importlib.util import cache_from_source
+    from shlex import quote
+    source = frame.f_locals["source_path"]
+    path = frame.f_locals["bytecode_path"]
+    if (os.path.dirname(source) != os.path.join(sys.path[0], "claude_session")
+            or path != cache_from_source(source) or not path.isprintable()
+            or not os.path.isabs(path) or os.path.realpath(path) != path
+            or not os.path.isfile(path)):
+        return ""
+    return " To remove only the damaged cache file, run rm -- " + quote(path)
+
+
+def deny_startup(error):
+    # Even json or one of its dependencies may have failed to import.
+    reason = "agentik-session: call denied because the PreToolUse guards could not start."
+    encoded = '"' + reason + '"'
+    try:
+        import json
+        detail = reason + cache_recovery(error)
+        encoded = json.dumps(detail)
+        reason = detail
+    except Exception:
+        pass
+    answer = ('{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",'
+              '"permissionDecisionReason":' + encoded + '}}')
+    for fd, text in ((2, reason), (1, answer)):
+        try:
+            blocking = os.get_blocking(fd)
+            os.set_blocking(fd, False)
+            try:
+                os.write(fd, (text + "\n").encode())
+            finally:
+                os.set_blocking(fd, blocking)
+        except OSError:
+            pass
+    raise SystemExit(2)
+
+
+try:
+    from claude_session import pretool
+except Exception as error:
+    if not pre_tool or "--help" in sys.argv or "-h" in sys.argv:
+        raise
+    deny_startup(error)
+
+pretool.main(began)
+sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))
 from claude_session.entry import main
 raise SystemExit(main())

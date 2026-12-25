@@ -224,6 +224,9 @@ RENDERED = "the Codex host's"
 LINES = {
     RENDERED: (PATCH, ""),
     "hook --host codex PreToolUse": (PATCH, ""),
+    "hook --host codex pre-tool-use": (PATCH, ""),
+    "hook PreToolUse --host codex": (PATCH, ""),
+    "hook pre-tool-use --host=codex": (PATCH, ""),
     "hook --host=codex PreToolUse": (PATCH, ""),
     "hook --host claude PreToolUse": (EDIT, "{}\n"),
     "hook pre-tool-use": (EDIT, "{}\n"),

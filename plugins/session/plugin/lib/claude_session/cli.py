@@ -156,10 +156,12 @@ def cmd_hook(args) -> int:
     Packet rr5a, review 1's F1: the records resolver asked inside the hook ends its child by the
     hook's own deadline less its margin, and a cut kills any child still alive."""
     if getattr(args, "host", None) == "codex":
-        from . import codex_hooks
-        if args.event == "PreToolUse" and not guardproc.held():
-            return pretool.run(lambda: codex_hooks.dispatch(args.event), harness.take_t0(os.environ),
+        if args.event in harness.PRE_TOOL:
+            if guardproc.held():
+                return _codex_guard()
+            return pretool.run(_codex_guard, harness.take_t0(os.environ),
                                harness.deadline(args.event), args.event)
+        from . import codex_hooks
         return codex_hooks.dispatch(args.event)
     if args.event == "capture":     # hw4 P6: a verb, not an event: no hook row
         return cmd_capture(args)
@@ -189,6 +191,14 @@ def cmd_hook(args) -> int:
         records.within(None)
         harness.record_hook(t0, args.event, code, os.environ)
         _disarm_cut(armed)
+
+
+def _codex_guard() -> int:
+    try:
+        from .codex_hooks import dispatch
+    except Exception:
+        return pretool.unavailable()
+    return dispatch("PreToolUse")
 
 
 def _guard(event) -> int:
