@@ -122,6 +122,19 @@ It verifies the frozen owner checks, the installed policy and repository roots.
 The workspace cannot enclose another checked-out worktree. Detached and ancestor
 worktrees are excluded from additional writable roots.
 
+Read the diagnostic messages in `errors`. If the current `hooks.json` or
+`rules/agentik.rules` cannot be verified, preview the sync above and check the
+installation. For `config.toml`, check read permissions, UTF-8 and TOML syntax,
+and whether `features.hooks` is disabled. For complex TOML, a launcher on
+Python 3.9 or 3.10 also needs Python 3.11 or newer with `tomllib` on PATH
+as `python3`, `python3.11` or `python3.12`. For nested worktrees, launch
+from a separate branch checkout with no worktrees inside it.
+
+A successful preflight (`prelaunch`) does not prove a hook ran. In a Codex
+thread, `ok` also requires an observed guard. If hooks are unobserved,
+review their trust in `/hooks` and check again after a tool call. Neither
+diagnostic grants trust or edits configuration.
+
 An unattended launch requires those checks before each start. It sets workspace-write
 and approval policy never, with no additional host overrides. The first prompt only
 requests the status command. The tool guard supplies the work instructions once the
