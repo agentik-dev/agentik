@@ -616,6 +616,76 @@ class PairTest(Base):
                 self.assertEqual(self.git(bare, "rev-parse", "--git-dir", env=env), ".")
 
 
+class PlantedTest(Base):
+    """A6: a folder below a checkout's tree in a bare repository's shape, whose config names
+    programs. No call of `checkout` or `land` run in it or below it starts one. `core.fsmonitor`
+    is off in every call; a hook that the config names is off by no setting (settle's
+    `programs_off`), so it is what shows that the folder's config was read."""
+
+    def setUp(self):
+        super().setUp()
+        self.planted = os.path.join(self.repo, "part", "store")
+        self.below = os.path.join(self.planted, "deep", "er")
+        self.marker = os.path.join(self.tmp, "marker")
+        self.git(self.tmp, "clone", "-q", "--bare", self.repo, self.planted)
+        text(os.path.join(self.below, "f"), "")
+        text(os.path.join(self.planted, "Makefile"), "A ?= b\n")
+        said = "#!/bin/sh\necho %s >> '" + self.marker + "'\n"
+        for name in "fsmonitor", "hook":
+            os.chmod(text(os.path.join(self.tmp, name), said % name), 0o755)
+        for key, value in (("core.fsmonitor", os.path.join(self.tmp, "fsmonitor")),
+                           ("core.bare", "false"), ("core.worktree", self.planted),
+                           ("safe.bareRepository", "all"),
+                           ("hook.x.command", os.path.join(self.tmp, "hook"))):
+            self.git(self.tmp, "--git-dir", self.planted, "config", key, value)
+        for event in "reference-transaction", "post-index-change":
+            self.git(self.tmp, "--git-dir", self.planted, "config", "--add", "hook.x.event", event)
+
+    def calls(self):
+        """Each way the two modules start git in a folder that is given: (its name, the call)."""
+        return (
+            ("make", lambda at: checkout.make(at, self.sha, self.main, self.state, GID,
+                                              note=self.lines.append)),
+            ("digests", lambda at: checkout.digests(at, [".venv"])),
+            ("makefile_names", checkout.makefile_names),
+            ("environment_now", lambda at: checkout.environment_now(at, self.env, None)),
+            ("land.read", lambda at: land.read(at, "status")),
+            ("land.read_z", lambda at: land.read_z(at, *land.STATUS)),
+            ("land.git_bytes", lambda at: land.git_bytes(at, *land.STATUS)),
+            ("land.run", lambda at: land.run(at, "git", "add", ":/Makefile")),
+            ("land.intent_to_add", land.intent_to_add),
+            ("land.staged", land.staged),
+            ("land.worktrees", land.worktrees))
+
+    def ran(self, git=None):
+        """{(the call, where): the programs that it started}."""
+        out = {}
+        for name, call in self.calls():
+            for where in self.planted, self.below:
+                os.utime(self.below + "/f")
+                with contextlib.suppress(checkout.CheckoutError, land.Red):
+                    call(where)
+                if os.path.exists(self.marker):
+                    out[name, os.path.relpath(where, self.repo)] = \
+                        sorted(set(data(self.marker).decode().split()))
+                    os.unlink(self.marker)
+        return out
+
+    def test_no_call_in_or_below_a_planted_folder_starts_its_programs(self):
+        self.assertEqual(self.ran(), {})
+
+    def test_the_planted_programs_run_where_git_may_find_the_folder(self):
+        """The control: with the pair's value as git's default, the same calls start them."""
+        def by_folder(module):
+            return mock.patch.object(module, "GIT_SAFE", tuple(
+                "safe.bareRepository=all" if a == EXPLICIT[1] else a for a in module.GIT_SAFE))
+
+        with by_folder(checkout), by_folder(land):
+            ran = self.ran()
+        for call in ("make", "part/store"), ("land.staged", "part/store/deep/er"):
+            self.assertEqual(ran.get(call), ["hook"], ran)
+
+
 class NamedSha256Test(NamedTest):
     object_format = "sha256"
 
