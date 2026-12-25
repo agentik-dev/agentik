@@ -10,7 +10,7 @@
 
 ## Done-ness
 - [x] Identify existing launch paths and record acceptance.
-- [ ] Ship two defaults and support optional confirmed focus.
+- [x] Ship two defaults and support optional confirmed focus.
 - [ ] Exercise launch and rotation with host doubles.
 - [ ] Verify the combined change and derived files.
 
@@ -24,4 +24,4 @@ The packet is in design/packets/s2-session-styles.md.
 - none
 
 ## Next act
-Build the style resolver and host integrations in the shared worktree.
+Test both host integrations against the resolver, then verify the combined build.
