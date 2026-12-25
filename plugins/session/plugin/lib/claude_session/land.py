@@ -342,7 +342,13 @@ def run_check(tree, root=None, gid=None, log=None):
                "main": _rev(tree, MAIN + "^{commit}"), "worktree": os.path.realpath(tree),
                "links": links_of(tree, names), "exit": None, "cut": None, "clean": None,
                "uid": os.getuid(), "tools": tools_of(env), "env": env_digest(env)}
-    chosen = Selection(tree, _rev(tree, "HEAD^{commit}"), _rev(tree, MAIN + "^{commit}"))
+    # A Makefile below the root cannot select or prove the repository's components.
+    # A failed prefix lookup must not grant a whole-tree proof either.
+    local = read(tree, "rev-parse", "--show-prefix", env=bare_env()) != (0, "")
+    if local and rec is not None:
+        rec["subdirectory"] = True
+    chosen = Selection(tree, None if local else _rev(tree, "HEAD^{commit}"),
+                       _rev(tree, MAIN + "^{commit}"))
     return _recorded(tree, env, path, rec, _dirt, root, gid, log, chosen)
 
 
@@ -1164,8 +1170,11 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
             return None, "%s's virtualenvs differ now" % gid
     elif rec.get("links") != links_of(tree, names):
         return None, "%s's links differ now" % gid
+    local = rec.get("subdirectory")
+    if local and (main or read(tree, "rev-parse", "--show-prefix", env=bare_env()) == (0, "")):
+        return None, "%s checked only a subdirectory" % gid
     since, _, own = over(tree, head, ours if main else _rev(tree, MAIN + "^{commit}"))
-    if own or main and coverage(rec) != {}:
+    if not local and (own or main and coverage(rec) != {}):
         why = uncovered(tree, head, rec, since)
         if why:
             return None, "%s: %s" % (gid, why)

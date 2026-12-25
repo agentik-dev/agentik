@@ -53,7 +53,8 @@ def components(pub, key):
     for name, prefix in zip(ALL, ("one", "two", "three")):
         (pub.tree / prefix).mkdir()
         (pub.tree / prefix / "Makefile").write_text(
-            "check:\n\t@echo %s >> %s/ran\n\t@test ! -e broken\n" % (name, pub.out))
+            "check:\n\t@echo %s >> %s/ran\n\t@pwd >> %s/cwd\n\t@test ! -e broken\n"
+            % (name, pub.out, pub.out))
     text = (pub.tree / "Makefile").read_text()
     (pub.tree / "Makefile").write_text(text.replace(
         "\nhygiene:\n", "\n\t@/usr/bin/python3 scripts/check-affected --run\nhygiene:\n", 1))
@@ -119,6 +120,42 @@ def land_(pub, rel):
     rc, out, err = pub.land()
     assert rc == 0, out + err
     return err.split()[1]
+
+
+@pytest.mark.parametrize("branch", [False, True])
+def test_component_directory_checks_are_local(pub, branch):
+    components(pub, None)
+    if branch:
+        pub.sha = pub.commit("three/new", "x")
+    root = pub.tree if branch else pub.path
+    part = root / "two"
+    gid = pub.check(part)
+    assert pub.result(gid)["exit"] == 0, pub.log(gid)
+    assert pub.said("cwd") == [str(part.resolve())]
+    assert ran(pub) == ["runner"]
+    assert fields(pub.record(gid)) == {}
+    assert land.kept_for_run(pub.root, str(part)) == (gid, "")
+    assert land.kept_for_run(pub.root, str(root))[0] is None
+    assert pub.kept()[0] is None
+    if branch:
+        forward(pub)
+    assert proved(pub) is None
+    whole = pub.check(pub.path)
+    assert pub.result(whole)["exit"] == 0, pub.log(whole)
+    assert ran(pub) == (["relay"] if branch else ALL)
+    assert proved(pub)
+
+
+def test_component_directory_failure_and_commit_mode(pub):
+    components(pub, None)
+    change(pub, "two/broken")
+    part = pub.path / "two"
+    gid = pub.check(part)
+    assert pub.result(gid)["exit"] == pub.record(gid)["exit"] == 2
+    assert pub.said("cwd") == [str(part.resolve())]
+    pub.key(ON)
+    rc, _, err = run("gate", "run", str(part), "--check")
+    assert rc == 2 and "name the top" in err
 
 
 # ---- G1: every component changed since the remote's main -----------------------------------------
