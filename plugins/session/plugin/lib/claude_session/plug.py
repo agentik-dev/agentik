@@ -35,7 +35,7 @@ LAYERS = ("default", "user-defaults", "profile", "user", "repo", "local", "launc
 NOT_SETTINGS = ("description", "subagents", "ceilings_1m", "tiers",
                 "allowed_tools", "disallowed_tools")   # rs2 R1: a profile's lists
 MAPPINGS = ("admission", "reconcile")      # a row a leaf a layer sets, none when unset
-GATE_KEYS = ("ntfy_url", "ntfy_topic", "wall", "load_ceiling", "max_running",
+GATE_KEYS = ("ntfy_url", "ntfy_topic", "wall", "load_ceiling", "load_hold_max", "max_running",
              "check_drop", "check_links", "check_age",      # nw5 R9: the kept check's three
              "reclaim_unattended")                          # hw8 C3
 SECRETS = ("gate.ntfy_topic",)
@@ -46,6 +46,7 @@ TYPES = {"checkpoint_at": "number", "tools": "list", "plugins": "list", "verify"
          "helpers.model": "string",
          "charter.dir": "path", "gate.ntfy_url": "string", "gate.ntfy_topic": "secret",
          "gate.wall": "integer", "gate.load_ceiling": "number", "gate.max_running": "integer",
+         "gate.load_hold_max": "integer",
          "ceilings.context": "integer", "ceilings.turns": "integer",
          "launch.back": "number", "launch.narrow.points": "number",
          "launch.narrow.alone": "number", "helpers.heavy": "list",
@@ -84,7 +85,8 @@ SUMMARIES = {
                                  "0 prints one at every prompt.",
     "gate.wall": "The seconds a gate job may run before it is cut.",
     "gate.max_running": "How many gate jobs may run at once on this machine.",
-    "gate.load_ceiling": "The load average above which a queued gate job waits.",
+    "gate.load_ceiling": "A job waits at or above this adjusted one-minute load (default 75% of cores).",
+    "gate.load_hold_max": "Maximum seconds from queueing that load can delay a job (default 1200).",
     "gate.ntfy_topic": "The topic a gate job's result is sent to as a notice.",
     # written for this row from the code that reads each key
     "tools": "The tools `start` lets the session use; null leaves Claude Code's own set.",
