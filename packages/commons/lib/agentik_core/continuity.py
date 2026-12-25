@@ -24,67 +24,63 @@ _EVIDENCE = "cannot verify prior charter. Check repository history and predecess
 def _items(text, hidden=None):
     """Mark the same task blocks for accounting and exclusion from action text."""
     section = fence = None
-    item = None
-    indents = []
-    separated = False
-    lines = text.splitlines()
-    for number, original in enumerate(lines + [""], 1):
+    # A list frame holds the content column and the task that owns its
+    # paragraphs. Keep tasks in source order while their children are parsed.
+    stack, tasks = [], []
+    separated = after_fence = False
+    for number, original in enumerate(text.splitlines(), 1):
         line = original.expandtabs(4)
         if fence:
             if re.fullmatch(r" *" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
                 fence = None
+                after_fence = True
             if hidden is not None:
                 hidden.add(number)
+            continue
+        if not line.strip():
+            separated = True
             continue
         marker = re.match(r"^ *(`{3,}|~{3,})", line)
         heading = _HEADING.match(line)
         # A RESPAWN marker can share a line with a checklist.
         bullet = _LIST.match(re.sub(r"^RESPAWN\b[:.]?\s*", "", line))
-        if item:
-            if number <= len(lines) and not line.strip():
-                separated = True
-                continue
-            indented = line.startswith(" " * item[3])
-            detail = bullet and indented and not _BOX.match(bullet[2])
-            if (line.strip() and not (marker or heading) and (not bullet or detail)
-                    and (not separated or indented)):
-                item[2].append(line)
-                separated = False
-                if hidden is not None:
-                    hidden.add(number)
-                continue
-            n, closed, parts, _ = item
-            separated = False
-            body = " ".join(" ".join(parts).split())
-            yield n, closed, _DISPOSITION.sub("", body) if closed else body
-            item = None
+        indent = len(bullet[1]) if bullet else len(line) - len(line.lstrip(" "))
+        # Lazy continuation lines can be unindented within a paragraph.
+        # A new block instead returns to its enclosing list item.
+        if separated or after_fence or marker or bullet or (stack and indent >= stack[0][0]):
+            while stack and stack[-1][0] > indent:
+                stack.pop()
+        code = after_fence and separated and indent >= 4
+        separated = after_fence = False
+        owner = stack[-1][1] if stack else None
         if marker:
             fence = marker[1]
-            if hidden is not None:
-                hidden.add(number)
         elif heading:
             if heading[1] == "##":
                 section = line[heading.end():].strip()
-            indents.clear()
+            stack.clear()
+            continue
         elif bullet:
-            indent = len(bullet[1])
-            while indents and indents[-1] > indent:
-                indents.pop()
-            # Four spaces at top level are code. Inside a list a child
-            # marker can be indented relative to its parent's content.
-            nested = indent <= (indents[-1] + 3 if indents else 3)
-            if nested:
-                indents.append(bullet.start(2))
+            # Four spaces at top level, or a separate indented example
+            # following a fence, are code rather than another list item.
+            nested = not code and indent <= (stack[-1][0] + 3 if stack else 3)
             box = _BOX.match(bullet[2])
-            if box and hidden is not None:
-                hidden.add(number)
-            if (nested and section in _SECTIONS) or hidden is not None:
-                if box:
-                    item = [number, box[1] != " ", [box[2]], bullet.start(2)]
-                elif section in ("While waiting", "Waits on the owner") and _WAIT.match(bullet[2]):
-                    item = [number, False, [bullet[2]], bullet.start(2)]
-        else:
-            indents.clear()
+            wait = section in ("While waiting", "Waits on the owner") and _WAIT.match(bullet[2])
+            if (box or wait) and ((nested and section in _SECTIONS) or hidden is not None):
+                owner = [box[2] if box else bullet[2]]
+                tasks.append((number, bool(box and box[1] != " "), owner))
+            elif owner and not box and not code:
+                owner.append(line)
+            if nested or (hidden is not None and box):
+                stack.append((bullet.start(2), owner))
+        elif owner:
+            owner.append(line)
+        if hidden is not None and (marker or owner is not None):
+            hidden.add(number)
+
+    for n, closed, parts in tasks:
+        body = " ".join(" ".join(parts).split())
+        yield n, closed, _DISPOSITION.sub("", body) if closed else body
 
 
 def prose(text):
@@ -100,21 +96,31 @@ def open_lines(text):
     return [n for n, closed, _ in _items(text) if not closed]
 
 
-def check(versions, *, history=""):
-    """Fold committed versions in order, retaining losses until explicitly reconciled.
+def _counts(text):
+    current, done = Counter(), Counter()
+    for _, complete, body in _items(text):
+        (done if complete else current)[body] += 1
+    return current, done
 
-    Only a *new* checked occurrence can settle a pending copy of the same item.
-    A checked item removed after completion need not appear in any later version.
-    """
-    pending, closed, current = Counter(), Counter(), Counter()
+
+def _pending(versions):
+    """Only a new checked occurrence can settle a pending copy on this path."""
+    pending, closed = Counter(), Counter()
     for text in versions:
-        current, done = Counter(), Counter()
-        for _, complete, body in _items(text):
-            (done if complete else current)[body] += 1
+        current, done = _counts(text)
         pending -= done - closed
         pending |= current
         closed = done
-    missing = pending - current
+    return pending, closed
+
+
+def check(versions, *, history="", destination=()):
+    """Reconcile independent histories only at the proposed handoff."""
+    *prior, draft = versions
+    pending, closed = _pending(prior)
+    other, already = _pending(destination)
+    current, done = _counts(draft)
+    missing = pending + other - (done - (closed + already)) - current
     if missing:
         raise ValueError(f"open work omitted ({sum(missing.values())} items). {history}"
                          "Restore each full item, check it off, "
@@ -246,6 +252,11 @@ def verify(path, raw, *, base=None, unborn=False, predecessor=None, require_chan
         previous = source[0] if source else name
 
     versions = [source[2]] if source else []
+    # A pinned handoff can overwrite a different charter. Its prior work
+    # belongs to this comparison, but an unselected sibling never does.
+    independent = predecessor is not None and previous != name
+    destination = _snapshot(folder, base, name) if independent else None
+    other = [destination[2]] if destination else []
     where = f"from {base[:12]}" if base else "from the root commit"
     history = f"Inspect the charter changes {where} through HEAD, including intermediate commits. "
     if base != rev:
@@ -262,7 +273,7 @@ def verify(path, raw, *, base=None, unborn=False, predecessor=None, require_chan
             raise ValueError("more than 64 charter changes. " + history +
                              "Preserve the predecessor, jobs and reconciled items in a committed "
                              "charter, then start a fresh launch from that commit")
-        seen = {path: _snapshot(folder, base, path) for path in paths} if source else {}
+        seen = {name: destination, previous: source}
         for commit in reversed(changes):
             if not source:
                 snapshot = _snapshot(folder, commit.decode(), name, fallback=True)
@@ -272,9 +283,11 @@ def verify(path, raw, *, base=None, unborn=False, predecessor=None, require_chan
             for target in paths:
                 snapshot = _snapshot(folder, commit.decode(), target)
                 if snapshot and snapshot != seen[target]:
-                    versions.append(snapshot[2])
+                    stream = other if independent and target == name else versions
+                    stream.append(snapshot[2])
                 seen[target] = snapshot
-    check((v.decode("utf-8") for v in [*versions, raw]), history=history)
+    check((v.decode("utf-8") for v in [*versions, raw]), history=history,
+          destination=(v.decode("utf-8") for v in other))
 
 
 def _read(path):

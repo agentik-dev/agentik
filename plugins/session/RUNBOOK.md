@@ -918,6 +918,9 @@ on its own. Each additional selected charter is checked independently.
 
 Codex follows the verified predecessor through file and suffix changes. Once
 the source is known, only it and the destination belong to this handoff.
+If the destination already exists, reconcile both files' outstanding work,
+including changes since launch. An older checked copy in either file cannot
+settle a matching open item. Keep a separate copy for each occurrence.
 Inspect intermediate revisions from the reported commit through HEAD. When
 more than 64 changes prevent comparison, keep the predecessor handoff,
 review that entire range, commit a reconciled charter with every outstanding
@@ -929,7 +932,8 @@ committed baseline.
 Put an authorized Next act in its own paragraph. Checklist items, their
 continuations and fenced examples are excluded from action text. Indented
 child checkboxes under an item count independently. Keep ticket references
-and wrapped clauses with their original item.
+and wrapped clauses with their original item. A paragraph indented to the
+parent item after a child or fenced example still belongs to that parent.
 
 ### Priority and pacing
 

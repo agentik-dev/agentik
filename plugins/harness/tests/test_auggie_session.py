@@ -565,3 +565,15 @@ class ChecklistPromptTest(HarnessBase):
         note.write_text("## Next act\n- [ ] private task\n")
         with self.assertRaisesRegex(ValueError, "Next act"):
             AuggieAdapter([]).seed(note)
+
+    def test_parent_paragraph_stays_out_of_both_actions(self):
+        from agentik_harness.conversations_client import _next_act
+        note = Path(self.repo) / "note.md"
+        for parent in (" ", "x"):
+            for between in ("", "    - [ ] child\n", "    - [x] child\n", "  ~~~\n  example\n  ~~~\n"):
+                with self.subTest(parent=parent, between=between):
+                    note.write_text(f"## Next act\n- [{parent}] parent\n" + between
+                                    + "\n  #42 private parent detail\n\nCheck status.\n")
+                    prompt = AuggieAdapter([]).seed(note)[-1]
+                    self.assertEqual(prompt.split("Next act (execute once):")[-1].strip(), "Check status.")
+                    self.assertEqual(_next_act(note), "check status.")
