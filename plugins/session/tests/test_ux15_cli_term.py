@@ -136,7 +136,7 @@ def test_all_help_surfaces_clean():
     import re
     p = cli.build_parser()
     banned = re.compile(r"\b(sittings?|floor|doors?|lanes?|seats?|words?|kits?|pins?)\b", re.I)
-    shout = re.compile(r"\b(NOT|NEVER|MUST|ALWAYS|WARNING|ERROR|FAILED|BROKEN|UNKNOWN|REFUSED|BLOCKED|RESPAWN|CHECKPOINT|WAITING)\b")
+    shout = re.compile(r"\b(NOT|NEVER|MUST|ALWAYS|WARNING|ERROR|FAILED|BROKEN|UNKNOWN|REFUSED|BLOCKED|CHECKPOINT|WAITING)\b")
     emoji = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
     for name, txt in [("TOP", p.format_help())] + [(k, sp.format_help()) for k, sp in sorted(cli._verbs(p).items())]:
         assert "\u2014" not in txt, f"em-dash in {name} --help"

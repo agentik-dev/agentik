@@ -3936,7 +3936,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "records folder's own repository")
     cp.add_argument("--respawn", action="store_true",
                     help="mark a respawn close, the session's last act: the charter's "
-                         "Next act must open on respawn (needs --charter)")
+                         "Next act must open on RESPAWN (needs --charter)")
     one = cp.add_mutually_exclusive_group()     # mh1c R3 (design/48 1.1): --handoff is --charter
     one.add_argument("--charter", dest="charter", metavar="FILE",
                      help="the session's charter, read for --respawn")

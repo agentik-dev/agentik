@@ -209,6 +209,18 @@ def _counter():
     return sessionconfig.load_overlay().get("_prompts_since_checkpoint")
 
 
+def test_checkpoint_help_names_the_respawn_token(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rc, out, err = run("checkpoint", "--help")
+    assert rc == 0 and err == ""
+    token = " ".join(out.split()).split("Next act must open on ")[1].split()[0]
+    assert token == "RESPAWN"
+    for first, expected in ((token.lower(), 2), (token, 0)):
+        f = _charter_file(tmp_path / "c.md", f"## Next act\n{first}: the next act\n")
+        rc, _, err = run("checkpoint", "--respawn", "--charter", str(f))
+        assert rc == expected and _marker().exists() == (expected == 0), err
+
+
 def test_s19_respawn_needs_its_charter(tmp_path, monkeypatch):
     f = _charter_file(tmp_path / "c.md")
     monkeypatch.chdir(tmp_path)        # rs1 R3: no records state of the clone, as its siblings
