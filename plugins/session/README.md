@@ -114,7 +114,8 @@ House rules: by default, the plugin denies `Workflow` and denies a helper that r
 - `EXIT: ...` fires at 100%: land the act in flight, then exit.
 - A RESPAWN close is the sitting's last act, run by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act` section, which must open on `RESPAWN` (otherwise it exits 2 and writes nothing). It checkpoints, writes `sessions/<session_id>/respawn.json`, then ends the turn. `--state <s>` hands the successor a checked state file. PostToolUse confirms the mark only for the main thread's own Bash.
 - `respawn` (`cap: 40`, `floor: 600`, `settle: 60`) holds a chain's guards and layers, like any other session key.
-- `agentik session run` is the respawn chain: each start uses the same `claude` arguments but a new `--session-id`. After a confirmed RESPAWN, with `settle` idle seconds and no helper, it ends the sitting, waits 10 s, and starts the next. It never compacts, resumes or crash-restarts. A restart is held by the cap (restarts per 24 h), the floor (a sitting's least age, waited out), or a STOP file (`respawn/[<chain>/]STOP`); `status` names which one. Stops print a restart line, but a hangup does not. With no prompt or `--model` given, it adds `run.prompt` (none without an agentik setup: `history/sittings/` in a git repo, or records; each restart looks for it) or `run.model` (`null`: the profile's own model). `--profile NAME` names its profile. Under `starter`, a bare `run` names `agentik session setup` and exits 2. An unsent prompt (`draft.json`) holds the end; a successor restores it.
+- `agentik session run` defaults to Claude. Each confirmed RESPAWN starts a new `--session-id` after idle `settle` and a 10 s delay. The cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` selects `run.model` and `run.prompt` defaults. A pending `draft.json` holds the end for recovery.
+- `agentik session run --host agy` and `agentik session run --host auggie` use the installed harness and host hooks to switch on idle handoff. Pass host arguments after `--`. Use `--cap` for switches per day and `--settle` for quiet seconds.
 - The spawn gate (a PreToolUse hook) acts by posture: `off` stays silent; `signal` (the default) speaks but never blocks; `ask` asks first from wind-down onward; `deny` also refuses a spawn in the reserve zone.
 - `agentik session status` prints the one-line meter. `report` reads the SessionEnd ledger, `<state>/ledger.jsonl`, with a row per ended session (if resumed, its last row). `--chains` prints a chain's restart and stop lines. `report --hooks` prints only this plugin's hooks, per event: count, p50, p95, and nonzero exits (`hooks.jsonl`), then `claude_md_bytes`.
 
@@ -195,7 +196,7 @@ A Codex chain uses `run --host codex`; its meter is documented in `CODEX.md`.
 
 ## Status
 
-Status: version `v2.0.0-alpha.400`, rendered `2026-12-23`, `13188` tests in the suite.
+Status: version `v2.0.0-alpha.401`, rendered `2026-12-23`, `13197` tests in the suite.
 
 ## Credit
 

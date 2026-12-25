@@ -166,6 +166,24 @@ class AuggieSessionTest(HarnessBase):
         sup.terminate_child.assert_called_once_with()
         self.assertEqual(list(events), [])
 
+    def test_interactive_opt_out_keeps_auggie_stop_manual(self):
+        self.bound()
+        payload = dict(session_id="parent", cwd=self.repo, usage=dict(total_tokens=139999))
+        for setting in ("off", "on"):
+            self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
+                       "context:\n  auto_handover_interactive: %s\n" % setting)
+            reply = handle_auggie_hook_event("UserPromptSubmit", payload)
+            notice = reply["hookSpecificOutput"]["additionalContext"]
+            stop = handle_auggie_hook_event("Stop", payload)
+            if setting == "off":
+                self.assertIn("automatic handover is off", notice)
+                self.assertIn("manually", notice)
+                self.assertNotIn("run agentik harness respawn", notice)
+                self.assertNotIn("hookSpecificOutput", stop)
+            else:
+                self.assertIn("run agentik harness respawn --handover FILE", notice)
+                self.assertEqual(stop["hookSpecificOutput"]["decision"], "block")
+
     def test_stop_latch_and_no_supervisor(self):
         adapter = AuggieAdapter([])
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
@@ -179,6 +197,8 @@ class AuggieSessionTest(HarnessBase):
         block = stop()["hookSpecificOutput"]
         self.assertEqual(block["decision"], "block")
         self.assertIn("respawn --handover", block["reason"])
+        self.assertIn("Wait for the next user request.", block["reason"])
+        self.assertNotIn("--done", block["reason"])
         self.assertEqual(adapter.successor(env)[2]["handover_requested"], 1)
         second = stop()
         self.assertNotIn("hookSpecificOutput", second)
@@ -405,9 +425,34 @@ class AuggieSessionTest(HarnessBase):
         self.assertIn("1 rotations in 24 h", err)
         self.assertEqual(len(self.calls()), 2)
 
-    def test_changed_or_done_handover_and_rotation_cap(self):
+    def test_failed_auggie_launch_preserves_recovery_command(self):
         self.fake(FAKE)
-        for mode in ("changed", "done", "cap"):
+        os.environ["AUGGIE_BIN"] = str(self.host) + ".missing"
+        rc, out, err = self.run_cli("session", "--driver", "auggie", "--handover", "handover.md")
+        self.assertEqual(rc, 127, err)
+        self.assertFalse(self.log.exists())
+        self.assertIn("agentik harness session --host auggie --handover", err)
+        self.assertIn(str(self.handover.resolve()), err)
+
+    def test_interactive_wait_mixed_and_explicit_finish(self):
+        self.fake(FAKE)
+        for mode, count in (("done", 2), ("mixed", 2), ("finish", 1)):
+            with self.subTest(mode=mode):
+                os.environ["TEST_MODE"] = mode
+                rc, out, err = self.run_cli("session", "--driver", "auggie", "--auto-rotate")
+                self.assertEqual(rc, 0, err)
+                calls = self.calls()
+                self.log.unlink()
+                self.assertEqual(len(calls), count)
+                if mode == "done":
+                    self.assertIn("wait for the next user request", calls[1]["args"][-1])
+                    self.assertNotIn("execute once", calls[1]["args"][-1])
+                if mode == "mixed":
+                    self.assertEqual(calls[1]["args"][-1].count("Check tests."), 1)
+
+    def test_changed_handover_and_rotation_cap(self):
+        self.fake(FAKE)
+        for mode in ("changed", "cap"):
             self.handover.write_text("## Next act\nRun the fixture check.\n")
             os.environ["TEST_MODE"] = mode
             rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate",
@@ -441,7 +486,8 @@ path = Path(os.environ["TEST_CALLS"])
 first = not path.exists()
 launch = os.environ.get("AGENTIK_LAUNCH_ID")
 with path.open("a") as f:
-    f.write(json.dumps(dict(launch=launch, args=sys.argv[1:], terminal=os.fstat(0).st_ino)) + "\n")
+    f.write(json.dumps(dict(launch=launch, args=sys.argv[1:], terminal=os.fstat(0).st_ino,
+                            sup=os.environ.get("AGENTIK_SUPERVISOR_PID"))) + "\n")
 mode = os.environ.get("TEST_MODE")
 if not launch or mode == "idle":
     sys.exit(0)
@@ -487,6 +533,10 @@ if generation == 2 and mode in ("turns", "duplicates", "no_turns"):
     Path("second.md").write_text("## Next act\nSecond check.\n")
     sys.exit(main(["respawn", "--handover", "second.md"]))
 if first and mode != "plain":
+    if mode == "finish":
+        sys.exit(main(["respawn", "--done"]))
+    if mode == "mixed":
+        Path("handover.md").write_text("## Next act\nNone. Check tests.\n")
     if mode == "done":
         Path("handover.md").write_text("## Next act\nNone.\n")
     rc = main(["respawn", "--handover", "handover.md"])

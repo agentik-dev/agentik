@@ -10,8 +10,8 @@ import uuid
 
 from . import auggie_meter, drivers
 from .band import modify_meter, patch_meter, read_meter, session_dir, state_dir, valid_conversation_id
-from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt
-from .session_loop import MIN_USER_TURNS
+from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt, waiting_act
+from .session_loop import MIN_USER_TURNS, rotation_arguments
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
 START_TIMEOUT = 30
@@ -21,7 +21,7 @@ def _digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _read(path):
+def _read(path, supervised=False):
     """One bounded, nonempty Next act. Never follow a replacement symlink or wait on a pipe."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as f:
@@ -35,7 +35,7 @@ def _read(path):
     if len(parts) != 2 or "\0" in text:
         raise ValueError("handover needs exactly one Next act heading")
     act = re.split(r"(?m)^#{1,2}\s+", parts[1], maxsplit=1)[0].strip()
-    if not act or re.match(r"(?i)^(none|no pending work|nothing pending)\b", act):
+    if not act or (not supervised and re.match(r"(?i)^(none|no pending work|nothing pending)\b", act)):
         raise ValueError("no pending Next act")
     return _digest(text), act
 
@@ -140,6 +140,7 @@ def observe(event, payload, sid, mark, env, workspace):
                 "error", "running_subagents", "tool_confirmation_pending", "continuationActive",
                 "pending_tool_calls", "running_tools"))
             doc["agent_state"] = "working" if busy else "idle"
+            doc["tool_confirmation_pending"] = bool(payload.get("tool_confirmation_pending"))
             if not busy and mark == "RESPAWN" and not doc.get("handover_state"):
                 if doc.get("handover_requested") or payload.get("stop_hook_active"):
                     reply["systemMessage"] = "Agentik: handover already requested. This Stop passes."
@@ -147,7 +148,8 @@ def observe(event, payload, sid, mark, env, workspace):
                     doc["handover_requested"] = 1
                     reason = ("RESPAWN: write a concise handover with a ## Next act section. "
                               "Run agentik harness respawn --handover FILE with its path, "
-                              "then finish this turn. If no work remains use --done.")
+                              "then finish this turn. If no work remains, write "
+                              "'Wait for the next user request.' under ## Next act.")
                     reply["hookSpecificOutput"] = {
                         "hookEventName": "Stop", "decision": "block", "reason": reason}
         return doc
@@ -223,12 +225,13 @@ def record(args, env, out, err):
             raise ValueError("use --handover FILE or --charter FILE")
         if path:
             path = os.path.abspath(path)
-        digest = None if args.done else _read(path)[0]
         key = _active(env)
+        digest = None if args.done else _read(path, supervised=bool(key))[0]
         current = (read_meter(key, env) or {}) if key else {}
         if not current.get("session_id"):
             if path and not args.done:
-                err.write("No active Auggie supervisor. Start a fresh session with:\n"
+                err.write("No active Auggie supervisor. Next time start with agentik session run --host auggie. "
+                          "Recover this handover with:\n"
                           "agentik harness session --host auggie --handover %s\n" % shlex.quote(path))
                 return 2
             raise ValueError("no active Auggie supervisor")
@@ -270,20 +273,8 @@ def record(args, env, out, err):
 class AuggieAdapter:
     """Use a positional initial instruction, never a resume or continuation token."""
 
-    def __init__(self, flags, source=None):
-        self.flags = []
-        remaining = iter(flags)
-        for token in remaining:
-            name = token.split("=", 1)[0]
-            if name in ("--resume", "--continue", "-r", "-c", "--session-id"):
-                if "=" not in token and name not in ("-c", "--continue"):
-                    next(remaining, None)
-                continue
-            if name in ("-p", "--print", "--prompt", "-i") or not token.startswith("-"):
-                raise ValueError("use the session -i option for supervised Auggie prompts")
-            self.flags.append(token)
-            if name in ("--model", "-m", "--workspace-root", "--rules", "--mode") and "=" not in token:
-                self.flags.append(next(remaining, ""))
+    def __init__(self, flags, source=None, allow_prompt=False):
+        self.flags, _ = rotation_arguments(flags, host="auggie", allow_prompt=allow_prompt)
         self.used = set()
         self.previous = None
         self.expected = None
@@ -291,14 +282,16 @@ class AuggieAdapter:
         self.source = source
 
     def seed(self, path, digest=None):
-        got, act = _read(path)
+        got, act = _read(path, supervised=True)
         if digest is not None and got != digest:
             raise ValueError("handover changed after recording")
         if got in self.used:
             raise ValueError("this handover has already been submitted")
         self.used.add(got)
-        prompt = build_handover_prompt("interactive", handover_path=path)
-        prompt += "\nNext act (execute once):\n" + act
+        waiting = waiting_act(act)
+        prompt = build_handover_prompt("interactive", handover_path=path, waiting=waiting)
+        if not waiting:
+            prompt += "\nNext act (execute once):\n" + act
         self.expected = _digest(prompt)
         self.source = path
         return self.flags + [prompt]
@@ -318,7 +311,8 @@ class AuggieAdapter:
 
     def successor(self, env):
         doc = read_meter(self.key, env) or {}
-        path = doc.get("handover_path") if doc.get("handover_state") == "completed" else None
+        ready = doc.get("handover_state") == "completed" and not doc.get("tool_confirmation_pending")
+        path = doc.get("handover_path") if ready else None
         return self.key, path, doc
 
     def unconfirmed(self, doc):
