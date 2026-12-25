@@ -682,7 +682,7 @@ class PlantedTest(Base):
 
         with by_folder(checkout), by_folder(land):
             ran = self.ran()
-        for call in ("make", "part/store"), ("land.staged", "part/store/deep/er"):
+        for call in ("make", "part/store"), ("land.run", "part/store"):
             self.assertEqual(ran.get(call), ["hook"], ran)
 
 
