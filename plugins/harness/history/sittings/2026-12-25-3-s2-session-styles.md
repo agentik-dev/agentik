@@ -13,6 +13,8 @@
 - [x] Ship two defaults and support optional confirmed focus.
 - [x] Exercise launch and rotation with host doubles.
 - [x] Stamp both versions and update the examples and README counts.
+- [x] Reproduce setup in helper and unattended terminals. Restrict both the initial offer and explicit focus approval to fresh interactive drivers.
+- [x] Exercise launch and pinned reads with fake hosts on both interpreters. Session 2.0.0-alpha.407 includes 13,336 collected tests.
 
 ## Handover
 The packet is in design/packets/s2-session-styles.md.
@@ -24,4 +26,4 @@ The packet is in design/packets/s2-session-styles.md.
 - none
 
 ## Next act
-Review the integrated launch and rotation behavior independently, then run the repository check.
+Review the setup eligibility fix independently, then run the repository check.
