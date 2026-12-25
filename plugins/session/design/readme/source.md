@@ -196,7 +196,7 @@ A Codex chain, `run --host codex`, and its meter: `CODEX.md`.
 
 ## Status
 
-Status: version `v2.0.0-alpha.400`, rendered `2026-12-23`, `13207` tests in the suite.
+Status: version `v2.0.0-alpha.401`, rendered `2026-12-23`, `13209` tests in the suite.
 
 ## Credit
 
