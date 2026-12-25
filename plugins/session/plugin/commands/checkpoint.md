@@ -8,7 +8,7 @@ disable-model-invocation: true
 !`agentik-session checkpoint $ARGUMENTS`
 
 Report the result or missing session. Success resets the prompt counter.
-Keep the charter current and work durable. `--commit` requires paths and commits only those.
+Keep the charter (session handoff file) current and work durable. `--commit` requires paths and commits only those.
 This command cannot confirm a RESPAWN close. As the final act run
 `agentik-session checkpoint --respawn --charter <file>` in its own foreground
 Bash call on the main thread, then end the turn. Background closes are refused.
