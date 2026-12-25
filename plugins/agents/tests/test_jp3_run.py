@@ -1277,7 +1277,7 @@ class RecordFailure(Box):
             descriptors.append(fd)
             return fd
 
-        marker = OSError(errno.ENOSPC, "record marker")
+        marker = run.marked(PermissionError(errno.EACCES, "record marker"))
         fanout = mod("fanout")._Run
         unrun = fanout.unrun
 
