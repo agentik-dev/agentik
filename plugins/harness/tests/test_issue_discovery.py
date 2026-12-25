@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from agentik_suite import cli, issues, plan
@@ -14,6 +15,8 @@ class Discovery(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.env = {"HOME": tmp.name, "PATH": "/usr/bin:/bin"}
         self.calls = []
+        public = Path(__file__).resolve().parents[1] / "plugin" / "lib" / "public.json"
+        self.historical = json.loads(public.read_text(encoding="utf-8"))["tools"]["suite"]
 
     def gh(self, argv, env):
         verb, repo = argv[2], argv[argv.index("-R") + 1]
@@ -39,7 +42,8 @@ class Discovery(unittest.TestCase):
         data = self.invoke("--all")
         self.assertEqual(data["schema"], "agentik.issues/1")
         self.assertEqual(self.calls.count(("list", plan.SOURCE)), 1)
-        self.assertIn(("list", "agentik-dev/agentik-commons"), self.calls)
+        self.assertIn(self.historical, plan.FORMER_SOURCES)
+        self.assertIn(("list", self.historical), self.calls)
         row, = data["issues"]
         self.assertEqual((row["repo"], row["title"]), (plan.SOURCE, "one line"))
         shown = self.invoke("show", "%s#%d" % (row["repo"], row["number"]))
@@ -60,9 +64,9 @@ class Discovery(unittest.TestCase):
         with patch.object(issues, "_public", return_value=table):
             self.assertEqual(len(self.invoke()["issues"]), 1)
             self.assertEqual(len(self.calls), 1)
-        for name in ("suite", "agentik-dev/agentik-commons"):
+        for name in ("suite", self.historical):
             self.invoke("show", name + "#1")
-            self.assertEqual(self.calls, [("view", "agentik-dev/agentik-commons")])
+            self.assertEqual(self.calls, [("view", self.historical)])
 
     def test_default_discovery_does_not_expand_write_targets(self):
         self.invoke("label", plan.SOURCE + "#1", "triaged", "--dry-run", expected=2)
