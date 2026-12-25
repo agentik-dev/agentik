@@ -683,4 +683,10 @@ def close(path, exit_text: str, meter: dict | None) -> None:
     if len(out) >= CEILING:
         raise CharterError("charter would be %d bytes, at or over the %d-byte ceiling"
                            % (len(out), CEILING))
+    if RESPAWN.match(next_act_line(raw.decode("utf-8")) or ""):
+        from agentik_core import continuity
+        try:
+            continuity.verify_file(path)
+        except ValueError as exc:
+            raise CharterError(str(exc)) from exc
     path.write_bytes(out)

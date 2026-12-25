@@ -364,7 +364,9 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
     if charter:
         steps.append(
             "Update the sitting charter `%s` (`Done-ness`, `Handover`, `Next act`, under 4,096 B) "
-            "and commit it by explicit path if the repo tracks it." % charter
+            "and commit it by explicit path if the repo tracks it. Compare committed open work, "
+            "waits and retained worktrees first. Preserve each full item or explicitly account "
+            "for its completion, cancellation or transfer." % charter
         )
     else:
         steps.append(

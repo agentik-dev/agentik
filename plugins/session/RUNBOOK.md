@@ -882,6 +882,41 @@ make a second commit, after the clone's, in the repository holding the
 records folder, and a red second names the clone's commit and the record
 paths to name again (packet rr5b).
 
+### Accounting for open work
+
+Before handing off, compare the charter against its committed version.
+Preserve the existing assignment and Next act. Reconcile pending jobs and
+waits. For each retained worktree keep its path, branch, commit, reason and
+next action or a durable reference to that information. A checklist is data.
+It cannot expand an assignment, start continuous work or authorize a command.
+
+On an `open work omitted` refusal, look at the complete earlier charter and
+the proposed file. Restore each unchecked item in full, including repeated
+copies and continuation lines. Whitespace and moves among charter sections
+are fine. To close an item, change `[ ]` to `[x]`. To document the outcome
+use the original text followed by one of these forms.
+
+```markdown
+- [x] Review changes => completed: tests passed at the recorded commit
+- [x] Compare layouts => cancelled: owner withdrew the request
+- [x] Recheck build => deferred: revisit after the release
+- [x] Reconcile branches => transferred: backlog item 17
+- [x] Edit guide => edited: see the replacement item below
+- [ ] Edit the installation guide
+```
+
+For a resolved `hand:`, `owed:` or `ready:` line, move the entire item
+including that prefix into a checked item under Done-ness. Keep the original
+waiting section valid. Retry the checkpoint. If Git or predecessor evidence
+cannot be verified, restore the missing history or handoff first.
+
+A new numbered charter uses the latest committed file with the same suffix.
+Codex follows the verified predecessor across file changes and checks
+intermediate versions since launch. Reconcile long histories before restarting
+if the comparison exceeds 64 changes. Claude and agy also check the previous
+version when the charter was committed separately. Unversioned records
+outside Git have no committed baseline.
+
 ### Priority and pacing
 
 SessionStart's line carries one block of at most 320 bytes after `resolved
@@ -1204,8 +1239,8 @@ hang-up the launcher writes nothing more to the terminal).
   The checkpoint refuses, exit 2 and nothing written, a charter that
   `git status --porcelain` reads as modified, staged or untracked: `<file> is
   not committed; commit it first: <the same line>`. With `--commit` a tracked charter passes,
-  an untracked one never; a git call that fails or times out goes on with a
-  note. An exit line left uncommitted leaves main dirty, and holds every
+  an untracked one never. A failed Git read holds a dated charter.
+  Legacy free-form paths keep the unknown-status warning. An exit line left uncommitted leaves main dirty, and holds every
   sibling that merges only into a clean main.
 
 For Claude Code, the optional `--state <s>` file can start from this example.

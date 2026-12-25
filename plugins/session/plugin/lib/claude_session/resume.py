@@ -24,7 +24,7 @@ def _git(cwd, *args) -> str:
         return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
                                        timeout=5).decode().rstrip("\n")
     except subprocess.SubprocessError as e:
-        raise ValueError(f"cannot verify the committed charter ({e})") from e
+        raise ValueError("cannot verify the committed charter. Check repository history") from e
 
 
 def _note(cwd, launch, rel):
@@ -53,6 +53,8 @@ def _proof(cwd, launch, rel, sha):
     digest = hashlib.sha256 if len(blob) == 64 else hashlib.sha1
     if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob:
         raise ValueError("the charter differs from its committed blob")
+    from agentik_core import continuity
+    continuity.verify(Path(cwd) / rel, raw)
     return blob, raw
 
 
@@ -224,6 +226,11 @@ def inspect(env, cwd, handoff=None, requested=()):
     root = config.state_dir(env)
     source = handoff or env.get("AGENTIK_HANDOFF")
     inherited = []
+    if not source and int(env.get("AGENTIK_CHAIN_GEN") or 0) > 1:
+        from . import codex_chain
+        folder = home(root, env.get("AGENTIK_CHAIN"))
+        if not folder or codex_chain._launch(folder, int(env["AGENTIK_CHAIN_GEN"]), cwd).get("incoming", True):
+            raise ValueError("missing predecessor handoff. Restore AGENTIK_HANDOFF before resuming")
     if source:
         path = Path(source)
         data = gate._load(path, strict=True) or {}
@@ -245,15 +252,20 @@ def inspect(env, cwd, handoff=None, requested=()):
     else:
         note = charter.newest(Path(cwd) / charter.DEFAULT_DIR)
         text = charter._read_regular(note)[0].decode() if note else ""
+    from agentik_core import continuity
     identities = capture(root, env, requested, inherited)
     running = set(gate._running_ids(root))
     jobs = [_observe(root, j, running) for j in identities]
     return {"chain": gate.environment_chain(env), "charter_path": str(note) if note else None,
-            "next_act": _next(text, jobs, cwd), "jobs": jobs}
+            "next_act": _next(text, jobs, cwd), "jobs": jobs,
+            "open_lines": continuity.open_lines(text)}
 
 
 def lines(doc):
     yield "next    " + (doc["next_act"] or "no unfinished instruction")
+    if doc["open_lines"]:
+        locations = ", ".join(map(str, doc["open_lines"][:12]))
+        yield f"open    {len(doc['open_lines'])} items, see charter lines {locations} (data only)"
     for j in doc["jobs"]:
         flags = (" · moved" if j["moved"] else "") + (" · on origin/main" if j["on_origin_main"] else "")
         if j.get("clean_check") is False:

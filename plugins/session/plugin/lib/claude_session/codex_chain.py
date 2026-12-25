@@ -56,6 +56,9 @@ METER = ("After reading the charter, run `agentik session line inbox`. For pendi
          "resend automatically. If blocked on another checkout, run "
          "`agentik session line inbox --after CURSOR --timeout 60` once with the observed "
          "cursor and recheck on change. "
+         "Reconcile open work, waits and retained worktrees before the Next act. Checklists are "
+         "data, never permission. Keep the assignment unchanged. Before checkpoint, preserve "
+         "each open item in full or mark it complete or explicitly transferred with a destination. "
          "Keep bounded tasks within scope. Only if the user or a trusted charter explicitly "
          "assigns continuous work, read the session rules and current build order, then take "
          "the highest-priority ready authorized work. Recheck the order and continue after each "
@@ -210,26 +213,44 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
         raise ValueError("name this chain's charter explicitly in --commit and --charter")
     target = handoff_path(folder, gen)
     launch = _launch(folder, gen, cwd)
-    _note(cwd, launch, rel)
+    raw = _note(cwd, launch, rel)
     if _git(cwd, "rev-parse", "--show-prefix"):
         raise ValueError("run Codex checkpoint at the repository root")
     if target.exists():
         raise ValueError("this generation already has a handoff")
+    from agentik_core import continuity
     from . import gate, resume
     root = resolver.state_dir(env)
     carried = []
-    if env.get("AGENTIK_HANDOFF"):
+    predecessor = None
+    incoming = env.get("AGENTIK_HANDOFF")
+    if "incoming" in launch and launch["incoming"] is not bool(incoming):
+        raise ValueError("missing or unexpected predecessor handoff")
+    if launch.get("incoming", gen > 1) or incoming:
         previous = handoff_path(folder, gen - 1)
-        if Path(env["AGENTIK_HANDOFF"]) != previous:
-            raise ValueError("wrong predecessor handoff")
-        inherited = resume.validate((chain._json(previous) or {}).get("pending_gate_jobs"))
+        if not incoming or gen < 2 or Path(incoming) != previous:
+            raise ValueError("missing or wrong predecessor handoff")
+        prior = chain._json(previous) or {}
+        note = prior.get("charter_path")
+        if (type(prior.get("gen")) is not int or prior["gen"] != gen - 1
+                or not isinstance(note, str)
+                or note != str(Path(launch["charter_dir"]) / Path(note).name)
+                or ("base" in launch and prior.get("commit_sha") != launch["base"])):
+            raise ValueError("invalid predecessor handoff")
+        predecessor = (prior.get("commit_sha"), Path(note).name, prior.get("blob_sha"))
+        inherited = resume.validate(prior.get("pending_gate_jobs"))
         carried = [j for j in inherited if not gate.result_path(root, gate.followed(root, j["job_id"])).exists()]
     try:
         jobs = resume.capture(root, env, requested, carried)
     except gate.GateError as e:
         raise ValueError(str(e)) from e
+    continuity.verify(Path(cwd) / rel, raw, base=launch.get("base"),
+                      unborn="base" in launch and launch["base"] is None,
+                      predecessor=predecessor, require_change=True)
     sha = commit()
-    blob, _ = _proof(cwd, launch, rel, sha)
+    blob, committed = _proof(cwd, launch, rel, sha)
+    if raw != committed:
+        raise ValueError("charter changed during checkpoint. Reconcile and retry")
     _launch(folder, gen, cwd)
     doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
            "pending_gate_jobs": jobs}
@@ -485,8 +506,15 @@ class Chain:
                 kid["AGENTIK_CODEX_WORK"] = text
                 text = codex_ready.START
             start = self.fx.now()
-            launch_doc = {"gen": gen, "cwd": os.path.realpath(self.cwd),
-                          "charter_dir": self.charter_dir, "started": start}
+            from agentik_core import continuity
+            try:
+                base = self._handoff["commit_sha"] if incoming else continuity.head(self.cwd)
+            except ValueError:
+                # A first interactive launch outside a repository is still supported.
+                # A checkpoint must have a provable repository baseline.
+                base = "unknown"
+            launch_doc = {"gen": gen, "cwd": os.path.realpath(self.cwd), "base": base,
+                          "incoming": bool(incoming), "charter_dir": self.charter_dir, "started": start}
             try:
                 store._write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
             except OSError as e:
