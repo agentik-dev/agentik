@@ -113,7 +113,9 @@ agentik harness session --model pro                    # launch configured host 
 Run `agentik session run --host agy` or `agentik session run --host auggie` in a terminal with
 the harness and the host's hooks installed. Each command opts into automatic rotation
 after a completed, idle handoff. The direct `agentik harness session` command retains its
-own defaults. Pass native arguments after `--`.
+own defaults. Pass native arguments after `--`. If an unfamiliar option precedes
+a positional request, use `--option=value` for a value or `--switch -- PROMPT` for a switch
+followed by the initial request.
 
 With pending work, record the next step in `## Next act`. Otherwise write
 `Wait for the next user request.` to keep the terminal ready. Use `agentik harness respawn --done`
@@ -226,7 +228,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.53`, rendered `2026-12-25`, `914` unittest cases.
+Status: version `0.5.54`, rendered `2026-12-25`, `915` unittest cases.
 
 | Surface | State |
 | --- | --- |
