@@ -150,6 +150,9 @@ class ResumeChainTest(Base):
         rec = self.run_json("c1-02")
         rec.update(fanout="c1", pid=4242, pid_started="z", state="running")
         al25.al21b.RUN._write_json(path, rec)
+        # R41: the lane's own record of the turn's process, which a resume reads, never run.json
+        al25.al21b.RUN._write_json(RUNS.turn_at(os.path.dirname(path)),
+                                   {"pid": 4242, "pid_started": "z"})
 
         def alive(pid, at=None):
             return pid == 4242 and at == "z"
