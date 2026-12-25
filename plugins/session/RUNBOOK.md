@@ -1136,6 +1136,7 @@ hang-up the launcher writes nothing more to the terminal).
   an untracked one never; a git call that fails or times out goes on with a
   note. An exit line left uncommitted leaves main dirty, and holds every
   sibling that merges only into a clean main.
+
 For Claude Code, the optional `--state <s>` file can start from this example.
 Replace the ID, date, time, lists and path. Codex checkpoints omit `--state`.
 

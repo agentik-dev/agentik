@@ -13,6 +13,7 @@
 - [x] Include the canonical issue repository and preserve historical targets.
 - [x] Show a valid state file in checkpoint help and recommendations.
 - [x] Document the changes and update both plugin versions.
+- [x] Integrate continuous Codex work and checkpoint job diagnostics in a shared session release.
 
 ## Handover
 The packet is in design/packets/s2-issue-discovery-checkpoint.md.

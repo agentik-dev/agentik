@@ -154,7 +154,7 @@ It has six parts, under 4,096 bytes: a title; a table (goal, budget, pin, window
 
 ## The gate queue
 
-Gates queue one per repo, under a load ceiling (RUNBOOK §5), cut at `gate.wall`.
+Gates queue one per repo. See RUNBOOK §5 for `gate.load_ceiling`, `gate.load_hold_max` and the timeout `gate.wall`.
 
 - `gate run <repo> [--lock PATH]... -- <command>` prints `queued <id>`, then prints `est <m> min` on stderr (the median of the key's last green runs; none under 3). An existing lock path, or a running gate's own lock, holds it back.
 - Wake on a background `gate wait <id>` or on the hook's line; successors re-arm `## Gates`. It exits 0 normally, 2 for no such id, or 1 on timeout. `gate wait <id> --strict` reports the job's own exit: 124 for the wall, 125 for a dead runner, 126 for a lock past it. Results keep `head`.
@@ -170,7 +170,7 @@ Gates queue one per repo, under a load ceiling (RUNBOOK §5), cut at `gate.wall`
 
 ## Codex
 
-A Codex chain uses `run --host codex`; its meter is documented in `CODEX.md`.
+See `CODEX.md` for `run --host codex`, the meter, explicit continuous assignments and readiness diagnostics.
 
 ## Design of record
 
@@ -196,7 +196,7 @@ A Codex chain uses `run --host codex`; its meter is documented in `CODEX.md`.
 
 ## Status
 
-Status: version `v2.0.0-alpha.403`, rendered `2026-12-25`, `13228` tests in the suite.
+Status: version `v2.0.0-alpha.404`, rendered `2026-12-25`, `13243` tests in the suite.
 
 ## Credit
 
