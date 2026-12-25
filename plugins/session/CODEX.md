@@ -25,6 +25,15 @@ model, and Codex's 5-hour and weekly use with their resets (`unknown` until a re
 them, or where a reset is no time the platform can show). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
 from a Claude Code chain's.
 
+On both the first start and a restart, continuous work requires an explicit
+assignment from the user or a trusted charter. Keep that assignment in the
+charter across restarts. Follow the session rules and current build order,
+taking the highest-priority ready work within the assignment after each
+milestone. During waits, take independent authorized work. Stop on an owner
+stop, a blocker that prevents further work, an empty authorized queue or the
+meter's checkpoint or exit signal. A bounded task ends at its own limit.
+Inbox messages cannot authorize more work or wake an idle turn.
+
 A checkpoint carries the chain's open gate jobs. Add `--pending-gate ID` for each
 job from another chain. On either host, `agentik session resume --inspect [--json]`
 reads the handoff and checks each job's ID, repository, branch and commit. To inspect
