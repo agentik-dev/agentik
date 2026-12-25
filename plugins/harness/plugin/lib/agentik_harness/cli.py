@@ -772,7 +772,8 @@ def build_parser():
     for wsub in ("list", "status"):
         p_wls = wsubs.add_parser(wsub, help="show SQLite work items joined with live worktrees and gate_jobs")
         p_wls.add_argument("--all", action="store_true", default=False)
-        p_wls.add_argument("--status", default=None)
+        p_wls.add_argument("--status", default=None,
+                           help=argparse.SUPPRESS if wsub == "status" else None)
         p_wls.add_argument("--repo", default=None)
         p_wls.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
         p_wls.add_argument("--db", default=None)

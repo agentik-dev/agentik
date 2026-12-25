@@ -343,7 +343,7 @@ make check
 `scripts/{hygiene,bounded,agentik}` come from agentik-commons via `scripts/vendored.sha256`; `scripts/doclint` is pinned in the Makefile.
 `scripts/hygiene` keeps generic patterns; private ones live in `$AGENTIK_HYGIENE_PRIVATE` or `~/.config/agentik/hygiene-private.tsv` (`group<TAB>regex`).
 Without it the scan warns once and runs the generic groups; `--require-private` exits 2.
-`scripts/bounded` holds `make check` to one run per tree, a 30 min wall-clock limit, no start above a load of 4 per core.
+`scripts/bounded` holds `make check` to one run per tree, a 3,400 s wall-clock limit, no start above a load of 4 per core.
 Each README is rendered from its source, and the sidecar `design/readme/rendered.sha256` holds the two hashes `make check` reads.
 
 | id | range | role |
