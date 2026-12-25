@@ -257,6 +257,16 @@ class AuggieBandTest(HarnessBase):
                                 self.assertIn("build model `%s`, max workers %d" % want[2:4],
                                               message["systemMessage"])
 
+    def test_session_start_uses_the_same_credit_thresholds(self):
+        self.write(str(self.credit), json.dumps({"used_ratio": 0.7}))
+        self.assertEqual(self.snapshot("--host", "auggie")["band"]["band"], "paced")
+        for credits in ({}, {"used_percentage": 70}, {"used_usd": 140, "monthly_limit_usd": 200}):
+            payload = dict(session_id="parent.1", cwd=self.repo, credits=credits)
+            with self.subTest(credits=credits), mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                rc, _, err = self.run_cli("hook", "--host", "auggie", "SessionStart")
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(json.loads(self.cache.read_text())["band"], "paced")
+
     def test_explicit_agy_hook_with_auggie_default_and_partial_meter(self):
         os.environ.pop("AUGGIE_SESSION_ID")
         self.write(os.path.join(self.repo, ".agentik/config.yaml"), "defaults:\n  host: auggie\n")
