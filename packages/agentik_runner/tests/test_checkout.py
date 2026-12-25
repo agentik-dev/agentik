@@ -516,6 +516,60 @@ class NamedTest(Base):
         self.assertEqual((made.empty_tree, len(want)), (want, len(self.sha)))
 
 
+    # -- A3: a source that is itself a bare repository, whatever its name
+
+    def held_listed_let_go(self, source, common):
+        for n in "a first job", "the next, once the first one's ref is gone":
+            made = self.make(source=source)
+            self.assertEqual((made.common, data(os.path.join(made.tree, "b.txt"))),
+                             (common, b"two\n"), n)
+            self.assertEqual(self.refs(common), "%s commit\trefs/agentik/gate/%s/%s"
+                             % (self.sha, GID, os.path.basename(self.root)))
+            self.assertTrue(made.remove())
+            self.assertEqual((self.refs(common), self.lines), ("", []))
+        return made
+
+    def test_a_bare_source_of_any_name_is_held_listed_and_let_go(self):
+        for name in "src.git", "store":
+            with self.subTest(name):
+                bare = self.bare(name)
+                self.assertEqual(self.held_listed_let_go(bare, bare).checkouts, [])
+
+    def test_a_bare_sources_ref_of_another_job_is_seen(self):
+        bare = self.bare("store")
+        self.git(self.tmp, "--git-dir", bare, "update-ref", "refs/agentik/gate/%s/x" % GID,
+                 self.sha)
+        self.refused(1, "another job's", source=bare)
+
+    def test_a_worktree_of_a_bare_repository_is_a_source(self):
+        bare, linked = self.bare("store"), os.path.join(self.tmp, "linked")
+        self.git(self.tmp, "--git-dir", bare, "worktree", "add", "-q", linked, "work")
+        for source in linked, bare:
+            self.assertEqual(self.held_listed_let_go(source, bare).checkouts, [linked])
+
+    def test_a_git_folder_apart_from_its_checkout_is_a_source(self):
+        apart, folder = os.path.join(self.tmp, "apart"), os.path.join(self.tmp, "folder")
+        self.git(self.tmp, "clone", "-q", "--separate-git-dir", folder, "-b", "work", self.repo,
+                 apart)
+        self.git(apart, "branch", "-q", "main", self.main)
+        for source in apart, folder:
+            self.held_listed_let_go(source, folder)
+
+    def test_a_bare_repository_that_the_git_file_beside_it_names_is_a_source(self):
+        bare = self.bare(os.path.join("project", ".bare"))
+        text(os.path.join(self.tmp, "project", ".git"), "gitdir: ./.bare\n")
+        self.held_listed_let_go(bare, bare)
+
+    def test_a_bare_repository_below_a_checkout_is_no_source(self):
+        """A commit may have brought it there: git refuses it, with nothing made."""
+        beside = self.bare(os.path.join("repo", "part", "store"))
+        self.refused(2, "bare", source=beside)
+        text(os.path.join(self.repo, "part", ".git"), "gitdir: store\n")
+        self.refused(2, "bare", source=beside)
+        os.symlink(self.bare("outside"), os.path.join(self.repo, "link"))
+        self.refused(2, "bare", source=os.path.join(self.repo, "link"))
+
+
 class NamedSha256Test(NamedTest):
     object_format = "sha256"
 
@@ -2242,9 +2296,12 @@ class HeldTest(OutsideBase):
 
     def test_no_git_runs_in_a_folder_above_a_source_that_is_no_repository(self):
         """Note 4 of review 9: git looks for a repository above, and this one has the ref."""
-        inner = os.path.join(self.repo, "inner")
+        above = os.path.join(self.tmp, "above")
+        inner = os.path.join(above, "inner")
         self.git(self.tmp, "clone", "-q", "--bare", self.repo, inner)
-        self.make(source=inner)
+        self.make(source=inner)     # nothing is above it yet: a bare one below another is no source
+        shutil.copytree(self.repo, above, symlinks=True, dirs_exist_ok=True)
+        self.repo = above
         self.git(self.repo, "update-ref", self.REF, self.sha)
         shutil.rmtree(inner)
         os.mkdir(inner)
