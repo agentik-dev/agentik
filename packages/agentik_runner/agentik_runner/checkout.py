@@ -47,7 +47,8 @@ GATE_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[1-9][0-9]{0,11}")     # the gate's own
 PID_NAME = re.compile(r"pid-([1-9][0-9]*)")                     # a run with no gate id
 SHAPE = ("agentik", "gate-checkouts")                           # below the cache folder
 STATE_KEY = re.compile(r"[0-9a-f]{16}")
-GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "-c", "safe.bareRepository=explicit")
 NAMED = "--git-dir="            # git's word that names a repository, not one found by folder
 HELD = "refs/agentik/gate/"     # P4-8: the source's refs that hold a job's sha: `_ref`
 STEPS = ("folder", "repository", "objects", "main", "worktree", "confirmed", "virtualenvs")
@@ -74,6 +75,7 @@ NEVER_A_MAKEFILES = ("PATH", "HOME")    # with no such name nothing runs, `make`
 SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
        "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GOWORK": "off",
        "GOENV": "off"}      # no settings file, the user's own neither: one may hold GOFLAGS
+# `safe.bareRepository` is `GIT_SAFE`'s alone: a check's own git takes what it always took.
 PAIRS = (("core.attributesFile", os.devnull), ("core.excludesFile", os.devnull),
          ("user.useConfigOnly", "true"), ("advice.graftFileDeprecated", "false"))
 _KEY = re.compile(r"GIT_CONFIG_KEY_(0|[1-9][0-9]*)")
@@ -109,7 +111,8 @@ def at(step):
 
 
 def _git(cwd, *args, env=None):
-    """A git call: (exit, stdout, the last line of stderr); no hook and no fsmonitor. Where `args`
+    """A git call: (exit, stdout, the last line of stderr); no hook, no fsmonitor, and no bare
+    repository that git finds by folder. Where `args`
     names no repository and `cwd` is one, a bare source, it is named (`land.own_git_dir`)."""
     named = () if args[0].startswith(NAMED) else land.own_git_dir(cwd)
     p = subprocess.run(("git",) + GIT_SAFE + named + args, cwd=cwd, env=env,

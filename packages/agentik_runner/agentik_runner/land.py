@@ -179,7 +179,10 @@ MAIN_NAME = "main"         # and its short name (F4)
 CUT = 124    # gate.py's code for its wall: SIGTERM to the job's group, SIGKILL at 5 s
 STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 NO_FSMONITOR = ("-c", "core.fsmonitor=false")   # a dirt read trusts no hook (brief 3, R2)
-GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# The last pair: git takes a bare repository only where it is named, so a folder with one's shape
+# that a commit brought is no repository, and its config is not read (`own_git_dir`).
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "-c", "safe.bareRepository=explicit")
 REACHED = "usage"   # the step this run is at, for an error that is no Red
 STANDS = ""         # once main has moved, what any red says beside its line
 LEFT = ""           # what the land line adds when a cut leaves staged paths alone

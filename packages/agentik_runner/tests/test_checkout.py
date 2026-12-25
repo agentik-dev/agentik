@@ -570,6 +570,52 @@ class NamedTest(Base):
         self.refused(2, "bare", source=os.path.join(self.repo, "link"))
 
 
+class PairTest(Base):
+    """A4: the pair is on every git call of the module, and in no environment it gives."""
+
+    def test_each_git_call_of_a_making_a_removal_and_a_sweep_holds_the_pair(self):
+        real, calls = subprocess.run, []
+
+        def run(argv, *args, **kw):
+            if argv[0] == "git":
+                calls.append(tuple(argv))
+            return real(argv, *args, **kw)
+
+        venv = os.path.join(self.repo, ".venv")
+        os.makedirs(venv)
+        text(os.path.join(venv, "pyvenv.cfg"), "home = /usr/bin\n")
+        with mock.patch.object(subprocess, "run", run):
+            made = self.make(links=lambda tree: [".venv"])
+            self.assertEqual(made.changed(), [])
+            checkout.digests(self.repo, [".venv"])
+            checkout.environment_now(self.repo, self.env, None)
+            made.remove()
+            self.make()
+            checkout.sweep(self.root, set, self.lines.append)
+        for verb in ("for-each-ref", "update-ref", "hash-object", "worktree", "ls-files", "init",
+                     "check-ignore", "status", "config"):
+            self.assertTrue([c for c in calls if verb in c], verb)
+        safe = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null") + EXPLICIT
+        for call in calls:
+            self.assertEqual(call[1:7], safe, call)
+        self.assertEqual((checkout.GIT_SAFE, land.GIT_SAFE), (safe, safe))
+
+    def test_the_environment_of_a_check_gains_nothing(self):
+        """The refuter's F1: a check's own git still takes a bare repository it finds."""
+        made, bare = self.make(), os.path.join(self.tmp, "store")
+        self.git(self.tmp, "init", "-q", "--bare", bare)
+        held = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}
+        for barrier, first in ((None, []), (held, [("a.b", "c")])):
+            for scan in False, True:
+                env = made.environment(self.env, barrier, scan=scan)
+                self.assertEqual(pairs(env), first + FOUR)
+                self.assertEqual({k for k in env if not k.startswith("GIT_CONFIG_")} - set(self.env),
+                                 {"GIT_ATTR_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",
+                                  "GOWORK", "GOENV", "PWD"} | ({"GIT_ATTR_SOURCE"} if scan
+                                                               else set()))
+                self.assertEqual(self.git(bare, "rev-parse", "--git-dir", env=env), ".")
+
+
 class NamedSha256Test(NamedTest):
     object_format = "sha256"
 

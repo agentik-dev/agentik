@@ -1,6 +1,6 @@
 """Row ss1-gate-links-reuse-noqueue, R6: every git process started by `agentik_runner.land` and
 `agentik_runner.train` carries `GIT_SAFE = ("-c", "core.fsmonitor=false", "-c",
-"core.hooksPath=/dev/null")` right after `git`, proved against a real repository with all six
+"core.hooksPath=/dev/null", "-c", "safe.bareRepository=explicit")` right after `git`, proved against a real repository with all six
 hooks and an fsmonitor script configured in both `.git/config` and `GIT_CONFIG_COUNT`, and by a
 fake `git` wrapper logging every argv."""
 
@@ -19,6 +19,8 @@ if ROOT not in sys.path:
 from agentik_runner import land  # noqa: E402
 
 REAL_GIT = shutil.which("git")
+SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-c", "safe.bareRepository=explicit")
 HOOK_NAMES = (
     "pre-commit",
     "commit-msg",
@@ -27,6 +29,16 @@ HOOK_NAMES = (
     "post-checkout",
     "reference-transaction",
 )
+# How a call of settle's own goes on after its two settings (`agentik_core.settle.GIT_ARGS`): a
+# landing runs it as a program, and it does not hold the last pair yet.
+SETTLES = ["--no-replace-objects", "--no-optional-locks"]
+
+
+def own(argv):
+    """What the recorded `argv` must start with."""
+    return SAFE[:4] if argv[4:6] == SETTLES else SAFE
+
+
 DRIVE_LAND = (
     "import sys\n"
     "from agentik_runner import land\n"
@@ -85,7 +97,7 @@ class PoisonedRepo:
         _write_exe(
             os.path.join(self.bindir, "git"),
             "#!/bin/sh\n"
-            f'printf "%s\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" "$#" >> "{self.argv_log}"\n'
+            f'printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" "$5" "$6" "$#" >> "{self.argv_log}"\n'
             f'exec "{REAL_GIT}" "$@"\n',
         )
         self.clean_env = {
@@ -197,17 +209,13 @@ class LandGitSafeTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(
             getattr(land, "GIT_SAFE", None),
-            ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"),
+            SAFE,
         )
         self.assertEqual(os.listdir(fx.marks), [])
         argvs = fx.logged_argvs()
         self.assertGreater(len(argvs), 10)
         for argv in argvs:
-            self.assertEqual(
-                tuple(argv[:4]),
-                ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"),
-                argv,
-            )
+            self.assertEqual(tuple(argv[:len(own(argv))]), own(argv), argv)
 
         # Non-git programs passed to land.run are untouched.
         arg_out = os.path.join(fx.top, "non-git.json")
@@ -244,11 +252,7 @@ class LandGitSafeTest(unittest.TestCase):
         self.assertIn("holds other worktrees", p.stdout + p.stderr)
         self.assertIn(inner + ": clean", p.stdout + p.stderr)    # nested's status read ran
         for argv in fx.logged_argvs():
-            self.assertEqual(
-                tuple(argv[:4]),
-                ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"),
-                argv,
-            )
+            self.assertEqual(tuple(argv[:len(own(argv))]), own(argv), argv)
         self.assertEqual(os.listdir(fx.marks), [])
 
     def test_r6_two_car_batch_merge_runs_no_hook_or_fsmonitor_and_logs_git_safe_on_every_argv(self):
@@ -271,11 +275,7 @@ class LandGitSafeTest(unittest.TestCase):
         argvs = fx.logged_argvs()
         self.assertGreater(len(argvs), 20)
         for argv in argvs:
-            self.assertEqual(
-                tuple(argv[:4]),
-                ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"),
-                argv,
-            )
+            self.assertEqual(tuple(argv[:len(own(argv))]), own(argv), argv)
 
 
 class GraftAdviceTest(unittest.TestCase):
