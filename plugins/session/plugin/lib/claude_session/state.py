@@ -31,6 +31,18 @@ RECORD = "state.json"
 NONE = "- none"
 LAST = "- read nothing else before the first act"
 MAX_ACTS = 3
+EXAMPLE = f"""# State for the successor of demo, 2026-01-12 09:30
+## Helpers
+- none
+## Gates
+- none
+## Last acts
+- none
+## Read first
+- README.md lines 1-5
+{LAST}"""
+ADVICE = ("For Claude Code, --state <file> is optional with --respawn.\n"
+          "Adapt the session ID, time, lists and path in this example.\n" + EXAMPLE)
 TITLE = re.compile(r"^# State for the successor of [A-Za-z0-9_-]{1,128}, "
                    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\Z")
 _ACT = re.compile(r"^- [0-9a-f]{7,40}\b\W*\S")

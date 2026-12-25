@@ -123,16 +123,32 @@ Two lines arrive as hook context; act on them, do not argue with them:
   `agentik-session checkpoint`. Tell the owner you are winding down at the meter's
   line, with the percent. The session must be handed off at any moment
   from here. Under a launcher (`agentik session run` or `start`), the session runs
-  `agentik session checkpoint --respawn --charter <file> --state <s>` in a foreground
+  `agentik session checkpoint --respawn --charter <file>` in a foreground
   call of its own and ends the turn, and the launcher restarts it.
+  Claude Code can optionally add `--state <s>` to this command. Codex does
+  not accept this flag. For `<s>`, adapt the ID, date, lists and path below.
+
+```markdown
+# State for the successor of demo, 2026-01-12 09:30
+## Helpers
+- none
+## Gates
+- none
+## Last acts
+- none
+## Read first
+- README.md lines 1-5
+- read nothing else before the first act
+```
+
 - **`EXIT: ...`** at or past 100%: land the act in flight at a checkpoint, then
   exit; respawn, never compact. A RESPAWN close (the charter's Next act opens on
   `RESPAWN`) is marked as the session's last act: once the charter is current and
   committed, the loop is deleted, and every helper and background job has finished,
-  write the state file (a title line, then `## Helpers`, `## Gates`, `## Last acts`
-  and `## Read first`, each bulleted or `- none`, under 8,192 bytes; see RUNBOOK
-  "Restarting a sitting"), run `agentik-session checkpoint --respawn --charter <file>
-  --state <s>` in a foreground Bash call of its own, then end the turn: a background
+  run `agentik-session checkpoint --respawn --charter <file>` with optional
+  `--state <s>` in a foreground Bash call of its own. Keep the state under
+  8,192 bytes and end Read first as shown above. See RUNBOOK "Restarting
+  a sitting". Then end the turn. A background
   call is refused, since no hook can confirm its mark and the launcher would wait on
   it. While a mark stands unconfirmed, each prompt says `RESPAWN unconfirmed:`, as does
   the call that left it (a close inside a script), and the band `respawn unconfirmed`:
@@ -141,8 +157,7 @@ Two lines arrive as hook context; act on them, do not argue with them:
   the first foreground close is refused once with when each started, since the restart
   ends any still running: where each one's notice has already come, run the close again
   now; else wait for its notice, or run the close again and it passes.
-  The successor's SessionStart line
-  names the copy: read it first, then the charter's Next act. Its last line says whether a launcher restarts the session; without one,
+  If the successor's SessionStart line names a state copy, read it before the charter's Next act. Its last line says whether a launcher restarts the session; without one,
   print your start line and stop. When the restart does not come,
   `agentik session status` names the hold, `respawn held: <reason> since <HH:MM>`:
   a `floor` (an exit 0 before it lifts waits for it) or a `cap` lifts with time, a `not-main` (a mark no foreground close

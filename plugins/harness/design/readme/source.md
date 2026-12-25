@@ -61,6 +61,7 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `config [TOOL[.KEY]] [--changed] [--user-files] [--pick] [--json]` | lists, searches, and inspects active configuration settings and layer origins across tools | `suite/` describe cache only |
 | `inbox [REPO...] [N...] \| inbox answer REPO N --pick L\|--say T` | aggregates open owner questions, charter waits, and backlog handoffs across checkouts | delegates `inbox answer` to `reply` |
 | `issue / issues / send / scrub` | drafts, scrubs, inspects, and sends privacy-checked public issue reports from a terminal | `issues/` state folder on draft/send; `scrub` writes nothing |
+| `issues [--all] [--repo OWNER/NAME]` | reads the product and historical repositories once each. Repeat `--repo` to replace the list. Use `issues show agentik-dev/agentik#1` for the product. Tool references keep their historical targets. | nothing |
 | `init --kind hq DIR \| records [DIR] \| completion zsh\|bash` | initializes a fresh `hq` repository, resolves `agentik.records/1`, or prints shell tab-completion | `init` writes `DIR` (unless `--dry-run`); `records` and `completion` write nothing |
 | `sync [--host agy\|claude\|auggie\|all] [--plugin-dir DIR] [--dry-run] [--check] [REPO...]` | compiles merged preferences into `agentik-agy`, `.augment/rules/agentik.md`, `.augment/commands/`, and dual-rendered `AGENTS.md`; `--check` writes nothing and exits `1` when a target would change or fails | target plugin/rule/command files and `AGENTS.md` (unless `--dry-run` or `--check`) |
 | `band [--repo DIR] [--model M] [--host H] [--refresh] [--json]` | reads cached `agy usage --json` (180 s TTL) and session `meter.json`, selects the active `gemini` or `claude` (`3p`) quota bucket, and prints the one-line status banner | `agy-usage.json` when refreshed |
@@ -228,7 +229,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.54`, rendered `2026-12-25`, `915` unittest cases.
+Status: version `0.5.55`, rendered `2026-12-25`, `919` unittest cases.
 
 | Surface | State |
 | --- | --- |

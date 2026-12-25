@@ -707,6 +707,9 @@ def test_s39_a_respawn_close_names_the_state_as_optional(tmp_path, monkeypatch):
                                     + str(p.resolve()))
     assert "--state <file>" in err and "optional" in err
     assert 'RUNBOOK "Restarting a sitting"' in err and "--help" not in err
+    from claude_session import state
+    assert state.check(err[err.index("# State for the successor of "):]) == []
+    assert "# State for" not in out
 
 
 # ---- gate run, wait, status (S38) --------------------------------------------
@@ -744,3 +747,29 @@ def test_gate_refusals_exit_2(tmp_path, monkeypatch):
     assert run("gate", "run", str(tmp_path / "gone"), "--", "true")[0] == 2
     assert run("gate", "run", str(tmp_path), "--session", "../x", "--", "true")[0] == 2
     assert run("gate", "run", str(tmp_path))[0] == 2
+
+
+# The displayed state must be usable verbatim, including the colon in its timestamp.
+@pytest.mark.parametrize("args", [("checkpoint", "--help"), ("help", "checkpoint"),
+                                  ("help", "all"), ("checkpoint", "--color", "--help")])
+def test_copy_checkpoint_example(tmp_path, monkeypatch, args):
+    from claude_session import state
+    monkeypatch.setenv("COLUMNS", "52")
+    rc, out, err = run(*args)
+    assert rc == 0 and not err
+    start = out.index("# State for the successor of ")
+    example = out[start:out.index(state.LAST, start) + len(state.LAST)] + "\n"
+    assert state.check(example) == []
+    f, s = _s39_files(tmp_path, monkeypatch, example)
+    monkeypatch.setenv("CLAUDE_SESSION_CHAIN", "s39-chain")
+    rc, _, err = run("checkpoint", "--respawn", "--charter", f, "--state", s)
+    assert rc == 0 and (_s39_home() / "state.md").read_text() == example, err
+
+
+def test_codex_checkpoint_keeps_its_own_state_contract(tmp_path, monkeypatch):
+    f, s = _s39_files(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENTIK_HOST", "codex")
+    rc, out, err = run("checkpoint", "--commit", f, "--respawn", "--charter", f, "--state", s)
+    assert rc == 2 and "Codex checkpoint needs" in err and not _marker().exists()
+    rc, out, err = run("charter", "close", "--exit", "RESPAWN", f)
+    assert rc == 0 and "--state" not in err and "# State for" not in out

@@ -112,7 +112,7 @@ House rules: by default the plugin denies `Workflow` and a helper above its sess
 - Zones, by the larger share: clear from 0%, notice 80%, wind-down 90%, reserve 92%, exhausted 100%.
 - `CHECKPOINT: ...` at the profile's `checkpoint_at` (80%), then every tenth tool: bring the charter current, commit, run `agentik session checkpoint`. Under `agentik session run`, `ALL IN` past `burst.line` (50%) brings it too, with no background call of its own out.
 - `EXIT: ...`, at 100%: land the act in flight, exit.
-- A RESPAWN close is the sitting's last act, by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act`, which must open on `RESPAWN` (else exit 2, no write), checkpoints and writes `sessions/<session_id>/respawn.json`; then end the turn; `--state <s>` hands the successor a checked state file. PostToolUse confirms the mark only for the main thread's own Bash.
+- A RESPAWN close is the sitting's last act, by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act`, which must open on `RESPAWN` (else exit 2, no write), checkpoints and writes `sessions/<session_id>/respawn.json`; then end the turn. Claude Code optionally hands off a checked file with `--state <s>`. See `agentik session checkpoint --help` for an example. Codex omits this flag. PostToolUse confirms the mark only for the main thread's own Bash.
 - `respawn` (`cap: 40`, `floor: 600`, `settle: 60`) holds a chain's guards and layers like any session key.
 - `agentik session run` defaults to Claude. Each confirmed RESPAWN starts a new `--session-id` after idle `settle` and a 10 s delay. The cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` selects `run.model` and `run.prompt` defaults. A pending `draft.json` holds the end for recovery.
 - `agentik session run --host agy` and `agentik session run --host auggie` use the installed harness and host hooks to switch on idle handoff. Pass host arguments after `--`. Use `--cap` for switches per day and `--settle` for quiet seconds.
@@ -155,7 +155,7 @@ Six parts, under 4,096 bytes: title; table (goal, budget, pin, window, agents); 
 
 ## The gate queue
 
-Gates queue: one per repo under a load ceiling (RUNBOOK §5), cut at `gate.wall`.
+Gates queue one per repo. See RUNBOOK §5 for `gate.load_ceiling`, `gate.load_hold_max` and the timeout `gate.wall`.
 
 - `gate run <repo> [--lock PATH]... -- <command>` prints `queued <id>`, then `est <m> min` on stderr (the median of the key's last greens; none under 3); an existing lock path, or a running gate's, holds it.
 - Wake on a background `gate wait <id>` or the hook's line; successors re-arm `## Gates`. It exits 0, 2 no such id, 1 timeout; `gate wait <id> --strict`, the job's: 124 the wall, 125 a dead runner, 126 a lock past it. Results keep `head`.
@@ -171,7 +171,7 @@ Gates queue: one per repo under a load ceiling (RUNBOOK §5), cut at `gate.wall`
 
 ## Codex
 
-A Codex chain, `run --host codex`, and its meter: `CODEX.md`.
+See `CODEX.md` for `run --host codex`, the meter, explicit continuous assignments and readiness diagnostics.
 
 ## Design of record
 
@@ -197,7 +197,7 @@ A Codex chain, `run --host codex`, and its meter: `CODEX.md`.
 
 ## Status
 
-Status: version `v2.0.0-alpha.402`, rendered `2026-12-23`, `13221` tests in the suite.
+Status: version `v2.0.0-alpha.405`, rendered `2026-12-25`, `13243` tests in the suite.
 
 ## Credit
 

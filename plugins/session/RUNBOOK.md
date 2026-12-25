@@ -1102,7 +1102,7 @@ hang-up the launcher writes nothing more to the terminal).
   "<text>" <file>`, then commit the charter (close prints the line, which
   runs as is from any cwd: `next: git -C <dir> add -- <name> && git -C <dir>
   commit -m "charter: the exit taken" -- <name>`, `<dir>` the charter's
-  absolute directory), then write the state file, then `agentik session
+  absolute directory), then optionally write the state file, then `agentik session
   checkpoint --respawn --charter <file> --state <s>` (close prints it as its
   `then:` line, without the optional `--state`), run in a foreground Bash
   call of its own as the last act. A background call returns before the
@@ -1115,24 +1115,50 @@ hang-up the launcher writes nothing more to the terminal).
   `respawn unconfirmed`; run the close again in the foreground. A main-thread
   Bash job run in the background is recorded under `sessions/<id>/jobs/` when
   its call returns, and the prompt that carries its task notice removes the
-  record; while a record stands that no close was refused for, a foreground
-  close is refused once, every posture, with how many jobs are not known to
-  have ended and when each started, since the launcher's restart ends any
-  still running. A job whose notice has already come has ended: where each
-  one's has, run the close again now rather than wait for a notice already
-  delivered (packet pl2). Else wait for each notice, or, where every job has
-  ended or may be cut, run the close again and it passes. The checkpoint refuses, exit 2 and nothing written, a charter that
+  record. A foreground restart ends any jobs still running. The first
+  foreground close with a newly recorded job warns once in every posture.
+  Check the listed start times and task IDs against the host's completion
+  notices. The warning shows at most five jobs. A time alone means the
+  host supplied no short, printable identifier. If all jobs have finished
+  or can safely be stopped, repeat the close now. Otherwise wait for the
+  outstanding notices. A new job can trigger another warning.
+
+  A notice can arrive during the turn before the Stop hook checks the
+  transcript. The close hook has no process handle or task status query.
+  Pasted or queued text can look like a completion notice, and a task ID can
+  be reused. The close hook leaves the warning in place when a job record
+  remains. A standalone `agentik session gate wait` is exempt because the
+  gate continues across restarts.
+
+  The checkpoint refuses, exit 2 and nothing written, a charter that
   `git status --porcelain` reads as modified, staged or untracked: `<file> is
   not committed; commit it first: <the same line>`. With `--commit` a tracked charter passes,
   an untracked one never; a git call that fails or times out goes on with a
   note. An exit line left uncommitted leaves main dirty, and holds every
   sibling that merges only into a clean main.
+
+For Claude Code, the optional `--state <s>` file can start from this example.
+Replace the ID, date, time, lists and path. Codex checkpoints omit `--state`.
+
+```markdown
+# State for the successor of demo, 2026-01-12 09:30
+## Helpers
+- none
+## Gates
+- none
+## Last acts
+- none
+## Read first
+- README.md lines 1-5
+- read nothing else before the first act
+```
+
 - The state file is the sitting's own word to its successor, since no hook
   sees a helper return or a gate finish. The checkpoint checks its shape:
   - the first line is `# State for the successor of <sid-short>, <YYYY-MM-DD>
     <HH:MM>`, a date and time that parse;
   - then exactly four sections, in this order, each a bulleted list (every
-    line opens on `- `) or the one line `- none`: `## Helpers` (each open
+    line opens on `- `). Only the first three allow `- none` alone. `## Helpers` (each open
     helper: its name, its scratch directory, what it is doing, what wakes the
     sitting), `## Gates` (each gate in flight: id, repo, result path), `## Last
     acts` (at most three lines, each opening on a commit sha: `- <sha> what it
@@ -1425,14 +1451,33 @@ agentik session gate import-results               # every kept result.json into 
   lower) and `gate.check_wall_ceiling` (14400), and never below `gate.wall`; with
   fewer than three greens, `gate.wall` but at least 5400. `--wall` given by hand
   sets any limit. `--wait` waits after queueing.
-- The ceiling. With nothing running, the oldest free entry starts whatever the
-  load. With one or more running, another starts only when all three hold:
-  fewer than `gate.max_running` run (3); the 1-minute load average is under
-  `gate.load_ceiling` (0.75 of the cores, a failed read counting as over); and
-  60 s have passed since the last start, since a load average lags. Above the
-  ceiling the queue runs one at a time. Both keys are read from
-  `~/.claude/agentik/profiles.yaml`; a bad value reads as the default, one line
-  in `runner.log`.
+- Load can delay even the first regular job. The runner subtracts CPU
+  grants for running gate jobs from the one-minute load average, down to
+  zero. It counts other work regardless of its scheduling priority. At or
+  above `gate.load_ceiling` (default 0.75 times the core count, or 9 on
+  12 cores), a regular job waits until the reading falls or the job reaches
+  `gate.load_hold_max` seconds since it was queued (default 1200). An
+  unreadable load, a light job or an automatic rerun skips this load check.
+  Locks, resource limits and other checks can still delay the job. By
+  default at most three regular jobs run at once (`gate.max_running`).
+  While jobs are running the runner spaces starts by at least 60 seconds.
+- Set these keys in the top-level `gate` section of the user's
+  `~/.claude/agentik/profiles.yaml`. If `$CLAUDE_CONFIG_DIR/agentik/profiles.yaml`
+  exists it takes precedence. The settings apply across repositories when
+  the runner starts. Use a positive finite load and a positive whole number
+  of seconds. For example, to set the threshold to 10.5 and let load delay
+  each job by up to five minutes, use
+
+  ```yaml
+  gate:
+    load_ceiling: 10.5
+    load_hold_max: 300
+  ```
+
+  Inspect each setting with `agentik session describe config --json gate.load_ceiling`
+  or `agentik session describe config --json gate.load_hold_max`. A null value
+  means the runner uses the default in the summary. Invalid settings also
+  use defaults and produce a message in `runner.log`.
 - `gate status` says why each entry waits: `waits on lock PATH`, `waits on key
   <repo's name>`, `waits on load <x> over <c>`, `waits on running <n> of <m>`,
   `waits on settle <s> s`. In `--json`, `running` is a list of `{id, repo, label,

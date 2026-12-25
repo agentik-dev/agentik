@@ -483,3 +483,18 @@ def test_r17_a_mark_set_below_the_line_never_passes_a_stop_past_it(home, chained
     assert "the next Stop below" not in out, out
     assert _checkpoint("--waiting-owner")[0] == 0
     assert _stop(cwd) == {}
+
+
+def test_respawn_advice_includes_checked_optional_state(home, chained):
+    from claude_session import state
+    cwd, charter = home
+    _at(BETWEEN, cadence=1)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        assert cli.main(["checkpoint"]) == 0
+    assert _line(charter) in out.getvalue() and "# State for" not in out.getvalue()
+    prompt = hooks.user_prompt_submit({"session_id": SID, "prompt": "go on", "cwd": str(cwd)})
+    for text in (err.getvalue(), prompt["hookSpecificOutput"]["additionalContext"],
+                 _stop(cwd)["reason"], _stop(cwd)["systemMessage"]):
+        assert "--state" in text and "optional" in text
+        assert state.check(text[text.index("# State for the successor of "):]) == []
