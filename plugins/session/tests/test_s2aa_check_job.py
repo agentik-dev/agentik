@@ -23,7 +23,7 @@ CONFIG = ".claude/agentik/config.yaml"
 ON = "gate:\n  checkout: commit\n"
 OFF = "gate:\n  other: 1\n"
 GID = "20261219-101112-7"
-FORM_KEYS = (nw5.KEYS - {"links"}) | {"checkout"}
+FORM_KEYS = (nw5.KEYS - {"links", "subdirectory"}) | {"checkout"}
 SHA = "a" * 40
 
 
@@ -489,7 +489,8 @@ def test_b5_the_key_off_is_todays_job(box, monkeypatch):
     rec = box.record(entry["id"])
     assert set(rec) == nw5.KEYS
     assert list(rec) == ["id", "key", "started", "ended", "tree", "head", "main", "worktree",
-                         "links", "exit", "cut", "clean", "uid", "tools", "env"]
+                         "links", "exit", "cut", "clean", "uid", "tools", "env", "subdirectory"]
+    assert rec["subdirectory"] is False
     assert rec["env"] == land.env_digest(land.check_env(here, land.check_config()[0]))
     assert rec["links"] == {".venv": False, ".venv-floor": False} and rec["clean"] is True
     result = box.result(entry["id"])

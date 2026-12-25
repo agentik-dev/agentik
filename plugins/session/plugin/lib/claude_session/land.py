@@ -329,14 +329,6 @@ def _below_top(tree):
     return read(tree, "rev-parse", "--show-prefix", env=bare_env()) != (0, "")
 
 
-def subdirectory_check(rec):
-    """Older in-place records have no scope marker. Check the folder if it still
-    exists. A removed publish worktree remains eligible under the usual rules."""
-    where = rec.get("worktree")
-    return rec.get("subdirectory") or ("checkout" not in rec and isinstance(where, str)
-                                       and os.path.isdir(where) and _below_top(where))
-
-
 def run_check(tree, root=None, gid=None, log=None):
     """R1, the one function: `make check` in `tree`, without the eight names `main` drops, the
     fresh mark, or a name of `gate.check_drop`; its output on stderr, as every step's. With a
@@ -357,8 +349,8 @@ def run_check(tree, root=None, gid=None, log=None):
                "uid": os.getuid(), "tools": tools_of(env), "env": env_digest(env)}
     # A Makefile below the root cannot select or prove the repository's components.
     local = _below_top(tree)
-    if local and rec is not None:
-        rec["subdirectory"] = True
+    if rec is not None:
+        rec["subdirectory"] = local
     chosen = Selection(tree, None if local else _rev(tree, "HEAD^{commit}"),
                        _rev(tree, MAIN + "^{commit}"))
     return _recorded(tree, env, path, rec, _dirt, root, gid, log, chosen)
@@ -1183,7 +1175,7 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     elif rec.get("links") != links_of(tree, names):
         return None, "%s's links differ now" % gid
     local = not form and _below_top(tree)
-    if (local and main) or local != bool(rec.get("subdirectory")):
+    if (local and main) or rec.get("subdirectory", False) is not local:
         return None, "%s checked only a subdirectory" % gid
     since, _, own = over(tree, head, ours if main else _rev(tree, MAIN + "^{commit}"))
     if not local and (own or main and coverage(rec) != {}):
@@ -1236,7 +1228,7 @@ def _form_venvs(rec):
     {...}}`; None for any other record."""
     held = rec.get("checkout")
     if not isinstance(held, dict) or type(held.get("form")) is not int or held["form"] != FORM \
-            or not isinstance(held.get("venvs"), dict):
+            or not isinstance(held.get("venvs"), dict) or "subdirectory" in rec:
         return None
     return held["venvs"]
 

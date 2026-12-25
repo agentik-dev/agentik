@@ -68,8 +68,9 @@ pp1-publish-proof, R1 (n461): the record's `head` may also be a commit of S's tr
 parents are S's, in order (`same_line`), so its first-parent line is S's: a record of a merge
 with main's first-parent line, as the merge has it, proves that merge made again by hand. Build 2 (review 1)
 adds two: an `ended` after now is no proof (R2), and the record's job result holds exit 0
-(R3). `run_check` alone writes that record, so no command is
-compared; its `worktree` and `links` are not, since the tree is what is proved. The note is
+(R3). An in-place check must cover the repository root. A missing worktree needs either
+an explicit root marker or the result of publish's own detached check of the recorded
+head. A surviving legacy worktree must be a root of this repository. The note is
 `the check record <id> of main's tree, main's head its checked head` (`... of its checked head's tree and parents` under R1's second form). A read that fails is no
 proof.
 With none (packet pp1-publish-proof, R2, n249), `make check` of S is queued as a gate job,
@@ -400,6 +401,33 @@ def landed(root, gid, doc, prefix, s):
     return {"main": doc.get("head"), "head": s}
 
 
+def _root_check(repo, gid, rec, doc):
+    """Scope of an in-place check. Only publish's own job identifies a removed
+    worktree as a root when the record predates the boolean marker."""
+    where = rec["worktree"]
+    if (rec.get("subdirectory", False) is not False or not os.path.isabs(where)
+            or rec.get("id") != gid or doc.get("id") != gid or doc.get("key") != rec["key"]):
+        return False
+    marked = "subdirectory" in rec
+    command = doc.get("command")
+    detached = gate.publish_check(command) is not None
+    if detached and not (_job_of(command, repo, rec["head"]) and _same(doc.get("repo"), repo)
+                         and doc.get("head") == rec["head"]):
+        return False
+    checked = gate.check_worktree(command)
+    if checked and not (_same(checked, where) and _same(doc.get("repo"), where)
+                        and doc.get("head") == rec["head"] and gate.commit_check(command) is None):
+        return False
+    if not os.path.lexists(where):
+        return marked or detached
+    if not os.path.isdir(where) or land._below_top(where):
+        return False
+    if marked:
+        return True
+    common = land.common_dir(where)
+    return common is not None and gate._stat_key(common) == rec["key"]
+
+
 def record_proves(root, repo, s, form=False):
     """A check record of S's tree proves S: see the docstring's `proof`. With `form`, only one of
     a check in a checkout (`land.FORM`); without, none of those. Its note's text, or None; a
@@ -411,8 +439,7 @@ def record_proves(root, repo, s, form=False):
         want = _tree(repo, s)
         key = gate.repo_key(repo)
         found = next(((n, r) for n, r in land.check_records(root)
-                      if want and r.get("key") == key and r.get("tree") == want
-                      and not land.subdirectory_check(r)), None)
+                      if want and r.get("key") == key and r.get("tree") == want), None)
         if found is None:
             return None
         gid, rec = found
@@ -438,6 +465,8 @@ def record_proves(root, repo, s, form=False):
         # Build 2, R3: the record's own job result holds exit 0, and `make_env` empty (P5).
         doc = gate._load(gate.result_path(root, gid))
         if doc is None or not _zero(doc.get("exit")) or doc.get("make_env") != []:
+            return None
+        if not form and not _root_check(repo, gid, rec, doc):
             return None
         # The hardening round, B1: update 19 Part 1.2 (b) holds here as at the kept check.
         if land.substituted(gid, env, repo):
