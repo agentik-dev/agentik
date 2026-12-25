@@ -172,7 +172,8 @@ class Crate:
         path = self.tmp / "git-argv"
         if not path.exists():
             return []
-        pfx = "-c core.fsmonitor=false -c core.hooksPath=/dev/null "
+        pfx = "-c core.fsmonitor=false -c core.hooksPath=/dev/null " \
+              "-c safe.bareRepository=explicit "
         return [ln[len(pfx):] if ln.startswith(pfx) else ln
                 for ln in path.read_text().splitlines()]
 

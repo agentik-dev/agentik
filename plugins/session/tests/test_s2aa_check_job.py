@@ -890,3 +890,121 @@ def test_b10_a_newer_red_of_the_new_form_voids_it(on, recorded):
     assert land.newer_red(on.root, gid, key, str(on.path), tree, "other") is None
     assert publish.main_red(on.root, gid, str(on.path), on.sha, tree) == red
 
+
+
+# Row s1-git-embedded-bare-repository, A5: git takes a bare repository only where it is named.
+
+def bare_of(on, monkeypatch):
+    """A bare repository with the box's branches, and `on.tree` a worktree of it from here."""
+    bare, linked = on.tmp / "store", on.tmp / "linked"
+    git(on.tmp, "clone", "-q", "--bare", str(on.path), str(bare))
+    git(on.tmp, "--git-dir", str(bare), "worktree", "add", "-q", str(linked), "work")
+    monkeypatch.setattr(on, "tree", linked)
+    return bare
+
+
+def test_s1_the_key_is_read_alike_in_a_checkout_a_linked_worktree_and_a_bare_repository(
+        on, monkeypatch):
+    sha, folders = on.main(), [on.path, on.tree]
+    folders += [bare_of(on, monkeypatch), on.tree]
+    for folder in map(str, folders):
+        assert land.main_commit(folder) == sha and land.commit_form(folder, sha) is True
+        assert land.key_reader(30)(folder) is True
+        code, _, err = land._config_read(land.common_dir(folder), "rev-parse", "--git-dir",
+                                         safe=False)
+        assert (code, err) == (0, "")
+
+
+def test_s1_a_worktree_of_a_bare_repository_is_checked_in_a_checkout(on, monkeypatch):
+    bare = bare_of(on, monkeypatch)
+    entry, err = queued(on, monkeypatch)
+    assert entry["command"][-2:] == [on.sha, str(bare)], err
+    gate.serve(on.root, gate.Fx(idle=0, poll=0.05))
+    gid = entry["id"]
+    rec = on.record(gid)
+    assert on.result(gid)["exit"] == 0 and not on.folders(), on.log(gid)
+    assert (rec["head"], rec["main"], rec["clean"]) == (on.sha, on.main(), True)
+    assert rec["key"] == entry["key"] == gate.repo_key(str(bare))
+    assert git(on.tmp, "--git-dir", str(bare), "for-each-ref", "refs/agentik/") == ""
+
+
+def test_s1_a_folder_in_a_repositorys_shape_below_a_checkout_holds_no_key(on, monkeypatch):
+    """A commit may have brought it: main's own key is read by no call inside it."""
+    planted = on.path / "part" / "store"
+    planted.parent.mkdir()
+    git(on.tmp, "clone", "-q", "--bare", str(on.path), str(planted))
+    with pytest.raises(checkout.CheckoutError) as red:
+        land.main_commit(str(planted))
+    assert red.value.code == 2 and "cannot use bare repository" in red.value.note
+    assert land.key_reader(30)(str(planted)) is False
+
+
+def test_s1_a_bare_repository_of_another_owner_is_not_named(on, monkeypatch):
+    """A repository that is named has no owner check of git's."""
+    bare = bare_of(on, monkeypatch)
+    monkeypatch.setattr(runner_land.os, "getuid", lambda: os.stat(bare).st_uid + 1)
+    assert runner_land.own_git_dir(str(bare)) == ()
+    assert land._config_read(str(bare), "rev-parse", "--git-dir", safe=False)[0] == 128
+
+
+@pytest.fixture(params=["sha1", "sha256"])
+def home_checkout(request, monkeypatch):
+    monkeypatch.setenv("GIT_DEFAULT_HASH", request.param)
+    on = request.getfixturevalue("on")
+    home = Path.home().resolve()
+    git(home, "init", "-q", "-b", "main")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / "cache"))
+    assert home in on.root.resolve().parents
+    assert git(on.path, "rev-parse", "--show-object-format") == request.param
+    return on, home
+
+
+def test_s1_enclosing_repository_explains_bare_refusal(home_checkout, monkeypatch):
+    on, home = home_checkout
+    bare = home / "store"
+    git(home, "clone", "-q", "--bare", str(on.path), str(bare))
+    on.tree = home / "linked"
+    git(home, "--git-dir", str(bare), "worktree", "add", "-q", str(on.tree), "work")
+    with pytest.raises(checkout.CheckoutError) as red:
+        land.main_commit(str(bare))
+    entry, err = queued(on, monkeypatch, rc=2)
+    assert entry is None and red.value.code == 2
+    for reason in red.value.note, err:
+        assert "enclosing repository" in reason and "cannot use bare repository" in reason
+    assert not on.folders() and not git(home, "--git-dir", str(bare), "for-each-ref", "refs/agentik/")
+
+    assert runner_land.enclosed_bare_error(str(bare), "unrelated error") == "unrelated error"
+    monkeypatch.setattr(runner_land.os, "getuid", lambda: os.stat(bare).st_uid + 1)
+    with pytest.raises(checkout.CheckoutError) as other:
+        land.main_commit(str(bare))
+    assert "enclosing repository" not in other.value.note
+
+
+@pytest.mark.parametrize("apart,linked", [(False, "top"), (False, "linked"), (True, "top"),
+                                          (True, "linked"), (True, "moved"), (True, "removed")])
+def test_s1_job_under_a_home_checkout(home_checkout, monkeypatch, apart, linked):
+    on, home = home_checkout
+    top, common = home / "source", home / "metadata" if apart else home / "source" / ".git"
+    args = ["--separate-git-dir", str(common)] if apart else []
+    git(home, "clone", "-q", *args, "-b", "work", str(on.path), str(top))
+    git(top, "branch", "main", "origin/main")
+    on.tree = top
+    if linked != "top":
+        on.tree = home / "linked"
+        git(top, "worktree", "add", "-q", "--detach", str(on.tree), "HEAD")
+    key = gate.repo_key(str(on.tree))
+    entry, err = queued(on, monkeypatch)
+    assert entry["command"][-3:] == [str(on.tree), on.sha, str(common)], err
+    assert entry.get("separate_git_dir", False) is apart
+    if linked == "moved":
+        on.tree.rename(home / "elsewhere")
+    if linked == "removed":
+        git(top, "worktree", "remove", str(on.tree))
+    gate.serve(on.root, gate.Fx(idle=0, poll=0.05))
+    gid = entry["id"]
+    assert on.result(gid)["exit"] == 0, on.log(gid)
+    rec = on.record(gid)
+    assert (rec["head"], rec["main"], rec["exit"], rec["clean"]) == (on.sha, on.main(), 0, True)
+    assert on.said("revs") == [on.sha, on.main()]
+    assert rec["key"] == entry["key"] == key == gate.repo_key(str(common))
+    assert not on.folders() and not git(top, "for-each-ref", "refs/agentik/")
