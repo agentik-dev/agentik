@@ -1251,6 +1251,73 @@ class Box(Run):
 NO_MONEY = {"usage.jsonl": None, "spend.json": None}
 
 
+class RecordFailure(Box):
+    def test_turn_record(self):
+        self.record_failure(".records-01.turn.json", 1)
+
+    def test_run_record_after_watcher_start(self):
+        self.record_failure("run.json", 2)
+
+    def record_failure(self, name, processes):
+        run = mod("run")
+        self.user(jp2.ON)
+        obj = self.scripted(self.reading("explore", id="records"))
+        self.put("bin/claude", "#!/bin/sh\nexec sleep 2\n")
+        children, descriptors, faults = [], [], []
+        start, fresh, write = subprocess.Popen, run._fresh, run._write_json
+
+        def started(argv, **kw):
+            child = start(argv, **kw)
+            if kw.get("start_new_session"):
+                children.append(child)
+            return child
+
+        def opened(path, *args):
+            fd = fresh(path, *args)
+            descriptors.append(fd)
+            return fd
+
+        marker = OSError(errno.ENOSPC, "record marker")
+        fanout = mod("fanout")._Run
+        unrun = fanout.unrun
+
+        def fail(path, rec):
+            if os.path.basename(path) == name and rec.get("pid"):
+                faults.append(path)
+                raise marker
+            write(path, rec)
+
+        try:
+            with mock.patch.object(run.subprocess, "Popen", started), \
+                    mock.patch.object(run, "_fresh", opened), \
+                    mock.patch.object(run, "_write_json", fail), \
+                    mock.patch.object(fanout, "unrun", autospec=True, side_effect=unrun) as failed:
+                got = self.run_job(obj, key=lambda *a: LANE_KEY)
+            self.assertEqual(len(faults), 1)
+            self.assertIs(failed.call_args.args[-1], marker)
+            self.assertEqual([s.reason for s in got.shards], ["error:OSError"])
+            self.assertEqual(len(children), processes)
+            for child in children:
+                self.assertIsNotNone(child.returncode)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(child.pid, os.WNOHANG)
+            self.assertEqual(len(descriptors), 2)
+            for fd in descriptors:
+                with self.assertRaises(OSError) as error:
+                    os.fstat(fd)
+                self.assertEqual(error.exception.errno, errno.EBADF)
+            self.assertFalse(os.path.exists(self.state("runs", "records-01", ".stderr-1.part")))
+            self.assertFalse(os.path.exists(self.state("runs", ".records-01.turn.json")))
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+                child.stdin.close()
+                if child.stdout:
+                    child.stdout.close()
+
+
 class K2Runs(Box):
     CHECK = {"commands": [["/bin/sh", "-c", "test -f two.txt"]]}
 
