@@ -62,6 +62,20 @@ class TestWorkStatusRecordsHome(unittest.TestCase):
         self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
         return out.getvalue()
 
+    def test_only_list_advertises_a_status_filter(self):
+        for verb in ("status", "list"):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out), self.assertRaises(SystemExit) as stop:
+                harness_cli.build_parser().parse_args(["work", verb, "--help"])
+            self.assertEqual(stop.exception.code, 0)
+            self.assertEqual("--status" in out.getvalue(), verb == "list")
+
+        out, err = io.StringIO(), io.StringIO()
+        rc = harness_cli.main(["work", "status", "--status", "closed"], out=out, err=err,
+                              env=self.env)
+        self.assertEqual(rc, 2)
+        self.assertIn("work list --status", err.getvalue())
+
     def cut(self):
         row, = json.loads(self.verb("status"))["rows"]
         self.assertEqual(row["state"], "building")

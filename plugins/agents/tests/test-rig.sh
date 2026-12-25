@@ -134,7 +134,12 @@ check "$( contains "$dout" "no longer reads what the rig writes" && contains "$d
 out="$("$LOCALRIG" default nosuch 2>&1)"; rc=$?
 check "$( [ "$rc" != "0" ] && contains "$out" "not declared" && echo 0 || echo 1 )" \
   "default on an undeclared backend fails with a clear message" "$out"
-out="$("$LOCALRIG" down mlx 2>&1)"
+help="$("$LOCALRIG" --help 2>&1)"
+check "$( contains "$help" "provider table" && ! contains "$help" "reload backends.json" && echo 0 || echo 1 )" \
+  "help identifies the provider table as the router input" "$help"
+out="$("$LOCALRIG" down mlx 2>&1)"; rc=$?
+check "$( [ "$rc" = 0 ] && ! contains "$out" "restart-router" && echo 0 || echo 1 )" \
+  "down mlx gives no instruction to reload the retired file" "$out"
 /usr/bin/python3 -c "import json,sys; d=json.load(open('$BACKENDS')); sys.exit(1 if 'default' in d else 0)"
 check "$?" "down removes a default that pointed at the backend being removed (it used to orphan it at a dead port)" "$out"
 check "$( contains "$out" "default also removed" && echo 0 || echo 1 )" "  and says so" "$out"
@@ -587,10 +592,11 @@ printf '%s\n' "\$*" >> "$ND/router.argv"
 exec /usr/bin/python3 -c "\$(cat "$ND/roots.py")" "$ND/home/config.yaml" "$REPO/plugin/lib/agentroute" "\$@"
 EOF
 chmod +x "$ND/bin/claude-local" "$ND/bin/agentroute"
+want="$(env -u AGENTROUTE_BACKENDS "$ND/bin/agentroute" --local-default 2>&1)"
 : > "$ND/router.argv"; : > "$FAKE_CLAUDE_LOG"
 ND_PORT=$(/usr/bin/python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 out="$(env -u AGENTROUTE_BACKENDS AGENTROUTE_LISTEN="127.0.0.1:$ND_PORT" "$ND/bin/claude-local" --not-a-real-flag 2>&1)"; rc=$?
-check "$( [ "$rc" != "0" ] && contains "$out" "local_default: example" && contains "$out" "kind: endpoint" && echo 0 || echo 1 )" \
+check "$( [ "$rc" = 1 ] && [ "$out" = "$want" ] && contains "$out" "local_default: example" && contains "$out" "kind: endpoint" && echo 0 || echo 1 )" \
   "with no local_default, claude-local exits non-zero and says the two lines to write" "rc=$rc $out"
 check "$( [ ! -s "$FAKE_CLAUDE_LOG" ] && echo 0 || echo 1 )" "  and the fake claude does not start" "$(cat "$FAKE_CLAUDE_LOG")"
 check "$( ! grep -q -- '--serve' "$ND/router.argv" && grep -q -- '--local-default' "$ND/router.argv" && echo 0 || echo 1 )" \
@@ -603,15 +609,30 @@ echo "== claude-local: a misdeclared local_default refuses at step 0, even with 
 # --local-default fails, so the launcher refuses before a router or claude starts, and the
 # refusal does not rest on the preflight that CLAUDE_LOCAL_NO_PREFLIGHT skips.
 printf 'providers:\n  half:\n    kind: endpoint\n    url: http://127.0.0.1:9\nlocal_default: half\n' > "$ND/home/config.yaml"
+want="$(env -u AGENTROUTE_BACKENDS "$ND/bin/agentroute" --local-default 2>&1)"
 : > "$ND/router.argv"; : > "$FAKE_CLAUDE_LOG"
 out="$(env -u AGENTROUTE_BACKENDS CLAUDE_LOCAL_NO_PREFLIGHT=1 AGENTROUTE_LISTEN="127.0.0.1:$ND_PORT" "$ND/bin/claude-local" --not-a-real-flag 2>&1)"; rc=$?
-check "$( [ "$rc" != "0" ] && contains "$out" "misdeclared" && contains "$out" "model is required" && echo 0 || echo 1 )" \
+check "$( [ "$rc" = 1 ] && [ "$out" = "$want" ] && contains "$out" "misdeclared" && contains "$out" "model is required" && echo 0 || echo 1 )" \
   "a misdeclared local_default: claude-local exits non-zero and says the entry's fault" "rc=$rc $out"
 check "$( [ ! -s "$FAKE_CLAUDE_LOG" ] && echo 0 || echo 1 )" "  and the fake claude does not start" "$(cat "$FAKE_CLAUDE_LOG")"
 check "$( ! grep -q -- '--serve' "$ND/router.argv" && grep -q -- '--local-default' "$ND/router.argv" && echo 0 || echo 1 )" \
   "  and no router starts" "$(cat "$ND/router.argv")"
 code=$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$ND_PORT/api/hello" 2>/dev/null) || code=000
 check "$( [ "$code" = "000" ] && echo 0 || echo 1 )" "  and nothing listens on :$ND_PORT" "got '$code'"
+
+# A valid default reaches the fake CLI. A successful curl stub stands for a running router.
+sed 's/^local_default:/    model: example\
+local_default:/' "$ND/home/config.yaml" > "$ND/valid"
+mv "$ND/valid" "$ND/home/config.yaml"
+printf '#!/bin/sh\nexit 0\n' > "$ND/bin/curl"
+chmod +x "$ND/bin/curl"
+: > "$ND/router.argv"
+out="$(env -u AGENTROUTE_BACKENDS -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+  PATH="$ND/bin:$PATH" CLAUDE_LOCAL_NO_PREFLIGHT=1 CLAUDE_LOCAL_EXPLORE=inherit \
+  "$ND/bin/claude-local" --not-a-real-flag 2>&1)"; rc=$?
+check "$( [ "$rc" = 2 ] && [ -z "$out" ] && [ "$(cat "$ND/router.argv")" = --local-default ] \
+  && grep -q -- --not-a-real-flag "$FAKE_CLAUDE_LOG" && echo 0 || echo 1 )" \
+  "a valid default reaches the CLI with no launcher diagnostic" "rc=$rc $out"
 
 echo
 printf '%d passed, %d failed\n' "$passed" "$failed"

@@ -47,11 +47,13 @@ description: Manage Agentik session handoffs, status bar context metering under 
 
 1. **Launch in-tab with `agentik harness session`.** Start interactive sessions via `agentik harness session [flags]` (configured through `defaults.host` in `~/.config/agentik/config.yaml` or `.agentik/config.yaml`, `$AGENTIK_HOST`, or `--host agy|claude|auggie`) so the status bar tracks context and quota in real time. Use `--profile <name>` (on Claude Code, passes `--profile <name>` to `agentik-session run`), `-m`/`--model <model>`, `-i`/`--prompt <prompt>`, and `--park` (for `orchestrator-opus` / `orchestrator`, summarizes the current branch and `HANDOFF.md` and waits at the prompt instead of auto-executing `Next act`):
    ```sh
+   agentik session run --host agy
+   agentik session run --host auggie
    agentik harness session
    agentik harness session --host claude --profile orchestrator-opus --park
    agentik harness session --host agy --model pro
    ```
-   On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>` in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, paste the `cd <repo> && agy -r <successor_cid>` command printed by the banner.
+   On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>` in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, copy the full attach line including `-i` and its prompt when present.
 2. **Non-interactive tasks and live monitoring.** Run one-shot tasks across subscription, API, or local lanes with `agentik harness exec`, and monitor all active sessions and quota windows with `agentik observer`:
    ```sh
    agentik harness exec --host claude --model opus -- "<prompt>"
@@ -65,7 +67,7 @@ description: Manage Agentik session handoffs, status bar context metering under 
    ```sh
    agentik harness respawn --charter history/sittings/<YYYY-MM-DD>-<n>.md --mode interactive
    ```
-   When no tracked handoff file exists, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral` (`--mode unattended` for autonomous loops). A successor started from a handover reads it and executes its `Next act` without waiting for confirmation, pausing only where the handover names an owner's decision that blocks the act.
+   When no tracked handoff file exists, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral` (`--mode unattended` for autonomous loops). When interactive work is finished, put `Wait for the next user request.` in `Next act`. End the session with `--done` only for an intentional finish. A successor started from a handover reads it and executes its `Next act` without waiting for confirmation, pausing only where the handover names an owner's decision that blocks the act.
 """
 
 _CLI_UX_SKILL = """---
@@ -180,7 +182,7 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
 - **Narrative and owner questions.** Write in concise technical prose: conclusion first, active voice, clickable `file://` links, and zero em-dashes. Pose owner questions in project vocabulary, never AI shorthand or bare internal row identifiers; wrap any code or task identifier in backticks after stating its plain meaning.
 - **Decisions, specs, and scope cutoff.** Treat `DECISIONS.md` (rendered into `CLAUDE.md` and `AGENTS.md`) and approved specs as binding, with `%s` as the build cutoff: execute S1 to %s tasks on the active build order (`HANDOFF.md`), and file S4 discoveries in `NICE_TO_HAVE.md` rather than churning on them mid-session.
 - **Autonomous reversible choices.** During unattended sessions, resolve reversible implementation choices autonomously at >= %d%% confidence and log them under `## Decided without asking` or the session handoff; park irreversible or architectural forks in `OPEN-QUESTIONS.md` via `agentik decisions new` and move to the next unblocked task.
-- **Context ceiling and in-tab `RESPAWN`.** Start interactive sessions via `agentik harness session` (configured with `defaults.host` in `~/.config/agentik/config.yaml` or `--host agy|claude`) so the status bar tracks context under the `%s`-token ceiling and `RESPAWN` handoffs re-attach automatically in the same terminal tab on `/exit`. Prepare the handoff at `%s` tokens (`CHECKPOINT`). At `%s` tokens (`RESPAWN`) the `Stop` hook runs one handoff turn: update the session handoff (`history/sittings/<date>-<n>.md`) and run `agentik harness respawn --charter <charter.md>`, or with no tracked handoff write the out-of-tree handoff under `$XDG_STATE_HOME` and run `agentik harness respawn --ephemeral`; never compact. A successor started from a handover reads it and executes its `Next act` without waiting for confirmation, pausing only where the handover names an owner's decision that blocks the act.
+- **Context ceiling and in-tab `RESPAWN`.** Start interactive sessions via `agentik harness session` (configured with `defaults.host` in `~/.config/agentik/config.yaml` or `--host agy|claude`) so the status bar tracks context under the `%s`-token ceiling and `RESPAWN` handoffs re-attach automatically in the same terminal tab on `/exit`. Prepare the handoff at `%s` tokens (`CHECKPOINT`). At `%s` tokens (`RESPAWN`) the `Stop` hook runs one handoff turn: update the session handoff (`history/sittings/<date>-<n>.md`) and run `agentik harness respawn --charter <charter.md>`, or with no tracked handoff write the out-of-tree handoff under `$XDG_STATE_HOME` and run `agentik harness respawn --ephemeral`; never compact. When interactive work is finished, put `Wait for the next user request.` in `Next act`. End the session with `--done` only for an intentional finish. A successor started from a handover reads it and executes its `Next act` without waiting for confirmation, pausing only where the handover names an owner's decision that blocks the act.
 - **`/swarm` waves.** Never rotate while workers are live (drain cap `%s` tokens); past `%s` tokens finish, land, and kill the active wave, then hand off to a fresh Coordinator before starting the next wave.
 - **Smooth usage-window pacing.** Follow `agentik harness band` and the status bar: in `paced` (%d%%+ 5h), run 1 serial builder on `%s` with a %ds pause between tasks; in `conserve` (%d%%+ 5h or %d%%+ weekly), pivot to routine well-scoped tasks and `NICE_TO_HAVE.md` items; in `reserve` (%d%%+ 5h or %d%%+ weekly), commit clean state, update the session handoff, and arm `schedule` until `reset_time + %ds`; in `unknown` (no usage figure read), launch no parallel builders, take routine work only, and run `agentik harness band --refresh` before the next task.
 - **CLI surfaces and terminal UX.** When designing, scaffolding, or modifying any CLI command, flag, prompt, table, progress region, or refusal message, load the `cli-ux` skill and conform to the Cross-Project CLI Style Guide (`github.com/agentik-dev/cli-base` for Go, `agentik_term` for Python, `unknown` never exiting `0`, `Visible(Screen) == NO_COLOR`, and unprefixed copy-safe `fix` commands).
@@ -364,11 +366,12 @@ _AUGGIE_EDITS = {
         ("4. **Recording answers", "3. **Recording answers"),
     ),
     "session": (
+        ("agentik harness respawn --ephemeral", "agentik harness respawn --handover FILE"),
         ("   On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>`"
          " in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after"
          " 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness"
-         " session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, paste the"
-         " `cd <repo> && agy -r <successor_cid>` command printed by the banner.\n", ""),
+         " session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, copy the full"
+         " attach line including `-i` and its prompt when present.\n", ""),
     ),
 }
 

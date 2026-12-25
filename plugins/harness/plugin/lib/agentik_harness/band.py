@@ -1066,16 +1066,25 @@ def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
 
 
 def classify_auggie_band(used_ratio, prefs=None):
-    """Classify Auggie credit usage ratio into `(band, action, max_workers, routine_only)`."""
+    """Route by Auggie credits alone, using the configured model tiers."""
     prefs = prefs or {}
     pacing = prefs.get("pacing") or {}
     alignment = prefs.get("alignment") or {}
+    models = (prefs.get("models") or {}).get("agy") or {}
+    base = _unknown_band("auggie", models)
+    if used_ratio is None:
+        return base
+    base["source_available"] = True
+    cd = int(pacing.get("paced_cooldown_seconds", 90))
+    frontier = models.get("frontier", "pro")
+    workhorse = models.get("workhorse", "flash")
     res_7d = float(pacing.get("reserve_7d", 0.95))
     con_7d = float(pacing.get("conserve_max_7d", 0.85))
     steady_5h = float(pacing.get("steady_max_5h", 0.65))
     frac = max(0.0, min(1.0, float(used_ratio)))
     if frac >= res_7d:
         return {
+            **base,
             "band": "reserve",
             "max_workers": 0,
             "routine_only": True,
@@ -1083,21 +1092,26 @@ def classify_auggie_band(used_ratio, prefs=None):
         }
     if frac >= con_7d:
         return {
+            **base,
             "band": "conserve",
+            "design_model": workhorse, "cooldown_seconds": 2 * cd,
             "max_workers": 1,
             "routine_only": bool(pacing.get("routine_pivot_in_conserve", True)),
             "action": "step down model tier and pivot to well-scoped implementation and NICE_TO_HAVE.md items",
         }
     if frac >= steady_5h:
-        cd = int(pacing.get("paced_cooldown_seconds", 90))
         return {
+            **base,
             "band": "paced",
+            "design_model": frontier, "cooldown_seconds": cd,
             "max_workers": 1,
             "routine_only": False,
             "action": "1 serial worker, fast workhorse builds, %ds cooldown between packets" % cd,
         }
     return {
+        **base,
         "band": "steady",
+        "design_model": frontier, "build_model": workhorse,
         "max_workers": int(alignment.get("max_parallel_workers", 1)),
         "routine_only": False,
         "action": "continue",
@@ -1556,10 +1570,6 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     active_host = explicit_host or env_host or ("" if cfg_host == "auto" else cfg_host)
     if not active_host and (env.get("AUGGIE_SESSION_ID") or env.get("AUGMENT_SESSION_ID")):
         active_host = "auggie"
-    if active_host == "auggie" and not env.get("AGENTIK_AGY_USAGE_JSON"):
-        raw_usage, source = None, "unavailable"
-    else:
-        raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     auggie_usage = read_auggie_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     # Explicit conversation and transcript arguments belong to Antigravity hooks.
     agy_hook = bool(conversation_id or transcript_path)
@@ -1573,22 +1583,13 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         or meter_text((meter or {}).get("parent_cid"))
         or transcript_parent_cid(conversation_id, transcript_path, env=env)
     )
-    active_model = model or meter_text((meter or {}).get("model")) or env.get("ANTIGRAVITY_MODEL")
-    band_info = classify_band(raw_usage, prefs=prefs, model=active_model)
     if active_host == "auggie":
-        if auggie_usage.get("used_ratio") is not None:
-            aug_cls = classify_auggie_band(auggie_usage["used_ratio"], prefs=prefs)
-            band_info.update({
-                "band": aug_cls["band"],
-                "bucket": "auggie",
-                "source_available": True,
-                "max_workers": aug_cls["max_workers"],
-                "routine_only": aug_cls["routine_only"],
-                "action": aug_cls["action"],
-            })
-        else:
-            band_info["bucket"] = "auggie"
-            band_info["source_available"] = False
+        source = auggie_usage.get("source") or "unavailable"
+        band_info = classify_auggie_band(auggie_usage.get("used_ratio"), prefs=prefs)
+    else:
+        raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
+        active_model = model or meter_text((meter or {}).get("model")) or env.get("ANTIGRAVITY_MODEL")
+        band_info = classify_band(raw_usage, prefs=prefs, model=active_model)
     if transcript_path or (conversation_id and meter is None):
         meter, _ = update_meter(
             conversation_id=conversation_id,

@@ -4,6 +4,7 @@ import json
 import os
 import select
 import signal
+import subprocess
 import sys
 import termios
 import threading
@@ -40,7 +41,7 @@ if os.path.exists(log):
 step = plan[min(n, len(plan) - 1)]
 with open(log, "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "launch": os.environ.get("AGENTIK_LAUNCH_ID"),
-                         "sup": os.environ.get("AGENTIK_SUPERVISOR_PID"),
+                         "terminal": os.fstat(0).st_ino, "sup": os.environ.get("AGENTIK_SUPERVISOR_PID"),
                          "wrapper": os.environ.get("AGENTIK_INTERACTIVE_WRAPPER"),
                          "mode": os.environ.get("AGENTIK_SESSION_MODE")}) + "\n")
 base = os.path.join(os.environ["XDG_STATE_HOME"], "agentik-harness")
@@ -59,7 +60,11 @@ if cid and step.get("bind", True):
 if cid:
     sdir = os.path.join(base, "sessions", cid)
     os.makedirs(sdir, exist_ok=True)
-    meter = {"conversation_id": cid, "workspace": os.getcwd(), "agent_state": "idle"}
+    meter = {}
+    if os.path.isfile(os.path.join(sdir, "meter.json")):
+        with open(os.path.join(sdir, "meter.json")) as fh:
+            meter = json.load(fh)
+    meter.update({"conversation_id": cid, "workspace": os.getcwd(), "agent_state": "idle"})
     if step.get("successor"):
         meter.update({"handover_state": "completed", "successor_cid": step["successor"],
                       "handover_path": "/x/handover.md"})
@@ -125,7 +130,7 @@ class SessionLoopTest(HarnessBase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["argv"], ["--model", "pro", "--mode", "plan", "-i", "hello", "--add-dir", "/w"])
         self.assertEqual(calls[1]["argv"], ["--model", "pro", "--mode", "plan", "--add-dir", "/w", "-r", "conv-b"])
-        self.assertEqual(calls[0]["launch"], s.launch_id)
+        self.assertNotEqual(calls[0]["launch"], calls[1]["launch"])
         self.assertEqual(calls[0]["sup"], str(os.getpid()))
         self.assertIsNone(calls[0]["mode"])
         self.assertIn("Agentik: attached to successor conv-b from /x/handover.md\n", self.out.getvalue())
@@ -134,6 +139,38 @@ class SessionLoopTest(HarnessBase):
         self.assertEqual(doc["conversation_id"], "conv-b")
         self.assertEqual(doc["predecessor_cid"], "conv-a")
         self.assertEqual(len(doc["rotations"]), 1)
+
+    def test_switch_failures_keep_prompt_and_recovery_without_another_hop(self):
+        for i, (step, code) in enumerate(((None, 127), ({"exit": 7}, 7), ({"cid": "next-2", "exit": 9}, 9),
+                                           ({"exit": 0}, 2), ({"cid": "wrong"}, 2))):
+            with self.subTest(step=step):
+                cid, succ = "old-%d" % i, "next-%d" % i
+                patch_meter(succ, {"initial_prompt": "saved instruction"})
+                self.set_plan([{"cid": cid, "successor": succ}, step or {}])
+                # Observe the early return before a live-child polling tick.
+                s = self.sup([], poll_interval=2)
+                spawn = s.spawn
+
+                def launch():
+                    if step is None and self.calls():
+                        raise FileNotFoundError("missing")
+                    return spawn()
+
+                with mock.patch.object(s, "spawn", side_effect=launch):
+                    self.assertEqual(s.run(), code)
+                self.assertEqual(len(self.calls()), 1 if step is None else 2)
+                self.assertNotIn("attached to successor", self.out.getvalue())
+                self.assertFalse(read_meter(cid).get("successor_attached_at"))
+                self.assertFalse(read_meter(succ).get("initial_prompt_consumed"))
+                self.assertIn("agy -r %s -i 'saved instruction'" % succ, self.err.getvalue())
+                os.remove(self.log)
+
+    def test_worker_or_attached_session_never_restarts(self):
+        for key in ("parent_cid", "swarm_worker", "successor_attached_at"):
+            self.set_plan([{"cid": key, "successor": "next", "meter": {key: "worker"}}, {}])
+            self.assertEqual(self.sup([]).run(), 0)
+            self.assertEqual(len(self.calls()), 1)
+            os.remove(self.log)
 
     def test_clean_exit_without_successor_and_failed_exit_with_one(self):
         self.set_plan([{"cid": "conv-a", "exit": 0}])
@@ -191,9 +228,9 @@ class SessionLoopTest(HarnessBase):
         s = self.sup([], auto_rotate=True, quiet_seconds=0.1)
         start = time.time()
         self.assertEqual(s.run(), 0)
-        # The busy child ran to its own exit (no SIGTERM), then hopped as a clean exit.
+        # A pending approval prevents the switch even on clean exit.
         self.assertGreaterEqual(time.time() - start, 0.9)
-        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(len(self.calls()), 1)
 
     def test_auto_rotate_floor_parks_a_successor_until_manual_exit(self):
         self.set_plan([
@@ -303,7 +340,99 @@ class SessionLoopTest(HarnessBase):
         self.assertIn(b"\033[?2004l", b"".join(got))
         self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
 
+    def test_two_transfers_same_terminal_for_both_hosts(self):
+        from tests.test_auggie_session import FAKE
+        lib = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "plugin", "lib"))
+        auggie = os.path.join(self.tmp, "fake-auggie")
+        self.write(auggie, FAKE.replace("{python}", sys.executable))
+        os.chmod(auggie, 0o755)
+        self.write(os.path.join(self.repo, "handover.md"), "## Next act\nFirst check.\n")
+        env = dict(os.environ, AGY_BIN=self.agy, AUGGIE_BIN=auggie, PYTHONPATH=lib,
+                   TEST_MODE="turns", TEST_CALLS=self.log)
+        self.set_plan([{"cid": "a", "successor": "b"}, {"cid": "b", "successor": "c"}, {"cid": "c"}])
+        for host, pin, workspace, prompt in (
+                ("agy", ["--conversation-id", "a"], ["--workspace", "my folder"], ["-i", "original"]),
+                ("agy", ["--session-id=a"], ["--workspace=my folder"], ["original"]),
+                ("auggie", ["--session-id", "a"], ["--workspace", "my folder"], ["original"]),
+                ("auggie", ["--conversation-id=a"], ["--workspace=my folder"], ["original"]),
+                ("agy", ["--resume=a"], ["--cwd", "my folder"], ["--", "--original"]),
+                ("auggie", ["--resume", "a"], ["--cwd=my folder"], ["--", "--original"])):
+            flags = ["--model", "custom model", "--mode", "plan"] + workspace + ["--debug"]
+            with self.subTest(host=host, pin=pin):
+                for cid, task in (("a", None), ("b", "First check."), ("c", "Second check.")):
+                    patch_meter(cid, {"initial_prompt": task, "initial_prompt_consumed": None,
+                                      "successor_attached_at": None})
+                master, slave = os.openpty()
+                try:
+                    argv = [sys.executable, os.path.join(lib, "agentik-harness"), "session",
+                            "--driver", host, "--auto-rotate", "--"] + pin + flags + prompt
+                    output = bytearray()
+                    with subprocess.Popen(argv, cwd=self.repo, env=env, stdin=slave,
+                                          stdout=slave, stderr=slave) as proc:
+                        end = time.monotonic() + 15
+                        while proc.poll() is None and time.monotonic() < end:
+                            if select.select([master], [], [], 0.05)[0]:
+                                output.extend(os.read(master, 4096))
+                        if proc.poll() is None:
+                            proc.terminate()
+                        self.assertEqual(proc.wait(timeout=8), 0, output)
+                    calls = self.calls()
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual({c["terminal"] for c in calls}, {os.fstat(slave).st_ino})
+                    self.assertEqual({c["sup"] for c in calls}, {str(proc.pid)})
+                    args = [c["argv" if host == "agy" else "args"] for c in calls]
+                    self.assertEqual(args[0], pin + flags + prompt)
+                    for i, check in enumerate(("First check.", "Second check."), start=1):
+                        self.assertEqual(args[i][:len(flags)], flags)
+                        delimiter = ["--"] if "--" in prompt else []
+                        if host == "auggie":
+                            self.assertEqual(args[i][:-1], flags + delimiter)
+                        else:
+                            self.assertEqual(args[i][len(flags):], ["-r", "abc"[i], "-i", check] + delimiter)
+                            self.assertTrue(read_meter("abc"[i])["initial_prompt_consumed"])
+                        self.assertEqual(" ".join(args[i]).count(check), 1)
+                        self.assertNotIn("original", " ".join(args[i]))
+                    self.assertNotIn("First check.", " ".join(args[2]))
+                finally:
+                    os.close(master)
+                    os.close(slave)
+                    if os.path.exists(self.log):
+                        os.remove(self.log)
+
+    def test_native_arguments_are_unambiguous_before_launch(self):
+        from agentik_harness.auggie_session import AuggieAdapter
+
+        common = ["--model", "-m", "--add-dir", "--cwd", "--workspace", "--output-format",
+                  "--input-format", "--mode"]
+        for host, valued in (("agy", ["--permission-mode", "--settings", "--project-id",
+                                       "--environment-id", "--effort"]),
+                             ("auggie", ["--workspace-root", "--rules", "--print-file"])):
+            def kept(args):
+                if host == "agy":
+                    return strip_pinning_flags(args)
+                return AuggieAdapter(args, allow_prompt=True).flags
+
+            for name in common + valued:
+                for flag in ([name, "v"], [name + "=v"]):
+                    with self.subTest(host=host, flag=flag):
+                        self.assertEqual(kept(flag), flag)
+            for name in ("--resume", "-r", "--conversation-id", "--session-id"):
+                for pin in ([name, "a"], [name + "=a"]):
+                    with self.subTest(host=host, pin=pin):
+                        self.assertEqual(kept(pin + ["--debug", "original"]), ["--debug"])
+            self.assertEqual(kept(["--unlisted=v", "original"]), ["--unlisted=v"])
+            self.assertEqual(kept(["--debug", "--", "--original"]), ["--debug", "--"])
+            with mock.patch("subprocess.Popen") as launch:
+                rc, _, err = self.run_cli("session", "--driver", host, "--auto-rotate",
+                                          "--", "--unlisted", "ambiguous")
+                self.assertEqual(rc, 2)
+                self.assertIn("--unlisted=value", err)
+                launch.assert_not_called()
+
     def test_strip_pinning_flags(self):
+        self.assertEqual(strip_pinning_flags(["--model", "pro", "original"]), ["--model", "pro"])
+        self.assertEqual(strip_pinning_flags(["original", "--mode", "plan"]), ["--mode", "plan"])
+        self.assertEqual(strip_pinning_flags(["-i=original", "--model=pro"]), ["--model=pro"])
         self.assertEqual(
             strip_pinning_flags(["-r", "x", "--resume=y", "--conversation", "z", "-c", "--continue",
                                  "-i", "hi", "--prompt-interactive", "yo", "-p", "q", "--print=w",
@@ -391,6 +520,8 @@ class SessionLoopTest(HarnessBase):
         self.assertEqual(exec_calls[0][1], [self.agy, "--model", "pro", "-r", "conv-m2"])
         self.assertEqual(exec_calls[0][2].get("AGENTIK_LAUNCH_ID"), s.launch_id)
         self.assertNotIn("AGENTIK_INTERACTIVE_WRAPPER", exec_calls[0][2])
+        self.assertIsNone(read_meter("conv-m1").get("successor_attached_at"))
+        bind_launch("conv-m2", env=exec_calls[0][2])
         self.assertIsNotNone(read_meter("conv-m1").get("successor_attached_at"))
 
         # Already-attached successor_cid is not re-attached again on later exit
@@ -501,8 +632,7 @@ class SessionLoopTest(HarnessBase):
         # On the next hop, -i from conv-b is stripped and conv-c has no initial_prompt.
         self.assertEqual(calls[2]["argv"], ["--model", "pro", "-r", "conv-c"])
 
-        # Direct verification via exec_reattach that initial_prompt_consumed is persisted
-        # before the child starts and prevents replay on a later hop.
+        # Even exec waits for the native hook to confirm the intended conversation.
         patch_meter("conv-d", {"initial_prompt": "Orient once."})
         self.set_plan([{"cid": "conv-x", "successor": "conv-d", "exit": 0}])
         os.remove(self.log)
@@ -511,6 +641,8 @@ class SessionLoopTest(HarnessBase):
         with mock.patch("agentik_harness.session_loop.os.execvp", side_effect=lambda e, a: exec_calls.append((e, list(a)))):
             self.assertEqual(s2.run(), 0)
         self.assertEqual(exec_calls[0][1], [self.agy, "-r", "conv-d", "-i", "Orient once."])
+        self.assertFalse(read_meter("conv-d").get("initial_prompt_consumed"))
+        bind_launch("conv-d")
         self.assertTrue(read_meter("conv-d")["initial_prompt_consumed"])
 
         os.remove(self.log)
@@ -693,6 +825,8 @@ class SessionLoopTest(HarnessBase):
             "        assert cli_main(['respawn', '--charter', %r, '--mode', 'unattended'], out=io.StringIO(), err=io.StringIO()) == 0\n"
             "    handle_hook_event('Stop', {'conversationId': cid, 'cwd': %r, 'continuationActive': True}, host='agy')\n"
             "    time.sleep(%r)\n"
+            "else:\n"
+            "    bind_launch('conv-r5-succ')\n"
             "sys.exit(0)\n"
             % (
                 sys.executable,
