@@ -57,7 +57,7 @@ One meaning per term, as the agentik repositories and this site use it. Field an
 **Respawn**. Ending a session deliberately and starting a fresh one from the charter instead of compacting. The launcher runs the restart; the charter's next step starts with `RESPAWN`.
 { #respawn }
 
-**Launcher**. `agentik session run`, which starts `claude` and waits for a respawn marker. It restarts Claude Code with a fresh session ID and the same arguments, within a cap and minimum interval.
+**Launcher**. `agentik session run` starts Claude Code by default. Choose Codex, agy or Auggie with `--host`. Claude Code and Codex restart after a requested handoff, within a restart cap and minimum interval. For agy and Auggie, the harness switches to the next session after the current one becomes idle.
 { #launcher }
 
 **Night**. One `agentik relay run`: a plan followed by a queue loop that ends with a stop reason. It runs unattended.
