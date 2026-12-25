@@ -4408,20 +4408,29 @@ def _jobs_out_line(payload: dict, env) -> str | None:
         recs = [(p, rec) for p, rec in _jobs_open(sdir) if rec.get("watcher") is not True]
         if not any("asked" not in rec for _, rec in recs):
             return None
-        ats = sorted((rec.get("at") for _, rec in recs),
-                     key=lambda a: (0, a) if _num(a) and a == a else (1, 0))
-        n = len(ats)
-        times = ", ".join(_hhmm(a) for a in ats[:JOBS_NAMED])
+        # A task ID helps the caller check the job. It is neither a PID nor proof
+        # of completion. Never shorten or clean one into a different task ID.
+        def started(rec):
+            at = rec.get("at")
+            return (0, at) if _num(at) and at == at else (1, 0)
+
+        names = []
+        for rec in sorted((r for _, r in recs), key=started)[:JOBS_NAMED]:
+            label = _hhmm(rec.get("at"))
+            task = rec.get("task")
+            if isinstance(task, str) and len(task) <= 40 and _SID.fullmatch(task):
+                label += f" task {task}"
+            names.append(label)
+        n = len(recs)
+        times = ", ".join(names)
         if n > JOBS_NAMED:
             times += f" and {n - JOBS_NAMED} more"
         line = (f"agentik-session: {n} background {'job' if n == 1 else 'jobs'} of this "
                 f"sitting {'is' if n == 1 else 'are'} not known to have ended (started "
-                f"{times}), and the launcher's restart ends any still running. A job whose "
-                "notice has already come has ended: where each one's has, run the close again "
-                "now rather than wait, since a notice already delivered never comes again and "
-                "an unattended sitting that waits for one is never woken. Else wait for each "
-                "one's notice; or, where every one has ended or may be cut, run the close "
-                "again and it passes.")
+                f"{times}). A restart ends any still running. Check each start time and "
+                "task ID against the host's completion notices. A job whose notice has "
+                "already come has ended. If all have ended or may be stopped, run the "
+                "close again now. Otherwise wait for the outstanding notices.")
         now = time.time()
         for p, rec in recs:
             if "asked" not in rec:
