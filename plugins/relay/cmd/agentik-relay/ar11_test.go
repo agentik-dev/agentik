@@ -32,7 +32,7 @@ func TestAR11_4_NestedRunRefuses(t *testing.T) {
 		t.Cleanup(func() { spawner = old })
 		var out, errb bytes.Buffer
 		code := run([]string{"run", "--rows", "a3-machine"}, strings.NewReader(""), &out, &errb)
-		if code != exitUsage || !strings.Contains(errb.String(), "relay run: nested: never under a measurement or a sitting") {
+		if code != exitUsage || !strings.Contains(errb.String(), "relay run: nested run refused: already inside a measurement or a session") {
 			t.Fatalf("%s: exit %d, stderr %q", name, code, errb.String())
 		}
 		if len(sp.Spawns()) != 0 || len(sh.Calls()) != 0 || len(l.Written()) != 0 {

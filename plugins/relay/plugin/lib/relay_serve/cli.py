@@ -14,6 +14,7 @@ import uuid
 
 from agentik_runner import service as sv
 from agentik_runner import stream_host as sh
+from agentik_term import term
 
 from . import config, sources
 from .sources import SourceError, read_json, run_json
@@ -189,8 +190,12 @@ class Stopper:
 
 def serve(args, env, program, effects, clock):
     if "--foreground" not in args:
-        print("serve: the keep-alive form is not in this version; run serve <checkout> --profile service "
-              "--foreground", file=sys.stderr)
+        term.Term(env=env).refusal_card(
+            label="serve",
+            state="the keep-alive form is not in this version",
+            fix="agentik relay serve <checkout> --profile service --foreground",
+            next_command=True,
+        )
         return REFUSED
     checkout, chain, prompt, prof, rest = None, None, PROMPT, None, list(args)
     while rest:

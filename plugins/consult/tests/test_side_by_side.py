@@ -219,7 +219,10 @@ class SideBySide(unittest.TestCase):
                 rc, log = self.run_rule(cpus=cpus, held=missing)
                 self.assertEqual(rc, 2, log)
                 self.assertEqual(self.words(log), ["live first", "live last"], log)
-                self.assertIn("test: the floor unrun, no " + missing, log)
+                self.assertIn(
+                    f"test: minimum-Python check skipped, {missing} not found. Build it with:\n    make floor",
+                    log,
+                )
 
     def gone(self, pgid):
         try:

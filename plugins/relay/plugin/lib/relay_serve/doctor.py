@@ -29,7 +29,7 @@ def python_check(version_info, executable):
     ver = ".".join(str(p) for p in tuple(version_info)[:3])
     where = "%s at %s" % (ver, executable or "an unknown path")
     if tuple(version_info)[:2] < FLOOR:
-        return _check("python", "fail", "%s, under the floor of %d.%d" % (where, FLOOR[0], FLOOR[1]))
+        return _check("python", "fail", "%s, under the minimum of %d.%d" % (where, FLOOR[0], FLOOR[1]))
     return _check("python", "ok", where)
 
 

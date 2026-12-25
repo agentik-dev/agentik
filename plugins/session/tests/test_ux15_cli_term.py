@@ -130,3 +130,34 @@ def test_ledger_table_and_gate_screen_rendering():
     st = {"running": [], "queued": [], "done": [], "runner": None}
     lines = gate.render_status(st, term_inst=t_screen)
     assert any("none yet" in term.visible(ln) for ln in lines)
+
+
+def test_all_help_surfaces_clean():
+    import re
+    p = cli.build_parser()
+    banned = re.compile(r"\b(sittings?|floor|doors?|lanes?|seats?|words?|kits?|pins?)\b", re.I)
+    shout = re.compile(r"\b(NOT|NEVER|MUST|ALWAYS|WARNING|ERROR|FAILED|BROKEN|UNKNOWN|REFUSED|BLOCKED|RESPAWN|CHECKPOINT|WAITING)\b")
+    emoji = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+    for name, txt in [("TOP", p.format_help())] + [(k, sp.format_help()) for k, sp in sorted(cli._verbs(p).items())]:
+        assert "\u2014" not in txt, f"em-dash in {name} --help"
+        assert not emoji.search(txt), f"emoji in {name} --help"
+        assert not shout.search(txt), f"shouting in {name} --help: {shout.findall(txt)}"
+        cleaned = txt.replace("--floor", "").replace("respawn.floor", "").replace("history/sittings/", "")
+        assert not banned.search(cleaned), f"banned metaphor in {name} --help: {banned.findall(cleaned)}"
+
+
+def test_charter_replace_refusal_card_and_fix():
+    rc, out, err = _run("charter", "close", "--replace")
+    assert rc == 2 and out == ""
+    assert "charter --replace works only with `open`, not `close`." in err
+    assert 'agentik session charter open --replace "<goal>"' in err
+
+
+def test_die_code_1_copy_safe_fix():
+    err = io.StringIO()
+    with redirect_stderr(err):
+        with pytest.raises(SystemExit) as exc:
+            cli._die("unknown profile 'bogus'", code=1, fix="agentik session profile")
+    assert exc.value.code == 1
+    lines = err.getvalue().splitlines()
+    assert lines == ["error: unknown profile 'bogus'", "    agentik session profile"]

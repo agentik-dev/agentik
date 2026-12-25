@@ -99,7 +99,7 @@ func TestAR32A_1_OneOrchestratorPerQueue(t *testing.T) {
 		{"two", two, "p", "a second orchestrator row; o is"},
 		{"a dependant", orchRow + "  - id: a3-machine\n    packet: design/packets/a3-machine.md\n    depends_on: [o]\n", "a3-machine", "depends on the orchestrator row o"},
 		{"a base", orchRow + "  - {id: a3-machine, packet: design/packets/a3-machine.md, base: o}\n", "a3-machine", "depends on the orchestrator row o"},
-		{"a sitting's id", orchRow + "  - {id: O.12, packet: design/packets/a3-machine.md}\n", "O.12", "the name of a sitting of o"},
+		{"a sitting's id", orchRow + "  - {id: O.12, packet: design/packets/a3-machine.md}\n", "O.12", "the name of a session of o"},
 	} {
 		q, err := loadAR32A(t, orchHead+c.src)
 		if err != nil {

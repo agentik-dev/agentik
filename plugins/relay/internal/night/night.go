@@ -101,7 +101,7 @@ const RowVar = "RELAY_ROW"
 // ErrNested: Run refuses a night under a measurement or a sitting (the run
 // guard, relay-r1 §15, AR11; R6 §3 C4): RELAY_MEASURE_DEPTH or RELAY_ROW
 // set. A pre-check like an invalid plan: nothing staged, nothing spawned.
-var ErrNested = errors.New("nested: never under a measurement or a sitting")
+var ErrNested = errors.New("nested run refused: already inside a measurement or a session")
 
 // Nested reports whether getenv puts this process under a measurement or a
 // sitting; nil is never nested.
