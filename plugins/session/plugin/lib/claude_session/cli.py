@@ -1114,8 +1114,9 @@ def cmd_charter(args) -> int:
               + shlex.quote(os.path.abspath(path)))
         # S39: the then: line stays byte-stable for its callers; the optional state is said
         # beside it, on stderr.
-        print("note: add --state <file> to that checkpoint to hand the successor its state "
-              "(optional; its shape is in RUNBOOK \"Restarting a sitting\")", file=sys.stderr)
+        if not _codex_checkpoint():
+            print('See RUNBOOK "Restarting a sitting" for the state file rules.',
+                  statefile.ADVICE, sep="\n", file=sys.stderr)
     return 0
 
 
@@ -2241,6 +2242,11 @@ def _commit_named(workdir: str, paths: list, msg: str, given=None) -> str | None
          f"checkpoint --commit {again}", code)
 
 
+def _codex_checkpoint() -> bool:
+    return bool(os.environ.get("AGENTIK_HOST") == "codex" or os.environ.get("AGENTIK_CODEX_CHAIN")
+                or os.environ.get("CODEX_THREAD_ID"))
+
+
 def cmd_checkpoint(args) -> int:
     paths = list(getattr(args, "paths", None) or [])
     if args.commit and not paths:
@@ -2251,8 +2257,7 @@ def cmd_checkpoint(args) -> int:
     if getattr(args, "waiting_owner", False) and args.respawn:
         _die("checkpoint --waiting-owner marks a pause for the owner and is never a RESPAWN "
              "close; drop one of the two flags", 2)
-    if (os.environ.get("AGENTIK_HOST") == "codex" or os.environ.get("AGENTIK_CODEX_CHAIN")
-            or os.environ.get("CODEX_THREAD_ID")):
+    if _codex_checkpoint():
         from . import codex_chain
         if not args.commit or args.state or args.waiting_owner:
             _die("Codex checkpoint needs --commit FILE --respawn --charter FILE", 2)
@@ -2320,6 +2325,7 @@ def cmd_checkpoint(args) -> int:
     if respawn:                                         # s2-stop-hook-names-respawn R3
         print(f"past the checkpoint line: close with `{respawn}` in a foreground call of its "
               "own, the charter's Next act opening RESPAWN:")
+        print(statefile.ADVICE, file=sys.stderr)
     if mark:
         sid, path, sha, src = mark
         _state_handoff(sid, src)
@@ -3757,7 +3763,7 @@ class _Parser(argparse.ArgumentParser):
     def print_help(self, file=None):
         target = sys.stdout if file is None else file
         t = _make_term(_ACTIVE_FLAGS, out=target, err=sys.stderr)
-        t.help_page(self.format_help(), version=SEMVER, tool_name="agentik session")
+        _show_help(t, self.format_help())
 
     def _get_value(self, action, arg_string):
         return super()._get_value(action, arg_string.lstrip("\0"))
@@ -3986,7 +3992,9 @@ def build_parser() -> argparse.ArgumentParser:
     cm.add_argument("--in-job", metavar="DIR", help=argparse.SUPPRESS)  # the queued call's job
     cm.set_defaults(func=cmd_commit)
 
-    cp = sub.add_parser("checkpoint", help="mark a handoff-ready point")
+    cp = sub.add_parser("checkpoint", help="mark a handoff-ready point",
+                        formatter_class=argparse.RawDescriptionHelpFormatter,
+                        epilog="Codex checkpoints do not accept --state.\n" + statefile.ADVICE)
     cp.add_argument("paths", nargs="*",
                     help="with --commit, each path to commit, as git takes it from the cwd")
     cp.add_argument("-m", "--message")
@@ -4008,7 +4016,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="mark the session as paused for the owner's reply or a command in the "
                          "owner's terminal, so the next Stop below the handover line passes")
     cp.add_argument("--state", metavar="FILE",
-                    help="with --respawn, optional: the session's state for its successor "
+                    help="Claude Code only, optional with --respawn: state for the successor "
                          "(a title line, then ## Helpers, ## Gates, ## Last acts and ## Read "
                          "first, under 8192 bytes), checked, then copied to the chain home")
     cp.add_argument("--pending-gate", action="append", default=[], metavar="ID",
@@ -4769,6 +4777,17 @@ exit codes:
 """
 
 
+def _show_help(t: term.Term, text: str) -> None:
+    # On a terminal, help_page treats the timestamp's colon as a section heading.
+    # Print the example literally in both checkpoint help and the combined page.
+    before, example, after = text.partition(statefile.EXAMPLE)
+    t.help_page(before, version=SEMVER, tool_name="agentik session")
+    if example:
+        t.put(example + "\n", err=False)
+        if after.strip():
+            t.help_page(after.removeprefix("\n"), version=SEMVER, tool_name="agentik session")
+
+
 def _run_help(rest: list[str], parser: argparse.ArgumentParser, t: term.Term) -> int:
     topic = rest[1] if len(rest) > 1 else ""
     if not topic:
@@ -4782,7 +4801,7 @@ def _run_help(rest: list[str], parser: argparse.ArgumentParser, t: term.Term) ->
         for name, sp in _verbs(parser).items():
             if name not in HIDDEN_VERBS:
                 chunks.append(sp.format_help().rstrip())
-        t.help_page("\n\n".join(chunks), version=SEMVER, tool_name="agentik session")
+        _show_help(t, "\n\n".join(chunks))
         return 0
     if topic in _verbs(parser):
         parser.parse_args([topic, "--help"])

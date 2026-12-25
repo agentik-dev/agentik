@@ -47,6 +47,7 @@ from pathlib import Path
 from . import (bashrules, budget, charter, gate, harness, install, instructionguard, instructions,
                ledger, lineguard, meter, policystore, records, resolver, rules, sessionconfig,
                shellreader, store, workflowguard)
+from .state import ADVICE as STATE_ADVICE
 from .budget import CLEAR, EXHAUSTED, RESERVE, UNKNOWN, WINDDOWN
 
 SPAWNING_TOOLS = {"Agent", "Task", "Workflow"}
@@ -4784,7 +4785,9 @@ def respawn_line(sid, env) -> str | None:
 def _respawn_named(sid, env) -> str:
     """R4: the cadence reminder's clause past the checkpoint line, else ""."""
     line = respawn_line(sid, env) if isinstance(sid, str) else None
-    return f" Past the checkpoint line the close is the respawn form: `{line}`." if line else ""
+    if not line:
+        return ""
+    return f" Past the checkpoint line the close is the respawn form: `{line}`.\n{STATE_ADVICE}"
 
 
 def _supervised(sid, env) -> bool:
@@ -4837,14 +4840,15 @@ def _respawn_stop(payload: dict, env) -> dict:
         if not high and marked:
             return passes()
         pct = int(min(max(float(m.get("pct_context")), float(m.get("pct_turns"))), 999.0))
+        advice = "\n" + STATE_ADVICE
         if not _supervised(sid, env):
-            return passes({"systemMessage": RESPAWN_UNSUPERVISED.format(pct=pct, line=line)})
+            return passes({"systemMessage": RESPAWN_UNSUPERVISED.format(pct=pct, line=line) + advice})
         if _latched(sdir):
-            return passes({"systemMessage": RESPAWN_LATCHED.format(line=line)})
+            return passes({"systemMessage": RESPAWN_LATCHED.format(line=line) + advice})
         if not _latch_set(sdir):
-            return passes({"systemMessage": RESPAWN_UNSAVED.format(line=line)})
+            return passes({"systemMessage": RESPAWN_UNSAVED.format(line=line) + advice})
         return {"decision": "block", "reason": RESPAWN_STOP.format(
-            pct=pct, line=line, wait="" if high else WAIT_CLAUSE)}
+            pct=pct, line=line, wait="" if high else WAIT_CLAUSE) + advice}
     except Exception:                                   # noqa: BLE001
         return {}
 

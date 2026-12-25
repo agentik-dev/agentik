@@ -54,3 +54,10 @@ def test_skill_sections_and_ceiling():
     assert "  - Bash(agentik-session *)\n  - Read\n" in head
     for word in ("CHECKPOINT", "EXIT", "charter open", "charter check", "charter close"):
         assert word in text
+
+
+def test_checkpoint_examples_match_the_validated_help():
+    from claude_session import state
+    assert state.check(state.EXAMPLE) == []
+    for path in (COMMANDS / "checkpoint.md", SKILL, ROOT / "RUNBOOK.md"):
+        assert "\n" + state.EXAMPLE + "\n" in path.read_text(), path

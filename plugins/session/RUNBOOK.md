@@ -1102,7 +1102,7 @@ hang-up the launcher writes nothing more to the terminal).
   "<text>" <file>`, then commit the charter (close prints the line, which
   runs as is from any cwd: `next: git -C <dir> add -- <name> && git -C <dir>
   commit -m "charter: the exit taken" -- <name>`, `<dir>` the charter's
-  absolute directory), then write the state file, then `agentik session
+  absolute directory), then optionally write the state file, then `agentik session
   checkpoint --respawn --charter <file> --state <s>` (close prints it as its
   `then:` line, without the optional `--state`), run in a foreground Bash
   call of its own as the last act. A background call returns before the
@@ -1127,12 +1127,28 @@ hang-up the launcher writes nothing more to the terminal).
   an untracked one never; a git call that fails or times out goes on with a
   note. An exit line left uncommitted leaves main dirty, and holds every
   sibling that merges only into a clean main.
+For Claude Code, the optional `--state <s>` file can start from this example.
+Replace the ID, date, time, lists and path. Codex checkpoints omit `--state`.
+
+```markdown
+# State for the successor of demo, 2026-01-12 09:30
+## Helpers
+- none
+## Gates
+- none
+## Last acts
+- none
+## Read first
+- README.md lines 1-5
+- read nothing else before the first act
+```
+
 - The state file is the sitting's own word to its successor, since no hook
   sees a helper return or a gate finish. The checkpoint checks its shape:
   - the first line is `# State for the successor of <sid-short>, <YYYY-MM-DD>
     <HH:MM>`, a date and time that parse;
   - then exactly four sections, in this order, each a bulleted list (every
-    line opens on `- `) or the one line `- none`: `## Helpers` (each open
+    line opens on `- `). Only the first three allow `- none` alone. `## Helpers` (each open
     helper: its name, its scratch directory, what it is doing, what wakes the
     sitting), `## Gates` (each gate in flight: id, repo, result path), `## Last
     acts` (at most three lines, each opening on a commit sha: `- <sha> what it

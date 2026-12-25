@@ -7,14 +7,22 @@ disable-model-invocation: true
 
 !`agentik-session checkpoint $ARGUMENTS`
 
-The output confirms the checkpoint and resets the prompt counter behind the
-checkpoint nudge. A checkpoint means the work is committed or durably recorded
-and the charter (session handoff file) is current, so the session can be handed off now. If it
-refuses because no session is set, say so; `--commit <paths...>` commits the
-named paths and nothing else (another writer's staged file stays out), and
-`--commit` with no path is refused.
+Report the result or missing session. Success resets the prompt counter.
+Keep the charter current and work durable. `--commit` requires paths and commits only those.
+This command cannot confirm a RESPAWN close. As the final act run
+`agentik-session checkpoint --respawn --charter <file>` in its own foreground
+Bash call on the main thread, then end the turn. Background closes are refused.
+In Claude Code, optionally add `--state <s>` to that call. Adapt this sample for `<s>`.
 
-A RESPAWN close is not marked here: this command makes no tool call, and only a
-main-thread Bash call run in the foreground confirms the mark (a background one is
-refused). Run `agentik-session checkpoint --respawn --charter <file>` in a
-foreground Bash call of its own as the session's last act, then end the turn.
+```markdown
+# State for the successor of demo, 2026-01-12 09:30
+## Helpers
+- none
+## Gates
+- none
+## Last acts
+- none
+## Read first
+- README.md lines 1-5
+- read nothing else before the first act
+```
