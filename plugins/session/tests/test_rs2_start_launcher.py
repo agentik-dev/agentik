@@ -417,8 +417,27 @@ def test_nested_fix_preserves_numeric_profile(desk, monkeypatch):
     rc, out, err = _start("--max-turns", "5", "5")
     assert rc == 2 and out == "" and desk.execs == desk.chains == []
     assert shlex.split(err.split("fix", 1)[1]) == [
-        "agentik", "session", "start", "--max-turns", "5", "--nested", "5",
+        "agentik", "session", "start", "--nested", "--max-turns", "5", "5",
     ]
+
+
+def test_nested_fix_keeps_repeated_turn_limits(desk, monkeypatch):
+    monkeypatch.setenv(DEPTH, "1")
+    _user("profiles:\n  5: {description: numeric}\n")
+    args = ["--max-turns", "5", "--max-turns", "5", "5"]
+    rc, out, err = _start(*args)
+    assert rc == 2 and out == "" and desk.execs == desk.chains == []
+    assert shlex.split(err.split("fix", 1)[1]) == [
+        "agentik", "session", "start", "--nested", *args,
+    ]
+
+
+def test_nested_fix_never_changes_a_multiline_prompt(desk, monkeypatch):
+    monkeypatch.setenv(DEPTH, "1")
+    rc, out, err = _start("-n", "orchestrator", "--", "line 1\nline 2")
+    assert rc == 2 and out == "" and desk.execs == desk.chains == []
+    assert "Add --nested after start in your original command." in err
+    assert "agentik session start" not in err and "line 1" not in err
 
 
 def test_r4_the_help_says_it(desk, capsys):

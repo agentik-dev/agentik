@@ -406,21 +406,21 @@ def cmd_start(args) -> int:
              "nothing started.", 2, fix=f"unset {launch.DEPTH_VAR}")
     child = here + 1
     if child > launch.MAX_DEPTH and not args.nested:
-        # Keep the original order, global flags and any separator before forwarded arguments.
+        # A profile can also be an option value. If ambiguous, insert after the
+        # verb so we never split an option from its value or cross a separator.
         given = args.start_argv
         first = given.index("start") + 1
-        at = given.index(args.config, first)
-        # A numeric profile can also be the preceding --max-turns value. Check the
-        # preceding option with global flags removed, just as the parser saw it.
-        parsed = args.raw_argv
-        previous = parsed[parsed.index(args.config, parsed.index("start") + 1) - 1]
-        if previous.startswith("--m") and "--max-turns".startswith(previous):
-            at = given.index(args.config, at + 1)
-        if "--" in given[first:at]:
-            at = given.index("--", first)
-        _die(f"this would start a session at depth {child} ({launch.DEPTH_VAR}="
-             f"{child - 1} here); a started session does not start another.", 2,
-             fix=shlex.join(["agentik", "session", *given[:at], "--nested", *given[at:]]))
+        at = first
+        if given[first:].count(args.config) == 1:
+            at = given.index(args.config, first)
+            if "--" in given[first:at]:
+                at = first
+        fix = shlex.join(["agentik", "session", *given[:at], "--nested", *given[at:]])
+        reason = (f"this would start a session at depth {child} ({launch.DEPTH_VAR}="
+                  f"{child - 1} here); a started session does not start another.")
+        if term.clean(fix) != fix:
+            _die(reason + " Add --nested after start in your original command.", 2)
+        _die(reason, 2, fix=fix)
     try:
         l = launch.build(cfg, args.claude_args)
     except (launch.LaunchError, ValueError) as e:
