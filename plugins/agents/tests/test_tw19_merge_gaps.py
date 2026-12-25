@@ -114,8 +114,8 @@ class LastInclude(U.Fixture):
             sem=threading.BoundedSemaphore(1), count_lock=threading.Lock(), running=0, most=0,
             stop=threading.Event(), event=lambda *a, **k: None, progress=lambda *a, **k: None,
             check_run=check_run, wall_sec=60, memory_mb=512, env={},
-            job=types.SimpleNamespace(dirs=[]), key=None, wrap=None,
-            roots=types.SimpleNamespace(home=home))
+            job=types.SimpleNamespace(dirs=[]), reads=[], key=None, wrap=None,
+            roots=types.SimpleNamespace(home=home))   # reads: verify's Context, check.read
 
     def assert_config(self, rec):
         self.assertEqual(rec["merged"], ["c1-01", "c1-02", "c1-03"])
