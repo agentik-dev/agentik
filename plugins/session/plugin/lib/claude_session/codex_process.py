@@ -4,6 +4,10 @@ import subprocess
 import sys
 from contextlib import contextmanager
 
+from agentik_term import term
+
+_EXIT_ALT_SCREEN = "\x1b[?1049l"
+
 
 @contextmanager
 def awake(enabled=True):
@@ -28,6 +32,7 @@ def awake(enabled=True):
 def restore_screen():
     if os.isatty(1):
         try:
-            os.write(1, b"\x1b[?1049l\x1b[?25h\x1b[0m")
+            seq = (_EXIT_ALT_SCREEN + term.SHOW_CURSOR + term.RESET).encode("ascii")
+            os.write(1, seq)
         except OSError:
             pass

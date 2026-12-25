@@ -171,7 +171,7 @@ def test_n33_t8_replace_is_read_only_with_open(repo):
     a = _open("A goal")
     for action, args in (("close", ["--exit", "x"]), ("check", [str(a)])):
         rc, out, err = run("charter", action, "--replace", *args)
-        assert rc == 2 and f"--replace is read only with open, not {action}" in err, err
+        assert rc == 2 and f"--replace works only with `open`, not `{action}`." in err, err
     assert _exits(a) == 0
 
 

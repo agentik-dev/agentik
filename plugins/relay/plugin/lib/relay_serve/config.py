@@ -168,7 +168,7 @@ def floors(values, sources):
     for k, floor in FLOORS.items():
         if values[k] < floor:
             where = sources.get(k, ("default", "the default"))[1]
-            raise ConfigError("%s: serve.%s %g is under its floor of %d seconds" % (where, k, values[k], floor))
+            raise ConfigError("%s: serve.%s %g is under its minimum of %d seconds" % (where, k, values[k], floor))
 
 
 def describe(checkout, home):

@@ -16,7 +16,7 @@ func TestAK8W_1_RespokenSummaries(t *testing.T) {
 	}
 	set := ak8Settings(t, m)
 	want := map[string]string{
-		"allowed_tools": "The tools a row's sitting may use without asking, passed to Claude Code as written.",
+		"allowed_tools": "The tools a row's session may use without asking, passed to Claude Code as written.",
 		"merge":         "Not read by this tool: each row's own merge decides how its branch lands.",
 	}
 	for key, w := range want {

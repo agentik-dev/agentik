@@ -47,7 +47,7 @@ func TestVerbs(t *testing.T) {
 		{[]string{"attach", "nosuchrow"}, exitUsage, "", "relay attach: no night\n"},
 		{[]string{"stop"}, exitUsage, "", "relay stop: no night under "},
 		{[]string{"kill", "a8"}, exitUsage, "", "relay kill: no night under "},
-		{[]string{"resume", "nosuchrow"}, exitUsage, "", "relay resume: row nosuchrow: no sitting in the ledger\n"},
+		{[]string{"resume", "nosuchrow"}, exitUsage, "", "relay resume: row nosuchrow: no session in the ledger\n"},
 		{[]string{"resume", "--json"}, exitOK, `{"night":"","resume":[]}` + "\n", ""},
 	}...)
 	for _, r := range table {

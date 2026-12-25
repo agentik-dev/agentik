@@ -213,9 +213,9 @@ def test_s19_respawn_needs_its_charter(tmp_path, monkeypatch):
     f = _charter_file(tmp_path / "c.md")
     monkeypatch.chdir(tmp_path)        # rs1 R3: no records state of the clone, as its siblings
     rc, _, err = run("checkpoint", "--respawn")
-    assert rc == 2 and "--charter" in err and len(err.splitlines()) == 1
+    assert rc == 2 and "--charter" in err and "fix" in err
     rc, _, err = run("checkpoint", "--charter", str(f))
-    assert rc == 2 and "--respawn" in err and len(err.splitlines()) == 1
+    assert rc == 2 and "--respawn" in err and "fix" in err
     assert not _marker().exists()
     rc, _, err = run("checkpoint", "--respawn", "--charter", str(f))  # the positive control
     assert rc == 0 and _marker().exists(), err
@@ -455,8 +455,10 @@ def _s22_closed(f):
 
 
 def _s22_refused(rc, err, f, g):
-    assert rc == 2 and len(err.splitlines()) == 1, err
-    assert err.strip().endswith(f"{f} is not committed; commit it first: {_s22_remedy(f)}"), err
+    lines = err.splitlines()
+    assert rc == 2 and len(lines) == 2, err
+    assert lines[0].endswith(f"{f} is not committed; nothing recorded."), err
+    assert _s22_remedy(f) in lines[1], err
     assert not _marker().exists() and _counter() == 5
     assert g("rev-list", "--count", "HEAD").strip() == "1"
 
@@ -525,7 +527,7 @@ def test_s22_refusal_remedy_runs_verbatim(tmp_path, monkeypatch, where):
     rel = os.path.relpath(f, cwd)
     rc, _, err = run("checkpoint", "--respawn", "--charter", rel)
     assert rc == 2 and not _marker().exists(), err
-    remedy = err.strip().split("commit it first: ", 1)[1]
+    remedy = err.splitlines()[1].split("fix", 1)[1].strip()
     r = subprocess.run(["sh", "-c", remedy], cwd=cwd, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert g("status", "--porcelain", "--", f.name) == ""
@@ -638,7 +640,7 @@ def test_s39_a_faulty_state_refuses_the_checkpoint(tmp_path, monkeypatch, text, 
 def test_s39_state_refusals_write_nothing(tmp_path, monkeypatch):
     f, s = _s39_files(tmp_path, monkeypatch)
     rc, _, err = run("checkpoint", "--state", s)
-    assert rc == 2 and "--respawn" in err and len(err.splitlines()) == 1, err
+    assert rc == 2 and "--respawn" in err and "fix" in err, err
     rc, _, err = run("checkpoint", "--respawn", "--charter", f, "--state",
                      str(tmp_path / "missing.md"))
     assert rc == 2 and "missing.md" in err and len(err.splitlines()) == 1, err

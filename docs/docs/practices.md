@@ -1,8 +1,8 @@
 # Practices
 
-This page groups twenty-six practices for long-running and multi-agent Claude Code work by the research question each answers. Each row tells you what to do, why, the evidence level with its sources, and the agentik tool that automates it, if one does.
+This page groups twenty-six practices for long-running and multi-agent Claude Code work by research question. Each row states the action, rationale, evidence level with sources, and automating tool if one exists.
 
-Measured evidence supports the direction of three: a fresh context from a short brief,[^laban] fan-out only for decomposable work,[^kim] and sign-off outside the reviewer.[^huang] A fourth, checking a "done" claim against a tool result, rests on a measured false-success rate; the effect of checking is not measured.[^advani] In the other rows a measurement backs one part of the reason at most, and the rest rests on the vendor's documentation, dated October 2026, or on reports. The Evidence column says conjecture for any part with no outside evidence: an owner's rule, or this site's extrapolation from a narrower finding.
+Measured studies support the direction of three practices: fresh context from a short brief[^laban], fan-out only for decomposable work[^kim], and sign-off outside the reviewer[^huang]. A fourth, verifying "done" claims against tool output, rests on a measured false-success rate; the verification effect itself is unmeasured[^advani]. Other rows rely on October 2026 vendor documentation, reports, or partial measurements. The Evidence column marks conjecture wherever no outside evidence exists, including owner rules and extrapolations.
 
 <ul class="ev-legend" aria-label="Evidence levels">
 <li><span class="ev ev-measured">measured</span></li>
@@ -12,7 +12,7 @@ Measured evidence supports the direction of three: a fresh context from a short 
 <li><span class="ev ev-conjecture">conjecture</span></li>
 </ul>
 
-The five evidence levels; the [method](method.md#the-evidence-levels) defines each.
+The five evidence levels are defined in [method](method.md#the-evidence-levels).
 
 ## Length (question 1)
 
@@ -27,8 +27,8 @@ The five evidence levels; the [method](method.md#the-evidence-levels) defines ea
 | Practice | Why | Evidence | Tool |
 |---|---|---|---|
 | **Write the handoff to a file before the window fills: the goal, the decisions, the ruled-out approaches, the next step.** | Compaction keeps the gist and loses the specifics; Anthropic's own harness work carried state in a progress file and git, and a Claude Code engineer advises a clear with a written brief | <span class="ev ev-reported">reported</span>[^harnesses][^sessionmgmt] | [agentik-session](tools/session.md): the charter |
-| **Keep exact values and file lists in files, not in summaries.** | In Anthropic's cookbook, one compaction run kept 3 of 3 high-level facts and lost 3 of 3 obscure values; in Factory's own evaluation, the artifact trail scored lowest for every compressor tested | <span class="ev ev-measured">measured</span>[^cookbook][^factory] | [agentik-decisions](tools/decisions.md): the ledger; [agentik-relay](tools/relay.md): the ledger line per sitting |
-| **Decide the compaction policy per sitting, and set `idleCompaction` to match.** | Idle compaction is on by default from version 2.1.290; in an interactive session with the one-hour cache, it runs after about 54 idle minutes above 200,000 tokens | <span class="ev ev-documented">documented</span>[^settings] | [agentik-session](tools/session.md): the PreCompact hook |
+| **Keep exact values and file lists in files, not in summaries.** | In Anthropic's cookbook, one compaction run kept 3 of 3 high-level facts and lost 3 of 3 obscure values; in Factory's own evaluation, the artifact trail scored lowest for every compressor tested | <span class="ev ev-measured">measured</span>[^cookbook][^factory] | [agentik-decisions](tools/decisions.md): the ledger; [agentik-relay](tools/relay.md): the ledger line per session |
+| **Decide the compaction policy per session, and set `idleCompaction` to match.** | Idle compaction is on by default from version 2.1.290; in an interactive session with the one-hour cache, it runs after about 54 idle minutes above 200,000 tokens | <span class="ev ev-documented">documented</span>[^settings] | [agentik-session](tools/session.md): the PreCompact hook |
 
 ## Memory (question 3)
 
@@ -83,11 +83,11 @@ The five evidence levels; the [method](method.md#the-evidence-levels) defines ea
 | **Open each report with the outcome in one sentence, and keep errors and failing output whole.** | An Army writing regulation and the federal plain-language guidelines put the bottom line first; Claude Code's Concise style keeps errors whole | <span class="ev ev-documented">documented</span>[^army][^gsa][^outputstyles] | [agentik-respeak](tools/respeak.md): the bluf mode |
 | **Check a "done" claim against a tool result before a person reads it.** | One benchmark found that 75.8 percent of failed runs with an explicit status claim claimed success | <span class="ev ev-measured">measured</span> for the rate;[^advani] <span class="ev ev-conjecture">conjecture</span> for the effect of checking | [agentik-relay](tools/relay.md): the gate reads the result, not the claim |
 
-## Cost lanes (question 10)
+## Billing paths (question 10)
 
 | Practice | Why | Evidence | Tool |
 |---|---|---|---|
-| **Pick the credential per run, and know what each lane turns off.** | A key or gateway credential replaces the login and its plan limits; Remote Control is off under a non-Anthropic base URL | <span class="ev ev-documented">documented</span>[^auth][^gateway][^gatewayconnect] | [agentik-agents](tools/agents.md): the three lanes |
+| **Pick the credential per run, and know what each billing path turns off.** | A key or gateway credential replaces the login and its plan limits; Remote Control is off under a non-Anthropic base URL | <span class="ev ev-documented">documented</span>[^auth][^gateway][^gatewayconnect] | [agentik-agents](tools/agents.md): the three billing paths |
 | **Sweep effort before switching models or adding a router.** | Anthropic's guidance calls an effort sweep the cheapest experiment and the baseline any multi-model strategy must beat; several routers did not reliably beat the best single model | <span class="ev ev-documented">documented</span>, vendor advice;[^costintel] <span class="ev ev-measured">measured</span> for the routers[^routerbench] | [agentik-agents](tools/agents.md): the router clamps effort on local routes |
 
 ## Sources

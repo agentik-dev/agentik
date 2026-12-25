@@ -75,12 +75,12 @@ func TestRL1_9_ServePass(t *testing.T) {
 		t.Errorf("from PATH: exit %d, %q", rc, out.String())
 	}
 
-	// neither: one line naming make install, exit 3
+	// neither: copy-safe refusal naming make install, exit 3
 	os.Remove(filepath.Join(onPath, serveName))
 	var stderr bytes.Buffer
 	rc := run([]string{"say", "made-hq", "x"}, strings.NewReader(""), &bytes.Buffer{}, &stderr)
-	if rc != 3 || strings.Count(stderr.String(), "\n") != 1 || !strings.Contains(stderr.String(), "make install") {
-		t.Errorf("no Python side: exit %d, %q; want 3 and one line naming make install", rc, stderr.String())
+	if rc != 3 || !strings.Contains(stderr.String(), "\n    make install\n") {
+		t.Errorf("no Python side: exit %d, %q; want 3 and copy-safe 4-space make install line", rc, stderr.String())
 	}
 
 	var u bytes.Buffer

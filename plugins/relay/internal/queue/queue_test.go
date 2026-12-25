@@ -108,7 +108,7 @@ func TestFaults(t *testing.T) {
 		"a3-machine":      "duplicate id",
 		"a4-other":        "id is not the packet's file stem a4-schemas",
 		"a5-effects-plan": "merge-on-green needs base main, not a4-other",
-		"a6-stage-gate":   "device is empty; want never or the owner's words",
+		"a6-stage-gate":   "device is empty; want never or the owner's instructions",
 		"a7-spawn-stream": "packet refuse-budget: row budget: want",
 		"a9-merge":        "packet internal/packet/testdata/a9-merge.md: missing | merge \"fast-forward\"; want branch-only or merge-on-green",
 	}
