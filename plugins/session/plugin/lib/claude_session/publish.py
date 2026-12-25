@@ -412,7 +412,7 @@ def record_proves(root, repo, s, form=False):
         key = gate.repo_key(repo)
         found = next(((n, r) for n, r in land.check_records(root)
                       if want and r.get("key") == key and r.get("tree") == want
-                      and not r.get("subdirectory")), None)
+                      and not land.subdirectory_check(r)), None)
         if found is None:
             return None
         gid, rec = found

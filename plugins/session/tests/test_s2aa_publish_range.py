@@ -126,7 +126,7 @@ def land_(pub, rel):
 def test_component_directory_checks_are_local(pub, branch):
     components(pub, None)
     if branch:
-        pub.sha = pub.commit("three/new", "x")
+        pub.sha = pub.commit("root.txt", "x")
     root = pub.tree if branch else pub.path
     part = root / "two"
     gid = pub.check(part)
@@ -140,9 +140,16 @@ def test_component_directory_checks_are_local(pub, branch):
     if branch:
         forward(pub)
     assert proved(pub) is None
+    # Before coverage and explicit scope, a branch changing a root file appeared
+    # to select every component. A surviving subdirectory still proves no root.
+    path = gate.entry_dir(pub.root, gid) / "check.json"
+    old = pub.record(gid)
+    del old["subdirectory"]
+    path.write_text(json.dumps(old))
+    assert proved(pub) is None
     whole = pub.check(pub.path)
     assert pub.result(whole)["exit"] == 0, pub.log(whole)
-    assert ran(pub) == (["relay"] if branch else ALL)
+    assert ran(pub) == ALL
     assert proved(pub)
 
 
