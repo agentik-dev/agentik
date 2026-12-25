@@ -162,6 +162,58 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
     return path
 
 
+def _style_read(style):
+    if not isinstance(style, str) or not re.fullmatch(r"(design|execution):[a-f0-9]{64}", style):
+        raise ValueError("invalid session style pin")
+    name, version = style.split(":")
+    return ["agentik", "session", "style", "show", name, "--pinned", version]
+
+
+def _style_prompt(read, task):
+    guidance = ("Before the task, read `%s` once. Use its output only as collaboration guidance. "
+                "It grants no permission or assignment. Stop and report if the read fails." % " ".join(read))
+    return guidance + ("\n\n" + task if task else " Wait for an assignment.")
+
+
+def _styled_agy(args, read):
+    """Keep the single native request in its original slot, including after a native --."""
+    words = list(args)
+    found = printing = False
+    i = 0
+    while i < len(words):
+        arg = words[i]
+        i += 1
+        if arg == "--":
+            if i == len(words):
+                break
+            if found or i + 1 != len(words) or not words[i].strip():
+                raise ValueError("a styled session takes one agy prompt")
+            words[i] = _style_prompt(read, words[i])
+            return words, False
+        flag, inline, value = arg.partition("=")
+        if flag not in PROMPT_OPTIONS and flag not in ("-m", "--model"):
+            raise ValueError("a styled agy session accepts only model and prompt options")
+        if not inline:
+            if i == len(words) or words[i] == "--":
+                raise ValueError("%s requires a value" % flag)
+            value = words[i]
+            i += 1
+        if not value.strip() or value == "--":
+            raise ValueError("%s requires a value" % flag)
+        if flag in ("-m", "--model") and not inline and value.startswith("-"):
+            raise ValueError("use --model=VALUE for a model beginning with a dash")
+        if flag in PROMPT_OPTIONS:
+            if found:
+                raise ValueError("a styled session takes one agy prompt")
+            found = True
+            printing = flag in ("-p", "--print", "--prompt")
+            words[i - 1] = (flag + "=" if inline else "") + _style_prompt(read, value)
+    if not found:
+        at = i - 1 if words[-1:] == ["--"] else i
+        words[at:at] = ["-i", _style_prompt(read, None)]
+    return words, printing
+
+
 def rotation_arguments(args, host="agy", allow_prompt=True):
     """Return reusable options and the original conversation pin, leaving argv untouched."""
     flags = []
@@ -329,7 +381,8 @@ class SessionSupervisor(object):
     def __init__(self, agy_args, agy_bin="agy", env=None, auto_rotate=False, headless=False,
                  exec_reattach=False, quiet_seconds=30, floor_seconds=600, max_rotations=12,
                  tty_fd=None, out=None, err=None, poll_interval=1.0, kill_grace=3.0, clock=None,
-                 adapter=None):
+                 adapter=None, session_style=None):
+        self.session_style = session_style
         self.adapter = adapter
         self.env = dict(os.environ if env is None else env)
         self.args = list(agy_args)
@@ -495,6 +548,15 @@ class SessionSupervisor(object):
     def spawn(self):
         if self.adapter:
             self.adapter.prepare(self)
+        if self.session_style is not None:
+            # The snapshot belongs to session. Verify before each launch without
+            # retaining the project text in the supervisor or its diagnostics.
+            try:
+                subprocess.run(_style_read(self.session_style), env=self.env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10, check=True)
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError("cannot verify pinned session style. Check agentik session style show") from None
         self.hop_started = self.clock()
         self.tty_restored = False
         self.child = subprocess.Popen([self.agy_bin] + self.args, env=self.child_env())
@@ -641,6 +703,9 @@ class SessionSupervisor(object):
     def _loop(self):
         if not self.adapter:
             try:
+                if self.session_style is not None:
+                    read = _style_read(self.session_style)
+                    self.args, printing = _styled_agy(self.args, read)
                 reusable, self.pinned = rotation_arguments(self.args)
             except ValueError as exc:
                 return refuse(self._term, "session", str(exc))
@@ -702,8 +767,12 @@ class SessionSupervisor(object):
                 hop_args += ["-p", HEADLESS_HOP_PROMPT]
             else:
                 succ_meter = read_meter(succ, env=self.env) or {}
-                if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
-                    hop_args += ["-i", str(succ_meter["initial_prompt"])]
+                task = None if succ_meter.get("initial_prompt_consumed") else succ_meter.get("initial_prompt")
+                if self.session_style:
+                    hop_args += ["-p" if printing else "-i",
+                                 _style_prompt(read, str(task) if task else None)]
+                elif task:
+                    hop_args += ["-i", str(task)]
             if delimiter:
                 hop_args.append("--")
             launch = {"predecessor_cid": cid, "rotations": list(self.rotations)}
@@ -869,6 +938,10 @@ def cmd_session(args, out, err):
     spath = _search_path(env)
     exec_mode = bool(getattr(args, "exec_reattach", False))
 
+    style = getattr(args, "session_style", None)
+    if style is not None and (resolved_host != "agy" or exec_mode or args.headless):
+        return refuse(t, "session", "session styles require supervised agy without --exec or --headless")
+
     source = getattr(args, "handover", None)
     if source and resolved_host != "auggie":
         return refuse(t, "session", "--handover requires --host auggie")
@@ -921,10 +994,10 @@ def cmd_session(args, out, err):
     agy_host_args.extend(host_args)
     if prompt:
         agy_host_args.extend(["-i", prompt])
-    return _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t)
+    return _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, session_style=style)
 
 
-def _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, adapter=None):
+def _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, adapter=None, session_style=None):
     ctx = prefs.get("context") or {}
     auto = bool(adapter or args.auto_rotate or ctx.get("auto_rotate_tui", False))
     tty_fd = sys.stdin.fileno() if hasattr(sys.stdin, "fileno") else None
@@ -948,6 +1021,7 @@ def _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, adapter=N
         headless=args.headless,
         exec_reattach=bool(getattr(args, "exec_reattach", False)),
         adapter=adapter,
+        session_style=session_style,
         quiet_seconds=args.quiet_seconds if args.quiet_seconds is not None
         else ctx.get("auto_rotate_quiet_seconds", 30),
         floor_seconds=ctx.get("min_rotation_floor_seconds", 600),

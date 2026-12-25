@@ -666,6 +666,7 @@ def build_parser():
     )
     p_sess.add_argument("--handover", "--charter", metavar="FILE",
                         help="start fresh Auggie work from a handover's Next act")
+    p_sess.add_argument("--session-style", help=argparse.SUPPRESS)
     p_sess.add_argument("--auto-rotate", action="store_true",
                         help="also switch hands-free after the handover sits idle (default: "
                              "context.auto_rotate_tui)")
@@ -907,7 +908,7 @@ def _insert_passthrough_separator(argv):
     """
     sess_own = (
         {"--auto-rotate", "--headless", "--exec", "--harness-help", "--park", "-h", "--help"},
-        {"--driver", "--host", "--handover", "--charter", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
+        {"--driver", "--host", "--session-style", "--handover", "--charter", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
     )
     own = {
         "session": sess_own,
