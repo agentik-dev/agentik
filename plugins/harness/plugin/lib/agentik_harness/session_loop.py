@@ -55,11 +55,19 @@ __all__ = [
     "strip_pinning_flags",
 ]
 
-# Flags that pin a conversation or a first prompt; dropped on every hop.
-PIN_WITH_VALUE = frozenset({
-    "-r", "--resume", "--conversation", "-i", "--prompt-interactive", "-p", "--print", "--prompt",
-})
+# The native option arities include the forms recognized by the process observer.
+CONVERSATION_OPTIONS = frozenset({"-r", "--resume", "--conversation", "--conversation-id", "--session-id"})
+PROMPT_OPTIONS = frozenset({"-i", "--prompt-interactive", "-p", "--print", "--prompt"})
 PIN_BARE = frozenset({"-c", "--continue"})
+COMMON_VALUED = frozenset({
+    "-m", "--model", "--mode", "--add-dir", "--cwd", "--workspace", "--output-format", "--input-format",
+})
+HOST_VALUED = {
+    "agy": COMMON_VALUED | {"--project-id", "--environment-id", "--permission-mode", "--settings", "--effort"},
+    "auggie": COMMON_VALUED | {"--workspace-root", "--rules", "--print-file"},
+}
+HOST_SWITCHES = frozenset({"--debug", "--sandbox", "--dangerously-skip-permissions",
+                           "--help", "-h", "--version", "-v", "--verbose", "--quiet", "-q"})
 TERM_RESET = "\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[?25h\033[?1049l"
 HEADLESS_HOP_PROMPT = (
     "Report in three lines what you have done since the handover and what `Next act` is now; "
@@ -154,40 +162,53 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
     return path
 
 
-def strip_pinning_flags(args):
-    """Drop `-r/--resume/--conversation`, `-c/--continue`, `-i`, and `-p` (with values)."""
-    out = []
-    words = iter(args)
-    maybe_value = False
-    for arg in words:
-        follows_option, maybe_value = maybe_value, False
+def rotation_arguments(args, host="agy", allow_prompt=True):
+    """Return reusable options and the original conversation pin, leaving argv untouched."""
+    flags = []
+    pinned = None
+    valued = HOST_VALUED[host]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
         if arg == "--":
+            # The native delimiter protects a positional request even if it looks like a flag.
+            if host == "auggie" and len(args) - i > int(allow_prompt):
+                raise ValueError("supervised Auggie takes one initial prompt")
+            flags.append(arg)
             break
-        if arg in PIN_BARE:
-            continue
-        if arg in PIN_WITH_VALUE:
-            next(words, None)
-            continue
-        if arg.partition("=")[0] in PIN_WITH_VALUE:
-            continue
         if not arg.startswith("-"):
-            # Preserve option values, but never replay a standalone initial request.
-            if follows_option:
-                out.append(arg)
+            if host == "auggie" and (not allow_prompt or i < len(args)):
+                raise ValueError("use the session -i option for supervised Auggie prompts")
             continue
-        out.append(arg)
-        maybe_value = "=" not in arg and arg not in ("--sandbox", "--dangerously-skip-permissions")
-    return out
+        name, inline, value = arg.partition("=")
+        if name in PIN_BARE:
+            continue
+        if host == "auggie" and name in PROMPT_OPTIONS:
+            raise ValueError("use the session -i option for supervised Auggie prompts")
+        if name in CONVERSATION_OPTIONS or name in PROMPT_OPTIONS or name in valued:
+            if not inline:
+                if i == len(args) or args[i] == "--":
+                    raise ValueError("%s requires a value" % name)
+                value = args[i]
+                i += 1
+            if name in CONVERSATION_OPTIONS:
+                pinned = value
+            elif name in valued:
+                flags.append(arg)
+                if not inline:
+                    flags.append(value)
+            continue
+        if not inline and name not in HOST_SWITCHES and i < len(args) and not args[i].startswith("-"):
+            raise ValueError("ambiguous %s argument. Use %s=value for an option value "
+                             "or %s -- PROMPT for a switch and an initial request" % (name, name, name))
+        flags.append(arg)
+    return flags, pinned
 
 
-def _pinned_conversation(args):
-    for i, arg in enumerate(args):
-        if arg in ("-r", "--resume", "--conversation") and i + 1 < len(args):
-            return args[i + 1]
-        for flag in ("--resume=", "--conversation="):
-            if arg.startswith(flag):
-                return arg[len(flag):]
-    return None
+def strip_pinning_flags(args):
+    """Return the agy options that apply to every conversation."""
+    return rotation_arguments(args)[0]
 
 
 def _meter_bound_conversation(launch_id, env=None):
@@ -334,6 +355,7 @@ class SessionSupervisor(object):
         self.tty_restored = False
         self.stop_signal = None
         self.pending = None
+        self.pinned = None
         self._pending_exec = None
 
     # terminal state
@@ -371,7 +393,7 @@ class SessionSupervisor(object):
             self.adapter.child_env(env)
         return env
 
-    def bound_conversation(self, allow_pin=True):
+    def bound_conversation(self):
         path = launch_path(self.launch_id, self.env)
         try:
             with open(path, encoding="utf-8") as fh:
@@ -381,13 +403,12 @@ class SessionSupervisor(object):
             cid = None
         if cid and valid_conversation_id(cid):
             return cid
-        if not allow_pin:
+        if self.pending:
             expected = self.pending[1]
             target = read_meter(expected, self.env) or {}
             return expected if target.get("launch_id") == self.launch_id else None
-        pinned = _pinned_conversation(self.args)
-        if pinned and valid_conversation_id(pinned):
-            return pinned
+        if self.pinned and valid_conversation_id(self.pinned):
+            return self.pinned
         return _meter_bound_conversation(self.launch_id, self.env)
 
     def successor(self):
@@ -412,7 +433,7 @@ class SessionSupervisor(object):
         if not self.pending:
             return True
         cid, succ, meter = self.pending
-        if self.bound_conversation(allow_pin=False) != succ:
+        if self.bound_conversation() != succ:
             return False
         if not _mark_attached(cid, succ, self.env):
             return False
@@ -618,6 +639,15 @@ class SessionSupervisor(object):
         return rc
 
     def _loop(self):
+        if not self.adapter:
+            try:
+                reusable, self.pinned = rotation_arguments(self.args)
+            except ValueError as exc:
+                return refuse(self._term, "session", str(exc))
+            # Insert the new native options before the host's own delimiter.
+            delimiter = reusable[-1:] == ["--"]
+            if delimiter:
+                reusable.pop()
         while True:
             try:
                 self.spawn()
@@ -666,13 +696,16 @@ class SessionSupervisor(object):
             self.pending = (cid, succ, meter)
             # The old launch record and the requested -r are not proof of attachment.
             self.launch_id = str(uuid.uuid4())
-            hop_args = strip_pinning_flags(self.args) + ["-r", succ]
+            self.pinned = succ
+            hop_args = reusable + ["-r", succ]
             if self.headless:
                 hop_args += ["-p", HEADLESS_HOP_PROMPT]
             else:
                 succ_meter = read_meter(succ, env=self.env) or {}
                 if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
                     hop_args += ["-i", str(succ_meter["initial_prompt"])]
+            if delimiter:
+                hop_args.append("--")
             launch = {"predecessor_cid": cid, "rotations": list(self.rotations)}
             if self.exec_reattach:
                 launch["exec_successor"] = succ

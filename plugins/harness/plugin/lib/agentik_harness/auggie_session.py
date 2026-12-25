@@ -11,7 +11,7 @@ import uuid
 from . import auggie_meter, drivers
 from .band import modify_meter, patch_meter, read_meter, session_dir, state_dir, valid_conversation_id
 from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt, waiting_act
-from .session_loop import MIN_USER_TURNS
+from .session_loop import MIN_USER_TURNS, rotation_arguments
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
 START_TIMEOUT = 30
@@ -274,22 +274,7 @@ class AuggieAdapter:
     """Use a positional initial instruction, never a resume or continuation token."""
 
     def __init__(self, flags, source=None, allow_prompt=False):
-        self.flags = []
-        remaining = iter(flags)
-        for token in remaining:
-            name = token.split("=", 1)[0]
-            if name in ("--resume", "--continue", "-r", "-c", "--session-id"):
-                if "=" not in token and name not in ("-c", "--continue"):
-                    next(remaining, None)
-                continue
-            if allow_prompt and not token.startswith("-") and next(remaining, None) is None:
-                # A native positional prompt belongs only to the initial argv.
-                break
-            if name in ("-p", "--print", "--prompt", "-i") or not token.startswith("-"):
-                raise ValueError("use the session -i option for supervised Auggie prompts")
-            self.flags.append(token)
-            if name in ("--model", "-m", "--workspace-root", "--rules", "--mode") and "=" not in token:
-                self.flags.append(next(remaining, ""))
+        self.flags, _ = rotation_arguments(flags, host="auggie", allow_prompt=allow_prompt)
         self.used = set()
         self.previous = None
         self.expected = None

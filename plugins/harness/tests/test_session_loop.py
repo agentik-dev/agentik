@@ -350,15 +350,22 @@ class SessionLoopTest(HarnessBase):
         env = dict(os.environ, AGY_BIN=self.agy, AUGGIE_BIN=auggie, PYTHONPATH=lib,
                    TEST_MODE="turns", TEST_CALLS=self.log)
         self.set_plan([{"cid": "a", "successor": "b"}, {"cid": "b", "successor": "c"}, {"cid": "c"}])
-        patch_meter("b", {"initial_prompt": "First check."})
-        patch_meter("c", {"initial_prompt": "Second check."})
-        flags = ["--model", "custom model", "--mode", "plan"]
-        for host, prompt in (("agy", ["-i", "original"]), ("auggie", ["original"])):
-            with self.subTest(host=host):
+        for host, pin, workspace, prompt in (
+                ("agy", ["--conversation-id", "a"], ["--workspace", "my folder"], ["-i", "original"]),
+                ("agy", ["--session-id=a"], ["--workspace=my folder"], ["original"]),
+                ("auggie", ["--session-id", "a"], ["--workspace", "my folder"], ["original"]),
+                ("auggie", ["--conversation-id=a"], ["--workspace=my folder"], ["original"]),
+                ("agy", ["--resume=a"], ["--cwd", "my folder"], ["--", "--original"]),
+                ("auggie", ["--resume", "a"], ["--cwd=my folder"], ["--", "--original"])):
+            flags = ["--model", "custom model", "--mode", "plan"] + workspace + ["--debug"]
+            with self.subTest(host=host, pin=pin):
+                for cid, task in (("a", None), ("b", "First check."), ("c", "Second check.")):
+                    patch_meter(cid, {"initial_prompt": task, "initial_prompt_consumed": None,
+                                      "successor_attached_at": None})
                 master, slave = os.openpty()
                 try:
                     argv = [sys.executable, os.path.join(lib, "agentik-harness"), "session",
-                            "--driver", host, "--auto-rotate", "--"] + flags + prompt
+                            "--driver", host, "--auto-rotate", "--"] + pin + flags + prompt
                     output = bytearray()
                     with subprocess.Popen(argv, cwd=self.repo, env=env, stdin=slave,
                                           stdout=slave, stderr=slave) as proc:
@@ -374,20 +381,53 @@ class SessionLoopTest(HarnessBase):
                     self.assertEqual({c["terminal"] for c in calls}, {os.fstat(slave).st_ino})
                     self.assertEqual({c["sup"] for c in calls}, {str(proc.pid)})
                     args = [c["argv" if host == "agy" else "args"] for c in calls]
-                    self.assertEqual(args[0], flags + prompt)
+                    self.assertEqual(args[0], pin + flags + prompt)
                     for i, check in enumerate(("First check.", "Second check."), start=1):
                         self.assertEqual(args[i][:len(flags)], flags)
-                        self.assertEqual(args[i][-1].count(check), 1)
-                        self.assertNotIn("original", " ".join(args[i]))
-                        if host == "agy":
-                            self.assertEqual(args[i][len(flags):-1], ["-r", "abc"[i], "-i"])
+                        delimiter = ["--"] if "--" in prompt else []
+                        if host == "auggie":
+                            self.assertEqual(args[i][:-1], flags + delimiter)
+                        else:
+                            self.assertEqual(args[i][len(flags):], ["-r", "abc"[i], "-i", check] + delimiter)
                             self.assertTrue(read_meter("abc"[i])["initial_prompt_consumed"])
-                    self.assertNotIn("First check.", args[2][-1])
+                        self.assertEqual(" ".join(args[i]).count(check), 1)
+                        self.assertNotIn("original", " ".join(args[i]))
+                    self.assertNotIn("First check.", " ".join(args[2]))
                 finally:
                     os.close(master)
                     os.close(slave)
                     if os.path.exists(self.log):
                         os.remove(self.log)
+
+    def test_native_arguments_are_unambiguous_before_launch(self):
+        from agentik_harness.auggie_session import AuggieAdapter
+
+        common = ["--model", "-m", "--add-dir", "--cwd", "--workspace", "--output-format",
+                  "--input-format", "--mode"]
+        for host, valued in (("agy", ["--permission-mode", "--settings", "--project-id",
+                                       "--environment-id", "--effort"]),
+                             ("auggie", ["--workspace-root", "--rules", "--print-file"])):
+            def kept(args):
+                if host == "agy":
+                    return strip_pinning_flags(args)
+                return AuggieAdapter(args, allow_prompt=True).flags
+
+            for name in common + valued:
+                for flag in ([name, "v"], [name + "=v"]):
+                    with self.subTest(host=host, flag=flag):
+                        self.assertEqual(kept(flag), flag)
+            for name in ("--resume", "-r", "--conversation-id", "--session-id"):
+                for pin in ([name, "a"], [name + "=a"]):
+                    with self.subTest(host=host, pin=pin):
+                        self.assertEqual(kept(pin + ["--debug", "original"]), ["--debug"])
+            self.assertEqual(kept(["--unlisted=v", "original"]), ["--unlisted=v"])
+            self.assertEqual(kept(["--debug", "--", "--original"]), ["--debug", "--"])
+            with mock.patch("subprocess.Popen") as launch:
+                rc, _, err = self.run_cli("session", "--driver", host, "--auto-rotate",
+                                          "--", "--unlisted", "ambiguous")
+                self.assertEqual(rc, 2)
+                self.assertIn("--unlisted=value", err)
+                launch.assert_not_called()
 
     def test_strip_pinning_flags(self):
         self.assertEqual(strip_pinning_flags(["--model", "pro", "original"]), ["--model", "pro"])
