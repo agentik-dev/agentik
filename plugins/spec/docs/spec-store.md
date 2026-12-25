@@ -31,8 +31,13 @@ up.
 
 A store exists where the top holds `SPEC.md` whose front matter says `format: spec/1`. A
 `SPEC.md` of another form, or a `spec` that is no folder, is refused. The first `propose`
-makes the store: `SPEC.md` and the line `spec/log.jsonl merge=union` in `.gitattributes`, so
-that two clones' log lines merge. It makes the store beside a ledger too, whatever the ledger
+makes the store: `SPEC.md`, and the line `spec/log.jsonl merge=union` in `.gitattributes`, so
+that two clones' log lines merge, only where no tracked rule already merges `spec/log.jsonl` by
+union (git's answer from the index, with no user or system attributes file and no rule in
+`info/attributes`); where one does, its first line says so and no `.gitattributes` is written.
+Run from inside a component the root marketplace file registers, a first `propose` without
+`--repo` makes no store at the top: it is refused, nothing written, and `--repo` makes the top's
+on purpose. It makes the store beside a ledger too, whatever the ledger
 folder holds, and opens, lists and writes no file of that folder. The two tools' numbers run
 apart: a new store's first draft is spec record 1 whatever numbers the ADRs hold. A store made
 from a ledger's statements export is made by `agentik spec adopt`

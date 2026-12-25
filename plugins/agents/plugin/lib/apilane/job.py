@@ -20,7 +20,12 @@ DEFAULT_PROFILE = "review"
 LABEL_MAX = 80
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}\Z")
 KEYS = ("schema", "id", "budget_usd", "dirs", "shards", "max_shard_usd", "jobs",
-        "timeout_sec", "tag", "repo", "from", "check", "resume")
+        "timeout_sec", "tag", "repo", "from", "check", "resume", "provider")
+# The keys the lane alone writes: `providers`, the provider each shard was shown on, in shard order,
+# and `kinds`, the kind each had, null where no record says (`choose.choices` refuses a job that
+# would now run on another of either). A caller's job needs none.
+LANE_KEYS = ("providers", "kinds")
+PROVIDER_KINDS = ("anthropic", "endpoint")
 # The keys only a writing job holds (design/32 A4); `from` is `from_branch` on the Job.
 WRITE_KEYS = ("repo", "from")
 WRITERS_ID_MAX = 55     # al20 R3: a job of several writers names `<id>-NN` branches
@@ -29,7 +34,7 @@ WRITERS_ID_WHY = (" is too long for a job of several writers, which names its br
 DEFAULT_FROM = "main"
 SHARD_KEYS = ("label", "type", "prompt", "fable", "check", "from")
 # al21b R1: a writing job's `check`; a shard's `check` holds `commands` alone
-CHECK_KEYS = ("commands", "env", "wall_sec", "memory_mb", "rounds", "jobs")
+CHECK_KEYS = ("commands", "env", "read", "wall_sec", "memory_mb", "rounds", "jobs")
 CHECK_ROUNDS = (1, 5)
 DEFAULT_ROUNDS = 3
 DEFAULT_CHECK_JOBS = 1
@@ -44,7 +49,10 @@ Shard = collections.namedtuple("Shard", "label type prompt fable check from_ref"
                                defaults=(False, None, None))
 Job = collections.namedtuple(
     "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch check "
-    "resume", defaults=(None, None, None, None, None))
+    "resume provider providers kinds", defaults=(None,) * 8)
+# `provider`: the name of a provider the user's file declares (`choose.choices`), None where the
+# job names none. Such a job may leave `budget_usd` out: it is then None, and a plan whose shards
+# are key-billed all the same refuses it.
 # al25 R4, R6: a resumed job's `resume`, {from, first, base, kept}: the job it came from, the first
 # job's id, the first job's `from_sha` and the kept helpers' branches
 RESUME_KEYS = ("from", "first", "base", "kept", "labels", "order")
@@ -138,6 +146,17 @@ def _check(value, jobs):
             for k, v in env.items()):
         raise _shape("check.env", "kind")
     out["env"] = dict(env)
+    # folders the check alone reads and nothing of it writes, each under the variable that names it
+    read = value.get("read", {})
+    if not isinstance(read, dict) or not all(
+            isinstance(k, str) and ENV_NAME.match(k) and isinstance(v, str) and v and "\0" not in v
+            for k, v in read.items()):
+        raise _shape("check.read", "kind")
+    for name in read:
+        if name in env:
+            raise _shape("check.read.%s" % name, "twice")
+    if read:
+        out["read"] = dict(read)
     for key in ("wall_sec", "memory_mb"):
         if value.get(key) is not None:
             v = value[key]
@@ -167,6 +186,16 @@ def shard_check(job, shard):
     return c["commands"] if c else None
 
 
+def check_view(job):
+    """(the folders the job's check reads, its variables): the job's `dirs` and `env`, then each
+    folder of `check.read` and the variable that names it, by its real path, which is the one the
+    sandbox opens. The helpers' own turns are handed `dirs` alone."""
+    c = getattr(job, "check", None) or {}
+    read = {k: os.path.realpath(v) for k, v in (c.get("read") or {}).items()}
+    return (list(getattr(job, "dirs", ()) or ()) + list(read.values()),
+            dict(c.get("env") or {}, **read))
+
+
 def has_check(job):
     """True where any shard of the job runs a check."""
     return any(shard_check(job, s) for s in job.shards)
@@ -176,7 +205,7 @@ def check_obj(c):
     """A job's check as its JSON form, as `from_obj` reads it back (a detached child's)."""
     if not c:
         return None
-    return {k: ([list(a) for a in v] if k == "commands" else (dict(v) if k == "env" else v))
+    return {k: ([list(a) for a in v] if k == "commands" else (dict(v) if k in ("env", "read") else v))
             for k, v in c.items()}
 
 
@@ -191,7 +220,7 @@ def from_obj(obj, *, types=None):
     if not isinstance(obj, dict):
         raise _shape("job", "object")
     for key in obj:
-        if key not in KEYS:
+        if key not in KEYS + LANE_KEYS:
             raise _shape(key, "unknown")
     if "schema" in obj and obj["schema"] != SCHEMA:
         raise _shape("schema", "value")
@@ -205,9 +234,15 @@ def from_obj(obj, *, types=None):
     tag = obj.get("tag")
     if tag is not None and (not isinstance(tag, str) or not ID_RE.match(tag)):
         raise JobError("job.tag", tag=tag)
-    if obj.get("budget_usd") is None:
+    provider = obj.get("provider")
+    if "provider" in obj and not isinstance(provider, str):
+        raise _shape("provider", "kind")
+    if provider == "":
+        raise _shape("provider", "empty")
+    if obj.get("budget_usd") is None and provider is None:
         raise _shape("budget_usd", "missing")
-    budget = float(_positive(obj, "budget_usd", None))
+    budget = _positive(obj, "budget_usd", None)
+    budget = None if budget is None else float(budget)
     dirs = obj.get("dirs", [])
     if not isinstance(dirs, list) or not all(isinstance(d, str) and d for d in dirs):
         raise _shape("dirs", "kind")
@@ -298,7 +333,27 @@ def from_obj(obj, *, types=None):
     resume = _resume(obj["resume"], repo) if obj.get("resume") is not None else None
     return Job(jid, budget, tuple(dirs), tuple(shards),
                None if max_shard is None else float(max_shard), jobs, timeout, tag, repo,
-               from_branch, check, resume)
+               from_branch, check, resume, provider, _providers(obj, len(shards)),
+               _kinds(obj, len(shards)))
+
+
+def _providers(obj, count):
+    """The names of `providers`, one a shard, or None where the job has none."""
+    got = obj.get("providers")
+    if "providers" in obj and not (isinstance(got, list) and len(got) == count
+                                   and all(isinstance(n, str) and n for n in got)):
+        raise _shape("providers", "kind")
+    return tuple(got) if got else None
+
+
+def _kinds(obj, count):
+    """The kinds of `kinds`, one a shard, or None where the job has none, as one written before
+    the key was."""
+    got = obj.get("kinds")
+    if "kinds" in obj and not (isinstance(got, list) and len(got) == count
+                               and all(k is None or k in PROVIDER_KINDS for k in got)):
+        raise _shape("kinds", "kind")
+    return tuple(got) if got else None
 
 
 def named(jid, resume):
@@ -343,7 +398,9 @@ def _resume(value, repo):
 def to_obj(job):
     """The job as its JSON form, the object `from_obj` takes, each prompt whole, its id and tag
     fixed: a detached run's stdin and every run's `job.json` (al25 R3). A job's and a shard's
-    `check` and a shard's `from` ride with it."""
+    `check` and a shard's `from` ride with it. Its `providers` and their `kinds` do where one is
+    another than `anthropic`, so a job that is key-billed as ever reads as it did."""
+    shown = any(n != "anthropic" for n in getattr(job, "providers", None) or ())
     return {"schema": SCHEMA, "id": job.id, "tag": getattr(job, "tag", None),
             "budget_usd": job.budget_usd, "dirs": list(job.dirs),
             "shards": [dict({"label": s.label, "type": s.type, "prompt": s.prompt},
@@ -355,7 +412,10 @@ def to_obj(job):
             "max_shard_usd": job.max_shard_usd, "jobs": job.jobs, "timeout_sec": job.timeout_sec,
             **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {}),
             **({"check": check_obj(job.check)} if getattr(job, "check", None) else {}),
-            **({"resume": dict(job.resume)} if getattr(job, "resume", None) else {})}
+            **({"resume": dict(job.resume)} if getattr(job, "resume", None) else {}),
+            **({"provider": job.provider} if getattr(job, "provider", None) else {}),
+            **({"providers": list(job.providers)} if shown else {}),
+            **({"kinds": list(job.kinds)} if shown and getattr(job, "kinds", None) else {})}
 
 
 def _decode(text):

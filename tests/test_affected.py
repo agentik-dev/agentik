@@ -251,8 +251,8 @@ class CommonsReadersTest(RealTables):
     def test_a_change_of_commons_library_selects_the_components_that_read_commons(self):
         for path in ("settle.py", "new/module.py"):
             got = self.selected("packages/commons/lib/agentik_core/" + path)
-            self.assertEqual(sorted(got), ["commons", "harness", "relay", "runner", "session",
-                                           "site"], path)
+            self.assertEqual(sorted(got), ["agents", "commons", "harness", "relay", "runner",
+                                           "session", "site"], path)
             self.assertEqual(got["commons"], "changed")
 
     def test_a_changed_copy_selects_the_component_that_holds_it(self):

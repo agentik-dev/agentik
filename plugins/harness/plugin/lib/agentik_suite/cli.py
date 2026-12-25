@@ -15,9 +15,9 @@ suite's child, then a line sent to that checkout's sitting (inbox.py), and compl
 at each Tab (completion.py).
 Every verb takes --json, -q/--quiet, --no-color and -h/--help; setup, update and install-cli, the
 verbs that write, also take --dry-run and -y/--yes; config takes --changed and --user-files; doctor takes
---all; status takes paths to cover, --check, --all, and the test hooks --ps FILE and --now ISO;
+--all, and --fix [DIR] with --dry-run, which rewrites one repository's flow-form config; status takes paths to cover, --check, --all, and the test hooks --ps FILE and --now ISO;
 install-cli takes --prefix DIR; issue takes --check, --web, --not-a-duplicate and --request, and --ran,
---exit, --output, --expected, --wants, --why, --as and --draft, each with a value; init takes --kind KIND; inbox takes paths,
+--exit, --output, --expected, --wants, --why, --as and --draft, each with a value; init takes --kind KIND, or --upgrade [DIR], the same act as doctor --fix; inbox takes paths,
 numbers and --check, and `inbox answer` takes --pick LABEL or --say TEXT, each with a value under
 inbox alone (setup's and config's --pick stay switches), and --dry-run and -y/--yes. Those fourteen
 are the only flags with a value. stdout carries the answer alone; stderr the hints and errors. Exit 0 done, 1 a check said
@@ -26,7 +26,7 @@ command here). Nothing here loops; setup asks once on a terminal before its firs
 writes only its cache under ${XDG_CACHE_HOME:-~/.cache}/agentik/; status writes the same cache
 and starts each tool's status reads and ps, each under its wall, and --check starts ps at most;
 setup starts the plan's commands and writes what they write and its journal; install-cli writes
-under its prefix; doctor writes nothing itself, and starts each listed tool's own doctor; issue
+under its prefix; doctor writes nothing itself without --fix, and starts each listed tool's own doctor; issue
 drafts a report of a problem under ${XDG_STATE_HOME:-~/.local/state}/agentik-suite/issues/ and
 files it only when a person types send on the terminal device (issue.py); issues reads the open
 issues of the suite's public repos, and replies, closes and labels one through a scan that refuses
@@ -69,7 +69,10 @@ STATUS_FLAGS = (("--check", None, "check"),)
 # status's --all, a key of its own so doctor's keeps its gloss: every part, those nothing set up
 # too (row ux5-status-rows R2); STATUS_FLAGS stays inbox's as well
 STATUS_ALL_FLAGS = (("--all", None, "status_all"),)
-DOCTOR_FLAGS = (("--all", None, "all"),)
+# doctor's --fix takes --dry-run, which it refuses without; --fix and init's --upgrade are one act
+# (row s3-config-flow-to-block R4)
+DOCTOR_FLAGS = (("--all", None, "all"), ("--fix", None, "fix"), ("--dry-run", None, "dry_run"))
+UPGRADE_FLAGS = (("--upgrade", None, "upgrade"),)
 # remove's --all, a key of its own so doctor's keeps its gloss (row ak4-remove R1); the parse sets
 # both keys, ALL_FLAGS keeps doctor's, and a verb's flags are checked by the flag's spelling
 REMOVE_FLAGS = (("--all", None, "remove_all"),)
@@ -93,6 +96,7 @@ VERB_FLAGS["config"] = CONFIG_FLAGS
 VERB_FLAGS["status"] = STATUS_FLAGS + STATUS_ALL_FLAGS
 VERB_FLAGS["inbox"] = STATUS_FLAGS
 VERB_FLAGS["doctor"] = DOCTOR_FLAGS
+VERB_FLAGS["init"] = WRITE_FLAGS + UPGRADE_FLAGS
 VERB_FLAGS["remove"] = WRITE_FLAGS + REMOVE_FLAGS
 VERB_FLAGS["issue"] = WRITE_FLAGS + ISSUE_FLAGS
 VERB_FLAGS["issues"] = ISSUES_FLAGS + ISSUES_VALUES
@@ -109,7 +113,7 @@ VALUE_FLAGS = {"--ps": ("ps", "status"), "--now": ("now", "status"),  # test hoo
                "--kind": ("kind", "init")}
 HOOKS = ("--ps", "--now")  # the test hooks of VALUE_FLAGS: never offered at a Tab (row ak12-polish R4)
 ALL_FLAGS = {f: key for long, short, key in FLAGS + WRITE_FLAGS + CONFIG_FLAGS + STATUS_FLAGS + DOCTOR_FLAGS
-             + ISSUE_FLAGS + INSTALL_FLAGS + PICK_FLAGS
+             + ISSUE_FLAGS + INSTALL_FLAGS + PICK_FLAGS + UPGRADE_FLAGS
              for f in (long, short) if f}
 SWITCHES = (
     "--json", "--quiet", "-q", "--no-color",
@@ -276,7 +280,7 @@ def _flag_fault(opts, words, verb):
         flag = "--pick" if opts["pick_label"] is not None else "--say"
         return opts.get("answer_words", {}).get(flag, flag)  # `--pick=x` named whole, as at the pin (n319)
     for long, short, key in (WRITE_FLAGS + CONFIG_FLAGS + STATUS_FLAGS + DOCTOR_FLAGS + REMOVE_FLAGS + ISSUE_FLAGS
-                             + STATUS_ALL_FLAGS + INSTALL_FLAGS + PICK_FLAGS):
+                             + STATUS_ALL_FLAGS + INSTALL_FLAGS + PICK_FLAGS + UPGRADE_FLAGS):
         if opts[key] and long not in takes:
             return long
     for flag, (key, owner) in VALUE_FLAGS.items():
@@ -293,8 +297,10 @@ def _takes(verb, o, nouns):
         return False
     if verb == "help":
         return len(nouns) <= 1 and all(n in VERBS or n in HELP_TOPICS for n in nouns)
+    if verb == "doctor" and o["fix"] or verb == "init" and o["upgrade"]:
+        return init.upgrade_takes(verb, o, nouns)
     if verb in ("version", "doctor"):
-        return not nouns
+        return not nouns and not o["dry_run"]
     if verb in ("records", "scrub"):
         return len(nouns) <= 1
     if verb == "send":
@@ -427,6 +433,8 @@ class Command:
             writes = not issue.reads(words[1:])
         if verb == "issues" and not opts["help"]:  # a write offered with --dry-run alone (iw2 R1)
             writes = issues.writes(words[1:]) and not opts["dry_run"]
+        if verb == "doctor" and opts["fix"] and not opts["help"]:
+            writes = not opts["dry_run"]
         if verb == "inbox" and words[1:2] == ["answer"] and not opts["help"]:
             writes = not opts["dry_run"]  # it drives a writer verb (row in5b-inbox-answer R10)
         door = prog.form(self.env, self.tool)[0] != "typed"

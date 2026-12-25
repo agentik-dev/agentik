@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""cutover-import: the marketplace cutover takes an import, and no other repository.
+
+Usage: cutover-import TOP
+
+`make local-marketplace` runs this before any write, after the guard of `agentik_core.ancestry`,
+which judges an import and passes a repository that is none (the gate's install, which serves
+every repository, needs that). Here TOP must hold a case-exact `import.lock` at HEAD, read as a
+git object and never from the disk; else what is installed from TOP is held to no import, and
+`git init` in a plain folder would be enough for a cutover (hq ADRs 146 and 163).
+
+The table of components must also stand on the disk with HEAD's own bytes: the guards judge HEAD,
+the line after this one reads the disk's copy, and with none there it names a folder in TOP
+for each tool, which nobody judged.
+
+Exit 0: it does, and nothing is printed. Exit 1: refused, one line on stderr. Exit 2: usage, or a
+git call that failed. Nothing is written and nothing is fetched.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+from agentik_core import ancestry  # noqa: E402
+
+USAGE = "usage: cutover-import TOP"
+
+
+def stands_as_judged(import_):
+    """True where the table on the disk is a regular file with the bytes HEAD holds."""
+    ent = import_.entry(import_.open(), ancestry.COMPONENTS)
+    if not ent or ent[1] != "blob":
+        raise ancestry.InputError("no case-exact %s at HEAD" % ancestry.COMPONENTS)
+    try:
+        disk = ancestry.read_regular(os.path.join(import_.top, ancestry.COMPONENTS))
+    except OSError:
+        return False
+    return disk == import_.git("cat-file", "blob", ent[2])[1]
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1].startswith("-"):
+        sys.stderr.write(USAGE + "\n")
+        return ancestry.EXIT_ERROR
+    top = argv[1]
+    try:
+        import_ = ancestry.Ancestry(top, None, "HEAD")
+        code = ancestry.EXIT_REFUSED
+        if not import_.is_import():
+            line = ("ancestry: refused: no-import-lock: %s: no case-exact %s at HEAD, so this is no "
+                    "import, and what is installed from it cannot be checked" % (top, ancestry.LOCK))
+        elif not stands_as_judged(import_):
+            line = ("ancestry: refused: components-differ: %s: the %s on the disk is absent or not "
+                    "the one at HEAD, which alone was checked; commit it or restore it"
+                    % (top, ancestry.COMPONENTS))
+        else:
+            return ancestry.EXIT_OK
+    except Exception as exc:                      # noqa: BLE001 - fail closed, never a traceback
+        code, line = ancestry.EXIT_ERROR, "ancestry: error: %s" % (str(exc) or type(exc).__name__)
+    sys.stderr.write(ancestry.one_line(line) + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

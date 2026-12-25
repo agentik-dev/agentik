@@ -238,7 +238,7 @@ ctx = types.SimpleNamespace(
     sem=threading.BoundedSemaphore(1), count_lock=threading.Lock(), running=0, most=0,
     stop=threading.Event(), event=lambda *a, **k: None, progress=lambda *a, **k: None,
     check_run=check_run, wall_sec=60, memory_mb=512, env={}, job=types.SimpleNamespace(dirs=[]),
-    key=None, wrap=None, roots=types.SimpleNamespace(home=os.path.join(run_dir, "home")))
+    reads=[], key=None, wrap=None, roots=types.SimpleNamespace(home=os.path.join(run_dir, "home")))
 T.run(job=types.SimpleNamespace(id="c1"), repo=repo, from_sha=sha, ctx=ctx, run_dir=run_dir,
       helpers=[{"branch": "h1"}, {"branch": "h2"}], check=[["true"]])
 """

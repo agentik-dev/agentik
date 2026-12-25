@@ -15,13 +15,14 @@
 #
 # Knobs (all optional):
 #   AGENTROUTE_LISTEN         host:port the router binds (default 127.0.0.1:8787)
-#   AGENTROUTE_LOCAL_MODEL    what `local/default` resolves to (default qwen3.8:27b-mtp-q8_0)
+#   local/default goes to the provider that `local_default` names in the provider table
+#   (providers and local_default in ~/.config/agentik/agents/config.yaml); with none, the
+#   router's check fails and this launcher refuses to start.
 #   CLAUDE_LOCAL_SUBAGENT     model for subagents that name none (default: sonnet — D5 as
-#                             REVISED after measurement: the unnamed agents are the built-in
-#                             general-purpose and friends, which carry every tool in the
-#                             session — 54 tools = a 31k-token prompt = 3 minutes of prefill
-#                             per turn on the 27B, measured 2026-09-04. Local is for agents
-#                             whose tool list is small. "local/default" is still accepted if
+#                             revised: the unnamed agents are the built-in general-purpose
+#                             and friends, which carry every tool in the session, and every
+#                             tool's schema is part of each turn's prompt. Local is for agents
+#                             with a short tool list. "local/default" is still accepted if
 #                             you want it; "inherit" leaves them on the session model)
 #   CLAUDE_LOCAL_EXPLORE      "local" (default) overrides the built-in Explore agent with a
 #                             session-scoped definition on local/default at effort low — the
@@ -80,7 +81,7 @@ for line in fm.splitlines():
         meta[k.strip()] = v.strip()
 tools = [t.strip() for t in meta.get("tools", "Read, Glob, Grep").split(",") if t.strip()]
 print(json.dumps({"Explore": {
-    "description": ("Fast read-only search agent for broad fan-out searches. Runs on the LOCAL "
+    "description": ("Read-only search agent for broad fan-out searches. Runs on the LOCAL "
                     "model (free) in this session. " + meta.get("description", "")),
     "prompt": body.strip(),
     "tools": tools,
@@ -112,6 +113,12 @@ router_up() { curl -fsS -m 2 -o /dev/null -I "${ROUTER_URL}/api/hello" 2>/dev/nu
 
 STARTED=""   # the pid of a router this launcher started, until the exec hands it over
 stop_started() { if [[ -n "$STARTED" ]]; then kill "$STARTED" 2>/dev/null || true; fi; }
+
+# 0. the local default (R4): read from the provider table before a router starts or claude runs;
+# with none, the router's refusal names the two lines to write, and nothing starts
+if ! "$ROUTER_BIN" --local-default >/dev/null; then
+    die "no provider is the local default: write the two lines above, then rerun agentik agents local"
+fi
 
 # 1. router
 if ! router_up; then
@@ -182,7 +189,7 @@ ENV_ARGS=(
     "ANTHROPIC_BASE_URL=${ROUTER_URL}"
     "CLAUDE_CODE_ATTRIBUTION_HEADER=0"          # keep the attribution block out of the local prompt cache key
     "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1"        # send effort even for model ids Claude Code does not recognise
-    "API_TIMEOUT_MS=${API_TIMEOUT_MS:-1800000}" # a 27B's long turn must not trip the 10-minute default
+    "API_TIMEOUT_MS=${API_TIMEOUT_MS:-1800000}" # a local model's long turn must not trip the 10-minute default
 )
 if [[ "$SUBAGENT_MODEL" != "inherit" ]]; then
     ENV_ARGS+=("CLAUDE_CODE_SUBAGENT_MODEL=${SUBAGENT_MODEL}")   # D5 (revised): unnamed subagents default to sonnet, not local

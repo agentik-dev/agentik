@@ -19,6 +19,7 @@ import shlex
 import shutil
 import signal
 import time
+import unicodedata
 
 from . import plan, settings, sources, term, tools
 
@@ -42,9 +43,13 @@ LINE = {"missing": "status.missing", "hung": "status.hung"}
 SPEC, SPEC_READ, SPEC_ARGV = "spec", "revisions", ("status", "--check", "--json")
 SPEC_REMEDY = "agentik spec status --check"
 SPEC_SHOWN = 8  # the check's revision lines before the one that counts the rest (R5)
-SPEC_SCHEMA = re.compile(r".*/([0-9]+)\Z")
-CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")  # the reader's: C0, DEL and C1
+SPEC_SCHEMA = re.compile(r"agentik\.spec\.status-check/([0-9]+)\Z")  # the one answer counted (R3)
 TEXT_MAX = 80  # the reader's bound on a word an answer gives
+HIDDEN = ("Cc", "Cf", "Cs")  # control, format (a direction mark, a zero-width one), surrogate
+PATH_MAX = 512  # a path the check shows; a longer one gets the bare remedy (R2)
+QUOTED_MAX = 600  # the same path as shlex quotes it, so every line stays under LINE_MAX
+LINE_MAX = 1024  # the longest line the check prints for any answer of the spec tool
+REVISION_MAX = 2 ** 53  # a revision past it fails its pin (R2)
 
 
 def when(text):
@@ -113,10 +118,13 @@ def declared(env):
 
 
 def ps_argv(env):
+    """PS, else the first `ps` of an absolute PATH entry (an empty or relative entry names the
+    working folder, and the check starts nothing from it: qa2-harness-sanitization R4)."""
     if os.path.isfile(PS) and os.access(PS, os.X_OK):
         return [PS] + list(PS_ARGS)
-    found = shutil.which("ps", path=env.get("PATH", ""))
-    return [found] + list(PS_ARGS) if found else None
+    entries = [e for e in env.get("PATH", "").split(os.pathsep) if os.path.isabs(e)]
+    found = shutil.which("ps", path=os.pathsep.join(entries)) if entries else None
+    return [found] + list(PS_ARGS) if found and os.path.isabs(found) else None
 
 
 def listing(env):
@@ -137,14 +145,40 @@ def _ps_text(result):
 # ---- the spec tool's revisions (packet hr1-spec-revisions) -------------------------------------
 
 def clean(text, cap=TEXT_MAX):
-    """A text value as the reader cleans it (status_read._clean): control characters removed,
-    ends trimmed, cut at `cap` (none where None)."""
-    return CONTROL.sub("", text).strip()[:cap]
+    """A text value as the check shows it (R1): each whole escape sequence removed first
+    (term.clean), then every character of category Cc, Cf or Cs, ends trimmed, cut at `cap`
+    (none where None)."""
+    text = "".join(c for c in term.clean(text) if unicodedata.category(c) not in HIDDEN)
+    return text.strip()[:cap]
+
+
+def shown(path):
+    """The path quoted as shlex.quote quotes it, where it holds no control or format character,
+    is at most PATH_MAX characters and quotes to at most QUOTED_MAX; else None (R2)."""
+    if tools.plain(path) is None or len(path) > PATH_MAX:
+        return None
+    quoted = shlex.quote(path)
+    return quoted if len(quoted) <= QUOTED_MAX else None
+
+
+def answer_faults(answer):
+    """The pins an answer of `status --check --json` fails as a whole (R3): `schema` where it is
+    no string `agentik.spec.status-check/<n>` with n at most 1, `ok` where it is not true."""
+    faults = []
+    schema = answer.get("schema") if isinstance(answer, dict) else None
+    m = SPEC_SCHEMA.match(schema) if isinstance(schema, str) else None
+    if not m or int(m.group(1)) > 1:
+        faults.append("schema")
+    if not isinstance(answer, dict) or answer.get("ok") is not True:
+        faults.append("ok")
+    return faults
 
 
 def spec_file(cmd, env):
     """The file the finder says runs for `spec` under `env`, or None; it starts no process (R4). A
-    plugin root that is no absolute path gives a file of the working folder, so it gives none."""
+    file the finder found through an empty or relative PATH entry, or under a plugin root that is no
+    absolute path, is none: the check never starts a file of the working folder
+    (qa2-harness-sanitization R4)."""
     own = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
     if own == SPEC:
         return None
@@ -155,7 +189,8 @@ def spec_file(cmd, env):
 def revisions(answer):
     """(waiting, unreadable, fields) of an answer of `status --check --json` (R2's pins): each
     waiting entry {key, revision, path}, its key cleaned; each unreadable path as given; `fields`
-    the pins the answer failed, by key, so an answer with any reads `changed` and counts none."""
+    the pins the answer failed, by key, so an answer with any reads `changed` and counts none. A
+    key that cleans to "" or a revision past REVISION_MAX fails its pin (qa2 R1, R2)."""
     fields = []
 
     def pin(obj, key, ok):
@@ -171,9 +206,15 @@ def revisions(answer):
     def is_text(v):
         return isinstance(v, str)
 
+    def is_key(v):
+        return is_text(v) and clean(v) != ""
+
+    def is_revision(v):
+        return _number(v) and abs(v) <= REVISION_MAX
+
     waiting, unreadable = [], []
     for e in pin(answer, "waiting", is_list) or ():
-        key, rev, path = pin(e, "key", is_text), pin(e, "revision", _number), pin(e, "path", is_text)
+        key, rev, path = pin(e, "key", is_key), pin(e, "revision", is_revision), pin(e, "path", is_text)
         if key is not None and rev is not None and path is not None:
             whole = isinstance(rev, float) and rev.is_integer()
             waiting.append({"key": clean(key), "revision": int(rev) if whole else rev, "path": path})
@@ -186,15 +227,17 @@ def revisions(answer):
 
 
 def intake(path):
-    """The remedy for a waiting revision (R7): `agentik spec intake <path>`, the path quoted as
-    shlex.quote quotes, where it holds no control character; else the read's own line."""
-    return "agentik spec intake " + shlex.quote(path) if tools.plain(path) is not None else SPEC_REMEDY
+    """The remedy for a waiting revision (R7): `agentik spec intake <path>`, the path as `shown`
+    gives it; else, a path with a control character or past PATH_MAX, the read's own line."""
+    quoted = shown(path)
+    return "agentik spec intake " + quoted if quoted is not None else SPEC_REMEDY
 
 
 def spec_read(result, secs):
     """R6's object for one run of the spec file: {state, ms, waiting, unreadable}, the state `ok`,
     `timed out`, `unreadable` (it could not start, exited non-zero or printed no JSON object) or
-    `changed` (a pin failed, or a schema above 1); both lists empty unless `ok`."""
+    `changed` (a pin failed: a schema that is not the spec check's at 1 or below, or `ok` not
+    true, among them); both lists empty unless `ok`."""
     code, out, state = result
     obj = {"state": "unreadable", "ms": int(round(secs * 1000)) if secs is not None else None,
            "waiting": [], "unreadable": []}
@@ -210,9 +253,7 @@ def spec_read(result, secs):
     if not isinstance(answer, dict):
         return obj
     waiting, unreadable, fields = revisions(answer)
-    schema = answer.get("schema")
-    m = SPEC_SCHEMA.match(schema) if isinstance(schema, str) else None
-    if fields or m and int(m.group(1)) > 1:
+    if fields or answer_faults(answer):
         obj["state"] = "changed"
         return obj
     obj.update(state="ok", waiting=waiting, unreadable=unreadable)
@@ -241,8 +282,8 @@ def revision_lines(t, rev):
             text = t.text("status.revision.waiting", key=e["key"], revision=e["revision"],
                           command=intake(e["path"]))
             lines.append(("fail", [term.name(e["key"]), text], None))
-        elif tools.plain(e) is not None:
-            text = t.text("status.revision.unreadable", path=shlex.quote(e), command=SPEC_REMEDY)
+        elif shown(e) is not None:
+            text = t.text("status.revision.unreadable", path=shown(e), command=SPEC_REMEDY)
             lines.append(("fail", [term.name(SPEC), text], None))
         else:
             lines.append(("fail", [term.name(SPEC), t.text("status.revision.unreadable.bare", command=SPEC_REMEDY)], None))

@@ -36,9 +36,12 @@ DENY_PATHS = (
     "//proc/**",
 )
 
-# The flags a built argv must carry; a missing one is a bug in this module.
+# The flags a built argv must carry; a missing one is a bug in this module. The money flag is
+# required of a worker with no provider and refused for one with an endpoint, which costs nothing
+# the CLI can count.
+MONEY = "--max-budget-usd"
 INVARIANT = ("--tools", "--allowedTools", "--disallowedTools", "--permission-mode",
-             "--max-budget-usd", "--output-format")
+             MONEY, "--output-format")
 
 
 class ClaudeNone(Exception):
@@ -125,6 +128,28 @@ def with_session(argv, resume=None):
 
 def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True, lane=None):
     """The child's argv: `claude` first, `--bare` second, the type's flags, then the dirs."""
+    return _build(shard, claude=claude, dirs=dirs, run_dir=run_dir, restricted=restricted,
+                  money=[MONEY, _ceiling(ceiling_usd)], provider=None, lane=lane)
+
+
+def build_endpoint(shard, *, claude, dirs, run_dir, provider, restricted=True, ceiling_usd=None):
+    """`build` for a worker whose model is a declared endpoint (`provider.Endpoint`): its model
+    and its effort, `--max-turns` where it declares one, and no money flag. An amount, a shard
+    that asks for `fable`, or a value made for another type is an error."""
+    if provider is None:
+        raise ValueError("provider: none given")
+    if ceiling_usd is not None:
+        raise ValueError("%s: refused for a worker with a provider" % MONEY)
+    if getattr(shard, "fable", False) is True:
+        raise ValueError("fable: refused for a worker with a provider")
+    if provider.kind != getattr(shard, "type", None):
+        raise ValueError("provider: made for type %s, not %s" % (
+            provider.kind, getattr(shard, "type", None)))
+    return _build(shard, claude=claude, dirs=dirs, run_dir=run_dir, restricted=restricted,
+                  money=[], provider=provider)
+
+
+def _build(shard, *, claude, dirs, run_dir, restricted, money, provider, lane=None):
     t = _types.TYPES.get(getattr(shard, "type", None))
     if t is None:
         raise ValueError("type: not one of %s" % ", ".join(sorted(_types.TYPES)))
@@ -140,14 +165,20 @@ def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True, lane=No
             "--disallowedTools", *[_value("--disallowedTools", r) for r in deny],
             "--permission-mode", "dontAsk",
             "--permission-prompts", "none",
-            "--max-budget-usd", _ceiling(ceiling_usd),
+            *money,
             "--exclude-dynamic-system-prompt-sections",
             "--output-format", "stream-json", "--verbose",
             "--no-session-persistence"]
     if restricted:
         argv.append("--restricted")
     fable = getattr(shard, "fable", False) is True      # al16 T3
-    argv += ["--model", _types.model(t.name, fable, lane=lane), "--effort", _types.effort(t.name, fable)]
+    if provider is None:
+        argv += ["--model", _types.model(t.name, fable, lane=lane), "--effort",
+                 _types.effort(t.name, fable)]
+    else:
+        argv += ["--model", _value("--model", provider.model), "--effort", provider.effort]
+        if provider.max_turns is not None:
+            argv += ["--max-turns", str(provider.max_turns)]
     if t.schema is not None:
         argv += ["--json-schema", t.schema]
     argv += ["--append-system-prompt", _types.ROLES[t.name], "--print"]
@@ -156,8 +187,9 @@ def build(shard, *, claude, dirs, ceiling_usd, run_dir, restricted=True, lane=No
             raise ValueError("--add-dir: %s is not an absolute path" % d)
         argv += ["--add-dir", d]
     for flag in INVARIANT:
-        if flag not in argv:
-            raise AssertionError("argv built without %s" % flag)
+        if (flag in argv) != (flag != MONEY or provider is None):
+            raise AssertionError("argv built %s %s" % (
+                "with" if flag in argv else "without", flag))
     return argv
 
 

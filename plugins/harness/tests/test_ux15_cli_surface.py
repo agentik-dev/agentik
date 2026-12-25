@@ -372,8 +372,6 @@ class TestUX15CliSurface(unittest.TestCase):
                 "/opt/bin/" + "claude-" + "code-session statusline",
                 "python3 -m claude_session.statusline",
                 "bash ${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh",
-                "/usr/local/bin/custom-statusline",
-                "bash ${CLAUDE_PLUGIN_ROOT}/run.sh",
             )
             for lcmd in legacy_cmds:
                 with open(cset, "w", encoding="utf-8") as fh:
@@ -382,6 +380,16 @@ class TestUX15CliSurface(unittest.TestCase):
                 self.assertEqual(r_up["actions"][0]["status"], "wrote", msg=lcmd)
                 with open(cset, encoding="utf-8") as fh:
                     self.assertEqual(json.load(fh)["statusLine"]["command"], expected_cmd)
+
+            # Row qa2-harness-sanitization R7: a command that only holds a word of agentik's is
+            # the user's own, kept unless --force (SPEC 5.4, ADR 5)
+            for ucmd in ("/usr/local/bin/custom-statusline", "bash ${CLAUDE_PLUGIN_ROOT}/run.sh"):
+                with open(cset, "w", encoding="utf-8") as fh:
+                    json.dump({"statusLine": {"type": "command", "command": ucmd}}, fh)
+                r_keep = sync_targets(host="claude", repos=[tmp], env=env)
+                self.assertEqual(r_keep["actions"][0]["status"], "preserved_custom", msg=ucmd)
+                with open(cset, encoding="utf-8") as fh:
+                    self.assertEqual(json.load(fh)["statusLine"]["command"], ucmd)
 
             # 3. Truly custom statusLine is preserved unless sync --force is given
             with open(cset, "w", encoding="utf-8") as fh:

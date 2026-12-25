@@ -273,7 +273,7 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
             return 0
         err(messages.say("wall.platform", platform=platform.system()))
         return 2
-    if not lane.enabled:
+    if not lane.enabled and not (verb == "fanout" and _endpoints(roots)):
         if fan_json:
             fanout_error(stdout, "off", {"verb": verb_words(argv),
                                          "config": paths.tilde(roots.config, roots.home)},
@@ -312,6 +312,13 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
         return 1 if code == "probe.fail" and argv[:2] == ["api", "probe"] else 2
 
 
+def _endpoints(roots):
+    """True where the user's file declares an endpoint: a job may then be planned with the lane
+    off, and the plan refuses it as off where its shards are key-billed all the same."""
+    from apilane import choose
+    return choose.endpoints(roots)
+
+
 EXAMPLE_PATH = "/path/to/your/repo"
 
 
@@ -326,12 +333,15 @@ def example_obj(kind):
     shard = {"label": "part-1", "type": kind, "prompt": "What this helper is to do, in full.",
              "fable": False}
     job = {"schema": _job.SCHEMA, "id": "example-" + kind, "tag": "example",
+           "provider": "anthropic",
            "budget_usd": round(floor * n, 2), "max_shard_usd": floor, "jobs": n,
            "timeout_sec": _job.DEFAULT_TIMEOUT_SEC, "dirs": [] if writes else [EXAMPLE_PATH]}
     notes = {
         "schema": "the job's schema, as it is",
         "id": "the job's id: letters, digits and dashes, at most 64; omitted, one is made",
         "tag": "an optional word that groups jobs in fanout status",
+        "provider": "optional: anthropic, the key-billed models, or a provider the user's file "
+                    "declares; omitted, the repository's file may name one, else anthropic",
         "budget_usd": "the most the whole job spends; under the types' floors it is raised to them",
         "max_shard_usd": "the most one helper spends; optional",
         "jobs": "how many helpers run at once",
@@ -349,7 +359,7 @@ def example_obj(kind):
         shards[0]["check"] = {"commands": [["make", "lint"]]}
         job.update({"repo": EXAMPLE_PATH, "from": _job.DEFAULT_FROM, "shards": shards,
                     "check": {"commands": [["make", "test"]], "env": {"CI": "1"},
-                              "wall_sec": 600, "memory_mb": 4096,
+                              "read": {}, "wall_sec": 600, "memory_mb": 4096,
                               "rounds": _job.DEFAULT_ROUNDS, "jobs": 1}})
         notes["shards"].update({
             "from": "the branch or commit this helper starts at; the job's from by default",
@@ -361,6 +371,8 @@ def example_obj(kind):
             "check": {"commands": "each command's argv, run in the worktree after each turn, "
                                   "no network",
                       "env": "variables the commands get",
+                      "read": "folders the commands read and do not write, such as a module "
+                              "cache, each under the variable that names it",
                       "wall_sec": "the most one command runs, in seconds",
                       "memory_mb": "the most memory one command takes",
                       "rounds": "turns a helper gets to make the check pass, 1 to 5",
@@ -467,18 +479,20 @@ def _ends(job, lane, plan, rounds, sec):
     """The `ends.by` line of a detached job, its bound counted as the run counts it."""
     from apilane import messages, runs
     at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + sec))
+    more = ", its waits for a place not counted" if (plan or {}).get("kind") == "endpoint" else ""
     if (plan or {}).get("check") is not None:    # al21b R9: the bound counts the checks
         return messages.say("ends.by.check", id=job.id, rounds=rounds, at=at,
-                            helper=runs.secs(runs.helper_sec(job, lane)))
+                            helper=runs.secs(runs.helper_sec(job, lane))) + more
     return messages.say("ends.by", id=job.id, rounds=rounds, timeout=runs.secs(job.timeout_sec),
-                        at=at)
+                        at=at) + more
 
 
 def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     """al26 R1: `fanout plan JOB --json` and `fanout JOB --dry-run --json`, one object: the plan,
     with `probes` and `bound`, and `refusals`, every refusal the run would make in the order it
     meets them, each al24's error object (a missing key is `key.none`, and the plan's `key`; a
-    used id is `id.taken` or `id.used`, review 1 B1). Nothing is reserved, run or written. Exit 0
+    used id is `id.taken` or `id.used`, review 1 B1). A job on an endpoint uses no key and writes
+    no line of the day's log, so neither is asked: its `key` is `unneeded`. Nothing is reserved, run or written. Exit 0
     with no refusal, else the first's (2)."""
     from apilane import fanout as _fanout, job as _jobs, key as _key, messages, runs
     refs = []
@@ -516,15 +530,16 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     if taken is not None:
         refs.append(taken)
     # al26 build 2: the run refuses with no key, so the plan lists it; `key` stays
-    missing = _key.missing(roots)
+    billed = not (plan or {}).get("kind")
+    missing = billed and _key.missing(roots)
     if missing:
         refs.append(_key.KeyStoreError("key.none", store=roots.store))
-    logged = None if taken is not None else runs.logged(roots, job.id)
+    logged = None if taken is not None else (runs.logged if billed else runs.begun)(roots, job.id)
     if logged is not None:
         refs.append(logged)
     if plan is not None:
         plan = dict(plan, probes=_fanout.probes_on_file(roots, job, check), bound=bound,
-                    key="missing" if missing else "present")
+                    key="unneeded" if not billed else "missing" if missing else "present")
     objs = [error_obj(r.code, getattr(r, "fields", None) or {}) for r in refs]
     stdout.write(json.dumps({"schema": PLAN_SCHEMA, "plan": plan, "refusals": objs}) + "\n")
     stdout.flush()
@@ -611,8 +626,9 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
 
 
 def _resume_lines(info):
-    lines = ["resume: from job %s (first %s), base %s, budget $%.2f (spent $%.2f before)" % (
-        info["from"], info["first"], (info["base"] or "")[:12], info["budget_usd"],
+    lines = ["resume: from job %s (first %s), base %s, %s (spent $%.2f before)" % (
+        info["from"], info["first"], (info["base"] or "")[:12],
+        "no budget" if info["budget_usd"] is None else "budget $%.2f" % info["budget_usd"],
         info["spent_usd"])]
     if info["kept"]:
         lines.append("  kept: " + ", ".join("%s (%s)" % (k["label"], k["branch"])
@@ -626,12 +642,22 @@ def _resume_lines(info):
 def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
              resumed=None, words=None):
     from apilane import messages, report, runs  # noqa: F401 -- as `fanout` imported them
+    if getattr(job, "providers", None) is None and (
+            resumed is not None or runs.adopted(roots, job.id, stdout)):
+        # R27: the parent that showed this job, or the run it resumes, named no provider
+        job = job._replace(providers=("anthropic",) * len(job.shards),
+                           kinds=("anthropic",) * len(job.shards))
     if dry and as_json:
         return plan_json(job, roots, lane, parts, stdout, err, detach, resumed)
     plan = parts.plan(job, lane=lane, roots=roots)
+    from apilane import fanout as _fanout
+    # R27: what is shown here is what runs, in this process or in the detached child
+    rows = plan.get("shards") or []
+    if len(rows) == len(job.shards):
+        job = job._replace(providers=tuple(s.get("provider", "anthropic") for s in rows),
+                           kinds=(plan.get("kind") or "anthropic",) * len(rows))
     if resumed is not None:
         plan = dict(plan, resume=resumed)
-    from apilane import fanout as _fanout
     # al21b review 1 N4, N5: the probe record's verdict on the check pass, read and never run, is
     # judged here, so the dry run and a detached job's parent refuse as the run would; where the
     # record holds no pass, the run makes it first
@@ -670,7 +696,7 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         err(messages.say("check.owed"))
     if dry:
         from apilane import key as _key
-        if _key.missing(roots):
+        if not plan.get("kind") and _key.missing(roots):
             err(messages.say("dry.key", none=messages.say("key.none", store=roots.store)))
         return 0
     if not yes:
@@ -684,10 +710,12 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
             err(messages.say("no.answer"))
             return 1
     from apilane.types import OPUS_MODELS
-    opus = next((s["model"] for s in plan.get("shards", []) if s.get("model") in OPUS_MODELS), None)
+    opus = None if plan.get("kind") else next(      # an endpoint's model is not the user's Opus
+        (s["model"] for s in plan.get("shards", []) if s.get("model") in OPUS_MODELS), None)
     if detach:
         return detach_run(job, roots, stdout, err, as_json, child, parts.started,
-                          notes=_fanout.notices(plan), opus=opus)
+                          notes=dict(_fanout.notices(plan), **_fanout.provider_of(plan)),
+                          free=plan.get("kind") == "endpoint", opus=opus)
     runs.sweep(roots, alive=parts.alive)
     # the run's folder by one exclusive mkdir, as --detach takes it, unless this is the detached
     # child of the folder's maker (its stdout is the folder's log.txt): one run a folder (R1-F2, F3)
@@ -777,9 +805,9 @@ def _resumed(job):
 
 
 def _raised_usd(job):
-    """The budget the job runs with, raised to its floors (al17 B1)."""
+    """The budget the job runs with, raised to its floors (al17 B1); None where it names none."""
     from apilane import fanout as _fanout
-    return _fanout.floored(job)[0].budget_usd
+    return None if job.budget_usd is None else _fanout.floored(job)[0].budget_usd
 
 
 def _foreground(job, roots, lane, parts, stdout, err, as_json):
@@ -789,10 +817,21 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
     held = {}
     claude = parts.find_claude()
 
+    def free():
+        return (held.get("plan") or {}).get("kind") == "endpoint"
+
+    def record_start(rec):
+        try:
+            runs.write(roots, job.id, "start.json", rec)
+        except runs.RunError as e:
+            if free():      # no reservation counts against the day
+                e.fields["free"] = True
+            raise
+
     def emit(event, **fields):
         if event == "plan":
             held["plan"] = fields.get("plan") or {}
-        elif event == "reserved":
+        elif event in ("reserved", "started"):      # `started`: no price, so nothing is reserved
             held["late"] = fields.get("late") or []
             pid = os.getpid()
             plan = held.get("plan") or {}
@@ -800,28 +839,32 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
             repo = ((_fanout.writes_of(plan) or [{}])[0].get("repo")
                     or getattr(job, "repo", None))
             dirs = plan.get("dirs") or getattr(job, "dirs", None)
-            runs.write(roots, job.id, "start.json", {
+            record_start({
                 "schema": runs.START_SCHEMA, "id": job.id, "pid": pid,
                 "pid_started": parts.started(pid), "session": session if session else "none",
-                "tag": getattr(job, "tag", None), "budget_usd": _raised_usd(job), "at": _stamp(),
+                "tag": getattr(job, "tag", None), "at": _stamp(),
+                "budget_usd": None if free() else _raised_usd(job), **_fanout.provider_of(plan),
                 "cwd": runs.cwd_for(repo, dirs), "writing": _write.writing(job),
                 **_resumed(job),
                 **({"warn": fields["warn"]} if fields.get("warn") else {})})
             _mark(roots, job)
             for w in fields.get("late") or []:     # review 1 F3: the day's warning at the reserve
                 err(messages.say(w["code"], **{k: v for k, v in w.items() if k != "code"}))
-            err(messages.say("reserved", **fields))
+            err(messages.say(event, **fields))
         elif event in ("shard.start", "shard.end"):
             line = report.line(session, roots, alive=parts.alive,   # the shard starting counts (ab1 R3)
                                starting=fields.get("run") if event == "shard.start" else None)
             if line:
                 err(line)
+        elif event == "counts.none":
+            held["uncounted"] = True
+            err(messages.say(event, **fields))
         elif event == "done":
             # from the run's return to the write of fanout.json a settled run keeps its record
             if threading.current_thread() is threading.main_thread():
                 held["term"] = signal.signal(signal.SIGTERM, signal.SIG_IGN)
             held["exclude"] = fields.get("exclude")
-            err(messages.say("done", **fields))
+            err(messages.say("done", free=free(), **fields))
 
     def ensure_probe(path):
         if getattr(job, "repo", None):   # a writing job waits on a writer's pass (design/32 C12),
@@ -839,7 +882,11 @@ def _foreground(job, roots, lane, parts, stdout, err, as_json):
                        key=lambda: parts.key_load(roots), ensure_probe=ensure_probe,
                        started=parts.started, emit=emit, **({"mark": False} if as_json else {}))
     shards = list(result.shards or [])
-    obj = result_obj(result, session)
+    obj = dict(result_obj(result, session), **_fanout.provider_of(held.get("plan")))
+    if free():
+        # a sum without a helper's counts would read as less than the job used
+        obj["tokens"] = None if held.get("uncounted") else runs.add_tokens(
+            getattr(s, "tokens", None) for s in shards)
     wrecs = getattr(result, "write", None) or [None] * len(shards)
     try:
         # the done line's note rides in the record too, so a detached run's `wait` says it (ab1 R2)
@@ -905,7 +952,8 @@ def _text(path):
         return ""
 
 
-def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None, opus=None):
+def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None, free=False,
+               opus=None):
     """--detach: start `fanout - --yes` in a session of its own, then poll, never signal, until
     its start.json holds its pid (0), it is gone (1 reserved, else its own exit), or 120 s (124).
     It records the child's pid, start time and any planned Opus version in child.json.
@@ -915,9 +963,11 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
     carries `start_path` too, the absolute path of the run's start.json (al19 S1, n64). Under
     --json a child that ends before its start.json is one error object, a plain job's as
     `fanout resume`'s (n213, n245): `detach.lost`, else `detach.ended`; one still starting at
-    120 s is `run.starting` (n336)."""
+    120 s is `run.starting` (n336). `free`, for a job on an endpoint: nothing is reserved, so what
+    says that it started is its start record alone, and a child that is gone with no end record
+    after that one reads `detach.lost`."""
     from apilane import messages, proc, runs
-    budget = _raised_usd(job)
+    budget = None if free else _raised_usd(job)
     path, made = runs.make(roots, job.id)
     err(messages.say("detach.starting", id=job.id))
     log = os.path.join(path, "log.txt")
@@ -950,8 +1000,10 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
     deadline = time.monotonic() + runs.START_SEC
     while True:
         done = kid.poll() is not None
-        start = (runs.read(roots, job.id) or {}).get("start") or {}
-        if start.get("pid") == kid.pid:
+        seen = runs.read(roots, job.id) or {}
+        start = seen.get("start") or {}
+        lost = free and done and start.get("pid") == kid.pid and not seen.get("end")
+        if start.get("pid") == kid.pid and not lost:
             if as_json:
                 stdout.write(json.dumps({"schema": "agentik.fanout/1", "id": job.id, "pid": kid.pid,
                                          "session": start.get("session"), "tag": getattr(job, "tag", None),
@@ -961,17 +1013,18 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
             else:
                 stdout.write(job.id + "\n")
             stdout.flush()
-            err(messages.say("detach.done", id=job.id, pid=kid.pid, budget_usd=budget))
+            err(messages.say("detach.done", id=job.id, pid=kid.pid, budget_usd=budget, free=free))
             return 0
         if done:
             text = _text(log).rstrip("\n")
-            if any(l.get("kind") == "reserve" and l.get("pid") == kid.pid
+            if lost or any(l.get("kind") == "reserve" and l.get("pid") == kid.pid
                    for l in runs.usage(roots, job.id)):
-                err(messages.say("detach.lost", id=job.id, budget_usd=budget))
+                said = messages.say("detach.lost", id=job.id, budget_usd=budget, free=free)
+                err(said)
                 if text:
                     err(text)
                 if as_json:
-                    fanout_error(stdout, "detach.lost", {"id": job.id, "budget_usd": budget})
+                    fanout_error(stdout, "detach.lost", {"id": job.id, "budget_usd": budget}, said)
                 else:
                     say_fix(err, "detach.lost")
                 return 1
@@ -1019,8 +1072,10 @@ def _types_text(names):
 
 
 def _running_text(row):
+    from apilane import report
     names = [x["type"] for x in row["running"]]
-    return "%d running" % len(names) + (" (%s)" % _types_text(names) if names else "")
+    return "%d running" % len(names) + (" (%s)" % _types_text(names) if names else "") + (
+        ", " + report.waiting_text(row["waiting"]) if row.get("waiting") else "")
 
 
 def _when(at, now):
@@ -1069,9 +1124,13 @@ def status_line(row, now=None):
     now = time.time() if now is None else now
     text = _running_text(row) + (", %d queued" % row["queued"] if row["queued"] else "")
     text = "" if row["state"] == "ended" else text + "  "   # an ended run drops `0 running`
-    line = "%s %s  %s  %s%s of %s  session %s  tag %s" % (
-        row["id"], row["state"], _fields(row, now), text, messages.cents(row["spent_usd"]),
-        messages.cents(row["budget_usd"]), (row["session"] or "-")[:8], row["tag"] or "-")
+    spent = "%s of %s" % (messages.cents(row["spent_usd"]), messages.cents(row["budget_usd"]))
+    if row.get("provider"):     # on an endpoint there is no price to show
+        spent = "%sprovider %s" % ("" if row.get("kind") == "endpoint" else spent + "  ",
+                                   row["provider"])
+    line = "%s %s  %s  %s%s  session %s  tag %s" % (
+        row["id"], row["state"], _fields(row, now), text, spent,
+        (row["session"] or "-")[:8], row["tag"] or "-")
     if row.get("write"):
         line = "\n".join([line] + _write_lost_lines(row["write"]))
     return line
@@ -1203,7 +1262,10 @@ def run_verbs(picked, roots, parts, stdout, err):
 
 def helper_line(h):
     """`fanout status <id>`'s line of one helper (al24 R5)."""
-    bits = ["%s (%s): %s" % (h.get("label"), h.get("type"), h.get("phase") or h.get("state"))]
+    doing = h.get("phase") or h.get("state")
+    if doing == "place":
+        doing = "waits for a place on %s" % h.get("waits")
+    bits = ["%s (%s): %s" % (h.get("label"), h.get("type"), doing)]
     if h.get("rounds") and h.get("round") is not None:  # tw16 F2: an ended helper has none
         bits.append("round %s of %s" % (h.get("round"), h.get("rounds")))
     if h.get("check"):
@@ -1253,12 +1315,18 @@ def watch(roots, word, since, session, as_json, parts, stdout, err):
                 _line_out(stdout, json.dumps(obj, sort_keys=True) if as_json
                           else progress.brief(obj))
                 continue
+            if kind == "wait":
+                _line_out(stdout, json.dumps(obj, sort_keys=True) if as_json else
+                          "- place.wait run=%s label=%s: waits for a place on %s" % (
+                              obj.get("run"), obj.get("label"), obj.get("provider")))
+                continue
             run, end_kind, row = obj["run"], obj["kind"], obj["row"]
             if end_kind == "ended":
                 rc = run["end"].get("rc")
                 return rc if rc in (0, 1) else 1
             if end_kind == "lost":
                 err(messages.say("run.lost", id=run["id"], budget_usd=row["budget_usd"],
+                                 free=row.get("kind") == "endpoint",
                                  log_text="; its log: %s" % run["log"] if run["log"] else ""))
             elif end_kind == "gone":
                 err(messages.say("run.gone", id=run["id"], spent_usd=obj.get("spent_usd"),
@@ -1343,7 +1411,7 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
     """What `wait` and `stop` print: the id first, then the run's end or its state."""
     from apilane import messages, runs
     run, kind, row = res["run"], res["kind"], res["row"]
-    fid = run["id"]
+    fid, free = run["id"], row.get("kind") == "endpoint"
     if res.get("sent"):
         err(messages.say("run.sent", id=fid, pid=res["sent"]))
     if kind == "ended":
@@ -1359,7 +1427,7 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
             for line in messages.overlap_lines(end) + messages.trial_lines(end):  # al23 R6
                 stdout.write(line + "\n")
         err(messages.say("done", fanout=fid, ok=row["shards_ok"], failed=row["shards_failed"],
-                         spent_usd=end.get("spent_usd"), budget_usd=end.get("budget_usd"),
+                         spent_usd=end.get("spent_usd"), budget_usd=end.get("budget_usd"), free=free,
                          exclude=end.get("exclude")))
         rc = end.get("rc") if end.get("rc") in (0, 1) else 1
     else:
@@ -1369,7 +1437,7 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
         stdout.write((json.dumps(row) if as_json else fid) + "\n")
         groups = res.get("groups", 0)
         if kind == "lost":
-            err(messages.say("run.lost", id=fid, budget_usd=row["budget_usd"],
+            err(messages.say("run.lost", id=fid, budget_usd=row["budget_usd"], free=free,
                              log_text="; its log: %s" % run["log"] if run["log"] else ""))
             for line in _write_lost_lines(row["write"]) if row.get("write") else []:
                 err(line)
@@ -1379,7 +1447,7 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
                              budget_usd=row["budget_usd"]))
             rc = 1
         elif kind == "running":
-            err(messages.say("run.still", id=fid, after=runs.secs(timeout),
+            err(messages.say("run.still", id=fid, after=runs.secs(timeout), free=free,
                              running_text=_running_text(row),
                              queued_text=", %d queued" % row["queued"] if row["queued"] else "",
                              spent_usd=row["spent_usd"], budget_usd=row["budget_usd"]))
@@ -1394,7 +1462,7 @@ def show(verb, res, as_json, timeout, stdout, err, roots=None):
                              s="" if groups == 1 else "s"))
             rc = 124
         else:
-            err(messages.say("run.orphans", id=fid, groups=groups, s="" if groups == 1 else "s",
+            err(messages.say("run.orphans", id=fid, free=free, groups=groups, s="" if groups == 1 else "s",
                              budget_usd=row["budget_usd"]))
             rc = 0
     stdout.flush()
@@ -1593,19 +1661,36 @@ def status(roots, lane, parts, *, as_json=False):
     return "\n".join(out)
 
 
-def _check_said(rec, where):
-    """al21 R11: the check step's one line, from the record's check pass: proved on its backend,
-    not proved with the failed names, or owed where the record holds no pass."""
+def check_row(rec):
+    """The check step's one row in the status and the doctor (al21 R11; design/66 2.7): proved on
+    this machine by its backend, owed with the command that pays it, or refused with each failed
+    test in plain words."""
     from apilane import messages, probe as _probe
+    rec = rec if isinstance(rec, dict) else {}
     if _probe.check_verdict(rec):
-        return messages.say(where + ".check_proved", backend=rec["check"].get("backend"))
+        return "proved", messages.say("check.proved", place=_place(),
+                                      backend=rec["check"].get("backend"))
     failed = _probe.check_failed(rec)
     if failed is None:
-        return messages.say("status.check_owed") if where == "status" else \
-            messages.say("probe.check_unproved", failed="no pass")
-    if not failed:
-        failed = ["its platform, backend or version"]
-    return messages.say(where + ".check_unproved", failed=", ".join(failed))
+        return "owed", messages.say("check.owed_row")
+    return "refused", messages.say("check.refused", failed=failed or ["the pass"])
+
+
+def _place():
+    return "this Mac" if sys.platform == "darwin" else "this machine"
+
+
+def _check_said(rec, where):
+    """The probe's check line, or the status's row."""
+    from apilane import messages, probe as _probe
+    state, row = check_row(rec)
+    if where == "status":
+        return "check:     " + row
+    if state == "proved":
+        return messages.say("probe.check_proved", place=_place(),
+                            backend=rec["check"].get("backend"))
+    return messages.say("probe.check_unproved", place=_place(),
+                        failed=_probe.check_failed(rec) or ["the pass"])
 
 
 def _writer_verdict(probe):
@@ -1698,6 +1783,8 @@ def doctor_block(roots, lane, parts):
         row("wall", wall),
         row("key", lambda: "set" if parts.key_present(roots) else "not set: agentik agents api key set"),
         row("probe", probe),
+    ] + ([row("check", lambda: check_row(parts.probe_read(roots))[1])]
+         if getattr(lane, "write_repos", ()) else []) + [
         messages.say("doctor.row", name="limit", value=limit),
     ] + (write_check(roots, lane) if getattr(lane, "write_repos", ()) else []) + (
         [messages.say("doctor.row", name="old name",

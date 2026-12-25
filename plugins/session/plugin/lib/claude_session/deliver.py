@@ -16,6 +16,7 @@ refusal has already held. Stdout is one line a repo, after its publish (or land)
   install <repo>: held install: <what is live>                  exit 1, nothing run
   install <repo>: red unpushed exit 1                           nothing run
   install <repo>: red tree exit 1                               nothing run
+  install <repo>: red ancestry exit <1 or 2>                    nothing run
   install <repo>: red install exit <code>                       the step's own code
 
 Pushed (R2): main's head S is `refs/remotes/<remote>/main` or its ancestor, read as publish
@@ -32,6 +33,15 @@ worktree of it). Held, a note gives the command to
 repeat; there is no poll and no relay verb is run. A version is printed only where it is one
 plain token of letters, digits, `.`, `+` and `-`, at most 64 long, else `?` (F4), so no file's
 text makes a second line.
+
+Ancestry (hq ADR 146; row s2-cutover-ancestry-refusal R5), read once after the hold and before
+the first step, under `--dry-run` too: where S holds an `import.lock`, each component's final tag
+must be in its own import, each installed plugin's commit an ancestor of S, and the root ledger
+and the marketplace's folders must resolve (`agentik_core.ancestry.guard`). Else `red ancestry`,
+exit 1, or 2 where something it reads cannot be read, each finding in a note; no `claude` starts
+and no gate job is queued. What records no commit is named in a note and refuses nothing. A
+repository with no `import.lock` is not judged; a folder that is no repository's top is refused,
+exit 1 (hq ADR 163).
 
 What is installed (R4), each command a note before it runs: (1) the plugin `<repo>/plugin/
 .claude-plugin/plugin.json` names, N, where Claude Code's installed-plugins file has an id
@@ -292,11 +302,30 @@ def _json(path):
     return hooks._load_json(Path(path))
 
 
-def _installed(env):
+def _installed_path(env):
     home = env.get("HOME") or ""
     config = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
-    got = _json(os.path.join(config, "plugins", "installed_plugins.json")).get("plugins")
+    return os.path.join(config, "plugins", "installed_plugins.json")
+
+
+def _installed(env):
+    got = _json(_installed_path(env)).get("plugins")
     return got if isinstance(got, dict) else {}
+
+
+def ancestry(repo, s, env):
+    """0 where S may be installed, else the red's code, each line of the guard in a note. A guard
+    that cannot be imported or run is 2, never a pass."""
+    try:
+        from agentik_core import ancestry as core      # the bundle; never at the module's import
+        got = core.guard(repo, _installed_path(env), ref=s, env=env, needed=True,
+                         bindir=os.path.join(prefix(env), "bin"))
+    except Exception as err:
+        note("ancestry: error: the check did not run (%s: %s)" % (type(err).__name__, err))
+        return 2
+    for text in got.lines:
+        note(text)
+    return got.code
 
 
 def ids(env, n):
@@ -925,6 +954,9 @@ def turn(arg, root, env, dry=False, would=False):
             note("repeat when it is over: agentik session gate publish %s --install" % repo)
             return "install %s: held install: %s" % (name, live), 1
         found = components(repo, s)
+        code = ancestry(repo, s, env)
+        if code:
+            return "install %s: red ancestry exit %d" % (name, code), code
         if found is not None:
             return each(repo, name, s, found, root, env, dry)
         plug = plugin(_doc(blob(repo, s, ROOT_JSON)), env)

@@ -41,6 +41,7 @@ from agentik_core.content_fence import (  # noqa: E402
 from agentik_core.external_target import (  # noqa: E402
     ExternalTargetError,
     git_common_dir,
+    git_toplevel,
     main as external_target_main,
     resolve_external_target,
     verify_external_clean,
@@ -652,6 +653,20 @@ class TestR3ExternalTargetDriver(_TempRepoMixin):
                 self.assertEqual(t.product_root, self.product)
                 self.assertIn("stay clean", t.prompt_text)
                 self.assertEqual(t.config["check_timeout_sec"], 90)
+
+    def test_the_toplevel_is_git_s_answer_less_one_line_feed(self):
+        """Row s3-config-flow-to-block R8: every other blank of the top's name is the name's."""
+        for name in ("plain", "ends in a blank ", "ends in two  ", "a tab\t", "a feed\n", "two feeds\n\n",
+                     "a return\r", " leads", "\t leads", "in\nside", " both \n"):
+            with self.subTest(name=name):
+                top = os.path.join(os.path.realpath(self.tmp), "tops", name)
+                _init_git_repo(top)
+                below = os.path.join(top, " a ")
+                os.makedirs(below)
+                for folder in (top, below):
+                    self.assertEqual(git_toplevel(folder), top)
+        self.assertIsNone(git_toplevel(os.path.join(self.tmp, "tops")))
+        self.assertIsNone(git_toplevel(""))
 
     def test_unconfigured_checkout_without_matching_target_returns_none(self):
         other = os.path.join(self.tmp, "other-repo")

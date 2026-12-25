@@ -38,10 +38,10 @@ if args[:3] == ["plugin", "marketplace", "add"] and len(args) == 4:
         json.dump({
             "name": "agentik",
             "plugins": [
-                {"name": "session", "description": "Session budget and gate."},
-                {"name": "decisions", "description": "Decision ledger."},
-                {"name": "agents", "description": "Subagent router."},
-                {"name": "suite", "description": "Compatibility suite plugin."},
+                {"name": "session", "description": "Session budget and gate.", "source": "./plugins/session"},
+                {"name": "decisions", "description": "Decision ledger.", "source": "./plugins/decisions"},
+                {"name": "agents", "description": "Subagent router.", "source": "./plugins/agents"},
+                {"name": "suite", "description": "Compatibility suite plugin.", "source": "./plugins/suite"},
             ],
         }, mf)
     mk["agentik"] = {"source": {"source": "github", "repo": args[3]}, "installLocation": loc}
@@ -162,6 +162,14 @@ class SuitePlaneBase(unittest.TestCase):
             fh.write(body)
         os.chmod(target, 0o755)
         return target
+
+    def observer_receipt(self):
+        """The receipt uv writes beside an observer it placed from GitHub (hq ADR 163)."""
+        path = os.path.join(self.home, ".local", "share", "uv", "tools", "agentik-observer", "uv-receipt.toml")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('[tool]\nrequirements = [{ name = "agentik-observer", '
+                     'git = "https://github.com/agentik-dev/agentik-observer.git" }]\n')
 
     def plugin_copy(self):
         """The launcher of a copy of plugin/ in the temp folder, which is no git checkout: run from
@@ -588,8 +596,8 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
             json.dump({
                 "name": "agentik",
                 "plugins": [
-                    {"name": "session", "description": "Session budget."},
-                    {"name": "harness", "description": "Harness driver."},
+                    {"name": "session", "description": "Session budget.", "source": "./plugins/session"},
+                    {"name": "harness", "description": "Harness driver.", "source": "./plugins/harness"},
                 ],
             }, mf)
         with open(os.path.join(pdir, "known_marketplaces.json"), "w", encoding="utf-8") as mkf:
@@ -779,6 +787,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
         # Stub uv and installed agentik-observer binary
         self.make_stub("agentik-observer")
+        self.observer_receipt()
         self.make_stub("uv", "#!/bin/sh\necho \"$*\" >> \"$HOME/uv_calls.log\"\nexit 0\n")
 
         # Dry run shows source pull + reinstall plan
@@ -913,6 +922,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
         # 4. When agentik-observer is already installed on PATH with no local checkout, zero-noun update refreshes it
         self.make_stub("agentik-observer")
+        self.observer_receipt()
         uv_log = os.path.join(self.home, "uv_calls.log")
         if os.path.exists(uv_log):
             os.unlink(uv_log)

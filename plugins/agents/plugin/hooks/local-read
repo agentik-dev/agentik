@@ -1,0 +1,525 @@
+#!/bin/sh
+# local-read: the PreToolUse hook on Read, Grep and Glob (R13). It holds a call whose
+# agent_type starts with agents:local-, a subagent's or a session started as such an agent,
+# with or without an agent_id. Such a call is denied where its target, resolved against the
+# event's cwd and through links, lies outside CLAUDE_PROJECT_DIR, or is a .env, key or
+# credential file or lies in a secret folder; a Grep is rewritten to exclude those files, so
+# no line of one comes back. A Glob may still list such a name. A local agent's event this
+# hook cannot read is denied. Every other caller's event passes with no output, and for it
+# no interpreter starts: the case below reads the event's text. Stdin is read whole on every
+# path before the exit (local-guard's review F1). Exit 0 always.
+# For a local agent it refuses, beside what lies outside the root and the deny-list as written:
+#   J1: a written path with whitespace at an end or a control character.
+#   J2: a deny-listed name under any spelling the file system opens it by.
+#   J3: a Grep's lines from a deny-listed file whose name is in another case.
+#   J4: a Grep that starts on the way into a secret folder beneath it.
+#   K1: a root, a cwd, or a Grep's or Glob's resolved path that J1 would refuse.
+#   K2: a home's secret folder where it really lies, through links, and a search that holds it.
+#   M1: a written path with whitespace at an end of any part between its slashes.
+#   U6: the config and credentials of the git folder that the workspace's .git names, as a
+#       worktree file or as a link, under any spelling the file system opens them by; a
+#       search that starts at that folder; and every read where that .git cannot be read.
+#       A Grep from above that folder passes and leaves the two files out.
+#   F4: the file that one of those two, or of the workspace's own .git, is a link to, where it
+#       lies: refused as a target, and left out of a Grep from above it. The same for each link
+#       of the workspace, in any folder, whose own name is a .env, key or credential name; where
+#       it leads to a folder, for all beneath it. A workspace whose links the hook cannot list
+#       inside LOOK_SEC is refused every read.
+input=$(cat)
+case $input in
+*'"agent_type"'*'agents:local-'*) ;;
+*) exit 0 ;;
+esac
+py=/usr/bin/python3
+[ -x "$py" ] || py=python3
+out=$(printf '%s' "$input" | "$py" -I -c '
+import fnmatch, json, os, re, stat, sys, time, unicodedata
+
+# The deny-list, its one place. FOLDERS holds each folder of apilane/wall.py SECRET_ROOTS
+# (tests/test-descriptions.py reads that constant, so the two cannot drift); as there, a name
+# that ends with a star is every name with that beginning.
+NAMES = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx",
+         "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials", "credentials.*",
+         ".git-credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".claude.json*")
+FOLDERS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
+           ".config/gh", "Library/Keychains", ".claude", ".git/config", ".config/agentik",
+           ".config/gcloud", ".augment", ".claude.json*", ".local/state/agentik*")
+LOOK_SEC = 20   # 100,000 names were listed in a tenth of a second (measured)
+MAY = ("a local agent reads only under the workspace of this session, %s, and never a "
+       ".env, key or credential file or a secret folder there")
+
+
+def deny(why):
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": why}}))
+    sys.exit(0)
+
+
+def unread(what, root=None):
+    deny("This call was refused because the hook could not read %s, and %s." % (
+        what, MAY % (root or "CLAUDE_PROJECT_DIR")))
+
+
+def odd(s):
+    # Whitespace at an end, which the tool trims, or a control character (a NUL among them):
+    # the hook does not guess what a tool does to such a path, so it denies it (R28).
+    return (s != s.strip() or s != s.strip("\ufeff")
+            or any(unicodedata.category(c) == "Cc" for c in s))
+
+
+def loose(s):
+    # Whitespace at an end of any part of a written path, not of the whole alone (R32, M1).
+    # It counts the characters str.strip() leaves: U+180E, U+200B to U+200D, U+2060, U+FEFF.
+    blank = "\u180e\u200b\u200c\u200d\u2060\ufeff"
+    return any(p != p.strip() or p != p.strip(blank) for p in s.split("/"))
+
+
+def norm(s):
+    return unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", s).casefold())
+
+
+def like(name, part):
+    # Whether a name is the one a part of a FOLDERS entry says, its case and form aside.
+    return fnmatch.fnmatchcase(norm(name), norm(part))
+
+
+def both(name):
+    return "".join("[%s%s]" % (c.lower(), c.upper()) if c.isascii() and c.isalpha() else c
+                   for c in name)
+
+
+def listed(folder, name):
+    # The name folder lists for the file folder/name: name itself where it is listed as
+    # written, else each entry with that file identity, since a file system that folds
+    # names opens one under another (R28, B4); none where the file does not exist.
+    try:
+        st = os.lstat(os.path.join(folder, name))
+        with os.scandir(folder) as it:
+            entries = list(it)
+    except OSError:
+        return []
+    if any(e.name == name for e in entries):
+        return [name]
+    same = [e.name for e in entries if e.inode() == st.st_ino]
+    if not same:
+        for e in entries:
+            try:
+                if os.path.samestat(st, e.stat(follow_symlinks=False)):
+                    same.append(e.name)
+            except OSError:
+                pass
+    return same
+
+
+def names(top, parts):
+    # Each part below top: the names it is matched on, as written and as listed.
+    out, here = [], top
+    for p in parts:
+        out.append([p] + [n for n in listed(here, p) if n != p])
+        here = os.path.join(here, p)
+    return out
+
+
+def beneath(here, rest):
+    # Whether the parts rest lie beneath the folder here, each matched as excluded does.
+    for r in rest:
+        try:
+            with os.scandir(here) as it:
+                hit = [e.name for e in it if like(e.name, r)]
+        except OSError:
+            return False
+        if not hit:
+            return False
+        here = os.path.join(here, hit[0])
+    return True
+
+
+def on_the_way(full):
+    # The secret folder of more than one part whose leading parts the folder full ends with,
+    # where the rest exists beneath it (R29, B2): a Grep from there would reach into it.
+    ups = full.rstrip(os.sep).split(os.sep)
+    n = min(max(len(f.split("/")) for f in FOLDERS) - 1, len(ups) - 1)
+    low = names(os.sep.join(ups[:len(ups) - n]) or os.sep, ups[len(ups) - n:])
+    for folder in FOLDERS:
+        f = folder.split("/")
+        for k in range(1, min(len(f), len(low) + 1)):
+            if (all(any(like(x, f[j]) for x in low[len(low) - k + j]) for j in range(k))
+                    and beneath(full, f[k:])):
+                return folder
+    return None
+
+
+def places(home):
+    # Each secret folder of the account home where it really lies, resolved through links
+    # (R30, B6): (folder, place, its stat or None, whether a link moved it off its name).
+    real, out, found = os.path.realpath(home), [], []
+    for folder in FOLDERS:
+        if not folder.endswith("*"):
+            found.append(folder)
+            continue
+        up, _, start = folder.rpartition("/")
+        try:
+            found += [(up + "/" if up else "") + n for n in os.listdir(os.path.join(home, up))
+                      if like(n, start)]
+        except OSError:
+            pass
+    for folder in found:
+        place = os.path.realpath(os.path.join(home, folder))
+        try:
+            st = os.stat(place)
+        except OSError:
+            st = None
+        out.append((folder, place, st, place != os.path.join(real, *folder.split("/"))))
+    return out
+
+
+def within(path, place, st):
+    # Whether path is place or lies under it: as resolved, or by a folder of the same
+    # identity on the way up, since a file system that folds names opens one under another.
+    if path == place or path.startswith(place.rstrip(os.sep) + os.sep):
+        return True
+    if st is None:
+        return False
+    here = path
+    while True:
+        try:
+            if os.path.samestat(os.stat(here), st):
+                return True
+        except OSError:
+            pass
+        up = os.path.dirname(here)
+        if up == here:
+            return False
+        here = up
+
+
+def excluded(groups):
+    low = [{norm(n) for n in g} for g in groups]
+    pats = [norm(n) for n in NAMES]
+    for g in low:
+        if any(fnmatch.fnmatchcase(n, p) for n in g for p in pats):
+            return True
+    for folder in FOLDERS:
+        f = [norm(x) for x in folder.split("/")]
+        for i in range(len(low) - len(f) + 1):
+            if all(any(fnmatch.fnmatchcase(n, f[j]) for n in low[i + j]) for j in range(len(f))):
+                return True
+    return False
+
+
+raw = sys.stdin.read()
+try:
+    ev = json.loads(raw)
+except ValueError:
+    ev = None
+if not isinstance(ev, dict):
+    if re.search(r"\"agent_type\"\s*:\s*\"agents:local-", raw):
+        unread("its event")
+    sys.exit(0)
+kind = ev.get("agent_type")
+if not (isinstance(kind, str) and kind.startswith("agents:local-")):
+    sys.exit(0)
+tool, ti, cwd = ev.get("tool_name"), ev.get("tool_input"), ev.get("cwd")
+root = os.environ.get("CLAUDE_PROJECT_DIR")
+if not (isinstance(root, str) and os.path.isabs(root)):
+    unread("the workspace root, CLAUDE_PROJECT_DIR")
+if not isinstance(tool, str) or not isinstance(ti, dict):
+    unread("its tool_input", root)
+if tool not in ("Read", "Grep", "Glob"):
+    sys.exit(0)
+if not (isinstance(cwd, str) and os.path.isabs(cwd)):
+    unread("its cwd", root)
+home = os.environ.get("HOME")
+if not (isinstance(home, str) and os.path.isabs(home)):
+    unread("the account\x27s home, HOME", root)
+
+
+def strange(g):
+    deny("This %s of %s has whitespace at an end or a control character, which the tool "
+         "would not read as written, and %s." % (tool, json.dumps(g), MAY % root))
+
+
+# The root and the cwd as given and as resolved: a tool trims each as it trims a path (K1).
+for g in (root, os.path.realpath(root), cwd, os.path.realpath(cwd)):
+    if odd(g):
+        strange(g)
+if tool == "Read":
+    target = ti.get("file_path")
+    if not (isinstance(target, str) and target):
+        unread("its file_path", root)
+    given = [target]
+else:
+    target = ti.get("path")
+    given = []
+    if target is None or target == "":
+        target = cwd
+    elif not isinstance(target, str):
+        unread("its path", root)
+    else:
+        given = [target]
+if tool == "Glob":
+    pattern = ti.get("pattern")
+    if not isinstance(pattern, str):
+        unread("its pattern", root)
+    given.append(pattern)
+for g in given:
+    if odd(g) or loose(g):
+        strange(g)
+if tool == "Glob":
+    if pattern.startswith(("/", "~")) or re.search(r"(^|[/{,])\.\.($|[/},])", pattern):
+        deny("This Glob pattern, %s, reaches outside the workspace, and %s." % (
+            pattern, MAY % root))
+said = target
+if target.startswith("~"):
+    target = os.path.expanduser(target)
+top = os.path.realpath(root)
+full = os.path.realpath(os.path.join(cwd, target))
+if not (full == top or full.startswith(top.rstrip(os.sep) + os.sep)):
+    deny("This %s of %s lies outside the workspace, and %s." % (tool, said, MAY % root))
+if tool != "Read" and odd(full):
+    # Whitespace before a trailing / or /. ends the resolved path, which is sent on (K1, B5).
+    strange(full)
+rel = os.path.relpath(full, top)
+parts = [] if rel == "." else rel.split(os.sep)
+if excluded(names(top, parts)) or excluded([[os.path.basename(os.path.normpath(target))]]):
+    deny("This %s of %s names a .env, key or credential file or a secret folder, and %s." % (
+        tool, said, MAY % root))
+where = places(home)
+for folder, place, st, moved in where:
+    if within(full, place, st):
+        deny("This %s of %s lies in the secret folder ~/%s of the account home, which is %s, "
+             "and %s." % (tool, said, folder, place, MAY % root))
+
+
+def way_in(folder):
+    deny("This %s of %s starts on the way into the secret folder %s, so search a narrower "
+         "folder that does not hold it, and %s." % (tool, said, folder, MAY % root))
+
+
+def git_text(path, lead):
+    # The folder a file of git names after the word lead, as git reads it (one blank after
+    # the word, the line end dropped) and with the blanks at its ends dropped too: nothing
+    # where there is no such file or it does not start with lead; an OSError where it is
+    # there and cannot be read, is no regular file, or is longer than any path.
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError
+    with open(path, "rb") as f:
+        text = os.fsdecode(f.read(65537))
+    if not text.startswith(lead):
+        return set()
+    if len(text) > 65536:
+        raise OSError
+    rest = text[len(lead):]
+    return {rest.strip(), rest[1 if lead else 0:].rstrip("\r\n")} - {""}
+
+
+def git_dirs(top):
+    # The folders whose config and credentials the name rules do not reach (U6): the one the
+    # workspace .git names where it is a worktree file, or a link to a folder, and the one
+    # that folder names in its commondir. Where a file that would name one cannot be read,
+    # the folder is not known, so the call is refused.
+    dot = os.path.join(top, ".git")
+    try:
+        if os.path.isdir(dot):
+            dirs = set() if os.path.realpath(dot) == dot else {os.path.realpath(dot)}
+        else:
+            dirs = {os.path.realpath(os.path.join(top, d)) for d in git_text(dot, "gitdir:")}
+        for d in sorted(dirs):
+            dirs |= {os.path.realpath(os.path.join(d, c))
+                     for c in git_text(os.path.join(d, "commondir"), "")}
+    except (OSError, ValueError):
+        unread("the .git of the workspace, which names its git folder", root)
+    return sorted(dirs)
+
+
+def same(a, b):
+    # One file: by the text, by the folded text, or by its identity, since a file system
+    # that folds names opens one under another and realpath keeps the case as written.
+    if a == b or norm(a) == norm(b):
+        return True
+    try:
+        return os.path.samestat(os.stat(a), os.stat(b))
+    except OSError:
+        return False
+
+
+def below(path, folder):
+    # The parts of path beneath folder, matched on the way up as same matches; else None.
+    parts, here = [], path
+    while True:
+        up = os.path.dirname(here)
+        if up == here:
+            return None
+        parts.insert(0, os.path.basename(here))
+        if same(up, folder):
+            return parts
+        here = up
+
+
+def leave_out(folder, parts):
+    # The exclusion for the file parts beneath the searched folder: each part as its folder
+    # lists it, an ASCII letter as its two cases, and any other letter, a digit, a dot, a dash
+    # or an underscore as it is. The tool splits a glob at a blank and at a comma and reads a
+    # bracket and a brace, so every other ASCII character is ?, any one, and a run of the rest
+    # is *; the wider match leaves out more, never less. A part its folder lists under more
+    # than one name is * whole.
+    out, here = [], folder
+    for p in parts:
+        ls = listed(here, p) or [p]
+        out.append(re.sub(r"\*+", "*", "".join(map(
+            glob_of, ls[0])) if len(ls) == 1 else "*"))
+        here = os.path.join(here, p)
+    return "!**/" + "/".join(out)
+
+
+def glob_of(c):
+    if c.isascii():
+        return both(c) if c.isalnum() or c in "._-" else "?"
+    return c if unicodedata.category(c)[0] in "LMN" else "*"
+
+
+def ordinary(folder, path):
+    # Whether folder holds, under the name of path, something that is not path.
+    here = os.path.join(folder, os.path.basename(path))
+    return os.path.lexists(here) and not same(here, path)
+
+
+def left(path, parts):
+    # The exclusions for the file path, which lies at parts beneath the searched folder.
+    # ripgrep takes the folder it was started in off a path before it matches a glob, so one
+    # that starts between the searched folder and the file misses the whole of parts, and a
+    # glob written from / holds only where it starts at / (measured, 14.1.1). So each tail of
+    # two parts or more is left out too, and the tail from the cwd of the event; the name
+    # alone, which leaves out every file so named, only where one of those is that. Where it
+    # starts in the folder of the file, a glob with a slash first holds in that folder alone.
+    # That one would leave out an ordinary file or folder of the name where ripgrep starts
+    # beside it, so it is not sent where the root, the cwd or the searched folder holds one.
+    out = [leave_out(full, parts)]
+    out += [leave_out(os.path.join(full, *parts[:i]), parts[i:]) for i in range(1, len(parts) - 1)]
+    here = os.path.realpath(cwd)
+    tail = below(path, here)
+    if tail and len(tail) < len(parts):
+        out.append(leave_out(here, tail))
+    if not any(ordinary(f, path) for f in (top, here, full)):
+        first = "!/" + leave_out(os.path.dirname(path), parts[-1:])[4:]
+        out += [first] if re.search(r"[^!/*?]", first) else []  # !/* is every file there
+    return out
+
+
+def names_it(what):
+    deny("This %s of %s names %s, and %s." % (tool, said, what, MAY % root))
+
+
+def git_file(path):
+    if same(full, path):
+        names_it("the git config or credentials of this worktree")
+
+
+def linked(top):
+    # Where each link beneath top leads whose own name is one of NAMES or a secret folder of
+    # one part: the link is refused by its name, and its end lies under a name no rule knows
+    # (F4). No link is followed on the way, and a folder that cannot be listed is passed over.
+    ends, todo, stop = {}, [top], time.monotonic() + LOOK_SEC
+    while todo:
+        if time.monotonic() > stop:
+            unread("the links of the workspace in %d seconds" % LOOK_SEC, root)
+        try:
+            with os.scandir(todo.pop()) as it:
+                for e in it:
+                    if e.is_symlink():
+                        if excluded([[e.name]]):
+                            end = os.path.realpath(e.path)
+                            ends[end] = ends.get(end) or any(
+                                fnmatch.fnmatchcase(norm(e.name), norm(n)) for n in NAMES)
+                    elif e.is_dir(follow_symlinks=False):
+                        todo.append(e.path)
+        except OSError:
+            pass
+    # A link of a secret folder name that leads to a folder is read as written (review 5 B6).
+    return sorted(end for end, name in ends.items() if name or not os.path.isdir(end))
+
+
+more, two = [], ("config", "credentials")
+dirs = git_dirs(top)
+for d in dirs:
+    for g in [os.path.join(d, n) for n in two]:
+        git_file(g)
+        # A search from the git folder itself stays refused, as a Grep from .git is (J4). One
+        # from above it passes: a Glob lists names, and a Grep leaves the two files out and
+        # searches the rest (review 10 F2).
+        parts = below(g, full) if tool != "Read" else None
+        if parts and len(parts) == 1:
+            way_in(os.path.relpath(d, top))
+        if parts and tool == "Grep":
+            more += left(g, parts)
+# What a link of those names leads to: ripgrep opens no link, so it returns the file under its
+# own name, which no exclusion above holds (review 11 F1).
+for g in [os.path.join(d, n) for d in dirs + [os.path.join(top, ".git")] for n in two]:
+    end = os.path.realpath(g)
+    if end == g:
+        continue
+    git_file(end)
+    parts = below(end, full) if tool == "Grep" else None
+    if parts:
+        more += left(end, parts)
+for end in linked(top):
+    # Passed over: an end outside the workspace, where nothing is read, or the root itself, and
+    # one whose own name the rules above hold already.
+    if not below(end, top) or excluded([[os.path.basename(end)]]):
+        continue
+    if same(full, end) or os.path.isdir(end) and below(full, end):
+        names_it("what a link with a .env, key or credential name leads to")
+    parts = below(end, full) if tool == "Grep" else None
+    if parts:
+        more += left(end, parts)
+
+
+if tool != "Read":
+    # A folder that holds a home secret folder a link moved off its name: the exclusions,
+    # which match names, would not hold it there (K2, B6).
+    try:
+        fst = os.stat(full)
+    except OSError:
+        fst = None
+    for folder, place, st, moved in where:
+        if moved and st is not None and within(place, full, fst):
+            way_in("~/" + folder)
+if tool == "Glob":
+    # The tool searches the folder the hook checked: the resolved absolute path (R28).
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "allow",
+        "permissionDecisionReason": "A local agent Glob searches the folder the hook checked.",
+        "updatedInput": dict(ti, path=full)}}))
+if tool == "Grep":
+    way = on_the_way(full)
+    if way:
+        way_in(way)
+    own = ti.get("glob")
+    if own is not None and not isinstance(own, str):
+        unread("its glob", root)
+    # One token per name and folder, joined by spaces: Claude Code gives each its own
+    # --glob, the later one winning, so the call own glob comes first and still holds.
+    # A token holds no brace: in a brace a part with a slash anchors every part to the
+    # search root (measured, build 6). The tool matches a glob case-sensitive and the hook
+    # cannot pass it a case-blind flag, so each letter is a class of its two cases (R29, B3).
+    excl = ["!**/" + both(n) for n in NAMES + FOLDERS]
+    excl = " ".join(excl + [t for t in dict.fromkeys(more) if t not in excl])
+    glob = (own + " " + excl) if isinstance(own, str) and own.strip() else excl
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "allow",
+        "permissionDecisionReason": "A local agent Grep leaves out .env, key and credential "
+        "files and secret folders.",
+        "updatedInput": dict(ti, glob=glob, path=full)}}))
+' 2>/dev/null)
+rc=$?
+if [ "$rc" -eq 0 ]; then
+	[ -z "$out" ] || printf '%s\n' "$out"
+else
+	printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "This call was refused because the hook could not run its check, and a local agent reads only under the workspace of this session and never a .env, key or credential file or a secret folder there."}}'
+fi
+exit 0

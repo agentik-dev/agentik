@@ -11,7 +11,8 @@ REPO := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 # the suite's one marketplace file, at the repository's root (row mr3-build R25)
 PUBLISHED := $(abspath $(REPO)/../..)/.claude-plugin/marketplace.json
 # the repo's top, whose components.tsv gives each tool's `<prefix>/plugin` (row mr2-commons);
-# a folder of one checkout per tool, set by hand, is read as before
+# set by hand, it must be the top of a git repository that holds import.lock at HEAD, or
+# local-marketplace refuses it (hq ADR 163)
 AGENTIK_CODE ?= $(shell git -C "$(REPO)" rev-parse --show-toplevel 2>/dev/null)
 AGENTIK_MARKETPLACE_DIR ?= $(HOME)/.local/share/agentik/marketplace
 AGENTIK_MARKETPLACE_OVERLAY ?= $(HOME)/.config/agentik/marketplace-local.json
@@ -77,8 +78,15 @@ surface-check:
 # The root's marketplace, its nine plugins on file:// urls, each tool's plugin in its component of
 # $(AGENTIK_CODE), plus the entries of the owner's overlay, kept outside every
 # repo, for a plugin whose repo is not public (absent: none), written into
-# $(AGENTIK_MARKETPLACE_DIR) (agentik-r1 D1).
+# $(AGENTIK_MARKETPLACE_DIR) (agentik-r1 D1). Its first line is the guard of hq ADR 146, before
+# any write: it stops make where $(AGENTIK_CODE) is no repository's top (hq ADR 163), or holds an
+# import.lock and a final tag or an installed plugin's commit is not in the import. Its second line
+# stops make where that repository holds no import.lock at HEAD, so is no import, or where its
+# components.tsv on the disk, which the third line reads, is not the one at HEAD.
 local-marketplace:
+	@$(PYTHON) -I -B lib/agentik_core/ancestry.py --guard "$(abspath $(AGENTIK_CODE))" \
+		"$${CLAUDE_CONFIG_DIR:-$$HOME/.claude}/plugins/installed_plugins.json" --bindir "$(PREFIX)/bin"
+	@$(PYTHON) -I -B scripts/cutover-import "$(abspath $(AGENTIK_CODE))"
 	$(PYTHON) scripts/local-marketplace "$(PUBLISHED)" "$(abspath $(AGENTIK_CODE))" \
 		"$(AGENTIK_MARKETPLACE_OVERLAY)" "$(AGENTIK_MARKETPLACE_DIR)/.claude-plugin/marketplace.json"
 	scripts/marketplace-check --local "$(AGENTIK_MARKETPLACE_DIR)/.claude-plugin/marketplace.json"

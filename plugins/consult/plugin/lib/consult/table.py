@@ -1,10 +1,13 @@
 """The checkers' table (packet c1-check R3): one entry a checker, its id, when it applies, its
-command, its exits, and how a line of its output becomes a row.
+command, its exits, and how its verdict becomes rows.
 
 No rule of another tool is held here (ADR 1.2): an entry knows the shape of its checker's
-lines, never what makes a line a finding. Each entry's `runs(repo)` gives the runs it makes in
-one repository, each a `Run`; `parse(run, code, out, err)` gives the rows of one finished run as
-(status, detail, line) triples, where `line` is the checker's own line or None.
+lines or data, never what makes one a finding. Each entry's `runs(repo)` gives the runs it makes
+in one repository, each a `Run`; `parse(run, code, out, err)` gives the rows of one finished run
+as (status, detail, line) triples, where `line` is the checker's own line or None. The five
+script checkers run in check's process (cn1-consult-inprocess-m2 R1): an entry's `call(mod, run)`
+calls its checker's function and returns a `Found`, the verdict as data, or calls its `main`
+where the verdict is reached only there and returns main's exit, its printed lines then parsed.
 """
 
 import json
@@ -43,7 +46,6 @@ def inside_remedy(tool):
 
 
 WALL = 60
-HYGIENE_WALL = 120
 # the block's markers render reads in a companion AGENTS.md
 BLOCK_MARK = "<!-- BEGIN GENERATED: %s -->" % LEDGER_FOLDER
 
@@ -59,24 +61,31 @@ SIZE_LINE = re.compile(r"^render: \S.* loads [\d,]+ B\b")
 BLOCK_SIZE = re.compile(r"^render: the block for \S.* is [\d,]+ B\b")
 OVER = re.compile(r"; over by [\d,]+ B")
 DIFF_LINE = re.compile(r"^(--- |\+\+\+ |@@ |[ +\-]|$)")
-RECORD_FINDING = re.compile(r"^\S[^:]*:\d+: \S[^:]*: ")  # `path:line: rule: detail`
-RECORD_PASS = re.compile(r"^\S[^:]*: (held|skip): ")
-DOC_FINDING = re.compile(r"^\S[^:]*: \S+: ")          # `path: rule: detail`
 CHARTER_REFUSED = re.compile(r"^\S.*: refused: ")
 CHARTER_WARNING = re.compile(r"^\S.*: warning: ")
-BYTES_ENTRY = re.compile(r"^(\d+|hidden)  \S+  \S")
-BYTES_TOTAL = re.compile(r"^total \d+ of \d+ B$")
-README_LINE = re.compile(r"^\S[^:]*: top: ")
 
 
 class Unread(Exception):
     """The run gave no verdict: its output is not the shape its table entry reads."""
 
 
+class Usage(Exception):
+    """A script checker run in-process refused its arguments or could not read its file, as its
+    exit outside the table did in a child: the run gave no verdict."""
+
+
+class Found(object):
+    """A script checker's verdict as data (R1): whether it is a finding, its rows as (status,
+    detail, line) triples, and the line an ok row shows (None for `clean`)."""
+
+    def __init__(self, finding, rows, ok=None):
+        self.finding, self.rows, self.ok = finding, rows, ok
+
+
 class Run(object):
-    """One child: `argv` (its command word first, a tool name or a script under checkers/),
+    """One run: `argv` (its command word first, a tool name or a script under checkers/),
     what it is about (a File, or the folder as the report names it), the files it reads, and
-    its wall."""
+    its wall, which a script checker run in this process does not take (R1)."""
 
     def __init__(self, checker, argv, about, reads, wall=WALL, tool=None, script=None):
         self.checker, self.argv, self.about, self.reads = checker, argv, about, reads
@@ -317,9 +326,18 @@ def runs_recordlint(repo):
                 script="recordlint")]
 
 
-def parse_recordlint(run, code, out, err, finding):
-    return classify(out, [(RECORD_PASS, "skip"), (RECORD_FINDING, "fail")], finding) + \
-        classify(err, [], finding)
+def call_recordlint(mod, run):
+    """recordlint's `check(path)` for each file: its lines, and whether they are findings."""
+    rows, finding = [], False
+    for path in run.argv[1:]:
+        try:
+            said, bad = mod.check(path)
+        except mod.UsageError as exc:
+            raise Usage(str(exc))
+        if bad:
+            rows += [("fail", ln, ln) for ln in said]
+        finding = finding or bad
+    return Found(finding, rows)
 
 
 DOCLINT_KINDS = ("charter", "packet", "skill", "agent", "command")
@@ -336,8 +354,16 @@ def runs_doclint(repo):
     return out
 
 
-def parse_doclint(run, code, out, err, finding):
-    return classify(out, [(DOC_FINDING, "fail")], finding) + classify(err, [], finding)
+def call_doclint(mod, run):
+    """doclint's `lint(repo)`: its refusals, each a finding."""
+    args = run.argv[1:]
+    if len(args) != 2 or args[0] != "--repo":
+        raise Usage("unknown arguments: %s" % " ".join(args))
+    try:
+        refusals = mod.lint(args[1])
+    except mod.UsageError as exc:
+        raise Usage(str(exc))
+    return Found(bool(refusals), [("fail", ln, ln) for ln in refusals])
 
 
 def charter_key(f):
@@ -372,9 +398,16 @@ def runs_bytes(repo):
                 script="plugin-description-bytes")]
 
 
+def call_bytes(mod, run):
+    """plugin-description-bytes' total against its ceiling is reached only inside its `main`, so
+    the call is main's: its exit is the verdict, and what it printed is parsed (R1)."""
+    return mod.main(run.argv[1:])
+
+
 def parse_bytes(run, code, out, err, finding):
-    rows = classify(out, [(BYTES_ENTRY, "skip"), (BYTES_TOTAL, "skip")], finding)
-    return rows + classify(err, [], finding)
+    """Its stdout is main's own lines, an entry a file and the total, so no row; each stderr line
+    is one, a fail on its finding exit."""
+    return classify(err, [], finding)
 
 
 def runs_readme(repo):
@@ -383,15 +416,34 @@ def runs_readme(repo):
             for f in found]
 
 
-def parse_readme(run, code, out, err, finding):
-    # its passing line is the ok row's detail (ok_detail)
-    rows = classify(out, [(README_LINE, "fail" if finding else "skip")], finding)
-    return rows + classify(err, [], finding)
+def call_readme(mod, run):
+    """readme-top's `check(lines)` over each file's top, as its `top_of` takes it; the ok row
+    shows the first file's passing line."""
+    rows, ok = [], None
+    for name in run.argv[1:]:
+        try:
+            with open(name, encoding="utf-8", newline=None) as fh:
+                top = mod.top_of(fh.read())
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Usage("%s: cannot read: %s"
+                        % (name, getattr(exc, "strerror", None) or "not UTF-8 text"))
+        found, counted = mod.check(top)
+        rows += [("fail", "%s: top: %s" % (name, what), "%s: top: %s" % (name, what))
+                 for what in found]
+        if ok is None and not found:
+            ok = "%s: top: %d lines, in the form" % (name, counted)
+    return Found(bool(rows), rows, ok)
 
 
 def runs_hygiene(repo):
     return [Run("hygiene", ["hygiene", "--repo", repo.top, "--json"], ".", list(repo.files),
-                wall=HYGIENE_WALL, script="hygiene")]
+                script="hygiene")]
+
+
+def call_hygiene(mod, run):
+    """hygiene's verdict is its `main`'s: the private list, the allow list and the records'
+    declaration it reads are put together there, so the call is main's, and its JSON is read."""
+    return mod.main(run.argv)
 
 
 def parse_hygiene(run, code, out, err, finding):
@@ -410,19 +462,20 @@ def parse_hygiene(run, code, out, err, finding):
 def ok_detail(checker, code, out, err):
     """The line an `ok` row shows: the checker's own passing line where it prints one."""
     if checker == "description-bytes":
-        return next((ln for ln in lines(out) if BYTES_TOTAL.match(ln)), "clean")
-    if checker == "readme-top":
-        return next(iter(lines(out)), "clean")
+        # main's last stdout line is its total
+        return (lines(out) or ["clean"])[-1]
     return "clean"
 
 
 class Checker(object):
-    def __init__(self, id, applies, runs, ok, finding, parse):
+    def __init__(self, id, applies, runs, ok, finding, parse, call=None):
         self.id, self.applies, self.runs = id, applies, runs
-        self.ok, self.finding, self.parse = ok, finding, parse
+        self.ok, self.finding, self.parse, self.call = ok, finding, parse, call
 
 
-# id, when it applies, its runs, its passing exits, its finding exits, its parse
+# id, when it applies, its runs, its passing exits, its finding exits, its parse; a script
+# checker's call in this process (R1), with no parse where the call gives its verdict as data;
+# an entry with a `call` keeps the contract of inprocess.py
 TABLE = (
     Checker("render-lint", "the repo has a ledger", runs_render_lint, (0,), (1,), parse_render_lint),
     Checker("render-check", "the repo has a ledger", runs_render_check, (0,), (1,),
@@ -432,14 +485,15 @@ TABLE = (
             runs_requirements, (0,), (1,), parse_requirements),
     Checker("spec-check", "the top holds SPEC.md or spec/", runs_spec, (0,), (1,), parse_spec),
     Checker("backlog-check", "a HANDOFF.md is found", runs_backlog, (0,), (1,), parse_backlog),
-    Checker("recordlint", "a backlog file is found", runs_recordlint, (0,), (2,),
-            parse_recordlint),
+    Checker("recordlint", "a backlog file is found", runs_recordlint, (0,), (2,), None,
+            call_recordlint),
     Checker("doclint", "always, and over the records folder when it is out", runs_doclint, (0,),
-            (2,), parse_doclint),
+            (2,), None, call_doclint),
     Checker("charter-check", "a charter is found; the newest alone", runs_charter, (0,), (1, 2),
             parse_charter),
-    Checker("description-bytes", "plugin/ exists", runs_bytes, (0,), (1,), parse_bytes),
-    Checker("readme-top", "README.md exists", runs_readme, (0,), (1,), parse_readme),
-    Checker("hygiene", "always", runs_hygiene, (0,), (1,), parse_hygiene),
+    Checker("description-bytes", "plugin/ exists", runs_bytes, (0,), (1,), parse_bytes,
+            call_bytes),
+    Checker("readme-top", "README.md exists", runs_readme, (0,), (1,), None, call_readme),
+    Checker("hygiene", "always", runs_hygiene, (0,), (1,), parse_hygiene, call_hygiene),
 )
 JSON_CHECKERS = ("audit", "requirements-lint", "backlog-check", "hygiene")

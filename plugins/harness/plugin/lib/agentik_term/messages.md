@@ -65,12 +65,12 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `usage.describe`: usage: `{describe}` [config [<key>]] --json
 - `usage.status`: usage: `{status}` [<path>...] [--check] [flags]
 - `usage.install_cli`: usage: `{install}` [--prefix <dir>] [flags]
-- `usage.doctor`: usage: `{doctor}` [flags]
+- `usage.doctor`: usage: `{doctor}` [flags], or `{doctor}` --fix [<dir>] [--dry-run]
 - `usage.inbox`: usage: `{prog}` inbox [<repo>...] [<number>...] [flags]
 - `usage.inbox_answer`: usage: `{prog}` inbox answer <repo> <number> --pick <label>|--say <text> [flags]
 - `usage.issues`: usage: `{prog}` issues [show|reply|close|label <repo>#<n> [<file>|<label>]]
 - `usage.issue`: usage: `{issue}` [new|show|strike WORD|drop SECTION|edit|reword FILE|send|discard]
-- `usage.init`: usage: `{tool}` init --kind hq <dir> [flags]
+- `usage.init`: usage: `{tool}` init --kind hq <dir> [flags], or `{tool}` init --upgrade [<dir>] [--dry-run]
 - `usage.records`: usage: `{prog}` records [<dir>] [flags]
 - `usage.completion`: usage: `{prog}` completion zsh|bash [flags]
 - `flag.json`: Print one JSON object on stdout, and nothing else there.
@@ -98,6 +98,8 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `flag.request`: Draft a request, an idea, a wish or a question, in place of a problem.
 - `flag.prefix`: Place the command under this folder's bin, not under ~/.local.
 - `flag.force`: Place this command even where the one in place is newer.
+- `flag.fix`: Rewrite this repository's flow-form config as block YAML, and run no check.
+- `flag.upgrade`: Rewrite the flow-form config of <dir>'s repository, or this one, as block YAML.
 - `flag.kind`: What to write. The one kind is hq.
 - `flag.ran`: The command that went wrong, as you ran it.
 - `flag.exit`: The exit code that command gave.
@@ -420,7 +422,7 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `update.skip.folder`: `{name}` comes from a folder; pull it there yourself.
 - `update.skip.id`: `{id}` as the file has it is no plugin id, so update runs nothing for it.
 - `update.skip.legacy`: `{id}` is retired in favor of agentik-harness, so update skips it.
-- `update.source.pull`: clean checkout of `{name}` with upstream; update pulls it
+- `update.source.pull`: clean checkout of `{name}` with upstream; update pulls it, then checks its ancestry again before it installs from it
 - `update.source.reinstall`: reinstall `{name}` from its local checkout
 - `update.source.warn`: warn: could not refresh `{name}` checkout (`{why}`)
 - `update.suite.checkout`: agentik-suite `{version}` was placed from `{path}`, which update does not pull
@@ -468,6 +470,17 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `update.held.unattended`: an unattended run is live
 - `update.held.ps`: the process list cannot be read: `{why}`
 - `update.unasked`: warn: `{names}` gave no `describe` answer, so nothing it runs holds update
+- `update.ancestry.named`: `{line}`
+- `update.ancestry.unchecked`: ancestry not checked for `{names}`: a release, with no repository here`{rest}`
+- `update.ancestry.nohash`: no file hashes to check for `{names}`
+- `update.ancestry.noversion`: no version to compare for `{names}`
+- `err.update.ancestry.origin`: Update ran nothing, since an install is from no release and no repository here to check
+- `err.update.ancestry.moved`: Update installed nothing more from `{top}`, since its repository is not as it was judged
+- `err.update.ancestry.package`: Update stopped at `{name}`, whose package fails the check of its version and file hashes
+- `err.update.ancestry`: Update ran nothing, since `{top}` fails the ancestry check
+- `err.update.ancestry.unread`: Update ran nothing, since the ancestry check could not read all it needs
+- `err.update.ancestry.pulled`: Update pulled `{top}` and installed nothing from it, since what the pull brought fails the ancestry check
+- `err.update.ancestry.pulled.unread`: Update pulled `{top}` and installed nothing from it, since the ancestry check could not read all it needs
 - `err.update.held`: held install: `{what}`
 - `hint.update.held`: next: `{command}`
 - `hint.update.setup`: next: `{command}`
@@ -755,6 +768,9 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `doctor.settings.relative`: XDG_CONFIG_HOME is a relative path, so `{key}` at `{at}` is not read
 - `doctor.sources.gate`: `{path}` names a source and is on no gate list
 - `doctor.sources.add`: add this line to `{list}`: `{path}`
+- `doctor.flow`: `{path}` holds flow values, which the strict reader refuses (lines: `{lines}`)
+- `doctor.flow.refused`: the repository's config cannot be read as block YAML: `{why}`
+- `err.doctor.dry`: doctor writes nothing; --dry-run goes with --fix
 - `hint.doctor.next`: next: `{command}`
 - `hint.doctor.fail.plain`: next: the FAIL rows above say what failed: mend each, then `{doctor}`
 
@@ -855,6 +871,17 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `init.said`: `{text}`
 - `hint.init`: next: `{command}`, then read README.md there for the steps after it.
 - `hint.init.dry`: next: run the same command without --dry-run to write the files.
+- `upgrade.done`: Rewrote `{path}` as block YAML, flow lines: `{count}`. Nothing is staged or committed.
+- `upgrade.dry`: Plan: rewrite `{path}` as block YAML, flow lines: `{count}`. Nothing is written.
+- `upgrade.none`: `{path}` holds no flow value; nothing was written.
+- `upgrade.absent`: There is no `{path}`; nothing was written.
+- `err.upgrade.extra`: `{verb}` `{flag}` rewrites one repository's config, not a second, `{word}`
+- `err.upgrade.flag`: `{verb}` `{flag}` takes one folder and --dry-run, and no other flag of `{verb}`
+- `err.upgrade.notdir`: `{dir}` is not a folder; name a folder in a git repository
+- `err.upgrade.repo`: git reads no repository at `{dir}`; name a folder in one
+- `err.upgrade.gated`: `{path}` is on an edit-gate list (`{list}` `{why}`) and this is an agent's session (`{agent}`), so nothing was written; a person runs this in their own terminal
+- `err.upgrade.refused`: nothing was written: `{why}`
+- `err.upgrade.write`: could not write `{path}` (`{why}`); it is as it was
 - `err.init.kind.none`: init needs --kind (`{kinds}`); try `{tool}` init --kind `{first}` <dir>
 - `err.init.kind`: `{kind}` is not one of `{kinds}`; try `{tool}` init --kind `{first}` <dir>
 - `err.init.dir`: init needs a folder: `{tool}` init --kind `{kind}` <dir>

@@ -2,8 +2,11 @@
 R1 to R7; ADR 1.1 to 1.3).
 
 Each PATH answers its repository's top (discover.py); each checker of the table (table.py) that
-applies runs as a child: another tool's command is the first `agentik-<tool>` on PATH, run by
-its absolute path and never where it resolves inside a repo under review, and a script checker is this plugin's own copy under `checkers/`, run by this interpreter with `-B`.
+applies runs. Another tool's command runs as a child: the first `agentik-<tool>` on PATH, run by
+its absolute path and never where it resolves inside a repo under review. A script checker is
+this plugin's own copy under `checkers/`, run in this process (inprocess.py, packet
+cn1-consult-inprocess-m2 R1): its function or its `main` is called with the child's environment,
+in the repo's top, its output captured, and an exception it raises is one fail row (R2).
 A child gets stdin /dev/null, `PYTHONDONTWRITEBYTECODE=1`, `GIT_OPTIONAL_LOCKS=0`,
 `core.fsmonitor=false` as its only git config item from the environment, its own process group
 and a wall, after which the group is killed. No file of the repo under review is
@@ -13,16 +16,14 @@ executed, and nothing is written.
 import os
 import shlex
 import shutil
+import io
 import signal
 import subprocess
-import sys
 
 from agentik_term import term
 
-from . import discover, gaps, table
+from . import discover, gaps, inprocess, table
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CHECKERS = os.path.join(HERE, "checkers")
 OUT_BYTES = 1 << 20
 # seconds the pipes of a child killed at its wall are still read
 REAP = 3
@@ -117,8 +118,94 @@ def inside(path, folders):
     return None
 
 
+def exit_code(exc):
+    """The exit a SystemExit carries, as the interpreter would give it."""
+    code = exc.code
+    if code is None:
+        return 0
+    return code if isinstance(code, int) and not isinstance(code, bool) else 1
+
+
+def in_process(repo, checker, run, env):
+    """The rows of one run of a script checker in this process (cn1-consult-inprocess-m2 R1,
+    R2): the call's verdict as data, or its main's exit and printed lines read as a child's were.
+    An exception, or a SystemExit outside the checker's passing and finding exits, is one fail
+    row naming the checker and the exception's class, and a main that returns anything but an
+    int is one naming the value's type (R8); what the load and the call printed is not shown."""
+    command = list(run.argv)
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with inprocess.as_child(child_env(env), repo.top):
+            # what the load prints is thrown away: `out` and `err`, which are read as the
+            # checker's output, hold the call's alone (R7, R9), by a kept stream too (R11)
+            mod = inprocess.load(run.script)
+            with inprocess.printing_to(out, err):
+                got = checker.call(mod, run)
+    except inprocess.NotStarted as exc:
+        return [row(repo, run, "unknown", "could not start: %s" % exc, command=command)], True
+    except table.Usage as exc:
+        rows = [row(repo, run, "unknown", "no verdict: %s: %s" % (run.script, exc),
+                    command=command)]
+        return mark_read(checker, run, rows), True
+    except SystemExit as exc:
+        got = exit_code(exc)
+        if got not in checker.ok + checker.finding:
+            return [row(repo, run, "fail", "%s raised SystemExit (exit %s), so it gave no "
+                        "verdict" % (checker.id, exc.code), command=command)], True
+        if checker.parse is None:
+            got = table.Found(got in checker.finding, [])
+    except Exception as exc:
+        return [row(repo, run, "fail", "%s raised %s, so it gave no verdict"
+                    % (checker.id, type(exc).__name__), command=command)], True
+    if not isinstance(got, table.Found) and (not isinstance(got, int) or isinstance(got, bool)):
+        # a main's verdict is its exit code; any other value is read as no verdict (R8)
+        return [row(repo, run, "fail", "%s's main returned %s, not an exit code, so it gave no "
+                    "verdict" % (checker.id, type(got).__name__), command=command)], True
+    if isinstance(got, table.Found):
+        rows = [row(repo, run, status, detail, line=line, command=command)
+                for status, detail, line in got.rows]
+        if got.finding and not any(r["status"] == "fail" for r in rows):
+            rows.append(row(repo, run, "fail", "a finding with no line of its own",
+                            command=command))
+        if not rows:
+            rows = [row(repo, run, "ok", got.ok or "clean", command=command)]
+        return mark_read(checker, run, rows), True
+    return mark_read(checker, run, verdict_rows(repo, checker, run, got, out.getvalue(),
+                                                err.getvalue(), command)), True
+
+
+def mark_read(checker, run, rows):
+    for f in run.reads:
+        if checker.id not in f.read:
+            f.read.append(checker.id)
+    return rows
+
+
+def verdict_rows(repo, checker, run, code, out, err, command):
+    """The rows of a finished run from its exit and its output, by the checker's table entry."""
+    if code not in checker.ok + checker.finding:
+        said = next(iter(table.lines(err) + table.lines(out)), "")
+        return [row(repo, run, "unknown", "exit %d, outside its table%s"
+                    % (code, ": " + said if said else ""), command=command)]
+    finding = code in checker.finding
+    try:
+        found = checker.parse(run, code, out, err, finding)
+    except table.Unread as exc:
+        return [row(repo, run, "unknown", "exit %d, and %s" % (code, exc), command=command)]
+    if finding and not any(status == "fail" for status, _, _ in found):
+        found.append(("fail", "exit %d with no line of its own" % code, None))
+    rows = [row(repo, run, status, detail, line=line, command=command)
+            for status, detail, line in found]
+    if not rows:
+        rows = [row(repo, run, "ok", table.ok_detail(checker.id, code, out, err),
+                    command=command)]
+    return rows
+
+
 def one_run(repo, checker, run, env, walls, under=()):
     """The rows of one run of `checker` (R5); `under`, the tops of every repo under review."""
+    if run.script:
+        return in_process(repo, checker, run, env)
     if run.tool:
         exe = shutil.which(run.tool, path=env.get("PATH"))
         if not exe:
@@ -135,7 +222,7 @@ def one_run(repo, checker, run, env, walls, under=()):
                         remedy=table.inside_remedy(run.tool))], False
         argv = [exe] + run.argv[1:]
     else:
-        argv = [sys.executable, "-B", os.path.join(CHECKERS, run.script)] + run.argv[1:]
+        return [row(repo, run, "unknown", "no command to run", command=run.argv)], False
     wall = walls.get(checker.id, walls.get("*", run.wall))
     try:
         code, out, err = bounded(argv, repo.top, child_env(env), wall)
@@ -145,25 +232,7 @@ def one_run(repo, checker, run, env, walls, under=()):
     except OSError as exc:
         return [row(repo, run, "unknown", "could not start: %s" % (exc.strerror or exc),
                     command=argv)], True
-    for f in run.reads:
-        if checker.id not in f.read:
-            f.read.append(checker.id)
-    if code not in checker.ok + checker.finding:
-        said = next(iter(table.lines(err) + table.lines(out)), "")
-        return [row(repo, run, "unknown", "exit %d, outside its table%s"
-                    % (code, ": " + said if said else ""), command=argv)], True
-    finding = code in checker.finding
-    try:
-        found = checker.parse(run, code, out, err, finding)
-    except table.Unread as exc:
-        return [row(repo, run, "unknown", "exit %d, and %s" % (code, exc), command=argv)], True
-    if finding and not any(status == "fail" for status, _, _ in found):
-        found.append(("fail", "exit %d with no line of its own" % code, None))
-    rows = [row(repo, run, status, detail, line=line, command=argv)
-            for status, detail, line in found]
-    if not rows:
-        rows = [row(repo, run, "ok", table.ok_detail(checker.id, code, out, err), command=argv)]
-    return rows, True
+    return mark_read(checker, run, verdict_rows(repo, checker, run, code, out, err, argv)), True
 
 
 def context(env, under=()):

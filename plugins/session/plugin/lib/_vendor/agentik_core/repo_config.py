@@ -16,9 +16,11 @@ before anything at its target is listed. It is block YAML alone:
             block levels, an integer of more than 4,000 digits, a float that is not finite
 
 The known top-level keys are `schema`, `role`, `edit_gates`, `structural`, `targets` (under
-`role: product` alone), `content` (under `role: content` alone) and the tool sections `session`,
-`respeak`, `relay`, `gate` and `tiers`, whose inner keys are their tools' and are not judged
-here. Standard library only; the reader writes nothing and reads no environment variable.
+`role: product` alone), `content` (under `role: content` alone), the tool sections `session`,
+`respeak`, `relay`, `gate`, `tiers` and `suite`, whose inner keys are their tools' and are not
+judged here, and `agents`, which is: it holds `provider`, the name of a provider the user's own
+file declares, and `types`, a block mapping of a job type to such a name, and no other key, so a
+repository names a provider and never declares one. Standard library only; the reader writes nothing and reads no environment variable.
 """
 
 from __future__ import annotations
@@ -33,8 +35,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA = "agentik.repo/1"
 ROLES = ("product", "managed", "content")
-SECTIONS = ("session", "respeak", "relay", "gate", "tiers", "suite")
+SECTIONS = ("session", "respeak", "relay", "gate", "tiers", "suite", "agents")
 KNOWN = ("schema", "role", "edit_gates", "structural") + SECTIONS
+AGENTS_KEYS = ("provider", "types")
 CONTENT_KEYS = ("protect_design", "allow_write", "check_timeout_sec")
 CONTENT_TIMEOUT_MIN = 5
 CONTENT_TIMEOUT_MAX = 600
@@ -572,6 +575,22 @@ def check(doc: Dict[str, Any], where: Dict[KeyPath, int], path: str) -> None:
                     fail(at + (i,), "`structural` must be a block list of strings")
         elif v is not None and not isinstance(v, dict):
             fail(at, f"the section `{key}` must be a block mapping")
+        elif key == "agents":
+            for akey, av in (v or {}).items():
+                aat = at + (akey,)
+                if akey not in AGENTS_KEYS:
+                    fail(aat, f"an unknown key {akey!r} under `agents`: it names a provider in "
+                         "`provider` and `types`, and declares none")
+                if akey == "provider":
+                    if not isinstance(av, str):
+                        fail(aat, "`agents.provider` must be a string, a provider's name")
+                    continue
+                if not isinstance(av, dict):
+                    fail(aat, "`agents.types` must be a block mapping of job type to provider name")
+                for kind, name in av.items():
+                    if not isinstance(name, str):
+                        fail(aat + (kind,), f"`agents.types.{kind}` must be a string, a "
+                             "provider's name")
 
 
 # --- R4 to R6: the posture, the ceilings' source, the result and the entry point ----------
@@ -586,7 +605,7 @@ class RepoConfig:
     edit_gates: Optional[str]         # the list file's path from the top
     structural: Tuple[str, ...]
     targets: Optional[Dict[str, Dict[str, Any]]]     # under role: product alone
-    sections: Dict[str, Dict[str, Any]]              # session, respeak, relay, gate, tiers, content
+    sections: Dict[str, Dict[str, Any]]              # SECTIONS' names, and content
     ceilings_source: str              # config where session: sets ceilings, else profile
 
     @property
@@ -597,8 +616,15 @@ class RepoConfig:
 
 def read(top: str) -> RepoConfig:
     """The checkout's reading; raises RepoConfigError on any refusal."""
+    return read_lines(top)[0]
+
+
+def read_lines(top: str) -> Tuple[RepoConfig, Dict[KeyPath, int]]:
+    """`read`'s reading and the line of each key by its path of keys (`load`'s), none where the
+    file is absent: for a caller that says which line of the file it followed."""
     real, path, target = locate(top)
     doc: Dict[str, Any] = {}
+    where: Dict[KeyPath, int] = {}
     if target is not None:
         try:
             with open(target, "rb") as f:
@@ -631,7 +657,8 @@ def read(top: str) -> RepoConfig:
                       posture=role or "unconfigured", role=role, schema=doc.get("schema"),
                       edit_gates=doc.get("edit_gates"),
                       structural=tuple(doc.get("structural") or ()), targets=targets,
-                      sections=sections, ceilings_source="config" if ceilings else "profile")
+                      sections=sections,
+                      ceilings_source="config" if ceilings else "profile"), where
 
 
 def main(argv: List[str]) -> int:

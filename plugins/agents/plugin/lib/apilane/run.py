@@ -52,9 +52,18 @@ GRACE_SEC = 5
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 # al14's watcher: an end of file on its stdin, the fan-out gone, ends the group; a byte, no one.
-WATCHER = ("import os,sys,time\ng,s=int(sys.argv[1]),float(sys.argv[2])\nif not os.read(0,1):\n"
-           " try:\n  os.killpg(g,15);t=time.time()+s\n  while time.time()<t:os.killpg(g,0)"
-           ";time.sleep(.1)\n  os.killpg(g,9)\n except OSError:pass\n")
+# S3: before each signal it reads the start time of the process with the group's number, where there
+# is one (argv 3, as `proc.started` prints it); another's, it signals nothing. With an empty argv 3
+# (the leader had gone before its time was read) it signals only where no process has the number.
+WATCHER = ("import os,subprocess,sys,time\ng,s,k=int(sys.argv[1]),float(sys.argv[2]),sys.argv[3]\n"
+           "def mine():\n try:r=subprocess.run(['ps','-o','lstart=','-p',str(g)],stdout=subproc"
+           "ess.PIPE,stderr=subprocess.DEVNULL,timeout=10,universal_newlines=True,env={'PATH':'/b"
+           "in:/usr/bin','LC_ALL':'C','TZ':'UTC'})\n except Exception:return False\n n=' '.join"
+           "(r.stdout.split())\n return n==k if r.returncode==0 and n else r.returncode==1 and no"
+           "t n\nif not os.read(0,1):\n"
+           " try:\n  if not mine():sys.exit()\n  os.killpg(g,15);t=time.time()+s\n"
+           "  while time.time()<t:os.killpg(g,0);time.sleep(.1)\n  mine() and os.killpg(g,9)\n"
+           " except OSError:pass\n")
 
 
 # al24: the shard's thread wakes at least this often while a turn runs (the `tick` seam, al22)
@@ -63,6 +72,9 @@ WAKE_SEC = 0.2
 STREAM_CAP = 64 * 1024 * 1024
 # a line longer than this reaches the reader in pieces; it is scanned and kept, never parsed
 PIECE = 8 * 1024 * 1024
+# the record's token counts, and the key of a message's `usage` each adds up
+TOKENS = (("input", "input_tokens"), ("cache_read", "cache_read_input_tokens"),
+          ("cache_creation", "cache_creation_input_tokens"), ("output", "output_tokens"))
 # a tool call's `last`, in bytes (al24 R5)
 LAST_MAX = 120
 
@@ -130,6 +142,38 @@ def _envelope(text):
     return d if isinstance(d, dict) else None
 
 
+def tokens(usage):
+    """The turn's tokens by kind, from each message's `usage` by its id, as `_highest` left it."""
+    return {name: sum(got.get(key, 0) for got in usage.values()) for name, key in TOKENS}
+
+
+def turn_tokens(usage, envelope):
+    """`tokens(usage)`, each count the higher of it and the one on the turn's own `result` line
+    (`envelope`, None where it has none): a real server says a message's output there alone."""
+    said = envelope.get("usage") if envelope else None
+    own = _highest({}, said if isinstance(said, dict) else {})
+    return {name: max(n, own.get(key, 0)) for (name, key), n in zip(TOKENS, tokens(usage).values())}
+
+
+def earlier_counts(path):
+    """The turns a helper's run.json counted before this one; none of it that is no count."""
+    got = (_runs._read_own(path) or {}).get("tokens_by_turn")
+    return [t for t in (got if isinstance(got, list) else []) if isinstance(t, dict) and all(
+        isinstance(t.get(k), int) and not isinstance(t.get(k), bool)
+        for k in [name for name, _ in TOKENS] + ["turn"])]
+
+
+def _highest(held, got):
+    """A message's `usage` with one more line's: each count the highest a line gave, so an empty
+    or a lower one takes nothing back. What is no count above zero is left out."""
+    out = dict(held)
+    for _, key in TOKENS:
+        n = got.get(key)
+        if isinstance(n, int) and not isinstance(n, bool) and n > out.get(key, 0):
+            out[key] = n
+    return out
+
+
 def _cost(envelope):
     """The envelope's billed cost, or None when it has no usable figure (NaN included)."""
     v = envelope.get("total_cost_usd") if envelope else None
@@ -181,7 +225,7 @@ KEEP = ("started", "grant_usd", "checkpoint")
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
               stop=None, keep=None, tick=None, mcp=None, note=None, keep_session=False,
-              resume=None):
+              resume=None, provider=None, began=None, lost=False):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
@@ -191,7 +235,13 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     `mcp` (al22), the check tool's config file, is spliced by `argv.with_tool`; `note(turns=,
     last=)` (al24) is told each tool call as its line arrives. `keep_session` (al25 R8) keeps
     the turn's session in `<run>/config`, and `resume`, a plain session id, runs the turn as
-    `--resume` of it (`argv.with_session`); with neither the argv is main's."""
+    `--resume` of it (`argv.with_session`); with neither the argv is main's. `provider`, a
+    `provider.Endpoint`, runs the worker on that declared endpoint: its model, its limits and
+    its own credential, with `key` never called and no money flag; it costs 0.0, whatever the
+    CLI says, its record carries the turn's tokens, and past its `max_total_tokens` the group is
+    ended and the state is `ceiling`. None is the lane's own path. `began(child)` is told the
+    worker's process, the leader of its group, as soon as it is started. `lost` says that the
+    counts of an earlier turn on the endpoint were not written: the record then holds no sum."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -206,22 +256,28 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     if t is None:
         raise ValueError("type: not one of %s" % ", ".join(sorted(_types.TYPES)))
     dirs = list(dirs)
-    model = _types.model(t.name, getattr(shard, "fable", False), lane=lane)
+    model = provider.model if provider is not None else _types.model(
+        t.name, getattr(shard, "fable", False) is True, lane=lane)    # al16 T3
     run_id = "%s-%02d" % (fanout, number)
     runs = os.path.join(roots.state, "runs")
     run_dir = os.path.join(runs, run_id)
     for d in (roots.state, runs, run_dir, os.path.join(run_dir, "tmp"),
               os.path.join(run_dir, "config")):
         _mkdir(d)
-    cmd = _argv.build(shard, claude=claude, dirs=dirs, ceiling_usd=grant_usd / OVERSHOOT_FACTOR,
-                      run_dir=run_dir, restricted=restricted, lane=lane)
+    common = dict(claude=claude, dirs=dirs, run_dir=run_dir, restricted=restricted)
+    if provider is None:
+        cmd = _argv.build(shard, ceiling_usd=grant_usd / OVERSHOOT_FACTOR, lane=lane, **common)
+    else:
+        cmd = _argv.build_endpoint(shard, provider=provider, **common)
     if mcp is not None:     # al22: the check tool's server and name, spliced as given
         cmd = _argv.with_tool(cmd, mcp)
     if keep_session or resume is not None:
         cmd = _argv.with_session(cmd, resume=resume)
     tree = (write or {}).get("worktree")
     # a writing shard writes its run folder and its worktree, and starts in the worktree (B8)
-    walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net="all",
+    # a worker whose endpoint is on this machine reaches that one port alone
+    net = "all" if provider is None or provider.port is None else "loopback:%d" % provider.port
+    walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net=net,
                   home=roots.home)
     cwd = _runs.cwd_for((write or {}).get("repo"), dirs)
     record = {"schema": SCHEMA, "id": run_id, "pid": None, "pid_started": None,
@@ -232,10 +288,23 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     if tree:
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
+    usage, last = {}, None      # each message's highest `usage`, by its id; the turn's result line
+    # on an endpoint the record counts every turn: `tokens_by_turn`, and `tokens`, their sum
+    counts = earlier_counts(run_json) if provider is not None and suffix else []
+
+    def count(turns):
+        record["tokens_by_turn"] = turns
+        record["tokens"] = None if lost else {
+            name: sum(t[name] for t in turns) for name, _ in TOKENS}
+    if counts:
+        count(counts)
 
     def finish(state, reason, rc, cost_usd, estimated, result_path, envelope=None):
         ended = _now()
+        _unlink(_runs.turn_at(run_dir))
         record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
+        if provider is not None:
+            count(counts + [dict(turn_tokens(usage, last), turn=turn if suffix else 1)])
         if isinstance(reason, str) and reason:
             record["reason"] = reason
         _write_json(run_json, record)
@@ -258,8 +327,10 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         return ShardResult(shard.label, t.name, state, cost_usd, estimated, result_path,
                            reason, model, sid, resumed)
 
-    secret = key()
-    child_env = _env.build(key=secret, run_dir=run_dir, home=roots.home,
+    # an endpoint's worker opens no key file; what the scan below looks for is its own
+    secret = key() if provider is None else None
+    hidden = (secret,) if provider is None else provider.secrets
+    child_env = _env.build(key=secret, provider=provider, run_dir=run_dir, home=roots.home,
                            path=os.pathsep.join((os.path.dirname(claude),) + SYSTEM_PATH),
                            proxy=getattr(lane, "proxy", None),
                            ca_file=getattr(lane, "ca_file", None))
@@ -285,11 +356,17 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         return finish("wall", "wall:127", 127, 0.0, False, None)
     finally:
         child_env = None
+    if began is not None:
+        began(child)
     record["pid"] = child.pid
     record["pid_started"] = _proc.started(child.pid)
+    if record["pid_started"]:   # R41: what a detached stop reads, never run.json
+        _write_json(_runs.turn_at(run_dir), {"pid": child.pid,
+                                             "pid_started": record["pid_started"]})
     try:   # outside the wall; it gets the group id and the grace alone (O3)
         watch, note_text = subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(child.pid),
-                                        _seconds(GRACE_SEC)], stdin=subprocess.PIPE, env={},
+                                        _seconds(GRACE_SEC), record["pid_started"] or ""],
+                                       stdin=subprocess.PIPE, env={},
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        start_new_session=True), ""
     except OSError as e:   # a soft fault (O3): the shard runs as before, said in stderr.txt
@@ -300,8 +377,10 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         _end_group(child)
 
     try:
-        got = _read_turn(child, shard.prompt.encode(), secret, timeout_sec, events_fd,
-                         tree=tree, tick=tick, note=note, stop=stop)
+        got = _read_turn(child, shard.prompt.encode(), hidden, timeout_sec, events_fd,
+                         tree=tree, tick=tick, note=note, stop=stop, usage=usage,
+                         free=provider is not None,
+                         ceiling=provider.max_total_tokens if provider is not None else None)
     finally:
         # review 2 note 13: a fault of the events' write or truncate still closes the stderr
         # descriptor and takes the part file
@@ -313,12 +392,17 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     text = got["result"]
     envelope = None if timed_out else got["envelope"]
     # tw4 n233: a turn cut at its deadline after its own result line keeps the billed figure
-    billed = _cost(got["envelope"] if got.get("own") is True else envelope)
+    own = got["envelope"] if got.get("own") is True else None
+    last = got["last_result"]
+    billed = _cost(own or envelope)
     record["stream"] = {"lines": got["lines"], "bad": got["bad"], "dropped": got["dropped"],
                         "turns": got["turns"]}
 
-    if got["leak"] or _classify.holds_secret(text + "\n" + errtext, secret):
+    if got["leak"] or any(_classify.holds_secret(text + "\n" + errtext, s)
+                          for s in hidden or (None,)):
         state, reason = "leak", None
+    elif got["ceiling"]:
+        state, reason = "ceiling", "ceiling:tokens"
     elif timed_out:
         state, reason = "timeout", "timeout:%s" % _seconds(timeout_sec)
     elif not got["seen"] and rc in WALL_EXITS:
@@ -326,9 +410,11 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     else:
         state, reason = _classify.verdict(envelope, rc, dirs, t.schema is not None,
                                           raw=text, key=secret)
-    secret = None
+    secret = hidden = None
 
-    if billed is None:
+    if provider is not None:
+        cost_usd, estimated = 0.0, False
+    elif billed is None:
         cost_usd, estimated = float(grant_usd), True
         if state == "ok":
             reason = "no-cost"
@@ -464,6 +550,9 @@ def read_line(data, box, tree=None):
     moved = False
     mid = msg.get("id")
     key = mid if isinstance(mid, str) and mid else "line-%d" % box["lines"]
+    if isinstance(box.get("usage"), dict) and isinstance(msg.get("usage"), dict):
+        # a message's lines repeat it: it counts once
+        box["usage"][key] = _highest(box["usage"].get(key, {}), msg["usage"])
     if key not in box["ids"]:
         box["ids"].add(key)
         box["turns"] += 1
@@ -478,7 +567,10 @@ def read_line(data, box, tree=None):
 def _pump(fd, q, done):
     """The reader thread: stdout's bytes cut at each newline, a read's lines handed on as one
     list into a bounded queue, so a fast stream waits in its pipe (n187); a line past PIECE is
-    handed on in pieces, each marked not whole. It leaves once `done` is set (n191)."""
+    handed on in pieces, each marked not whole. Each line carries whether the queue's `late()`
+    held when its read ended (R40: a line read out of the pipe before the stop counts, though it
+    is handled after it). It leaves once `done` is set (n191)."""
+    late = getattr(q, "late", None)
     held, poll = b"", select.poll()
     poll.register(fd, select.POLLIN)
 
@@ -498,17 +590,18 @@ def _pump(fd, q, done):
                 continue
             if not chunk:
                 break
+            was = bool(late and late())
             held += chunk
             i = held.rfind(b"\n") + 1
-            items = [(x + b"\n", True) for x in held[:i].split(b"\n")[:-1]]
+            items = [(x + b"\n", True, was) for x in held[:i].split(b"\n")[:-1]]
             held = held[i:]
             if len(held) > PIECE:
-                items, held = items + [(held, False)], b""
+                items, held = items + [(held, False, was)], b""
             if items:
                 put(items)
     finally:
         if held:
-            put([(held, True)])
+            put([(held, True, bool(late and late()))])
         put(None)
 
 
@@ -523,22 +616,28 @@ def _feed(stdin, data):
         pass
 
 
-def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
-               note=None, stop=None):
-    """The turn read as it runs (al24 R2, R3, N1, N16): each stdout line scanned for the key,
+def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
+               note=None, stop=None, usage=None, free=False, ceiling=None):
+    """The turn read as it runs (al24 R2, R3, N1, N16): each stdout line scanned for `secrets`,
     then appended to the events file (`fd`, the lane's own, closed here; past STREAM_CAP
     counted and dropped), then parsed.
     The shard's thread wakes on a line or each WAKE_SEC, calls `tick` (the seconds it returns
-    move the deadline), and ends the group at the deadline, on a stop or on the key."""
+    move the deadline), and ends the group at the deadline, on a stop or on the key. `usage`
+    takes each message's own; past `ceiling` tokens in all the group is ended too, and `free`
+    keeps the CLI's figure from `note`."""
     q, done, backlog = queue.Queue(4), threading.Event(), collections.deque()
+    cut_at = threading.Event()      # R40: set as the lane ends the turn, read by the reader
+    q.late = lambda: cut_at.is_set() or (stop is not None and stop.is_set())
     reader = threading.Thread(target=_pump, args=(child.stdout.fileno(), q, done), daemon=True)
     reader.start()
     feeder = threading.Thread(target=_feed, args=(child.stdin, prompt), daemon=True)
     feeder.start()
-    needle = secret.encode() if secret else None
+    needles = [s.encode() for s in secrets or () if s]
+    longest = max((len(n) for n in needles), default=0)
     box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
            "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False,
-           "own": None}
+           "own": None, "last_result": None, "usage": {} if usage is None else usage,
+           "ceiling": False}
     size, carry, part, ended, eof = 0, b"", b"", False, False
     start, cut = 0, False     # the size where the line began; whether it is dropped
     deadline = time.monotonic() + timeout_sec
@@ -548,6 +647,7 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
     def end():
         # review 1 F1: TERM now, the KILL owed at the grace, read at each wake, so stdout is
         # still drained while the group ends
+        cut_at.set()
         return time.monotonic() + GRACE_SEC if _signal_group(child, signal.SIGTERM) else None
     try:
         while True:
@@ -573,15 +673,15 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                 continue
             heard = time.monotonic() if item else heard
             if item and not box["leak"]:
-                data, whole = item
+                data, whole, after = item[0], item[1], len(item) > 2 and item[2]
                 if data.strip():
                     box["seen"] = True
-                if needle and needle in carry + data:
+                if any(n in carry + data for n in needles):
                     box["leak"] = True      # N1: the line is not written, the turn ends
                     if not ended:
                         kill_at, ended, heard = end(), True, time.monotonic()
                     continue
-                carry = data[-len(needle):] if needle else b""
+                carry = data[-longest:] if longest else b""
                 box["lines"] += 1 if whole else 0
                 # review 1 B4: a line's fate is decided once; a line one of whose pieces does
                 # not fit is counted once, and its pieces written before are taken back
@@ -607,16 +707,24 @@ def _read_turn(child, prompt, secret, timeout_sec, fd, *, tree=None, tick=None,
                         note(turns=box["turns"], last=box["last"])
                     except Exception:   # noqa: BLE001 -- a view's fault never ends a turn
                         pass
+                # R40: a line read out of the pipe after the lane's stop or end counts for
+                # nothing; one read before counts, though it is handled after it
+                if not after:
+                    box["last_result"] = box["envelope"]
                 if box["own"] is None and box["envelope"] is not None:
                     # tw4 n233: a result line read before the lane ended the group is the
                     # turn's own end, so its billed figure is all the turn spent
-                    box["own"] = not ended
+                    box["own"] = not after
                     billed = _cost(box["envelope"]) if box["own"] else None
-                    if billed is not None and note is not None:
+                    if billed is not None and note is not None and not free:
                         try:
                             note(billed=billed)
                         except Exception:   # noqa: BLE001
                             pass
+                if ceiling is not None and not ended \
+                        and sum(tokens(box["usage"]).values()) > ceiling:
+                    box["ceiling"] = True
+                    kill_at, ended, heard = end(), True, time.monotonic()
             now = time.monotonic()
             due = now - last_tick >= WAKE_SEC
             if due and tick is None:

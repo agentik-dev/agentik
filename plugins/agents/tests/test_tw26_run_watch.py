@@ -54,7 +54,9 @@ class ProbeAnyRecordTest(unittest.TestCase):
         def check_pass(roots, wrap=None):
             made.append(1)
             time.sleep(0.3)
-            return {"platform": sys.platform, "backend": "stand-in", "version": "9.9.9"}
+            return {"platform": sys.platform, "backend": "stand-in", "version": "9.9.9",
+                    "macos": PROBE.macos_version(),
+                    "checks": [{"name": n, "ok": True} for n in PROBE.CHECK_CHECKS]}
 
         def job():
             go.wait()

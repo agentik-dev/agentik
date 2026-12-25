@@ -65,9 +65,10 @@ HELP = (
     "type but explore\n"
     'and mend may carry "fable": true, for work that is really complex: it then runs on Fable.\n'
     # al21b R11: a writing job's check
-    'A writing job may name a check: "check": {"commands": [[argv], ...], "env", "wall_sec", '
-    '"memory_mb",\n'
-    '"rounds" (1 to 5, 3), "jobs" (1)}; a shard\'s own "check": {"commands"} replaces the list. '
+    # design/66 2.5: "read", the folders a check reads and does not write
+    'A writing job may name a check: "check": {"commands": [[argv], ...], "env", "read", '
+    '"wall_sec",\n'
+    '"memory_mb", "rounds" (1 to 5, 3), "jobs" (1)}; a shard\'s own "check": {"commands"} replaces the list. '
     "After each turn\n"
     "the lane runs the commands in the worktree, no network, capped, and on a failure gives the "
     "helper a mend turn;\n"

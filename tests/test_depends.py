@@ -88,7 +88,8 @@ class RealTableTest(unittest.TestCase):
         self.assertEqual(table["session"], ("commons", "runner"))
         self.assertEqual(table["relay"], ("commons", "runner"))
         self.assertEqual(table["harness"], ("commons",))
-        for name in ("decisions", "spec", "agents", "consult", "observer", "respeak"):
+        self.assertEqual(table["agents"], ("commons",))
+        for name in ("decisions", "spec", "consult", "observer", "respeak"):
             self.assertEqual(table[name], (), name)
         self.assertEqual(table["site"], ("commons", "respeak"))
 

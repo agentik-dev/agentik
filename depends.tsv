@@ -5,7 +5,7 @@ session	commons,runner
 relay	commons,runner
 decisions
 spec
-agents
+agents	commons
 consult
 observer
 harness	commons

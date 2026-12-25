@@ -15,6 +15,9 @@ from tests.test_harness import HarnessBase
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# An unspent `agy usage --json` answer: with none, the first turn's band notice is `unknown`
+USAGE = json.dumps({"command": {"data": {"groups": [
+    {"id": "gemini-5h", "remaining_fraction": 1.0}, {"id": "gemini-weekly", "remaining_fraction": 1.0}]}}})
 
 
 class MeterTest(HarnessBase):
@@ -263,6 +266,7 @@ class MeterTest(HarnessBase):
                 self.assertIn("80% " + ("CHECKPOINT" if delta == 0 else "OK"), line)
 
     def test_agy_turn_uses_exact_fraction_for_mark_and_half_up_for_display(self):
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = USAGE
         log = Path(self.repo) / "transcript.jsonl"
         payload = dict(conversationId=self.sid, cwd=self.repo, transcriptPath=str(log))
         for used, pct, mark in ((148750, 43, ""), (279999, 80, ""), (280000, 80, "CHECKPOINT"),
@@ -281,6 +285,7 @@ class MeterTest(HarnessBase):
                     self.assertEqual(step["systemMessage"], "")
 
     def test_agy_turn_banner_is_user_only(self):
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = USAGE
         log = Path(self.repo) / "transcript.jsonl"
         log.write_text('{"type":"PLANNER_RESPONSE","input_tokens":175000}\n')
         payload = dict(conversationId=self.sid, cwd=self.repo, transcriptPath=str(log))

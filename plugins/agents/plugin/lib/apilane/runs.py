@@ -176,6 +176,35 @@ def logged(roots, fid):
     return ledger.LedgerError("id.used", id=fid, day=days[0]) if days else None
 
 
+def begun(roots, fid):
+    """The `id.used` refusal of a job with no reservation, read from its own records (its provider
+    has no price): its start record, else a run record of one of its shards; None where it has
+    neither. Nothing is written."""
+    from apilane import ledger
+    recs = [_read(os.path.join(folder(roots, fid), "start.json"))]
+    try:
+        names = sorted(os.listdir(os.path.join(roots.state, "runs")))
+    except OSError:
+        names = []
+    recs += [_read(os.path.join(roots.state, "runs", n, "run.json")) for n in names
+             if n.startswith(fid + "-") and n[len(fid) + 1:].isdigit()]
+    for rec in recs:
+        if rec is not None:
+            at = rec.get("at") or rec.get("started")
+            return ledger.LedgerError("id.used", id=fid, day=str(at or "an unknown day")[:10])
+    return None
+
+
+def add_tokens(counts):
+    """Several token counts by kind as one, or None where there is none."""
+    counts = [c for c in counts if isinstance(c, dict)]
+    return {k: sum(_count(c.get(k)) for c in counts) for k in counts[0]} if counts else None
+
+
+def _count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+
+
 def make(roots, fid, *, alive=None, now=None):
     """The run's folder, made by an exclusive mkdir under the lock; returns (path, inode). A folder
     already there is a used id, but for one that never started (R1-F4), which is removed first."""
@@ -427,7 +456,7 @@ def row(roots, run, alive):
         ok, failed = report._count(live.get("ok")), report._count(live.get("failed"))
         spent = _money(live.get("spent_usd"))
         listed = live.get("running")
-        total = (ok + failed + report._count(live.get("queued")) + len(listed)
+        total = (ok + failed + report._count(live.get("queued")) + len(listed) + len(_waiting(live))
                  if live and isinstance(listed, list) else None)
     out = {"id": run["id"], "state": "ended" if st == "never" else st,
             "tag": start.get("tag", end.get("tag")), "session": _session(run), "pid": start.get("pid"), "started": start.get("at"),
@@ -439,6 +468,15 @@ def row(roots, run, alive):
             "running": [dict({"run": r, "type": t}, **_phase(live, r)) for r, t, _j in shards],
             "shards_ok": ok, "shards_failed": failed,
             "shards_done": None if total is None else ok + failed, "shards_total": total}
+    # a job that names a provider: its name, and on an endpoint its kind, the shards that wait for
+    # a place, and the tokens so far; a record without the name reads as before
+    for rec in (end, start):
+        if isinstance(rec.get("provider"), str) and "provider" not in out:
+            out["provider"] = rec["provider"]
+            if rec.get("kind") == "endpoint":
+                out.update(kind="endpoint", waiting=_waiting(live) if st == "running" else [],
+                           tokens=end.get("tokens") if end else add_tokens(
+                               r.get("tokens") for r in _run_recs(roots, run["id"])))
     if st == "running" and live.get("phase") == "trial":
         # al24, phase 2: the job's own phase while al23's trial merge runs, and its check's
         out.update(phase="trial", check=live.get("check"), check_sec=live.get("check_sec"))
@@ -451,8 +489,19 @@ def row(roots, run, alive):
     return out
 
 
+def _waiting(live):
+    """The shards of a live record that wait for a place: {run, type, label, provider} each."""
+    got = live.get("waiting")
+    return [w for w in (got if isinstance(got, list) else []) if isinstance(w, dict)]
+
+
 def _write_recs(roots, fid):
     """Each writing shard's run.json of a fan-out, in shard order; none for a read run."""
+    return [rec for rec in _run_recs(roots, fid) if rec.get("worktree")]
+
+
+def _run_recs(roots, fid):
+    """Each shard's run.json of a fan-out, in shard order."""
     out = []
     try:
         names = sorted(n for n in os.listdir(os.path.join(roots.state, "runs"))
@@ -461,7 +510,7 @@ def _write_recs(roots, fid):
         return out
     for name in names:
         rec = _read(os.path.join(roots.state, "runs", name, "run.json"))
-        if isinstance(rec, dict) and rec.get("worktree"):
+        if isinstance(rec, dict):
             out.append(rec)
     return out
 
@@ -730,10 +779,19 @@ def wait(roots, word, *, session, timeout=WAIT_SEC, alive=None, clock=time.monot
         sleep(max(0.0, min(0.2, deadline - clock())))
 
 
+def turn_at(run_dir):
+    """R41: the lane's record of `run_dir`'s running turn, its process's pid and start time,
+    beside the run's folder in the folder that holds it, which a turn and its check never write
+    (as `check.group_at`). The lane writes it as the turn's process starts and removes it at the
+    turn's end; a detached stop and a resume read it, never a pid in `run.json`."""
+    return os.path.join(os.path.dirname(run_dir), ".%s.turn.json" % os.path.basename(run_dir))
+
+
 def running_runs(roots, fid, alive, own=False):
-    """The `run.json` of each run of this fan-out that reads running and lives with its start
-    time: the runs `end_groups` ends, and `fanout resume` waits for (adv-cli B4), that one read
-    as `_read_own` reads (`own`)."""
+    """The `run.json` of each run of this fan-out whose turn's process, as the lane's own record
+    of it names it (`turn_at`, R41), lives with its start time, its `pid` and `pid_started` that
+    record's: the runs `end_groups` ends, and `fanout resume` waits for (adv-cli B4), that one
+    read as `_read_own` reads (`own`)."""
     base = os.path.join(roots.state, "runs")
     try:
         names = sorted(os.listdir(base))
@@ -741,13 +799,19 @@ def running_runs(roots, fid, alive, own=False):
         names = []
     found = []
     for name in names:
-        if not name.startswith(fid + "-") or not _job.ID_RE.match(name):
+        # this job's own helpers, `<id>-<NN>` whole: `a-r2-01` and `a-b-01` are other jobs' of `a`
+        if not (name.startswith(fid + "-") and name[len(fid) + 1:].isdigit()
+                and _job.ID_RE.match(name)):
+            continue
+        turn = _read_own(turn_at(os.path.join(base, name))) or {}
+        pid, known = turn.get("pid"), turn.get("pid_started")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or not known \
+                or not alive(pid, known):
             continue
         rec = (_read_own if own else _read)(os.path.join(base, name, "run.json")) or {}
-        if rec.get("fanout") != fid or rec.get("state") != "running":
-            continue
-        if isinstance(rec.get("pid"), int) and alive(rec.get("pid"), rec.get("pid_started")):
-            found.append(rec)
+        rec = dict(rec if isinstance(rec, dict) else {}, pid=pid, pid_started=known)
+        rec.setdefault("id", name)
+        found.append(rec)
     return found
 
 
@@ -1016,14 +1080,15 @@ def _unlink(path):
 
 def watch(roots, word, *, session, since=0, alive=None, clock=time.monotonic, sleep=time.sleep):
     """Yield ("event", obj) for each event of the job after `since`, whole lines alone, until
-    the job ends; then ("end", what `wait` gives at that moment). A job that ended yields its
+    the job ends; ("wait", obj) once each time a shard of it begins to wait for a place of its
+    provider's, read from the live record and no line of the events file, so it has no `n`; then ("end", what `wait` gives at that moment). A job that ended yields its
     events and ends; a lost one ends when `state` reads it lost."""
     from apilane import progress as _progress
     alive = _alive(alive)
     run = resolve(roots, word, session, alive, "watch")
     fid = run["id"]
     path = os.path.join(run["folder"], _progress.NAME)
-    offset, ident = 0, None
+    offset, ident, waits = 0, None, set()
     while True:
         run = read(roots, fid) or run
         st = state(run, alive)
@@ -1033,6 +1098,12 @@ def watch(roots, word, *, session, since=0, alive=None, clock=time.monotonic, sl
             n = obj.get("n")
             if isinstance(n, int) and not isinstance(n, bool) and n > since:
                 yield "event", obj
+        if st == "running" and (run["start"] or {}).get("kind") == "endpoint":
+            here = _waiting(_live(roots, run))
+            for w in here:
+                if w.get("run") not in waits:
+                    yield "wait", dict(w, event="place.wait")
+            waits = {w.get("run") for w in here}
         if st in ("ended", "lost", "never"):
             yield "end", wait(roots, fid, session=session, timeout=0, alive=alive)
             return
@@ -1150,6 +1221,10 @@ def helper(roots, shard, repo=None):
         "events_path": [os.path.join(run_dir, n) for n in events] if events else None,
         "logs": [c.get("log") for c in (v or {}).get("commands") or []
                  if isinstance(c, dict) and c.get("log")]})
+    # an endpoint's helper: the sum of its turns, as the job's own record has it once it ended
+    counts = s["tokens"] if "tokens" in s else rec.get("tokens")
+    if isinstance(counts, dict):
+        out["tokens"] = counts
     nxt = []
     repo = w.get("repo") or repo
     # al25 R11: a writing helper that is not kept by `fanout resume`'s rule is resumed with it,
@@ -1275,7 +1350,8 @@ def running_helper(roots, fid, view):
     run_id = view.get("run")
     known = helper(roots, {"run": run_id}) if isinstance(run_id, str) else {}
     out = {k: None for k in ENDED_KEYS + RECORD_KEYS}
-    out.update((k, known.get(k)) for k in ("turns", "cost_usd", "events_path", "logs"))
+    out.update((k, known.get(k)) for k in ("turns", "cost_usd", "events_path", "logs")
+               + (("tokens",) if "tokens" in known else ()))
     if view.get("phase") == "done" and isinstance(run_id, str) and "/" not in run_id:
         # n223: a helper done in a running job reads the proof and commit its record holds
         rec = _read_own(os.path.join(roots.state, "runs", run_id, "run.json")) or {}

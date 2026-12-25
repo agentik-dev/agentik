@@ -63,6 +63,33 @@ TEXTS = {
     "job.fable": "%s: a {type} shard runs on Sonnet and takes no \"fable\"; ask "
                  "for Fable on a review, analyze, design or implement shard. Nothing ran." % DOOR,
     "lane.off": "%s: the API lane is off in {config}. Nothing ran; %s lists the steps." % (DOOR, STATUS),
+    # s2-agents-job-provider: which provider a job's shards get, refused at the plan
+    "provider.file": "%s: the repository's file {place} is refused: {why}. It may name this job's "
+                     "provider, so it is not passed over. Nothing ran; mend it, or name a provider "
+                     "in the job." % DOOR,
+    "provider.type": "%s: the repository's file {place} names a provider for {type}, which no shard "
+                     "can have as its type. Nothing ran." % DOOR,
+    "provider.undeclared": "%s: no provider {name} is declared in {config}; asked by {by}. Nothing "
+                           "ran; declare it there, or name another." % DOOR,
+    "provider.misdeclared": "%s: the provider {provider} is misdeclared in the user's file: {why}. "
+                            "Nothing ran." % DOOR,
+    "provider.linux": "%s: the provider {provider} is on this machine's loopback, which a worker's "
+                      "sandbox on Linux cannot reach yet. Nothing ran." % DOOR,
+    "provider.compat": "%s: the provider {provider} declares compat_proxy: true, and a job cannot "
+                       "be sent through the router yet. Nothing ran." % DOOR,
+    "provider.short": "%s: the provider {provider} has a credential or a header's value, or the "
+                      "part after its first word, of under {least} characters: too short to look "
+                      "for in what a worker writes, so a leak could not be told. Nothing ran." % DOOR,
+    "provider.fable": "%s: the shard {label} asks for Fable, and the provider {provider} serves "
+                      "its own model alone. Nothing ran; leave \"fable\" out." % DOOR,
+    "provider.kinds": "%s: the job's shards are on both kinds of provider, key-billed ({anthropic}) "
+                      "and on an endpoint ({endpoint}), and a job has one kind. Nothing ran; split "
+                      "it into two jobs." % DOOR,
+    "provider.moved": "%s: the shard {label} was shown on the provider {was} and would now run on "
+                      "{now}, chosen by {by}. Nothing ran; read the plan again, then start the job "
+                      "again." % DOOR,
+    "place.file": "%s: a place of the provider's server cannot be held: {path} is refused ({why}). "
+                  "Nothing ran; move it away and start the job again." % DOOR,
     # al9b: the writing type's refusals, each before anything is reserved
     "write.off": "%s: the writing type is off: {config} lists no repo under write_repos in its "
                  "api block. Nothing ran." % DOOR,
@@ -138,12 +165,27 @@ TEXTS = {
                    "{budget_usd_text} counts against today",
     "run.record": "%s: the run's record {path} could not be written ({why}); the run stops here, "
                   "and its reservation counts whole against today." % DOOR,
+    "counts.none": "run {run} ({label}): the token counts of a turn were not written, so none are "
+                   "given for it or for the job",
     "run.lost": "fan-out {id}: stopped without a close: its whole {budget_usd_text} counts against "
                 "today; its shards: agentik agents fanout stop {id}{log_text}",
     "run.gone": "fan-out {id}: ended without its record: {spent_usd_text} of {budget_usd_text} "
                 "spent; its results are lost",
     "run.still": "fan-out {id}: still running after {after} s: {running_text}{queued_text}, "
                  "{spent_usd_text} of {budget_usd_text} spent; wait again",
+    # the same for a job on an endpoint, which has no price (`say` with `free`)
+    "detach.done.free": "fan-out {id}: detached, pid {pid}; its provider has no price, so nothing is "
+                        "reserved; wait: agentik agents fanout wait {id}",
+    "detach.lost.free": "fan-out {id}: started, then its process ended with no record; its provider "
+                        "has no price, so nothing counts against today",
+    "run.lost.free": "fan-out {id}: stopped without a close; its provider has no price, so nothing "
+                     "counts against today; its shards: agentik agents fanout stop {id}{log_text}",
+    "run.still.free": "fan-out {id}: still running after {after} s: {running_text}{queued_text}; "
+                      "wait again",
+    "run.orphans.free": "fan-out {id}: its process is gone; {groups} shard group{s} ended; its "
+                        "provider has no price, so nothing counts against today",
+    "run.record.free": "%s: the run's record {path} could not be written ({why}); the run stops "
+                       "here." % DOOR,
     "run.sent": "fan-out {id}: stop sent to pid {pid}",
     "run.deaf": "fan-out {id}: still running {after} s after the stop; {groups} shard group{s} "
                 "ended; stop it again, or wait for it",
@@ -254,8 +296,8 @@ TEXTS = {
         "branch (the job names \"repo\" and \"from\"; its shards are all of a writing type). A shard of any type but explore\n"
         "and mend may carry \"fable\": true, for work that is really complex: it then runs on Fable.\n"
         # al21b R11: a writing job's check
-        "A writing job may name a check: \"check\": {{\"commands\": [[argv], ...], \"env\", \"wall_sec\", \"memory_mb\",\n"
-        "\"rounds\" (1 to 5, 3), \"jobs\" (1)}}; a shard's own \"check\": {{\"commands\"}} replaces the list. After each turn\n"
+        "A writing job may name a check: \"check\": {{\"commands\": [[argv], ...], \"env\", \"read\", \"wall_sec\",\n"
+        "\"memory_mb\", \"rounds\" (1 to 5, 3), \"jobs\" (1)}}; a shard's own \"check\": {{\"commands\"}} replaces the list. After each turn\n"
         "the lane runs the commands in the worktree, no network, capped, and on a failure gives the helper a mend turn;\n"
         "the shard reads verified or edited, not verified (why). It runs only where the probe proved the sandbox.\n"
         # al17 B5: the floors, the soft ceilings and the month, with their figures
@@ -288,14 +330,15 @@ TEXTS = {
     "probe.ok": "api probe: ok at CLI {version}; the lane may run.",
     "probe.bad": "api probe: failed at CLI {version}; nothing runs until it passes. Run \"agentik agents api probe\" after mending the check above.",
     # al21: the check pass, and the check runner's refusals
-    "probe.check_proved": "api probe: the check step is proved on {backend}.",
-    "probe.check_unproved": "api probe: the check step is not proved here ({failed} failed); a job "
-                            "that names a check will be refused.",
-    "status.check_proved": "check:     proved on {backend}",
-    "status.check_unproved": "check:     not proved here ({failed} failed); a job that names a "
-                             "check will be refused",
-    "status.check_owed": "check:     not proved here; owed: agentik agents api probe, while "
-                         "api.write_repos lists a repo",
+    # s2-agents-job-provider L6 (design/66 2.7): the one row of the status and the doctor, proved,
+    # owed or refused, and the probe's line
+    "check.proved": "proved on {place}, by {backend}",
+    "check.owed_row": "owed: agentik agents api probe, with a repo in api.write_repos",
+    "check.refused": "refused: {exposes_text}; a job that names a check is refused; "
+                     '"agentik agents api probe" shows more',
+    "probe.check_proved": "api probe: checks: proved on {place}, by {backend}.",
+    "probe.check_unproved": "api probe: checks: refused on {place}: {exposes_text}; a job that "
+                            "names a check is refused.",
     "check.command": "%s: the check command {command} is refused: {why}. Nothing ran." % DOOR,
     # al21b: a job's check judged at its plan, before anything is reserved
     "check.cap": "%s: the job's check.{key} is {value}, above the user file's {setting} of {cap}. "
@@ -307,9 +350,9 @@ TEXTS = {
                         "{command}: {why}. {ran} command(s) before it ran." % DOOR,
     "check.env.ran": "%s: the check's variable {name} was refused before command {number}: {why}."
                      % DOOR,
-    "check.unproved": "%s: the job names a check, and the check step is not proved here ({failed} "
-                      "failed); a check runs only where the probe proved the sandbox. Nothing ran; "
-                      '"agentik agents api probe" says why.' % DOOR,
+    "check.unproved": "%s: the job names a check, and the check step is not proved here: "
+                      "{exposes_text}. A check runs only where the probe proved the sandbox. "
+                      'Nothing ran; "agentik agents api probe" shows more.' % DOOR,
     # al28: a command started once at the plan, in the sandbox, that could not start there
     "check.start": "%s: the check command {command} could not start in the lane's sandbox (exit "
                    "{exit} among empty copies of the files at the job's base), which reads only "
@@ -338,6 +381,9 @@ TEXTS = {
     # the fan-out's progress, on stderr
     "reserved": "fan-out {fanout}: {budget_usd_text} reserved; today {day_sum_usd_text} before it",
     "done": "fan-out {fanout}: {ok} ok, {failed} failed, {spent_usd_text} of {budget_usd_text} spent{exclude_text}",
+    "started": "fan-out {fanout}: started; its provider has no price, so nothing is reserved",
+    "done.free": "fan-out {fanout}: {ok} ok, {failed} failed, on a provider with no price"
+                 "{exclude_text}",
     "ask": "Run it? [y/N] ",
 }
 
@@ -356,6 +402,8 @@ def _texts(fields):
     out["need_text"] = "" if isinstance(need, (int, float)) and not odd and (
         need <= 0 or cents(need) == "$0.00") else (
         ", under the %s the helpers to resume need" % ("$?" if odd else cents(need)))
+    if "failed" in fields:     # L6: what each failed test would expose
+        out["exposes_text"] = exposes(fields["failed"])
     out["checks_left_text"] = "".join(   # review 1 F1: a group `resume.done` names, as notes do
         "; %s's check left process group %s%s" % (g.get("run"), g.get("pid"), LEFT.get(
             g.get("state"), GONE))
@@ -368,6 +416,9 @@ def _texts(fields):
                                                  and rest.isdigit()) else run
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
+    if "path" in fields:        # a file, and its line where one is at fault
+        out["place"] = "%s:%s" % (fields["path"], fields["line"]) if fields.get("line") \
+            else fields["path"]
     out["trial_text"] = (", then the trial merge's check of %s s" % fields["trial"]
                          if fields.get("trial") not in (None, "0") else "")
     out["form_text"] = "" if fields.get("writers") else (
@@ -391,14 +442,45 @@ GONE = " not signalled: its leader is not proved to be the check's process"
 OPTIONAL = ("writers",)
 
 
+# L6: each test of the probe's check pass in plain words: what its failure shows, and what a
+# check could then reach
+CHECK_FAILED = {
+    "net": "a check reached an address outside this machine, so it could send the worktree out",
+    "loopback": "a check reached a listener on this machine's loopback, so it could talk to a "
+                "local server, a model's among them",
+    "socket": "a check reached a Unix socket outside its folders, so it could drive another "
+              "program here",
+    "write": "a check wrote outside its worktree, so it could change files beyond the job",
+    "home": "a check read a file under the home, so it could read the account's keys",
+    "signal": "a check signalled a process outside it, so it could stop or inspect other programs",
+    "environ": "a check read another process's environment or arguments, so it could read the "
+               "provider's key",
+    "lookup": "a check looked up a system service by name, so it could read the pasteboard or "
+              "fetch from the network through it",
+    "wall": "a check ran past its time cap, so a check could run without end",
+    "memory": "a check ran past its memory cap, so a check could use up this machine's memory",
+}
+CHECK_OTHER = "the pass did not prove the sandbox, so a check could reach what the sandbox hides"
+
+
+def exposes(failed):
+    """The failed tests of a check pass, a list or the comma-joined names a refusal carries, each
+    said with what a check could reach."""
+    names = failed if isinstance(failed, (list, tuple)) else [
+        n.strip() for n in str(failed).split(",") if n.strip()]
+    return "; ".join("%s failed: %s" % (n, CHECK_FAILED.get(n, CHECK_OTHER))
+                     for n in names or ["the pass"])
+
+
 class _Fields(dict):
     def __missing__(self, key):
         return "" if key in OPTIONAL else "?"
 
 
 def say(code, **fields):
-    """The sentence for a code; a code with no sentence is named as it is."""
-    text = TEXTS.get(code)
+    """The sentence for a code; a code with no sentence is named as it is. `free`, a field, asks
+    for the one a job with no price has, where the code has one."""
+    text = fields.pop("free", False) and TEXTS.get(code + ".free") or TEXTS.get(code)
     if text is None:
         return "%s: %s" % (DOOR, code)
     return text.format_map(_Fields(_texts(fields)))
@@ -407,6 +489,8 @@ def say(code, **fields):
 def plan(p, lane):
     """The plan a fan-out prints before it asks or runs."""
     shards = p.get("shards") or []
+    if p.get("kind"):
+        return _endpoint_plan(p, shards)
     out = ["fan-out %s: %d shard%s, budget %s, worst case %s; today %s of %s spent" % (
         p.get("id"), len(shards), "" if len(shards) == 1 else "s", cents(p.get("budget_usd")),
         cents(p.get("worst_usd")), cents(p.get("day_sum_usd")), cents(lane.max_day_usd))]
@@ -422,6 +506,43 @@ def plan(p, lane):
         out.append("  %02d %-8s %-24s grant %s, ceiling %s  %s" % (
             i, s.get("type"), s.get("model"), cents(s.get("grant_usd")), cents(s.get("ceiling_usd")),
             s.get("label")))
+        out += _chosen(s)
+    for name, keys in sorted((p.get("unused") or {}).items()):
+        out.append("  not used, since a key-billed job keeps today's models and limits: %s of the "
+                   "provider %s" % (", ".join(keys), name))
+    out += _places(p)
+    if lane.console_limit_usd is None:
+        out.append(say("limit.none"))
+    return "\n".join(out)
+
+
+def _chosen(s):
+    """[a plan's shard's provider and what chose it], or [] where nothing named one."""
+    return ["     provider %s, chosen by %s" % (
+        s["provider"], "the job" if s.get("chosen_by") == "job" else s.get("chosen_by"))] \
+        if s.get("chosen_by") else []
+
+
+def _endpoint_plan(p, shards):
+    """The plan of a job on an endpoint: no sum, no grant and no ceiling in dollars."""
+    out = ["fan-out %s: %d shard%s on a provider with no price: no money is reserved or counted" % (
+        p.get("id"), len(shards), "" if len(shards) == 1 else "s")]
+    unused = p.get("unused") or {}
+    if unused:
+        out.append("  not used, since the provider has no price: " + ", ".join(
+            "%s %s" % (k, cents(v)) for k, v in sorted(unused.items())))
+    for i, s in enumerate(shards, 1):
+        most = s.get("max_total_tokens")
+        out.append("  %02d %-8s %-24s %s  %s" % (
+            i, s.get("type"), control_text(str(s.get("model"))),
+            "up to %s tokens a turn" % most if most else "no ceiling of tokens", s.get("label")))
+        out += _chosen(s)
+    return "\n".join(out + _places(p))
+
+
+def _places(p):
+    """A plan's lines on what the job reads, writes and checks."""
+    out = []
     for d in p.get("dirs") or []:
         out.append("  reads %s" % d)
     w = p.get("write")
@@ -436,12 +557,12 @@ def plan(p, lane):
                        c["jobs"], c["bound_sec"]))
         if c.get("env"):
             out.append("  check sets " + ", ".join(c["env"]))
+        for name, path in sorted((c.get("read") or {}).items()):
+            out.append("  check reads %s as %s" % (path, name))
         for i, cmds in enumerate(c.get("shards") or [], 1):
             for argv in cmds or []:
                 out.append("  %02d checks %s" % (i, argv_text(argv)))
-    if lane.console_limit_usd is None:
-        out.append(say("limit.none"))
-    return "\n".join(out)
+    return out
 
 
 def argv_text(argv):
@@ -619,3 +740,16 @@ def write_text(w):
     if w.get("branch_left") and not w.get("left"):
         out.append("branch %s left at %s" % (w.get("branch"), (w.get("from_sha") or "")[:7]))
     return "; ".join(out)
+
+
+# What a turn is handed in place of a text that holds a secret (design/66 2.6).
+WITHHELD = "refused: leak: the lane's text for this turn holds a secret, so it is withheld"
+
+
+def to_model(text, key):
+    """The one place every text the lane hands the model passes (design/66 2.6, the refuter's N1):
+    `text`, or `WITHHELD` where it holds the key's value, a provider's secret or an age key."""
+    from apilane import classify
+    if (key or isinstance(key, tuple)) and classify.holds_secret(text, key):
+        return WITHHELD
+    return text

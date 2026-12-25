@@ -15,7 +15,8 @@ where its fails name no command the close may run (R7); a tool on sc10's path ke
 order, close and JSON (review 1 F1). A check is {name, status, detail, remedy}; the status is
 ok, note, warn or fail; exit 1 when one is fail, else 0. The screen is a line a group, a row for each check that fails or warns, and a close that
 names at most one command. It runs no `claude` and writes nothing itself but the describe cache;
-a tool's own doctor may write its state.
+a tool's own doctor may write its state. `doctor --fix [DIR]` runs no check: it is `init --upgrade`
+by another name (init.upgrade), and the `repo config` warn of a plain run names the latter.
 
 Each group carries `source`, the finder's row (row fk2b-reads), null for the suite. What a source
 that is not the marketplace's own gives (its id, marketplace, folder, version) stands in no check's
@@ -30,7 +31,7 @@ import time
 import agentik_install
 import agentik_records
 
-from . import apply, plan, prog, settings, sources, status, term, tools
+from . import apply, init, plan, prog, settings, sources, status, term, tools
 
 DEADLINE = 30.0
 RESERVED = ("update", "init", "completion", "inbox")
@@ -597,6 +598,23 @@ def own_doctors(cmd, entries, described=None, at=None, has_claude=True):
 
 # ---- the screen (R5 to R8, R10) ------------------------------------------------------------
 
+def flow_config(cmd):
+    """The warn of a flow value in the config file of the repository this run stands in, its remedy
+    the command that rewrites it, or why it cannot be rewritten and no command; nothing in no
+    repository and where nothing is to rewrite (row s3-config-flow-to-block R4)."""
+    repo_config = init._core()[2]
+    try:
+        top, found = init.flow_plan(cmd.cwd, cmd.env)
+    except repo_config.RepoConfigError as e:
+        return [_check("repo config", "warn", cmd.t.text("doctor.flow.refused", why=str(e)))]
+    if not (found and found.changes):
+        return []
+    return [_check("repo config", "warn",
+                   cmd.t.text("doctor.flow", path=found.path,
+                              lines=", ".join(str(c.line) for c in found.changes)),
+                   cmd.say("init", "--upgrade", top))]
+
+
 def _is_slash(remedy):
     """A slash command, `/demo:install-cli`: a first word that starts with `/` and holds no
     other `/`, which a path to run (`/opt/bin/demo setup`) always does."""
@@ -823,8 +841,9 @@ def screen(cmd, groups, failed, warned, total, entries=(), unknown=None):
         apply.workflow_guidance(t)
 
 
-def read(cmd, at=None, hosts=None):
-    """(groups, failed, warned, total, entries): the one read `doctor` prints and `update` closes on."""
+def read(cmd, at=None, hosts=None, flow=False):
+    """(groups, failed, warned, total, entries): the one read `doctor` prints and `update` closes on;
+    `flow` adds the check of the repository's own config, `doctor`'s alone."""
     active_hosts = plan.resolve_hosts(cmd.opts.get("host"), cmd.env, for_doctor=True) if hosts is None else hosts
     on_path = cmd._on_path()
     suite = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
@@ -835,7 +854,8 @@ def read(cmd, at=None, hosts=None):
     hchecks = harness_checks(cwd=getattr(cmd, "cwd", None) or at, env=cmd.env,
                              include_python=not any(r["name"] == "prereqs python3" for r in prows))
     own = [door(cmd, on_path)] + shadow(cmd, on_path) + twice(cmd, claims(cmd, entries[1:], described)) \
-        + user_settings(cmd) + source_settings(cmd, at) + prows + hchecks + process_list(cmd)
+        + user_settings(cmd) + source_settings(cmd, at) + prows + hchecks + process_list(cmd) \
+        + (flow_config(cmd) if flow else [])
     groups = [{"name": entries[0]["name"], "checks": own, "one": False, "nocmd": False, "exe": None,
                "source": None, "suite": True}]
     groups += own_doctors(cmd, entries[1:], described, at, has_claude="claude" in active_hosts)
@@ -846,9 +866,14 @@ def read(cmd, at=None, hosts=None):
 
 
 def do_doctor(cmd, nouns):
+    if cmd.opts.get("fix"):
+        return init.upgrade(cmd, nouns)
     cmd._no_nouns(nouns)
+    if cmd.opts.get("dry_run"):
+        raise cmd.Refusal("dry_run_alone", "err.doctor.dry", cmd.say("doctor", "--fix", "--dry-run"))
     active_hosts = plan.resolve_hosts(cmd.opts.get("host"), cmd.env, for_doctor=True)
-    groups, failed, warned, total, entries = read(cmd, at=home_folder(cmd.env), hosts=active_hosts)
+    groups, failed, warned, total, entries = read(cmd, at=home_folder(cmd.env), hosts=active_hosts,
+                                                  flow=True)
     checks = [c for g in groups for c in g["checks"]]
     unknown = sum(c["status"] == "unknown" for c in checks)
     exit_code = term.grade_exit(checks)

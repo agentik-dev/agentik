@@ -182,7 +182,7 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
 - **Autonomous reversible choices.** During unattended sessions, resolve reversible implementation choices autonomously at >= %d%% confidence and log them under `## Decided without asking` or the session handoff; park irreversible or architectural forks in `OPEN-QUESTIONS.md` via `agentik decisions new` and move to the next unblocked task.
 - **Context ceiling and in-tab `RESPAWN`.** Start interactive sessions via `agentik harness session` (configured with `defaults.host` in `~/.config/agentik/config.yaml` or `--host agy|claude`) so the status bar tracks context under the `%s`-token ceiling and `RESPAWN` handoffs re-attach automatically in the same terminal tab on `/exit`. Prepare the handoff at `%s` tokens (`CHECKPOINT`). At `%s` tokens (`RESPAWN`) the `Stop` hook runs one handoff turn: update the session handoff (`history/sittings/<date>-<n>.md`) and run `agentik harness respawn --charter <charter.md>`, or with no tracked handoff write the out-of-tree handoff under `$XDG_STATE_HOME` and run `agentik harness respawn --ephemeral`; never compact. A successor started from a handover reads it and executes its `Next act` without waiting for confirmation, pausing only where the handover names an owner's decision that blocks the act.
 - **`/swarm` waves.** Never rotate while workers are live (drain cap `%s` tokens); past `%s` tokens finish, land, and kill the active wave, then hand off to a fresh Coordinator before starting the next wave.
-- **Smooth usage-window pacing.** Follow `agentik harness band` and the status bar: in `paced` (%d%%+ 5h), run 1 serial builder on `%s` with a %ds pause between tasks; in `conserve` (%d%%+ 5h or %d%%+ weekly), pivot to routine well-scoped tasks and `NICE_TO_HAVE.md` items; in `reserve` (%d%%+ 5h or %d%%+ weekly), commit clean state, update the session handoff, and arm `schedule` until `reset_time + %ds`.
+- **Smooth usage-window pacing.** Follow `agentik harness band` and the status bar: in `paced` (%d%%+ 5h), run 1 serial builder on `%s` with a %ds pause between tasks; in `conserve` (%d%%+ 5h or %d%%+ weekly), pivot to routine well-scoped tasks and `NICE_TO_HAVE.md` items; in `reserve` (%d%%+ 5h or %d%%+ weekly), commit clean state, update the session handoff, and arm `schedule` until `reset_time + %ds`; in `unknown` (no usage figure read), launch no parallel builders, take routine work only, and run `agentik harness band --refresh` before the next task.
 - **CLI surfaces and terminal UX.** When designing, scaffolding, or modifying any CLI command, flag, prompt, table, progress region, or refusal message, load the `cli-ux` skill and conform to the Cross-Project CLI Style Guide (`github.com/agentik-dev/cli-base` for Go, `agentik_term` for Python, `unknown` never exiting `0`, `Visible(Screen) == NO_COLOR`, and unprefixed copy-safe `fix` commands).
 """ % (
         int(align.get("max_parallel_workers", 1)),
@@ -236,12 +236,13 @@ Use this skill when running a multi-hour or multi-day unattended session:
 
 1. **One Coordinator per project tree.** Run one top-level Designer/Planner or Coordinator session per project tree (for example, one Coordinator for `agentik` and another for a separate project tree). Drive parallel or staged tasks through child `/swarm` workers or `skills/unattended/scripts/orchestrate.py` via `run_workflow` rather than opening competing uncoordinated peer build tabs inside the same project tree burning the same 5h quota bucket.
 2. **Thin-Coordinator loop (`< 3K` tokens per turn).** Keep every Coordinator turn under `3,000` tokens: delegate large file reads, multi-file diffs, and test queue runs (`agentik harness run-bounded -- <cmd>`) to workers or subagents, poll `/swarm` boards strictly via `since=<last_seen_seq>`, and require worker hand-backs under `250` words.
-3. **Preflight and task selection.** Run `agentik harness band --refresh` and inspect the status bar, active spec, `HANDOFF.md`, `OPEN-QUESTIONS.md`, and `NICE_TO_HAVE.md` before dispatching tasks (`model=band.build_model`: `flash` in `steady`, `flash_lite` in `paced` or `conserve`).
+3. **Preflight and task selection.** Run `agentik harness band --refresh` and inspect the status bar, active spec, `HANDOFF.md`, `OPEN-QUESTIONS.md`, and `NICE_TO_HAVE.md` before dispatching tasks (`model=band.build_model`: `flash` in `steady`, `flash_lite` in `paced`, `conserve` or `unknown`).
 4. **Pacing transitions:**
    - `steady`: execute S1-S3 `HANDOFF.md` tasks (`pro` spec/review, `flash` builds) and verify each task on the test queue before landing.
    - `paced`: run 1 serial worker on `flash_lite` with a 90 s cooldown between completed tasks.
    - `conserve`: pause new frontier spec forks; pivot to routine well-scoped tasks and `NICE_TO_HAVE.md` items.
    - `reserve`: launch zero subagents; commit clean state by explicit path, update the session handoff, call `schedule(DurationSeconds=<sleep_seconds>, Prompt="Quota window reset: run agentik harness band --refresh and resume Next act")`, and end your turn so zero tokens are spent until reset.
+   - `unknown`: no usage figure was read; launch zero subagents, take routine work only, and run `agentik harness band --refresh` until it reads a figure. The workflow script halts before its next packet.
 """
 
     cli_ux_skill = _CLI_UX_SKILL
@@ -250,8 +251,9 @@ Use this skill when running a multi-hour or multi-day unattended session:
 
 Invoke via `run_workflow(ScriptPath=..., Args={"packets": [...], "repo": "..."})`.
 Queries `agentik-harness band --json --refresh` before each packet so the loop
-automatically steps down models in `paced`/`conserve` and halts cleanly before
-quota exhaustion in `reserve`.
+automatically steps down models in `paced`/`conserve`, halts cleanly before
+quota exhaustion in `reserve`, and halts before a packet where usage is unread
+(`unknown`: `band` failed, timed out, printed no JSON object, or read no figure).
 """
 
 import json
@@ -259,16 +261,30 @@ import subprocess
 import time
 
 
+BANDS = ("steady", "paced", "conserve", "reserve")
+
+
 def read_band(repo):
-    proc = subprocess.run(
-        ["agentik-harness", "band", "--json", "--refresh", "--repo", repo],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+    """The band's object, or None where usage is unread: `band` could not start, exited
+    non-zero, timed out, printed no JSON object (or bytes that are not UTF-8), or named no
+    known band (`unknown` among them)."""
+    try:
+        proc = subprocess.run(
+            ["agentik-harness", "band", "--json", "--refresh", "--repo", repo],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):  # ValueError: output not UTF-8
+        return None
     if proc.returncode != 0:
-        return {"band": {"band": "steady", "build_model": "flash", "design_model": "pro", "cooldown_seconds": 0, "sleep_seconds": 0}}
-    return json.loads(proc.stdout)
+        return None
+    try:
+        snap = json.loads(proc.stdout)
+    except (ValueError, RecursionError):
+        return None
+    b = snap.get("band") if isinstance(snap, dict) else None
+    return b if isinstance(b, dict) and b.get("band") in BANDS else None
 
 
 packets = list(args.get("packets") or [])
@@ -277,9 +293,11 @@ completed = []
 halted = None
 
 for idx, pkt in enumerate(packets):
-    snap = read_band(repo)
-    b = snap.get("band") or {}
-    mode = b.get("band", "steady")
+    b = read_band(repo)
+    if b is None:
+        halted = {"reason": "usage_unreadable", "remaining_packets": packets[idx:]}
+        break
+    mode = b["band"]
     if mode == "reserve":
         halted = {
             "reason": "reserve",
