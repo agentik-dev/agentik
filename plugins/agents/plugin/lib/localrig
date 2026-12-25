@@ -13,8 +13,7 @@
 #                          UD-Q8_K_XL GGUF (first run downloads ~29 GB).     port 8888
 #   localrig up mlx        nothing to start: Ollama's MLX runner serves qwen3.8:27b-mxfp8 on
 #                          demand; this just checks the tag is pulled.
-#   localrig default NAME  make backend NAME the router's local/default (what every local-* agent
-#                          and the launcher's Explore override use).
+#   localrig default NAME  set the default in the rig's backends.json.
 #   localrig keys ...      manage backend credentials kept in sops. NAME is any provider you
 #                          route to (llama, unsloth, vllm, lmstudio, openrouter, ...):
 #                            keys status        what is set and where it comes from (never a value)
@@ -26,14 +25,11 @@
 #                          Resolution order: LOCALRIG_<NAME>_KEY env var, then sops, then (llama
 #                          only) a per-run random key so the lane works with no setup at all.
 #   localrig down [name]   stop one or all started backends.
-#   localrig status        what is up, what the router will route to, memory in use.
-#   localrig restart-router  reload backends.json into the running router.
+#   localrig status        running backends, rig configuration and memory in use.
+#   localrig restart-router  restart the router with the current provider table.
 #
-# Every `up`/`default`/`down` rewrites backends.json in ~/.config/agentik/agents/route/ (the
-# old ~/.config/agentroute/ while it is the one that exists, agentik-r1 6.3). THE RUNNING ROUTER
-# DOES NOT RE-READ THAT FILE: it loads it once at start. After changing it you MUST run
-# `localrig restart-router`, or the router keeps serving the backend set it started with.
-# `claude-local` does not restart a router that is already up.
+# The rig updates backends.json. The router reads providers and local_default from
+# ~/.config/agentik/agents/config.yaml at startup and ignores backends.json.
 set -euo pipefail
 PROG=$(basename -- "$0"); SELF=$0
 RIG="agentik agents rig"   # the form a printed next step names (agentik-r1 4.2)
@@ -450,8 +446,7 @@ case "${1:-}" in
   up) shift; [[ $# -ge 1 ]] || misuse "usage: $RIG up llama|flash|unsloth|mlx [more...]"
       for b in "$@"; do case "$b" in llama) up_llama;; flash) up_flash;; unsloth) up_unsloth;; mlx) up_mlx;; *) die "unknown backend $b (llama|flash|mlx|unsloth)";; esac; done
       note "the router no longer reads what the rig writes: it reads the provider table, providers and local_default in the user file (~/.config/agentik/agents/config.yaml)" ;;
-  down) shift; if [[ $# -eq 0 ]]; then for b in llama flash unsloth mlx; do down_one "$b"; done; else for b in "$@"; do down_one "$b"; done; fi
-        note "the running router will NOT see this until: $RIG restart-router" ;;
+  down) shift; if [[ $# -eq 0 ]]; then for b in llama flash unsloth mlx; do down_one "$b"; done; else for b in "$@"; do down_one "$b"; done; fi ;;
   keys) shift; keys_cmd "${@:-status}" ;;
   default) shift; [[ $# -eq 1 ]] || misuse "usage: $RIG default llama|flash|mlx|unsloth"; set_default "$1"
            note "the router no longer reads what the rig writes: it reads the provider table, providers and local_default in the user file (~/.config/agentik/agents/config.yaml)" ;;

@@ -116,9 +116,7 @@ stop_started() { if [[ -n "$STARTED" ]]; then kill "$STARTED" 2>/dev/null || tru
 
 # 0. the local default (R4): read from the provider table before a router starts or claude runs;
 # with none, the router's refusal names the two lines to write, and nothing starts
-if ! "$ROUTER_BIN" --local-default >/dev/null; then
-    die "no provider is the local default: write the two lines above, then rerun agentik agents local"
-fi
+"$ROUTER_BIN" --local-default >/dev/null || exit 1
 
 # 1. router
 if ! router_up; then
