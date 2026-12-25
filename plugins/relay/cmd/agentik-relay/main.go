@@ -95,7 +95,7 @@ func stderrTerminal() bool {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	uxFlags, args := splitUXArgs(args)
-	if uxFlags.JSON && uxFlags.Plain {
+	if uxFlags.Plain && asksJSON(args) {
 		writeRefusal(stderr, term.Flags{Plain: true}, render.Refusal{
 			Label:       "relay",
 			State:       "refused: --json and --plain are two surfaces; give one",
@@ -111,7 +111,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if servePass(args) {
 		return serveSide(args, stderr)
 	}
-	verb, asJSON := args[0], uxFlags.JSON
+	verb, asJSON := args[0], false
+	for _, a := range args[1:] {
+		if a == "--json" {
+			asJSON = true
+		}
+	}
 	// AR22 act 1 (ADV13-2, -3): the pinned env, once at start before any
 	// measure or spawn: absolute git, make, sh and ps from dirs the account
 	// cannot write, the relay home, and the committer read (Identity);
@@ -133,7 +138,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case verb == "describe":
 		return describeVerb(args[1:], stdout, stderr)
 	case verb == "doctor":
-		f, _, err := flagSet(args[1:], []string{"--verify", "--line", "--plugin-root"}, []string{"--json"}, false)
+		f, _, err := flagSet(args[1:], valueFlags["doctor"], []string{"--json"}, false)
 		if err == nil && f["--line"] != "" && f["--verify"] == "" {
 			err = fmt.Errorf("--line needs --verify")
 		}
@@ -1435,7 +1440,7 @@ func runVerb(args []string, stdout, stderr io.Writer) int {
 	// AR21 act 0 (ADV12-1): the merge's committer was read at start, by
 	// Pin (AR22 act 1), before any measure or spawn, while ~/.gitconfig is
 	// still the owner's; the runner reads no global config after.
-	f, _, err := flagSet(args, []string{"--rows", "--until", "--max-sittings", "--max-usd", "--parallel", "--words", "--measure-seconds", "--stall-seconds"},
+	f, _, err := flagSet(args, valueFlags["run"],
 		[]string{"--no-tmux", "--dry", "--json", "--orchestrate", "--no-notify"}, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "relay run: %v\n%s\n", err, use)
@@ -1690,7 +1695,7 @@ func stateAndNight(f map[string]string) (string, string) {
 // (AR33 act 1, the session's first window).
 func statusVerb(args []string, uxFlags term.Flags, stdout, stderr io.Writer) int {
 	const use = "usage: relay status [--night D] [--json] [--watch N [--hold]]"
-	f, _, err := flagSet(args, []string{"--night", "--watch"}, []string{"--json", "--hold"}, false)
+	f, _, err := flagSet(args, valueFlags["status"], []string{"--json", "--hold"}, false)
 	every := 0
 	if err == nil {
 		switch w, watching := f["--watch"]; {
@@ -2141,7 +2146,7 @@ func newestTranscript(home, dir string) string {
 // into a repo. A night with no `night-open` line takes its state from its
 // status (TakeStatus): `planning`, or its mark's end (AR60 act 2).
 func reportVerb(args []string, stdout, stderr io.Writer) int {
-	f, _, err := flagSet(args, []string{"--night", "--write"}, []string{"--json"}, false)
+	f, _, err := flagSet(args, valueFlags["report"], []string{"--json"}, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "relay report: %v\nusage: relay report [--night D] [--write PATH] [--json]\n", err)
 		return exitUsage

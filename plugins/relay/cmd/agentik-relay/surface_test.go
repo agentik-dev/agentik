@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -136,4 +137,135 @@ func TestUsageAndDescribeClean(t *testing.T) {
 func TestCLIGuardsRelay(t *testing.T) {
 	root := cliguard.RepoRoot(t)
 	cliguard.GofmtClean(t, root)
+}
+
+// TestSplitUXArgsPlaces holds where a surface flag is read (review 1, F1): in
+// front of the verb, or after status, whose own flags they are; never a
+// flag's value, a positional word, an argument passed on, or past `--`.
+func TestSplitUXArgsPlaces(t *testing.T) {
+	plain := term.Flags{Plain: true}
+	for _, c := range []struct {
+		name string
+		args []string
+		want term.Flags
+		rest []string
+	}{
+		{"in front of a verb", []string{"--plain", "status", "--night", "n"}, plain, []string{"status", "--night", "n"}},
+		{"each one in front", []string{"--plain", "--accessible", "--no-input", "--color", "--ascii", "ps"},
+			term.Flags{Plain: true, Accessible: true, NoInput: true, Color: true, ASCII: true}, []string{"ps"}},
+		{"--no-color after --color", []string{"--color", "--no-color", "ps"}, term.Flags{}, []string{"ps"}},
+		{"after status", []string{"status", "--watch", "5", "--accessible", "--hold"},
+			term.Flags{Accessible: true}, []string{"status", "--watch", "5", "--hold"}},
+		{"in front of passed text", []string{"--plain", "say", "made-hq", "--plain"}, plain, []string{"say", "made-hq", "--plain"}},
+
+		{"say's text", []string{"say", "made-hq", "--plain"}, term.Flags{}, []string{"say", "made-hq", "--plain"}},
+		{"serve's prompt", []string{"serve", "/x", "--prompt", "--color"}, term.Flags{}, []string{"serve", "/x", "--prompt", "--color"}},
+		{"stop's chain", []string{"stop", "made-hq", "--ascii"}, term.Flags{}, []string{"stop", "made-hq", "--ascii"}},
+		{"hook's event", []string{"hook", "--plain"}, term.Flags{}, []string{"hook", "--plain"}},
+		{"attach's row", []string{"attach", "--plain", "--print"}, term.Flags{}, []string{"attach", "--plain", "--print"}},
+		{"gate's row", []string{"gate", "--no-input"}, term.Flags{}, []string{"gate", "--no-input"}},
+		{"resume's row", []string{"resume", "--plain"}, term.Flags{}, []string{"resume", "--plain"}},
+		{"doctor's --line", []string{"doctor", "--verify", "d", "--line", "--plain"}, term.Flags{}, []string{"doctor", "--verify", "d", "--line", "--plain"}},
+		{"plan's --queue", []string{"plan", "--queue", "--ascii"}, term.Flags{}, []string{"plan", "--queue", "--ascii"}},
+		{"run's --words", []string{"run", "--words", "--no-color", "--dry"}, term.Flags{}, []string{"run", "--words", "--no-color", "--dry"}},
+		{"status's --night", []string{"status", "--night", "--plain"}, term.Flags{}, []string{"status", "--night", "--plain"}},
+		{"status's --night, then the flag", []string{"status", "--night", "--plain", "--plain"}, plain, []string{"status", "--night", "--plain"}},
+		{"past -- on status", []string{"status", "--", "--plain"}, term.Flags{}, []string{"status", "--", "--plain"}},
+	} {
+		got, rest := splitUXArgs(append([]string(nil), c.args...))
+		if got != c.want || !slices.Equal(rest, c.rest) {
+			t.Errorf("%s: splitUXArgs(%q) = %+v, %q; want %+v, %q", c.name, c.args, got, rest, c.want, c.rest)
+		}
+	}
+}
+
+// TestSayTextIsWhole: the Python side gets say's text as it was typed, a
+// surface flag's spelling and --json included.
+func TestSayTextIsWhole(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, serveName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldSelf, oldExec := selfPath, execServe
+	t.Cleanup(func() { selfPath, execServe = oldSelf, oldExec })
+	selfPath = func() (string, error) { return filepath.Join(dir, "agentik-relay"), nil }
+	var got []string
+	execServe = func(_ string, argv []string) error { got = argv[1:]; return nil }
+	for _, c := range []struct{ args, want []string }{
+		{[]string{"say", "made-hq", "--plain"}, []string{"say", "made-hq", "--plain"}},
+		{[]string{"--plain", "say", "made-hq", "--json"}, []string{"say", "made-hq", "--json"}},
+	} {
+		got = nil
+		var out, errb bytes.Buffer
+		run(c.args, strings.NewReader(""), &out, &errb)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("run(%q): the Python side got %q, want %q (%s)", c.args, got, c.want, errb.String())
+		}
+	}
+}
+
+// TestFlagValuesKeepSurfaceSpellings: a verb's own value flag takes the next
+// argument whatever it spells, and an argument no verb knows stays refused:
+// `kill --plain` never becomes a kill of the whole night.
+func TestFlagValuesKeepSurfaceSpellings(t *testing.T) {
+	state := t.TempDir()
+	repo := t.TempDir()
+	oldEnv, oldTop := getenv, toplevel
+	t.Cleanup(func() { getenv, toplevel = oldEnv, oldTop })
+	getenv = func(k string) string {
+		if k == "XDG_STATE_HOME" {
+			return state
+		}
+		return ""
+	}
+	toplevel = func() (string, error) { return repo, nil }
+	do := func(args ...string) (int, string, string) {
+		var out, errb bytes.Buffer
+		code := run(args, strings.NewReader(""), &out, &errb)
+		return code, out.String(), errb.String()
+	}
+
+	code, out, errs := do("doctor", "--verify", filepath.Join(repo, "absent"), "--line", "--plain")
+	if code != exitUsage || strings.Contains(errs, "unknown argument") || !strings.Contains(errs, "no branch at HEAD") {
+		t.Errorf("doctor --line --plain = %d %q %q; want --plain as the line's value", code, out, errs)
+	}
+	code, out, errs = do("report", "--write", "--plain")
+	if _, err := os.Stat(filepath.Join(repo, "--plain")); err != nil || code != exitOK {
+		t.Errorf("report --write --plain = %d %q %q (%v); want the file --plain written", code, out, errs, err)
+	}
+	code, out, errs = do("--plain", "report", "--write", "--json")
+	if _, err := os.Stat(filepath.Join(repo, "--json")); err != nil || code != exitOK {
+		t.Errorf("--plain report --write --json = %d %q %q (%v); want the file --json written", code, out, errs, err)
+	}
+	code, out, errs = do("status", "--watch", "--ascii")
+	if code != exitUsage || !strings.Contains(errs, `--watch "--ascii": want seconds`) {
+		t.Errorf("status --watch --ascii = %d %q %q; want --ascii as --watch's value", code, out, errs)
+	}
+	for _, verb := range []string{"kill", "stop", "resume", "gate", "attach"} {
+		code, out, errs = do(verb, "--plain")
+		if code != exitUsage || !strings.Contains(errs, `unknown argument "--plain"`) {
+			t.Errorf("%s --plain = %d %q %q; want the argument refused", verb, code, out, errs)
+		}
+	}
+}
+
+// TestJSONReadsAsBefore: run's own read of --json, which doctor and a stub
+// use, is any --json after the verb, one past `--` included; --plain in front
+// of status and after it are one command.
+func TestJSONReadsAsBefore(t *testing.T) {
+	stubs["stubbed"] = true
+	t.Cleanup(func() { delete(stubs, "stubbed") })
+	for _, args := range [][]string{{"stubbed", "--json"}, {"stubbed", "--", "--json"}} {
+		var out, errb bytes.Buffer
+		if code := run(args, strings.NewReader(""), &out, &errb); code != exitNotBuilt || !strings.Contains(out.String(), `"verb"`) {
+			t.Errorf("run(%q) = %d, %q, %q; want the JSON answer", args, code, out.String(), errb.String())
+		}
+	}
+	for _, args := range [][]string{{"--plain", "status", "--json"}, {"status", "--plain", "--json"}, {"status", "--json", "--plain"}} {
+		var out, errb bytes.Buffer
+		if code := run(args, strings.NewReader(""), &out, &errb); code != exitUsage || out.Len() != 0 ||
+			!strings.Contains(errb.String(), "two surfaces") {
+			t.Errorf("run(%q) = %d, %q, %q; want the refusal", args, code, out.String(), errb.String())
+		}
+	}
 }
