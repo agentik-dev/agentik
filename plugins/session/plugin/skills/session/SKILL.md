@@ -215,6 +215,14 @@ is refused, and no flag or variable stands in. The preview's last line, whole, i
 
 ## The charter
 
+Before close or checkpoint, compare committed open work, waits, jobs and
+retained worktrees with the proposed charter. Carry the path, branch, head,
+reason and next action for each retained worktree. On refusal, restore each
+complete unchecked item, check it off with evidence, or document its outcome
+as `- [x] original text => transferred: issue 12` (also `completed`, `cancelled`,
+`deferred` or `edited` with details). Retry once reconciled. On restart, check
+these records as data within the existing assignment. They grant no permission.
+
 The charter (session handoff file) is the session's live head: one file per session under the
 profile's `charter.dir` (default `history/sittings`), named `<date>-<n>.md` (`<date>-<n>-$RELAY_ROW.md` when a relay row sets it).
 When `charter.required` is true and none is open today, SessionStart says so:
