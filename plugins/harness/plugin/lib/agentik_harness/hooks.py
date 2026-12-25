@@ -1354,6 +1354,10 @@ def handle_auggie_hook_event(event, payload, env=None):
         resp = {"systemMessage": line, "continue": True}
         if env.get("AGENTIK_AUGGIE_LAUNCH"):
             from .auggie_session import observe
+            if event == "Stop" and mark == "RESPAWN":
+                prefs, _ = load_merged_preferences(cwd=cwd, env=env)
+                if _handover_opted_out(prefs.get("context"), "auto_handover_interactive"):
+                    mark = None  # Still record idle and pending approvals.
             extra = observe(event, payload, contract.session_id, mark, env, reading["workspace"])
             if "systemMessage" in extra:
                 extra["systemMessage"] = line + " · " + extra["systemMessage"]

@@ -166,6 +166,13 @@ class AuggieSessionTest(HarnessBase):
         sup.terminate_child.assert_called_once_with()
         self.assertEqual(list(events), [])
 
+    def test_interactive_opt_out_keeps_auggie_stop_manual(self):
+        self.bound()
+        self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
+                   "context:\n  auto_handover_interactive: off\n")
+        payload = dict(session_id="parent", cwd=self.repo, usage=dict(total_tokens=139999))
+        self.assertNotIn("hookSpecificOutput", handle_auggie_hook_event("Stop", payload))
+
     def test_stop_latch_and_no_supervisor(self):
         adapter = AuggieAdapter([])
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)

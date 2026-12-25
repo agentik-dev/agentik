@@ -147,7 +147,8 @@ class SessionLoopTest(HarnessBase):
                 cid, succ = "old-%d" % i, "next-%d" % i
                 patch_meter(succ, {"initial_prompt": "saved instruction"})
                 self.set_plan([{"cid": cid, "successor": succ}, step or {}])
-                s = self.sup([])
+                # Observe the early return before a live-child polling tick.
+                s = self.sup([], poll_interval=2)
                 spawn = s.spawn
 
                 def launch():
