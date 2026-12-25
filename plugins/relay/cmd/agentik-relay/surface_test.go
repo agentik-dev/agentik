@@ -292,3 +292,26 @@ func TestHelpNeedsNoPin(t *testing.T) {
 		}
 	}
 }
+
+// TestPlainAndJSONFixIsTheCommandGiven (review 1, F4): the refusal's fix is
+// the command that was given, less --plain and with its own arguments, so it
+// never turns a kill of one row into a kill of the night.
+func TestPlainAndJSONFixIsTheCommandGiven(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		fix  string
+	}{
+		{[]string{"--plain", "plan", "--json"}, "agentik relay plan --json"},
+		{[]string{"--plain", "report", "--json", "--night", "2026-12-24-1"}, "agentik relay report --json --night 2026-12-24-1"},
+		{[]string{"--plain", "report", "--json", "--write", "a b.md"}, "agentik relay report --json --write 'a b.md'"},
+		{[]string{"--plain", "kill", "ar2", "--json"}, "agentik relay kill ar2 --json"},
+		{[]string{"status", "--plain", "--json"}, "agentik relay status --json"},
+	} {
+		var out, errb bytes.Buffer
+		code := run(c.args, strings.NewReader(""), &out, &errb)
+		lines := strings.Split(strings.TrimRight(errb.String(), "\n"), "\n")
+		if code != exitUsage || out.Len() != 0 || !strings.HasSuffix(lines[len(lines)-1], " "+c.fix) {
+			t.Errorf("run(%q) = %d, %q, %q; want the fix %q", c.args, code, out.String(), errb.String(), c.fix)
+		}
+	}
+}

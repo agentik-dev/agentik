@@ -99,7 +99,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		writeRefusal(stderr, term.Flags{Plain: true}, render.Refusal{
 			Label:       "relay",
 			State:       "refused: --json and --plain are two surfaces; give one",
-			Fix:         "agentik relay status --json",
+			Fix:         "agentik relay " + night.Quote(args),
 			NextCommand: true,
 		})
 		return exitUsage
