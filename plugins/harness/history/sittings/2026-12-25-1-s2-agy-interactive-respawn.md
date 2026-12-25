@@ -1,4 +1,4 @@
-# Sitting 2026-12-25-1: interactive context switches
+# Sitting 2026-12-25-1: agentik-harness, interactive context switches
 
 | item | value |
 |---|---|
@@ -13,6 +13,7 @@
 - [x] Dispatch both interactive hosts through one supervisor and test the terminal boundary.
 - [x] Separate waiting and pending interactive handovers and align the opt-out notices.
 - [x] Confirm each switch and test both hosts through two transfers on a drained terminal.
+- [x] Document session run and update both plugin versions.
 
 ## Handover
 The packet is in design/packets/s2-agy-interactive-respawn.md.
@@ -24,4 +25,4 @@ The packet is in design/packets/s2-agy-interactive-respawn.md.
 - none
 
 ## Next act
-Build the supervised interactive path and verify with fake hosts.
+Review the branch independently and run the repository check.

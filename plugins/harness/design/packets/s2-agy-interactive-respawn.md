@@ -23,7 +23,7 @@ of 6.5. Execute pending work once. On a supervised interactive handoff with no w
 summarize and wait. Explicit completion ends the session. Keep manual and unattended
 completion separate. Request automatic rotation only on the new session run routes.
 
-## 3. Acceptance
+## 3. Interfaces and acceptance
 
 | Interface | Expected result |
 |---|---|
@@ -31,3 +31,15 @@ completion separate. Request automatic rotation only on the new session run rout
 | Stop and respawn | Idle and opt-out checks agree with notices. A manual attach carries the saved prompt. |
 | Two transfers | Retain options and pass only the new prompt. Confirm a new binding before recording attachment. |
 | Failure, cancellation and limits | No blind retry. Show recovery when an attempted transfer fails. |
+
+## 4. Findings that name this row
+
+A completion prefix could hide pending work. The wrapper recorded attachment before launch.
+
+## 5. Forbidden reads
+
+No live host, account, user state, configuration or conversation service.
+
+## 6. Report
+
+Record the fake terminal results, interpreter versions, limitations and any spec changes.
