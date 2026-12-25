@@ -222,8 +222,9 @@ class Plug(unittest.TestCase):
         return {s["key"]: s for s in doc["settings"]}
 
     # R9: describe config lists the provider table in one cold process that imports no module of
-    # the job runner but its parser and its paths, starts no child, and touches neither sops nor
-    # the network (the sandbox denies it, as for every other read here)
+    # the job runner but its parser, its paths and the types table the parser reads its Opus
+    # versions from, starts no child, and touches neither sops nor the network (the sandbox
+    # denies it, as for every other read here)
     def test_24_r9_providers_cold(self):
         self.write_user("providers:\n"
                         "  alpha:\n    kind: endpoint\n    url: http://someone:pw-made-up@127.0.0.1:9/x\n"
@@ -253,7 +254,8 @@ class Plug(unittest.TestCase):
         for leak in (WORD.encode(), b"pw-made-up"):
             self.assertNotIn(leak, run.stdout + run.stderr)
         r9 = json.loads(run.stderr.decode("utf-8").rsplit("\nR9 ", 1)[1])
-        self.assertEqual(r9["apilane"], ["apilane", "apilane.config", "apilane.paths"])
+        self.assertEqual(r9["apilane"], ["apilane", "apilane.config", "apilane.paths",
+                                        "apilane.types"])
         self.assertEqual(r9["children"], [])
         self.assertFalse(os.path.exists(marker), "sops ran")
 
