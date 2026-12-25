@@ -2721,8 +2721,9 @@ def _security_models(args) -> int:
     session's resolved `helpers.model`, then `pin <id>: <n> helpers, <k> differ`. The session
     is this one (`CLAUDE_CODE_SESSION_ID`, no newest-session fallback), its transcript
     meter.json's; with --transcript, that file and its stem's session. Exit 0 where one or
-    more helper is found and all match, 1 where any differs or none is found, 2 with one line
-    for no session, no transcript, no pin or a read that fails."""
+    more helper is found and all match, 1 where any differs or none is found, 2 for no session,
+    no transcript, no configured model or a read that fails. With no session the error
+    includes a fix line naming --transcript."""
     from . import security
     name = "security-review models"
     if args.harden or args.areas or args.dry_run or len(args.claude_args) > 1:
@@ -3843,11 +3844,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
     st2 = sub.add_parser("start", help="launch claude with a named configuration, and "
-                                       "restart it on each respawn close",
+                                       "restart it on each RESPAWN close",
                          description="Launch claude with a named configuration. At a "
-                                     "terminal, outside any session, start also restarts "
-                                     "the session on each respawn close, as run does: a "
-                                     "restart sends run.prompt, never the first prompt. "
+                                     "terminal, outside any session, with no local models, "
+                                     "start also restarts the session on each RESPAWN close, "
+                                     "as run does. A restart sends run.prompt, never the first prompt. "
                                      "Any other start runs claude with no launcher.")
     st2.add_argument("config")
     st2.add_argument("-n", "--dry-run", action="store_true",
@@ -3856,7 +3857,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="allow a start from inside a started session (depth 2 or more)")
     st2.add_argument("--no-launcher", action="store_true",
                      help="run claude in this process's place, so nothing restarts the "
-                          "session on a respawn close")
+                          "session on a RESPAWN close")
     st2.add_argument("--max-turns", type=_positive_int, metavar="N",
                      help="pass --max-turns N to claude; the meter's turn ceiling "
                           "becomes the smaller of N and the profile's")
@@ -4172,9 +4173,10 @@ def build_parser() -> argparse.ArgumentParser:
     gd = gsub.add_parser("drop", help="take a queued gate job out, its result exit 130 and its "
                                        "line 'dropped'; a running job is not touched (exit 1)")
     gd.add_argument("id")
-    gs = gsub.add_parser("show", help="print one queued or running entry as JSON, the names "
-                                      "and no value of the environment; a command's own "
-                                      "arguments are kept; a done job's result")
+    gs = gsub.add_parser("show", help="print one queued or running entry as JSON, showing "
+                                      "environment variable names without their values. A "
+                                      "command's own arguments are kept as typed. For a "
+                                      "completed job, print its result")
     gs.add_argument("id")
     gw = gsub.add_parser("wait", help="wait for a gate's result and print its line")
     gw.add_argument("id", nargs="?")

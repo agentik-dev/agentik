@@ -747,15 +747,25 @@ def test_p2_read_the_session_s_own_transcript_from_its_meter(world, capsys):
     assert capsys.readouterr().out.splitlines()[-1] == "pin claude-opus-4-8: 1 helpers, 0 differ"
 
 
-def _two(rc, capsys, said):
-    err = capsys.readouterr().err.strip().splitlines()
-    assert rc == 2 and len(err) == 1, (rc, err)
-    assert err[0].startswith(("error: ", "x error", "✗ error")) and "security-review models: " in err[0] and said in err[0], err
+def _two(rc, capsys, said, fix=None):
+    output = capsys.readouterr()
+    err = output.err.splitlines()
+    assert rc == 2 and output.out == "" and err, (rc, output)
+    assert err[0].startswith(("error: ", "x error", "✗ error"))
+    assert "security-review models: " in err[0] and said in err[0], err
+    expected = [["fix", *fix.split()]] if fix else []
+    assert [line.split() for line in err[1:]] == expected
+
+
+def _missing_session(capsys):
+    _two(_main("security-review", "models"), capsys,
+         "no session id (CLAUDE_CODE_SESSION_ID is not set)",
+         "agentik session security-review models --transcript <path>")
 
 
 def test_p4_exit_no_session_id(world, capsys, monkeypatch):
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
-    _two(_main("security-review", "models"), capsys, "no session")
+    _missing_session(capsys)
 
 
 def test_v6_no_session_id_never_falls_back_to_the_newest(world, capsys, monkeypatch):
@@ -765,7 +775,7 @@ def test_v6_no_session_id_never_falls_back_to_the_newest(world, capsys, monkeypa
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
     from claude_session import resolver
     assert resolver.newest_session(resolver.state_dir(os.environ)) == SID
-    _two(_main("security-review", "models"), capsys, "no session")
+    _missing_session(capsys)
 
 
 def test_p4_exit_no_transcript(world, capsys):
@@ -777,7 +787,8 @@ def test_p4_exit_no_transcript(world, capsys):
 
 def test_p4_exit_no_pin(world, capsys):
     pinned(None)
-    _two(_main("security-review", "models", "--transcript", str(world.tp)), capsys, "no pin")
+    _two(_main("security-review", "models", "--transcript", str(world.tp)), capsys,
+         f"no configured model: session {SID}'s resolved profile sets no helpers.model")
 
 
 def test_p4_exit_transcript_without_models(world, capsys):

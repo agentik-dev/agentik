@@ -244,7 +244,11 @@ def test_wait_chain_codes(root, repo, monkeypatch):
     assert gate.wait_chain(root, NAME, A, timeout=30, **kw) == (1, 0)   # after the mark
     chained(monkeypatch, C)
     rc, out, err = run("gate", "wait", "--chain", "--timeout", "1")
-    assert rc == 2 and out == "" and "wait by id" in err
+    assert rc == 2 and out == ""
+    reason, fix = err.splitlines()
+    assert reason.split()[0] in ("x", "✗")
+    assert " ".join(reason.split()[1:]) == "error gate wait --chain: this session is not its chain's active session."
+    assert fix.split() == ["fix", "agentik", "session", "gate", "wait", "<id>"]
 
 
 def test_the_close_does_not_ask_about_a_watcher(root, monkeypatch):
