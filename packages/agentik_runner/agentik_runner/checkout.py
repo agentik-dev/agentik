@@ -48,6 +48,7 @@ PID_NAME = re.compile(r"pid-([1-9][0-9]*)")                     # a run with no 
 SHAPE = ("agentik", "gate-checkouts")                           # below the cache folder
 STATE_KEY = re.compile(r"[0-9a-f]{16}")
 GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+NAMED = "--git-dir="            # git's word that names a repository, not one found by folder
 HELD = "refs/agentik/gate/"     # P4-8: the source's refs that hold a job's sha: `_ref`
 STEPS = ("folder", "repository", "objects", "main", "worktree", "confirmed", "virtualenvs")
 
@@ -119,7 +120,8 @@ def _git(cwd, *args, env=None):
 def _must(cwd, *args, env):
     code, out, err = _git(cwd, *args, env=env)
     if code != 0:
-        raise CheckoutError(1, "git %s exit %d: %s" % (args[0], code, err))
+        verb = next(a for a in args if not a.startswith(NAMED))
+        raise CheckoutError(1, "git %s exit %d: %s" % (verb, code, err))
     return out
 
 
@@ -1175,10 +1177,13 @@ def _fill(made, read, links, env, note):
         fh.write(os.fsencode(read["objects"]) + b"\n")
     _hold(made, env)        # P4-8: a `gc` in the source cannot take the sha now
     at("objects")
-    _must(made.repo, "update-ref", "refs/heads/main", made.main, env=env)
-    made.empty_tree = _must(made.repo, "hash-object", "-t", "tree", "--stdin", env=env)
+    # A bare repository is named: under `safe.bareRepository=explicit` git finds none by folder,
+    # and `hash-object` then gives SHA-1's id whatever the format.
+    at_ = NAMED + made.repo
+    _must(made.repo, at_, "update-ref", "refs/heads/main", made.main, env=env)
+    made.empty_tree = _must(made.repo, at_, "hash-object", "-t", "tree", "--stdin", env=env)
     at("main")
-    _must(made.repo, "worktree", "add", "-q", "--detach", made.tree, made.sha, env=env)
+    _must(made.repo, at_, "worktree", "add", "-q", "--detach", made.tree, made.sha, env=env)
     at("worktree")
     if _must(made.tree, "rev-parse", "--verify", "HEAD", env=env) != made.sha:
         raise CheckoutError(1, "the checkout's HEAD is not " + made.sha)

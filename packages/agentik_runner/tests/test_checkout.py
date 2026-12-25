@@ -412,7 +412,7 @@ class MakingTest(Base):
         real = checkout._git
 
         def full(cwd, *args, **kw):
-            if args[:2] == ("worktree", "add"):
+            if "worktree" in args and "add" in args:
                 return 128, "", "fatal: No space left on device"
             return real(cwd, *args, **kw)
 
@@ -473,6 +473,51 @@ class Sha256Test(Base):
         self.assertEqual(made.empty_tree, hashlib.sha256(b"tree 0\0").hexdigest())
         env = made.environment(self.env, None, scan=True)
         self.git(made.tree, "check-attr", "-a", "a.txt", env=env)
+
+
+EXPLICIT = ("-c", "safe.bareRepository=explicit")
+
+
+class NamedTest(Base):
+    """Row s1-git-embedded-bare-repository, A1 and A2: every call that enters a bare repository
+    names it, so each works where git takes none that it finds by folder."""
+
+    def setUp(self):
+        super().setUp()
+        safe = tuple(checkout.GIT_SAFE)
+        forced = mock.patch.object(checkout, "GIT_SAFE",
+                                   safe if EXPLICIT[1] in safe else safe + EXPLICIT)
+        forced.start()
+        self.addCleanup(forced.stop)
+
+    def refs(self, repo):
+        return self.git(self.tmp, "--git-dir", repo, "for-each-ref", "refs/agentik/")
+
+    def bare(self, name):
+        """A bare repository of `name`, its two branches the source's."""
+        path = os.path.join(self.tmp, name)
+        self.git(self.tmp, "clone", "-q", "--bare", self.repo, path)
+        return path
+
+    def test_a_checkout_is_made_confirmed_and_released(self):
+        made = self.make()
+        self.assertEqual(self.git(made.tree, "rev-parse", "HEAD", "refs/heads/main").split(),
+                         [self.sha, self.main])
+        self.assertEqual(self.git(made.tree, "status", "--porcelain"), "")
+        self.assertEqual(made.changed(), [])
+        self.assertNotEqual(self.refs(os.path.join(self.repo, ".git")), "")
+        self.assertTrue(made.remove())
+        self.assertEqual(self.refs(os.path.join(self.repo, ".git")), "")
+        self.assertEqual((os.listdir(self.root), self.lines), ([], []))
+
+    def test_the_empty_tree_is_the_formats_own(self):
+        made = self.make()
+        want = self.git(self.tmp, "--git-dir", made.repo, "mktree")      # its input is empty
+        self.assertEqual((made.empty_tree, len(want)), (want, len(self.sha)))
+
+
+class NamedSha256Test(NamedTest):
+    object_format = "sha256"
 
 
 class LeakTest(Base):
