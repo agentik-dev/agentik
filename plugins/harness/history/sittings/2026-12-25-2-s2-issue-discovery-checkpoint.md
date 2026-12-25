@@ -10,7 +10,7 @@
 
 ## Done-ness
 - [x] Measure the baseline and record acceptance.
-- [ ] Include the canonical issue repository and preserve historical targets.
+- [x] Include the canonical issue repository and preserve historical targets.
 - [ ] Show a valid state file in checkpoint help and recommendations.
 - [ ] Document the changes and update both plugin versions.
 
@@ -24,4 +24,4 @@ The packet is in design/packets/s2-issue-discovery-checkpoint.md.
 - none
 
 ## Next act
-Test issue discovery and reference resolution with a fake runner.
+Test a copyable state example through the checkpoint validator.
