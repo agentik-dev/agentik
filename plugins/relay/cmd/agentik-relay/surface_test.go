@@ -107,6 +107,23 @@ func TestWatchWithPlainAndRedraw(t *testing.T) {
 	}
 }
 
+func TestStatusWatchPlain(t *testing.T) {
+	newWatchWorld(t)
+	for _, c := range []struct {
+		args    []string
+		escapes bool
+	}{
+		{[]string{"status", "--watch", "1"}, true},
+		{[]string{"status", "--watch", "1", "--plain"}, false},
+	} {
+		var out, errb bytes.Buffer
+		code := run(c.args, strings.NewReader(""), &out, &errb)
+		if code != exitOK || errb.Len() != 0 || !strings.Contains(out.String(), "no night yet") || strings.Contains(out.String(), "\x1b") != c.escapes {
+			t.Errorf("run(%q) = %d, %q, %q; want escapes=%t", c.args, code, out.String(), errb.String(), c.escapes)
+		}
+	}
+}
+
 func TestUsageAndDescribeClean(t *testing.T) {
 	var buf bytes.Buffer
 	usage(&buf)
@@ -193,6 +210,7 @@ func TestSayTextIsWhole(t *testing.T) {
 	var got []string
 	execServe = func(_ string, argv []string) error { got = argv[1:]; return nil }
 	for _, c := range []struct{ args, want []string }{
+		{[]string{"--plain", "stop", "made-hq", "--json"}, []string{"stop", "made-hq", "--json"}},
 		{[]string{"say", "made-hq", "--plain"}, []string{"say", "made-hq", "--plain"}},
 		{[]string{"--plain", "say", "made-hq", "--json"}, []string{"say", "made-hq", "--json"}},
 	} {
@@ -254,6 +272,18 @@ func TestFlagValuesKeepSurfaceSpellings(t *testing.T) {
 // use, is any --json after the verb, one past `--` included; --plain in front
 // of status and after it are one command.
 func TestJSONReadsAsBefore(t *testing.T) {
+	for _, args := range [][]string{
+		{"--plain", "status", "--", "--json"},
+		{"--plain", "plan", "--queue", "--json"},
+		{"--plain", "run", "--words", "--json"},
+		{"--plain", "version", "--json"},
+		{"--plain", "attach", "ar2", "--json"},
+	} {
+		flags, rest := splitUXArgs(args)
+		if !flags.Plain || !slices.Equal(rest, args[1:]) || asksJSON(rest) {
+			t.Errorf("%q: want --plain with no JSON conflict, got %+v, %q", args, flags, rest)
+		}
+	}
 	stubs["stubbed"] = true
 	t.Cleanup(func() { delete(stubs, "stubbed") })
 	for _, args := range [][]string{{"stubbed", "--json"}, {"stubbed", "--", "--json"}} {
