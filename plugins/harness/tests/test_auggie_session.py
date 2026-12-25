@@ -407,6 +407,15 @@ class AuggieSessionTest(HarnessBase):
         self.assertIn("1 rotations in 24 h", err)
         self.assertEqual(len(self.calls()), 2)
 
+    def test_failed_auggie_launch_preserves_recovery_command(self):
+        self.fake(FAKE)
+        os.environ["AUGGIE_BIN"] = str(self.host) + ".missing"
+        rc, out, err = self.run_cli("session", "--driver", "auggie", "--handover", "handover.md")
+        self.assertEqual(rc, 127, err)
+        self.assertFalse(self.log.exists())
+        self.assertIn("agentik harness session --host auggie --handover", err)
+        self.assertIn(str(self.handover.resolve()), err)
+
     def test_interactive_wait_mixed_and_explicit_finish(self):
         self.fake(FAKE)
         for mode, count in (("done", 2), ("mixed", 2), ("finish", 1)):
@@ -459,7 +468,8 @@ path = Path(os.environ["TEST_CALLS"])
 first = not path.exists()
 launch = os.environ.get("AGENTIK_LAUNCH_ID")
 with path.open("a") as f:
-    f.write(json.dumps(dict(launch=launch, args=sys.argv[1:], terminal=os.fstat(0).st_ino)) + "\n")
+    f.write(json.dumps(dict(launch=launch, args=sys.argv[1:], terminal=os.fstat(0).st_ino,
+                            sup=os.environ.get("AGENTIK_SUPERVISOR_PID"))) + "\n")
 mode = os.environ.get("TEST_MODE")
 if not launch or mode == "idle":
     sys.exit(0)

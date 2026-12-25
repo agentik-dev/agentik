@@ -131,6 +131,7 @@ class StopHandoverTest(HookHandoverBase):
             ("latched", {"handover_state": "requested"}, {}),
             ("latched", {"handover_state": "completed", "successor_cid": SUCC}, {}),
             ("latched", {"successor_cid": SUCC}, {}),
+            ("pending-approval", {}, {"tool_confirmation_pending": True}),
             ("swarm-active", {"swarm_active": True, "swarm_worker_names": ["w"]}, {}),
         ]
         for idx, (why, meter_over, payload_over) in enumerate(cases):

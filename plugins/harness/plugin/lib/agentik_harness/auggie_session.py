@@ -140,6 +140,7 @@ def observe(event, payload, sid, mark, env, workspace):
                 "error", "running_subagents", "tool_confirmation_pending", "continuationActive",
                 "pending_tool_calls", "running_tools"))
             doc["agent_state"] = "working" if busy else "idle"
+            doc["tool_confirmation_pending"] = bool(payload.get("tool_confirmation_pending"))
             if not busy and mark == "RESPAWN" and not doc.get("handover_state"):
                 if doc.get("handover_requested") or payload.get("stop_hook_active"):
                     reply["systemMessage"] = "Agentik: handover already requested. This Stop passes."
@@ -272,7 +273,7 @@ def record(args, env, out, err):
 class AuggieAdapter:
     """Use a positional initial instruction, never a resume or continuation token."""
 
-    def __init__(self, flags, source=None):
+    def __init__(self, flags, source=None, allow_prompt=False):
         self.flags = []
         remaining = iter(flags)
         for token in remaining:
@@ -281,6 +282,9 @@ class AuggieAdapter:
                 if "=" not in token and name not in ("-c", "--continue"):
                     next(remaining, None)
                 continue
+            if allow_prompt and not token.startswith("-") and next(remaining, None) is None:
+                # A native positional prompt belongs only to the initial argv.
+                break
             if name in ("-p", "--print", "--prompt", "-i") or not token.startswith("-"):
                 raise ValueError("use the session -i option for supervised Auggie prompts")
             self.flags.append(token)
@@ -322,7 +326,8 @@ class AuggieAdapter:
 
     def successor(self, env):
         doc = read_meter(self.key, env) or {}
-        path = doc.get("handover_path") if doc.get("handover_state") == "completed" else None
+        ready = doc.get("handover_state") == "completed" and not doc.get("tool_confirmation_pending")
+        path = doc.get("handover_path") if ready else None
         return self.key, path, doc
 
     def unconfirmed(self, doc):

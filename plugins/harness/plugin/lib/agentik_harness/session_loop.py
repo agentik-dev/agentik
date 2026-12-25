@@ -89,6 +89,21 @@ def launch_path(launch_id, env=None):
     return os.path.join(state_dir(env), "launches", "%s.json" % launch_id)
 
 
+def _mark_attached(predecessor, successor, env):
+    """Commit delivery only for the handoff whose successor actually bound."""
+    meter = read_meter(predecessor, env) or {}
+    if meter.get("successor_cid") != successor:
+        return False
+    target = read_meter(successor, env) or {}
+    if target.get("parent_cid") or target.get("swarm_worker"):
+        return False
+    if target.get("initial_prompt") and not target.get("initial_prompt_consumed"):
+        if not patch_meter(successor, {"initial_prompt_consumed": True}, env, create=False):
+            return False
+    return bool(patch_meter(predecessor, {"successor_attached_at": round(time.time(), 3)},
+                            env, create=False))
+
+
 def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
     """Record `launches/<AGENTIK_LAUNCH_ID>.json` for a hook or statusline running under `session`.
 
@@ -106,6 +121,10 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
             doc = loaded
     except (OSError, ValueError):
         doc = {}
+    if doc.get("exec_successor") == conversation_id:
+        # --exec has no supervisor left to acknowledge the transfer.
+        if _mark_attached(doc.get("predecessor_cid"), conversation_id, env):
+            doc.pop("exec_successor")
     if doc.get("conversation_id") == conversation_id and doc.get("agy_pid") == (agy_pid or os.getppid()):
         return path
     clean_ws = workspace if (workspace and not is_ignored_workspace_path(workspace, env)) else ""
@@ -138,19 +157,26 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
 def strip_pinning_flags(args):
     """Drop `-r/--resume/--conversation`, `-c/--continue`, `-i`, and `-p` (with values)."""
     out = []
-    skip = False
-    for arg in args:
-        if skip:
-            skip = False
-            continue
+    words = iter(args)
+    maybe_value = False
+    for arg in words:
+        follows_option, maybe_value = maybe_value, False
+        if arg == "--":
+            break
         if arg in PIN_BARE:
             continue
         if arg in PIN_WITH_VALUE:
-            skip = True
+            next(words, None)
             continue
-        if any(arg.startswith(flag + "=") for flag in PIN_WITH_VALUE if flag.startswith("--")):
+        if arg.partition("=")[0] in PIN_WITH_VALUE:
+            continue
+        if not arg.startswith("-"):
+            # Preserve option values, but never replay a standalone initial request.
+            if follows_option:
+                out.append(arg)
             continue
         out.append(arg)
+        maybe_value = "=" not in arg and arg not in ("--sandbox", "--dangerously-skip-permissions")
     return out
 
 
@@ -307,6 +333,7 @@ class SessionSupervisor(object):
         self.hop_started = None
         self.tty_restored = False
         self.stop_signal = None
+        self.pending = None
         self._pending_exec = None
 
     # terminal state
@@ -344,7 +371,7 @@ class SessionSupervisor(object):
             self.adapter.child_env(env)
         return env
 
-    def bound_conversation(self):
+    def bound_conversation(self, allow_pin=True):
         path = launch_path(self.launch_id, self.env)
         try:
             with open(path, encoding="utf-8") as fh:
@@ -354,6 +381,10 @@ class SessionSupervisor(object):
             cid = None
         if cid and valid_conversation_id(cid):
             return cid
+        if not allow_pin:
+            expected = self.pending[1]
+            target = read_meter(expected, self.env) or {}
+            return expected if target.get("launch_id") == self.launch_id else None
         pinned = _pinned_conversation(self.args)
         if pinned and valid_conversation_id(pinned):
             return pinned
@@ -366,10 +397,38 @@ class SessionSupervisor(object):
         meter = read_meter(cid, self.env) if cid else None
         succ = str((meter or {}).get("successor_cid") or "")
         if succ and succ != cid and valid_conversation_id(succ):
-            if (meter or {}).get("successor_attached_at"):
+            if (meter.get("successor_attached_at") or meter.get("parent_cid")
+                    or meter.get("swarm_worker") or meter.get("tool_confirmation_pending")
+                    or meter.get("handover_kind") == "done"):
+                return cid, None, meter
+            target = read_meter(succ, self.env) or {}
+            if (target.get("swarm_worker") or target.get("parent_cid")
+                    or (target.get("predecessor_cid") == cid and target.get("initial_prompt_consumed"))):
                 return cid, None, meter
             return cid, succ, meter
         return cid, None, meter
+
+    def _confirm(self):
+        if not self.pending:
+            return True
+        cid, succ, meter = self.pending
+        if self.bound_conversation(allow_pin=False) != succ:
+            return False
+        if not _mark_attached(cid, succ, self.env):
+            return False
+        self.pending = None
+        handover = meter.get("handover_path") or "its handover"
+        self._term.out.write("Agentik: attached to successor %s from %s" % (succ, handover))
+        self._term.out.flush()
+        return True
+
+    def _recovery(self):
+        if self.pending:
+            _, succ, meter = self.pending
+            self._term.err.write("Could not confirm %s. Check the session before retrying:" % succ)
+            self._term.err.write("    %s" % self._attach_line(meter, succ, self.env))
+        elif self.adapter and self.adapter.source:
+            self._term.err.write(self.adapter.failure())
 
     def _record_launch(self, extra):
         path = launch_path(self.launch_id, self.env)
@@ -438,15 +497,23 @@ class SessionSupervisor(object):
     def wait_child(self):
         """Wait for `agy`; under auto-rotate, end it once a completed handover sits quiet."""
         child = self.child
-        if not self.auto_rotate or self.headless:
+        if self.headless or (not self.auto_rotate and not self.pending):
             return child.wait(), False
         quiet_since = None
+        warned = False
         auto_blocked = False
         while True:
             try:
                 return child.wait(timeout=self.poll_interval), False
             except subprocess.TimeoutExpired:
                 pass
+            if self.pending and not self._confirm():
+                if not warned and self.clock() - self.hop_started >= 30:
+                    self._term.err.write("Awaiting successor binding. Check the host hooks before switching.")
+                    warned = True
+                continue
+            if not self.auto_rotate:
+                return child.wait(), False
             if auto_blocked:
                 continue
             _cid, succ, meter = self.successor()
@@ -545,6 +612,7 @@ class SessionSupervisor(object):
             try:
                 os.execvp(exe, argv)
             except OSError as exc:
+                self._recovery()
                 refuse(self._term, "session", "cannot exec %s: %s" % (exe, exc), state="failed")
                 return 127
         return rc
@@ -554,18 +622,27 @@ class SessionSupervisor(object):
             try:
                 self.spawn()
             except ValueError as exc:
+                self._recovery()
                 return refuse(self._term, "session", str(exc))
             except OSError as exc:
+                self._recovery()
                 refuse(self._term, "session", "cannot start %s: %s" % (self.agy_bin, exc), state="failed")
                 return 127
             rc, by_signal = self.wait_child()
             self.restore_tty()
             if self.stop_signal:
+                self._recovery()
                 raise SystemExit(128 + self.stop_signal)
+            if self.pending and (rc or not self._confirm()):
+                self._recovery()
+                return (rc or 2) if rc >= 0 else 128 - rc
             cid, succ, meter = self.successor()
             if self.adapter:
                 patch_meter(cid, {"closed": True}, env=self.env, create=False)
                 if self.adapter.unconfirmed(meter):
+                    if rc and not by_signal:
+                        self._recovery()
+                        return rc if rc >= 0 else 128 - rc
                     return refuse(self._term, "session", self.adapter.failure())
             if not succ or not (rc == 0 or by_signal):
                 return rc if rc >= 0 else 128 - rc
@@ -586,11 +663,9 @@ class SessionSupervisor(object):
                 return rc if rc >= 0 else 0
             now_ts = self.clock()
             self.rotations.append(now_ts)
-            if cid:
-                patch_meter(cid, {"successor_attached_at": round(now_ts, 3)}, env=self.env, create=False)
-            handover = (meter or {}).get("handover_path") or "its handover"
-            self._term.out.write("Agentik: attached to successor %s from %s" % (succ, handover))
-            self._term.out.flush()
+            self.pending = (cid, succ, meter)
+            # The old launch record and the requested -r are not proof of attachment.
+            self.launch_id = str(uuid.uuid4())
             hop_args = strip_pinning_flags(self.args) + ["-r", succ]
             if self.headless:
                 hop_args += ["-p", HEADLESS_HOP_PROMPT]
@@ -598,9 +673,10 @@ class SessionSupervisor(object):
                 succ_meter = read_meter(succ, env=self.env) or {}
                 if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
                     hop_args += ["-i", str(succ_meter["initial_prompt"])]
-                    patch_meter(succ, {"initial_prompt_consumed": True}, env=self.env, create=False)
-            self._record_launch({"predecessor_cid": cid, "conversation_id": succ,
-                                 "rotations": list(self.rotations)})
+            launch = {"predecessor_cid": cid, "rotations": list(self.rotations)}
+            if self.exec_reattach:
+                launch["exec_successor"] = succ
+            self._record_launch(launch)
             if self.exec_reattach:
                 self._pending_exec = (self.agy_bin, [self.agy_bin] + hop_args)
                 return 0
@@ -793,7 +869,7 @@ def cmd_session(args, out, err):
         if exec_mode or args.headless or (source and prompt):
             return refuse(t, "session", "supervised Auggie needs one interactive prompt and no --exec")
         try:
-            adapter = AuggieAdapter(auggie_args)
+            adapter = AuggieAdapter(auggie_args, allow_prompt=not (source or prompt))
         except ValueError as exc:
             return refuse(t, "session", str(exc))
         if source:

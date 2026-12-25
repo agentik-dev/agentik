@@ -310,6 +310,8 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
         return False, "termination"
     if payload.get("fullyIdle") is not True or int(meter_number(meter.get("running_subagents"))) != 0:
         return False, "not-idle"
+    if payload.get("tool_confirmation_pending"):
+        return False, "pending-approval"
     if payload.get("continuationActive"):
         return False, "continuation"
     if _handover_latched(meter):
@@ -1232,6 +1234,10 @@ def _handle_stop(payload, env=None):
             meta_patch["parent_cid"] = parent_cid
         if meta_patch:
             patch_meter(cid, meta_patch, env=env, create=False)
+    if payload.get("tool_confirmation_pending"):
+        patch_meter(cid, {"agent_state": "working", "tool_confirmation_pending": True},
+                    env=env, create=False)
+        return {"decision": "stop"}
     if payload.get("continuationActive"):
         return _stop_idle(cid, env)
     meter = read_meter(cid, env) or {}
@@ -1334,7 +1340,9 @@ def handle_auggie_hook_event(event, payload, env=None):
             if mark == "RESPAWN":
                 notice = (
                     "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
-                    "Write a concise sitting handover in history/sittings/ and start a fresh session rather than compacting."
+                    "Write a concise handover with ## Next act and run agentik harness respawn "
+                    "--handover FILE. When work is finished, write 'Wait for the next user request.' "
+                    "as the next act."
                     % (tok_k, ceil_k)
                 )
             else:
