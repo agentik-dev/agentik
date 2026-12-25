@@ -98,7 +98,7 @@ Lowest first: shipped defaults; user file; repo file; session resolved file (whe
 | 2 | usage, pre-check failed, or unwell (`doctor`) |
 | 3 | not implemented |
 
-Before it does any work, a verb pins its environment: `git`, `make`, `sh` and `ps` by absolute path, from folders your account cannot write. Where that fails, the verb exits 2. `agentik relay --help`, `-h` and `help` skip the pin and exit 0, since a help text runs nothing it guards; `version`, `describe` and `hook` skip it too.
+Before it does any work, a verb pins its environment: `git`, `make`, `sh` and `ps` by absolute path, from folders your account cannot write. Where that fails, the verb exits 2. `agentik relay --help`, `-h` and `help` skip the pin and exit 0, since a help text runs nothing it guards; `version`, `--version`, `describe`, `hook`, `serve`, `ps`, `say` and `stop <chain>` skip it too.
 
 ## Design
 
@@ -124,7 +124,7 @@ Shared with its sibling plugins:
 
 ## Status
 
-Status: version `0.3.20`, rendered `2026-12-24`, `949` Go tests.
+Status: version `0.3.20`, rendered `2026-12-24`, `950` Go tests.
 
 Nothing is stable before `1.0.0`.
 
