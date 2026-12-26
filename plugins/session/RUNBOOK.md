@@ -1109,9 +1109,9 @@ same. Without `--style`, the launcher skips the style files and setup.
 ```sh
 agentik session style show design
 agentik session style init design
-agentik session run --host codex --style design --dry-run
-agentik session run --host codex --style design
-agentik session run --host agy --style execution -- -p "Read README.md and report one unclear step. Leave files unchanged."
+agentik session run --harness codex --style design --dry-run
+agentik session run --harness codex --style design
+agentik session run --harness agy --style execution -- -p "Read README.md and report one unclear step. Leave files unchanged."
 ```
 
 Start the session from a terminal in the project. For exploratory Codex work,
@@ -1172,9 +1172,13 @@ The style feature saves no conversation.
 
 ### Restarting a sitting: `agentik session run`
 
-`agentik session run` starts Claude Code and starts it again each time a
-sitting closes on RESPAWN, so a sitting near its ceilings restarts rather
-than compacts. Run it at a terminal, outside any Claude Code session:
+Use `agentik session run --harness` with `claude` (Claude Code, the default),
+`codex`, `agy` (Antigravity) or `auggie`. The older `--host` option works as
+an alias on `run`. Put native arguments after `--`. Use `agentik session run -h`
+for help.
+
+With Claude Code, the launcher starts a fresh sitting each time one closes
+on RESPAWN. Run it at a terminal outside any Claude Code session.
 
 ```sh
 CLAUDE_SESSION_PROFILE=orchestrator-opus agentik session run --chain night -- \
