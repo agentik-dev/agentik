@@ -479,8 +479,12 @@ class TestR11Lock(VerbBase):
         calls = [line.split("\t") for line in log.read_text().splitlines()]
         self.assertEqual([c for c in calls if c[0] != "free"], [])
         common = [c for c in calls if "--git-common-dir" in c]
-        self.assertEqual(common, [["free", "--no-optional-locks", "-C", str(w), "rev-parse",
-                                   "--git-common-dir"]])
+        self.assertEqual(common, [["free", "--no-optional-locks", "-C", str(w),
+                                   "--no-lazy-fetch",
+                                   "-c", "safe.bareRepository=explicit",
+                                   "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                                   "-c", "commit.gpgSign=false", "-c", "log.showSignature=false",
+                                   "rev-parse", "--git-common-dir"]])
 
     def test_r11_the_binding_at_10000_runs_and_1000_names(self):
         c = self.open()

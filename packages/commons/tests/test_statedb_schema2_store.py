@@ -282,6 +282,116 @@ exit 3
 
 
 class TestR3Identity(Base):
+    def identities(self, path, expected, refusal="enclosing repository"):
+        for setting in ("default", "explicit"):
+            env = {"PATH": BASE_PATH, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1"}
+            if setting == "explicit":
+                env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.bareRepository",
+                           GIT_CONFIG_VALUE_0="explicit")
+            before = env.copy()
+            with self.subTest(path=path, setting=setting):
+                if expected is None:
+                    with self.assertRaisesRegex(state_db.RepoUnreadable, refusal):
+                        state_db.repo_identity(path, env=env)
+                else:
+                    self.assertEqual(state_db.repo_identity(path, env=env), expected)
+                self.assertEqual(env, before)
+
+    def test_r3_bare_selection_with_and_without_an_enclosing_repository(self):
+        self.git(self.home, "init", "-q")
+        plain = self.records(self.tmp / "plain")
+        self.identities(plain, state_db.Identity(str(plain), "folder"))
+        for fmt in ("sha1", "sha256"):
+            for suffix in ("", ".git"):
+                name = fmt + suffix
+                for parent in (self.tmp, self.home):
+                    bare = parent / name
+                    self.git(parent, "init", "-q", "--bare", "--object-format=" + fmt, name)
+                    want = state_db.Identity(str(bare), "git") if parent == self.tmp else None
+                    self.identities(bare, want)
+
+    def test_r3_literal_git_keeps_checkout_metadata_and_refuses_enclosed_bare(self):
+        self.git(self.home, "init", "-q")
+        folds = _folds_case(self.tmp)
+        for fmt in ("sha1", "sha256"):
+            for parent in (self.tmp, self.home):
+                for kind in ("bare", "checkout"):
+                    for label, stored in (("lower", ".git"), ("upper", ".GIT")):
+                        main = parent / (fmt + "-" + kind + "-" + label)
+                        metadata = main / stored
+                        option = "--object-format=" + fmt
+                        if kind == "bare":
+                            self.git(parent, "init", "-q", "--bare", option, str(metadata))
+                        else:
+                            self.git(parent, "init", "-q", option, str(main))
+                            if stored != ".git":
+                                (main / ".git").rename(metadata)
+                        self.assertIn(stored, os.listdir(main))
+                        literal = folds or stored == ".git"
+                        want = state_db.Identity(str(metadata), "git")
+                        if kind == "checkout" and literal:
+                            self.identities(main, want)
+                        if parent == self.home and (kind == "bare" or not literal):
+                            want = None
+                        refusal = ("enclosing repository.*bare source" if literal else
+                                   "enclosing repository.*metadata.*working checkout")
+                        for spelling in ((".git", ".GIT") if folds else (stored,)):
+                            self.identities(main / spelling, want, refusal)
+
+    def test_r3_enclosed_metadata_uses_one_read_and_keeps_path_bytes(self):
+        self.git(self.home, "init", "-q")
+        main = self.records(self.home / "nested", repo=True)
+        common = self.tmp / "line\nbreak\n"
+        common.symlink_to(main / ".git", target_is_directory=True)
+        answer = b"false\n" + os.fsencode(common) + b"\n"
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, answer)) as run:
+            self.assertEqual(state_db.repo_identity(main / ".git", timeout=2),
+                             state_db.Identity(str(main / ".git"), "git"))
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(args[0][args[0].index("-C") + 1], str(main))
+        self.assertEqual(args[0][-3:], ["rev-parse", "--is-bare-repository", "--git-common-dir"])
+        self.assertFalse(any(word.startswith("--git-dir") for word in args[0]))
+        self.assertLessEqual(kwargs["timeout"], 2)
+
+        for output, error in ((b"false\n../.git\n", state_db.RepoUnreadable),
+                              (b"unknown\n.\n", state_db.RepoUnreadable),
+                              (b"false\n\xff\n", state_db.InvalidEncoding)):
+            result = subprocess.CompletedProcess([], 0, output)
+            with mock.patch.object(subprocess, "run", return_value=result):
+                with self.assertRaises(error):
+                    state_db.repo_identity(main / ".git")
+
+    def test_r3_a_bare_source_inside_another_bare_repository(self):
+        self.git(self.tmp, "init", "-q", "--bare", "outside")
+        outside = self.tmp / "outside"
+        self.git(self.tmp, "init", "-q", "--bare", "outside/inside")
+        self.identities(outside / "inside", None)
+
+    def test_r3_clones_and_linked_worktrees_under_a_home_checkout(self):
+        self.git(self.home, "init", "-q")
+        for fmt in ("sha1", "sha256"):
+            source = self.tmp / fmt
+            self.git(self.tmp, "init", "-q", "--object-format=" + fmt, fmt)
+            self.git(source, "commit", "-q", "--allow-empty", "-m", "fixture")
+            for separate in (False, True):
+                name = fmt + ("-separate" if separate else "-ordinary")
+                main, linked = self.home / name, self.home / (name + "-linked")
+                common = self.home / (name + "-meta") if separate else main / ".git"
+                args = ["--separate-git-dir=" + str(common)] if separate else []
+                self.git(self.home, "clone", "-q", *args, str(source), str(main))
+                self.git(main, "worktree", "add", "-q", "--detach", str(linked))
+                want = state_db.Identity(str(common), "git")
+                if separate:
+                    self.identities(common, None, "enclosing repository.*metadata.*working checkout")
+                else:
+                    self.identities(common, want)
+                for top in (main, linked):
+                    (top / "sub").mkdir()
+                    self.identities(top, want)
+                    self.identities(top / "sub", want)
+
     def test_r3_one_identity_in_any_case_and_normal_form(self):
         name = unicodedata.normalize("NFC", "Caf\u00e9 Proj")
         repo = self.records(self.tmp / name, repo=True)
@@ -417,7 +527,8 @@ class TestR4Unreadable(Base):
                   "GIT_COMMON_DIR": str(other / ".git"),
                   "GIT_INDEX_FILE": str(other / ".git" / "index"),
                   "GIT_CEILING_DIRECTORIES": str(repo),
-                  "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0", "GIT_NAMESPACE": "other"}
+                  "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0", "GIT_NAMESPACE": "other",
+                  "GIT_OBJECT_DIRECTORY": str(other / "missing")}
         for var, value in values.items():
             env = dict(os.environ, **{var: value})
             kept = dict(env)
