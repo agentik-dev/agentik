@@ -99,8 +99,10 @@ class ExitAndFlagsTest(unittest.TestCase):
         self.assertEqual(rest3, ["run", "--", "--json"])
 
         # --plain + --json together raises ValueError (usage refusal exit 2)
-        with self.assertRaises(ValueError):
-            term.parse_global_flags(["--plain", "--json", "status"])
+        for parse in (lambda: term.parse_global_flags(["--plain", "--json", "status"]),
+                      lambda: term.choose_mode(plain=True, json_mode=True)):
+            with self.assertRaisesRegex(ValueError, "--json and --plain cannot be used together"):
+                parse()
         with self.assertRaises(ValueError):
             term.parse_global_flags(["--plain=true", "--json=1"])
 
