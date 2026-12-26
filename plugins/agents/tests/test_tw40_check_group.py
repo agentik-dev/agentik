@@ -222,23 +222,38 @@ class SlowForkTest(Base):
         self.job("c7")
         run_dir = self.folder("c7-01")
         group = C.group_at(run_dir) if hasattr(C, "group_at") else beside(run_dir)
-        real = C.subprocess.Popen
+        real, mark = C.subprocess.Popen, C._mark
+        ready = threading.Event()
 
         def slow(*a, **k):
-            time.sleep(2.2)
+            if k.get("cwd") == run_dir and k.get("start_new_session"):
+                time.sleep(2.2)
             return real(*a, **k)
+
+        def marked(path, data):
+            # The empty file already exists before Popen starts the check.
+            written = mark(path, data)
+            if written and path == group:
+                ready.set()
+            return written
+
         stop, out = threading.Event(), {}
-        with mock.patch.object(C.subprocess, "Popen", slow):
+        with mock.patch.object(C.subprocess, "Popen", slow), \
+                mock.patch.object(C, "_mark", marked):
             t = threading.Thread(target=lambda: out.update(rec=one(run_dir, group, stop=stop)))
             t.start()
             try:
-                t0 = time.monotonic()
-                while not os.path.lexists(group) and time.monotonic() - t0 < 10:
-                    time.sleep(0.05)
+                self.assertTrue(ready.wait(10), "check group was not recorded")
+                with open(group) as fh:
+                    record = json.load(fh)
+                self.assertGreater(record["by"] - record["at"], 2)
                 got, sent = self.left("c7", end=False)
             finally:
                 stop.set()
                 t.join(10)
+                self.assertFalse(t.is_alive())
+        self.assertEqual(out["rec"]["cut"], "stopped")
+        self.assertFalse(os.path.lexists(group))
         self.assertEqual([g["state"] for g in got], ["running"], got)
         self.assertEqual(sent, [])
 
