@@ -52,13 +52,12 @@ import time
 import urllib.parse
 from collections import namedtuple
 
+from .gitguard import GIT_LOCATION_VARS, IdentityRefused, identity_read
+
 SCHEMA_VERSION = 3
 IDENTITY_TIMEOUT = 10                   # seconds one `git rev-parse` may take
 MIGRATE_BUDGET = 30.0                   # seconds of git the move to schema 2 may spend, in all
 MIGRATE_LOCKS = 3                       # phase B's locks at most (`_migrate`)
-GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-                     "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-                     "GIT_NAMESPACE")
 RUN_NAME_KEY = "records_repo"           # a schema 1 run's name, in its `counts`
 GATE_ISSUE = "gate: unreadable result.json"
 COVERAGE_ISSUE = "gate: what the check covered is not kept"
@@ -830,8 +829,11 @@ def _second_verdict(runs, name: str, second: str, resolved: dict) -> tuple:
 
 def repo_identity(root, env=None, timeout=None) -> Identity:
     """The repository `root` belongs to (R3): kind `git`, the disk-spelled real path of
-    `git rev-parse --git-common-dir` joined to `root`, so a linked worktree gives its main
-    repository's and a bare repository its folder; kind `folder`, the root's disk-spelled real
+    `git rev-parse --git-common-dir` joined to Git's working directory (the parent for
+    a direct .git query, otherwise `root`), so a linked worktree gives its main
+    repository's and a standalone owned bare repository its folder. An enclosing repository
+    rules out a bare source. In that case separate Git metadata cannot be verified directly,
+    so supply the working checkout. Kind `folder` gives the root's disk-spelled real
     path, only where git exits 128 with `not a git repository` and no `.git` entry is at the
     root or above it. Any other outcome raises `RepoUnreadable`; a root or a path that is not
     UTF-8 or holds a NUL raises `InvalidEncoding`. git runs with the caller's environment
@@ -846,14 +848,10 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
         except UnicodeDecodeError:
             raise InvalidEncoding("the root is not UTF-8: %s" % _shown(root)) from None
     _check_text("the root", root)
-    base = dict(os.environ if env is None else env)
-    run_env = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS}
-    run_env["LC_ALL"] = "C"
     try:
-        proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", root, "rev-parse", "--git-common-dir"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=run_env, timeout=timeout)
+        proc, cwd, expected = identity_read(root, env, timeout)
+    except IdentityRefused as err:
+        raise RepoUnreadable("%s: %s" % (root, err)) from None
     except FileNotFoundError:
         raise RepoUnreadable("no git on PATH to read %s" % root) from None
     except subprocess.TimeoutExpired:
@@ -869,10 +867,18 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
         _check_text("the path git names", text)
         if not text:
             raise RepoUnreadable("git named no common directory for %s" % root)
-        ident = _disk_path(os.path.join(root, text))
+        ident = _disk_path(os.path.join(cwd, text))
         _check_text("the repository's path", ident)
+        if expected is not None:
+            # Parent discovery must not silently substitute an ancestor's repository.
+            try:
+                matches = os.path.samestat(expected, os.stat(ident))
+            except OSError:
+                matches = False
+            if not matches:
+                raise RepoUnreadable("git could not confirm the requested metadata at %s" % root)
         return Identity(ident, "git")
-    if proc.returncode == 128 and b"not a git repository" in proc.stderr \
+    if expected is None and proc.returncode == 128 and b"not a git repository" in proc.stderr \
             and not _dot_git_above(root):
         ident = _disk_path(root)
         _check_text("the root's path", ident)

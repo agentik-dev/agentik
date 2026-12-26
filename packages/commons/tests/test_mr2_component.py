@@ -230,7 +230,7 @@ class DoorProbeOnComponents(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("door_probe_cases", ROOT / "tests" / "test_door_probe.py")
         dp = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(dp)
-        old = (ROOT / "bin" / "agentik").read_text().replace("VERSION=0.5.0", "VERSION=0.1.0")
+        old = (ROOT / "bin" / "agentik").read_text().replace("VERSION=0.6.0", "VERSION=0.1.0")
         repo = Repo(self, "")
         repo.write("components.tsv", "# name\tprefix\tsource\ncommons\tpackages/commons\tagentik-commons\n"
                    "careful\tplugins/careful\tagentik-careful\nblind\tplugins/blind\tagentik-blind\n")

@@ -50,13 +50,16 @@ class FrontDoorTest(unittest.TestCase):
         fake(self.a, "agentik-two-part", code=0)
         self.assertEqual(run("two-part", path=self.path())[:2], (0, "0\n"))
 
-    def test_not_installed_exits_three_with_one_line(self):
-        # packet ak2 R2: no agentik-<word> and no agentik-suite on PATH
-        # packet sc13-door R4: two lines, the second the clone and its setup
-        line = ("agentik: nosuch is not installed, and neither is the agentik suite\n"
-                "next: git clone https://github.com/agentik-dev/agentik && agentik/plugins/harness/setup\n")
+    def test_not_installed_exits_three_with_setup_command(self):
+        # packet ak2 R2: no agentik-<name> and no agentik-suite on PATH
+        # CLI Style Guide refusal card with copy-safe 4-space indented fix command
+        card = ("x agentik     nosuch is not installed\n"
+                "  detail      agentik suite is not installed\n"
+                "  changed     nothing ran\n"
+                "  fix\n"
+                "    git clone https://github.com/agentik-dev/agentik && agentik/plugins/harness/setup\n")
         for args in (("nosuch",), ("help", "nosuch"), ("nosuch", "--x", "y")):
-            self.assertEqual(run(*args), (3, "", line), args)
+            self.assertEqual(run(*args), (3, "", card), args)
         # a file that is not executable is not a tool
         fake(self.a, "agentik-y", mode=0o644)
         self.assertEqual(run("y", path=self.path())[0], 3)
@@ -77,14 +80,14 @@ class FrontDoorTest(unittest.TestCase):
         fake(self.b, "agentik-Bad")
         for args in ((), ("help",), ("--help",), ("-h",)):
             code, out, err = run(*args, path=self.path())
-            self.assertEqual((code, err[:16]), (0, "next: git clone "), args)  # packet sc13-door R4
+            self.assertEqual((code, err[:21]), (0, "  next\n    git clone "), args)
             rows = [line.split() for line in out.splitlines() if line.startswith("  ")]
             self.assertEqual(rows, [["x", os.path.join(self.a, "agentik-x")],
                                     ["yy", os.path.join(self.b, "agentik-yy")]], args)
 
     def test_list_with_nothing_found_exits_zero(self):
         code, out, err = run()
-        self.assertEqual((code, err[:16]), (0, "next: git clone "))
+        self.assertEqual((code, err[:21]), (0, "  next\n    git clone "))
         self.assertIn("no agentik-* tool on PATH", out)
         self.assertEqual(run(path="")[0], 0)
 

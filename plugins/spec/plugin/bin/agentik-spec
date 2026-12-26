@@ -8,29 +8,48 @@
 # every tool call.
 root=${0%/*}/..
 who=${0##*/}
-refuse() {   # the reason, then this launcher's own arguments
-    why=$1
-    if [ "$2" != hook ]; then echo "$who: $why" >&2; exit 3; fi
+refuse() {   # the failure, then this launcher's own arguments
+    # Keep hook messages stable. Only a terminal invocation gets a recovery step.
+    next="reinstall the plugin"
+    case $1 in
+        config) why="no names in this plugin, at lib/agentik-tool.conf"
+                detail="cannot read lib/agentik-tool.conf" ;;
+        whitespace) why="whitespace or a CR around a line of lib/agentik-tool.conf"
+                    detail="leading or trailing whitespace or CR in lib/agentik-tool.conf" ;;
+        runner) why="no runner in this plugin, at lib/$runner"
+                detail="cannot read runner lib/$runner"
+                [ -n "$runner" ] || detail="missing runner in lib/agentik-tool.conf" ;;
+        python) why="no python3, at /usr/bin/python3 or on PATH"
+                detail="cannot find Python 3"
+                next="set AGENTIK_PYTHON to a working Python 3 interpreter" ;;
+        start) why="no python3 that starts: AGENTIK_PYTHON or PATH's is none"
+               detail="Python 3 from AGENTIK_PYTHON or PATH failed to start"
+               next="set AGENTIK_PYTHON to a working Python 3 interpreter" ;;
+    esac
+    if [ "$2" != hook ]; then
+        printf '%s\n' "x $who     $detail" "  changed     nothing ran" "  next        $next" >&2
+        exit 3
+    fi
     msg="$who: $why; its hooks do nothing"   # a JSON string, with no fork: a hook may have no PATH
     case $msg in *[\\\"[:cntrl:]]*) msg="a plugin launcher: its lib/agentik-tool.conf names what a JSON string cannot hold; its hooks do nothing" ;; esac
     [ "$3" != SessionStart ] || printf '{"systemMessage": "%s"}\n' "$msg"
     exit 0
 }
 conf=$root/lib/agentik-tool.conf
-[ -f "$conf" ] && [ -r "$conf" ] || refuse "no names in this plugin, at lib/agentik-tool.conf" "$@"
+[ -f "$conf" ] && [ -r "$conf" ] || refuse config "$@"
 tool= runner=
 # Whole lines, the last one read with no final newline too; whitespace or a CR at either end
 # refuses, as names() in agentik_install.py does.
 while IFS= read -r line || [ -n "$line" ]; do
     case $line in
-        [[:space:]]* | *[[:space:]]) refuse "whitespace or a CR around a line of lib/agentik-tool.conf" "$@" ;;
+        [[:space:]]* | *[[:space:]]) refuse whitespace "$@" ;;
         tool_name=*) tool=${line#*=} ;;
         runner=*) runner=${line#*=} ;;
     esac
 done < "$conf"
 who=${tool:-$who}
-[ -n "$runner" ] && [ -f "$root/lib/$runner" ] && [ -r "$root/lib/$runner" ] || refuse "no runner in this plugin, at lib/$runner" "$@"
-py=${AGENTIK_PYTHON:-/usr/bin/python3}; [ -f "$py" ] && [ -x "$py" ] || py=$(command -v python3) || refuse "no python3, at /usr/bin/python3 or on PATH" "$@"
+[ -n "$runner" ] && [ -f "$root/lib/$runner" ] && [ -r "$root/lib/$runner" ] || refuse runner "$@"
+py=${AGENTIK_PYTHON:-/usr/bin/python3}; [ -f "$py" ] && [ -x "$py" ] || py=$(command -v python3) || refuse python "$@"
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache
 # /usr/bin/python3 adds SDKROOT and LC_CTYPE where unset, and adds to CPATH, LIBRARY_PATH and
 # MANPATH even where set. Record what this shell saw, as the launcher install-cli writes does:
@@ -52,7 +71,7 @@ export AGENTIK_ARGV0
 if [ "$py" != /usr/bin/python3 ]; then
     "$py" -I -X pycache_prefix="$cache" "$root/lib/$runner" "$@"; rc=$?
     if [ "$rc" != 0 ] && { [ "$1" != hook ] || [ "$rc" = 2 ] || [ "$rc" = 126 ] || [ "$rc" = 127 ]; }; then
-        [ "$("$py" -I -c 'print("python")' 2>/dev/null </dev/null)" = python ] || refuse "no python3 that starts: AGENTIK_PYTHON or PATH's is none" "$@"
+        [ "$("$py" -I -c 'print("python")' 2>/dev/null </dev/null)" = python ] || refuse start "$@"
     fi
     exit "$rc"
 fi

@@ -101,6 +101,11 @@ and is named and not run otherwise (R10). An install recipe that `UNSOUND` match
 unattended: one that runs `uv tool install` (the observer's: its launcher is placed outside a
 gate job's tree) or a `claude plugin` install or update of its own; nor is a component with no
 version or no launcher to compare; each says `make install not run here`, its reason in a note.
+The agentik marketplace's suite commands on PATH must independently describe the correct tool
+at S's version or newer, even when the plugin is current or the recipe is skipped. The shared
+agentik command has its own VERSION line. A failed verification stops at that component after
+publication. Dry runs do not verify commands.
+
 Lines:
 
   install <repo>/<c>: ok <N>@<M> <old> to <new>[, make install]
@@ -134,6 +139,7 @@ import os
 import posixpath
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -672,19 +678,129 @@ def prefix(env):
     return env.get("PREFIX") or os.path.join(env.get("HOME") or "/", ".local")
 
 
-def launcher_holds(path, version, env):
-    """True where the launcher at `path` answers `--version` with a line holding `version` as
-    a word; absent, failing, slow or another version: False (R3)."""
-    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
-        return False
+def _external(repo, path):
+    """No relative lookup from the caller's cwd and no executable from the source checkout."""
+    top = os.path.realpath(repo)
+    return os.path.isabs(path) and os.path.commonpath((os.path.realpath(path), top)) != top
+
+
+def _answer(repo, path, args, env, wall):
+    """One uncached command read. Use the doctor's bounded pipe and reap the process group."""
+    from . import doctor
+    child = _clean(env)
+    child["PWD"] = "/"
+    child.pop("PYTHONPATH", None)
+    child["PATH"] = os.pathsep.join(d for d in child.get("PATH", "").split(os.pathsep)
+                                    if _external(repo, d))
     try:
-        p = subprocess.run([path, "--version"], env=_clean(env), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=VERSION_WALL)
-    except (OSError, subprocess.SubprocessError):
+        p = subprocess.Popen([path, *args], cwd="/", env=child, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    except (OSError, ValueError):
+        return None
+    out = doctor._drain(p, wall, 1 << 20)
+    if out is not None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return out if p.returncode == 0 else None
+
+
+def launcher_holds(path, version, env, repo):
+    """The prefix check selects the install steps. It never proves which command runs on PATH."""
+    if not (_external(repo, path) and os.path.isfile(path) and os.access(path, os.X_OK)):
         return False
-    lines = p.stdout.decode("utf-8", "replace").splitlines()
-    return p.returncode == 0 and bool(lines) and version in lines[0].split()
+    out = _answer(repo, path, ["--version"], env, VERSION_WALL)
+    lines = (out or b"").decode("utf-8", "replace").splitlines()
+    return bool(lines) and version in lines[0].split()
+
+
+def _suite_tool(comp, doc):
+    """Only known suite identities. The marketplace and manifest must agree with the table.
+    The relay's public binary is agentik-relay, not the Python serve helper found in plugin/bin.
+    Observer's console script is placed by uv and is absent from plugin/bin altogether."""
+    _, folder, _, entry, market, role = comp
+    if market == "agentik":
+        if role == LAST and entry is None and folder == "packages/commons":
+            return LAST
+        from . import doctor
+        sibling = any(d["name"] == role and d["marketplace"] == market for d in doctor.SIBLINGS)
+        if (entry == role == doc.get("name") and
+                (sibling or role in ("session", "spec", "agents", "consult", "observer", "harness"))):
+            return role
+    return None
+
+
+def _current(actual, wanted):
+    from . import install
+    have, need = install.order(shown(actual)), install.order(shown(wanted))
+    return have is not None and need is not None and have >= need
+
+
+def _described(out, tool):
+    """Return the version only for a description the suite counts (GUIDE §11.2 and §11.3)."""
+    try:
+        doc = _doc(out.decode("utf-8")) if out else {}
+    except (UnicodeError, RecursionError):
+        return None
+    if (doc.get("schema") != "agentik.describe/1" or doc.get("ok") is not True
+            or doc.get("tool") != tool or not all(k in doc for k in ("summary", "repo", "plugin"))
+            or not all(isinstance(doc.get(k), list) for k in ("needs", "verbs", "reads"))):
+        return None
+    seen = set()
+    for read in doc["reads"]:
+        if (not isinstance(read, dict) or read.get("kind") not in ("config", "doctor", "status")
+                or not isinstance(read.get("argv"), list)
+                or not all(isinstance(word, str) for word in read["argv"])):
+            return None
+        if read["kind"] in seen and read["kind"] != "status":
+            return None
+        seen.add(read["kind"])
+    return doc.get("version")
+
+
+def _verify_command(repo, s, tool, wanted, env, required):
+    """Check PATH after installation, even for a skipped recipe. A command not selected for
+    installation may be absent. An install that ran must also have left its launcher in place."""
+    from . import install
+    name = "agentik" if tool == LAST else "agentik-" + tool
+    if tool == "relay":
+        # Relay installs its Python helper under PREFIX but the public binary in BINDIR.
+        bindir = env.get("BINDIR") or os.path.join(env.get("HOME") or "/", ".local", "bin")
+    else:
+        bindir = os.path.join(prefix(env), "bin")
+    placed = os.path.join(bindir, name)
+    selected = shutil.which(name, path=env.get("PATH", ""))
+    if tool == LAST:
+        # The dispatcher forwards describe and even --version to harness. Its installer
+        # compares the VERSION line of the file itself.
+        source = blob(repo, s, "packages/commons/bin/agentik") or ""
+        match = re.search(r"^VERSION=(\S+)$", source, re.M)
+        wanted = match.group(1) if match else None
+    paths = [placed] if required else []
+    if selected and selected not in paths:
+        paths.append(selected)
+    for path in paths:
+        why = None
+        if not _external(repo, path):
+            why = "is relative or in the source checkout"
+        elif not os.path.isfile(path) or not os.access(path, os.X_OK):
+            why = "is missing or not executable"
+        elif tool == LAST:
+            found = install.read_launcher(path)
+            if not _current(found and found["version"], wanted):
+                why = "has an old or unreadable VERSION"
+        else:
+            out = _answer(repo, path, ["describe", "--json"], env, 2)
+            if not _current(_described(out, tool), wanted):
+                why = "failed describe --json or reported an old or invalid version"
+        if why:
+            where = "on PATH" if path == selected else "under the install prefix"
+            if tool == "relay" and required and path == placed:
+                where = "in BINDIR" if env.get("BINDIR") else "in $HOME/.local/bin (default BINDIR)"
+            raise Red(1, "%s %s %s. Update %s to %s or newer, check PATH order and repeat "
+                         "--install" % (name, where, why, name, shown(wanted)))
 
 
 def _logged(root, gid):
@@ -817,6 +933,7 @@ def one(repo, s, comp, root, env, dry, run):
     label, folder, where, entry, market, role = comp
     top = os.path.join(repo, *folder.split("/"))
     doc = _doc(blob(repo, s, where + "/.claude-plugin/plugin.json"))
+    tool = _suite_tool(comp, doc)
     plug = plugin(doc, env, entry, market)
     agreed = bool(plug) and plug[3] is not None and plug[2] == plug[3]
     run["held"] = run["held"] or agreed
@@ -829,12 +946,13 @@ def one(repo, s, comp, root, env, dry, run):
         parts = ["ok %s@%s %s, already installed" % (plug[0], plug[1], shown(plug[2]))]
     text = makefile(repo, s, folder)
     make, skip = text is not None and install_rule(text), None
+    in_place = False
     if make and unsound(text):
         make, skip = False, unsound(text)
         wanted, exe = doc.get("version"), launcher_name(repo, s, folder, where)
         if (not run["held"] and isinstance(wanted, str) and exe is not None
                 and last_red(run["scan"], top) is None
-                and launcher_holds(os.path.join(prefix(env), "bin", exe), wanted, env)):
+                and launcher_holds(os.path.join(prefix(env), "bin", exe), wanted, env, repo)):
             run["held"] = True      # in place, whoever placed it (R43)
     elif make and role == LAST:     # forward-only, no version of its own to compare (R10)
         late = None if run["made"] else newer_green(run["scan"], top, run["others"])
@@ -857,8 +975,8 @@ def one(repo, s, comp, root, env, dry, run):
         elif not isinstance(wanted, str) or exe is None:
             make, skip = False, ("no plugin.json version or no launcher in its plugin "
                                  "folder's bin at S, so nothing says whether it is behind")
-        elif launcher_holds(os.path.join(prefix(env), "bin", exe), wanted, env):
-            make, run["held"] = False, True
+        elif launcher_holds(os.path.join(prefix(env), "bin", exe), wanted, env, repo):
+            make, run["held"], in_place = False, True, True
             if not plug:
                 parts = ["ok %s %s, already installed" % (exe, shown(wanted))]
     if make and folder in run["folders"]:     # two plugins of one folder (R25): once a call
@@ -885,6 +1003,9 @@ def one(repo, s, comp, root, env, dry, run):
                 updated.add(m)
         new = dict(ids(env, n)).get("%s@%s" % (n, m))
         if wanted is not None and new != wanted:
+            if tool and not _current(new, wanted):
+                raise Red(1, "%s@%s did not reach %s. Check the plugin update and repeat "
+                             "--install" % (n, m, shown(wanted)))
             note("the installed version is %s, not plugin.json's %s" % (shown(new), shown(wanted)))
         note("sessions started before this keep %s@%s %s" % (n, m, shown(old)))
         parts = ["ok %s@%s %s to %s" % (n, m, shown(old), shown(new))]
@@ -893,6 +1014,8 @@ def one(repo, s, comp, root, env, dry, run):
         _make_install(top, root, env, label)
         run["made"] = run["held"] = True
         run["folders"].add(folder)
+    if tool and not dry:
+        _verify_command(repo, s, tool, doc.get("version"), env, make or in_place)
     return "".join(parts) + tail
 
 
