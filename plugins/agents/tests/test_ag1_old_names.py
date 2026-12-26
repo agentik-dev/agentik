@@ -18,6 +18,7 @@ tool a case starts runs a stand-in `bash`, which records its arguments and exits
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -334,7 +335,7 @@ class OldNames(unittest.TestCase):
         run = self.install(1)
         self.assertEqual(os.readlink(os.path.join(self.bin, "localrig")),
                          os.path.join(self.tree(run), "agentik-agents"))
-        self.assertIn("keeping every tree", run.stdout)
+        self.assertIn("ps exited 1, all trees kept", run.stdout)
 
     # ---- R1: a tool started by an old name names its tree ---------------------------------
 
@@ -447,7 +448,7 @@ class OldNames(unittest.TestCase):
             newer = handle.read()
         self.ps()
         run = self.install(0)
-        # the one line commons' install_cli prints for that case, run on the same state
+        # Agents has its own wording. Check both tools against the same installed versions.
         lib = os.path.join(self.plugins[0], "lib")
         canon = subprocess.run(["/usr/bin/python3", "-I", "-c",
                                 "import sys; sys.path.insert(0, sys.argv[1]); import agentik_install; "
@@ -455,9 +456,16 @@ class OldNames(unittest.TestCase):
                                 lib, self.prefix],
                                env=self.env(self.plugins[0]), capture_output=True, text=True, timeout=120)
         self.assertEqual((canon.returncode, canon.stderr), (0, ""))
-        self.assertEqual(canon.stdout, "Left ~/P/bin/agentik-agents at %s, newer than this plugin's %s; "
-                         "--force places it.\n" % (VERSIONS[4], VERSIONS[0]))
-        self.assertEqual((run.stdout, run.stderr), (canon.stdout, ""))
+        source = os.path.join(self.plugins[0], "bin", "agentik-agents")
+        self.assertEqual(canon.stdout.splitlines(), [
+            "Kept ~/P/bin/agentik-agents at %s, newer than bundled %s, nothing changed"
+            % (VERSIONS[4], VERSIONS[0]),
+            "  next",
+            "    " + shlex.join([source, "install-cli", "--force", "--prefix", self.prefix]),
+        ])
+        self.assertEqual((run.stdout, run.stderr), (
+            "Left ~/P/bin/agentik-agents at %s, newer than this plugin's %s; --force places it.\n"
+            % (VERSIONS[4], VERSIONS[0]), ""))
         with open(launcher, "rb") as handle:
             self.assertEqual(handle.read(), newer)
         self.assertEqual(os.readlink(link), os.path.join(t4, "agentik-agents"))
