@@ -1000,3 +1000,265 @@ def test_in1_41_commons_stays_last_whatever_pins_it(b, back):
                                       "install crate: ok, 3 components"]), err
     assert made(b) == ["relay", "alpha", "commons"]
     assert "install-step: relay pins commons, whose make install runs last" in err, err
+
+# The published suite. No other bin directories can supply a suite command.
+
+def published(b, names=("observer",), market="agentik", version="0.11.2", commons=False):
+    parts = [(n, version, False, n not in ("observer", "relay")) for n in names]
+    folders = [(n, "plugins/" + n) for n in names]
+    extra = {"plugins/observer/Makefile": UNSOUND["uv"].format(name="observer"),
+             "plugins/observer/pyproject.toml": '[project]\nname = "agentik-observer"\n'
+             'version = "%s"\n[project.scripts]\nagentik-observer = "observer.cli:main"\n' % version}
+    if commons:
+        folders.append(("commons", "packages/commons"))
+        extra.update({"packages/commons/Makefile": RULE.format(name="commons"),
+                      "packages/commons/bin/agentik": "#!/bin/sh\nVERSION=0.8.0\n"})
+    if "relay" in names:
+        extra["plugins/relay/plugin/bin/agentik-relay-serve"] = "#!/bin/sh\n"
+    suite(b, parts, extra=extra, market={"name": market, "plugins": [
+        {"name": n, "source": "./plugins/%s/plugin" % n} for n in names]})
+    b.c.commit("published command sources", {"components.tsv": "".join(
+        "%s\t%s\tagentik-%s\n" % (n, folder, n) for n, folder in folders)})
+    b.c.git(b.c.repo, "push", "-q", "origin", "main")
+    b.env.update(PATH=":".join([str(b.c.tmp / n) for n in ("stubs", "rec", ".local/bin")]
+                               + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
+                 STUB_NEW=version, PREFIX=str(b.c.tmp / ".local"))
+    b.installed({})
+
+
+def command(b, name="observer", version="0.11.2", folder="stubs", body=None, code=0, **fields):
+    exe = b.c.tmp / folder / ("agentik-" + name)
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"schema": "agentik.describe/1", "ok": True, "tool": name, "version": version,
+           "plugin": name + "@agentik", "summary": "Test", "repo": "example/demo",
+           "needs": [], "verbs": [], "reads": []}
+    doc.update(fields)
+    if body is None:
+        body = "echo '%s'\nexit %s\n" % (json.dumps(doc), code)
+    exe.write_text('#!/bin/sh\n[ "$1" = --version ] && { echo "tool %s"; exit 0; }\n'
+                   'echo "$PWD $*" >> "$STUB_TMP/asked"\n[ "$*" = "describe --json" ] || exit 2\n'
+                   'echo private-output >&2\n%s' % (version, body))
+    exe.chmod(0o755)
+    return exe
+
+
+@pytest.mark.parametrize("plugin", [None, "0.11.2", "0.11.1"])
+def test_published_observer_command_independent_of_id_and_previous_success(b, plugin):
+    names = ("consult", "observer", "spec") if plugin == "0.11.1" else ("observer",)
+    published(b, names)
+    if plugin is None:
+        b.c.git(b.c.repo, "tag", "observer-final")
+        b.c.commit("import", {"import.lock": "observer\tplugins/observer\t%s\n" % b.c.sha("main"),
+                              "DECISIONS.md": "---\nformat: 2\n---\n", "decisions/log.jsonl": "{}\n"})
+        b.c.git(b.c.repo, "push", "-q", "origin", "main")
+    if plugin:
+        b.installed({n + "@agentik": [{"scope": "user", "version": plugin if n == "observer"
+                                       else "0.11.2"}] for n in names})
+    command(b, version="0.11.1")
+    command(b, folder=".local/bin")
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert rc == 1 and "install crate/observer: red install exit 1" in out, (out, err)
+    assert "agentik-observer" in err and "PATH" in err and "0.11.2" in err
+    assert "private-output" not in err and "uv tool install" in err
+    assert jobs(b) == made(b) == []
+    if plugin is None:
+        assert "no-plugin-entry: observer@agentik" in err
+    if len(names) > 1:
+        assert "install crate/consult: ok" in out and "install crate/spec: not run" in out
+        assert b.ran() == ["claude plugin marketplace update agentik",
+                           "claude plugin update observer@agentik"]
+    else:
+        assert b.ran() == []
+
+
+def test_published_push_stands_and_retry_verifies_command(b):
+    from test_land5b_install import proven
+    published(b)
+    b.installed({"observer@agentik": [{"scope": "user", "version": "0.11.2"}]})
+    command(b, version="0.11.1")
+    _, head = proven(b)
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert b.c.bare_main() == head and "pushed to origin" in out
+    assert rc == 1 and "red install exit 1" in out, err
+    command(b, version="0.12.0")
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert rc == 0 and "already pushed" in out and "make install not run here" in out, err
+    assert (b.c.tmp / "asked").read_text().splitlines() == ["/ describe --json"] * 2
+    assert not jobs(b) and not b.ran()
+
+
+def test_published_dry_plain_and_post_land(b, capfd, monkeypatch):
+    from claude_session import publish
+    published(b)
+    b.installed({"observer@agentik": [{"version": "0.11.2"}]})
+    command(b, version="0.11.1")
+    repo = str(b.c.repo)
+    assert b.publish(repo, "--install", "--dry-run")[0] == b.publish(repo)[0] == 0
+    assert not (b.c.tmp / "asked").exists()
+    env = {**b.c.env, **b.env}
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert publish.after_land(repo, b.c.root, install=True, env=env) == 1
+    assert "install crate/observer: red install exit 1" in capfd.readouterr().out
+    assert not jobs(b) and not b.ran()
+
+
+@pytest.mark.parametrize("fields", [
+    {"schema": "agentik.describe/2"}, {"tool": "other"}, {"ok": 1}, {"ok": False},
+    {"version": "private-output"}, {"version": 123}, {"version": "2.0.0-alpha.9"},
+    {"body": "echo private-output"}, {"code": 3}, {"reads": [{}]}, {"needs": False},
+    {"body": "sleep 5"}, {"body": "printf '%1048577s' x"}])
+def test_published_bad_description(b, fields):
+    published(b, ("session",), version="2.0.0-alpha.10")
+    b.installed({"session@agentik": [{"version": "2.0.0-alpha.10"}]})
+    command(b, "session", **{"version": "2.0.0-alpha.10", **fields})
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert rc == 1 and "install crate/session: red install exit 1" in out, (out, err)
+    assert "agentik-session" in err and "private-output" not in err + out
+
+
+@pytest.mark.parametrize("market", ["agentik", "other"])
+def test_published_absent_optional_and_foreign_commands(b, market):
+    published(b, market=market)
+    b.installed({"observer@" + market: [{"version": "0.11.2"}]})
+    if market == "other":
+        command(b, version="0.11.1")
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert rc == 0 and "already installed" in out, err
+    assert not (b.c.tmp / "asked").exists()
+
+
+def test_published_current_command_cannot_mask_failed_plugin_update(b):
+    published(b)
+    b.installed({"observer@agentik": [{"version": "0.11.0"}]})
+    command(b)
+    rc, out, err = b.publish(str(b.c.repo), "--install", env={"STUB_NEW": "0.11.1"})
+    assert rc == 1 and "install crate/observer: red install exit 1" in out, err
+    assert "observer@agentik" in err and "0.11.2" in err
+
+
+def test_published_relay_uses_public_binary_and_commons_uses_own_version(b):
+    published(b, ("relay", "harness"), commons=True)
+    b.installed({"relay@agentik": [{"version": "0.11.2"}]})
+    command(b, "relay")
+    command(b, "harness")
+    door = b.c.tmp / "stubs" / "agentik"
+    door.write_text("#!/bin/sh\nVERSION=0.7.9\n")
+    door.chmod(0o755)
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert rc == 1 and "install crate/commons: red install exit 1" in out, err
+    assert "0.8.0" in err and len((b.c.tmp / "asked").read_text().splitlines()) == 2
+    door.write_text("#!/bin/sh\nVERSION=0.8.0\n")
+    assert b.publish(str(b.c.repo), "--install")[0] == 0
+    command(b, "relay", version="0.11.1")
+    assert "install crate/relay: red install exit 1" in b.publish(str(b.c.repo), "--install")[1]
+
+
+@pytest.mark.parametrize("state", ["missing", "inert", "checkout", "current", "release"])
+def test_published_verify_after_make_and_avoid_checkout(b, monkeypatch, state):
+    from claude_session import deliver
+    published(b, ("session",), version="2.0.0-alpha.10")
+    env = {**b.c.env, **b.env}
+    repo = str(b.c.repo)
+    s = b.c.commit("installer", {"plugins/session/Makefile": RULE.format(name="session")})
+    comp = deliver.components(repo, s)[0]
+    invoked = []
+
+    def make(*args):
+        invoked.append(args)
+        if state != "missing":
+            path = command(b, "session", "2.0.0" if state == "release" else "2.0.0-alpha.10",
+                           folder="crate" if state == "checkout" else ".local/bin")
+            if state == "inert":
+                path.chmod(0o644)
+            if state == "checkout":
+                link = b.c.tmp / ".local" / "bin" / path.name
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(path)
+                env["PATH"] = repo + ":" + env["PATH"]
+
+    monkeypatch.setattr(deliver, "_make_install", make)
+    _, rc = deliver.each(repo, "crate", s, [comp], b.c.root, env, False)
+    assert len(invoked) == 1
+    assert rc == (0 if state in ("current", "release") else 1)
+    assert (b.c.tmp / "asked").exists() == (rc == 0)
+
+
+@pytest.mark.parametrize("current_helper", [False, True])
+@pytest.mark.parametrize("layout", [
+    "defaults", "prefix", "split", "default_missing", "missing", "stale", "shadow"])
+def test_relay_install_destinations(b, monkeypatch, capsys, current_helper, layout):
+    """The Python helper selects the recipe. The public binary has a separate destination."""
+    from claude_session import deliver
+    repo, home = str(b.c.repo), b.c.tmp
+    s = b.c.commit("two destinations", {
+        "plugins/relay/Makefile": RULE.format(name="relay"),
+        "plugins/relay/plugin/bin/agentik-relay-serve": "",
+        "plugins/relay/plugin/.claude-plugin/plugin.json": '{"name":"relay","version":"1.2.3"}',
+        "components.tsv": "relay\tplugins/relay\tagentik-relay\n",
+        deliver.MARKET: json.dumps({"name": "agentik", "plugins": [
+            {"name": "relay", "source": "./plugins/relay/plugin"}]})})
+    found = deliver.components(repo, s)
+    env = {"HOME": str(home)}
+    prefix, bindir = home / ".local", home / ".local" / "bin"
+    if layout != "defaults":
+        prefix = home / "python"
+        env["PREFIX"] = str(prefix)
+    if layout not in ("defaults", "prefix", "default_missing"):
+        bindir = home / "public"
+        env["BINDIR"] = str(bindir)
+    helper = prefix / "bin" / "agentik-relay-serve"
+    binary = bindir / "agentik-relay"
+    missing = layout in ("missing", "default_missing")
+    winner = prefix / "bin" / binary.name if missing or layout in ("stale", "shadow") else binary
+    env["PATH"] = os.pathsep.join([str(winner.parent), str(bindir)])
+
+    def marker(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o755)
+
+    def placed():
+        marker(helper)
+        if not missing:
+            marker(binary)
+
+    if current_helper:
+        placed()
+    if winner != binary:
+        marker(winner)
+    made, reads = [], []
+
+    def make(*args):
+        made.append(args[0])
+        placed()
+
+    def answer(repo, path, args, env, wall):
+        reads.append((path, args))
+        if path == str(helper):
+            return b"agentik-relay-serve 1.2.3\n"
+        stale = ((layout == "stale" and path == str(binary))
+                 or (layout == "shadow" and path == str(winner)))
+        return json.dumps({"schema": "agentik.describe/1", "ok": True, "tool": "relay",
+                           "version": "1.2.2" if stale else "1.2.3", "plugin": "relay@agentik",
+                           "summary": "Test", "repo": "example/demo",
+                           "needs": [], "verbs": [], "reads": []}).encode()
+
+    monkeypatch.setattr(deliver, "_make_install", make)
+    monkeypatch.setattr(deliver, "_answer", answer)
+    selection = [(str(helper), ["--version"])] if current_helper else []
+    assert deliver.each(repo, "crate", s, found, b.c.root, env, True)[1] == 0
+    assert not made and reads == selection
+    reads.clear()
+    capsys.readouterr()
+    code = deliver.each(repo, "crate", s, found, b.c.root, env, False)[1]
+    err = capsys.readouterr().err
+    assert made == ([] if current_helper else [str(b.c.repo / "plugins" / "relay")])
+    assert code == int(missing or layout in ("stale", "shadow")), err
+    expected = [] if missing else [binary]
+    if layout == "shadow":
+        expected.append(winner)
+    assert reads == selection + [(str(p), ["describe", "--json"]) for p in expected]
+    if code:
+        assert "agentik-relay" in err and ("on PATH" if layout == "shadow" else "BINDIR") in err
+    if layout == "default_missing":
+        assert "$HOME/.local/bin" in err
