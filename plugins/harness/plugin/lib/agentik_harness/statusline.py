@@ -2,7 +2,7 @@
 
 Reads host status/hook JSON from `stdin` in <5 ms (zero subprocess calls), updates
 live telemetry where applicable, and renders one compact ANSI line across all hosts:
-`Agentik · <repo> · <STATE> · <Model> · ctx ██░░░░░░ <tok>k/<ceil>k (<pct>% <MARK>) · band <band> (<quota>)`
+`<host prefix> · <repo> · <STATE> · <Model> · ctx ██░░░░░░ <tok>k/<ceil>k (<pct>% <MARK>) · band <band> (<quota>)`
 """
 
 import json
@@ -53,6 +53,7 @@ from .yaml_lite import (
 
 __all__ = ["cmd_statusline", "detect_statusline_host", "render_statusline"]
 
+_HOST_PREFIX = {"claude": "ak-cc", "agy": "ak-agy", "auggie": "ak-aug"}
 _DATE_SUFFIX_RE = re.compile(r"-20\d{6}\Z")
 _OBS_SESSIONS_RE = re.compile(r"(\d+)\s+sessions?\b")
 _OBS_STUCK_RE = re.compile(r"(\d+)\s+stuck\b")
@@ -1285,7 +1286,7 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
     obs_alert = _observer_alert(env=env, now=now)
 
     parts = [
-        term.paint_token("Agentik", term.TokenTitle, mode),
+        term.paint_token(_HOST_PREFIX[resolved_host], term.TokenTitle, mode),
         term.paint_token(repo_label, term.TokenAccent, mode),
         term.paint_token(state_lbl, state_tok, mode),
         model_label,
@@ -1302,7 +1303,6 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
             term.TokenAccent if tone == "handed"
             else (term.TokenBroken if tone == "unspawned" else term.TokenWarn)
         )
-        # Right after ctx so narrow terminals keep it when the model name drops.
         bold_prefix = term.BOLD if mode.color else ""
         parts.insert(5, bold_prefix + term.paint_token(handover_txt, htok, mode))
     if tokens is not None and ceiling > 0:
@@ -1327,10 +1327,6 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
     next_move_txt = st.get("next_move_txt")
     if next_move_txt:
         parts.append(term.paint_token(next_move_txt, term.TokenWarn, mode))
-
-    if 0 < width < 110 and len(parts) > 5:
-        # Drop model name first on narrow terminals so ctx + quota always fit on one line.
-        parts.pop(3)
 
     sep = " %s " % term.paint_token("\u00b7", term.TokenMuted, mode)
     return sep.join(parts), st

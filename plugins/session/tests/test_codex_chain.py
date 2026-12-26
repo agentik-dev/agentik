@@ -607,12 +607,12 @@ def test_k7c_the_provider_answers_codex_with_the_band(box):
         {"type": "statusline", "resourceUri": "ui://agentik-session/band"}]
     tree = json.loads(out[2]["result"]["contents"][0]["text"])
     assert [item["children"][0] for item in tree["children"]] == [
-        "ctx 42%", "5h 20% used", "7d 61% used", "crate", MODEL]
+        "ak-cod", "ctx 42%", "5h 20% used", "7d 61% used", "crate", MODEL]
     bare = json.loads(out[3]["result"]["contents"][0]["text"])
     assert [item["children"][0] for item in bare["children"]] == [
-        "ctx unknown", "7d unknown", "project unknown", "model unknown"]
+        "ak-cod", "ctx unknown", "7d unknown", "project unknown", "model unknown"]
     assert [item["props"]["color"] for item in tree["children"]] == [
-        "primary", "primary", "green", "primary", "primary"]
+        "primary", "primary", "primary", "green", "primary", "primary"]
     assert all(item["props"]["color"] == "primary" for item in bare["children"])
     assert out[4]["error"]["code"] == -32601
 
@@ -1818,11 +1818,24 @@ def test_codex_suspend_does_not_expire_record_watchdog(box, monkeypatch):
     fx.send.assert_not_called()
 
 
+def test_footer_text_preserves_full_model_display_name_or_id():
+    from claude_session import codex_statusline
+    model = {"id": "sample-model-2026-12", "display_name": "Sample Model (High)"}
+    snapshot = {"thread": {"model": model}}
+    prefix = "ak-cod · ctx unknown · 7d unknown · project unknown · "
+    assert codex_statusline.text(snapshot) == prefix + model["display_name"]
+    del model["display_name"]
+    assert codex_statusline.text(snapshot) == prefix + model["id"]
+    assert codex_statusline.text({}) == prefix + "model unknown"
+
+
 def _footer(snapshot, now=NOW):
     from claude_session import codex_statusline
     tree = codex_statusline.render(snapshot, now)
-    assert tree["props"]["wrap"] == "wrap" and tree["props"]["rowGap"] == 0
-    return [(n["children"][0], n["props"].get("color")) for n in tree["children"]]
+    assert tree["props"] == {"wrap": "wrap", "rowGap": 0, "gap": 1}
+    title, *fields = tree["children"]
+    assert title == {"type": "text", "props": {"color": "primary"}, "children": ["ak-cod"]}
+    return [(n["children"][0], n["props"].get("color")) for n in fields]
 
 
 @pytest.mark.parametrize("used,word,color", [
@@ -2004,13 +2017,15 @@ def test_footer_stdio_thread_and_notice_validation(box, monkeypatch):
                             input=calls, timeout=scaled(10))
     first, other, resumed = [json.loads(json.loads(line)["result"]["contents"][0]["text"])
                              for line in result.stdout.splitlines()]
-    assert first["children"][0]["children"][0].startswith("respawn in ")
-    assert first["children"][0]["props"]["color"] == "yellow"
-    assert first["children"][1:] == other["children"] == resumed["children"]
-    assert other["children"][0]["children"] == ["ctx 61% (158.6K/258.4K)"]
-    assert other["children"][1]["children"] == ["7d 19% used"]
+    title, countdown, *fields = first["children"]
+    assert title["children"] == ["ak-cod"]
+    assert countdown["children"][0].startswith("respawn in ")
+    assert countdown["props"]["color"] == "yellow"
+    assert [title, *fields] == other["children"] == resumed["children"]
+    assert fields[0]["children"] == ["ctx 61% (158.6K/258.4K)"]
+    assert fields[1]["children"] == ["7d 19% used"]
     assert [n["props"]["color"] for n in other["children"]] == [
-        "primary", "green", "primary", "primary"]
+        "primary", "primary", "green", "primary", "primary"]
     doc = json.loads(notice.path.read_text())
     for bad in ({"gen": True}, {"at": now + 1}, {"deadline": "soon"}, {"hold": "unknown"},
                 {"chain": ".."}, {"started": now - 1}, {"thread": "other-0001"}):

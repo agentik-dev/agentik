@@ -121,7 +121,7 @@ def render(state, now: float | None = None) -> dict:
         cwd = None
     model = _obj(th.get("model"))
     name = model.get("display_name") or model.get("id")
-    fields = []
+    fields = [("ak-cod", None)]
     if _obj(th.get("agent")).get("state") in (None, "ready"):
         notice = codex_countdown.current(os.environ, th.get("id"), cwd, now)
         if notice:
