@@ -832,7 +832,8 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
     `git rev-parse --git-common-dir` joined to Git's working directory (the parent for
     a direct .git query, otherwise `root`), so a linked worktree gives its main
     repository's and a standalone owned bare repository its folder. An enclosing repository
-    rules out a bare source. In that case separate Git metadata cannot be verified directly,
+    rules out a bare source even through its working directory or a child.
+    In that case separate Git metadata cannot be verified directly,
     so supply the working checkout. Kind `folder` gives the root's disk-spelled real
     path, only where git exits 128 with `not a git repository` and no `.git` entry is at the
     root or above it. Any other outcome raises `RepoUnreadable`; a root or a path that is not
@@ -870,7 +871,7 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
         ident = _disk_path(os.path.join(cwd, text))
         _check_text("the repository's path", ident)
         if expected is not None:
-            # Parent discovery must not silently substitute an ancestor's repository.
+            # Discovery must not silently substitute an ancestor's repository.
             try:
                 matches = os.path.samestat(expected, os.stat(ident))
             except OSError:
