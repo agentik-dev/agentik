@@ -833,7 +833,7 @@ class RespawnHandoverTest(HarnessBase):
         payload["terminal_width"] = 100
         line = render_statusline(payload, color=False, now=1796533200.0)
         self.assertIn("HANDED -> agy -r %s" % SUCC[:8], line)
-        self.assertNotIn("Gemini 4 Carbon", line)
+        self.assertIn(" · Gemini 4 Carbon (High) · ctx ", line)
 
     def test_respawn_seeds_clean_workspace_from_predecessor_or_charter_when_cwd_is_plugin_dir(self):
         self.live_env()

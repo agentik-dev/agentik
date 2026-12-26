@@ -74,6 +74,7 @@ def test_cli_thread_exclusion_and_receipts(repos, monkeypatch, capsys, form, inh
         monkeypatch.chdir(checkout)
         monkeypatch.setenv("CODEX_THREAD_ID", thread)
         footer = codex_statusline.text({"thread": {"id": thread, "workspace": {"cwd": str(checkout)}}})
+        assert footer.startswith("ak-cod · ctx " if own else "ak-cod · inbox 1 · ctx ")
         assert ("inbox 1" in footer) == (not own)
         assert (item in read(capsys)[1]) == (not own)
         rc, out, err = verb(capsys, "show", item)
