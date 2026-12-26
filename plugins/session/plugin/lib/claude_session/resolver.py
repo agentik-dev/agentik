@@ -80,7 +80,8 @@ GATE_DEFAULTS = {"ntfy_url": None, "ntfy_topic": None, "wall": 5400,
                  # process, and no check may read them
                  "check_drop": ["DECISIONS_BASE", "CLAUDE_CODE_*", "CLAUDE_SESSION_*",
                                 "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDECODE", "AI_AGENT",
-                                "*_SESSION_ID", "SSH_AUTH_SOCK", "OLDPWD", "SHLVL", "_"],
+                                "*_SESSION_ID", "CODEX_TOOL_CALL_ID", "SSH_AUTH_SOCK",
+                                "OLDPWD", "SHLVL", "_"],
                  "check_links": [".venv", ".venv-floor"],
                  "check_age": 21600,
                  # hw8 C3: the cleanups the owner unlocks to run unattended, none as shipped

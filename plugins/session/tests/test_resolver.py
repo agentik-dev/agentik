@@ -424,7 +424,8 @@ def test_gate_config_reads_the_user_layer_alone(world):
     # nw5 R9: the kept check's three keys, their defaults, in the user layer alone.
     # nw5 brief 2 R2: check_drop's default is the names that differ by session or by process.
     drop = ["DECISIONS_BASE", "CLAUDE_CODE_*", "CLAUDE_SESSION_*", "CLAUDE_PID", "CLAUDE_EFFORT",
-            "CLAUDECODE", "AI_AGENT", "*_SESSION_ID", "SSH_AUTH_SOCK", "OLDPWD", "SHLVL", "_"]
+            "CLAUDECODE", "AI_AGENT", "*_SESSION_ID", "CODEX_TOOL_CALL_ID",
+            "SSH_AUTH_SOCK", "OLDPWD", "SHLVL", "_"]
     # hw8 C3: reclaim_unattended ships empty, so the whole default mapping holds it.
     check = {"check_drop": drop, "check_links": [".venv", ".venv-floor"], "check_age": 21600,
              "reclaim_unattended": []}
