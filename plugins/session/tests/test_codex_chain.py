@@ -153,7 +153,7 @@ elif act == "plain":
     charter("Build the next item.")
 if act != "norecord":
     write(sid, [task_complete(time.time())])
-if act == "two":
+if act == "two" or os.environ.get("STUB_GUARD"):
     log.with_suffix(".ready").touch()
 if act == "quit":
     sys.exit(0)
@@ -1565,13 +1565,37 @@ def test_codex_unattended_probe_only_once(box, monkeypatch):
 def test_codex_first_turn_guard_deadline(box, monkeypatch):
     from claude_session import codex_ready as ready
     monkeypatch.setattr(ready, "doctor", lambda env, cwd: {"prelaunch": True, "roots": []})
-    fx = Fx({**box["env"], "STUB_PLAN": "plain"})
-    c = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True,
-                          record_wait=1, poll=0.1)
-    assert c.run() == 1
-    log = box["log"].read_text()
-    assert "private task" not in log and "never" in log and "TERM" in log
-    assert any("no verified guard" in line for line in fx.said)
+
+    class GuardFx(Fx):
+        def __init__(self, plan, log):
+            super().__init__({**box["env"], "STUB_PLAN": plan, "STUB_LOG": str(log),
+                              "STUB_GUARD": "1"})
+            self.ready = log.with_suffix(".ready")
+            self.launch = time.time()
+            self.ready_at = None
+
+        def now(self):
+            # Exclude interpreter startup until the stub has logged argv and installed TERM.
+            if self.ready_at is None:
+                if not self.ready.exists():
+                    return self.launch
+                self.ready_at = time.monotonic()
+            return self.launch + (time.monotonic() - self.ready_at)
+
+    # A completed unguarded turn can stop early. No record must hit the deadline itself.
+    for plan in ("norecord", "plain"):
+        path = box["tmp"] / f"{plan}.log"
+        fx = GuardFx(plan, path)
+        c = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True,
+                              record_wait=1, poll=0.1)
+        assert c.run() == 1
+        log = path.read_text()
+        assert "private task" not in log and "never" in log and "TERM" in log
+        assert any("no verified guard" in line for line in fx.said)
+        stop = _stops(box)[-1]
+        assert bool(stop["session"]) == (plan == "plain")
+        if plan == "norecord":
+            assert stop["sitting_seconds"] >= 1
 
 
 def test_codex_installed_guard_files_and_policy(box):
