@@ -22,9 +22,9 @@ func TestAgentikR1_5_PluginIsRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	var m struct{ Name, Version, Description string }
-	if err := json.Unmarshal(b, &m); err != nil || m.Name != "relay" || m.Version != "0.3.21" ||
+	if err := json.Unmarshal(b, &m); err != nil || m.Name != "relay" || m.Version != "0.3.22" ||
 		!strings.Contains(m.Description, "/relay:resume") {
-		t.Errorf("plugin.json = %+v, %v; want relay at 0.3.21 naming /relay:resume", m, err)
+		t.Errorf("plugin.json = %+v, %v; want relay at 0.3.22 naming /relay:resume", m, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, ".claude-plugin", "marketplace.json")); !os.IsNotExist(err) {
 		t.Errorf("the repo's marketplace.json is still here (%v)", err)

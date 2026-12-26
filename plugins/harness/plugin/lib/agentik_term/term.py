@@ -355,7 +355,7 @@ def choose_mode(plain=False, json_mode=False, no_color=False, force_color=False,
                 stdout_tty=False, stdin_tty=False, env=None, accessible_env=None):
     """Resolve Mode from flags, stream ends, and injected environment."""
     if json_mode and plain:
-        raise ValueError("refused: --json and --plain are two surfaces; give one")
+        raise ValueError("refused: --json and --plain cannot be used together. Choose one")
     env = {} if env is None else env
     if json_mode:
         surface = SURFACE_JSON
@@ -543,7 +543,7 @@ def parse_global_flags(argv, env=None):
         rest.append(arg)
         i += 1
     if flags["plain"] and flags["json_mode"]:
-        raise ValueError("refused: --json and --plain are two surfaces; give one")
+        raise ValueError("refused: --json and --plain cannot be used together. Choose one")
     return flags, rest
 
 
@@ -2383,10 +2383,11 @@ def _ordered(line):
     return re.sub("[\u2028\u2029\u202a-\u202e\u2066-\u2069]", "", line)
 
 
-def unreadable(path, err=None):  # the one line written with no catalogue to write it from
-    stream = _Stream(sys.stderr if err is None else err, True)
-    shown, _ = stream.mark("fail")
-    stream.write("%s  cannot read %s; reinstall the plugin to mend it" % (shown, path))
+def unreadable(path, err=None):  # fallback refusal when no message catalogue is readable
+    Term(err=err, messages={}).refusal_card(
+        label="catalogue", state="cannot read %s" % clean(path),
+        rows=(("changed", "the requested command did not run"), ("next", "reinstall the plugin")),
+    )
     return 2
 
 
