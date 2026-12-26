@@ -54,16 +54,16 @@ def _context(root, real, source):
 
 
 def identity_read(root, env, timeout):
-    """Run the sole common-directory read. Name a standalone bare source only
-    after checking ownership ourselves, since --git-dir bypasses Git's check."""
+    """Return the one Git result, its working directory and, for a direct .git
+    query, the metadata entry the result must match. Name a standalone bare
+    source only after checking ownership, since --git-dir bypasses Git's check."""
     deadline = time.monotonic() + timeout
     base = os.environ if env is None else env
     run_env = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS}
     run_env["LC_ALL"] = "C"
-    cmd = ["git", "--no-optional-locks", "-C", root, "--no-lazy-fetch",
-           "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
-           "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
-           "-c", "log.showSignature=false"]
+    cwd = root
+    expected = None
+    selection = []
     real = os.path.realpath(root)
     check_bare = False
     if _shape(real) and not _has(real, ".git") and not _has(real, "commondir"):
@@ -72,15 +72,21 @@ def identity_read(root, env, timeout):
             raise IdentityRefused("the repository is owned by another user")
         literal, enclosed = _context(root, real, source)
         if literal:
-            # Leave .git to discovery. Bare status can only rule a source out.
+            # Git recognizes a case alias of .git from the parent but can refuse
+            # discovery from inside the same directory when stored as .GIT.
+            cwd = os.path.dirname(real)
+            expected = source
             check_bare = enclosed
         elif enclosed:
             raise IdentityRefused("an enclosing repository prevents verifying this directory "
                                   "as a bare source or separate Git metadata. For separate "
                                   "metadata, use the working checkout")
         else:
-            cmd.append("--git-dir=" + real)
-    cmd.append("rev-parse")
+            selection.append("--git-dir=" + real)
+    cmd = ["git", "--no-optional-locks", "-C", cwd, "--no-lazy-fetch",
+           "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
+           "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
+           "-c", "log.showSignature=false", *selection, "rev-parse"]
     if check_bare:
         cmd.append("--is-bare-repository")
     cmd.append("--git-common-dir")
@@ -96,4 +102,4 @@ def identity_read(root, env, timeout):
         if status != b"false" or not sep:
             raise IdentityRefused("git did not report whether the repository is bare")
         proc.stdout = path
-    return proc
+    return proc, cwd, expected

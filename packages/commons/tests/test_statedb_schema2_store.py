@@ -312,43 +312,51 @@ class TestR3Identity(Base):
 
     def test_r3_literal_git_keeps_checkout_metadata_and_refuses_enclosed_bare(self):
         self.git(self.home, "init", "-q")
+        folds = _folds_case(self.tmp)
         for fmt in ("sha1", "sha256"):
-            option = "--object-format=" + fmt
-            main = self.home / fmt
-            self.git(self.home, "init", "-q", option, str(main))
-            metadata = main / ".git"
-            self.identities(metadata, state_db.Identity(str(metadata), "git"))
             for parent in (self.tmp, self.home):
-                bare = parent / (fmt + "-literal") / ".git"
-                self.git(parent, "init", "-q", "--bare", option, str(bare))
-                want = state_db.Identity(str(bare), "git") if parent == self.tmp else None
-                self.identities(bare, want, "enclosing repository.*bare source")
-                other = bare.with_name(".GIT")
-                if other.exists():
-                    self.identities(other, want, "enclosing repository.*bare source")
-                else:
-                    other = parent / (fmt + "-upper") / ".GIT"
-                    self.git(parent, "init", "-q", "--bare", option, str(other))
-                    upper = state_db.Identity(str(other), "git") if parent == self.tmp else None
-                    self.identities(other, upper)
+                for kind in ("bare", "checkout"):
+                    for label, stored in (("lower", ".git"), ("upper", ".GIT")):
+                        main = parent / (fmt + "-" + kind + "-" + label)
+                        metadata = main / stored
+                        option = "--object-format=" + fmt
+                        if kind == "bare":
+                            self.git(parent, "init", "-q", "--bare", option, str(metadata))
+                        else:
+                            self.git(parent, "init", "-q", option, str(main))
+                            if stored != ".git":
+                                (main / ".git").rename(metadata)
+                        self.assertIn(stored, os.listdir(main))
+                        literal = folds or stored == ".git"
+                        want = state_db.Identity(str(metadata), "git")
+                        if kind == "checkout" and literal:
+                            self.identities(main, want)
+                        if parent == self.home and (kind == "bare" or not literal):
+                            want = None
+                        refusal = ("enclosing repository.*bare source" if literal else
+                                   "enclosing repository.*metadata.*working checkout")
+                        for spelling in ((".git", ".GIT") if folds else (stored,)):
+                            self.identities(main / spelling, want, refusal)
 
     def test_r3_enclosed_metadata_uses_one_read_and_keeps_path_bytes(self):
         self.git(self.home, "init", "-q")
         main = self.records(self.home / "nested", repo=True)
         common = self.tmp / "line\nbreak\n"
-        common.mkdir()
+        common.symlink_to(main / ".git", target_is_directory=True)
         answer = b"false\n" + os.fsencode(common) + b"\n"
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                 [], 0, answer)) as run:
             self.assertEqual(state_db.repo_identity(main / ".git", timeout=2),
-                             state_db.Identity(str(common), "git"))
+                             state_db.Identity(str(main / ".git"), "git"))
         run.assert_called_once()
         args, kwargs = run.call_args
+        self.assertEqual(args[0][args[0].index("-C") + 1], str(main))
         self.assertEqual(args[0][-3:], ["rev-parse", "--is-bare-repository", "--git-common-dir"])
         self.assertFalse(any(word.startswith("--git-dir") for word in args[0]))
         self.assertLessEqual(kwargs["timeout"], 2)
 
-        for output, error in ((b"unknown\n.\n", state_db.RepoUnreadable),
+        for output, error in ((b"false\n../.git\n", state_db.RepoUnreadable),
+                              (b"unknown\n.\n", state_db.RepoUnreadable),
                               (b"false\n\xff\n", state_db.InvalidEncoding)):
             result = subprocess.CompletedProcess([], 0, output)
             with mock.patch.object(subprocess, "run", return_value=result):

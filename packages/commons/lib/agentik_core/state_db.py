@@ -829,7 +829,8 @@ def _second_verdict(runs, name: str, second: str, resolved: dict) -> tuple:
 
 def repo_identity(root, env=None, timeout=None) -> Identity:
     """The repository `root` belongs to (R3): kind `git`, the disk-spelled real path of
-    `git rev-parse --git-common-dir` joined to `root`, so a linked worktree gives its main
+    `git rev-parse --git-common-dir` joined to Git's working directory (the parent for
+    a direct .git query, otherwise `root`), so a linked worktree gives its main
     repository's and a standalone owned bare repository its folder. An enclosing repository
     rules out a bare source. In that case separate Git metadata cannot be verified directly,
     so supply the working checkout. Kind `folder` gives the root's disk-spelled real
@@ -848,7 +849,7 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
             raise InvalidEncoding("the root is not UTF-8: %s" % _shown(root)) from None
     _check_text("the root", root)
     try:
-        proc = identity_read(root, env, timeout)
+        proc, cwd, expected = identity_read(root, env, timeout)
     except IdentityRefused as err:
         raise RepoUnreadable("%s: %s" % (root, err)) from None
     except FileNotFoundError:
@@ -866,10 +867,18 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
         _check_text("the path git names", text)
         if not text:
             raise RepoUnreadable("git named no common directory for %s" % root)
-        ident = _disk_path(os.path.join(root, text))
+        ident = _disk_path(os.path.join(cwd, text))
         _check_text("the repository's path", ident)
+        if expected is not None:
+            # Parent discovery must not silently substitute an ancestor's repository.
+            try:
+                matches = os.path.samestat(expected, os.stat(ident))
+            except OSError:
+                matches = False
+            if not matches:
+                raise RepoUnreadable("git could not confirm the requested metadata at %s" % root)
         return Identity(ident, "git")
-    if proc.returncode == 128 and b"not a git repository" in proc.stderr \
+    if expected is None and proc.returncode == 128 and b"not a git repository" in proc.stderr \
             and not _dot_git_above(root):
         ident = _disk_path(root)
         _check_text("the root's path", ident)
