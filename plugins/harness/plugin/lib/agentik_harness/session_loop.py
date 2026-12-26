@@ -440,6 +440,8 @@ class SessionSupervisor(object):
         env["AGENTIK_SUPERVISOR_PID"] = str(os.getpid())
         if self.headless:
             env["AGENTIK_SESSION_MODE"] = "unattended"
+            # A headless hop only asks for a report. Never defer the task to an outer wrapper.
+            env.pop("AGENTIK_INTERACTIVE_WRAPPER", None)
         else:
             env["AGENTIK_INTERACTIVE_WRAPPER"] = "1"
         if self.adapter:
