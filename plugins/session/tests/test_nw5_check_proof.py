@@ -27,7 +27,8 @@ EIGHT = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "MAKEFLAGS", "MFLAGS", "G
 DROP = resolver.GATE_DEFAULTS["check_drop"][0]     # the one name check_drop held at first
 # Brief 2, R2: the names that differ by session or by process, patterns among them.
 DEFAULT_DROP = [DROP, "CLAUDE_CODE_*", "CLAUDE_SESSION_*", "CLAUDE_PID", "CLAUDE_EFFORT",
-                "CLAUDECODE", "AI_AGENT", "*_SESSION_ID", "SSH_AUTH_SOCK", "OLDPWD", "SHLVL", "_"]
+                "CLAUDECODE", "AI_AGENT", "*_SESSION_ID", "CODEX_TOOL_CALL_ID",
+                "SSH_AUTH_SOCK", "OLDPWD", "SHLVL", "_"]
 KEYS = {"id", "key", "started", "ended", "tree", "head", "main", "worktree", "links", "exit",
         "cut", "clean", "uid", "tools", "env", "subdirectory"}
 
