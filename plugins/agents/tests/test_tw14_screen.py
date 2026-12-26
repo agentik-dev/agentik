@@ -100,6 +100,26 @@ class FoldTest(Screen):
 
 # -- B2 (S1): a git folder's layout under a plain folder -----------------------------------------
 
+class DirectoryNames(unittest.TestCase):
+    def test_only_real_directories_use_the_shared_child_test(self):
+        from _vendor.agentik_core import settle
+        with mock.patch.object(W.os, "lstat") as lookup, \
+                mock.patch.object(W.os, "listdir") as children, \
+                mock.patch.object(settle, "has_git_layout", wraps=settle.has_git_layout) as check:
+            lookup.return_value.st_mode = W.stat.S_IFDIR
+            for names, expected in ((["Head", "objectſ", "REFS"], True),
+                                    (["HEAD", "commonDIR"], True),
+                                    (["HEAD", "refs.md"], False)):
+                children.return_value = names
+                self.assertEqual(W._gitdir("folder"), expected)
+            self.assertEqual(check.call_count, 3)
+            lookup.return_value.st_mode = W.stat.S_IFLNK
+            self.assertFalse(W._gitdir("folder"))
+            self.assertEqual(children.call_count, 3)
+            lookup.side_effect = OSError()
+            self.assertFalse(W._gitdir("folder"))
+
+
 class BareTest(Screen):
     def plant(self):
         self.put("fixtures/repo/HEAD", "ref: refs/heads/main\n")
