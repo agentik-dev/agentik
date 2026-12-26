@@ -328,6 +328,15 @@ class OldNames(unittest.TestCase):
         self.assertEqual(helped.returncode, 0, helped.stderr)
         self.assertTrue(helped.stdout.startswith("usage: agentik agents route"), helped.stdout[:200])
 
+    def test_shared_launcher_note_remains_separate_from_pruning(self):
+        door = os.path.join(self.bin, "agentik")
+        os.symlink("unchanged", door)
+        run = self.install(0)
+        note = "agentik launcher %s is a symlink, kept unchanged" % door
+        self.assertEqual(run.stdout.splitlines().count(note), 1)
+        self.assertEqual(self.pruned(run), "prune-trees: removed 0, kept 1 (0 live, the newest 3)")
+        self.assertEqual(os.readlink(door), "unchanged")
+
     def test_3_a_list_it_cannot_read_moves_the_link(self):
         t0 = self.tree(self.install(0))
         self.old_link(t0, "localrig")

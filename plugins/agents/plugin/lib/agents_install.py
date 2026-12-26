@@ -231,6 +231,8 @@ def main(argv=None, out=sys.stdout, err=sys.stderr, lane=None):
         return 0
     t.out.write("installed %s -> %s (%s); %s" % (done["launcher"], done["tree"], done["version"],
                                                  done["door"]))
+    if done["door_note"]:
+        t.out.write(done["door_note"])
     for line in done["pruned"]:
         t.out.write(line)
     bin_dir = os.path.dirname(done["launcher"])

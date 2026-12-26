@@ -43,16 +43,18 @@ def do_install_cli(cmd, nouns):
         t.line("install.newer", launcher=plan.shown(done["launcher"], home), have=done["kept"],
                want=done["version"])
         return 0
+    fate = done["door_fate"]
     if o["dry_run"]:
-        t.line("install.dry", launcher=done["launcher"], version=done["version"])
+        t.line("install.dry.both" if fate == "write" else "install.dry",
+               launcher=done["launcher"], version=done["version"], door=done["door"])
     else:
-        t.line("install.done", launcher=plan.shown(done["launcher"], home), version=done["version"],
+        t.line("install.done" if fate == "write" else "install.tool",
+               launcher=plan.shown(done["launcher"], home), version=done["version"],
                door=plan.shown(done["door"], home))
-    if done["door_fate"] != "write":
-        t.line("install.door." + done["door_fate"], door=plan.shown(done["door"], home))
+    if fate != "write":
+        t.line("install.door." + fate, door=plan.shown(done["door"], home))
     for line in agentik_install.prune_news(done["pruned"]):
-        if not line.startswith("the door "):    # the module's own word for the fate said above
-            t.line("install.pruned", line=line)
+        t.line("install.pruned", line=line)
     if not done["on_path"]:
         bin_dir = os.path.dirname(done["launcher"])
         t.hint("hint.install.path", line='export PATH="%s:$PATH"' % bin_dir)

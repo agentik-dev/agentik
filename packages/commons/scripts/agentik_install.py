@@ -524,18 +524,17 @@ def _locked_install(prefix, share, env, conf, ps_timeout=60):
         pruned, lines = 1, ["prune-trees: %s" % e]
     if pruned:
         lines.append("prune-trees: prune failed, all old trees kept")
-    if note:
-        lines.insert(0, note)
     home = env.get("HOME")
     if home and os.path.realpath(prefix) == os.path.realpath(os.path.join(home, ".local")):
         _clear_marker(env, conf)    # HOME's marker is its own launcher's; another prefix's is not
     return {"launcher": launcher, "tree": code, "version": ver, "door": os.path.join(bin_dir, DOOR),
-            "link": link, "pruned": lines, "checkout": checkout, "door_fate": fate}
+            "link": link, "pruned": lines, "checkout": checkout, "door_fate": fate, "door_note": note}
 
 
 def install(prefix=None, env=None, dry_run=False, force=False):
     """The verb's work; what it wrote, or an OSError, KeyError or ValueError. `door_fate` is read
-    before any write; `on_path` is true when <prefix>/bin is an entry of the env's PATH. With
+    before any write. The optional launcher explanation in `door_note` is separate from the
+    prune results in `pruned`. `on_path` is true when <prefix>/bin is an entry of the env's PATH. With
     `dry_run` it takes no lock and writes nothing: `tree` is None and `pruned` empty. `kept` is
     the version of a command install-cli wrote that is newer than this tree and whose code stands:
     then nothing is written, unless `force` (row up3-forward-only R1); else None."""
@@ -569,6 +568,7 @@ def install(prefix=None, env=None, dry_run=False, force=False):
                     "link": None, "pruned": [], "checkout": None}
     # Prefer the actual decision under the install lock to the earlier preview.
     done.setdefault("door_fate", seen["door_fate"])
+    done.setdefault("door_note", None)
     done.update(on_path=seen["on_path"], kept=kept)
     return done
 
@@ -648,6 +648,8 @@ def install_cli(prefix=None, env=None, force=False, takes_force=False):
         print("Kept " + door)
     if done["link"]:
         print("  link        %s -> %s" % (shown(done["link"], env), os.path.basename(done["launcher"])))
+    if done["door_note"]:
+        print(done["door_note"])
     for line in prune_news(done["pruned"]):
         print(line)
     if not done["on_path"]:
