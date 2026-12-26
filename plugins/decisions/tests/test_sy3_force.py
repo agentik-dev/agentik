@@ -1,7 +1,7 @@
 """Row sy3-sync R2: `install-cli --force` (commons' `install_cli(prefix, force=, takes_force=True)`).
 
 A command install-cli placed in a temp prefix, its VERSION then raised above this plugin's, is a
-newer command: install-cli leaves it with the one line commons' copy prints, which names
+newer command: install-cli leaves it with the output commons' copy prints, which names
 `--force`, and exits 0; with `--force` it places this plugin's tree over it. The prefix is a temp
 dir, never the live home.
 """
@@ -9,6 +9,7 @@ dir, never the live home.
 import io
 import os
 import re
+import shlex
 import shutil
 import tempfile
 
@@ -45,12 +46,18 @@ class Force(Hermetic):
             handle.write(raised)
         return raised
 
-    def test_a_newer_command_is_left_with_one_line_naming_force(self):
+    def test_a_newer_command_is_left_with_a_command_naming_force(self):
         raised = self.newer_command()
         code, out, err = self.run_cli("install-cli", "--prefix", self.prefix)
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(out, "Left %s at %s, newer than this plugin's %s; --force places it.\n"
-                         % (self.launcher, NEWER, agentik_install.version()))
+        plugin = os.path.dirname(os.path.dirname(os.path.realpath(agentik_install.__file__)))
+        source = os.path.join(plugin, "bin", "agentik-decisions")
+        self.assertEqual(out.splitlines(), [
+            "Kept %s at %s, newer than bundled %s, nothing changed"
+            % (self.launcher, NEWER, agentik_install.version()),
+            "  next",
+            "    " + shlex.join([source, "install-cli", "--force", "--prefix", self.prefix]),
+        ])
         self.assertEqual(self.read(), raised)
 
     def test_force_places_this_tree_over_a_newer_command(self):

@@ -267,4 +267,13 @@ def test_dw1_door_matches_the_canonical_module(tmp_path, name):
             else:
                 assert out[label][0] == before
             assert out[label][1] == (line and line.format(ours=_ours()))
-    assert out["session"] == out["canonical"]
+    # The two writers still make the same filesystem change. Each explains it in its own words.
+    assert out["session"][0] == out["canonical"][0]
+    reason = {
+        "no line there": "agentik launcher <there> has no comparable version: installed None, bundled "
+                         f"{_ours()}, kept unchanged",
+        "no line here": "agentik launcher <there> has no comparable version: installed 0.0.9, bundled "
+                        "None, kept unchanged",
+        "a link": "agentik launcher <there> is a symlink, kept unchanged",
+    }.get(name)
+    assert out["canonical"][1] == reason

@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -207,6 +208,115 @@ class SuitePlaneBase(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         rc = cli_main(list(args), out=out, err=err, env=self.make_env(**env_extra))
         return rc, out.getvalue(), err.getvalue()
+
+
+class InstallCliTest(SuitePlaneBase):
+    """The shared launcher and the tool can have different install outcomes."""
+
+    def setUp(self):
+        super().setUp()
+        self.prefix = Path(self.home, "test prefix")
+        self.door = self.prefix / "bin" / DOOR_SH.name
+        self.tool = self.prefix / "bin" / LAUNCHER_SH.name
+        self.placed = f"Placed ~/test prefix/bin/{self.tool.name} {VERSION}"
+        self.make_stub("ps", '#!/bin/sh\necho "1 ps AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE"\n')
+
+    def install(self, *args, on_path=False):
+        path = [self.stubs, SYSTEM_PATH]
+        if on_path:
+            path.insert(0, str(self.tool.parent))
+        code, out, err = self.run_exec(self.plugin_copy(), "install-cli", "--prefix", str(self.prefix),
+                                       *args, PATH=os.pathsep.join(path), AGENTIK_PYTHON=sys.executable)
+        hint = ('next: add export PATH="%s:$PATH" to your shell profile, then open a new terminal.\n'
+                % self.tool.parent)
+        silent = on_path or "--json" in args or "--quiet" in args
+        self.assertEqual((code, err), (0, "" if silent else hint), out)
+        return json.loads(out) if "--json" in args else out.splitlines()
+
+    def test_placed_then_kept_on_repeat_and_over_a_newer_version(self):
+        self.assertEqual(self.install(), [self.placed + " and ~/test prefix/bin/agentik."])
+        self.assertEqual(self.door.read_bytes(), DOOR_SH.read_bytes())
+        for version in ("equal", "newer"):
+            with self.subTest(version=version):
+                if version == "newer":
+                    self.door.write_bytes(b"#!/bin/sh\nVERSION=99.0.0\n")
+                data = self.door.read_bytes()
+                inode = self.door.stat().st_ino
+                self.assertEqual(self.install(on_path=True), [
+                    self.placed + ".",
+                    "The agentik command ~/test prefix/bin/agentik is current or newer, so it stays as it is.",
+                ])
+                self.assertEqual((self.door.stat().st_ino, self.door.read_bytes()), (inode, data))
+
+    def test_link_stays_once_alongside_a_real_prune(self):
+        target = Path(self.tmp, "target")
+        target.write_bytes(b"untouched")
+        self.door.parent.mkdir(parents=True)
+        self.door.symlink_to(target)
+        share = self.prefix / "share" / self.tool.name
+        for i in range(3):
+            tree = share / str(i)
+            tree.mkdir(parents=True)
+            os.utime(tree, (100 + i, 100 + i))
+        self.assertEqual(self.install(), [
+            self.placed + ".",
+            "The agentik command ~/test prefix/bin/agentik is a link, so it stays as it is.",
+            "prune-trees: removed 1, kept 3 (0 live, the newest 3)",
+        ])
+        self.assertFalse((share / "0").exists())
+        self.assertEqual((os.readlink(self.door), target.read_bytes()), (str(target), b"untouched"))
+        self.assertIn(f"\nVERSION={VERSION}\n", self.tool.read_text())
+
+    def test_unversioned_launcher_stays_once_and_json_keeps_its_schema(self):
+        self.door.parent.mkdir(parents=True)
+        self.door.write_bytes(b"unknown")
+        inode = self.door.stat().st_ino
+        self.assertEqual(self.install(), [
+            self.placed + ".",
+            "The agentik command ~/test prefix/bin/agentik holds no version to compare, so it stays.",
+        ])
+        self.assertEqual(self.install("--quiet"), [
+            self.placed + ".",
+            "The agentik command ~/test prefix/bin/agentik holds no version to compare, so it stays.",
+        ])
+        obj = self.install("--json")
+        self.assertEqual(Path(obj["tree"]).parent, self.prefix / "share" / self.tool.name)
+        self.assertTrue(Path(obj["tree"]).is_dir())
+        self.assertEqual(obj, {
+            "schema": "agentik.install-cli/1", "ok": True, "launcher": str(self.tool),
+            "version": VERSION, "tree": obj["tree"], "on_path": False, "dry_run": False,
+            "door": str(self.door), "door_fate": "unversioned",
+        })
+        self.assertEqual((self.door.stat().st_ino, self.door.read_bytes()), (inode, b"unknown"))
+
+    def test_newer_tool_keeps_both_paths_untouched(self):
+        self.install()
+        newer = self.tool.read_text().replace(f"\nVERSION={VERSION}\n", "\nVERSION=99.0.0\n")
+        self.tool.write_text(newer)
+        self.door.unlink()
+        self.assertEqual(self.install(on_path=True), [
+            f"Left ~/test prefix/bin/{self.tool.name} at 99.0.0, newer than this command's {VERSION}; "
+            "--force places it.",
+        ])
+        self.assertEqual(self.install("--json")["kept"], "99.0.0")
+        self.assertEqual(self.tool.read_text(), newer)
+        self.assertFalse(self.door.exists())
+
+    def test_dry_run_never_claims_placement_or_writes(self):
+        self.assertEqual(self.install("--dry-run"), [
+            f"Plan: place {self.tool} at version {VERSION} and {self.door}. Nothing is written.",
+        ])
+        obj = self.install("--dry-run", "--json")
+        self.assertEqual((obj["door_fate"], obj["dry_run"], obj["tree"]), ("write", True, None))
+        self.assertFalse(self.prefix.exists())
+        self.door.parent.mkdir(parents=True)
+        self.door.write_bytes(b"unknown")
+        self.assertEqual(self.install("--dry-run"), [
+            f"Plan: place {self.tool} at version {VERSION}. Nothing is written.",
+            "The agentik command ~/test prefix/bin/agentik holds no version to compare, so it stays.",
+        ])
+        self.assertEqual(self.door.read_bytes(), b"unknown")
+        self.assertFalse(self.tool.exists())
 
 
 class HostDetectionAndSetupTest(SuitePlaneBase):

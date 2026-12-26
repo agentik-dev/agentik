@@ -123,6 +123,8 @@ Each item below is one message the command prints, by its id; the writer in `ter
 ## Install
 
 - `install.done`: Placed `{launcher}` `{version}` and `{door}`.
+- `install.tool`: Placed `{launcher}` `{version}`.
+- `install.dry.both`: Plan: place `{launcher}` at version `{version}` and `{door}`. Nothing is written.
 - `install.dry`: Plan: place `{launcher}` at version `{version}`. Nothing is written.
 - `install.newer`: Left `{launcher}` at `{have}`, newer than this command's `{want}`; --force places it.
 - `install.door.keep`: The agentik command `{door}` is current or newer, so it stays as it is.

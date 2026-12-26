@@ -97,8 +97,12 @@ class SyncTest(unittest.TestCase):
         os.mkdir(plain)
         for args in ((), (self.repo, self.repo), ("--help",),
                      (os.path.join(self.tmp.name, "missing"),), (plain,), (str(ROOT),)):
-            code, out, _ = sync(*args)
+            code, out, err = sync(*args)
             self.assertEqual((code, out), (2, ""), args)
+            self.assertIn("nothing written", err)
+            self.assertNotIn("  fix", err)
+            if not args:
+                self.assertIn("  usage       scripts/sync [--check] <repo>", err)
         self.assertEqual(os.listdir(plain), [])
 
     def test_cdpath_is_never_followed(self):

@@ -199,12 +199,16 @@ def test_a_damaged_plugin_never_blocks_a_hook(box, how):
 
 @pytest.mark.parametrize("how", DAMAGES)
 @pytest.mark.parametrize("verb", (("status",), ("--version",), ("doctor",), ("gate", "status")))
-def test_a_damaged_plugin_other_verbs_exit_3_with_one_line(box, how, verb):
+def test_a_damaged_plugin_other_verbs_exit_3_with_recovery(box, how, verb):
     _damage(box, how)
     r = box.tool(*verb)
     assert (r.returncode, r.stdout) == (3, "")
-    said = "no names" if how == "no lib" else "no runner"
-    assert len(r.stderr.splitlines()) == 1 and said in r.stderr
+    missing = "lib/agentik-tool.conf" if how == "no lib" else "runner lib/agentik-session"
+    assert r.stderr.splitlines() == [
+        f"x agentik-session     cannot read {missing}",
+        "  changed     nothing ran",
+        "  next        reinstall the plugin",
+    ]
 
 
 def _not_python(box, kind):

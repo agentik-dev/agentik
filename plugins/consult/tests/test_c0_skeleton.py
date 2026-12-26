@@ -91,6 +91,22 @@ class Home(unittest.TestCase):
         return found
 
 
+class Catalogue(Home):
+    def test_unreadable_catalogue_stops_before_install(self):
+        plugin = os.path.join(self.tmp, "plugin")
+        shutil.copytree(os.path.join(ROOT, "plugin"), plugin)
+        os.unlink(os.path.join(plugin, "lib", "agentik_term", "messages.md"))
+        prefix = os.path.join(self.tmp, "destination")
+        result = self.run_tool("install-cli", "--prefix", prefix,
+                               exe=os.path.join(plugin, "bin", "agentik-consult"))
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertFalse(os.path.exists(prefix))
+        self.assertIn("messages.md", result.stderr)
+        self.assertIn("the requested command did not run", result.stderr)
+        self.assertIn("reinstall the plugin", result.stderr)
+        self.assertIn("  next        reinstall the plugin\n", result.stderr)
+
+
 class Row1Surface(Home):
     def test_version_names_the_tool_and_the_version(self):
         p = self.run_tool("--version")

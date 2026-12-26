@@ -5,6 +5,7 @@ placed, says so in one line with both versions, and returns as done; `force` pla
 names are made up and nothing here writes outside its temp folder."""
 import os
 import re
+import shlex
 import shutil
 import sys
 import unittest
@@ -12,9 +13,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_agentik_install as ai  # noqa: E402
 
-PLAIN = ai.RUNNER
-FLAGGED = ai.RUNNER.replace("raise SystemExit(a.install_cli())",
-                            'raise SystemExit(a.install_cli(force="--force" in sys.argv[2:], takes_force=True))')
+PLAIN = ai.RUNNER.replace("a.install_cli()", 'a.install_cli(sys.argv[sys.argv.index("--prefix")+1] '
+                         'if "--prefix" in sys.argv else None)')
+FLAGGED = PLAIN.replace("else None)", 'else None, force="--force" in sys.argv[2:], takes_force=True)')
 LONG = ("2.0.0-alpha.129", "2.0.0-alpha.104")
 WIDTH = 76
 
@@ -36,28 +37,62 @@ class ToolTest(ai.Base):
         root = self.plugin(ver=ver, runner=runner)
         return self.run_tool(root / "bin" / "agentik-x", "install-cli", *args)
 
-    def kept_line(self, have, want, runner):
-        """The one line an older tree's install-cli prints over a newer command it leaves."""
+    def kept_lines(self, have, want, runner):
+        """The output an older tree's install-cli prints over a newer command it leaves."""
         self.assertEqual(self.place(have)[0], 0)
         code, out, err = self.place(want, runner=runner)
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(launcher_version(self.bin()), have)
-        lines = out.splitlines()
-        self.assertEqual(len(lines), 1, out)
-        return lines[0]
+        return out.splitlines()
 
     def test_an_older_tree_leaves_a_newer_command_and_says_so(self):
-        line = self.kept_line("2.0.0", "1.9.0", FLAGGED)
-        for word in ("~/.local/bin/agentik-x", "2.0.0", "1.9.0", "newer", "--force"):
-            self.assertIn(word, line)
+        lines = self.kept_lines("2.0.0", "1.9.0", FLAGGED)
+        self.assertEqual(len(lines), 3, lines)
+        for word in ("~/.local/bin/agentik-x", "2.0.0", "1.9.0", "newer", "nothing changed"):
+            self.assertIn(word, lines[0])
+        self.assertEqual(lines[1], "  next")
+        source = self.home / ".claude" / "plugins" / "cache" / "agentik" / "x" / "1.9.0" / "bin" / "agentik-x"
+        self.assertEqual(lines[2], "    " + shlex.join([str(source), "install-cli", "--force"]))
         self.assertEqual(self.run_tool(self.bin(), "--version")[1], "2.0.0\n")
 
     def test_a_verb_that_takes_no_force_is_not_told_to_pass_it(self):
-        line = self.kept_line("2.0.0", "1.9.0", PLAIN)
-        for word in ("Left ~/.local/bin/agentik-x", "2.0.0", "1.9.0", "newer"):
-            self.assertIn(word, line)
-        self.assertNotIn("--force", line)
-        self.assertNotIn("force", line)
+        lines = self.kept_lines("2.0.0", "1.9.0", PLAIN)
+        self.assertEqual(len(lines), 1, lines)
+        for word in ("Kept ~/.local/bin/agentik-x", "2.0.0", "1.9.0", "newer", "nothing changed"):
+            self.assertIn(word, lines[0])
+        self.assertNotIn("--force", lines[0])
+        self.assertNotIn("force", lines[0])
+
+    def test_requested_tree_outside_path_with_a_spaced_prefix(self):
+        for runner in (PLAIN, FLAGGED):
+            with self.subTest(force=runner == FLAGGED):
+                self.setUp()
+                prefix = self.home / "tool's $dir"
+                args = ("--prefix", str(prefix))
+                launcher = prefix / "bin" / "agentik-x"
+                self.assertNotIn(str(launcher.parent), self.env["PATH"].split(":"))
+                code, out, err = self.place("2.0.0", *args)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn('    export PATH=%s:"$PATH"' % shlex.quote(str(launcher.parent)), out)
+                before = launcher.read_bytes()
+                requested = self.plugin(ver="1.9.0", runner=runner) / "bin" / "agentik-x"
+                code, out, err = self.run_tool(requested, "install-cli", *args)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(launcher.read_bytes(), before)
+                self.assertEqual(self.run_tool(launcher, "--version"), (0, "2.0.0\n", ""))
+                lines = out.splitlines()
+                self.assertIn("2.0.0, newer than bundled 1.9.0", lines[0])
+                if runner == PLAIN:
+                    self.assertNotIn("force", out)
+                    self.assertEqual(len(lines), 1)
+                    continue
+                command = lines[-1].strip()
+                self.assertEqual(command, shlex.join([str(requested), "install-cli", "--force", *args]))
+                code, out, err = self.run_tool("/bin/sh", "-c", command)
+                self.assertEqual((code, err), (0, ""))
+                self.assertNotEqual(launcher.read_bytes(), before)
+                self.assertEqual(launcher_version(launcher), "1.9.0")
+                self.assertEqual(self.run_tool(launcher, "--version"), (0, "1.9.0\n", ""))
 
     def test_the_kept_line_holds_the_width_with_long_versions(self):
         for n, runner in enumerate((PLAIN, FLAGGED)):
@@ -65,7 +100,7 @@ class ToolTest(ai.Base):
                 if n:
                     shutil.rmtree(self.home)
                     self.home.mkdir()
-                line = self.kept_line(LONG[0], LONG[1], runner)
+                line = self.kept_lines(LONG[0], LONG[1], runner)[0]
                 values = ("~/.local/bin/agentik-x",) + LONG
                 self.assertEqual([line.count(v) for v in values], [1, 1, 1], line)
                 bare = line
