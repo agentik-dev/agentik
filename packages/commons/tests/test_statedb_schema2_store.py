@@ -282,7 +282,7 @@ exit 3
 
 
 class TestR3Identity(Base):
-    def identities(self, path, expected):
+    def identities(self, path, expected, refusal="enclosing repository"):
         for setting in ("default", "explicit"):
             env = {"PATH": BASE_PATH, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1"}
             if setting == "explicit":
@@ -291,7 +291,7 @@ class TestR3Identity(Base):
             before = env.copy()
             with self.subTest(path=path, setting=setting):
                 if expected is None:
-                    with self.assertRaisesRegex(state_db.RepoUnreadable, "enclosing repository"):
+                    with self.assertRaisesRegex(state_db.RepoUnreadable, refusal):
                         state_db.repo_identity(path, env=env)
                 else:
                     self.assertEqual(state_db.repo_identity(path, env=env), expected)
@@ -309,6 +309,51 @@ class TestR3Identity(Base):
                     self.git(parent, "init", "-q", "--bare", "--object-format=" + fmt, name)
                     want = state_db.Identity(str(bare), "git") if parent == self.tmp else None
                     self.identities(bare, want)
+
+    def test_r3_literal_git_keeps_checkout_metadata_and_refuses_enclosed_bare(self):
+        self.git(self.home, "init", "-q")
+        for fmt in ("sha1", "sha256"):
+            option = "--object-format=" + fmt
+            main = self.home / fmt
+            self.git(self.home, "init", "-q", option, str(main))
+            metadata = main / ".git"
+            self.identities(metadata, state_db.Identity(str(metadata), "git"))
+            for parent in (self.tmp, self.home):
+                bare = parent / (fmt + "-literal") / ".git"
+                self.git(parent, "init", "-q", "--bare", option, str(bare))
+                want = state_db.Identity(str(bare), "git") if parent == self.tmp else None
+                self.identities(bare, want, "enclosing repository.*bare source")
+                other = bare.with_name(".GIT")
+                if other.exists():
+                    self.identities(other, want, "enclosing repository.*bare source")
+                else:
+                    other = parent / (fmt + "-upper") / ".GIT"
+                    self.git(parent, "init", "-q", "--bare", option, str(other))
+                    upper = state_db.Identity(str(other), "git") if parent == self.tmp else None
+                    self.identities(other, upper)
+
+    def test_r3_enclosed_metadata_uses_one_read_and_keeps_path_bytes(self):
+        self.git(self.home, "init", "-q")
+        main = self.records(self.home / "nested", repo=True)
+        common = self.tmp / "line\nbreak\n"
+        common.mkdir()
+        answer = b"false\n" + os.fsencode(common) + b"\n"
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, answer)) as run:
+            self.assertEqual(state_db.repo_identity(main / ".git", timeout=2),
+                             state_db.Identity(str(common), "git"))
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(args[0][-3:], ["rev-parse", "--is-bare-repository", "--git-common-dir"])
+        self.assertFalse(any(word.startswith("--git-dir") for word in args[0]))
+        self.assertLessEqual(kwargs["timeout"], 2)
+
+        for output, error in ((b"unknown\n.\n", state_db.RepoUnreadable),
+                              (b"false\n\xff\n", state_db.InvalidEncoding)):
+            result = subprocess.CompletedProcess([], 0, output)
+            with mock.patch.object(subprocess, "run", return_value=result):
+                with self.assertRaises(error):
+                    state_db.repo_identity(main / ".git")
 
     def test_r3_a_bare_source_inside_another_bare_repository(self):
         self.git(self.tmp, "init", "-q", "--bare", "outside")
@@ -330,7 +375,9 @@ class TestR3Identity(Base):
                 self.git(self.home, "clone", "-q", *args, str(source), str(main))
                 self.git(main, "worktree", "add", "-q", "--detach", str(linked))
                 want = state_db.Identity(str(common), "git")
-                if not separate:
+                if separate:
+                    self.identities(common, None, "enclosing repository.*metadata.*working checkout")
+                else:
                     self.identities(common, want)
                 for top in (main, linked):
                     (top / "sub").mkdir()

@@ -52,7 +52,7 @@ import time
 import urllib.parse
 from collections import namedtuple
 
-from .gitguard import GIT_LOCATION_VARS, identity_read
+from .gitguard import GIT_LOCATION_VARS, IdentityRefused, identity_read
 
 SCHEMA_VERSION = 3
 IDENTITY_TIMEOUT = 10                   # seconds one `git rev-parse` may take
@@ -831,7 +831,8 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
     """The repository `root` belongs to (R3): kind `git`, the disk-spelled real path of
     `git rev-parse --git-common-dir` joined to `root`, so a linked worktree gives its main
     repository's and a standalone owned bare repository its folder. An enclosing repository
-    rules out a bare source. Kind `folder` gives the root's disk-spelled real
+    rules out a bare source. In that case separate Git metadata cannot be verified directly,
+    so supply the working checkout. Kind `folder` gives the root's disk-spelled real
     path, only where git exits 128 with `not a git repository` and no `.git` entry is at the
     root or above it. Any other outcome raises `RepoUnreadable`; a root or a path that is not
     UTF-8 or holds a NUL raises `InvalidEncoding`. git runs with the caller's environment
@@ -848,6 +849,8 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
     _check_text("the root", root)
     try:
         proc = identity_read(root, env, timeout)
+    except IdentityRefused as err:
+        raise RepoUnreadable("%s: %s" % (root, err)) from None
     except FileNotFoundError:
         raise RepoUnreadable("no git on PATH to read %s" % root) from None
     except subprocess.TimeoutExpired:

@@ -29,13 +29,28 @@ def _shape(folder):
         _has(folder, "commondir") or _has(folder, "objects") and _has(folder, "refs"))
 
 
-def _enclosed(root, real):
+class IdentityRefused(Exception):
+    """The supplied directory cannot be used as a repository identity."""
+
+
+def _context(root, real, source):
+    """Is this directory itself a .git entry? Is another repository above it?
+    Compare entries on disk so case aliases follow the volume's rules."""
+    literal = enclosed = False
     for path in {os.path.abspath(root), real}:
         while path != os.path.dirname(path):
             path = os.path.dirname(path)
-            if _has(path, ".git") or _shape(path):
-                return True
-    return False
+            if _shape(path):
+                enclosed = True
+            try:
+                dot = os.lstat(os.path.join(path, ".git"))
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(dot, source):
+                literal = True
+            else:
+                enclosed = True
+    return literal, enclosed
 
 
 def identity_read(root, env, timeout):
@@ -50,18 +65,35 @@ def identity_read(root, env, timeout):
            "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
            "-c", "log.showSignature=false"]
     real = os.path.realpath(root)
-    # A checkout's own .git directory stays under Git's discovery and ownership
-    # checks. Never take a linked worktree's commondir as a standalone source.
-    if (os.path.basename(real).casefold() != ".git" and _shape(real)
-            and not _has(real, ".git") and not _has(real, "commondir")):
-        if os.lstat(real).st_uid != os.getuid():
-            raise PermissionError("the repository is owned by another user")
-        if _enclosed(root, real):
-            raise PermissionError("an enclosing repository prevents using this bare source")
-        cmd.append("--git-dir=" + real)
-    cmd.extend(("rev-parse", "--git-common-dir"))
+    check_bare = False
+    if _shape(real) and not _has(real, ".git") and not _has(real, "commondir"):
+        source = os.lstat(real)
+        if source.st_uid != os.getuid():
+            raise IdentityRefused("the repository is owned by another user")
+        literal, enclosed = _context(root, real, source)
+        if literal:
+            # Leave .git to discovery. Bare status can only rule a source out.
+            check_bare = enclosed
+        elif enclosed:
+            raise IdentityRefused("an enclosing repository prevents verifying this directory "
+                                  "as a bare source or separate Git metadata. For separate "
+                                  "metadata, use the working checkout")
+        else:
+            cmd.append("--git-dir=" + real)
+    cmd.append("rev-parse")
+    if check_bare:
+        cmd.append("--is-bare-repository")
+    cmd.append("--git-common-dir")
     left = deadline - time.monotonic()
     if left <= 0:
         raise subprocess.TimeoutExpired(cmd, timeout)
-    return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, env=run_env, timeout=left)
+    if check_bare and proc.returncode == 0:
+        status, sep, path = proc.stdout.partition(b"\n")
+        if status == b"true":
+            raise IdentityRefused("an enclosing repository prevents using this bare source")
+        if status != b"false" or not sep:
+            raise IdentityRefused("git did not report whether the repository is bare")
+        proc.stdout = path
+    return proc
