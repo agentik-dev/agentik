@@ -20,7 +20,8 @@ from world import world  # noqa: E402
 from gherkin_run import step  # noqa: E402
 
 GATE = r'''
-import os, sys, time
+import os, subprocess, sys, time
+reap_code = getattr(getattr(subprocess.Popen, "_wait", None), "__code__", None)
 from claude_session import cli, gate
 log = os.environ.get("FEATURE_GATE_WAITS")
 if log:                     # 29.5 (review 1 F3, review 2 F3): each wait the verb takes, and on
@@ -43,7 +44,12 @@ if log:                     # 29.5 (review 1 F3, review 2 F3): each wait the ver
     gate.wait, gate.wait_chain = logged(gate.wait), logged(gate.wait_chain)
 
     def noted_sleep(s):
-        note("sleep", inside[-1] if inside else "-", s)
+        # time is shared. Only the immediate caller can identify Popen's timed reap.
+        try:
+            reaping = reap_code is not None and sys._getframe(1).f_code is reap_code
+        except Exception:  # Keep observing if frame access is unavailable.
+            reaping = False
+        note("reap" if reaping else "sleep", inside[-1] if inside else "-", s)
         sleep(s)
     time.sleep = noted_sleep
     began = time.monotonic()
@@ -242,7 +248,7 @@ def asked_of_held(ctx, words):
 
 def child_log(ctx):
     """The child's log, each line as its words: `wait <id>`, `wait_chain <id>`,
-    `sleep <id or -> <seconds>` and `main - <seconds>`."""
+    `sleep <id or -> <seconds>`, `reap <id or -> <seconds>` and `main - <seconds>`."""
     if not os.path.exists(ctx.waits):
         return []
     with open(ctx.waits) as f:
