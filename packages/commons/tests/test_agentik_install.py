@@ -2,6 +2,8 @@
 temp HOME under PATH=/usr/bin:/bin they freeze, write a launcher that runs --version, prune, and
 refuse backward, on the interpreter a bare Mac has. Nothing here writes outside its temp folder."""
 import ast
+import contextlib
+import io
 import importlib.util
 import json
 import os
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "scripts" / "agentik_install.py"
@@ -102,8 +105,8 @@ class Generic(Base):
     def test_freezes_and_the_launcher_runs_version(self):
         plugin = self.plugin()
         out = self.install(plugin)
-        self.assertTrue(out.startswith("Placed ~/.local/bin/agentik-x 1.0.0 and ~/.local/bin/agentik."), out)
-        self.assertNotIn("links to it", out)
+        self.assertTrue(out.startswith("Placed ~/.local/bin/agentik-x 1.0.0 and ~/.local/bin/agentik"), out)
+        self.assertNotIn("  link", out)
         tree = self.share() / self.trees()[0]
         self.assertTrue(re.fullmatch(r"[0-9a-f]{40}", tree.name))
         self.assertEqual(sorted(os.listdir(tree)), sorted(
@@ -148,7 +151,7 @@ class Generic(Base):
             os.utime(old, (1000 + n, 1000 + n))
         out = self.install(plugin)
         tree = self.run_tool(self.bin(), "file")[1].strip().split("/")[-2]
-        if "keeping every tree" in out:     # a machine whose ps shows no environment fails safe
+        if "all trees kept" in out:     # a machine whose ps shows no environment fails safe
             self.assertEqual(len(self.trees()), 6)
         else:
             self.assertIn("prune-trees: removed 3, kept 3", out)
@@ -169,7 +172,7 @@ class Generic(Base):
                 before = door.read_bytes()
                 out = self.install(plugin)
                 self.assertEqual(door.read_bytes(), ours if moves else before)
-                self.assertEqual("left alone" in out, says, out)
+                self.assertEqual("kept unchanged" in out, says, out)
 
     def test_the_launcher_and_names_read_a_conf_alike(self):
         body = conf("agentik-x").replace("runner=agentik-x\n", "") + "runner=agentik-x"
@@ -266,8 +269,9 @@ class Generic(Base):
         code, out, err = self.refresh(newer)
         os.chmod(share, 0o755)
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("agentik-x: the launcher did not move to 1.1.0", out)
-        self.assertIn("run /x:install-cli", out)
+        self.assertIn("agentik-x: failed to update launcher to 1.1.0", out)
+        self.assertIn("Launcher unchanged.", out)
+        self.assertIn("in Claude Code, run /x:install-cli", out)
         self.assertEqual(self.run_tool(self.bin(), "--version")[1], "1.0.0\n")
 
     # ---- what is gone ----
@@ -279,10 +283,10 @@ class Generic(Base):
         shutil.rmtree(tree)
         code, out, err = self.run_tool(self.bin(), "status")
         self.assertEqual((code, out), (3, ""))
-        self.assertIn("run /x:install-cli", err)
+        self.assertIn("in Claude Code, run /x:install-cli", err)
         code, out, err = self.run_tool(self.bin(), "hook", "SessionStart")
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("run /x:install-cli", json.loads(out)["systemMessage"])
+        self.assertEqual(json.loads(out), {"systemMessage": "agentik-x: %s is gone; run /x:install-cli" % tree})
         marker = self.home / ".local/state/agentik-x/install-needed"
         self.assertEqual(marker.read_text().strip(), str(tree))
         code, out, err = self.run_tool(self.bin(), "hook", "Stop")
@@ -295,7 +299,10 @@ class Generic(Base):
         self.install(plugin)
         none = {"AGENTIK_PYTHON": "/nonexistent", "PATH": str(self.home / "empty")}
         for path in (self.bin(), plugin / "bin" / "agentik-x"):
-            self.assertEqual(self.run_tool(path, "status", env=none)[0], 3)
+            code, out, err = self.run_tool(path, "status", env=none)
+            self.assertEqual((code, out), (3, ""))
+            self.assertIn("Python 3", err)
+            self.assertIn("set AGENTIK_PYTHON", err)
             self.assertEqual(self.run_tool(path, "hook", "Stop", env=none)[0], 0)
             code, out, _ = self.run_tool(path, "hook", "SessionStart", env=none)
             self.assertEqual(code, 0)
@@ -318,7 +325,7 @@ class Generic(Base):
     def test_an_old_name_link_is_refreshed_only_where_one_stands_and_the_marker(self):
         plugin = self.plugin(old_name="agentik-oldx", old_state="agentik-oldstate")
         out = self.install(plugin)
-        self.assertNotIn("links to it", out)
+        self.assertNotIn("  link", out)
         self.assertEqual(sorted(p.name for p in self.bin().parent.iterdir()), ["agentik", "agentik-x"])
         self.assertIsNone(self.dry_link(plugin))
         old = self.home / ".local/state/agentik-oldstate"
@@ -331,7 +338,7 @@ class Generic(Base):
         link = self.bin("agentik-oldx")
         os.symlink(str(self.home / "gone"), str(link))
         self.assertEqual(self.dry_link(plugin), str(link))
-        self.assertIn("links to it", self.install(plugin))
+        self.assertIn("  link        ~/.local/bin/agentik-oldx -> agentik-x", self.install(plugin))
         self.assertEqual(os.readlink(link), "agentik-x")
         self.assertEqual(self.run_tool(link, "--version")[1], "1.0.0\n")
 
@@ -339,11 +346,11 @@ class Generic(Base):
         plugin, path = self.plugin(old_name="agentik-oldx"), self.bin("agentik-oldx")
         path.parent.mkdir(parents=True)
         path.write_text("mine\n")
-        self.assertNotIn("links to it", self.install(plugin))
+        self.assertNotIn("  link", self.install(plugin))
         self.assertEqual((path.is_symlink(), path.read_bytes()), (False, b"mine\n"))
         path.unlink()
         path.mkdir()
-        self.assertNotIn("links to it", self.install(plugin))
+        self.assertNotIn("  link", self.install(plugin))
         self.assertTrue(path.is_dir() and not path.is_symlink())
 
     def test_the_plugin_launcher_with_no_names_or_no_runner(self):
@@ -353,11 +360,18 @@ class Generic(Base):
                 plugin = self.plugin()
                 (plugin / "lib" / missing).unlink()
                 launcher = plugin / "bin" / "agentik-x"
-                self.assertEqual(self.run_tool(launcher, "status")[0], 3)
+                code, out, err = self.run_tool(launcher, "status")
+                self.assertEqual((code, out), (3, ""))
+                self.assertIn("lib/" + missing, err)
+                self.assertIn("reinstall the plugin", err)
                 self.assertEqual(self.run_tool(launcher, "hook", "PreToolUse"), (0, "", ""))
                 code, out, _ = self.run_tool(launcher, "hook", "SessionStart")
                 self.assertEqual(code, 0)
-                self.assertIn("agentik-x: no ", json.loads(out)["systemMessage"])
+                reason = "no names" if missing == "agentik-tool.conf" else "no runner"
+                self.assertEqual(json.loads(out), {
+                    "systemMessage": "agentik-x: %s in this plugin, at lib/%s; its hooks do nothing"
+                                     % (reason, missing),
+                })
 
     def test_a_malformed_conf_refuses_and_writes_nothing(self):
         for text in ("", "tool_name=agentik-x\n", conf("agentik-x") + "extra=1\n",
@@ -403,6 +417,41 @@ class Text(unittest.TestCase):
         self.assertIn("/t/__APPLE__", text)
         self.assertIn("1.0.0-__TREE__", text)
         self.assertNotIn("__NAME__", text)
+
+    def test_install_failure_uses_the_shared_writer_without_a_catalogue(self):
+        class Screen(io.StringIO):
+            def isatty(self):
+                return True
+
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(mod, "_lib", return_value=folder), \
+                mock.patch.object(sys, "path", [str(ROOT / "lib")] + sys.path):
+            Path(folder, mod.CONF).write_text("tool_name=agentik-x\n")
+            env = {"TERM": "xterm-256color", "LANG": "en_US.UTF-8", "COLUMNS": "120"}
+
+            def failure(stream, **settings):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stream):
+                    self.assertEqual(mod.install_cli(env=dict(env, **settings)), 1)
+                self.assertEqual(out.getvalue(), "")
+                message = stream.getvalue()
+                self.assertIn("missing required keys", message)
+                self.assertIn("remedy, runner, old_name, old_state", message)
+                self.assertIn("agentik-tool.conf", message)
+                self.assertIn("reinstall the plugin", message)
+                return message
+
+            plain = failure(io.StringIO())
+            self.assertNotIn("\x1b", plain)
+            self.assertNotIn("│", plain)
+            ascii_only = failure(Screen(), LC_ALL="C", NO_COLOR="1")
+            self.assertTrue(ascii_only.startswith("x install-cli"), ascii_only)
+            self.assertIn("| changed", ascii_only)
+            colored = failure(Screen())
+            self.assertIn("\x1b[", colored)
+            mono = failure(Screen(), NO_COLOR="1")
+            self.assertIn("│ changed", mono)
+            self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", colored), mono)
 
 
 class Prune(unittest.TestCase):
@@ -456,15 +505,19 @@ class Prune(unittest.TestCase):
         for body in ("exit 1", "echo no environment here"):
             code, lines = self.mod.prune(self.share, "new", keep=1, ps=self.ps(body))
             self.assertEqual(code, 0)
-            self.assertIn("keeping every tree", lines[-1])
+            self.assertIn("all trees kept", lines[-1])
             self.assertEqual(len(self.names()), 6)
         code, lines = self.mod.prune(self.share, "new", keep=1, ps=str(self.dir / "nosuch"))
-        self.assertIn("keeping every tree", lines[-1])
+        self.assertIn("all trees kept", lines[-1])
 
     def test_a_bad_new_is_usage(self):
         for new in ("nosuch", "../share", "", "."):
-            self.assertEqual(self.mod.prune(self.share, new, ps="false")[0], 2, new)
-        self.assertEqual(self.mod.prune(self.share, "new", keep=0, ps="false")[0], 2)
+            code, lines = self.mod.prune(self.share, new, ps="false")
+            self.assertEqual(code, 2, new)
+            self.assertIn("not a tree directory", lines[0])
+        code, lines = self.mod.prune(self.share, "new", keep=0, ps="false")
+        self.assertEqual(code, 2)
+        self.assertIn("keep must be at least 1", lines[0])
 
 
 if __name__ == "__main__":
