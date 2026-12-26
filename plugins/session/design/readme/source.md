@@ -199,7 +199,7 @@ See `CODEX.md` for `run --harness codex`, the meter, explicit continuous assignm
 
 ## Status
 
-Status: version `v2.0.0-alpha.412`, rendered `2026-12-25`, `13500` tests in the suite.
+Status: version `v2.0.0-alpha.413`, rendered `2026-12-26`, `13532` tests in the suite.
 
 ## Credit
 
