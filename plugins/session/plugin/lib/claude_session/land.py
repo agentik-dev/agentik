@@ -329,14 +329,6 @@ def _below_top(tree):
     return read(tree, "rev-parse", "--show-prefix", env=bare_env()) != (0, "")
 
 
-def subdirectory_check(rec):
-    """Older in-place records have no scope marker. Check the folder if it still
-    exists. A removed publish worktree remains eligible under the usual rules."""
-    where = rec.get("worktree")
-    return rec.get("subdirectory") or ("checkout" not in rec and isinstance(where, str)
-                                       and os.path.isdir(where) and _below_top(where))
-
-
 def run_check(tree, root=None, gid=None, log=None):
     """R1, the one function: `make check` in `tree`, without the eight names `main` drops, the
     fresh mark, or a name of `gate.check_drop`; its output on stderr, as every step's. With a
@@ -357,8 +349,8 @@ def run_check(tree, root=None, gid=None, log=None):
                "uid": os.getuid(), "tools": tools_of(env), "env": env_digest(env)}
     # A Makefile below the root cannot select or prove the repository's components.
     local = _below_top(tree)
-    if local and rec is not None:
-        rec["subdirectory"] = True
+    if rec is not None:
+        rec["subdirectory"] = local
     chosen = Selection(tree, None if local else _rev(tree, "HEAD^{commit}"),
                        _rev(tree, MAIN + "^{commit}"))
     return _recorded(tree, env, path, rec, _dirt, root, gid, log, chosen)
@@ -427,10 +419,12 @@ def _safe_directories(wait=None):
 def _config_read(repo, *args, safe=True):
     """A git read of the key's file, as bytes, in an environment that holds no other `GIT_*` name
     and nothing of the user's configuration but, with `safe`, the folders it allows
-    (`_safe_directories`, P2-12): (exit, stdout, the first line of stderr)."""
+    (`_safe_directories`, P2-12): (exit, stdout, the first line of stderr). A `repo` that is
+    itself a repository, as the common directory of a bare one, is named (`own_git_dir`)."""
     import subprocess
     from agentik_runner import checkout
-    p = subprocess.run(("git",) + _runner.GIT_SAFE + args, cwd=repo, stdin=subprocess.DEVNULL,
+    p = subprocess.run(("git",) + _runner.GIT_SAFE + _runner.own_git_dir(repo) + args, cwd=repo,
+                       stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        env=checkout.environment(os.environ, _safe_directories() if safe else None,
                                                 ()))
@@ -466,6 +460,7 @@ def main_commit(repo):
             return None
     except (OSError, ValueError) as gone:
         raise CheckoutError(2, "cannot read %s: %s" % (MAIN, gone))
+    err = _runner.enclosed_bare_error(repo, err)
     raise CheckoutError(2, "%s in %s names no commit that can be read%s"
                         % (MAIN, repo, err and ": " + err))
 
@@ -530,7 +525,8 @@ def key_reader(wait):
     main holds the key, as `main_commit` and `commit_form` read it, and False for whatever they
     refuse. All its reads together end within `wait` seconds, and each repository after that is
     False unread. One git process reads the user's safe directories, once, and two each
-    repository: main's commit by its full name, then the key's file at that commit."""
+    repository, three a bare one: main's commit by its full name, then the key's file at that
+    commit."""
     import subprocess
     import time
     from agentik_runner import checkout
@@ -554,12 +550,15 @@ def key_reader(wait):
     def key_on(repo):
         if not safe:
             safe.append(_safe_directories(left()))
-        p = git(repo, *_MAIN_LISTING)
+        named, p = (), git(repo, *_MAIN_LISTING)
+        if p.returncode == 128:     # git has answered, so the folder does: a bare one is named
+            named = _runner.own_git_dir(repo)
+            p = git(repo, *named, *_MAIN_LISTING) if named else p
         held = _main_held(p.stdout)
         if p.returncode != 0 or not held:
             return False
         at = held + "^{commit}:"
-        p = git(repo, "cat-file", "--batch", given="%s%s\n%s%s\n" % (at, folder, at, CONFIG))
+        p = git(repo, *named, "cat-file", "--batch", given="%s%s\n%s%s\n" % (at, folder, at, CONFIG))
         tree, rest = _batched(p.stdout, b"tree")
         blob, _ = _batched(rest, b"blob")
         # The folder's rows, `<mode> <name>\0<id>`, say whether the entry is a regular file.
@@ -599,6 +598,56 @@ def common_dir(tree):
     return os.path.realpath(common) if code == 0 and common else None
 
 
+def _nonbare_listing(repo, common):
+    """Git lists the common folder first for separate metadata, even from a linked tree.
+    The linked tree itself answers false to --is-bare-repository in both layouts."""
+    code, out, _ = _config_read(repo, "worktree", "list", "--porcelain", "-z", safe=False)
+    blocks = [b.split(b"\0") for b in out.split(b"\0\0") if b]
+    if code or not blocks or b"bare" in blocks[0] \
+            or blocks[0][0] != b"worktree " + os.fsencode(common):
+        return []
+    return [b[0] for b in blocks]
+
+
+def _separate_common(tree, common):
+    """Verify the checkout's gitfile and Git's own registration without safe.directory.
+    The primary checkout points straight at its metadata. Linked trees must also be
+    registered there, with a pointer back to the selected tree."""
+    from . import gate
+    dot = os.path.join(tree, ".git")
+    selected = _runner.CheckoutCommon(common, gate._stat_key(common))
+    try:
+        if not selected.matches() or any(os.lstat(p).st_uid != os.getuid() for p in (tree, dot)):
+            return None
+        code, out, _ = _config_read(tree, "rev-parse", "--absolute-git-dir", safe=False)
+        gitdir = os.path.realpath(os.fsdecode(out.removesuffix(b"\n")))
+        pointed = gate._common_dir(tree)
+        if code or not _runner._leads_to(dot, gitdir) \
+                or not pointed or os.path.realpath(pointed) != common:
+            return None
+        code, out, _ = _config_read(tree, "rev-parse", "--path-format=absolute",
+                                    "--git-common-dir", safe=False)
+        if code or os.path.realpath(os.fsdecode(out.removesuffix(b"\n"))) != common:
+            return None
+        listed = _nonbare_listing(tree, common)
+        if not listed:
+            return None
+        if gitdir != common:
+            registrations = os.path.join(common, "worktrees")
+            back = os.path.join(gitdir, "gitdir")
+            paths = (registrations, gitdir, back, os.path.join(gitdir, "commondir"))
+            if os.path.dirname(gitdir) != registrations \
+                    or b"worktree " + os.fsencode(tree) not in listed[1:] \
+                    or any(os.path.islink(p) or os.lstat(p).st_uid != os.getuid() for p in paths):
+                return None
+            target = (gate._short_read(back) or "").rstrip("\n")
+            if not target or os.path.realpath(os.path.join(gitdir, target)) != dot:
+                return None
+        return selected if selected.matches() else None
+    except (OSError, ValueError):
+        return None
+
+
 def queued_form(tree):
     """P2-2: what `gate run --check` puts after the worktree `tree` in its job: the head and the
     repository's common directory where the key is on at main, else nothing. `Red`, code 2, for a
@@ -621,6 +670,12 @@ def queued_form(tree):
         raise Red("checkout", 2, "cannot read the head of " + tree)
     code, _, err = _config_read(common, "rev-parse", "--git-dir", safe=False)
     if code != 0:
+        why = _runner.enclosed_bare_error(common, err)
+        if why != err:
+            selected = _separate_common(tree, common)
+            if selected is not None:
+                return [head, selected]
+            raise Red("checkout", 2, why)
         raise Red("checkout", 2, "main holds gate.checkout: commit, and no checkout can be made of "
                                  "%s, which git does not read without the user's configuration, as "
                                  "where it is another user's: %s" % (common, err))
@@ -774,6 +829,25 @@ def check_commit(worktree, sha, common, root, gid, log=None, main=None):
         made.remove()                                   # one that fails is a line in the log
 
 
+def _job_common(root, gid, argv):
+    """Only the matching private queue entry can attest to a separate common directory.
+    Never look up the original worktree again: it may have moved or gone."""
+    from agentik_runner.checkout import CheckoutError
+    from . import gate
+    entry = gate._load(gate._queue(root) / (gid + ".json"))
+    if not entry or entry.get("separate_git_dir") is not True:
+        return argv[2]
+    selected = _runner.CheckoutCommon(argv[2], entry.get("key"))
+    try:
+        if entry.get("id") == gid and entry.get("repo") == argv[0] \
+                and gate.commit_check(entry.get("command")) == tuple(argv) \
+                and selected.matches() and _nonbare_listing(selected, selected):
+            return selected
+    except OSError:
+        pass
+    raise CheckoutError(2, "cannot verify the queued checkout's common directory: " + selected)
+
+
 def check_main(argv, root, gid):
     """`gate run --check --in-job <worktree>`, the job (R3): the one function there, the
     gate's SIGTERM as a landing's (124, the record's end written); exit make's code. With a sha
@@ -785,7 +859,7 @@ def check_main(argv, root, gid):
         os.environ.pop(name, None)
     try:
         if len(argv) == 3:
-            code, _ = check_commit(argv[0], argv[1], argv[2], root, gid)
+            code, _ = check_commit(argv[0], argv[1], _job_common(root, gid, argv), root, gid)
         else:
             code, _ = run_check(os.path.realpath(argv[0]), root, gid)
     except CheckoutError as err:
@@ -1183,7 +1257,7 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     elif rec.get("links") != links_of(tree, names):
         return None, "%s's links differ now" % gid
     local = not form and _below_top(tree)
-    if (local and main) or local != bool(rec.get("subdirectory")):
+    if (local and main) or rec.get("subdirectory", False) is not local:
         return None, "%s checked only a subdirectory" % gid
     since, _, own = over(tree, head, ours if main else _rev(tree, MAIN + "^{commit}"))
     if not local and (own or main and coverage(rec) != {}):
@@ -1236,7 +1310,7 @@ def _form_venvs(rec):
     {...}}`; None for any other record."""
     held = rec.get("checkout")
     if not isinstance(held, dict) or type(held.get("form")) is not int or held["form"] != FORM \
-            or not isinstance(held.get("venvs"), dict):
+            or not isinstance(held.get("venvs"), dict) or "subdirectory" in rec:
         return None
     return held["venvs"]
 

@@ -412,7 +412,7 @@ class MakingTest(Base):
         real = checkout._git
 
         def full(cwd, *args, **kw):
-            if args[:2] == ("worktree", "add"):
+            if "worktree" in args and "add" in args:
                 return 128, "", "fatal: No space left on device"
             return real(cwd, *args, **kw)
 
@@ -473,6 +473,228 @@ class Sha256Test(Base):
         self.assertEqual(made.empty_tree, hashlib.sha256(b"tree 0\0").hexdigest())
         env = made.environment(self.env, None, scan=True)
         self.git(made.tree, "check-attr", "-a", "a.txt", env=env)
+
+
+EXPLICIT = ("-c", "safe.bareRepository=explicit")
+
+
+class NamedTest(Base):
+    """Row s1-git-embedded-bare-repository, A1 and A2: every call that enters a bare repository
+    names it, so each works where git takes none that it finds by folder."""
+
+    def setUp(self):
+        super().setUp()
+        safe = tuple(checkout.GIT_SAFE)
+        forced = mock.patch.object(checkout, "GIT_SAFE",
+                                   safe if EXPLICIT[1] in safe else safe + EXPLICIT)
+        forced.start()
+        self.addCleanup(forced.stop)
+
+    def refs(self, repo):
+        return self.git(self.tmp, "--git-dir", repo, "for-each-ref", "refs/agentik/")
+
+    def bare(self, name):
+        """A bare repository of `name`, its two branches the source's."""
+        path = os.path.join(self.tmp, name)
+        self.git(self.tmp, "clone", "-q", "--bare", self.repo, path)
+        return path
+
+    def test_a_checkout_is_made_confirmed_and_released(self):
+        made = self.make()
+        self.assertEqual(self.git(made.tree, "rev-parse", "HEAD", "refs/heads/main").split(),
+                         [self.sha, self.main])
+        self.assertEqual(self.git(made.tree, "status", "--porcelain"), "")
+        self.assertEqual(made.changed(), [])
+        self.assertNotEqual(self.refs(os.path.join(self.repo, ".git")), "")
+        self.assertTrue(made.remove())
+        self.assertEqual(self.refs(os.path.join(self.repo, ".git")), "")
+        self.assertEqual((os.listdir(self.root), self.lines), ([], []))
+
+    def test_the_empty_tree_is_the_formats_own(self):
+        made = self.make()
+        want = self.git(self.tmp, "--git-dir", made.repo, "mktree")      # its input is empty
+        self.assertEqual((made.empty_tree, len(want)), (want, len(self.sha)))
+
+
+    # -- A3: a source that is itself a bare repository, whatever its name
+
+    def held_listed_let_go(self, source, common):
+        for n in "a first job", "the next, once the first one's ref is gone":
+            made = self.make(source=source)
+            self.assertEqual((made.common, data(os.path.join(made.tree, "b.txt"))),
+                             (common, b"two\n"), n)
+            self.assertEqual(self.refs(common), "%s commit\trefs/agentik/gate/%s/%s"
+                             % (self.sha, GID, os.path.basename(self.root)))
+            self.assertTrue(made.remove())
+            self.assertEqual((self.refs(common), self.lines), ("", []))
+        return made
+
+    def test_a_bare_source_of_any_name_is_held_listed_and_let_go(self):
+        for name in "src.git", "store":
+            with self.subTest(name):
+                bare = self.bare(name)
+                self.assertEqual(self.held_listed_let_go(bare, bare).checkouts, [])
+
+    def test_a_bare_sources_ref_of_another_job_is_seen(self):
+        bare = self.bare("store")
+        self.git(self.tmp, "--git-dir", bare, "update-ref", "refs/agentik/gate/%s/x" % GID,
+                 self.sha)
+        self.refused(1, "another job's", source=bare)
+
+    def test_a_worktree_of_a_bare_repository_is_a_source(self):
+        bare, linked = self.bare("store"), os.path.join(self.tmp, "linked")
+        self.git(self.tmp, "--git-dir", bare, "worktree", "add", "-q", linked, "work")
+        for source in linked, bare:
+            self.assertEqual(self.held_listed_let_go(source, bare).checkouts, [linked])
+
+    def test_a_git_folder_apart_from_its_checkout_is_a_source(self):
+        apart, folder = os.path.join(self.tmp, "apart"), os.path.join(self.tmp, "folder")
+        self.git(self.tmp, "clone", "-q", "--separate-git-dir", folder, "-b", "work", self.repo,
+                 apart)
+        self.git(apart, "branch", "-q", "main", self.main)
+        for source in apart, folder:
+            self.held_listed_let_go(source, folder)
+
+    def test_a_bare_repository_that_the_git_file_beside_it_names_is_a_source(self):
+        bare = self.bare(os.path.join("project", ".bare"))
+        text(os.path.join(self.tmp, "project", ".git"), "gitdir: ./.bare\n")
+        self.held_listed_let_go(bare, bare)
+
+    def test_an_enclosing_repository_explains_the_refusal(self):
+        self.git(self.home, "init", "-q", "-b", "main")
+        bare = self.bare(os.path.join(self.home, "store"))
+        self.refused(2, "enclosing repository", source=bare)
+        self.refused(2, "cannot use bare repository", source=bare)
+        self.assertEqual(self.refs(bare), "")
+
+    def test_a_bare_repository_below_a_checkout_is_no_source(self):
+        """A commit may have brought it there: git refuses it, with nothing made."""
+        beside = self.bare(os.path.join("repo", "part", "store"))
+        self.refused(2, "bare", source=beside)
+        text(os.path.join(self.repo, "part", ".git"), "gitdir: store\n")
+        self.refused(2, "bare", source=beside)
+        os.symlink(self.bare("outside"), os.path.join(self.repo, "link"))
+        self.refused(2, "bare", source=os.path.join(self.repo, "link"))
+
+
+class PairTest(Base):
+    """A4: the pair is on every git call of the module, and in no environment it gives."""
+
+    def test_each_git_call_of_a_making_a_removal_and_a_sweep_holds_the_pair(self):
+        real, calls = subprocess.run, []
+
+        def run(argv, *args, **kw):
+            if argv[0] == "git":
+                calls.append(tuple(argv))
+            return real(argv, *args, **kw)
+
+        venv = os.path.join(self.repo, ".venv")
+        os.makedirs(venv)
+        text(os.path.join(venv, "pyvenv.cfg"), "home = /usr/bin\n")
+        with mock.patch.object(subprocess, "run", run):
+            made = self.make(links=lambda tree: [".venv"])
+            self.assertEqual(made.changed(), [])
+            checkout.digests(self.repo, [".venv"])
+            checkout.environment_now(self.repo, self.env, None)
+            made.remove()
+            self.make()
+            checkout.sweep(self.root, set, self.lines.append)
+        for verb in ("for-each-ref", "update-ref", "hash-object", "worktree", "ls-files", "init",
+                     "check-ignore", "status", "config"):
+            self.assertTrue([c for c in calls if verb in c], verb)
+        safe = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null") + EXPLICIT
+        for call in calls:
+            self.assertEqual(call[1:7], safe, call)
+        self.assertEqual((checkout.GIT_SAFE, land.GIT_SAFE), (safe, safe))
+
+    def test_the_environment_of_a_check_gains_nothing(self):
+        """The refuter's F1: a check's own git still takes a bare repository it finds."""
+        made, bare = self.make(), os.path.join(self.tmp, "store")
+        self.git(self.tmp, "init", "-q", "--bare", bare)
+        held = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}
+        for barrier, first in ((None, []), (held, [("a.b", "c")])):
+            for scan in False, True:
+                env = made.environment(self.env, barrier, scan=scan)
+                self.assertEqual(pairs(env), first + FOUR)
+                self.assertEqual({k for k in env if not k.startswith("GIT_CONFIG_")} - set(self.env),
+                                 {"GIT_ATTR_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",
+                                  "GOWORK", "GOENV", "PWD"} | ({"GIT_ATTR_SOURCE"} if scan
+                                                               else set()))
+                self.assertEqual(self.git(bare, "rev-parse", "--git-dir", env=env), ".")
+
+
+class PlantedTest(Base):
+    """A6: a folder below a checkout's tree in a bare repository's shape, whose config names
+    programs. No call of `checkout` or `land` run in it or below it starts one. `core.fsmonitor`
+    is off in every call; a hook that the config names is off by no setting (settle's
+    `programs_off`), so it is what shows that the folder's config was read."""
+
+    def setUp(self):
+        super().setUp()
+        self.planted = os.path.join(self.repo, "part", "store")
+        self.below = os.path.join(self.planted, "deep", "er")
+        self.marker = os.path.join(self.tmp, "marker")
+        self.git(self.tmp, "clone", "-q", "--bare", self.repo, self.planted)
+        text(os.path.join(self.below, "f"), "")
+        text(os.path.join(self.planted, "Makefile"), "A ?= b\n")
+        said = "#!/bin/sh\necho %s >> '" + self.marker + "'\n"
+        for name in "fsmonitor", "hook":
+            os.chmod(text(os.path.join(self.tmp, name), said % name), 0o755)
+        for key, value in (("core.fsmonitor", os.path.join(self.tmp, "fsmonitor")),
+                           ("core.bare", "false"), ("core.worktree", self.planted),
+                           ("safe.bareRepository", "all"),
+                           ("hook.x.command", os.path.join(self.tmp, "hook"))):
+            self.git(self.tmp, "--git-dir", self.planted, "config", key, value)
+        for event in "reference-transaction", "post-index-change":
+            self.git(self.tmp, "--git-dir", self.planted, "config", "--add", "hook.x.event", event)
+
+    def calls(self):
+        """Each way the two modules start git in a folder that is given: (its name, the call)."""
+        return (
+            ("make", lambda at: checkout.make(at, self.sha, self.main, self.state, GID,
+                                              note=self.lines.append)),
+            ("digests", lambda at: checkout.digests(at, [".venv"])),
+            ("makefile_names", checkout.makefile_names),
+            ("environment_now", lambda at: checkout.environment_now(at, self.env, None)),
+            ("land.read", lambda at: land.read(at, "status")),
+            ("land.read_z", lambda at: land.read_z(at, *land.STATUS)),
+            ("land.git_bytes", lambda at: land.git_bytes(at, *land.STATUS)),
+            ("land.run", lambda at: land.run(at, "git", "add", ":/Makefile")),
+            ("land.intent_to_add", land.intent_to_add),
+            ("land.staged", land.staged),
+            ("land.worktrees", land.worktrees))
+
+    def ran(self, git=None):
+        """{(the call, where): the programs that it started}."""
+        out = {}
+        for name, call in self.calls():
+            for where in self.planted, self.below:
+                os.utime(self.below + "/f")
+                with contextlib.suppress(checkout.CheckoutError, land.Red):
+                    call(where)
+                if os.path.exists(self.marker):
+                    out[name, os.path.relpath(where, self.repo)] = \
+                        sorted(set(data(self.marker).decode().split()))
+                    os.unlink(self.marker)
+        return out
+
+    def test_no_call_in_or_below_a_planted_folder_starts_its_programs(self):
+        self.assertEqual(self.ran(), {})
+
+    def test_the_planted_programs_run_where_git_may_find_the_folder(self):
+        """The control: with the pair's value as git's default, the same calls start them."""
+        def by_folder(module):
+            return mock.patch.object(module, "GIT_SAFE", tuple(
+                "safe.bareRepository=all" if a == EXPLICIT[1] else a for a in module.GIT_SAFE))
+
+        with by_folder(checkout), by_folder(land):
+            ran = self.ran()
+        for call in ("make", "part/store"), ("land.run", "part/store"):
+            self.assertEqual(ran.get(call), ["hook"], ran)
+
+
+class NamedSha256Test(NamedTest):
+    object_format = "sha256"
 
 
 class LeakTest(Base):
@@ -2197,9 +2419,12 @@ class HeldTest(OutsideBase):
 
     def test_no_git_runs_in_a_folder_above_a_source_that_is_no_repository(self):
         """Note 4 of review 9: git looks for a repository above, and this one has the ref."""
-        inner = os.path.join(self.repo, "inner")
+        above = os.path.join(self.tmp, "above")
+        inner = os.path.join(above, "inner")
         self.git(self.tmp, "clone", "-q", "--bare", self.repo, inner)
-        self.make(source=inner)
+        self.make(source=inner)     # nothing is above it yet: a bare one below another is no source
+        shutil.copytree(self.repo, above, symlinks=True, dirs_exist_ok=True)
+        self.repo = above
         self.git(self.repo, "update-ref", self.REF, self.sha)
         shutil.rmtree(inner)
         os.mkdir(inner)

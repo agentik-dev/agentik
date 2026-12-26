@@ -111,6 +111,17 @@ agentik harness session --model pro                    # launch configured host 
 
 ## Interactive handoffs
 
+For `respawn --charter FILE`, compare the committed charter with the draft
+before committing. Preserve each unchecked item and owner wait. For every
+retained worktree include its path, branch, head, reason and next action.
+On an open work refusal restore the complete original item, mark it
+`- [x]` with evidence of completion or write, for example,
+`- [x] original text => transferred: issue 12`. Retry with the reconciled
+charter. The check covers the previous committed version even after further
+draft edits. Put the authorized Next act in its own paragraph. Checklists
+and their continuations stay out of the action sent to a successor. The separate ephemeral and handover files have no Git baseline.
+Checklists describe state and never authorize new work.
+
 Run `agentik session run --host agy` or `agentik session run --host auggie` in a terminal with
 the harness and the host's hooks installed. Each command opts into automatic rotation
 after a completed, idle handoff. The direct `agentik harness session` command retains its
@@ -236,7 +247,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.56`, rendered `2026-12-25`, `925` unittest cases.
+Status: version `0.5.57`, rendered `2026-12-25`, `929` unittest cases.
 
 | Surface | State |
 | --- | --- |

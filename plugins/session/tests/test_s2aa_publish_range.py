@@ -37,7 +37,12 @@ FORMS = pytest.mark.parametrize("key", [ON, None], ids=["checkout", "in-place"])
 
 
 def components(pub, key):
-    """main, published, holds three components: `runner` depends on `commons`, `relay` on none.
+    local_components(pub, key)
+    published(pub)
+
+
+def local_components(pub, key):
+    """main holds three components: `runner` depends on `commons`, `relay` on none.
     Each one's check writes its name and is red where its folder holds `broken`."""
     if key:
         pub.key(key)
@@ -63,7 +68,6 @@ def components(pub, key):
     git(pub.tree, "commit", "-qm", "work: three components")
     pub.join_main()
     forward(pub)
-    published(pub)
 
 
 def published(pub):
@@ -142,15 +146,131 @@ def test_component_directory_checks_are_local(pub, branch):
     assert proved(pub) is None
     # Before coverage and explicit scope, a branch changing a root file appeared
     # to select every component. A surviving subdirectory still proves no root.
-    path = gate.entry_dir(pub.root, gid) / "check.json"
-    old = pub.record(gid)
-    del old["subdirectory"]
-    path.write_text(json.dumps(old))
+    unmark(pub, gid)
     assert proved(pub) is None
     whole = pub.check(pub.path)
     assert pub.result(whole)["exit"] == 0, pub.log(whole)
     assert ran(pub) == ALL
     assert proved(pub)
+
+
+def unmark(box, gid):
+    rec = box.record(gid)
+    rec.pop("subdirectory", None)
+    (gate.entry_dir(box.root, gid) / "check.json").write_text(json.dumps(rec))
+
+
+def forbid_push(monkeypatch):
+    """Intercept the push at publish's boundary, leaving the runner exports intact."""
+    class NoPush:
+        def __getattr__(self, name):
+            return getattr(land, name)
+
+        def run(self, *args, **kwargs):
+            pytest.fail("unexpected push")
+
+    monkeypatch.setattr(publish, "remote_of", lambda repo: "origin")
+    monkeypatch.setattr(publish, "land", NoPush())
+
+
+def test_legacy_component_after_move(box, monkeypatch):
+    local_components(box, None)
+    box.sha = box.commit("root.txt", "x")
+    part = box.tree / "two"
+    gid = box.check(part)
+    assert ran(box) == ["runner"] and box.result(gid)["exit"] == 0
+    assert land.kept_for_run(box.root, str(part)) == (gid, "")
+    s = forward(box)
+    box.rewrite(gid, subdirectory=False)
+    assert proved(box) is None  # a surviving component contradicts a root marker
+    unmark(box, gid)
+    assert proved(box) is None
+    git(box.path, "worktree", "move", str(box.tree), str(box.tmp / "moved"))
+    assert not part.exists()
+    assert publish.record_proves(box.root, str(box.path), s) is None
+    assert proved(box) is None
+
+    # No remote. Observe both decisions without running another job or pushing.
+    forbid_push(monkeypatch)
+    monkeypatch.setattr(gate, "spawn_serve", lambda root: False)
+    assert publish.turn(str(box.path), box.root, dry=True) == (
+        "publish scratch: red proof exit 1", 1)
+    assert gate.entries(box.root) == []
+    line, code = publish.turn(str(box.path), box.root)
+    entry, = gate.entries(box.root)
+    assert (line, code) == ("publish scratch: held proof: queued " + entry["id"], 1)
+    assert gate.publish_check(entry["command"]) == (str(box.path), s)
+
+
+def test_root_scope_before_and_after_move(box, monkeypatch):
+    gid = box.check()
+    s = forward(box)
+    assert proved(box)
+    marked = box.record(gid)
+    unmark(box, gid)
+    assert proved(box)
+    assert land.kept_for_run(box.root, str(box.tree)) == (gid, "")
+    run_process = subprocess.run
+    lookups = []
+
+    def no_prefix(argv, *args, **kw):
+        if argv[0] == "git" and "--show-prefix" in argv:
+            lookups.append(kw["cwd"])
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return run_process(argv, *args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", no_prefix)
+        assert proved(box) is None
+        assert str(box.tree) in lookups
+    for value in (None, 0, 1, "", "false", [], {}):
+        box.rewrite(gid, subdirectory=value)
+        assert proved(box) is None, value
+        assert land.kept_for_run(box.root, str(box.tree))[0] is None, value
+    unmark(box, gid)
+    git(box.path, "worktree", "move", str(box.tree), str(box.tmp / "moved"))
+    assert proved(box) is None
+    assert marked["subdirectory"] is False
+    box.rewrite(gid, subdirectory=False)
+    assert publish.record_proves(box.root, str(box.path), s) and proved(box)
+    unmark(box, gid)
+    git(box.path, "init", "-q", str(box.tree))
+    assert proved(box) is None  # a different repository reused the path
+
+
+def test_legacy_detached_publish_requires_its_own_result(box, monkeypatch):
+    s = forward(box)
+    forbid_push(monkeypatch)
+    line, code = publish.turn(str(box.path), box.root)
+    gid = line.split()[-1]
+    assert code == 1 and "held proof: queued" in line
+    doc = box.result(gid)
+    assert doc["exit"] == 0, box.log(gid)
+    path = gate.result_path(box.root, gid)
+    where = box.record(gid)["worktree"]
+    assert not os.path.exists(where) and proved(box)
+    unmark(box, gid)
+    assert proved(box)
+    path.unlink()
+    assert proved(box) is None
+    cmd = doc["command"]
+    for bad in ({"id": gid + "1"}, {"repo": str(box.tree)}, {"key": "wrong"},
+                {"head": "a" * 40}, {"command": [*cmd[:-1], "a" * 40]},
+                {"command": [*cmd[:-2], str(box.tree), s]}, {"command": cmd[5:]},
+                {"command": [*gate.self_argv(), *gate.CHECK_JOB, where], "repo": where}):
+        path.write_text(json.dumps({**doc, **bad}))
+        assert proved(box) is None, bad
+
+
+def test_newer_red_without_scope_never_revives_an_older_green(box):
+    forward(box)
+    box.check(box.path)
+    assert proved(box)
+    later = box.check()
+    unmark(box, later)
+    box.rewrite(later, exit=2)
+    git(box.path, "worktree", "move", str(box.tree), str(box.tmp / "moved"))
+    assert proved(box) is None
 
 
 def test_component_directory_failure_and_commit_mode(pub):

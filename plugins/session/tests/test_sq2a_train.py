@@ -379,8 +379,9 @@ def test_r8_after_ff_a_refused_remove(tmp_path):
         '#!/bin/sh\n'
         'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
         '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ] && '
-        '[ "$5" = worktree ] && [ "$6" = remove ]; then\n'
-        '  case "$7" in */worktrees/b2) echo refused >&2; exit 3 ;; esac\n'
+        '[ "$5" = "-c" ] && [ "$6" = "safe.bareRepository=explicit" ] && '
+        '[ "$7" = worktree ] && [ "$8" = remove ]; then\n'
+        '  case "$9" in */worktrees/b2) echo refused >&2; exit 3 ;; esac\n'
         'fi\nexec %s "$@"\n' % shutil.which("git"))
     os.chmod(str(stub / "git"), 0o755)
     rc, out, err = t.train(env={"PATH": "%s:%s" % (stub, t.env["PATH"])})
@@ -449,13 +450,15 @@ def test_r11_gate_a_train_holds_a_light_entry_and_is_check_like():
 def git_stub(tmp_path, case, keep_hooks=False):
     d = tmp_path / "bin"
     d.mkdir(exist_ok=True)
-    flags = "-c core.fsmonitor=false" + ("" if keep_hooks else " -c core.hooksPath=/dev/null")
+    flags = "-c core.fsmonitor=false -c safe.bareRepository=explicit" \
+        + ("" if keep_hooks else " -c core.hooksPath=/dev/null")
     (d / "git").write_text(
         '#!/bin/sh\n'
         'HAD_SAFE=0\n'
         'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
-        '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ]; then\n'
-        '  HAD_SAFE=1; shift 4\n'
+        '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ] && '
+        '[ "$5" = "-c" ] && [ "$6" = "safe.bareRepository=explicit" ]; then\n'
+        '  HAD_SAFE=1; shift 6\n'
         'fi\n'
         '%s\n'
         'if [ "$HAD_SAFE" = 1 ]; then set -- %s "$@"; fi\n'

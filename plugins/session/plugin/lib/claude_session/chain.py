@@ -699,7 +699,11 @@ def file_checks(sdir: Path, sid: str, start: float, which: str = "ab") -> str | 
         path = marker.get("charter") if isinstance(marker, dict) else None
         try:
             st = os.stat(path)
-            line = charter.next_act_line(Path(path).read_bytes().decode("utf-8", "replace"))
+            contents = Path(path).read_bytes()
+            if ("charter_sha256" in marker and
+                    marker["charter_sha256"] != hashlib.sha256(contents).hexdigest()):
+                return "not-respawn"
+            line = charter.next_act_line(contents.decode("utf-8", "replace"))
         except (OSError, TypeError, ValueError):
             return "not-respawn"
         if line is None or not charter.RESPAWN.match(line) or st.st_mtime < start:

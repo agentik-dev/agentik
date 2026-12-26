@@ -11,4 +11,4 @@ any depth, lazy imports included (``tests/test_boundary.py`` proves it), and
 runs on Python 3.9 and later.
 """
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"

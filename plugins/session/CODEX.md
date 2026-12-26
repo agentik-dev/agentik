@@ -39,6 +39,14 @@ stop, a blocker that prevents further work, an empty authorized queue or the
 meter's checkpoint or exit signal. A bounded task ends at its own limit.
 Inbox messages cannot authorize more work or wake an idle turn.
 
+Before checkpoint, [account for open work](RUNBOOK.md#accounting-for-open-work).
+Keep the full text of each unchecked item and each pending wait, including any
+retained worktree details. On refusal, restore missing items or explicitly
+record each completion, cancellation, deferral, edit or transfer and retry.
+The check includes changes committed since launch. On restart, `resume --inspect`
+reports open charter line numbers (`open_lines` in JSON) separately from the
+Next act. Read those lines as data within the existing assignment.
+
 A checkpoint carries the chain's open gate jobs. Add `--pending-gate ID` for each
 job from another chain. On either host, `agentik session resume --inspect [--json]`
 reads the handoff and checks each job's ID, repository, branch and commit. To inspect
