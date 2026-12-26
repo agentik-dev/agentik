@@ -12,6 +12,7 @@ import time
 
 from unittest import mock
 
+from agentik_harness import cli, conversations_client, session_loop
 from agentik_harness.band import patch_meter, read_meter
 from agentik_harness.cli import HARNESS_ONLY_SUMMARIES, HARNESS_ONLY_VERBS, _insert_passthrough_separator
 from agentik_harness.hooks import handle_hook_event
@@ -277,6 +278,59 @@ class SessionLoopTest(HarnessBase):
         self.assertEqual(len(self.calls()), 2)
         self.assertIn("not switching to conv-z: the successor hit its handover inside the 600 s floor",
                       self.err.getvalue())
+
+    def test_headless_respawn_sends_next_act_once_even_inside_interactive_wrapper(self):
+        for case in ("clean", "nested"):
+            with self.subTest(case=case):
+                parent = dict(os.environ, ANTIGRAVITY_PROJECT_ID="project")
+                if case == "nested":
+                    parent["AGENTIK_INTERACTIVE_WRAPPER"] = "1"
+                original = parent.copy()
+                pred, succ = case + "-before", case + "-after"
+                path = conversations_client.ephemeral_handover_path(pred, parent)
+                self.write(path, "## Goal\nVerify.\n## Completed\nSetup.\n"
+                           "## Working tree and branches\nClean.\n## Next act\nRun the tests.\n")
+                creates = []
+
+                def service(method, payload, **kwargs):
+                    if method == "CreateConversation":
+                        creates.append(payload)
+                        return {"conversation": {"id": succ}}, None
+                    self.assertEqual(method, "UpdateConversation")
+                    return {}, None
+
+                def launch(argv, env):
+                    cid = succ if creates else pred
+                    bind_launch(cid, workspace=self.repo, env=env)
+                    if cid == pred:
+                        child = dict(env, ANTIGRAVITY_CONVERSATION_ID=cid)
+                        err = Collect()
+                        rc = cli.main(["respawn", "--ephemeral", "--mode", "unattended"],
+                                      env=child, out=Collect(), err=err)
+                        self.assertEqual(rc, 0, err.getvalue())
+                    return mock.Mock(**{"wait.return_value": 0})
+
+                args = ["-p", "First task", "--output-format", "json"]
+                supervisor = self.sup(args, env=parent, headless=True, floor_seconds=600)
+                with mock.patch.object(session_loop, "subprocess") as host, \
+                        mock.patch.object(conversations_client, "call_conversation_service", service):
+                    host.Popen.side_effect = launch
+                    self.assertEqual(supervisor.run(), 0)
+                self.assertEqual(len(creates), 1)
+                prompts = creates[0].get("prompt", [])
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual(prompts[0]["text"].count(path), 1)
+                self.assertEqual(prompts[0]["text"].count("execute `Next act`"), 1)
+                first, second = host.Popen.call_args_list
+                self.assertEqual(first.args[0], [self.agy] + args)
+                self.assertEqual(second.args[0], [self.agy, "--output-format", "json",
+                                                  "-r", succ, "-p", HEADLESS_HOP_PROMPT])
+                for call in (first, second):
+                    self.assertNotIn("AGENTIK_INTERACTIVE_WRAPPER", call.kwargs["env"])
+                    self.assertEqual(call.kwargs["env"]["AGENTIK_SESSION_MODE"], "unattended")
+                self.assertTrue(read_meter(pred)["successor_attached_at"])
+                self.assertNotIn("initial_prompt", read_meter(succ))
+                self.assertEqual(parent, original)
 
     def test_old_launch_bindings_are_pruned(self):
         ldir = os.path.join(self.state, "agentik-harness", "launches")
