@@ -198,21 +198,21 @@ class Fx(codex_chain.Effects):
 
     def spawn(self, argv, env):
         proc = super().spawn(argv, env)
-        if env.get("STUB_PLAN") != "two":
+        if env.get("STUB_PLAN") != "two" and not env.get("STUB_GUARD"):
             return proc
-        # The first observation must see both closed records, even on a slow start.
+        # Start polling only after the requested records and signal handlers are ready.
         ready = Path(env["STUB_LOG"]).with_suffix(".ready")
         deadline = time.monotonic() + 10
         while not ready.exists():
             if time.monotonic() >= deadline:
                 proc.kill()
                 proc.wait(timeout=5)
-                pytest.fail("Codex stub did not finish both records within 10 seconds")
+                pytest.fail("Codex stub was not ready within 10 seconds")
             try:
                 rc = proc.wait(timeout=0.02)
             except subprocess.TimeoutExpired:
                 continue
-            pytest.fail(f"Codex stub exited with {rc} before both records were ready")
+            pytest.fail(f"Codex stub exited with {rc} before signalling readiness")
         return proc
 
     def send(self, proc, sig):
@@ -1566,28 +1566,37 @@ def test_codex_first_turn_guard_deadline(box, monkeypatch):
     from claude_session import codex_ready as ready
     monkeypatch.setattr(ready, "doctor", lambda env, cwd: {"prelaunch": True, "roots": []})
 
+    poll = 0.1
+
     class GuardFx(Fx):
         def __init__(self, plan, log):
             super().__init__({**box["env"], "STUB_PLAN": plan, "STUB_LOG": str(log),
                               "STUB_GUARD": "1"})
-            self.ready = log.with_suffix(".ready")
             self.launch = time.time()
-            self.ready_at = None
+            self.polls = 0
+            self.term_polls = []
+
+        def wait(self, proc, timeout):
+            rc = super().wait(proc, timeout)
+            if rc is None:
+                self.polls += 1
+            return rc
 
         def now(self):
-            # Exclude interpreter startup until the stub has logged argv and installed TERM.
-            if self.ready_at is None:
-                if not self.ready.exists():
-                    return self.launch
-                self.ready_at = time.monotonic()
-            return self.launch + (time.monotonic() - self.ready_at)
+            # Count completed waits, excluding interpreter startup and scheduler delays.
+            return self.launch + self.polls * poll
+
+        def send(self, proc, sig):
+            if sig == signal.SIGTERM:
+                self.term_polls.append(self.polls)
+            super().send(proc, sig)
 
     # A completed unguarded turn can stop early. No record must hit the deadline itself.
     for plan in ("norecord", "plain"):
         path = box["tmp"] / f"{plan}.log"
         fx = GuardFx(plan, path)
         c = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True,
-                              record_wait=1, poll=0.1)
+                              record_wait=1, poll=poll)
         assert c.run() == 1
         log = path.read_text()
         assert "private task" not in log and "never" in log and "TERM" in log
@@ -1596,6 +1605,10 @@ def test_codex_first_turn_guard_deadline(box, monkeypatch):
         assert bool(stop["session"]) == (plan == "plain")
         if plan == "norecord":
             assert stop["sitting_seconds"] >= 1
+            assert fx.term_polls == [10]  # first poll at the one-second deadline
+            assert not any("no Codex record of this folder" in line for line in fx.said)
+        else:
+            assert fx.term_polls == [2]  # read the unguarded turn, then stop
 
 
 def test_codex_installed_guard_files_and_policy(box):
