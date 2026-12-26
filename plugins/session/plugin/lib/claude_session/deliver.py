@@ -765,7 +765,12 @@ def _verify_command(repo, s, tool, wanted, env, required):
     installation may be absent. An install that ran must also have left its launcher in place."""
     from . import install
     name = "agentik" if tool == LAST else "agentik-" + tool
-    placed = os.path.join(prefix(env), "bin", name)
+    if tool == "relay":
+        # Relay installs its Python helper under PREFIX but the public binary in BINDIR.
+        bindir = env.get("BINDIR") or os.path.join(env.get("HOME") or "/", ".local", "bin")
+    else:
+        bindir = os.path.join(prefix(env), "bin")
+    placed = os.path.join(bindir, name)
     selected = shutil.which(name, path=env.get("PATH", ""))
     if tool == LAST:
         # The dispatcher forwards describe and even --version to harness. Its installer
@@ -792,6 +797,8 @@ def _verify_command(repo, s, tool, wanted, env, required):
                 why = "failed describe --json or reported an old or invalid version"
         if why:
             where = "on PATH" if path == selected else "under the install prefix"
+            if tool == "relay" and required and path == placed:
+                where = "in BINDIR" if env.get("BINDIR") else "in $HOME/.local/bin (default BINDIR)"
             raise Red(1, "%s %s %s. Update %s to %s or newer, check PATH order and repeat "
                          "--install" % (name, where, why, name, shown(wanted)))
 

@@ -1182,3 +1182,83 @@ def test_published_verify_after_make_and_avoid_checkout(b, monkeypatch, state):
     assert len(invoked) == 1
     assert rc == (0 if state in ("current", "release") else 1)
     assert (b.c.tmp / "asked").exists() == (rc == 0)
+
+
+@pytest.mark.parametrize("current_helper", [False, True])
+@pytest.mark.parametrize("layout", [
+    "defaults", "prefix", "split", "default_missing", "missing", "stale", "shadow"])
+def test_relay_install_destinations(b, monkeypatch, capsys, current_helper, layout):
+    """The Python helper selects the recipe. The public binary has a separate destination."""
+    from claude_session import deliver
+    repo, home = str(b.c.repo), b.c.tmp
+    s = b.c.commit("two destinations", {
+        "plugins/relay/Makefile": RULE.format(name="relay"),
+        "plugins/relay/plugin/bin/agentik-relay-serve": "",
+        "plugins/relay/plugin/.claude-plugin/plugin.json": '{"name":"relay","version":"1.2.3"}',
+        "components.tsv": "relay\tplugins/relay\tagentik-relay\n",
+        deliver.MARKET: json.dumps({"name": "agentik", "plugins": [
+            {"name": "relay", "source": "./plugins/relay/plugin"}]})})
+    found = deliver.components(repo, s)
+    env = {"HOME": str(home)}
+    prefix, bindir = home / ".local", home / ".local" / "bin"
+    if layout != "defaults":
+        prefix = home / "python"
+        env["PREFIX"] = str(prefix)
+    if layout not in ("defaults", "prefix", "default_missing"):
+        bindir = home / "public"
+        env["BINDIR"] = str(bindir)
+    helper = prefix / "bin" / "agentik-relay-serve"
+    binary = bindir / "agentik-relay"
+    missing = layout in ("missing", "default_missing")
+    winner = prefix / "bin" / binary.name if missing or layout in ("stale", "shadow") else binary
+    env["PATH"] = os.pathsep.join([str(winner.parent), str(bindir)])
+
+    def marker(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o755)
+
+    def placed():
+        marker(helper)
+        if not missing:
+            marker(binary)
+
+    if current_helper:
+        placed()
+    if winner != binary:
+        marker(winner)
+    made, reads = [], []
+
+    def make(*args):
+        made.append(args[0])
+        placed()
+
+    def answer(repo, path, args, env, wall):
+        reads.append((path, args))
+        if path == str(helper):
+            return b"agentik-relay-serve 1.2.3\n"
+        stale = ((layout == "stale" and path == str(binary))
+                 or (layout == "shadow" and path == str(winner)))
+        return json.dumps({"schema": "agentik.describe/1", "ok": True, "tool": "relay",
+                           "version": "1.2.2" if stale else "1.2.3", "plugin": "relay@agentik",
+                           "summary": "Test", "repo": "example/demo",
+                           "needs": [], "verbs": [], "reads": []}).encode()
+
+    monkeypatch.setattr(deliver, "_make_install", make)
+    monkeypatch.setattr(deliver, "_answer", answer)
+    selection = [(str(helper), ["--version"])] if current_helper else []
+    assert deliver.each(repo, "crate", s, found, b.c.root, env, True)[1] == 0
+    assert not made and reads == selection
+    reads.clear()
+    capsys.readouterr()
+    code = deliver.each(repo, "crate", s, found, b.c.root, env, False)[1]
+    err = capsys.readouterr().err
+    assert made == ([] if current_helper else [str(b.c.repo / "plugins" / "relay")])
+    assert code == int(missing or layout in ("stale", "shadow")), err
+    expected = [] if missing else [binary]
+    if layout == "shadow":
+        expected.append(winner)
+    assert reads == selection + [(str(p), ["describe", "--json"]) for p in expected]
+    if code:
+        assert "agentik-relay" in err and ("on PATH" if layout == "shadow" else "BINDIR") in err
+    if layout == "default_missing":
+        assert "$HOME/.local/bin" in err
