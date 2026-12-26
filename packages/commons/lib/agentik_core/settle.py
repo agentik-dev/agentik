@@ -163,19 +163,28 @@ def has_git_layout(names):
 def git_directories(paths):
     """Git directories in one snapshot of relative paths, including implicit folders.
     Keep the first spelling in lexical order of each HEAD's parent for diagnostics."""
-    # Intern folded parent paths by component. Even a long chain of layout names
-    # needs one pass and no copies of successively longer prefixes.
+    def candidates():
+        # Only HEAD paths compete to supply a spelling. Order them once so a
+        # shared prefix is never compared again at each HEAD along that prefix.
+        head_paths = []
+        for path in paths:
+            parts = fold(path).rstrip("/").split("/")
+            if "head" in parts:
+                head_paths.append((path, parts))
+            elif not GIT_LAYOUT_NAMES.isdisjoint(parts):
+                yield path, parts
+        head_paths.sort(key=lambda item: item[0])
+        yield from head_paths
+
+    # Intern folded parent paths by component without copying each prefix.
     nodes, children, heads = {}, {}, {}
-    for path in paths:
-        parts = fold(path).rstrip("/").split("/")
-        if GIT_LAYOUT_NAMES.isdisjoint(parts):
-            continue
+    for path, parts in candidates():
         parent = 0
         for depth, name in enumerate(parts):
             if name in GIT_LAYOUT_NAMES:
                 children.setdefault(parent, set()).add(name)
-                if name == "head" and (parent not in heads or path < heads[parent][0]):
-                    heads[parent] = (path, depth)
+                if name == "head":
+                    heads.setdefault(parent, (path, depth))
             if depth + 1 < len(parts):
                 parent = nodes.setdefault((parent, name), len(nodes) + 1)
     return sorted("/".join(path.split("/", depth)[:depth]) or "."

@@ -32,6 +32,32 @@ class Directories(unittest.TestCase):
         self.assertLessEqual(sum(len(call.args[0]) for call in folded.call_args_list),
                              2 * len("/".join(parts)))
 
+    def test_shared_head_prefix_is_not_compared_at_every_depth(self):
+        class Counted(str):
+            def __lt__(self, other):
+                nonlocal comparisons
+                comparisons += 1
+                return super().__lt__(other)
+
+        for depth in (128, 256):
+            leaves = [Counted("HEAD/" * depth + suffix) for suffix in "ab"]
+            directories = [Counted("HEAD/" * i + "HEAD") for i in range(depth)]
+            for paths in (leaves, leaves + directories):
+                for reverse in (False, True):
+                    with self.subTest(depth=depth, paths=len(paths), reverse=reverse):
+                        comparisons = 0
+                        order = reversed(paths) if reverse else iter(paths)
+                        self.assertEqual(settle.git_directories(order), [])
+                        self.assertLessEqual(comparisons, 4 * len(paths))
+
+    def test_unrelated_paths_need_no_ordering(self):
+        class Unordered(str):
+            def __lt__(self, other):
+                raise AssertionError("ordering a path without any layout names")
+
+        paths = [Unordered("docs/intro"), Unordered("docs/guide"), "a/commondir", "A/HEAD"]
+        self.assertEqual(settle.git_directories(paths), ["A"])
+
     def test_only_immediate_siblings_in_the_same_parent_count(self):
         paths = ["HEAD", "refs/a", "else/objects/b", "docs/HEAD", "docs/refs.md",
                  "docs/commondir.", "docs/sub/commondir", "x/HEAD.md", "x/commondir",
