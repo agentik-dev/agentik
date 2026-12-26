@@ -1,13 +1,14 @@
 # Codex chains
 
-The session plugin's `run --host codex` and `status --host codex`; the [README](README.md) has the rest.
+Start Codex with `agentik session run --harness codex`. Check its meter with
+`agentik session status --host codex`. See the [README](README.md) for other commands.
 
-For an interactive launch, use `agentik session run --host codex --style design`
+For an interactive launch, use `agentik session run --harness codex --style design`
 or select `execution`. See [Session styles](RUNBOOK.md#session-styles) for the
 optional focus file, preview and pinned version read on each restart. A styled
 dry run shows selection details only. The unattended startup stays separate.
 
-`agentik session run --host codex [--profile P] [-- <codex options>]` runs a Codex sitting
+`agentik session run --harness codex [--profile P] [-- <codex options>]` runs a Codex sitting
 that restarts from its charter, as `run` does for Claude Code. Run it at a terminal, from a
 folder with `history/sittings/`; `-n` prints the first start's command. Each start runs
 `codex <your options> -- <the start prompt>`: the profile's `run.prompt` on the first start, then the rule to
@@ -130,7 +131,7 @@ Trust the resulting hooks in Codex with `/hooks`. Repeat the trust check after h
 
 Use `agentik session doctor --host codex --json` to distinguish configured hooks, a
 loadable installation and a guard observed on this thread. The read-only command
-`agentik session run --host codex --unattended --diagnose` checks the launch conditions.
+`agentik session run --harness codex --unattended --diagnose` checks the launch conditions.
 It verifies the frozen owner checks, the installed policy and repository roots.
 The workspace cannot enclose another checked-out worktree. Detached and ancestor
 worktrees are excluded from additional writable roots.
@@ -179,13 +180,18 @@ separately.
 status_line = ["project-name", "model-with-reasoning", "context-used", "five-hour-limit", "weekly-limit"]
 ```
 
+The first field, `ak-cod`, identifies Agentik's Codex footer. Even a plain
+Codex session can display it. Selecting the provider does not start supervision,
+verify hook trust or readiness, or grant permissions.
+
 The band shows the displayed thread's context usage, weekly quota use,
-project and model. For example, `ctx 61% (158.6K/258.4K)` gives used tokens and
+project and full model name, even on narrow displays.
+For example, `ctx 61% (158.6K/258.4K)` gives used tokens and
 the effective window in thousands. A percentage alone stays a percentage. CHECKPOINT
 and EXIT use unrounded readings and the same thresholds as the Codex meter.
 `7d 19% used` means 81% remains. Weekly use is green through 80%, yellow at 81–94%
 and red from 95%. Unknown weekly use stays neutral. A weekly-only account
-shows `ctx 61% (158.6K/258.4K) 7d 19% used` followed by project and model.
+shows `ak-cod ctx 61% (158.6K/258.4K) 7d 19% used` followed by project and model.
 A measured five-hour window adds a field such as `5h 12% used`. Missing and
 unlimited five-hour windows are both hidden. The JSON meter distinguishes
 unknown from absent. Reset times are local.
