@@ -115,8 +115,9 @@ House rules: by default, the plugin denies `Workflow` and denies a helper that r
 - A RESPAWN close is the sitting's last act, run by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act` section, which must open on `RESPAWN` (otherwise it exits 2 and writes nothing). It checkpoints, writes `sessions/<session_id>/respawn.json`, then ends the turn. Claude Code optionally hands off a checked file with `--state <s>`. See `agentik session checkpoint --help` for an example. Codex omits this flag. PostToolUse confirms the mark only for the main thread's own Bash.
 - `respawn` (`cap: 40`, `floor: 600`, `settle: 60`) holds a chain's guards and layers, like any other session key.
 - Codex and agy [session styles](RUNBOOK.md#session-styles) use `--style`.
-- `agentik session run` defaults to Claude. Each confirmed RESPAWN starts a new `--session-id` after idle `settle` and a 10 s delay. The cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` selects `run.model` and `run.prompt` defaults. A pending `draft.json` holds the end for recovery.
-- `agentik session run --host agy` and `agentik session run --host auggie` use the installed harness and host hooks to switch on idle handoff. Pass host arguments after `--`. Use `--cap` for switches per day and `--settle` for quiet seconds.
+- `run --harness` (alias `--host`) takes `claude` (default), `codex`, `agy` or `auggie`. Native args follow `--`.
+- Claude Code gets a new `--session-id` after confirmed RESPAWN, idle `settle` and 10 s. Cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` sets `run.model` and `run.prompt` defaults. `draft.json` delays exit for recovery.
+- `agentik session run --harness agy` and `agentik session run --harness auggie` use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
 - The spawn gate (a PreToolUse hook) acts by posture: `off` stays silent; `signal` (the default) speaks but never blocks; `ask` asks first from wind-down onward; `deny` also refuses a spawn in the reserve zone.
 - `agentik session status` prints the one-line meter. `report` reads the SessionEnd ledger, `<state>/ledger.jsonl`, with a row per ended session (if resumed, its last row). `--chains` prints a chain's restart and stop lines. `report --hooks` prints only this plugin's hooks, per event: count, p50, p95, and nonzero exits (`hooks.jsonl`), then `claude_md_bytes`.
 
@@ -171,7 +172,7 @@ Gates queue one per repo. See RUNBOOK §5 for `gate.load_ceiling`, `gate.load_ho
 
 ## Codex
 
-See `CODEX.md` for `run --host codex`, the meter, explicit continuous assignments and readiness diagnostics.
+See `CODEX.md` for `run --harness codex`, the meter, explicit continuous assignments and readiness diagnostics.
 
 ## Design of record
 
@@ -197,7 +198,7 @@ See `CODEX.md` for `run --host codex`, the meter, explicit continuous assignment
 
 ## Status
 
-Status: version `v2.0.0-alpha.411`, rendered `2026-12-25`, `13500` tests in the suite.
+Status: version `v2.0.0-alpha.414`, rendered `2026-12-26`, `13532` tests in the suite.
 
 ## Credit
 

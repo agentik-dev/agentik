@@ -773,6 +773,51 @@ def test_b9_clean_is_read_in_the_checkout(on, monkeypatch, case):
 
 # B10: the kept check.
 
+@pytest.mark.parametrize("mode", ["worktree", "commit"])
+@pytest.mark.parametrize("custom", [False, True], ids=["default", "custom"])
+def test_b10_codex_check_inputs(box, monkeypatch, mode, custom):
+    """Run the recipe and compare its proof directly, without a queue or landing."""
+    monkeypatch.setenv("CODEX_TOOL_CALL_ID", "first")
+    monkeypatch.setenv("CODEX_VERSION", "test-version")
+    monkeypatch.setenv("CHECK_INPUT", "one")
+    if custom:
+        profile = Path(os.environ["HOME"]) / ".claude" / "agentik" / "profiles.yaml"
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text("gate:\n  check_drop: [CHECK_INPUT]\n")
+
+    gate.entry_dir(box.root, GID).mkdir(parents=True)
+    if mode == "commit":
+        box.key(ON)
+        box.join_main()
+        command = words(box)
+        code, _ = land.check_commit(*command[-3:], box.root, GID)
+    else:
+        command = one_word(box)
+        code, _ = land.run_check(str(box.tree), box.root, GID)
+    assert code == 0
+    gate.result_path(box.root, GID).write_text(json.dumps(
+        {"id": GID, "command": command, "exit": code}))
+    names = {"CODEX_TOOL_CALL_ID", "CODEX_VERSION", "CHECK_INPUT"}
+    expected = {"CODEX_VERSION": "test-version"}
+    expected.update({"CODEX_TOOL_CALL_ID": "first"} if custom else {"CHECK_INPUT": "one"})
+    recorded = box.record(GID)["env"]
+    assert {k: v for k, v in box.seen_env().items() if k in names} == expected
+    assert {k: v for k, v in recorded.items() if k in names} == {
+        k: nw5.digest(v) for k, v in expected.items()}
+    monkeypatch.setenv("CODEX_TOOL_CALL_ID", "second")
+    if custom:
+        assert box.kept() == (None, "environment: CODEX_TOOL_CALL_ID differs")
+    else:
+        assert land.kept_for_run(box.root, str(box.tree)) == (GID, "")
+        assert box.kept() == (GID, "")
+        monkeypatch.setenv("CHECK_INPUT", "two")
+        assert box.kept() == (None, "environment: CHECK_INPUT differs")
+        monkeypatch.setenv("CHECK_INPUT", "one")
+        # A check made before the new default included the ID, even if its value matches now.
+        box.rewrite(GID, env={**recorded, "CODEX_TOOL_CALL_ID": nw5.digest("second")})
+        assert box.kept() == (None, "environment: CODEX_TOOL_CALL_ID differs")
+
+
 def test_b10_a_kept_check_is_taken(on):
     on.join_main()
     on.venv()

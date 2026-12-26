@@ -2623,7 +2623,7 @@ def _codex_session(cwd, env) -> dict:
 
 
 def _run_codex(args) -> int:
-    """`agentik session run --host codex` (row s2-codex-respawn K1, K5): start `codex` with
+    """`agentik session run --harness codex` (row s2-codex-respawn K1, K5): start `codex` with
     the profile's start prompt, and restart it at each RESPAWN charter. Every refusal before
     the first start exits 2 with one line."""
     from . import chain, codex_chain
@@ -2745,7 +2745,7 @@ def _run_harness(args) -> int:
     host = args.host
     for name in ("chain", "profile", "floor", "rejoin"):
         if getattr(args, name, None) is not None:
-            _die(f"session run: --{name} is unsupported for --host {host}", 2)
+            _die(f"session run: --{name} is unsupported for --harness {host}", 2)
     argv = ["agentik-harness", "session", "--driver", host, "--auto-rotate"]
     for name, flag in (("cap", "--max-rotations"), ("settle", "--quiet-seconds")):
         value = getattr(args, name, None)
@@ -2811,13 +2811,13 @@ def cmd_run(args, extra_env=None) -> int:
     from . import chain
     if getattr(args, "style", None):
         if args.host not in ("codex", "agy"):
-            _die("--style requires --host codex or --host agy", 2)
+            _die("--style requires --harness codex or --harness agy", 2)
         if args.unattended or args.diagnose:
             _die("--style is unsupported with --unattended or --diagnose", 2)
     if getattr(args, "host", None) == "codex":          # row s2-codex-respawn K1
         return _run_codex(args)
     if getattr(args, "unattended", False) or getattr(args, "diagnose", False):
-        _die("--unattended and --diagnose require --host codex", 2)
+        _die("--unattended and --diagnose require --harness codex", 2)
     if getattr(args, "host", None) in ("agy", "auggie"):
         return _run_harness(args)
     if getattr(args, "rejoin", None) is not None:
@@ -4300,9 +4300,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="require verified Codex guards and disable prompts")
     rn.add_argument("--diagnose", action="store_true",
                     help="print read-only Codex readiness checks, without launching")
-    rn.add_argument("--host", choices=("claude", "codex", "agy", "auggie"),
-                    help="choose the host. agy and auggie enable automatic rotation. "
-                         "Give host arguments after --")
+    rn.add_argument("--harness", "--host", dest="host", choices=("claude", "codex", "agy", "auggie"),
+                    help="choose the harness (default: claude). agy and auggie enable "
+                         "automatic rotation. Give native arguments after --")
     rn.add_argument("--style", choices=style_names,
                     help="use design or execution guidance with interactive codex or agy "
                          "(including agy print). Dry runs list sources without project text.")

@@ -23,7 +23,7 @@ from agentik_harness.band import (
 from agentik_harness.cli import main as cli_main
 from agentik_harness.decisions_bridge import sync_agents_md
 from agentik_harness.hooks import handle_auggie_hook_event, handle_hook_event
-from agentik_harness.statusline import detect_statusline_host, render_statusline
+from agentik_harness.statusline import detect_statusline_host, render_statusline, statusline_with_state
 from agentik_harness.sync import sync_targets
 from agentik_harness.vocabulary import check_files, check_text, load_vocabulary_spec
 from agentik_harness.yaml_lite import load_merged_preferences, parse_yaml
@@ -691,7 +691,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             "task_count": 2,
         }
         line = render_statusline(payload, color=False, now=1796533200.0)
-        self.assertIn("Agentik", line)
+        self.assertTrue(line.startswith("ak-agy · sample-repo · BUSY · Gemini 4 Carbon (High) · ctx "))
         self.assertIn("sample-repo", line)
         self.assertIn("BUSY", line)
         self.assertIn("87k/350k", line)
@@ -768,6 +768,26 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             banner = resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
             self.assertIn("5h 12%", banner)
 
+    def test_statusline_host_and_full_model_at_any_width(self):
+        label = "Claude Opus 5.5 (Medium)"
+        for host, prefix in (("claude", "ak-cc"), ("agy", "ak-agy"), ("auggie", "ak-aug")):
+            for width in (90, 150):
+                with self.subTest(host=host, width=width):
+                    payload = {
+                        "cwd": self.repo,
+                        "client": "auggie" if host != "auggie" else "unknown",
+                        "terminal_width": width,
+                        "model": {"id": "claude-opus-5-5", "display_name": label},
+                        "context_window": {"current_usage": {"input_tokens": 50000}},
+                    }
+                    line, state = statusline_with_state(payload, host=host, plain=True)
+                    self.assertEqual(state["model_label"], label)
+                    self.assertNotIn("\x1b", line)
+                    self.assertTrue(line.startswith(f"{prefix} · sample-repo · READY · {label} · ctx "))
+                    colored = render_statusline(payload, driver=host, force_color=True)
+                    self.assertTrue(colored.startswith(f"\x1b[1m{prefix}\x1b[0m "))
+                    self.assertIn(f" {label} ", colored)
+
     def test_statusline_dual_bucket_claude_vs_gemini_wide_and_narrow(self):
         dual_quota = {
             "gemini-5h": {"remaining_fraction": 0.0, "reset_time": "2026-12-06T09:00:00Z"},
@@ -806,6 +826,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         )
         self.assertIn("steady (claude 5h 20%, 3h00m · 7d 18% used,", claude_narrow)
         self.assertNotIn("gemini 7d", claude_narrow)
+        self.assertTrue(claude_narrow.startswith("ak-agy · sample-repo · READY · Claude Opus 5.5 (Medium) · ctx "))
 
         gemini_wide = render_statusline(
             {
@@ -877,7 +898,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertEqual(detect_statusline_host(payload), "claude")
         line = render_statusline(payload, color=False, now=1796533200.0)
         self.assertNotIn("\n", line)
-        self.assertIn("Agentik · sample-repo · READY · Claude Opus 5.5", line)
+        self.assertTrue(line.startswith("ak-cc · sample-repo · READY · Claude Opus 5.5 · ctx "))
         self.assertIn("ctx ████░░░░ 176k/400k (44% OK)", line)
         self.assertIn("band conserve (7d 88% used, 5d8h)", line)
         self.assertIn("helpers 2", line)
@@ -929,7 +950,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertEqual(detect_statusline_host(aug_payload), "auggie")
         line = render_statusline(aug_payload, color=False, now=1796533200.0)
         self.assertNotIn("\n", line)
-        self.assertIn("Agentik · sample-repo · READY · Claude Sonnet 4.5", line)
+        self.assertTrue(line.startswith("ak-aug · sample-repo · READY · Claude Sonnet 4.5 · ctx "))
         self.assertIn("30k/180k (17% OK)", line)
         self.assertIn("band steady ($30/$200 mo · 15%)", line)
 

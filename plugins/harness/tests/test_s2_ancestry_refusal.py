@@ -26,6 +26,8 @@ LEDGER_2 = "---\nformat: 2\n---\n# Decisions\n"
 LEDGER_1 = "# Decisions\n\n## 1. A made-up first decision\n"
 COMPONENTS = (("session", "plugins/session"), ("harness", "plugins/harness"))
 KEY = "session@agentik"
+# A detached repack after commit can move objects while the local clone hardlinks them.
+FIXTURE_GIT = ("git", "-c", "maintenance.auto=false", "-c", "gc.auto=0")
 PS = ("#!/bin/sh\necho \"1 /sbin/launchd\"\n"
       "echo \"2 /bin/sh AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n")
 # the update's own words of the ancestry, whatever the temporary folder is called (R18, note 8)
@@ -78,7 +80,7 @@ class UpdateAncestry(SuitePlaneBase):
         return super().make_env(**dict({"PYTHONDONTWRITEBYTECODE": "1"}, **extra))
 
     def git(self, *args):
-        p = subprocess.run(["git", "-C", self.top, *args], env=self.git_env, capture_output=True, text=True)
+        p = subprocess.run([*FIXTURE_GIT, "-C", self.top, *args], env=self.git_env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout.strip()
 
@@ -169,12 +171,12 @@ class UpdateAncestry(SuitePlaneBase):
         path = os.path.join(self.tmp, name)
         for args in (["init", "-q", "-b", "main", path],
                      ["-C", path, "commit", "-q", "--allow-empty", "-m", "a made-up start"]):
-            subprocess.run(["git", "-C", self.tmp, *args], env=self.git_env, check=True)
+            subprocess.run([*FIXTURE_GIT, "-C", self.tmp, *args], env=self.git_env, check=True)
         return path
 
     def bare(self, name):
         path = os.path.join(self.tmp, name)
-        subprocess.run(["git", "-C", self.tmp, "clone", "-q", "--bare", self.top, path],
+        subprocess.run([*FIXTURE_GIT, "-C", self.tmp, "clone", "-q", "--bare", self.top, path],
                        env=self.git_env, check=True)
         return path
 
@@ -1144,7 +1146,7 @@ class UpdateAncestry(SuitePlaneBase):
         self.write(os.path.join(m, "session", "lib", "a.py"), "a = 1\n")
         self.write(os.path.join(m, ".gitignore"), "ignored.py\n__pycache__/\n")
         for args in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-q", "-m", "start")):
-            subprocess.run(["git", "-C", m, *args], env=self.git_env, check=True, capture_output=True)
+            subprocess.run([*FIXTURE_GIT, "-C", m, *args], env=self.git_env, check=True, capture_output=True)
         self.write(os.path.join(m, "session", "untracked.py"), "u = 1\n")
         self.write(os.path.join(m, "session", "ignored.py"), "i = 1\n")
         if cache:
@@ -1349,7 +1351,7 @@ class UpdateAncestry(SuitePlaneBase):
                 above = os.path.join(self.tmp, "no-commit-%d" % k)
                 plugin = os.path.join(above, "plugin")
                 shutil.copytree(os.path.dirname(os.path.dirname(self.launcher)), plugin)
-                subprocess.run(["git", "init", "-q", "-b", "main", above], env=self.git_env, check=True)
+                subprocess.run([*FIXTURE_GIT, "init", "-q", "-b", "main", above], env=self.git_env, check=True)
                 reads = os.path.join(self.tmp, "reads-%d" % k)  # HEAD's third reading is step 4's
                 self.make_stub("git", "#!/bin/sh\ncase \" $* \" in *\" rev-parse --verify --quiet HEAD \"*)\n"
                                       "  echo >> '%s'\n  if [ $(wc -l < '%s') -eq 3 ]; then\n  %s\n  fi;;\nesac\n"
@@ -1368,7 +1370,7 @@ class UpdateAncestry(SuitePlaneBase):
             with self.subTest(commits=bool(code)):
                 m = self.market_repo(60 + k)
                 shutil.rmtree(os.path.join(m, ".git"))
-                subprocess.run(["git", "init", "-q", "-b", "main", m], env=self.git_env, check=True)
+                subprocess.run([*FIXTURE_GIT, "init", "-q", "-b", "main", m], env=self.git_env, check=True)
                 self.claude("marketplace update", "/usr/bin/git -C '%s' -c user.name=Test -c user.email=test"
                             "@example.invalid commit -q --allow-empty -m first" % m if code else ":")
                 rc, out, err = self.update("--yes")

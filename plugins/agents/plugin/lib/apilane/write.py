@@ -457,7 +457,8 @@ def _gitdir(p):
         names = {_key(n) for n in os.listdir(p)}
     except OSError:
         return False
-    return "head" in names and ({"objects", "refs"} <= names or "commondir" in names)
+    from _vendor.agentik_core.settle import has_git_layout
+    return has_git_layout(names)
 
 
 def _gitdirs(tree, rel, seen):

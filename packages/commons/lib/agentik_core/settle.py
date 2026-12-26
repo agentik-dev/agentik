@@ -10,7 +10,7 @@ and with case folding as APFS applies it; the branch is refused where it changes
 drops a pattern of main, holds two names equal after folding, one path twice in a tree (git
 fsck's duplicateEntries), a nested `.git`, a changed `.gitmodules` at any depth, a symbolic link at or above a gated path or out of the
 repository, a gitlink, or an attribute that changes what a file holds, how a review's diff shows
-it or how a merge writes it. Links are judged, and trees checked for a path held twice, in the
+it or how a merge writes it. Links, duplicate paths and Git directory layouts are checked in the
 tip, each commit of the range and the tree the merge with main would make (`git merge-tree
 --write-tree`, every directory rename made up to `RENAME_LIMIT` = 8192), whose paths that differ
 from main's are screened against the patterns as the range's are; an unbounded rename limit is
@@ -50,6 +50,7 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from itertools import chain
 from typing import Optional, Tuple
 
 LIST = ".claude/edit-gates"
@@ -149,6 +150,45 @@ def fold(s):
     """A name as a case-folding, normalization-insensitive volume (APFS) compares it.
     str.casefold() folds more than APFS does (`ß` to `ss`): the screen errs toward refusing."""
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", s).casefold())
+
+
+GIT_LAYOUT_NAMES = frozenset(("head", "objects", "refs", "commondir"))
+
+
+def has_git_layout(names):
+    """Does this set of folded immediate child names describe a Git directory?"""
+    return "head" in names and ({"objects", "refs"} <= names or "commondir" in names)
+
+
+def git_directories(paths):
+    """Git directories in one snapshot of relative paths, including implicit folders.
+    Keep the first spelling in lexical order of each HEAD's parent for diagnostics."""
+    def candidates():
+        # Only HEAD paths compete to supply a spelling. Order them once so a
+        # shared prefix is never compared again at each HEAD along that prefix.
+        head_paths = []
+        for path in paths:
+            parts = fold(path).rstrip("/").split("/")
+            if "head" in parts:
+                head_paths.append((path, parts))
+            elif not GIT_LAYOUT_NAMES.isdisjoint(parts):
+                yield path, parts
+        head_paths.sort(key=lambda item: item[0])
+        yield from head_paths
+
+    # Intern folded parent paths by component without copying each prefix.
+    nodes, children, heads = {}, {}, {}
+    for path, parts in candidates():
+        parent = 0
+        for depth, name in enumerate(parts):
+            if name in GIT_LAYOUT_NAMES:
+                children.setdefault(parent, set()).add(name)
+                if name == "head":
+                    heads.setdefault(parent, (path, depth))
+            if depth + 1 < len(parts):
+                parent = nodes.setdefault((parent, name), len(nodes) + 1)
+    return sorted("/".join(path.split("/", depth)[:depth]) or "."
+                  for key, (path, depth) in heads.items() if has_git_layout(children[key]))
 
 
 def git_fold(component):
@@ -408,10 +448,12 @@ class Settle:
         self.env = scrubbed_env(env)
         self.trace = trace          # a list the tests read: every git argv run, with its source
         self.refusals = []
+        self._refused = set()
         self.build_triggers = []
         self._blobs = {}
         self._folded = {}
         self._trees = {}
+        self._layout_dirs = {}  # explicit tree entries, including empty directories
         self.duplicates = {}  # tree-ish -> the paths its tree lists twice (R1, second row)
         self.range = []       # every commit of the range, newest first
         self.merge_conflicted = False   # the merge with main exited 1 (R6, second row)
@@ -489,6 +531,7 @@ class Settle:
         self.duplicates[commit]: git's own duplicateEntries, which no checkout or merge checks."""
         out = self.git("ls-tree", "-r", "-t", "-z", "--full-tree", commit, listing=True)
         entries, seen, dups = {}, set(), set()
+        layout_dirs = []
         for rec in out.split(b"\0"):
             if not rec:
                 continue
@@ -500,11 +543,14 @@ class Settle:
             seen.add(path)
             if mode.decode() != TREE:
                 entries[path] = (mode.decode(), oid.decode())
+            elif fold(path.rpartition("/")[2]) in GIT_LAYOUT_NAMES:
+                layout_dirs.append(path)
         for path in entries:
             parts = path.split("/")
             dups.update(p for p in ("/".join(parts[:k]) for k in range(1, len(parts)))
                         if p in entries)
         self.duplicates[commit] = sorted(dups)
+        self._layout_dirs[commit] = layout_dirs
         return entries
 
     def tree_of(self, commit):
@@ -547,7 +593,8 @@ class Settle:
 
     def refuse(self, reason, path, detail=""):
         item = (reason, path, detail)
-        if item not in self.refusals:
+        if item not in self._refused:
+            self._refused.add(item)
             self.refusals.append(item)
 
     # -- the run
@@ -1000,6 +1047,10 @@ class Settle:
         for commit, where in trees:
             t = self.tree_of(commit)
             self.screen_duplicates(commit, where)
+            # Only siblings present together count. A range diff can include deletions,
+            # and a merge can assemble the layout from two individually clean inputs.
+            for folder in git_directories(chain(t, self._layout_dirs.get(commit, ()))):
+                self.refuse("nested-git", folder, "Git directory layout in %s" % where)
             for path, (mode, oid) in sorted(t.items()):
                 if mode != SYMLINK or path in refused:
                     continue

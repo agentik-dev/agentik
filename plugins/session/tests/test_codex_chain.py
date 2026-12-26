@@ -153,7 +153,7 @@ elif act == "plain":
     charter("Build the next item.")
 if act != "norecord":
     write(sid, [task_complete(time.time())])
-if act == "two":
+if act == "two" or os.environ.get("STUB_GUARD"):
     log.with_suffix(".ready").touch()
 if act == "quit":
     sys.exit(0)
@@ -198,21 +198,21 @@ class Fx(codex_chain.Effects):
 
     def spawn(self, argv, env):
         proc = super().spawn(argv, env)
-        if env.get("STUB_PLAN") != "two":
+        if env.get("STUB_PLAN") != "two" and not env.get("STUB_GUARD"):
             return proc
-        # The first observation must see both closed records, even on a slow start.
+        # Start polling only after the requested records and signal handlers are ready.
         ready = Path(env["STUB_LOG"]).with_suffix(".ready")
         deadline = time.monotonic() + 10
         while not ready.exists():
             if time.monotonic() >= deadline:
                 proc.kill()
                 proc.wait(timeout=5)
-                pytest.fail("Codex stub did not finish both records within 10 seconds")
+                pytest.fail("Codex stub was not ready within 10 seconds")
             try:
                 rc = proc.wait(timeout=0.02)
             except subprocess.TimeoutExpired:
                 continue
-            pytest.fail(f"Codex stub exited with {rc} before both records were ready")
+            pytest.fail(f"Codex stub exited with {rc} before signalling readiness")
         return proc
 
     def send(self, proc, sig):
@@ -607,12 +607,12 @@ def test_k7c_the_provider_answers_codex_with_the_band(box):
         {"type": "statusline", "resourceUri": "ui://agentik-session/band"}]
     tree = json.loads(out[2]["result"]["contents"][0]["text"])
     assert [item["children"][0] for item in tree["children"]] == [
-        "ctx 42%", "5h 20% used", "7d 61% used", "crate", MODEL]
+        "ak-cod", "ctx 42%", "5h 20% used", "7d 61% used", "crate", MODEL]
     bare = json.loads(out[3]["result"]["contents"][0]["text"])
     assert [item["children"][0] for item in bare["children"]] == [
-        "ctx unknown", "7d unknown", "project unknown", "model unknown"]
+        "ak-cod", "ctx unknown", "7d unknown", "project unknown", "model unknown"]
     assert [item["props"]["color"] for item in tree["children"]] == [
-        "primary", "primary", "green", "primary", "primary"]
+        "primary", "primary", "primary", "green", "primary", "primary"]
     assert all(item["props"]["color"] == "primary" for item in bare["children"])
     assert out[4]["error"]["code"] == -32601
 
@@ -1565,13 +1565,50 @@ def test_codex_unattended_probe_only_once(box, monkeypatch):
 def test_codex_first_turn_guard_deadline(box, monkeypatch):
     from claude_session import codex_ready as ready
     monkeypatch.setattr(ready, "doctor", lambda env, cwd: {"prelaunch": True, "roots": []})
-    fx = Fx({**box["env"], "STUB_PLAN": "plain"})
-    c = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True,
-                          record_wait=1, poll=0.1)
-    assert c.run() == 1
-    log = box["log"].read_text()
-    assert "private task" not in log and "never" in log and "TERM" in log
-    assert any("no verified guard" in line for line in fx.said)
+
+    poll = 0.1
+
+    class GuardFx(Fx):
+        def __init__(self, plan, log):
+            super().__init__({**box["env"], "STUB_PLAN": plan, "STUB_LOG": str(log),
+                              "STUB_GUARD": "1"})
+            self.launch = time.time()
+            self.polls = 0
+            self.term_polls = []
+
+        def wait(self, proc, timeout):
+            rc = super().wait(proc, timeout)
+            if rc is None:
+                self.polls += 1
+            return rc
+
+        def now(self):
+            # Count completed waits, excluding interpreter startup and scheduler delays.
+            return self.launch + self.polls * poll
+
+        def send(self, proc, sig):
+            if sig == signal.SIGTERM:
+                self.term_polls.append(self.polls)
+            super().send(proc, sig)
+
+    # A completed unguarded turn can stop early. No record must hit the deadline itself.
+    for plan in ("norecord", "plain"):
+        path = box["tmp"] / f"{plan}.log"
+        fx = GuardFx(plan, path)
+        c = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True,
+                              record_wait=1, poll=poll)
+        assert c.run() == 1
+        log = path.read_text()
+        assert "private task" not in log and "never" in log and "TERM" in log
+        assert any("no verified guard" in line for line in fx.said)
+        stop = _stops(box)[-1]
+        assert bool(stop["session"]) == (plan == "plain")
+        if plan == "norecord":
+            assert stop["sitting_seconds"] >= 1
+            assert fx.term_polls == [10]  # first poll at the one-second deadline
+            assert not any("no Codex record of this folder" in line for line in fx.said)
+        else:
+            assert fx.term_polls == [2]  # read the unguarded turn, then stop
 
 
 def test_codex_installed_guard_files_and_policy(box):
@@ -1818,11 +1855,24 @@ def test_codex_suspend_does_not_expire_record_watchdog(box, monkeypatch):
     fx.send.assert_not_called()
 
 
+def test_footer_text_preserves_full_model_display_name_or_id():
+    from claude_session import codex_statusline
+    model = {"id": "sample-model-2026-12", "display_name": "Sample Model (High)"}
+    snapshot = {"thread": {"model": model}}
+    prefix = "ak-cod · ctx unknown · 7d unknown · project unknown · "
+    assert codex_statusline.text(snapshot) == prefix + model["display_name"]
+    del model["display_name"]
+    assert codex_statusline.text(snapshot) == prefix + model["id"]
+    assert codex_statusline.text({}) == prefix + "model unknown"
+
+
 def _footer(snapshot, now=NOW):
     from claude_session import codex_statusline
     tree = codex_statusline.render(snapshot, now)
-    assert tree["props"]["wrap"] == "wrap" and tree["props"]["rowGap"] == 0
-    return [(n["children"][0], n["props"].get("color")) for n in tree["children"]]
+    assert tree["props"] == {"wrap": "wrap", "rowGap": 0, "gap": 1}
+    title, *fields = tree["children"]
+    assert title == {"type": "text", "props": {"color": "primary"}, "children": ["ak-cod"]}
+    return [(n["children"][0], n["props"].get("color")) for n in fields]
 
 
 @pytest.mark.parametrize("used,word,color", [
@@ -2004,13 +2054,15 @@ def test_footer_stdio_thread_and_notice_validation(box, monkeypatch):
                             input=calls, timeout=scaled(10))
     first, other, resumed = [json.loads(json.loads(line)["result"]["contents"][0]["text"])
                              for line in result.stdout.splitlines()]
-    assert first["children"][0]["children"][0].startswith("respawn in ")
-    assert first["children"][0]["props"]["color"] == "yellow"
-    assert first["children"][1:] == other["children"] == resumed["children"]
-    assert other["children"][0]["children"] == ["ctx 61% (158.6K/258.4K)"]
-    assert other["children"][1]["children"] == ["7d 19% used"]
+    title, countdown, *fields = first["children"]
+    assert title["children"] == ["ak-cod"]
+    assert countdown["children"][0].startswith("respawn in ")
+    assert countdown["props"]["color"] == "yellow"
+    assert [title, *fields] == other["children"] == resumed["children"]
+    assert fields[0]["children"] == ["ctx 61% (158.6K/258.4K)"]
+    assert fields[1]["children"] == ["7d 19% used"]
     assert [n["props"]["color"] for n in other["children"]] == [
-        "primary", "green", "primary", "primary"]
+        "primary", "primary", "green", "primary", "primary"]
     doc = json.loads(notice.path.read_text())
     for bad in ({"gen": True}, {"at": now + 1}, {"deadline": "soon"}, {"hold": "unknown"},
                 {"chain": ".."}, {"started": now - 1}, {"thread": "other-0001"}):

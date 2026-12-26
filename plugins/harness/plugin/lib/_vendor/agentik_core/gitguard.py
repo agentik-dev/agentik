@@ -5,6 +5,7 @@ discovery, including separate metadata and linked worktrees. Its answer identifi
 a store row only and cannot authorize another Git operation.
 """
 import os
+import stat
 import subprocess
 import time
 
@@ -53,9 +54,27 @@ def _context(root, real, source):
     return literal, enclosed
 
 
+def _working_metadata(path):
+    """Find the nearest .git on the physical path Git will walk. A gitfile or
+    a private worktree directory can have a different common directory."""
+    while True:
+        dot = os.path.join(path, ".git")
+        try:
+            entry = os.lstat(dot)
+        except FileNotFoundError:
+            parent = os.path.dirname(path)
+            if path == parent:
+                return None
+            path = parent
+            continue
+        if stat.S_ISDIR(entry.st_mode) and not _has(dot, "commondir"):
+            return entry
+        return None
+
+
 def identity_read(root, env, timeout):
-    """Return the one Git result, its working directory and, for a direct .git
-    query, the metadata entry the result must match. Name a standalone bare
+    """Return the one Git result, its working directory and, where known,
+    the metadata entry the result must match. Name a standalone bare
     source only after checking ownership, since --git-dir bypasses Git's check."""
     deadline = time.monotonic() + timeout
     base = os.environ if env is None else env
@@ -83,6 +102,11 @@ def identity_read(root, env, timeout):
                                   "metadata, use the working checkout")
         else:
             selection.append("--git-dir=" + real)
+    else:
+        expected = _working_metadata(real)
+        if expected is not None:
+            # The checkout's own .git does not count as an enclosing repository.
+            _, check_bare = _context(root, real, expected)
     cmd = ["git", "--no-optional-locks", "-C", cwd, "--no-lazy-fetch",
            "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
            "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",

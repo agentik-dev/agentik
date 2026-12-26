@@ -329,8 +329,6 @@ class TestR3Identity(Base):
                         self.assertIn(stored, os.listdir(main))
                         literal = folds or stored == ".git"
                         want = state_db.Identity(str(metadata), "git")
-                        if kind == "checkout" and literal:
-                            self.identities(main, want)
                         if parent == self.home and (kind == "bare" or not literal):
                             want = None
                         refusal = ("enclosing repository.*bare source" if literal else
@@ -338,30 +336,70 @@ class TestR3Identity(Base):
                         for spelling in ((".git", ".GIT") if folds else (stored,)):
                             self.identities(main / spelling, want, refusal)
 
+                        child = main / "sub"
+                        child.mkdir()
+                        for path in (main, child):
+                            if literal:
+                                self.identities(path, want, refusal)
+                            elif parent == self.home:
+                                # A distinct .GIT is invisible to working path discovery.
+                                self.identities(path, state_db.Identity(str(parent / ".git"), "git"))
+                            else:
+                                self.identities(path, state_db.Identity(str(path), "folder"))
+
+    def test_r3_refused_working_paths_stay_unbound(self):
+        self.git(self.home, "init", "-q")
+        top = self.home / "embedded"
+        self.git(self.home, "init", "-q", "--bare", str(top / ".git"))
+        child = self.records(top / "records")
+        conn = self.open()
+        before = self.dump(conn)
+        for root in (top, child):
+            with self.subTest(root=root, caller="import"):
+                with self.assertRaisesRegex(state_db.RepoUnreadable, "enclosing repository"):
+                    state_db.import_hq(conn, root, NOW)
+                self.assertEqual(self.dump(conn), before)
+            with self.subTest(root=root, caller="gate"):
+                self.assertIsNone(state_db.gate_target(str(root)))
+            with self.subTest(root=root, caller="backup"):
+                dest = root / "backup.db"
+                with mock.patch.object(tempfile, "mkstemp") as create:
+                    with self.assertRaisesRegex(state_db.BackupRefused, "enclosing repository"):
+                        state_db.backup(conn, dest)
+                    create.assert_not_called()
+                self.assertFalse(dest.exists())
+
     def test_r3_enclosed_metadata_uses_one_read_and_keeps_path_bytes(self):
         self.git(self.home, "init", "-q")
         main = self.records(self.home / "nested", repo=True)
         common = self.tmp / "line\nbreak\n"
         common.symlink_to(main / ".git", target_is_directory=True)
         answer = b"false\n" + os.fsencode(common) + b"\n"
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                [], 0, answer)) as run:
-            self.assertEqual(state_db.repo_identity(main / ".git", timeout=2),
-                             state_db.Identity(str(main / ".git"), "git"))
-        run.assert_called_once()
-        args, kwargs = run.call_args
-        self.assertEqual(args[0][args[0].index("-C") + 1], str(main))
-        self.assertEqual(args[0][-3:], ["rev-parse", "--is-bare-repository", "--git-common-dir"])
-        self.assertFalse(any(word.startswith("--git-dir") for word in args[0]))
-        self.assertLessEqual(kwargs["timeout"], 2)
+        child = main / "sub"
+        child.mkdir()
+        for path, cwd in ((main / ".git", main), (main, main), (child, child)):
+            with self.subTest(path=path):
+                result = subprocess.CompletedProcess([], 0, answer)
+                with mock.patch.object(subprocess, "run", return_value=result) as run:
+                    self.assertEqual(state_db.repo_identity(path, timeout=2),
+                                     state_db.Identity(str(main / ".git"), "git"))
+                run.assert_called_once()
+                args, kwargs = run.call_args
+                self.assertEqual(args[0][args[0].index("-C") + 1], str(cwd))
+                self.assertEqual(args[0][-3:], ["rev-parse", "--is-bare-repository",
+                                                "--git-common-dir"])
+                self.assertFalse(any(word.startswith("--git-dir") for word in args[0]))
+                self.assertLessEqual(kwargs["timeout"], 2)
 
-        for output, error in ((b"false\n../.git\n", state_db.RepoUnreadable),
-                              (b"unknown\n.\n", state_db.RepoUnreadable),
-                              (b"false\n\xff\n", state_db.InvalidEncoding)):
-            result = subprocess.CompletedProcess([], 0, output)
-            with mock.patch.object(subprocess, "run", return_value=result):
-                with self.assertRaises(error):
-                    state_db.repo_identity(main / ".git")
+            other = os.fsencode(self.home / ".git")
+            for output, error in ((b"false\n" + other + b"\n", state_db.RepoUnreadable),
+                                  (b"unknown\n.\n", state_db.RepoUnreadable),
+                                  (b"false\n\xff\n", state_db.InvalidEncoding)):
+                result = subprocess.CompletedProcess([], 0, output)
+                with self.subTest(path=path, output=output):
+                    with mock.patch.object(subprocess, "run", return_value=result):
+                        with self.assertRaises(error):
+                            state_db.repo_identity(path)
 
     def test_r3_a_bare_source_inside_another_bare_repository(self):
         self.git(self.tmp, "init", "-q", "--bare", "outside")

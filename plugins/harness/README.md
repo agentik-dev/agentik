@@ -109,6 +109,12 @@ agentik harness session --model pro                    # launch configured host 
 #   /statusline ~/.local/bin/agentik-harness statusline
 ```
 
+The first field identifies the harness on Agentik's status line. Claude Code
+shows `ak-cc`, Antigravity shows `ak-agy` and Auggie shows `ak-aug`. A Claude
+model in Antigravity still shows `ak-agy`. The full model name stays visible
+even on narrow displays. The prefix does not confirm supervision,
+trusted hooks, readiness or permissions.
+
 ## Interactive handoffs
 
 For `respawn --charter FILE`, compare the committed charter with the draft
@@ -122,7 +128,7 @@ draft edits. Put the authorized Next act in its own paragraph. Checklists
 and their continuations stay out of the action sent to a successor. The separate ephemeral and handover files have no Git baseline.
 Checklists describe state and never authorize new work.
 
-Run `agentik session run --host agy` or `agentik session run --host auggie` in a terminal with
+Run `agentik session run --harness agy` or `agentik session run --harness auggie` in a terminal with
 the harness and the host's hooks installed. Each command opts into automatic rotation
 after a completed, idle handoff. The direct `agentik harness session` command retains its
 own defaults. Pass native arguments after `--`. If an unfamiliar option precedes
@@ -130,7 +136,7 @@ a positional request, use `--option=value` for a value or `--switch -- PROMPT` f
 followed by the initial request.
 
 To select collaboration guidance, start with
-`agentik session run --host agy --style execution -- -p "Read README.md and summarize setup."`
+`agentik session run --harness agy --style execution -- -p "Read README.md and summarize setup."`
 or choose `--style design` for an interactive discussion. The supervisor verifies
 the selected version before each start. Keep the same `agentik` command and
 session state available on rotation. See [Session styles](../session/RUNBOOK.md#session-styles)
@@ -247,7 +253,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.58`, rendered `2026-12-25`, `934` unittest cases.
+Status: version `0.5.62`, rendered `2026-12-26`, `936` unittest cases.
 
 | Surface | State |
 | --- | --- |
