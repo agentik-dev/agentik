@@ -282,6 +282,61 @@ exit 3
 
 
 class TestR3Identity(Base):
+    def identities(self, path, expected):
+        for setting in ("default", "explicit"):
+            env = {"PATH": BASE_PATH, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1"}
+            if setting == "explicit":
+                env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.bareRepository",
+                           GIT_CONFIG_VALUE_0="explicit")
+            before = env.copy()
+            with self.subTest(path=path, setting=setting):
+                if expected is None:
+                    with self.assertRaisesRegex(state_db.RepoUnreadable, "enclosing repository"):
+                        state_db.repo_identity(path, env=env)
+                else:
+                    self.assertEqual(state_db.repo_identity(path, env=env), expected)
+                self.assertEqual(env, before)
+
+    def test_r3_bare_selection_with_and_without_an_enclosing_repository(self):
+        self.git(self.home, "init", "-q")
+        plain = self.records(self.tmp / "plain")
+        self.identities(plain, state_db.Identity(str(plain), "folder"))
+        for fmt in ("sha1", "sha256"):
+            for suffix in ("", ".git"):
+                name = fmt + suffix
+                for parent in (self.tmp, self.home):
+                    bare = parent / name
+                    self.git(parent, "init", "-q", "--bare", "--object-format=" + fmt, name)
+                    want = state_db.Identity(str(bare), "git") if parent == self.tmp else None
+                    self.identities(bare, want)
+
+    def test_r3_a_bare_source_inside_another_bare_repository(self):
+        self.git(self.tmp, "init", "-q", "--bare", "outside")
+        outside = self.tmp / "outside"
+        self.git(self.tmp, "init", "-q", "--bare", "outside/inside")
+        self.identities(outside / "inside", None)
+
+    def test_r3_clones_and_linked_worktrees_under_a_home_checkout(self):
+        self.git(self.home, "init", "-q")
+        for fmt in ("sha1", "sha256"):
+            source = self.tmp / fmt
+            self.git(self.tmp, "init", "-q", "--object-format=" + fmt, fmt)
+            self.git(source, "commit", "-q", "--allow-empty", "-m", "fixture")
+            for separate in (False, True):
+                name = fmt + ("-separate" if separate else "-ordinary")
+                main, linked = self.home / name, self.home / (name + "-linked")
+                common = self.home / (name + "-meta") if separate else main / ".git"
+                args = ["--separate-git-dir=" + str(common)] if separate else []
+                self.git(self.home, "clone", "-q", *args, str(source), str(main))
+                self.git(main, "worktree", "add", "-q", "--detach", str(linked))
+                want = state_db.Identity(str(common), "git")
+                if not separate:
+                    self.identities(common, want)
+                for top in (main, linked):
+                    (top / "sub").mkdir()
+                    self.identities(top, want)
+                    self.identities(top / "sub", want)
+
     def test_r3_one_identity_in_any_case_and_normal_form(self):
         name = unicodedata.normalize("NFC", "Caf\u00e9 Proj")
         repo = self.records(self.tmp / name, repo=True)
@@ -417,7 +472,8 @@ class TestR4Unreadable(Base):
                   "GIT_COMMON_DIR": str(other / ".git"),
                   "GIT_INDEX_FILE": str(other / ".git" / "index"),
                   "GIT_CEILING_DIRECTORIES": str(repo),
-                  "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0", "GIT_NAMESPACE": "other"}
+                  "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0", "GIT_NAMESPACE": "other",
+                  "GIT_OBJECT_DIRECTORY": str(other / "missing")}
         for var, value in values.items():
             env = dict(os.environ, **{var: value})
             kept = dict(env)

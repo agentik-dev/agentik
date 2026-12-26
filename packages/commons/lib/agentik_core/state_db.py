@@ -52,13 +52,12 @@ import time
 import urllib.parse
 from collections import namedtuple
 
+from .gitguard import GIT_LOCATION_VARS, identity_read
+
 SCHEMA_VERSION = 3
 IDENTITY_TIMEOUT = 10                   # seconds one `git rev-parse` may take
 MIGRATE_BUDGET = 30.0                   # seconds of git the move to schema 2 may spend, in all
 MIGRATE_LOCKS = 3                       # phase B's locks at most (`_migrate`)
-GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-                     "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-                     "GIT_NAMESPACE")
 RUN_NAME_KEY = "records_repo"           # a schema 1 run's name, in its `counts`
 GATE_ISSUE = "gate: unreadable result.json"
 COVERAGE_ISSUE = "gate: what the check covered is not kept"
@@ -831,7 +830,8 @@ def _second_verdict(runs, name: str, second: str, resolved: dict) -> tuple:
 def repo_identity(root, env=None, timeout=None) -> Identity:
     """The repository `root` belongs to (R3): kind `git`, the disk-spelled real path of
     `git rev-parse --git-common-dir` joined to `root`, so a linked worktree gives its main
-    repository's and a bare repository its folder; kind `folder`, the root's disk-spelled real
+    repository's and a standalone owned bare repository its folder. An enclosing repository
+    rules out a bare source. Kind `folder` gives the root's disk-spelled real
     path, only where git exits 128 with `not a git repository` and no `.git` entry is at the
     root or above it. Any other outcome raises `RepoUnreadable`; a root or a path that is not
     UTF-8 or holds a NUL raises `InvalidEncoding`. git runs with the caller's environment
@@ -846,14 +846,8 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
         except UnicodeDecodeError:
             raise InvalidEncoding("the root is not UTF-8: %s" % _shown(root)) from None
     _check_text("the root", root)
-    base = dict(os.environ if env is None else env)
-    run_env = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS}
-    run_env["LC_ALL"] = "C"
     try:
-        proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", root, "rev-parse", "--git-common-dir"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=run_env, timeout=timeout)
+        proc = identity_read(root, env, timeout)
     except FileNotFoundError:
         raise RepoUnreadable("no git on PATH to read %s" % root) from None
     except subprocess.TimeoutExpired:
