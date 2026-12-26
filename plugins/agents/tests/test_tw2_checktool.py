@@ -302,26 +302,38 @@ class PickupTest(Lane):
         self.assertGreater(self.serve.tick(), 0.25)
 
     def test_a_deadline_between_the_write_and_the_pickup_is_moved_by_the_wait(self):
-        # an instant call, so the seconds after it ends (run.py's half of n204) stay out of it
-        # the turn and the lane read one clock: held at 1 s, before the deadline of 1.2 s, until the
-        # request is written; 1.3 s, past the deadline, from then on, so the pickup comes after it
-        d, start, late = self.dir, time.monotonic(), []
+        # Wait for the atomic rename before starting _read_turn. Its first two reads set the
+        # deadline (+1.2) and last_tick. The wait calculation and due check then see +1.3.
+        d, start = self.dir, self.serve.last
         asked = os.path.join(d, "request-1.json")
+        reads, ticks = 0, []
 
         def clock():
-            if not late and self.serve.expected == 1 and os.path.exists(asked):
-                late.append(True)
-            return start + (1.3 if late else min(time.monotonic() - start, 1.0))
+            nonlocal reads
+            reads += 1
+            return start if reads <= 2 else start + 1.3
+
+        def tick():
+            # Record before the scan reads the clock. _read_turn catches tick exceptions.
+            count = reads
+            credit = self.serve.tick()
+            ticks.append((count, credit))
+            return credit
+
+        # The request waited half a second. The instant worker adds no time.
         fake = types.SimpleNamespace(**dict(
-            vars(time), monotonic=clock, time=lambda: time.time() + (0.5 if late else 0)))
+            vars(time), monotonic=clock, time=lambda: os.stat(asked).st_mtime + 0.5))
         self.serve.clock = clock
-        script = ("printf '{\"n\": 1, \"nonce\": \"x\"}' > %s/.r; mv %s/.r "
-                  "%s/request-1.json; i=0; while [ ! -f %s/response-1.json ] && [ $i -lt 100 ]; "
-                  "do sleep 0.05; i=$((i+1)); done; echo done" % (d, d, d, d))
+        script = ('cd "$1" || exit 1; '
+                  "printf '{\"n\": 1, \"nonce\": \"x\"}' > .r; mv .r request-1.json; "
+                  "i=0; while [ ! -f response-1.json ] && [ $i -lt 100 ]; "
+                  "do sleep 0.05; i=$((i+1)); done; [ -f response-1.json ] && echo done")
         with mock.patch.object(RUN, "time", fake), mock.patch.object(CT, "time", fake):
-            out, _err, cut = al22.read_turn(["/bin/sh", "-c", script], b"x", 1.2,
-                                            tick=self.serve.tick)
+            out, _err, cut = al22.read_turn(["/bin/sh", "-c", script, "sh", d], b"x", 1.2,
+                                            tick=tick, ready=asked)
         self.assertEqual((cut, out, self.serve.total), (False, b"done\n", 1))
+        self.assertEqual(ticks, [(4, 0.5)])
+        self.assertEqual(response(d, 1)["text"], "ran")
 
 
 # -- review 1 F2 and N1 --------------------------------------------------------------------------
