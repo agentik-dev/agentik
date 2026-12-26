@@ -474,17 +474,23 @@ class TestR11Lock(VerbBase):
         (bin_dir / "git").chmod(0o755)
         env = dict(self.env, PATH=os.pathsep.join([str(bin_dir), s2.BASE_PATH]))
         os.environ["PATH"] = env["PATH"]   # a read that dropped the verb's env is counted too
+        self.git(self.tmp, "init", "-q", "--bare", str(a / "inner" / ".git"))
+        child = self.records(a / "inner" / "records")
         rc, _, text = self.work("import-rows", str(w), env=env)
         self.assertEqual(rc, 0, text)
+        rc, doc, text = self.work("import-rows", str(child), env=env)
+        self.assertEqual(rc, 2, text)
+        self.assertEqual(doc["error"]["code"], "repo_unreadable")
         calls = [line.split("\t") for line in log.read_text().splitlines()]
         self.assertEqual([c for c in calls if c[0] != "free"], [])
         common = [c for c in calls if "--git-common-dir" in c]
-        self.assertEqual(common, [["free", "--no-optional-locks", "-C", str(w),
-                                   "--no-lazy-fetch",
-                                   "-c", "safe.bareRepository=explicit",
-                                   "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-                                   "-c", "commit.gpgSign=false", "-c", "log.showSignature=false",
-                                   "rev-parse", "--git-common-dir"]])
+        options = ["--no-lazy-fetch", "-c", "safe.bareRepository=explicit",
+                   "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                   "-c", "commit.gpgSign=false", "-c", "log.showSignature=false", "rev-parse"]
+        self.assertEqual(common, [
+            ["free", "--no-optional-locks", "-C", str(w), *options, "--git-common-dir"],
+            ["free", "--no-optional-locks", "-C", str(child), *options,
+             "--is-bare-repository", "--git-common-dir"]])
 
     def test_r11_the_binding_at_10000_runs_and_1000_names(self):
         c = self.open()
