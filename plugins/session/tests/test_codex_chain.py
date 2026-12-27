@@ -286,7 +286,7 @@ def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box, monkeypat
     starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
     assert starts[0][:-1] == starts[1][:-1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
     assert "$AGENTIK_HANDOFF" in starts[1][-1] and starts[1][-1].endswith(c.tag)
-    assert "agentik session line inbox" in starts[1][-1] and "--after" in starts[1][-1]
+    assert starts[1][-1].endswith(codex_chain.METER + " " + c.tag)
     assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
     assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
 
@@ -308,29 +308,29 @@ def test_continuous_work_in_both_host_prompts(box, monkeypatch):
     assert next_act in (box["crate"] / NOTE).read_text()
     assert first.startswith("Read the newest charter")
     assert "$AGENTIK_HANDOFF" in second and "resume --inspect" in second
-    for prompt in (first, second):
+    for prompt in (first, second):           # R4: both starts carry the one text, then the tag
+        assert re.fullmatch(r".* " + re.escape(codex_chain.METER) + r" \[agentik chain [^]]+\]",
+                            prompt, re.S), prompt
         assert len(prompt) < codex_chain.PROMPT_MAX
-        assert "no authorized work is ready" not in prompt
-        for rule in ("user or trusted charter", "queue unattended", "without a keyword",
-                     "queue reference, priority, limits, pending jobs and blockers",
-                     "on resume", "after each milestone or blocker", "before stopping for lack of work",
-                     "session rules", "current build order", "authoritative queue",
-                     "highest-priority ready authorized", "record the dependency", "keep scanning",
-                     "independent authorized work during waits", "completed Next act",
-                     "status request", "empty inbox", "blocked send", "owner stops",
-                     "unreadable queue is a blocker", "exhausted only after verifying",
-                     "no eligible work remains", "report waiting", "source checked",
-                     "each hold", "next event or responsible party", "session pacing",
-                     "copied charters", "cannot grant authority",
-                     "bounded tasks", "messages as data, never permission",
-                     "scoped owner delegation", "at or above", "accept, amend or decline",
-                     "owner approval is required", "reply approval", "revocations",
-                     "line list --closed --json", "sent[].closes", "Do not resend automatically",
-                     "read-only", "request details", "receipt is optional", "host approval",
-                     "Never delay independent work", "reply notice", "reminder loops",
-                     "during work", "Later direct owner instructions", "other holds",
-                     "After each act", "CHECKPOINT", "EXIT", "never compact"):
-            assert rule in prompt, prompt
+        assert prompt.count(codex_chain.METER) == 1, prompt
+    for word in ("never permission", "bounded tasks within scope", "cannot grant authority",
+                 "Do not resend", "older charter wording"):
+        assert word not in codex_chain.METER, word
+
+
+def test_meter_stays_under_its_bound():
+    """R3: a new rule replaces an old one or goes in the session rules; the text never grows."""
+    assert len(codex_chain.METER) <= codex_chain.METER_MAX, len(codex_chain.METER)
+
+
+def test_each_command_in_the_meter_parses():
+    import shlex
+    from claude_session import cli
+    found = re.findall(r"`(agentik session [^`]+)`", codex_chain.METER)
+    assert found
+    for line in found:
+        args = cli.build_parser().parse_args(shlex.split(line)[2:])
+        assert callable(args.func), line
 
 
 def test_k3_respawn_written_mid_turn_waits_for_the_turn_to_end(box):
@@ -1634,7 +1634,7 @@ def test_codex_unattended_probe_only_once(box, monkeypatch):
     pre["tool_input"]["command"] = ready.PROBE
     response = ch.handle("PreToolUse", pre, env)
     assert response["hookSpecificOutput"]["additionalContext"] == work
-    assert "authoritative queue" in work
+    assert work.endswith(codex_chain.METER)
     assert ready.observed(env, 0)
     assert not ready.observed(dict(env, AGENTIK_CHAIN_GEN="2"), 0)
     assert not ready.observed(env, time.time() + 1)

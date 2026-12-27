@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from test_codex_chain import NOTE, _chain, _run, _starts, box  # noqa: F401
+from test_codex_chain import NOTE, _chain, _run, _starts, box, codex_chain  # noqa: F401
 
 OPEN = "Check retained worktrees and reconcile branches"
 ACT = "\n## Next act\nRESPAWN: verify results\n"
@@ -120,7 +120,7 @@ def test_restart_and_resume_keep_open_work_separate_from_next_act(box):
     rc, _, log, c = _chain(box, "respawn,quit", env={"STUB_NEXT_ACT": "RESPAWN: verify" + items})
     assert rc == 0 and c.restarts == 1
     prompt = json.loads(_starts(log)[1].split(" ", 2)[2])[-1]
-    assert "open work" in prompt and "never permission" in prompt and OPEN not in prompt
+    assert codex_chain.METER in prompt and OPEN not in prompt
     env = {"AGENTIK_HANDOFF": str(c.home / "handoff-gen-1.json")}
     rc, out, err = _run(box, "resume", "--inspect", "--json", env=env)
     assert rc == 0, err
