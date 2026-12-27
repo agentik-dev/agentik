@@ -2728,7 +2728,7 @@ def _run_codex(args) -> int:
     code = supervisor.run()
     # A forwarded hangup or termination can return success. Check the actual
     # termination and wait status after the chain has restored the terminal.
-    if original is not None and supervisor.child_exited and _rex_foreground():
+    if original is not None and supervisor.can_return_to_shell() and _rex_foreground():
         shell = original.get("SHELL") or "/bin/sh"
         if not os.path.isabs(shell):
             _die("Rex driver needs an absolute SHELL path")
@@ -2841,8 +2841,13 @@ def cmd_run(args, extra_env=None) -> int:
     if getattr(args, "rex_driver", False):
         if args.host != "codex":
             _die("--rex-driver requires --harness codex", 2)
-        if "--rex-driver" not in args.raw_argv:
-            _die("spell --rex-driver in full for a direct Rex tab", 2)
+        # argparse expands long-option abbreviations. Require one exact spelling
+        # before the host delimiter, ignoring an optional -- before the verb.
+        options = args.raw_argv[args.raw_argv.index("run") + 1:]
+        if "--" in options:
+            options = options[:options.index("--")]
+        if args.rex_driver != 1 or "--rex-driver" not in options:
+            _die("spell --rex-driver in full exactly once for a direct Rex tab", 2)
     if getattr(args, "style", None):
         if args.host not in ("codex", "agy"):
             _die("--style requires --harness codex or --harness agy", 2)
@@ -4327,7 +4332,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",
                     help="print the first start's command instead of starting the chain")
-    rn.add_argument("--rex-driver", action="store_true",
+    rn.add_argument("--rex-driver", action="count", default=0,
                     help="for a direct Rex tab running --harness codex, start the interactive "
                          "shell after the final foreground command exits")
     rn.add_argument("--rejoin", nargs="?", const=True, metavar="SID",

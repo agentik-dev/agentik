@@ -593,7 +593,7 @@ class Chain:
                 self.restarts += 1
                 self.tally.append(now)
                 continue
-            self.child_exited = rc >= 0 and not self._stopping()
+            self.child_exited = rc >= 0
             return self._stop(sid, reason, code, seconds)
 
     # ---- the watch ------------------------------------------------------------------------
@@ -815,6 +815,10 @@ class Chain:
         return code
 
     # ---- the signals ------------------------------------------------------------------------
+
+    def can_return_to_shell(self) -> bool:
+        """Call after run restores the handlers. A signal may arrive during _stop."""
+        return self.child_exited and not self._stopping()
 
     def _stopping(self) -> bool:
         return signal.SIGHUP in self.got or signal.SIGTERM in self.got

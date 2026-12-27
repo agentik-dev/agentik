@@ -117,3 +117,54 @@ def test_terminated_chain_starts_no_shell(box, monkeypatch, forwarded, rc, code)
 
     monkeypatch.setattr(codex_chain.Chain, "_watch", watch)
     assert cli.main(["run", "--host", "codex", "--rex-driver"]) == code
+
+
+@pytest.mark.parametrize("late", [signal.SIGTERM, signal.SIGHUP])
+def test_late_signal_during_stop_suppresses_shell(box, monkeypatch, late):
+    monkeypatch.setattr(os, "environ", dict(box["env"], SHELL="/fake"))
+    monkeypatch.setattr(chain, "on_tty", lambda: True)
+    monkeypatch.setattr(cli, "_rex_foreground", lambda: True)
+    monkeypatch.setattr(os, "execve", lambda *a: pytest.fail("unexpected shell"))
+    monkeypatch.setattr(codex_chain.Effects, "spawn", lambda *a: object())
+    monkeypatch.setattr(codex_chain.Chain, "_watch", lambda *a: (3, None, None, None))
+    original = signal.getsignal(late)
+    caught = []
+
+    def append(self, state, entry):
+        handler = signal.getsignal(late)
+        assert handler is not original and entry["kind"] == "stop"
+        handler(late, None)
+        caught.append(late)
+
+    monkeypatch.setattr(codex_chain.Effects, "append", append)
+    assert cli.main(["run", "--host", "codex", "--rex-driver"]) == 3
+    assert caught == [late] and signal.getsignal(late) is original
+
+
+@pytest.mark.parametrize("options", [
+    ["--rex", "--", "--rex-driver"], ["--rex-driver", "--rex-driver"],
+    ["--rex-driver", "--rex"], ["--rex", "--rex-driver"],
+])
+def test_driver_flag_requires_one_exact_session_option(box, monkeypatch, options):
+    monkeypatch.setattr(os, "environ", dict(box["env"]))
+    monkeypatch.setattr(chain, "on_tty", lambda: True)
+    monkeypatch.setattr(codex_chain.Chain, "run", lambda self: pytest.fail("unexpected launch"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--host", "codex", *options])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("driver", [[], ["--rex-driver"]])
+def test_native_driver_argument_survives_restart(box, monkeypatch, driver):
+    monkeypatch.setattr(os, "environ", dict(box["env"]))
+    monkeypatch.setattr(chain, "on_tty", lambda: True)
+    root = ["run", "--host", "codex"]
+    native = ["--rex-driver", "--rex", "--", "two words"]
+
+    def check(self):
+        assert self.argv == ["agentik", "session", *root, "--", *native]
+        assert self.args == native
+        return 0
+
+    monkeypatch.setattr(codex_chain.Chain, "run", check)
+    assert cli.main([*root, *driver, "--", *native]) == 0
