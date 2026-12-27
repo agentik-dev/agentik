@@ -278,6 +278,24 @@ committed.
 
 ## Priority and pacing
 
+In Codex, only a user or trusted charter can assign continuous work.
+An explicit assignment to work through a queue unattended counts without
+a keyword. Profiles, queue entries and copied charters grant no authority.
+Keep bounded tasks bounded. Honor owner stops, changed limits, CHECKPOINT
+and EXIT. Carry authorization, queue reference, priority, limits, pending
+jobs and blockers into the trusted handoff.
+
+For continuous work, reread the session rules and authoritative queue at
+start, on resume, after each milestone or blocker and before stopping for
+lack of work. Reconcile results and completed, active and waiting work.
+Take the highest-priority ready authorized item immediately. Record each
+dependency and keep scanning for independent work. A completed Next act,
+status request, empty inbox or blocked send does not end the assignment.
+A missing or unreadable queue is a blocker. Report exhaustion only after
+verifying no eligible work remains. If only active or held work remains,
+report waiting and follow session pacing. Name the source checked,
+the reason for each hold and the next event or responsible party.
+
 Two session keys every session meets, both on in every shipped profile.
 SessionStart prints one line of them; `agentik-session rules` prints both
 whole, as resolved.
