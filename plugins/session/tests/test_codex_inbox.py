@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from claude_session import cli, codex_chain, codex_statusline, lines
+from claude_session import cli, codex_chain, codex_statusline, lines, rules
 from test_in3_line import SID, send, state
 from test_lr3_standing import _codex_thread, verb
 
@@ -133,7 +133,8 @@ def test_text_only_status_and_footer_then_reply(repos, tmp_path, monkeypatch, ca
         out = capsys.readouterr().out
         assert "CHECKPOINT: 85%" in out and "line inbox" in out and "private" not in out
         assert "1 text" in out and ("1 reply" in out) == (n == 2)
-        assert "line list" in out and "authorized requests now" in out and "optional receipts" in out
+        assert "line list" in out and "answer each request between items" in out
+        assert "authorized" not in out and "receipt is optional" in out
         assert cli.main(["status", "--host", "codex", "--json"]) == 0
         status = json.loads(capsys.readouterr().out)
         assert "inbox" not in str(status)
@@ -255,7 +256,7 @@ def test_optional_receipt_failure_does_not_block_reply(repos, capsys, monkeypatc
 def test_startup_and_sender_advice(repos, capsys):
     a, b = repos
     prompt = codex_chain.prompt("start")
-    assert "agentik session line inbox" in prompt and "--after" in prompt and "unsent" in prompt
+    assert prompt.endswith(codex_chain.METER) and "`agentik session line inbox`" in rules.MESSAGES
     rc, out, err = verb(capsys, "send", str(b), "--text", "private words")
     assert rc == 0 and "registered" in err and "line inbox" in err
 
@@ -413,3 +414,26 @@ def test_checkout_hook_dispatch(mixed, host, monkeypatch, capsys):
             path.write_text("invalid")
         hook("SessionEnd")
         assert rec_file(b, sid).exists() and not rec_file(c, sid).exists()
+
+
+def test_a_refused_state_write_says_to_run_with_approval(repos, capsys):
+    """A sandbox that refuses the state folder: send and close exit 2 and show exits 1, as
+    before, and each says that the same command needs approval."""
+    a, b = repos
+    lid = send(b, a)
+    (a / "request.md").write_text("A request")
+    folders = [p for p in [state(), *state().rglob("*")] if p.is_dir() and not p.is_symlink()]
+    try:
+        for p in folders:
+            p.chmod(0o555)
+        rc, _, err = verb(capsys, "send", str(b), "--file", "request.md")
+        assert rc == 2 and cli.LINE_SANDBOX in err, err
+        rc, out, err = verb(capsys, "show", lid)
+        assert rc == 1 and json.loads(out)["pointer"]["file"]
+        assert "outside the sandbox" in err and "optional for a reply" in err, err
+        rc, _, err = verb(capsys, "close", lid, "--as", "done")
+        assert rc == 2 and cli.LINE_SANDBOX in err, err
+    finally:
+        for p in folders:
+            p.chmod(0o700)
+    assert lines.show(state(), lid)["state"] == "waiting"

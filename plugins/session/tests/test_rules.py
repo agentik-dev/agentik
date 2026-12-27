@@ -429,3 +429,104 @@ def test_s40_pace_item_4_says_while_waiting_and_what_the_owner_sees():
     assert "While waiting's S4 rows run only while fill is on" in item
     assert "While waiting" not in r.clause(session()) and len(BLOCK.encode()) == 276
     assert "a wait is legal when" in r.render(session())
+
+
+# ---- the rules on a Codex host: one short text, and the lines both hosts share ----------------
+
+CODEX_MAX = 2500
+
+
+def test_codex_rules_stay_under_their_bound():
+    """At the default levels, and at the longest text a layer may give each level."""
+    r = rules()
+    longest = session({"levels": {n: "x" * r.TEXT_MAX for n in r.LEVELS}})
+    for sess in ({}, session(), longest):
+        for number in (None, 1, 100):
+            for env in ({}, {r.CODEX_CHAIN: "made-up"}):
+                size = len(r.render_codex(sess, number, env))
+                assert size <= CODEX_MAX, size
+
+
+def test_codex_rules_hold_each_part_once_and_nothing_of_claude_code():
+    r = rules()
+    levels = {**r.PRIORITY["levels"], "S2": "a layer's own text"}
+    out = r.render_codex(session({"levels": levels}), 80, {})
+    lines = out.splitlines()
+    assert out.endswith("\n") and [x.split(":")[0] for x in lines if not x.startswith(" ")] == [
+        "priority", "continuous work", "messages", "waits", "confidence", "handoff"]
+    assert f"  S1 {S1}\n" in out and "  S2 a layer's own text\n" in out and S2 not in out
+    assert lines.count(r.WORK) == lines.count(r.MESSAGES) == out.count(r.handoff_steps({})) == 1
+    for word in ("wakeup", "cache", "Workflow", "model family", "Monitor", "PushNotification"):
+        assert word not in out, word
+    off = r.render_codex(session({"enabled": False}), 80, {})
+    assert "priority: off" in off and S1 not in off and r.WORK in off
+
+
+def test_codex_rules_name_the_number_only_where_there_is_one():
+    r = rules()
+    line = {n: next(x for x in r.render_codex({}, n, {}).splitlines() if x.startswith("confidence"))
+            for n in (None, 64)}
+    assert re.findall(r"\d+", line[64]) == ["64"]
+    assert not re.search(r"\d|None|%", line[None])
+
+
+def test_claude_rules_gain_the_two_shared_lines_alone():
+    r = rules()
+    for sess in (session(), session({"enabled": False}, {"enabled": False})):
+        lines = r.render(sess).splitlines()
+        at = lines.index(r.WORK)
+        assert lines[at + 1:at + 3] == [r.MESSAGES, r.BOUND]
+        assert lines.count(r.WORK) == lines.count(r.MESSAGES) == 1
+
+
+def _number(tmp_path, cwd, **env):
+    return resolver.confidence({"HOME": str(tmp_path / "home"), **env}, cwd)
+
+
+def test_the_confidence_number_is_read_from_the_harness_s_files(tmp_path):
+    """Each file the harness merges, lowest first: the last one that sets the key wins."""
+    repo, xdg = tmp_path / "tree" / "repo", str(tmp_path / "xdg")
+    sub = repo / "sub"
+    for d in (sub, repo / ".git"):
+        d.mkdir(parents=True)
+    assert _number(tmp_path, sub) is None                              # no file sets it
+    layers = [tmp_path / "home/.config/agentik/preferences.yaml",
+              tmp_path / "home/.config/agentik/config.yaml", tmp_path / "tree/.agentik/config.yaml",
+              repo / ".agentik/config.yaml", repo / ".agentik/config.local.yaml"]
+    for i, path in enumerate(layers):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"alignment:\n  autonomous_reversible_confidence: 0.{61 + i}\n")
+        assert _number(tmp_path, sub) == 61 + i, path
+    assert _number(tmp_path, tmp_path) == 62                 # no repository: the user's files alone
+    assert _number(tmp_path, tmp_path, XDG_CONFIG_HOME=xdg) is None
+    layers[-1].write_text("alignment:\n  cutoff_severity: S3\n")
+    assert _number(tmp_path, sub) == 64                                # a layer without the key
+    layers[-1].write_text("alignment: {bad\n")
+    assert _number(tmp_path, sub) is None                              # a layer that does not parse
+
+
+@pytest.mark.parametrize("value,want", [("0.75", 75), ("1", 100), ("0.805", 80), ('"0.7"', 70),
+                                        ("0", None), ("1.5", None), ("-0.5", None),
+                                        ("true", None), ("high", None), ("null", None)])
+def test_a_confidence_that_is_no_share_gives_no_number(tmp_path, value, want):
+    path = tmp_path / "home/.config/agentik/config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"alignment:\n  autonomous_reversible_confidence: {value}\n")
+    assert _number(tmp_path, tmp_path) == want
+
+
+@pytest.mark.parametrize("case", ["a home nobody has", "a number past a float", "a closed folder"])
+def test_the_confidence_number_never_raises(tmp_path, case):
+    path = tmp_path / "home/.config/agentik/config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("alignment:\n  autonomous_reversible_confidence: "
+                    + ("9" * 400 if case == "a number past a float" else "0.7") + "\n")
+    env = {"XDG_CONFIG_HOME": "~no-such-user/c"} if case == "a home nobody has" else {}
+    shut = tmp_path / "shut"
+    (shut / "in").mkdir(parents=True)
+    try:
+        if case == "a closed folder":
+            shut.chmod(0)
+        assert _number(tmp_path, shut / "in", **env) is None
+    finally:
+        shut.chmod(0o700)

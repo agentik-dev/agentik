@@ -399,6 +399,22 @@ def test_s21_verb_reads_the_layers(tmp_path, monkeypatch):
     assert rc == 2 and "pacing.waiting" in err and out == ""
 
 
+def test_rules_on_a_codex_host_reads_the_configured_confidence(tmp_path, monkeypatch):
+    from claude_session import rules
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    path = tmp_path / "config" / "agentik" / "config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("alignment:\n  autonomous_reversible_confidence: 0.64\n")
+    claude = run("rules")[1]
+    assert "pacing: on" in claude and "64%" not in claude
+    for mark in ("CODEX_THREAD_ID", "AGENTIK_CODEX_CHAIN"):
+        with monkeypatch.context() as m:
+            m.setenv(mark, "made-up-0001")
+            rc, out, err = run("rules")
+            assert (rc, err) == (0, "") and out == rules.render_codex({}, 64, {mark: "x"}), mark
+
+
 # ---- S30: `rules` names the prompt cache's lifetime ---------------------------
 
 def test_s30_verb_names_the_lifetime(tmp_path, monkeypatch):

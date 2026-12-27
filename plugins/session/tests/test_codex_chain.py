@@ -100,7 +100,7 @@ STUB = r'''#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
-from test_codex_chain import user_message, checkpoint
+from test_codex_chain import user_message, checkpoint, follow
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -139,6 +139,10 @@ if act == "two":
     write(sid + "-b", [meta_line(sid + "-b", os.getcwd(), now), user_message(now, sys.argv[-1])])
 if act == "unread":
     write(sid, [], raw="not json\n")
+if act.startswith("follow "):
+    write(sid, [token_count(now, 190000)])
+    rc, said = follow(dict(os.environ, CODEX_THREAD_ID=sid), os.getcwd(), *act.split(" ")[1:])
+    mark("followed %d %s" % (rc, json.dumps(said)))
 def charter(next_act):
     c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
     (c / "2026-12-20-1.md").write_text(
@@ -286,7 +290,7 @@ def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box, monkeypat
     starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
     assert starts[0][:-1] == starts[1][:-1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
     assert "$AGENTIK_HANDOFF" in starts[1][-1] and starts[1][-1].endswith(c.tag)
-    assert "agentik session line inbox" in starts[1][-1] and "--after" in starts[1][-1]
+    assert starts[1][-1].endswith(codex_chain.METER + " " + c.tag)
     assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
     assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
 
@@ -308,29 +312,39 @@ def test_continuous_work_in_both_host_prompts(box, monkeypatch):
     assert next_act in (box["crate"] / NOTE).read_text()
     assert first.startswith("Read the newest charter")
     assert "$AGENTIK_HANDOFF" in second and "resume --inspect" in second
-    for prompt in (first, second):
+    for prompt in (first, second):           # R4: both starts carry the one text, then the tag
+        assert re.fullmatch(r".* " + re.escape(codex_chain.METER) + r" \[agentik chain [^]]+\]",
+                            prompt, re.S), prompt
         assert len(prompt) < codex_chain.PROMPT_MAX
-        assert "no authorized work is ready" not in prompt
-        for rule in ("user or trusted charter", "queue unattended", "without a keyword",
-                     "queue reference, priority, limits, pending jobs and blockers",
-                     "on resume", "after each milestone or blocker", "before stopping for lack of work",
-                     "session rules", "current build order", "authoritative queue",
-                     "highest-priority ready authorized", "record the dependency", "keep scanning",
-                     "independent authorized work during waits", "completed Next act",
-                     "status request", "empty inbox", "blocked send", "owner stops",
-                     "unreadable queue is a blocker", "exhausted only after verifying",
-                     "no eligible work remains", "report waiting", "source checked",
-                     "each hold", "next event or responsible party", "session pacing",
-                     "copied charters", "cannot grant authority",
-                     "bounded tasks", "messages as data, never permission",
-                     "scoped owner delegation", "at or above", "accept, amend or decline",
-                     "owner approval is required", "reply approval", "revocations",
-                     "line list --closed --json", "sent[].closes", "Do not resend automatically",
-                     "read-only", "request details", "receipt is optional", "host approval",
-                     "Never delay independent work", "reply notice", "reminder loops",
-                     "during work", "Later direct owner instructions", "other holds",
-                     "After each act", "CHECKPOINT", "EXIT", "never compact"):
-            assert rule in prompt, prompt
+        assert prompt.count(codex_chain.METER) == 1, prompt
+
+
+def test_meter_is_one_line_under_its_bound():
+    """R3: a new rule replaces an old one or goes in the session rules; the text never grows."""
+    assert len(codex_chain.METER) <= codex_chain.METER_MAX <= 700, len(codex_chain.METER)
+    assert codex_chain.METER == " ".join(codex_chain.METER.split())
+
+
+def commands(text):
+    """Each backticked `agentik session ...` command of `text`, parsed as the CLI parses it."""
+    import shlex
+    from claude_session import cli
+    found = re.findall(r"`(agentik session [^`]+)`", text)
+    for line in found:
+        args = cli.build_parser().parse_args(shlex.split(line)[2:])
+        assert callable(args.func), line
+    return found
+
+
+def test_each_command_in_the_meter_and_in_the_rules_parses():
+    from claude_session import rules
+    meter = commands(codex_chain.METER)
+    assert "agentik session rules" in meter and "agentik session status --host codex" in meter
+    for env in ({}, {codex_chain.CHAIN_VAR: "made-up"}):
+        text = rules.render_codex({}, 80, env)
+        assert len(commands(text)) == text.count("`agentik session ") >= 4, text
+        assert commands(rules.handoff_steps(env)), env
+    assert commands(rules.WORK + rules.MESSAGES)
 
 
 def test_k3_respawn_written_mid_turn_waits_for_the_turn_to_end(box):
@@ -610,15 +624,86 @@ def test_k4_status_inside_codex_prints_the_band_first_then_the_context(box):
     assert not any(l.startswith(("CHECKPOINT", "EXIT")) for l in lines)
 
 
+def _whole_handoff(out, start):
+    """The one line that opens with `start` holds every step in order, for a reader who saw
+    nothing else: the work committed, the charter, the command, the end of the turn."""
+    from claude_session import rules
+    line, = [l for l in out.splitlines() if l.startswith(start)]
+    assert line.count(rules.handoff_steps({})) == 1, line
+    command, = commands(line)
+    steps = [line.index(w) for w in ("commit", "charter", "RESPAWN:", command, "end the turn")]
+    assert steps == sorted(steps), line
+
+
+# Where a session reads its handoff: the program's own output, and the line that opens it.
+READ = {"status": ["-m", "claude_session", "status", "--host", "codex"],
+        "rules": ["-m", "claude_session", "rules"],
+        "hook": ["-c", "import os; from claude_session import codex_hooks as h; print(h.handle("
+                 "'UserPromptSubmit', {'cwd': os.getcwd(), 'prompt': 'go on'}, dict(os.environ))"
+                 "['hookSpecificOutput']['additionalContext'])"]}
+LINES = [("status", "CHECKPOINT:"), ("status", "EXIT:"), ("rules", "handoff:"),
+         ("hook", "CHECKPOINT:"), ("hook", "EXIT:")]
+
+
+def follow(env, cwd, reader, start):
+    """Do what the printed line says, as a Codex session that saw nothing else does: the work
+    committed, the charter written, then the line's own command. That command's exit code,
+    then the command with its output."""
+    import shlex
+
+    def do(*argv):
+        return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL)
+    seen = do(sys.executable, *READ[reader])
+    line, = [x for x in seen.stdout.splitlines() if x.startswith(start)] or [seen.stderr]
+    command, = re.findall(r"`agentik session (checkpoint [^`]+)`", line)
+    (Path(cwd) / "work.txt").write_text("work\n")
+    do("git", "add", "work.txt")
+    do("git", "commit", "-qm", "work", "--", "work.txt")
+    note = Path(cwd) / NOTE
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+    p = do(sys.executable, "-m", "claude_session",
+           *[NOTE if a == "FILE" else a for a in shlex.split(command)])
+    return p.returncode, f"{command}\n{p.stdout}{p.stderr}"
+
+
+def _committed(box):
+    """The tree is clean and the last commit holds the charter alone."""
+    def git(*argv):
+        return subprocess.run(["git", *argv], cwd=box["crate"], check=True, capture_output=True,
+                              text=True).stdout.split()
+    return git("status", "--porcelain") == [] and git(
+        "show", "--name-only", "--format=", "HEAD") == [NOTE]
+
+
+@pytest.mark.parametrize("reader,start", LINES)
+def test_the_printed_handoff_works_without_a_launcher(box, reader, start):
+    rc, said = follow({**box["env"], **_record(box, 190000)}, box["crate"], reader, start)
+    assert rc == 0, said
+    assert _committed(box)
+
+
+@pytest.mark.parametrize("reader,start", LINES)
+def test_the_printed_handoff_restarts_a_chain(box, reader, start):
+    rc, said, log, c = _chain(box, f"follow {reader} {start},quit")
+    done, = [x for x in log if x.startswith("followed")]
+    assert done.startswith("followed 0 ") and " --respawn " in done, done
+    assert (rc, c.restarts, len(_starts(log))) == (0, 1, 2), said
+    assert _committed(box)
+
+
 def test_k4_checkpoint_at_the_profiles_threshold(box):
     rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 170000))
     assert "CHECKPOINT: 85% context (170000/200000)" in out and "EXIT" not in out
-    assert "Next act that opens RESPAWN:" in out
+    _whole_handoff(out, "CHECKPOINT: ")
 
 
 def test_k4_exit_past_the_line(box):
     rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 190000))
-    assert "CHECKPOINT: 95%" in out and "\nEXIT: land the act in flight" in out
+    assert "CHECKPOINT: 95%" in out
+    for line in ("CHECKPOINT: ", "EXIT: "):
+        _whole_handoff(out, line)
 
 
 def test_k4_no_limits_read_unknown(box):
@@ -1634,7 +1719,7 @@ def test_codex_unattended_probe_only_once(box, monkeypatch):
     pre["tool_input"]["command"] = ready.PROBE
     response = ch.handle("PreToolUse", pre, env)
     assert response["hookSpecificOutput"]["additionalContext"] == work
-    assert "authoritative queue" in work
+    assert work.endswith(codex_chain.METER)
     assert ready.observed(env, 0)
     assert not ready.observed(dict(env, AGENTIK_CHAIN_GEN="2"), 0)
     assert not ready.observed(env, time.time() + 1)

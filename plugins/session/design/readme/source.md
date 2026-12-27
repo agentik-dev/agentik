@@ -173,7 +173,7 @@ Gates queue one per repo. See RUNBOOK §5 for `gate.load_ceiling`, `gate.load_ho
 
 ## Codex
 
-See `CODEX.md` for `run --harness codex`, the meter, explicit continuous assignments and readiness diagnostics.
+See `CODEX.md` for `run --harness codex`, the meter, the start prompt, messages and readiness diagnostics.
 
 ## Design of record
 
@@ -199,7 +199,7 @@ See `CODEX.md` for `run --harness codex`, the meter, explicit continuous assignm
 
 ## Status
 
-Status: version `v2.0.0-alpha.417`, rendered `2026-12-26`, `13564` tests in the suite.
+Status: version `v2.0.0-alpha.420`, rendered `2026-12-26`, `13596` tests in the suite.
 
 ## Credit
 

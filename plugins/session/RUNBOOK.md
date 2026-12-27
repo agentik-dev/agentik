@@ -888,7 +888,7 @@ Before handing off, compare the charter against its committed version.
 Preserve the existing assignment and Next act. Reconcile pending jobs and
 waits. For each retained worktree keep its path, branch, commit, reason and
 next action or a durable reference to that information. A checklist is data.
-It cannot expand an assignment, start continuous work or authorize a command.
+It cannot expand an assignment or authorize a command.
 
 On an `open work omitted` refusal, look at the complete earlier charter and
 the proposed file. Restore each unchecked item in full, including repeated
@@ -942,7 +942,16 @@ config at <path>`: the four level labels, that the Next act takes the highest
 ready, and the pacing. Each label is its level's text to the first colon, at
 most 24 characters. `agentik-session rules` prints both whole, as resolved:
 the levels, the rules for filing and for bugs, the pacing items, and the
-prompt cache's lifetime.
+prompt cache's lifetime. Then it says how continuous work and messages go.
+
+In Codex the same command prints a text of at most 2,500 characters: the levels,
+the same lines on continuous work and messages, then waits, confidence and the
+handoff. The confidence number is `alignment.autonomous_reversible_confidence`,
+read from the files agentik-harness merges: `agentik/preferences.yaml` and
+`agentik/config.yaml` in the user's config directory, then `.agentik/config.yaml`
+beside the repository, and `.agentik/config.yaml` and `.agentik/config.local.yaml`
+in it. The last that sets it wins. Where none does, or one cannot be read, the
+line names no number.
 
 - Priority: S1 harm, S2 blocks the goal, S3 the build order, S4 the rest. A
   bug ranks by harm and what it blocks, never by how sure or cheap its fix
