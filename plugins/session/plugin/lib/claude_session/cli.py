@@ -2622,6 +2622,14 @@ def _codex_session(cwd, env) -> dict:
                             chain=True).sections["session"]
 
 
+def _rex_foreground() -> bool:
+    """Only a direct foreground command may replace itself with a shell."""
+    try:
+        return os.isatty(0) and os.isatty(1) and os.tcgetpgrp(0) == os.getpgrp()
+    except OSError:
+        return False
+
+
 def _run_codex(args) -> int:
     """`agentik session run --harness codex` (row s2-codex-respawn K1, K5): start `codex` with
     the profile's start prompt, and restart it at each RESPAWN charter. Every refusal before
@@ -2669,6 +2677,9 @@ def _run_codex(args) -> int:
     except resolver.ResolveError as e:
         _die(f"{RUN}: {e}", 2)
     text = codex_chain.prompt(sect["run"]["prompt"])
+    # Unattended work travels in the environment. Only interactive starts
+    # append the separator and chain tag to this text.
+    length = len(text) + (0 if unattended else 1 + len(codex_chain.tag(name)))
     style = getattr(args, "style", None)
     offer = False
     if style:
@@ -2677,12 +2688,10 @@ def _run_codex(args) -> int:
             style_args.codex(given)
         except ValueError as exc:
             _die(str(exc), 2)
-        # Include the guidance and the fixed-size chain tag in the styled prompt bound.
-        reserve = len(style_args.guidance(style, "0" * 64)) + 1 + len(codex_chain.tag(name))
-        if len(text) + reserve > codex_chain.PROMPT_MAX:
+        if length + len(style_args.guidance(style, "0" * 64)) > codex_chain.PROMPT_MAX:
             _die(f"{RUN}: styled prompt exceeds {codex_chain.PROMPT_MAX} characters", 2)
         offer = _offer_style(args, env, sect["profile"])
-    if "\0" in text or len(text) > codex_chain.PROMPT_MAX:
+    if "\0" in text or length > codex_chain.PROMPT_MAX:
         _die(f"{RUN}: run.prompt is longer than {codex_chain.PROMPT_MAX} characters or holds "
              "a NUL", 2)
     d = (sect.get("charter") or {}).get("dir") or "history/sittings"
@@ -2701,13 +2710,34 @@ def _run_codex(args) -> int:
             return 0
         print(codex_chain.dry_line(program, given, text, env, name))
         return 0
+    original = None
+    if getattr(args, "rex_driver", False) and not unattended and not args._ux_flags.get("no_input"):
+        from . import styles
+        if _rex_foreground() and styles.eligible(env, sect["profile"]):
+            original = dict(os.environ)
     if env.get("CLAUDE_SESSION_PROFILE"):
         os.environ["CLAUDE_SESSION_PROFILE"] = env["CLAUDE_SESSION_PROFILE"]
-    return codex_chain.Chain(name, given, text, resolver.state_dir(env), codex_chain.Effects(),
-                             lambda: chain.run_guards(cwd, env, flags), cwd=cwd,
-                             charter_dir=d, flags=flags, unattended=unattended,
-                             style=style, offer_style=offer,
-                             argv=["agentik", "session", *args.raw_argv]).run()
+    # Saved restart instructions are for the shell, not the tab's initial command.
+    restart = list(args.raw_argv)
+    if getattr(args, "rex_driver", False):
+        restart.remove("--rex-driver")
+    supervisor = codex_chain.Chain(
+        name, given, text, resolver.state_dir(env), codex_chain.Effects(),
+        lambda: chain.run_guards(cwd, env, flags), cwd=cwd, charter_dir=d,
+        flags=flags, unattended=unattended, style=style, offer_style=offer,
+        argv=["agentik", "session", *restart])
+    code = supervisor.run()
+    # A forwarded hangup or termination can return success. Check the actual
+    # termination and wait status after the chain has restored the terminal.
+    if original is not None and supervisor.can_return_to_shell() and _rex_foreground():
+        shell = original.get("SHELL") or "/bin/sh"
+        if not os.path.isabs(shell):
+            _die("Rex driver needs an absolute SHELL path")
+        try:
+            os.execve(shell, [shell, "-i"], original)
+        except OSError as exc:
+            _die(f"Rex driver could not start the interactive shell: {exc}")
+    return code
 
 
 def cmd_codex_statusline(args) -> int:
@@ -2809,6 +2839,16 @@ def cmd_run(args, extra_env=None) -> int:
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
     every start carries; None, as `run` itself passes, changes nothing."""
     from . import chain
+    if getattr(args, "rex_driver", False):
+        if args.host != "codex":
+            _die("--rex-driver requires --harness codex", 2)
+        # argparse expands long-option abbreviations. Require one exact spelling
+        # before the host delimiter, ignoring an optional -- before the verb.
+        options = args.raw_argv[args.raw_argv.index("run") + 1:]
+        if "--" in options:
+            options = options[:options.index("--")]
+        if args.rex_driver != 1 or "--rex-driver" not in options:
+            _die("spell --rex-driver in full exactly once for a direct Rex tab", 2)
     if getattr(args, "style", None):
         if args.host not in ("codex", "agy"):
             _die("--style requires --harness codex or --harness agy", 2)
@@ -3111,7 +3151,8 @@ def cmd_line(args) -> int:
             print(json.dumps(got, indent=2))
             if fault and got["state"] != "opened":
                 _line_said(lambda: f"line show: receipt not recorded ({fault}). "
-                           f"Retry with permission to write session state: {lines.SHOW} {args.id}")
+                           "A receipt is optional for a reply. Retry with permission to write "
+                           f"session state only if you need the receipt ({lines.SHOW} {args.id}).")
                 return 1
             return 0
         sweep = verb == "list" and args.stranded
@@ -4292,6 +4333,9 @@ def build_parser() -> argparse.ArgumentParser:
                                     "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",
                     help="print the first start's command instead of starting the chain")
+    rn.add_argument("--rex-driver", action="count", default=0,
+                    help="for a direct Rex tab running --harness codex, start the interactive "
+                         "shell after the final foreground command exits")
     rn.add_argument("--rejoin", nargs="?", const=True, metavar="SID",
                     help="alone: resume the session a closed window left, under its chain's "
                          "saved start (default: the chain of this folder that stopped last, "

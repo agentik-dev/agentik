@@ -828,3 +828,7 @@ def test_early_reply_failure_removes_temp(two, plain, monkeypatch, stage):
             lines.close(root, here, lid, "done")
     assert denied == [stage]
     assert not list(box.glob(".new.*.tmp")) and not replies(there, lid)
+    # A fresh read after an interrupted close must distinguish closure from a send.
+    history = lines.listing(root, here)
+    assert [r["closed"]["as"] for r in history["to"] if r["id"] == lid] == ["done"]
+    assert not any(r.get("closes") == lid for r in history["sent"])

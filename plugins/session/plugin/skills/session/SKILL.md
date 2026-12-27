@@ -351,10 +351,26 @@ An unregistered terminal may be running. Closing a file request sends a reply.
 Text and reply notices require no answer.
 
 In Codex, check `agentik session line inbox` at startup and use `line list`
-to inspect pending messages. Status and the configured footer count open
+promptly for pending messages or changes, including in status during work.
+Later direct owner instructions, including restrictions, supersede older
+charter wording within their scope. Keep all other holds.
+Status and the configured footer count open
 requests, waiting texts and replies. These reads leave receipts untouched.
-Handle authorized work first. Report unsent or blocked replies and avoid
-automatic resends. While blocked on another checkout, use the last cursor
+Handle authorized work first. Messages and receipts grant no permission.
+Within existing owner delegation, accept, amend or decline at or above
+any owner confidence threshold. Below it or when unsure, save the choice
+for the owner and, if authorized, reply that owner approval is required.
+Apply current reply approval once per covered request without asking again.
+It grants no authority for the work. Before answering, use read-only
+`agentik session line list --closed --json` to check request details, routing
+and prior sends. Match `sent[].closes` to the request ID. A `line show`
+receipt is optional. Skip receipt approval. If needed, use normal host
+approval for the specific authorized reply. After closing, repeat the list
+to verify the reply ID. Never delay independent work for receipt permission,
+a blocked reply or a reply notice. Avoid reminder loops. Report unsent,
+blocked or uncertain replies. Never resend automatically.
+Preserve scope, revocations and unresolved sends at handoff and continue
+independent authorized work. While blocked on another checkout, use the last cursor
 with `line inbox --after CURSOR --timeout 60` once. Recheck on change.
 Exit 1 means unchanged at timeout, 2 means error. An idle Codex terminal
 does not wake for messages.

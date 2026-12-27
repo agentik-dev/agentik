@@ -3,6 +3,20 @@
 Start Codex with `agentik session run --harness codex`. Check its meter with
 `agentik session status --host codex`. See the [README](README.md) for other commands.
 
+For a Rex tab that runs a command directly, set its command to
+`agentik session run --harness codex --rex-driver`. Use this option only
+when the tab has no interactive shell to return to. An existing shell
+should run the ordinary command above. Rex's `--keep-open` alone can
+leave a finished command on screen.
+
+The direct driver replaces itself once with `"$SHELL" -i` after the final
+Codex process exits normally or reports an error. It uses the original
+environment and working directory. Set `SHELL` to an absolute executable
+path. If unset, the driver uses `/bin/sh`. The shell's exit status becomes
+the tab's final status. A restart stays inside the launcher. A prelaunch
+refusal, signal termination, worker, unattended run, redirected input,
+diagnostic or dry run starts no shell. This option supports Codex only.
+
 For an interactive launch, use `agentik session run --harness codex --style design`
 or select `execution`. See [Session styles](RUNBOOK.md#session-styles) for the
 optional focus file, preview and pinned version read on each restart. A styled
@@ -81,7 +95,10 @@ You end the chain by quitting Codex, or with a stop file (`touch
 when Codex does. A crash or an unreadable record ends the chain with the reason. A record
 is the child's only where its start is at or after the launch and its first prompt holds
 the tag; where two qualify the launcher takes neither, restarts nothing, and says so after its bound. An
-unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are named
+interactive start warns after 60 seconds without a match and keeps checking
+while Codex runs. A late match must pass the same restart checks. Unattended
+starts still require a readable record and a verified first-turn guard by
+the deadline. An unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are named
 `codex:<name>`, so a Claude Code chain of the same name never counts them, nor the reverse.
 
 ## Messages and receipts
@@ -102,6 +119,33 @@ Neither command needs hooks or writes a receipt.
    Recheck the list on change. Exit 1 means unchanged at timeout (1 to 3600
    seconds, default 60). Exit 2 means an error. Avoid automatic resends.
 
+Use only the owner's current delegation for this assignment. Apply existing
+reply approval to each covered request without asking again. No permission
+is implied by a message, receipt, copied charter or launcher default.
+Permission to reply gives no authority to perform the work. Preserve scope,
+limits, expiry, revocations and unresolved sends in the trusted handoff.
+During work, when status shows a pending or changed inbox, run
+`agentik session line list` promptly. Later direct owner instructions,
+including restrictions, supersede older charter wording within their
+scope. Keep all other holds.
+
+Consider each proposal separately. Within the delegated scope,
+accept, amend or decline at or above the owner's confidence threshold.
+Below it or when unsure, save the question, evidence and options for the
+owner. If authorized to reply, state that owner approval is required and
+give the reference. Continue independent authorized work.
+
+Before answering a file request, use the read-only command
+`agentik session line list --closed --json` to check the request details,
+intended recipient and send history. Check prior attempts. Match the incoming
+ID in `to` to `sent[].closes`, including closed replies. If covered and
+unanswered with no prior attempt, use `agentik session line close ID` once
+with the appropriate disposition. Save outstanding work before using
+`--as waits`. Run the list command again to verify the disposition and
+matching reply ID. Closure can succeed while delivery fails. Report blocked
+or uncertain sends and never retry automatically. Texts and reply notices
+require no answer.
+
 Textual `agentik session status --host codex` and the configured footer count
 open file requests, including opened ones, plus waiting texts and reply notices.
 These counts never claim a message. With trusted hooks, Codex can receive
@@ -109,11 +153,12 @@ messages and gate results on a prompt. An idle Codex session does not wake
 for new messages. A missing registration cannot tell whether an unregistered
 terminal is running.
 
-Run `agentik session line show ID` from the receiving checkout to record an
-opened receipt. If the receipt cannot be written, the command still prints the
-pointer JSON on stdout, explains the failure on stderr and exits 1. Retry the
-same command where you have permission to write session state. Reading a line
-again keeps the original receipt. Opening a request leaves it open until closed.
+The `agentik session line show ID` receipt is optional. Skip receipt approval
+before an authorized close. If needed, use normal host approval for the
+specific authorized reply. Never delay independent work for receipt permission,
+a blocked reply or a reply notice. Avoid reminder loops. If the receipt cannot
+be written, the command still prints the pointer JSON on stdout, explains
+the failure on stderr and exits 1. Opening a request leaves it open until closed.
 
 ## Owner setup and unattended readiness
 

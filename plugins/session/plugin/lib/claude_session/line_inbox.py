@@ -94,7 +94,8 @@ def _print(token, rows):
         state, kind, _ = rows[lid]
         print(f"  {lid} {state} {kind}")
     if rows:
-        print(f"All messages: {lines.LIST}. To record a receipt: {lines.SHOW} ID")
+        print(f"Read requests and send history with {lines.LIST} --closed --json. "
+              f"A receipt ({lines.SHOW} ID) is optional for a reply.")
 
 
 def run(root, checkout, env, sid, after, timeout):
@@ -144,6 +145,7 @@ def summary(env, cwd, sid, *, compact=False):
                 + (f", {aside} set aside" if aside else "")
                 + (f", {texts} text" + ("s" if texts > 1 else "") if texts else "")
                 + (f", {replies} " + ("replies" if replies > 1 else "reply") if replies else "")
-                + f": {COMMAND}")
+                + f". Run {lines.LIST} and handle authorized requests now without waiting "
+                + f"for optional receipts. Check changes with {COMMAND}.")
     except (OSError, ValueError, TypeError, lines.Refused):
         return None if compact else "lines: inbox unavailable, check " + lines.LIST

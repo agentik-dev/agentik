@@ -264,3 +264,32 @@ def test_marked_launch_uses_default_without_reading_the_terminal(
     assert not list(box["state"].rglob("*.defaults"))
     assert cli.main(["style", "show", "execution", "--pinned", version]) == 0
     assert "evidence" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("style", [None, "design"])
+def test_first_prompt_bound_counts_separator_and_tag_once(box, launch, monkeypatch, style):
+    from claude_session import style_args
+    name = "sample"
+    base = ["run", "--host", "codex", "--chain", name, "-n"]
+    reserve = 1 + len(codex_chain.tag(name))
+    if style:
+        base.extend(["--style", style])
+        reserve += len(style_args.guidance(style, "0" * 64))
+    section = {"profile": "frontier", "run": {"prompt": "task"}}
+    monkeypatch.setattr(cli, "_codex_session", lambda *a: section)
+    monkeypatch.setattr(codex_chain, "PROMPT_MAX", len(codex_chain.prompt("task")) + reserve)
+    assert cli.main(base) == 0
+    section["run"]["prompt"] += "!"
+    refuse(*base)
+
+
+def test_successor_bound_includes_tag_before_spawn(box, launch, monkeypatch):
+    # Allow the first prompt but not the longer handoff instruction plus tag.
+    name = "sample"
+    monkeypatch.setattr(codex_chain, "PROMPT_MAX",
+                        len(codex_chain.prompt("task")) + 1 + len(codex_chain.tag(name)))
+    monkeypatch.setattr(cli, "_codex_session",
+                        lambda *a: {"profile": "frontier", "run": {"prompt": "task"}})
+    assert cli.main(["run", "--host", "codex", "--chain", name]) == 2
+    assert len(_starts(box["log"].read_text().splitlines())) == 1
+    assert any("character limit" in line for line in launch.said)
