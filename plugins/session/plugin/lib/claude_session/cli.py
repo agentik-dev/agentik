@@ -1006,7 +1006,7 @@ def cmd_rules(args) -> int:
     cwd = os.getcwd()
     if _in_codex(os.environ):
         sys.stdout.write(rules.render_codex(_session_section(cwd),
-                                            resolver.confidence(os.environ, cwd)))
+                                            resolver.confidence(os.environ, cwd), os.environ))
         return 0
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")               # its account's band (S35)
     life = rules.lifetime(os.environ, cwd,

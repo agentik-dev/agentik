@@ -44,7 +44,7 @@ from agentik_runner.process import ProcessEffects, _status
 from .codex_countdown import Notice
 from .resume import HOME, _git, _note, _proof, home
 
-CHAIN_VAR = "AGENTIK_CODEX_CHAIN"
+CHAIN_VAR = rules.CODEX_CHAIN
 LEDGER_PREFIX = "codex:"   # R8: a Codex chain's ledger lines; a Claude chain's name never holds ":"
 MANY = ("more than one Codex record of this folder begun at or after this start holds this "
         "chain's tag; the launcher cannot tell which is its own")
@@ -821,9 +821,6 @@ class Chain:
 # ---- the meter (K4) -------------------------------------------------------------------------
 
 EXIT_SHARE = 0.9    # EXIT at 90% of the record's window: Claude Code's 180k of 200k
-# Each of the two lines holds every step, for a reader who saw nothing else.
-CHECKPOINT_TAIL = rules.HANDOFF_STEPS
-EXIT_LINE = f"EXIT: stop the item in flight now; {rules.HANDOFF_STEPS}"
 
 
 def readings(r, checkpoint_at, policy=None):
@@ -894,11 +891,11 @@ def status(env, cwd, checkpoint_at, policy=None):
     doc["available"] = True
     out.append(f"context: {pct:g}% ({r.context}/{r.window}) · zone {doc['zone']}")
     out.append(guard_line)
+    steps = rules.handoff_steps(env)    # each line holds them all, for a reader of it alone
     if doc["checkpoint"]:
-        out.append(f"CHECKPOINT: {pct:g}% context ({r.context}/{r.window}); "
-                   + CHECKPOINT_TAIL)
+        out.append(f"CHECKPOINT: {pct:g}% context ({r.context}/{r.window}); {steps}")
     if doc["exit"]:
-        out.append(EXIT_LINE)
+        out.append(f"EXIT: stop the item in flight now; {steps}")
     return doc, out, 0
 
 

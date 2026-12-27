@@ -442,27 +442,29 @@ def test_codex_rules_stay_under_their_bound():
     longest = session({"levels": {n: "x" * r.TEXT_MAX for n in r.LEVELS}})
     for sess in ({}, session(), longest):
         for number in (None, 1, 100):
-            assert len(r.render_codex(sess, number)) <= CODEX_MAX, len(r.render_codex(sess, number))
+            for env in ({}, {r.CODEX_CHAIN: "made-up"}):
+                size = len(r.render_codex(sess, number, env))
+                assert size <= CODEX_MAX, size
 
 
 def test_codex_rules_hold_each_part_once_and_nothing_of_claude_code():
     r = rules()
     levels = {**r.PRIORITY["levels"], "S2": "a layer's own text"}
-    out = r.render_codex(session({"levels": levels}), 80)
+    out = r.render_codex(session({"levels": levels}), 80, {})
     lines = out.splitlines()
     assert out.endswith("\n") and [x.split(":")[0] for x in lines if not x.startswith(" ")] == [
         "priority", "continuous work", "messages", "waits", "confidence", "handoff"]
     assert f"  S1 {S1}\n" in out and "  S2 a layer's own text\n" in out and S2 not in out
-    assert lines.count(r.WORK) == lines.count(r.MESSAGES) == out.count(r.HANDOFF_STEPS) == 1
+    assert lines.count(r.WORK) == lines.count(r.MESSAGES) == out.count(r.handoff_steps({})) == 1
     for word in ("wakeup", "cache", "Workflow", "model family", "Monitor", "PushNotification"):
         assert word not in out, word
-    off = r.render_codex(session({"enabled": False}), 80)
+    off = r.render_codex(session({"enabled": False}), 80, {})
     assert "priority: off" in off and S1 not in off and r.WORK in off
 
 
 def test_codex_rules_name_the_number_only_where_there_is_one():
     r = rules()
-    line = {n: next(x for x in r.render_codex({}, n).splitlines() if x.startswith("confidence"))
+    line = {n: next(x for x in r.render_codex({}, n, {}).splitlines() if x.startswith("confidence"))
             for n in (None, 64)}
     assert re.findall(r"\d+", line[64]) == ["64"]
     assert not re.search(r"\d|None|%", line[None])

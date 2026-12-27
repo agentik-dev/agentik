@@ -412,7 +412,7 @@ def test_rules_on_a_codex_host_reads_the_configured_confidence(tmp_path, monkeyp
         with monkeypatch.context() as m:
             m.setenv(mark, "made-up-0001")
             rc, out, err = run("rules")
-            assert (rc, err) == (0, "") and out == rules.render_codex({}, 64), mark
+            assert (rc, err) == (0, "") and out == rules.render_codex({}, 64, {mark: "x"}), mark
 
 
 # ---- S30: `rules` names the prompt cache's lifetime ---------------------------

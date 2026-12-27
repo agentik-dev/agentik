@@ -123,13 +123,19 @@ WAITS = ("waits: check one between items, never sleep or poll for it. When only 
 CONFIDENCE = ("confidence: decide a reversible choice yourself when you are {sure} of it, and note "
               "the choice and the reason. Leave any other to the owner, say that it waits, and "
               "go on.")
-# Every step of a Codex handoff: `status` prints them in its CHECKPOINT and EXIT lines.
+CODEX_CHAIN = "AGENTIK_CODEX_CHAIN"     # the Codex launcher's mark: its chain's name
+# Every step of a Codex handoff, for a session under the launcher and for one without it,
+# which has no chain to hand off to: there `checkpoint --respawn` is refused.
 HANDOFF_STEPS = ("commit the work in flight by path; bring the charter current with a Next act that "
                  "opens `RESPAWN:`; at the repository root run `agentik session checkpoint "
                  "--commit FILE --respawn --charter FILE`, FILE the charter's path; then end the "
                  "turn: the launcher starts the next session. Never compact")
+HANDOFF_ALONE = ("commit the work in flight by path; bring the charter current with a Next act that "
+                 "opens `RESPAWN:`; at the repository root run `agentik session checkpoint "
+                 "--commit FILE`, FILE the charter's path; then end the turn, saying that the "
+                 "session is ready to be started again. Never compact")
 HANDOFF = ("handoff: run `agentik session status --host codex` after each item. At CHECKPOINT, "
-           f"{HANDOFF_STEPS}. At EXIT, do that at once.")
+           "{steps}. At EXIT, do that at once.")
 
 # The prompt cache's lifetime (packet S30; Claude Code's "How Claude Code uses prompt
 # caching"): the main conversation gets 1h only on a subscription within plan usage, else
@@ -313,9 +319,16 @@ def render(session, life=None, fill=None) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_codex(session, confidence=None) -> str:
+def handoff_steps(env) -> str:
+    """The steps of a Codex handoff that work in this environment. `status`, its lines in the
+    hook's context and `rules` all take them from here."""
+    return HANDOFF_STEPS if env.get(CODEX_CHAIN) else HANDOFF_ALONE
+
+
+def render_codex(session, confidence, env) -> str:
     """What `agentik session rules` prints on a Codex host: the levels as resolved, then one
-    line for each part. `confidence` is resolver.confidence's percent; None names no number."""
+    line for each part. `confidence` is resolver.confidence's percent; None names no number.
+    `env` chooses the handoff's steps."""
     pr, _ = parts(session)
     if pr["enabled"]:
         lines = ["priority: an item gets its level when filed; the highest ready goes first"]
@@ -323,7 +336,8 @@ def render_codex(session, confidence=None) -> str:
     else:
         lines = ["priority: off (session.priority.enabled is false)"]
     sure = "confident" if confidence is None else f"at least {confidence}% sure"
-    lines += [WORK, MESSAGES, WAITS, CONFIDENCE.format(sure=sure), HANDOFF]
+    lines += [WORK, MESSAGES, WAITS, CONFIDENCE.format(sure=sure),
+              HANDOFF.format(steps=handoff_steps(env))]
     return "\n".join(lines) + "\n"
 
 

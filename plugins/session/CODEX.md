@@ -76,6 +76,8 @@ Codex meter is unavailable. Use `--all` to list open sessions on both hosts.
 The Codex meter
 prints the band, the context's percent of the record's window and its zone, a
 `CHECKPOINT` line past the profile's `checkpoint_at`, and an `EXIT` line past 90%.
+Both lines, and the handoff in `agentik session rules`, give the steps that work in
+that session: without a chain, `checkpoint --commit FILE` alone, and no restart.
 
 The chain starts Codex in Auto-review mode by default: each start passes `--sandbox
 workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review` before your
