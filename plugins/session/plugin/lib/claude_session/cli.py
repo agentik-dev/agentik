@@ -3111,7 +3111,8 @@ def cmd_line(args) -> int:
             print(json.dumps(got, indent=2))
             if fault and got["state"] != "opened":
                 _line_said(lambda: f"line show: receipt not recorded ({fault}). "
-                           f"Retry with permission to write session state: {lines.SHOW} {args.id}")
+                           "A receipt is optional for a reply. Retry with permission to write "
+                           f"session state only if you need the receipt ({lines.SHOW} {args.id}).")
                 return 1
             return 0
         sweep = verb == "list" and args.stranded

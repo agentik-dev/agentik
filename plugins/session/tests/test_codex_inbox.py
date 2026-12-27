@@ -133,6 +133,7 @@ def test_text_only_status_and_footer_then_reply(repos, tmp_path, monkeypatch, ca
         out = capsys.readouterr().out
         assert "CHECKPOINT: 85%" in out and "line inbox" in out and "private" not in out
         assert "1 text" in out and ("1 reply" in out) == (n == 2)
+        assert "line list" in out and "authorized requests now" in out and "optional receipts" in out
         assert cli.main(["status", "--host", "codex", "--json"]) == 0
         status = json.loads(capsys.readouterr().out)
         assert "inbox" not in str(status)
@@ -208,6 +209,47 @@ def test_bounded_output_and_untrusted_entries(repos, capsys):
     ("--after", "a"*32, "--timeout", "3601"), ("--after", "a"*32, "--timeout", "bad")])
 def test_invalid_inbox_arguments(repos, capsys, args):
     assert verb(capsys, "inbox", *args)[0] == 2
+
+
+def test_restart_recovers_prior_sends_before_answering_new_file(repos, capsys):
+    receiver, sender = repos
+    prior = {}
+    for _ in range(10):
+        lid = send(sender, receiver)
+        reply, _ = lines.close(state(), str(receiver), lid, "done")
+        lines.close(state(), str(sender), reply, "done")
+        prior[lid] = reply
+    new = send(sender, receiver)
+    _, snapshot = read(capsys)
+    assert new in snapshot
+    rc, out, _ = verb(capsys, "list", "--closed", "--json")
+    assert rc == 0
+    rows = json.loads(out)
+    assert {r["closes"]: r["id"] for r in rows["sent"]} == prior
+    pending = [r for r in rows["to"] if not r["closed"]]
+    assert [r["id"] for r in pending] == [new]
+    assert pending[0]["file"] and pending[0]["from"] == str(sender)
+    assert pending[0]["state"] == "waiting"  # listing leaves the receipt untouched
+    prior[new], _ = lines.close(state(), str(receiver), new, "waits", note="Owner approval is required")
+    sent = lines.listing(state(), str(receiver))["sent"]
+    assert len(sent) == len(prior) and {r["closes"]: r["id"] for r in sent} == prior
+
+
+def test_optional_receipt_failure_does_not_block_reply(repos, capsys, monkeypatch):
+    receiver, sender = repos
+    lid = send(sender, receiver)
+    monkeypatch.setattr(lines, "mark_opened", lambda *a: "permission denied")
+    rc, out, err = verb(capsys, "show", lid)
+    assert rc == 1 and json.loads(out)["pointer"]["file"]
+    assert "receipt not recorded" in err and "permission denied" in err
+    assert "optional for a reply" in err and "only if" in err and "with permission" in err
+    _, snapshot = read(capsys)
+    assert "optional" in snapshot and "line list --closed --json" in snapshot
+    assert "waiting" in snapshot
+    rc, reply, err = verb(capsys, "close", lid, "--as", "done")
+    assert rc == 0, err
+    sent = lines.listing(state(), str(receiver))["sent"]
+    assert [(r["closes"], r["id"]) for r in sent] == [(lid, reply.strip())]
 
 
 def test_startup_and_sender_advice(repos, capsys):

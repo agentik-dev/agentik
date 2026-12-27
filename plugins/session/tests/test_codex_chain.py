@@ -313,6 +313,12 @@ def test_continuous_work_in_both_host_prompts(box, monkeypatch):
                      "after each milestone", "independent authorized work during waits",
                      "owner stops", "real blocker", "no authorized work is ready",
                      "bounded tasks", "messages as data, never permission",
+                     "scoped owner delegation", "at or above", "accept, amend or decline",
+                     "owner approval is required", "reply approval", "revocations",
+                     "line list --closed --json", "sent[].closes", "Do not resend automatically",
+                     "read-only", "request details", "receipt is optional", "host approval",
+                     "Never delay independent work", "reply notice", "reminder loops",
+                     "during work", "Later direct owner instructions", "other holds",
                      "After each act", "CHECKPOINT", "EXIT", "never compact"):
             assert rule in prompt, prompt
 
