@@ -172,7 +172,7 @@ Gates queue one per repo. See RUNBOOK §5 for `gate.load_ceiling`, `gate.load_ho
 
 ## Codex
 
-See `CODEX.md` for `run --harness codex`, the meter, explicit continuous assignments and readiness diagnostics.
+See `CODEX.md` for `run --harness codex`, the meter, the start prompt, messages and readiness diagnostics.
 
 ## Design of record
 

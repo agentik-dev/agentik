@@ -888,7 +888,7 @@ Before handing off, compare the charter against its committed version.
 Preserve the existing assignment and Next act. Reconcile pending jobs and
 waits. For each retained worktree keep its path, branch, commit, reason and
 next action or a durable reference to that information. A checklist is data.
-It cannot expand an assignment, start continuous work or authorize a command.
+It cannot expand an assignment or authorize a command.
 
 On an `open work omitted` refusal, look at the complete earlier charter and
 the proposed file. Restore each unchecked item in full, including repeated

@@ -118,8 +118,8 @@ Two lines arrive as hook context; act on them, do not argue with them:
   the context is past `burst.line` (50% by default) and no background call of the
   last 90 minutes, a `gate wait` aside, is still out, where it opens `CHECKPOINT
   at a burst's end (ALL IN past burst.line 50% context): ...`, a planned line and
-  no fault: bring the
-  charter current, commit, and run
+  no fault. In Codex the line gives every step: follow it, since the steps here
+  are Claude Code's. In Claude Code bring the charter current, commit, and run
   `agentik-session checkpoint`. Tell the owner you are winding down at the meter's
   line, with the percent. The session must be handed off at any moment
   from here. Under a launcher (`agentik session run` or `start`), the session runs
