@@ -313,24 +313,32 @@ def test_continuous_work_in_both_host_prompts(box, monkeypatch):
                             prompt, re.S), prompt
         assert len(prompt) < codex_chain.PROMPT_MAX
         assert prompt.count(codex_chain.METER) == 1, prompt
-    for word in ("never permission", "bounded tasks within scope", "cannot grant authority",
-                 "Do not resend", "older charter wording"):
-        assert word not in codex_chain.METER, word
 
 
-def test_meter_stays_under_its_bound():
+def test_meter_is_one_line_under_its_bound():
     """R3: a new rule replaces an old one or goes in the session rules; the text never grows."""
-    assert len(codex_chain.METER) <= codex_chain.METER_MAX, len(codex_chain.METER)
+    assert len(codex_chain.METER) <= codex_chain.METER_MAX <= 700, len(codex_chain.METER)
+    assert codex_chain.METER == " ".join(codex_chain.METER.split())
 
 
-def test_each_command_in_the_meter_parses():
+def commands(text):
+    """Each backticked `agentik session ...` command of `text`, parsed as the CLI parses it."""
     import shlex
     from claude_session import cli
-    found = re.findall(r"`(agentik session [^`]+)`", codex_chain.METER)
-    assert found
+    found = re.findall(r"`(agentik session [^`]+)`", text)
     for line in found:
         args = cli.build_parser().parse_args(shlex.split(line)[2:])
         assert callable(args.func), line
+    return found
+
+
+def test_each_command_in_the_meter_and_in_the_rules_parses():
+    from claude_session import rules
+    meter = commands(codex_chain.METER)
+    assert "agentik session rules" in meter and "agentik session status --host codex" in meter
+    text = rules.render_codex({}, 80)
+    assert len(commands(text)) == text.count("`agentik session ") >= 4, text
+    assert commands(rules.WORK + rules.MESSAGES) and commands(rules.HANDOFF_STEPS)
 
 
 def test_k3_respawn_written_mid_turn_waits_for_the_turn_to_end(box):
@@ -610,15 +618,29 @@ def test_k4_status_inside_codex_prints_the_band_first_then_the_context(box):
     assert not any(l.startswith(("CHECKPOINT", "EXIT")) for l in lines)
 
 
+def _whole_handoff(out, start):
+    """The one line that opens with `start` holds every step in order, for a reader who saw
+    nothing else: the work committed, the charter, the command, the end of the turn."""
+    from claude_session import rules
+    line, = [l for l in out.splitlines() if l.startswith(start)]
+    assert line.count(rules.HANDOFF_STEPS) == 1, line
+    command, = commands(line)
+    assert command.startswith("agentik session checkpoint --commit ") and "--respawn" in command
+    steps = [line.index(w) for w in ("commit", "charter", "RESPAWN:", command, "end the turn")]
+    assert steps == sorted(steps), line
+
+
 def test_k4_checkpoint_at_the_profiles_threshold(box):
     rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 170000))
     assert "CHECKPOINT: 85% context (170000/200000)" in out and "EXIT" not in out
-    assert "Next act that opens RESPAWN:" in out
+    _whole_handoff(out, "CHECKPOINT: ")
 
 
 def test_k4_exit_past_the_line(box):
     rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 190000))
-    assert "CHECKPOINT: 95%" in out and "\nEXIT: land the act in flight" in out
+    assert "CHECKPOINT: 95%" in out
+    for line in ("CHECKPOINT: ", "EXIT: "):
+        _whole_handoff(out, line)
 
 
 def test_k4_no_limits_read_unknown(box):

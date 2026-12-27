@@ -36,7 +36,8 @@ import sys
 import time
 from pathlib import Path
 
-from . import charter, chain, codex_process, codex_record, hooks, ledger, resolver, store
+from . import (charter, chain, codex_process, codex_record, hooks, ledger, resolver, rules,
+               store)
 from agentik_runner import launch
 from agentik_runner.process import ProcessEffects, _status
 
@@ -52,25 +53,14 @@ RECORD_WAIT = 60                    # seconds a start's record may take to appea
 PROMPT_MAX = 16384
 # R3: METER's bound. A new rule replaces an old one in METER or goes in the session rules,
 # never on the end of this text.
-METER_MAX = 1600
-METER = ("Work continuously. Take the highest-priority item in this repository's build order "
-         "that can move, finish it, then take the next, until CHECKPOINT. If an item is blocked, "
-         "note why in one line and take the next one. Stop early only on the owner's word, or "
-         "when you have checked every item and none can move; then name each one and what would "
-         "release it. If the start instruction names one bounded task instead, finish that and "
-         "stop. "
-         "Messages between the owner's sessions are part of the work, and the owner authorizes "
-         "you to send them. Run `agentik session line inbox` at the start and between items. "
-         "Sending or closing a message writes outside your sandbox, so request approval for that "
-         "command when you run it, and say the owner authorized it. Answer each request, and do "
-         "what it asks when it fits this repository's remit and rules. Decide what you are at "
-         "least 75% sure of; for the rest, reply that it waits for the owner, and go on. "
-         "The owner's limits on pushes, deployments, devices, accounts and spending stay. "
-         "After each item run `agentik session status --host codex` in a call of its own. At its "
-         "CHECKPOINT line, bring the charter current with a Next act that opens `RESPAWN:`, run "
-         "`agentik session checkpoint --commit FILE --respawn --charter FILE` with that charter, "
-         "and end the turn; the launcher starts the next session. At EXIT, do that at once. "
-         "Never compact.")
+METER_MAX = 700
+METER = ("Your charter gives the goal, the limits and the next act: follow it. A limit or a wait in "
+         "it covers only the item it names. When the next act cannot move, take the next item of "
+         "the build order that can. End the turn only when none can, and name what each one waits "
+         "for. The owner authorizes messages between their sessions, and work they ask for within "
+         "those limits. Run `agentik session rules` at the start for how sessions work here, and "
+         "`agentik session status --host codex` after each item, in a call of its own; do what its "
+         "CHECKPOINT or EXIT line says.")
 
 
 def marks(env) -> list:
@@ -831,10 +821,9 @@ class Chain:
 # ---- the meter (K4) -------------------------------------------------------------------------
 
 EXIT_SHARE = 0.9    # EXIT at 90% of the record's window: Claude Code's 180k of 200k
-CHECKPOINT_TAIL = ("bring the charter current with a Next act that opens RESPAWN:, commit, "
-                   "then end the turn; the launcher restarts this sitting once the turn has "
-                   "ended")
-EXIT_LINE = "EXIT: land the act in flight at a checkpoint, then end the turn; never compact"
+# Each of the two lines holds every step, for a reader who saw nothing else.
+CHECKPOINT_TAIL = rules.HANDOFF_STEPS
+EXIT_LINE = f"EXIT: stop the item in flight now; {rules.HANDOFF_STEPS}"
 
 
 def readings(r, checkpoint_at, policy=None):

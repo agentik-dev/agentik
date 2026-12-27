@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from claude_session import cli, codex_chain, codex_statusline, lines
+from claude_session import cli, codex_chain, codex_statusline, lines, rules
 from test_in3_line import SID, send, state
 from test_lr3_standing import _codex_thread, verb
 
@@ -256,7 +256,7 @@ def test_optional_receipt_failure_does_not_block_reply(repos, capsys, monkeypatc
 def test_startup_and_sender_advice(repos, capsys):
     a, b = repos
     prompt = codex_chain.prompt("start")
-    assert prompt.endswith(codex_chain.METER) and "`agentik session line inbox`" in prompt
+    assert prompt.endswith(codex_chain.METER) and "`agentik session line inbox`" in rules.MESSAGES
     rc, out, err = verb(capsys, "send", str(b), "--text", "private words")
     assert rc == 0 and "registered" in err and "line inbox" in err
 

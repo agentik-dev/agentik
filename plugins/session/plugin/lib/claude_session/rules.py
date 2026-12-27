@@ -107,6 +107,30 @@ MIX_ITEM = ("the spend mix (session.admission.mix): a helper takes the family `a
 BOUND = ("a packet or brief bounds them: a builder files what lies outside it and takes "
          "none; no hook enforces them")
 
+# What both hosts' `rules` say of continuous work and messages, the same bytes on each.
+WORK = ("continuous work: take the highest item of the build order that can move, finish it, "
+        "then take the next, until CHECKPOINT or the owner's word. A limit, a wait or a blocker "
+        "covers only the item it names: note it in one line and go on. A start instruction or a "
+        "goal that names one bounded task ends with it.")
+MESSAGES = ("messages: the owner authorizes messages between their sessions. Run `agentik session "
+            "line inbox` at the start and between items. Answer each request once with `agentik "
+            "session line close ID --as done` (or `declined`, or `waits` for the owner), and do "
+            "what it asks when it fits this repository's remit and rules and the owner's limits on "
+            "pushes, deployments, devices, accounts and spending.")
+# A Codex host's own lines. Codex has no wakeup, cache lifetime or helper family to pace.
+WAITS = ("waits: check one between items, never sleep or poll for it. When only waits are "
+         "left, end the turn and name what each one waits for and what would release it.")
+CONFIDENCE = ("confidence: decide a reversible choice yourself when you are {sure} of it, and note "
+              "the choice and the reason. Leave any other to the owner, say that it waits, and "
+              "go on.")
+# Every step of a Codex handoff: `status` prints them in its CHECKPOINT and EXIT lines.
+HANDOFF_STEPS = ("commit the work in flight by path; bring the charter current with a Next act that "
+                 "opens `RESPAWN:`; at the repository root run `agentik session checkpoint "
+                 "--commit FILE --respawn --charter FILE`, FILE the charter's path; then end the "
+                 "turn: the launcher starts the next session. Never compact")
+HANDOFF = ("handoff: run `agentik session status --host codex` after each item. At CHECKPOINT, "
+           f"{HANDOFF_STEPS}. At EXIT, do that at once.")
+
 # The prompt cache's lifetime (packet S30; Claude Code's "How Claude Code uses prompt
 # caching"): the main conversation gets 1h only on a subscription within plan usage, else
 # 5m. WARM is the longest idle wait that still reads a warm cache: 3300 s leaves 300 under
@@ -282,10 +306,24 @@ def render(session, life=None, fill=None) -> str:
             lines.append(f"  {len(PACE) + 2}. " + MIX_ITEM)
     else:
         lines.append("pacing: off (session.pacing.enabled is false)")
-    lines.append(BOUND)
+    lines += [WORK, MESSAGES, BOUND]
     lines.append(house_line(session))
     if isinstance(fill, str):                  # packet FW1b R4: fill.line's, the last line
         lines.append(fill)
+    return "\n".join(lines) + "\n"
+
+
+def render_codex(session, confidence=None) -> str:
+    """What `agentik session rules` prints on a Codex host: the levels as resolved, then one
+    line for each part. `confidence` is resolver.confidence's percent; None names no number."""
+    pr, _ = parts(session)
+    if pr["enabled"]:
+        lines = ["priority: an item gets its level when filed; the highest ready goes first"]
+        lines += [f"  {n} {pr['levels'][n]}" for n in LEVELS]
+    else:
+        lines = ["priority: off (session.priority.enabled is false)"]
+    sure = "confident" if confidence is None else f"at least {confidence}% sure"
+    lines += [WORK, MESSAGES, WAITS, CONFIDENCE.format(sure=sure), HANDOFF]
     return "\n".join(lines) + "\n"
 
 

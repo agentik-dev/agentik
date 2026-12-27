@@ -647,8 +647,7 @@ def cmd_status(args) -> int:
         else:
             print("no open sitting")
         return 0
-    if host == "codex" or (host is None and (env.get("CODEX_THREAD_ID")
-                                              or env.get("AGENTIK_CODEX_CHAIN"))):
+    if host == "codex" or (host is None and _in_codex(env)):
         if getattr(args, "transcript", None):
             _die("status --transcript needs --host claude", 2)
         return _status_codex(args)
@@ -996,10 +995,19 @@ def _warn(path, section: dict | None) -> bool:
     return bool(found) and found[0].startswith(charter.REDS)
 
 
+def _in_codex(env) -> bool:
+    return bool(env.get("CODEX_THREAD_ID") or env.get("AGENTIK_CODEX_CHAIN"))
+
+
 def cmd_rules(args) -> int:
     """The priority and pacing this session meets, as resolved (S21), with the prompt
-    cache's lifetime in force (S30)."""
+    cache's lifetime in force (S30). On a Codex host, the short text without Claude Code's
+    pacing."""
     cwd = os.getcwd()
+    if _in_codex(os.environ):
+        sys.stdout.write(rules.render_codex(_session_section(cwd),
+                                            resolver.confidence(os.environ, cwd)))
+        return 0
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")               # its account's band (S35)
     life = rules.lifetime(os.environ, cwd,
                           admission.session_band(admission.read_band(os.environ), sid))
