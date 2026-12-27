@@ -25,8 +25,8 @@ dry run shows selection details only. The unattended startup stays separate.
 `agentik session run --harness codex [--profile P] [-- <codex options>]` runs a Codex sitting
 that restarts from its charter, as `run` does for Claude Code. Run it at a terminal, from a
 folder with `history/sittings/`; `-n` prints the first start's command. Each start runs
-`codex <your options> -- <the start prompt>`: the profile's `run.prompt` on the first start, then the rule to
-run `agentik session status --host codex` after each act, then the chain's tag,
+`codex <your options> -- <the start prompt>`: the profile's `run.prompt` on the first start,
+then `METER`, then the chain's tag,
 `[agentik chain <name> <random hex>]`, the same at each start of one launch. The launcher
 reads the record
 Codex writes under `$CODEX_HOME/sessions/` (the one its start made: begun after the start,
@@ -45,12 +45,13 @@ model, and Codex's 5-hour and weekly use with their resets (`unknown` until a re
 them, or where a reset is no time the platform can show). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
 from a Claude Code chain's.
 
-Continuous work is the default. Each start prompt ends with one text,
-`METER` in `codex_chain.py`, the same on the first start and every restart:
-take the highest-priority item of the build order that can move (S1 to S3),
-finish it and take the next, until CHECKPOINT. A start instruction that
-names one bounded task is the exception. `METER_MAX` bounds the text under
-test: a new rule replaces an old one there or goes in the session rules.
+Each start prompt ends with one text, `METER` in `codex_chain.py`, the same on
+the first start and every restart. It says that the charter leads and what to do
+when its next act cannot move, and it names two commands for the rest.
+`agentik session rules` prints how sessions work: the priority levels, continuous
+work, messages, waits, the confidence number and the handoff. `agentik session
+status --host codex` prints every step of the handoff at `CHECKPOINT` and `EXIT`.
+Tests bound both texts: a new rule replaces an old one.
 
 Before checkpoint, [account for open work](RUNBOOK.md#accounting-for-open-work).
 Keep the full text of each unchecked item and each pending wait, including any
@@ -101,12 +102,9 @@ the deadline. An unreadable ledger holds the restart as `cap`. A Codex chain's l
 
 ## Messages and receipts
 
-Messages between the owner's sessions are part of the work, and the start
-prompt says the owner authorizes sending them. The coordinator runs the inbox
-at the start and between items, answers each request, and does what it asks
-when it fits the repository's remit and rules. It decides what it is at least
-75% sure of and closes the rest `--as waits` for the owner. Existing sessions
-can use these commands at once; neither needs hooks or writes a receipt.
+`agentik session rules` says what the owner authorizes and how to answer. The
+commands below work in an existing session at once; none needs hooks, and only
+`line show` writes a receipt.
 
 1. Run `agentik session line inbox` in the receiving checkout. The read-only
    snapshot shows the ten newest IDs and states plus a cursor for the whole
