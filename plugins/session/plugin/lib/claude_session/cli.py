@@ -2622,6 +2622,14 @@ def _codex_session(cwd, env) -> dict:
                             chain=True).sections["session"]
 
 
+def _rex_foreground() -> bool:
+    """Only a direct foreground command may replace itself with a shell."""
+    try:
+        return os.isatty(0) and os.isatty(1) and os.tcgetpgrp(0) == os.getpgrp()
+    except OSError:
+        return False
+
+
 def _run_codex(args) -> int:
     """`agentik session run --harness codex` (row s2-codex-respawn K1, K5): start `codex` with
     the profile's start prompt, and restart it at each RESPAWN charter. Every refusal before
@@ -2701,13 +2709,34 @@ def _run_codex(args) -> int:
             return 0
         print(codex_chain.dry_line(program, given, text, env, name))
         return 0
+    original = None
+    if getattr(args, "rex_driver", False) and not unattended and not args._ux_flags.get("no_input"):
+        from . import styles
+        if _rex_foreground() and styles.eligible(env, sect["profile"]):
+            original = dict(os.environ)
     if env.get("CLAUDE_SESSION_PROFILE"):
         os.environ["CLAUDE_SESSION_PROFILE"] = env["CLAUDE_SESSION_PROFILE"]
-    return codex_chain.Chain(name, given, text, resolver.state_dir(env), codex_chain.Effects(),
-                             lambda: chain.run_guards(cwd, env, flags), cwd=cwd,
-                             charter_dir=d, flags=flags, unattended=unattended,
-                             style=style, offer_style=offer,
-                             argv=["agentik", "session", *args.raw_argv]).run()
+    # Saved restart instructions are for the shell, not the tab's initial command.
+    restart = list(args.raw_argv)
+    if getattr(args, "rex_driver", False):
+        restart.remove("--rex-driver")
+    supervisor = codex_chain.Chain(
+        name, given, text, resolver.state_dir(env), codex_chain.Effects(),
+        lambda: chain.run_guards(cwd, env, flags), cwd=cwd, charter_dir=d,
+        flags=flags, unattended=unattended, style=style, offer_style=offer,
+        argv=["agentik", "session", *restart])
+    code = supervisor.run()
+    # A forwarded hangup or termination can return success. Check the actual
+    # termination and wait status after the chain has restored the terminal.
+    if original is not None and supervisor.child_exited and _rex_foreground():
+        shell = original.get("SHELL") or "/bin/sh"
+        if not os.path.isabs(shell):
+            _die("Rex driver needs an absolute SHELL path")
+        try:
+            os.execve(shell, [shell, "-i"], original)
+        except OSError as exc:
+            _die(f"Rex driver could not start the interactive shell: {exc}")
+    return code
 
 
 def cmd_codex_statusline(args) -> int:
@@ -2809,6 +2838,11 @@ def cmd_run(args, extra_env=None) -> int:
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
     every start carries; None, as `run` itself passes, changes nothing."""
     from . import chain
+    if getattr(args, "rex_driver", False):
+        if args.host != "codex":
+            _die("--rex-driver requires --harness codex", 2)
+        if "--rex-driver" not in args.raw_argv:
+            _die("spell --rex-driver in full for a direct Rex tab", 2)
     if getattr(args, "style", None):
         if args.host not in ("codex", "agy"):
             _die("--style requires --harness codex or --harness agy", 2)
@@ -4293,6 +4327,9 @@ def build_parser() -> argparse.ArgumentParser:
                                     "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",
                     help="print the first start's command instead of starting the chain")
+    rn.add_argument("--rex-driver", action="store_true",
+                    help="for a direct Rex tab running --harness codex, start the interactive "
+                         "shell after the final foreground command exits")
     rn.add_argument("--rejoin", nargs="?", const=True, metavar="SID",
                     help="alone: resume the session a closed window left, under its chain's "
                          "saved start (default: the chain of this folder that stopped last, "

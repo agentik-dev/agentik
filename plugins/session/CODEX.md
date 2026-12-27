@@ -3,6 +3,20 @@
 Start Codex with `agentik session run --harness codex`. Check its meter with
 `agentik session status --host codex`. See the [README](README.md) for other commands.
 
+For a Rex tab that runs a command directly, set its command to
+`agentik session run --harness codex --rex-driver`. Use this option only
+when the tab has no interactive shell to return to. An existing shell
+should run the ordinary command above. Rex's `--keep-open` alone can
+leave a finished command on screen.
+
+The direct driver replaces itself once with `"$SHELL" -i` after the final
+Codex process exits normally or reports an error. It uses the original
+environment and working directory. Set `SHELL` to an absolute executable
+path. If unset, the driver uses `/bin/sh`. The shell's exit status becomes
+the tab's final status. A restart stays inside the launcher. A prelaunch
+refusal, signal termination, worker, unattended run, redirected input,
+diagnostic or dry run starts no shell. This option supports Codex only.
+
 For an interactive launch, use `agentik session run --harness codex --style design`
 or select `execution`. See [Session styles](RUNBOOK.md#session-styles) for the
 optional focus file, preview and pinned version read on each restart. A styled

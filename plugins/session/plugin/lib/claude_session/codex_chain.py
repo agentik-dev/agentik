@@ -395,6 +395,7 @@ class Chain:
         self.g = dict(chain.DEFAULTS)
         self.got: list = []
         self.restarts = 0
+        self.child_exited = False  # ordinary exit, including nonzero, after the last start
         self.tally: list = []
         self.started = 0.0
         self.model = None
@@ -592,6 +593,7 @@ class Chain:
                 self.restarts += 1
                 self.tally.append(now)
                 continue
+            self.child_exited = rc >= 0 and not self._stopping()
             return self._stop(sid, reason, code, seconds)
 
     # ---- the watch ------------------------------------------------------------------------
