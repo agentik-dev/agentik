@@ -512,8 +512,8 @@ class Chain:
                 except styles.StyleError as exc:
                     return self._cannot(str(exc))
                 text = style_args.guidance(selected.name, selected.version) + text
-                if len(text) + 1 + len(self.tag) > PROMPT_MAX:
-                    return self._cannot("styled Codex prompt exceeds the character limit")
+            if not self.unattended and len(text) + 1 + len(self.tag) > PROMPT_MAX:
+                return self._cannot("Codex prompt exceeds the character limit")
             if self.unattended:
                 from . import codex_ready
                 if incoming:

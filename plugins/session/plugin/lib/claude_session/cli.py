@@ -2677,6 +2677,9 @@ def _run_codex(args) -> int:
     except resolver.ResolveError as e:
         _die(f"{RUN}: {e}", 2)
     text = codex_chain.prompt(sect["run"]["prompt"])
+    # Unattended work travels in the environment. Only interactive starts
+    # append the separator and chain tag to this text.
+    length = len(text) + (0 if unattended else 1 + len(codex_chain.tag(name)))
     style = getattr(args, "style", None)
     offer = False
     if style:
@@ -2685,12 +2688,10 @@ def _run_codex(args) -> int:
             style_args.codex(given)
         except ValueError as exc:
             _die(str(exc), 2)
-        # Include the guidance and the fixed-size chain tag in the styled prompt bound.
-        reserve = len(style_args.guidance(style, "0" * 64)) + 1 + len(codex_chain.tag(name))
-        if len(text) + reserve > codex_chain.PROMPT_MAX:
+        if length + len(style_args.guidance(style, "0" * 64)) > codex_chain.PROMPT_MAX:
             _die(f"{RUN}: styled prompt exceeds {codex_chain.PROMPT_MAX} characters", 2)
         offer = _offer_style(args, env, sect["profile"])
-    if "\0" in text or len(text) > codex_chain.PROMPT_MAX:
+    if "\0" in text or length > codex_chain.PROMPT_MAX:
         _die(f"{RUN}: run.prompt is longer than {codex_chain.PROMPT_MAX} characters or holds "
              "a NUL", 2)
     d = (sect.get("charter") or {}).get("dir") or "history/sittings"
