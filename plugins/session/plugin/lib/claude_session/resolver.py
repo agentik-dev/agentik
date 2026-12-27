@@ -698,25 +698,26 @@ def confidence(env, cwd) -> int | None:
     (`load_merged_preferences` in its yaml_lite.py), in its order, the last that sets it. None
     where none sets it, one of them cannot be read, or the value is no share of 1; it never
     raises. The harness's own default is not repeated here."""
-    xdg = env.get("XDG_CONFIG_HOME")
-    base = Path(xdg).expanduser() if xdg else Path(env.get("HOME") or Path.home()) / ".config"
-    paths = [base / "agentik" / "preferences.yaml", base / "agentik" / "config.yaml"]
-    here = Path(os.path.abspath(cwd))
-    top = next((d for d in (here, *here.parents) if (d / ".git").exists()), None)
-    if top is not None:
-        paths += [top.parent / ".agentik" / "config.yaml", top / ".agentik" / "config.yaml",
-                  top / ".agentik" / "config.local.yaml"]
-    value = None
     try:
+        xdg = env.get("XDG_CONFIG_HOME")
+        base = (Path(xdg).expanduser() if xdg
+                else Path(env.get("HOME") or Path.home()) / ".config") / "agentik"
+        paths = [base / "preferences.yaml", base / "config.yaml"]
+        here = Path(os.path.abspath(cwd))
+        top = next((d for d in (here, *here.parents) if (d / ".git").exists()), None)
+        if top is not None:
+            paths += [top.parent / ".agentik" / "config.yaml", top / ".agentik" / "config.yaml",
+                      top / ".agentik" / "config.local.yaml"]
+        value = None
         for path in paths:
             doc = _read(path, []) if path.is_file() else {}
             if "alignment" in doc:
                 body = doc["alignment"]
                 value = body.get(CONFIDENCE, value) if isinstance(body, dict) else None
         share = 0.0 if value is None or isinstance(value, bool) else float(value)
-    except (ResolveError, OSError, RecursionError, TypeError, ValueError):
-        return None
-    return (round(share * 100) or None) if 0 < share <= 1 else None
+        return (round(share * 100) or None) if 0 < share <= 1 else None
+    except (ResolveError, OSError, OverflowError, RuntimeError, TypeError, ValueError):
+        return None    # RuntimeError: no such home, or a file nested too deep to parse
 
 
 def gate_config(env, log=None, tree=None) -> dict:

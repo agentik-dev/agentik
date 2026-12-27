@@ -513,3 +513,20 @@ def test_a_confidence_that_is_no_share_gives_no_number(tmp_path, value, want):
     path.parent.mkdir(parents=True)
     path.write_text(f"alignment:\n  autonomous_reversible_confidence: {value}\n")
     assert _number(tmp_path, tmp_path) == want
+
+
+@pytest.mark.parametrize("case", ["a home nobody has", "a number past a float", "a closed folder"])
+def test_the_confidence_number_never_raises(tmp_path, case):
+    path = tmp_path / "home/.config/agentik/config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("alignment:\n  autonomous_reversible_confidence: "
+                    + ("9" * 400 if case == "a number past a float" else "0.7") + "\n")
+    env = {"XDG_CONFIG_HOME": "~no-such-user/c"} if case == "a home nobody has" else {}
+    shut = tmp_path / "shut"
+    (shut / "in").mkdir(parents=True)
+    try:
+        if case == "a closed folder":
+            shut.chmod(0)
+        assert _number(tmp_path, shut / "in", **env) is None
+    finally:
+        shut.chmod(0o700)
