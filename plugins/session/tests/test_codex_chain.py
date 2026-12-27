@@ -414,6 +414,52 @@ def test_k2_r6_two_records_inside_the_bound_say_nothing_yet(box):
     assert not any("cannot tell which is its own" in l for l in said), said
 
 
+def test_late_record_on_first_and_successor(box, monkeypatch):
+    find = codex_chain.Chain._find
+    polls = {}
+
+    def delayed(self, start):
+        polls[self.gen] = polls.get(self.gen, 0) + 1
+        if self.gen <= 2 and polls[self.gen] <= 2:
+            return None, False
+        record, many = find(self, start)
+        if self.gen == 2 and record:
+            self.record_wait = codex_chain.RECORD_WAIT  # normal timing for the final quit
+        return record, many
+
+    monkeypatch.setattr(codex_chain.Chain, "_find", delayed)
+    # The deadline expires on the first poll. Reveal each record only after two misses.
+    rc, said, log, c = _chain(box, "respawn,respawn,quit", record_wait=0)
+    assert rc == 0 and c.restarts == 2 and len(_starts(log)) == 3, said
+    assert log.count("INT") == 2 and _stops(box)[-1]["reason"] == "quit"
+    assert polls[1] >= 3 and polls[2] >= 3
+    assert sum("still looking" in line for line in said) == 2
+
+
+@pytest.mark.parametrize("plan,reason", [("two", "record"), ("unread", "record"),
+                                          ("respawn", "stop-file")])
+def test_late_record_preserves_holds(box, monkeypatch, plan, reason):
+    find = codex_chain.Chain._find
+    polls = []
+
+    def delayed(self, start):
+        polls.append(start)
+        return (None, False) if len(polls) <= 2 else find(self, start)
+
+    monkeypatch.setattr(codex_chain.Chain, "_find", delayed)
+    env = {}
+    if plan == "respawn":
+        env["STUB_STOP"] = str(box["state"] / "respawn-codex" / "crate-none-codex" / "STOP")
+    rc, said, log, c = _chain(box, plan, wait=1, record_wait=0, env=env)
+    assert rc == 0 and not c.restarts and "INT" not in log
+    assert len(polls) >= 3 and _stops(box)[-1]["reason"] == reason
+    assert sum("still looking" in line for line in said) == 1
+    if plan == "two":
+        assert any("until one alone" in line for line in said)
+    if plan == "unread":
+        assert any("is not JSON" in line for line in said)
+
+
 def test_k2_no_record_within_the_bound(box):
     rc, said, log, c = _chain(box, "norecord", wait=1.5, record_wait=0.5)
     assert any("no Codex record of this folder appeared" in l for l in said), said

@@ -81,7 +81,10 @@ You end the chain by quitting Codex, or with a stop file (`touch
 when Codex does. A crash or an unreadable record ends the chain with the reason. A record
 is the child's only where its start is at or after the launch and its first prompt holds
 the tag; where two qualify the launcher takes neither, restarts nothing, and says so after its bound. An
-unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are named
+interactive start warns after 60 seconds without a match and keeps checking
+while Codex runs. A late match must pass the same restart checks. Unattended
+starts still require a readable record and a verified first-turn guard by
+the deadline. An unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are named
 `codex:<name>`, so a Claude Code chain of the same name never counts them, nor the reverse.
 
 ## Messages and receipts

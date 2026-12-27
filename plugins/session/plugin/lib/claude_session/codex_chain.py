@@ -637,6 +637,7 @@ class Chain:
         guarded = not self.unattended
         active_since = start
         many = False
+        missing = None
         ended_seen = term_at = None
         ended_turn = None
         self._charter = None
@@ -658,8 +659,8 @@ class Chain:
             if rc is not None:
                 if not guarded:
                     return rc, "guard", "no observed first-turn guard", record
-                if record is None and why is None and many:
-                    why = MANY
+                if record is None and why is None:
+                    why = MANY if many else missing
                 return rc, ended_by, why, record
             now = self.fx.now()
             if self._stopping() and ended_by is None:
@@ -689,10 +690,12 @@ class Chain:
                     if many:                         # R6: none taken until one alone qualifies
                         self._once("many", f"{MANY}; no restart until one alone does")
                         continue
-                    why = (f"no Codex record of this folder appeared within "
-                           f"{self.record_wait} s of the start with this chain's tag "
-                           "in its first prompt")
-                    self._once("why", f"{why}; this sitting is not restarted")
+                    # A delayed registration can still identify this interactive child.
+                    # Keep its exit diagnostic separate from permanent read failures.
+                    missing = (f"no Codex record of this folder appeared within "
+                               f"{self.record_wait} s of the start with this chain's tag "
+                               "in its first prompt")
+                    self._once("missing", f"{missing}; still looking while Codex runs")
                     continue
             try:
                 record.read()
