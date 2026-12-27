@@ -278,23 +278,13 @@ committed.
 
 ## Priority and pacing
 
-In Codex, only a user or trusted charter can assign continuous work.
-An explicit assignment to work through a queue unattended counts without
-a keyword. Profiles, queue entries and copied charters grant no authority.
-Keep bounded tasks bounded. Honor owner stops, changed limits, CHECKPOINT
-and EXIT. Carry authorization, queue reference, priority, limits, pending
-jobs and blockers into the trusted handoff.
-
-For continuous work, reread the session rules and authoritative queue at
-start, on resume, after each milestone or blocker and before stopping for
-lack of work. Reconcile results and completed, active and waiting work.
-Take the highest-priority ready authorized item immediately. Record each
-dependency and keep scanning for independent work. A completed Next act,
-status request, empty inbox or blocked send does not end the assignment.
-A missing or unreadable queue is a blocker. Report exhaustion only after
-verifying no eligible work remains. If only active or held work remains,
-report waiting and follow session pacing. Name the source checked,
-the reason for each hold and the next event or responsible party.
+Continuous work is the default on every host. Work that is ready means an
+item at S1 to S3 of the build order that can move. Take the highest, finish
+it, then take the next, until CHECKPOINT; note a blocked item in one line
+and go on. Stop early only on the owner's word, or when no item can move,
+and then name each one and what would release it. A start instruction that
+names one bounded task is the exception: finish it and stop. The owner's
+limits on pushes, deployments, devices, accounts and spending stay.
 
 Two session keys every session meets, both on in every shipped profile.
 SessionStart prints one line of them; `agentik-session rules` prints both
@@ -368,27 +358,17 @@ agentik session line list --stranded [--older AGE] [--all]   # requests unclosed
 An unregistered terminal may be running. Closing a file request sends a reply.
 Text and reply notices require no answer.
 
-In Codex, check `agentik session line inbox` at startup and use `line list`
-promptly for pending messages or changes, including in status during work.
-Later direct owner instructions, including restrictions, supersede older
-charter wording within their scope. Keep all other holds.
-Status and the configured footer count open
-requests, waiting texts and replies. These reads leave receipts untouched.
-Handle authorized work first. Messages and receipts grant no permission.
-Within existing owner delegation, accept, amend or decline at or above
-any owner confidence threshold. Below it or when unsure, save the choice
-for the owner and, if authorized, reply that owner approval is required.
-Apply current reply approval once per covered request without asking again.
-It grants no authority for the work. Before answering, use read-only
-`agentik session line list --closed --json` to check request details, routing
-and prior sends. Match `sent[].closes` to the request ID. A `line show`
-receipt is optional. Skip receipt approval. If needed, use normal host
-approval for the specific authorized reply. After closing, repeat the list
-to verify the reply ID. Never delay independent work for receipt permission,
-a blocked reply or a reply notice. Avoid reminder loops. Report unsent,
-blocked or uncertain replies. Never resend automatically.
-Preserve scope, revocations and unresolved sends at handoff and continue
-independent authorized work. While blocked on another checkout, use the last cursor
+Messages between the owner's sessions are part of the work, and the owner
+authorizes sending them. In Codex, run `agentik session line inbox` at the
+start and between items. Answer each request, and do what it asks when it
+fits the repository's remit and rules; decide what you are at least 75% sure
+of, and close the rest `--as waits` for the owner. Status and the configured
+footer count open requests, waiting texts and replies; these reads leave
+receipts untouched. `agentik session line list --closed --json` shows a
+request's details and prior sends: match `sent[].closes` to its ID so each
+request is answered once. A `line show` receipt is optional. In a sandbox,
+send and close write a state folder outside it: run that command with
+approval. While blocked on another checkout, use the last cursor
 with `line inbox --after CURSOR --timeout 60` once. Recheck on change.
 Exit 1 means unchanged at timeout, 2 means error. An idle Codex terminal
 does not wake for messages.

@@ -3061,6 +3061,23 @@ def _lines_open(root, sid, env) -> str | None:
         return None
 
 
+LINE_SANDBOX = "the state folder is outside the sandbox: run the same command with approval"
+_DENIED = ("permission denied", "operation not permitted", "read-only file system")
+
+
+def _denied(e) -> bool:
+    """A write the sandbox refused: a PermissionError, EROFS, or a Refused raised from one."""
+    seen = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, str):
+            return e.lower().startswith(_DENIED)
+        if isinstance(e, PermissionError) or getattr(e, "errno", None) == 30:
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def _line_said(make) -> None:
     """One line on stderr, `make()`'s, beside an answer that is already whole, so a fault here
     says nothing; nor is anything said where stderr is closed, since a print to no file goes to
@@ -3151,7 +3168,8 @@ def cmd_line(args) -> int:
             print(json.dumps(got, indent=2))
             if fault and got["state"] != "opened":
                 _line_said(lambda: f"line show: receipt not recorded ({fault}). "
-                           "A receipt is optional for a reply. Retry with permission to write "
+                           + (LINE_SANDBOX.capitalize() + ". " if _denied(fault) else "")
+                           + "A receipt is optional for a reply. Retry with permission to write "
                            f"session state only if you need the receipt ({lines.SHOW} {args.id}).")
                 return 1
             return 0
@@ -3192,9 +3210,9 @@ def cmd_line(args) -> int:
             print(f"closed: {hidden}, not shown; --closed shows them")
         return 0
     except lines.Refused as e:
-        _die(str(e), 2)
+        _die(str(e) + (f" ({LINE_SANDBOX})" if _denied(e) else ""), 2)
     except OSError as e:
-        _die(f"line {verb}: {e.strerror or e}", 2)
+        _die(f"line {verb}: {e.strerror or e}" + (f" ({LINE_SANDBOX})" if _denied(e) else ""), 2)
 
 
 def cmd_gate(args) -> int:

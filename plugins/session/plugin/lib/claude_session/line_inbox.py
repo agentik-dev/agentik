@@ -145,7 +145,7 @@ def summary(env, cwd, sid, *, compact=False):
                 + (f", {aside} set aside" if aside else "")
                 + (f", {texts} text" + ("s" if texts > 1 else "") if texts else "")
                 + (f", {replies} " + ("replies" if replies > 1 else "reply") if replies else "")
-                + f". Run {lines.LIST} and handle authorized requests now without waiting "
-                + f"for optional receipts. Check changes with {COMMAND}.")
+                + f". Run {lines.LIST} and answer each request between items; a receipt "
+                + f"is optional. Check changes with {COMMAND}.")
     except (OSError, ValueError, TypeError, lines.Refused):
         return None if compact else "lines: inbox unavailable, check " + lines.LIST
