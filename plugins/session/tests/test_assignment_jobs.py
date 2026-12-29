@@ -59,7 +59,8 @@ def test_private_jobs_are_pinned_before_handoff_and_again_on_exit(brief, host):
         write(result, True)
         assert binding.job_evidence(new)[0]["state"] == "finished"
         for changes in (dict(head="b" * 40), dict(expected_sha="c" * 40), dict(branch="other"),
-                        dict(chain="other"), dict(repo=str(repo.parent)), dict(exit=False)):
+                        dict(chain="other"), dict(repo=str(repo.parent)), dict(exit=False),
+                        dict(exit=-1), dict(exit=256)):
             write(dict(result, **changes), True)
             stale = binding.job_evidence(new)[0]
             assert stale["state"] == "mismatch" and "exit" not in stale

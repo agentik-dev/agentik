@@ -27,14 +27,24 @@ with channel.makefile("rb") as reader:
         inode = info.st_ino + int(mode == "wrong-checkout")
         owner = f"{pid}:{info.st_dev}:{inode}:".encode("ascii")
         channel.sendall(hashlib.sha256(owner + payload).digest())
-    sys.exit(int(sys.stdin.readline()))
+    code = int(sys.stdin.readline())
+    if mode == "enqueue":
+        from claude_session import gate, resolver
+        root = resolver.state_dir(os.environ)
+        assert str(root) == sys.argv[4]
+        gate.enqueue(root, os.getcwd(), ["fixture"], dict(os.environ), [], 60,
+                     "", None, 1800000000)
+    sys.exit(code)
 """
 
 
 @contextmanager
-def stub(writer, mode="ok"):
+def stub(writer, mode="ok", *, env=None, state=None):
     with channel_pair() as (parent, child):
-        with subprocess.Popen([sys.executable, "-c", STUB, str(child.fileno()), mode, str(writer)],
+        args = [sys.executable, "-B", "-c", STUB, str(child.fileno()), mode, str(writer)]
+        if state is not None:
+            args.append(str(state))
+        with subprocess.Popen(args, env=env,
                               pass_fds=(child.fileno(), writer), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             child.close()

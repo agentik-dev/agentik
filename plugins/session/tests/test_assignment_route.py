@@ -2,10 +2,12 @@
 import json
 import os
 import subprocess
+from contextlib import ExitStack
+from pathlib import Path
 
 import pytest
 
-from _assignment_child import exit_child, reserved
+from _assignment_child import exit_child, reserved, stub
 from claude_session import assignment, gate, resolver
 from test_assignment import brief as brief
 
@@ -17,6 +19,64 @@ def setup_repo(repo):
     git("init", "-q", "-b", "topic")
     git("-c", "user.name=test", "-c", "user.email=test", "commit", "-qm", "base", "--allow-empty")
     return git("rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_child_routes_jobs_from_its_own_environment(brief, host):
+    repo, source = brief
+    head = setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    parent = dict(PATH=os.environ["PATH"], HOME=str(repo.parent),
+                  XDG_STATE_HOME=os.environ["XDG_STATE_HOME"],
+                  PYTHONPATH=str(Path(assignment.__file__).resolve().parents[1]),
+                  AGENTIK_HOST="codex", AGENTIK_CHAIN="parked", AGENTIK_CHAIN_GEN="99",
+                  AGENTIK_CODEX_CHAIN="prior", CLAUDE_SESSION_CHAIN="other",
+                  CODEX_THREAD_ID="prior", CLAUDE_CODE_SESSION_ID="old",
+                  AGENTIK_HANDOFF="old", AGENTIK_CODEX_WORK="parked prompt",
+                  CLAUDE_SESSION_GATE_JOB="unrelated")
+    with assignment.bind(repo, parent, host, source) as binding:
+        first = binding.claim
+        for generation in (1, 2):
+            claim = binding.claim
+            env = binding.job_environment(claim, parent)
+            assert parent["AGENTIK_CHAIN"] == "parked"
+            assert env["AGENTIK_HOST"] == host
+            assert env["AGENTIK_CHAIN_GEN"] == str(generation)
+            assert not env.keys() & {"AGENTIK_HANDOFF", "AGENTIK_CODEX_WORK", gate.JOB_MARK,
+                                     "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"}
+            assert "private goal" not in str(env) and claim.nonce not in str(env)
+            with ExitStack() as stack:
+                proc, pipe = binding.reserve(claim, lambda writer: stack.enter_context(
+                    stub(writer, "enqueue", env=env, state=root)))
+                binding.acknowledge(claim, proc, pipe)
+                binding.checkpoint(claim, progress="only this task")
+                exit_child(proc)
+            successor = binding.rotate(claim)
+            jobs = gate.entries(root, strict=True)
+            assert len(jobs) == generation
+            assert all(j["chain"] == binding.job_address and j["expected_sha"] == head
+                       for j in jobs)
+            assert {j["job_id"] for j in binding.job_evidence(successor)} == {j["id"] for j in jobs}
+            with pytest.raises(assignment.Refused):
+                binding.job_environment(first, parent)
+        binding.stop()
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_private_route_requires_same_state_and_no_foreign_session(brief, host):
+    repo, source = brief
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        first = binding.claim
+        with pytest.raises(assignment.Refused):
+            binding.job_environment(first, dict(os.environ, XDG_STATE_HOME=str(repo.parent)))
+        for key in ("CLAUDE_SESSION_HELPER", "CLAUDE_SESSION_DEPTH", "RELAY_ROW"):
+            with pytest.raises(assignment.Refused):
+                binding.job_environment(first, {**os.environ, key: "1"})
+        gate.write_sitting(root, binding.job_address, "other-session", 1800000000)
+        with pytest.raises(assignment.Refused):
+            binding.job_environment(first, os.environ)
+        binding.stop()
 
 
 @pytest.mark.parametrize("host", ["claude", "codex"])

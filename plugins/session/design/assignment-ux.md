@@ -21,7 +21,10 @@ Checkpoint and exit capture jobs for that address and checkout. The supervisor
 reads the queue first, then checks notices against completed results without
 consuming them. This includes jobs that finish before the first checkpoint.
 Reports keep the original job ID, branch and commit. A finished job says
-nothing about a newer commit.
+nothing about a newer commit. The routing fixture starts two generations
+of disposable children with inherited queue variables. Each child queues a
+synthetic job under its own environment. No runner executes these commands.
+The supervisor refuses a different state directory or a conflicting session.
 
 In the interactive fixture the adapter supplies a terminal descriptor.
 Before each start and rotation the supervisor checks its device, terminal

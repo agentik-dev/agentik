@@ -22,7 +22,7 @@ from pathlib import Path
 
 from agentik_core import checkout_writer
 
-from . import gate, resolver
+from . import gate, resolver, state
 
 LIMIT = 65536
 
@@ -337,6 +337,30 @@ class Binding:
         """Stable private gate destination independent of any inherited queue chain."""
         return self._address
 
+    def job_environment(self, claim, env):
+        """Prepare gate routing for a cooperating child before reserving its start."""
+        from agentik_runner import launch
+
+        with self._lock:
+            self._require(claim, "bound")
+            if resolver.state_dir(env) != self._state or not state.main_sitting(env):
+                raise Refused("Cannot route private jobs from this environment.")
+            name = self._address.removeprefix(gate.CODEX_PREFIX)
+            child = dict(env)
+            for key in (gate.JOB_MARK, "AGENTIK_HANDOFF", "AGENTIK_CODEX_WORK",
+                        "AGENTIK_CODEX_CHAIN", "CODEX_THREAD_ID", "AGENTIK_CHAIN"):
+                child.pop(key, None)
+            if self._host == "codex":
+                from . import codex_chain
+                child = codex_chain.child_env(child, name, claim.generation)
+            else:
+                child = launch.scrub(child)
+                child[gate.CHAIN_VAR] = name
+                child.update(AGENTIK_HOST="claude", AGENTIK_CHAIN_GEN=str(claim.generation))
+            if gate.chain_for(self._state, child, None) != self._address:
+                raise Refused("Cannot verify the private gate destination.")
+            return child
+
     def _pin_job(self, gid, entry):
         if (not entry or entry.get("id") != gid or entry.get("chain") != self._address
                 or entry.get("repo") != str(self._cwd)
@@ -402,7 +426,8 @@ class Binding:
                             item["state"] = "mismatch"
                         elif result is None:
                             item["state"] = "pending"
-                        elif result.get("head") != pin["expected_sha"] or type(result.get("exit")) is not int:
+                        elif (result.get("head") != pin["expected_sha"]
+                              or type(result.get("exit")) is not int or not 0 <= result["exit"] <= 255):
                             item["state"] = "mismatch"
                         else:
                             item.update(state="finished", exit=result["exit"])
