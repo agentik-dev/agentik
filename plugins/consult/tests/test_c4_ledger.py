@@ -434,7 +434,9 @@ class Proposals(LedgerBase):
         for argv in (["init", "-q"], ["apply", "--check", diff_path], ["apply", diff_path]):
             p = subprocess.run(["git", "-C", where] + argv, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, env=self.env)
-            self.assertEqual(p.returncode, 0, (argv, p.stdout, open(diff_path, "rb").read()))
+            if p.returncode:
+                with open(diff_path, "rb") as diff:
+                    self.fail((argv, p.returncode, p.stdout, diff.read()))
         with open(os.path.join(where, rel), "rb") as fh:
             return fh.read()
 

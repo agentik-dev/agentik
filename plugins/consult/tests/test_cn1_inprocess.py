@@ -67,7 +67,9 @@ class Guard(object):
         self.patch.stop()
 
     def checkers(self):
-        words = lambda a: [a] if isinstance(a, (str, bytes)) else list(a)
+        def words(a):
+            return [a] if isinstance(a, (str, bytes)) else list(a)
+
         return [a for a in self.started
                 if any(isinstance(w, str) and "consult/checkers/" in w for w in words(a))]
 

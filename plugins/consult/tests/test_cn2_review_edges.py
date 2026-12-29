@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import time
-import unittest
+from unittest import mock
 
 from tests.test_c1_check import CLEAN_SPEC, RECORDED
 from tests.test_c3_review import FOUR, GOOD, ReviewBase, answer, fenced
@@ -121,12 +121,9 @@ class N20TempCopy(LedgerBase):
         def mkdtemp(**kw):
             made.append(real(**kw))
             return made[-1]
-        ledger.tempfile.mkdtemp = mkdtemp
-        try:
+        with mock.patch.object(ledger.tempfile, "mkdtemp", mkdtemp):
             with self.assertRaises(ledger.Copy):
                 ledger.temp_copy(top, self.env, [top])
-        finally:
-            ledger.tempfile.mkdtemp = real
         self.assertEqual(len(made), 1)
         self.assertFalse(os.path.exists(made[0]))
 
@@ -177,6 +174,7 @@ class N14Group(ReviewBase):
         self.harness(stdout=answer(fenced(GOOD)), late=target)
         p, got = self.review_json("--yes", "--out", self.out, os.path.join(top, "CLAUDE.md"))
         [r] = got["checks"]
+        self.assertIn(r["status"], ("ok", "fail"), (p.stderr, r))
         time.sleep(1.5)
         with open(target) as fh:
             late = "late" in fh.read()

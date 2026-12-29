@@ -26,7 +26,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "plugin", "lib")
 LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-consult")
 FIXTURES = os.path.join(ROOT, "tests", "fixtures")
-RECORDED = json.load(open(os.path.join(FIXTURES, "recorded.json"), encoding="utf-8"))
+with open(os.path.join(FIXTURES, "recorded.json"), encoding="utf-8") as fh:
+    RECORDED = json.load(fh)
 sys.path.insert(0, LIB)
 from consult import check, doctor, table  # noqa: E402
 from agentik_term import term  # noqa: E402

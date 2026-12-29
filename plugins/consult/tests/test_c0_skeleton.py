@@ -20,7 +20,8 @@ from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-consult")
-VERSION = json.load(open(os.path.join(ROOT, "plugin", ".claude-plugin", "plugin.json")))["version"]
+with open(os.path.join(ROOT, "plugin", ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
+    VERSION = json.load(fh)["version"]
 sys.path.insert(0, os.path.join(ROOT, "plugin", "lib"))
 from consult.table import TOOLS  # noqa: E402
 
@@ -114,11 +115,17 @@ class Row1Surface(Home):
                          (0, "agentik-consult %s\n" % VERSION, ""))
 
     def test_unknown_verbs_exit_2_on_one_stderr_line(self):
-        for word in ("nosuch", "review", "--nosuch"):
+        for word in ("nosuch", "--nosuch"):
             p = self.run_tool(word)
             self.assertEqual(p.returncode, 2, word)
             self.assertEqual(p.stdout, "", word)
             self.assertEqual(len(p.stderr.splitlines()), 1, (word, p.stderr))
+
+    def test_bare_review_without_a_terminal_refuses_on_one_line(self):
+        p = self.run_tool("review")
+        self.assertEqual((p.returncode, p.stdout), (2, ""))
+        self.assertEqual(len(p.stderr.splitlines()), 1)
+        self.assertIn("person's command", p.stderr)
 
     def test_help_names_no_verb_not_built(self):
         p = self.run_tool("--help")
