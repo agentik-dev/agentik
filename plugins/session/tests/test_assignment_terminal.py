@@ -106,3 +106,34 @@ def test_changed_terminal_settings_block_start_without_resetting_them(brief, ter
                 bound.reserve(bound.claim, lambda writer: pytest.fail("changed settings"))
         assert termios.tcgetattr(fd) == original
         bound.stop()
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("outcome", ["clean", "hangup", "mode"])
+def test_completion_checks_the_borrowed_terminal_after_exit(brief, terminal, host, outcome):
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=fd) as bound, ExitStack() as stack:
+        claim = bound.claim
+        proc, channel = bound.reserve(claim, lambda writer: stack.enter_context(child(writer, fd)))
+        bound.acknowledge(claim, proc, channel)
+        send.write(b"0\n")
+        assert proc.wait(timeout=5) == 0
+        if outcome == "clean":
+            bound.finish(claim)
+        else:
+            if outcome == "hangup":
+                send.close()
+            else:
+                changed = termios.tcgetattr(fd)
+                changed[3] ^= termios.ECHO
+                termios.tcsetattr(fd, termios.TCSANOW, changed)
+            with pytest.raises(assignment.Refused, match="terminal"):
+                bound.finish(claim)
+            if outcome == "mode":
+                assert termios.tcgetattr(fd) == changed
+            assert bound.stop() is None
+        with pytest.raises(assignment.Refused):
+            bound.rotate(claim)
+    assert not list(repo.iterdir())

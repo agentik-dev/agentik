@@ -460,13 +460,13 @@ class Binding:
     def _exited(self):
         if self._child.poll() != 0:
             raise Refused("Private child has no verified successful exit.")
+        if self._terminal:
+            self._terminal.verify()
 
     def rotate(self, claim):
         with self._lock:
             self._require(claim, "checkpoint")
             self._exited()
-            if self._terminal:
-                self._terminal.verify()
             self._capture()
             self._child = self._channel = None
             self._advance(Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16)), "bound")
