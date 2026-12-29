@@ -144,7 +144,7 @@ import subprocess
 import sys
 import time
 
-from . import gate, land
+from . import gate, gitinfo, land
 
 HOLDS = ("run", "gate", "plan")
 PROGRAMS = ("relay", "agent-" + "relay", "agentik-relay")    # its old name, spelt so
@@ -412,10 +412,15 @@ def install_rule(text):
     return False
 
 
-def _git_out(repo, *argv):
-    """git's stdout as text, or None where it fails; never a `make`, never a write."""
-    p = subprocess.run(["git", *argv], cwd=repo, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def _git_out(repo, *argv: str) -> str | None:
+    """Return text or None on nonzero exit. An interrupted read cannot prove absence."""
+    try:
+        p = gitinfo.run_git(["git", *argv], cwd=repo, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Red(124, "Git timed out while reading installation inputs.") from None
+    except OSError:
+        raise Red(1, "Cannot start Git to read installation inputs.") from None
     return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else None
 
 

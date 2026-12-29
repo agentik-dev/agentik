@@ -404,6 +404,66 @@ def snapshot(where):
     return where / "agentik-commit.index"
 
 
+def test_commit_lock_is_private(tmp_path):
+    fd = verb._lock(str(tmp_path / "lock"), 1)
+    try:
+        assert os.fstat(fd).st_mode & 0o777 == 0o600
+    finally:
+        os.close(fd)
+
+
+def test_direct_check_timeout_is_a_red(tmp_path, monkeypatch):
+    def slow(argv, **kwargs):
+        assert kwargs["timeout"] == 42
+        raise subprocess.TimeoutExpired(argv, 42)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    assert verb._direct_check(str(tmp_path), ["check"], 42) == 124
+
+
+@pytest.mark.parametrize("when", ["commit", "entries"])
+def test_timeout_after_staging_keeps_snapshot(repo, monkeypatch, when):
+    run_git = verb.gitinfo.run_git
+
+    def slow(argv, **kwargs):
+        if (argv[1] == "commit" if when == "commit" else argv[1:3] == ("ls-files", "-s")):
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return run_git(argv, **kwargs)
+
+    monkeypatch.setattr(verb.gitinfo, "run_git", slow)
+    before = repo.head()
+    repo.write("a.txt", "mine\n")
+    rc, out, err = repo.commit("a.txt")
+    assert rc == 1 and "red restore" in out and "timed out" in err
+    assert snapshot(repo.path / GITDIR).exists() and repo.head() == before
+
+
+def test_timeout_after_git_committed_does_not_recommend_replacing_index(repo, monkeypatch):
+    run_git = verb.gitinfo.run_git
+
+    def late(argv, **kwargs):
+        result = run_git(argv, **kwargs)
+        if argv[1] == "commit":
+            assert result.returncode == 0
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return result
+
+    monkeypatch.setattr(verb.gitinfo, "run_git", late)
+    before = repo.head()
+    repo.write("a.txt", "committed\n")
+    repo.write("b.txt", "staged\n")
+    git(repo.path, "add", "b.txt")
+    rc, out, err = repo.commit("a.txt")
+    assert rc == 1 and "red restore" in out and "timed out" in err
+    assert repo.head() != before and staged(repo) == ["b.txt"]
+    saved = repo.index()
+    with pytest.raises(verb.Refused, match="Inspect HEAD"):
+        verb.precheck(str(repo.path), ["a.txt"])
+    rc, out, err = repo.commit("a.txt")
+    refused(repo, rc, out, err, str(snapshot(repo.path / GITDIR)), "Inspect HEAD")
+    assert "mv " not in err and repo.index() == saved
+
+
 def lock_at_commit(monkeypatch, gd):
     """fw5 R2: the restore guards the span from the `add -N` to the commit alone, so a red
     commit that leaves index.lock behind stands for another git holding the index then."""
@@ -501,7 +561,7 @@ def test_fw4d_r1_f5_unmerged_stages_come_back_as_they_were(repo):
 
 def test_fw4d_r1_f6_an_exception_that_is_no_red_restores(repo, monkeypatch):
     """F6 (p02): any exception through the call puts the index back, then goes on up."""
-    def boom(top, argv):
+    def boom(top, argv, wall):
         raise RuntimeError("boom")
     monkeypatch.setattr(verb, "_direct_check", boom)
     repo.write("b.txt", "theirs\n")

@@ -22,6 +22,30 @@ QUEUE_IDS = ["green-row", "max-row", "limit-row", "orch-row", "parked-row", "dep
 ACCEPT = "\n| item | value |\n|---|---|\n| acceptance | `true` exits 0 |\n"
 
 
+def test_stalled_probes_return_missing_signals(tmp_path, monkeypatch):
+    calls = []
+
+    def slow(argv, **kwargs):
+        calls.append((argv[0], kwargs["timeout"]))
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    head, _, cpu = unattended.signals(tmp_path, 17)
+    assert head is None and cpu == ()
+    assert calls == [("git", 5), ("ps", 5)]
+
+
+def test_remote_timeout_stops_before_acceptance_commands(tmp_path, monkeypatch):
+    def slow(argv, **kwargs):
+        assert argv[-1] == "remote"
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    monkeypatch.setattr(unattended, "run_line", lambda *args: pytest.fail("unexpected command"))
+    with pytest.raises(unattended.UnattendedError, match="remotes"):
+        unattended.run_lines(tmp_path, unattended.acceptance("# Packet x: checks\n" + ACCEPT), {})
+
+
 def test_queue_read():
     logged = []
     q = unattended.read_queue((FIX / "queue.yaml").read_text())

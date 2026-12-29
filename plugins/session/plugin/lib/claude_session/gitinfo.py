@@ -17,13 +17,19 @@ from . import config
 
 # Hooks are killed by the harness at 10s; git must give up well before that.
 _TIMEOUT = 5
+WRITE_TIMEOUT = 300  # worktree creation, staging and commit hooks can take longer than reads
+
+
+def run_git(argv, *, timeout=None, **kwargs) -> subprocess.CompletedProcess:
+    """Bound a git child. The caller owns its cwd, environment and failure policy."""
+    return subprocess.run(argv, timeout=_TIMEOUT if timeout is None else timeout, **kwargs)
 
 
 def _git(workdir: str, *args: str) -> tuple[int, str]:
     try:
-        p = subprocess.run(
+        p = run_git(
             ["git", "-C", workdir, *args],
-            capture_output=True, text=True, timeout=_TIMEOUT,
+            capture_output=True, text=True,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return 127, ""

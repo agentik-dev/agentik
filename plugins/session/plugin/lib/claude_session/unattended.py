@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from . import admission, gate, records, resolver, yamlsubset
+from . import admission, gate, gitinfo, records, resolver, yamlsubset
 from .shellreader import _NEST, _SUB_OUT, _Bound, _sinks, commands  # g8a R9: the one walk
 
 QUEUE = Path("relay") / "queue.yaml"
@@ -481,7 +481,12 @@ def admit(run_id: str, model: str, env) -> dict:
 # ---- the stage (ruling 4) --------------------------------------------------------------
 
 def _git(cwd, *args) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    argv = ["git", "-C", str(cwd), *args]
+    limit = gitinfo.WRITE_TIMEOUT if args[:1] == ("worktree",) else gitinfo._TIMEOUT
+    try:
+        return gitinfo.run_git(argv, capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", "git timed out")
 
 
 def _out(cwd, *args) -> str | None:
@@ -1217,7 +1222,13 @@ def child_env(environ: dict, model: str, turns: int, remotes: list) -> dict:
 
 
 def remotes(wt: Path) -> list:
-    return (_out(wt, "remote") or "").split()
+    try:
+        names = _out(wt, "remote")
+    except OSError:
+        names = None
+    if names is None:
+        raise UnattendedError("Cannot list Git remotes to disable pushes.")
+    return names.split()
 
 
 def prompt(packet_text: str) -> str:
@@ -1372,7 +1383,13 @@ def _newest(wt: Path) -> float:
 
 
 def _cpu(pgid: int) -> tuple:
-    r = subprocess.run(["ps", "-A", "-o", "pgid=,time="], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["ps", "-A", "-o", "pgid=,time="], capture_output=True,
+                           text=True, timeout=gitinfo._TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    if r.returncode:
+        return ()
     return tuple(sorted(t for g, t in (ln.split(None, 1) for ln in r.stdout.splitlines()
                                        if len(ln.split(None, 1)) == 2) if g == str(pgid)))
 

@@ -136,6 +136,19 @@ from claude_session import cli, config, ledger
 REAL_GIT = shutil.which("git")
 
 
+@pytest.mark.parametrize("probe", ["blob", "linked"])
+def test_delivery_read_timeout_is_not_an_absent_file(tmp_path, monkeypatch, probe):
+    from claude_session import deliver
+
+    def slow(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"partial")
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    with pytest.raises(deliver.Red, match="timed out") as error:
+        getattr(deliver, probe)(tmp_path, "HEAD", "Makefile")
+    assert error.value.code == 124 and "partial" not in str(error.value)
+
+
 def _exe(path, body):
     path.write_text("#!/bin/sh\n" + body)
     path.chmod(0o755)

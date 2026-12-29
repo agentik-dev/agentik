@@ -81,6 +81,8 @@ import subprocess
 import sys
 import time
 
+from . import gitinfo
+
 IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
 MAKES = ("make", "gmake")
 NAMED = 20
@@ -174,10 +176,22 @@ def _reason(err) -> str:
                    if not ln.startswith("hint:"))
 
 
+class _GitTimeout(Refused):
+    """No reliable observation of the index or HEAD."""
+
+
+def _run_git(cwd, args, *, stdin=None, index=None):
+    try:
+        return gitinfo.run_git(("git",) + args, cwd=cwd, env=_env(index), input=stdin,
+                               stdin=None if stdin is not None else DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=gitinfo.WRITE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise _GitTimeout(f"git {args[0]} timed out") from None
+
+
 def _git(cwd, *args, z=False, stdin=None, index=None):
-    p = subprocess.run(("git",) + args, cwd=cwd, env=_env(index), input=stdin,
-                       stdin=None if stdin is not None else DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = _run_git(cwd, args, stdin=stdin, index=index)
     if z:
         return p.returncode, [os.fsdecode(f) for f in p.stdout.split(b"\0") if f], p.stderr
     return p.returncode, p.stdout.decode(errors="replace").strip(), p.stderr
@@ -208,7 +222,7 @@ def _lock(path: str, wall) -> int | None:
     """The commit lock (an flock on `path`, released when its descriptor closes or the process
     dies; the check never inherits it), waited for up to `wall` seconds; None past it."""
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as err:
         raise Refused(f"the commit lock {path}: {err}") from None
     end, said = time.monotonic() + float(wall), False
@@ -239,8 +253,7 @@ def _head(top: str) -> str:
 def _entries(top: str) -> str:
     """A hash of the index's entries (`ls-files -s -z`: mode, blob, stage, path), so a stat-only
     refresh (anyone's `git status`) is no change and a staged path or a commit's is."""
-    p = subprocess.run(("git", "ls-files", "-s", "-z"), cwd=top, env=_env(), stdin=DEVNULL,
-                       stdout=subprocess.PIPE, stderr=DEVNULL)
+    p = _run_git(top, ("ls-files", "-s", "-z"))
     return f"{p.returncode}:{hashlib.sha256(p.stdout).hexdigest()}"
 
 
@@ -313,6 +326,13 @@ def taken(cwd: str, paths: list):
     `cwd`, that `commit_paths(cwd, paths)` would take, as git itself reads the named paths:
     each tracked one whose work-tree state is not HEAD's (a removal included) and each one
     `git add` would add; nothing written. None where git cannot say."""
+    try:
+        return _taken(cwd, paths)
+    except _GitTimeout:
+        return None
+
+
+def _taken(cwd: str, paths: list):
     if _git(cwd, "rev-parse", "-q", "--verify", "HEAD")[0] == 0:
         code, changed, _ = _git(cwd, "diff", "--name-only", "--no-renames", "-z", "HEAD", "--",
                                 *paths, z=True)
@@ -346,7 +366,8 @@ def _snapshot(index: str, snap: str) -> None:
         try:
             shutil.copy2(index, tmp)
         except FileNotFoundError:
-            open(tmp, "wb").close()
+            with open(tmp, "wb"):
+                pass
         os.replace(tmp, snap)
     except OSError as err:
         with contextlib.suppress(OSError):
@@ -448,11 +469,13 @@ def _put_back(index: str, snap: str, unmoved=None):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(index)
             os.unlink(lock)
-    except OSError as err:
+    except (OSError, _GitTimeout) as err:
         if fd is not None:
             os.close(fd)
         with contextlib.suppress(OSError):
             os.unlink(lock)             # ours: made O_EXCL above and not renamed
+        if isinstance(err, _GitTimeout):
+            raise
         return f"{index}: {err}"
     with contextlib.suppress(OSError):
         os.unlink(snap)
@@ -624,16 +647,18 @@ def _caller_git(env) -> dict:
     return {k: v for k, v in held.items() if land.git_config_env(k)}
 
 
-def _direct_check(top: str, argv: list) -> int:
+def _direct_check(top: str, argv: list, wall: float) -> int:
     sys.stderr.flush()
     try:
         fd = sys.stderr.fileno()
     except (AttributeError, ValueError, io.UnsupportedOperation):
         fd = None                       # a stderr with no descriptor: capture, then write
     try:
-        p = subprocess.run(argv, cwd=top, stdin=DEVNULL,
+        p = subprocess.run(argv, cwd=top, stdin=DEVNULL, timeout=wall,
                            stdout=subprocess.PIPE if fd is None else fd,
                            stderr=subprocess.STDOUT if fd is None else fd)
+    except subprocess.TimeoutExpired:
+        return 124
     except FileNotFoundError:
         return 127
     except (PermissionError, OSError):
@@ -683,6 +708,14 @@ def commit_paths(cwd: str, paths: list, message: str, env, got=None) -> int:
                  got)
 
 
+def _require_no_snapshot(snap):
+    if os.path.lexists(snap):
+        raise Refused(f"An earlier call saved the index at {snap}. "
+                      "Inspect HEAD and the current index before retrying. "
+                      "The commit may have completed. Move the saved copy aside "
+                      "after reconciling any staged changes.")
+
+
 def precheck(cwd: str, paths: list, dry_run: bool = True) -> str:
     """Packet rr5b R3: the refusals known before any commit (a snapshot not put back, the
     repository's state, each path's test), for the work tree holding `cwd`, with no lock and
@@ -690,11 +723,7 @@ def precheck(cwd: str, paths: list, dry_run: bool = True) -> str:
     test that takes the index's lock (`_require_paths`); the job, under the commit lock,
     runs it."""
     top = _top(cwd)
-    snap = _git_path(top, SNAP)
-    if os.path.lexists(snap):
-        index = _git_path(top, "index")
-        raise Refused(f"{snap} is the index as an earlier call found it, not put back: "
-                      f"`mv {snap} {index}` puts it back, or remove it; then call again")
+    _require_no_snapshot(_git_path(top, SNAP))
     _require_state(top)
     _require_paths(top, cwd, paths, dry_run)
     return top
@@ -725,9 +754,7 @@ def _locked(top, cwd, name, paths, argv, msg, env, gated, caller, wall, got=None
             named=False) -> int:
     index, snap = _git_path(top, "index"), _git_path(top, SNAP)
     witness = _git_path(top, WITNESS)
-    if os.path.lexists(snap):
-        raise Refused(f"{snap} is the index as an earlier call found it, not put back: "
-                      f"`mv {snap} {index}` puts it back, or remove it; then call again")
+    _require_no_snapshot(snap)
     _require_state(top)
     _require_paths(top, cwd, paths)
     try:
@@ -755,7 +782,7 @@ def _witnessed(top, cwd, name, paths, argv, msg, env, gated, caller, wall, index
             raise Nothing("nothing to commit in the named paths")
         if argv:
             code = (_gate_check(top, argv, env, caller, wall, named) if gated
-                    else _direct_check(top, argv))
+                    else _direct_check(top, argv, wall))
             if code != 0:
                 raise Red("check", code)
             if _git(cwd, "diff", "--quiet", "--", *paths, index=witness)[0] != 0:
@@ -795,8 +822,17 @@ def _witnessed(top, cwd, name, paths, argv, msg, env, gated, caller, wall, index
         if done:
             raise
         with _held():
-            line = _failed(exc, top, cwd, name, paths, (base, after, old), index, snap,
-                           (new, bool(argv), witness))
+            try:
+                if isinstance(exc, _GitTimeout) and os.path.exists(snap):
+                    raise exc
+                line = _failed(exc, top, cwd, name, paths, (base, after, old), index, snap,
+                               (new, bool(argv), witness))
+            except _GitTimeout as timeout:
+                if not os.path.exists(snap):
+                    raise
+                print(f"commit-step: {timeout}. Inspect HEAD and the index before retrying.",
+                      file=sys.stderr)
+                line = f"commit {name}: red restore exit 1, the index as found is kept at {snap}"
             if line:
                 print(line, flush=True)
         if isinstance(exc, (Red, Refused)) and line.startswith(f"commit {name}: red restore "):
