@@ -390,6 +390,14 @@ class Chain:
         return codex_ready.options(self.args, codex_ready.doctor(env, self.cwd))
 
     def run(self) -> int:
+        from agentik_core import checkout_writer
+        try:
+            with checkout_writer.hold(self.cwd):
+                return self._supervise()
+        except checkout_writer.Unavailable as exc:
+            return self._cannot(str(exc))
+
+    def _supervise(self) -> int:
         try:
             self.options = self._options(self.fx.environ())
         except ValueError as e:

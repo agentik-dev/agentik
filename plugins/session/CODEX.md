@@ -72,6 +72,19 @@ commit before acting. A moved branch and a result for another commit need
 reconciliation. `gate status` and `gate wait ID` only observe
 the queue. They neither start the runner nor take another chain's inbox messages.
 
+### One supervised writer per checkout
+
+Current Session supervisors for Claude and Codex and Harness supervisors for
+agy and Auggie take an advisory lock on the physical checkout directory while
+they run. Changing a chain name, using a subdirectory or entering through a
+symlink shares the lock. Separate linked worktrees can run concurrently.
+Outside a checkout the supervisor locks just the working directory.
+
+Read-only inspection remains available. An older launcher, a direct host
+process or a shell can still write. The lock ends when the supervisor exits
+or replaces itself. After a crash, check for a surviving child before
+restarting. This lock alone cannot establish exclusive control of the files.
+
 ### Record progress after a restart
 
 In the incoming Codex session, run `agentik session resume --inspect --json`.

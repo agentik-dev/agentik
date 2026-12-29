@@ -1198,6 +1198,15 @@ class Chain:
                         "goes to the successor")
 
     def run(self) -> int:
+        from agentik_core import checkout_writer
+        try:
+            with checkout_writer.hold(os.curdir):
+                return self._supervise()
+        except checkout_writer.Unavailable as exc:
+            self.fx.say(f"error: agentik-session run: {exc}")
+            return 2
+
+    def _supervise(self) -> int:
         try:
             self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd = os.open(self.home / "lock", os.O_RDWR | os.O_CREAT, 0o600)

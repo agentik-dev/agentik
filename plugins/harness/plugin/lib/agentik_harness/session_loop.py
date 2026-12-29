@@ -650,6 +650,14 @@ class SessionSupervisor(object):
                 continue
 
     def run(self):
+        from agentik_core import checkout_writer
+        try:
+            with checkout_writer.hold(os.curdir):
+                return self._supervise()
+        except checkout_writer.Unavailable as exc:
+            return refuse(self._term, "session", str(exc))
+
+    def _supervise(self):
         self.prune_launches()
         self.save_tty()
         previous = {}
