@@ -17,9 +17,17 @@ and a clean child exit are both required for rotation. The supervisor stores
 each generation's progress separately from the brief and records its digest
 with the pinned jobs. The next child confirms both parts. A newer charter
 never replaces the pinned brief. Each private assignment has a separate gate address.
-Checkpoint and exit capture jobs for that address and checkout. Reports keep
-the original job ID, branch and commit. A finished job says nothing about a
-newer commit.
+Checkpoint and exit capture jobs for that address and checkout. The supervisor
+reads the queue first, then checks notices against completed results without
+consuming them. This includes jobs that finish before the first checkpoint.
+Reports keep the original job ID, branch and commit. A finished job says
+nothing about a newer commit.
+
+In the interactive fixture the adapter supplies a terminal descriptor.
+Before each start and rotation the supervisor checks its device, terminal
+attributes and hangup status. A failed check blocks further starts while
+leaving stop available. Tests use a disposable terminal and a cooperating
+interpreter. They leave the parent terminal and keyboard modes alone.
 
 A stop revokes the next start. The adapter receives the exact child handle
 and must confirm exit before the supervisor removes its private checkout

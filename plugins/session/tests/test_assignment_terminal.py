@@ -1,0 +1,108 @@
+"""Use only disposable PTYs. No access to the parent session's input or modes."""
+import os
+import subprocess
+import sys
+import termios
+from contextlib import ExitStack, contextmanager
+
+import pytest
+
+from _assignment_child import STUB, channel_pair
+from claude_session import assignment
+from test_assignment import brief as brief
+
+
+@pytest.fixture
+def terminal():
+    master, slave = os.openpty()
+    with os.fdopen(master, "wb", buffering=0) as send, os.fdopen(slave, "rb", buffering=0) as tty:
+        yield send, tty
+
+
+@contextmanager
+def child(writer, fd):
+    with channel_pair() as (parent, endpoint):
+        with subprocess.Popen(
+            [sys.executable, "-c", STUB, str(endpoint.fileno()), "ok", str(writer)],
+            pass_fds=(endpoint.fileno(), writer), stdin=fd, stdout=fd, stderr=fd,
+        ) as proc:
+            endpoint.close()
+            try:
+                yield proc, parent
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("outcome", ["clean", "hangup", "stop"])
+def test_interactive_boundary(brief, terminal, host, outcome):
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    before = termios.tcgetattr(fd)
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=fd) as bound, ExitStack() as stack:
+        first = bound.claim
+        proc, channel = bound.reserve(first, lambda writer: stack.enter_context(child(writer, fd)))
+        bound.acknowledge(first, proc, channel)
+        bound.checkpoint(first, progress="verify")
+        if outcome == "stop":
+            assert bound.stop() is proc
+            proc.terminate()
+            assert proc.wait(timeout=5) != 0
+            assert bound.stop() is None
+            with pytest.raises(assignment.Refused):
+                bound.rotate(first)
+        else:
+            send.write(b"0\n")
+            assert proc.wait(timeout=5) == 0
+            if outcome == "hangup":
+                send.close()
+                with pytest.raises(assignment.Refused, match="terminal"):
+                    bound.rotate(first)
+                assert bound.stop() is None
+                return
+            assert bound.rotate(first).generation == 2
+            bound.stop()
+        assert termios.tcgetattr(fd) == before
+    assert not list(repo.iterdir())
+
+
+def test_replaced_terminal_cannot_launch(brief, terminal):
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    with assignment.bind(repo, os.environ, "codex", source, terminal_fd=fd) as bound:
+        master, other = os.openpty()
+        with os.fdopen(master, "wb"), os.fdopen(other, "rb"), os.fdopen(os.dup(fd), "rb") as saved:
+            os.dup2(other, fd)
+            with pytest.raises(assignment.Refused, match="terminal"):
+                bound.reserve(bound.claim, lambda writer: pytest.fail("wrong terminal"))
+            os.dup2(saved.fileno(), fd)
+            with pytest.raises(assignment.Refused, match="terminal"):
+                bound.reserve(bound.claim, lambda writer: pytest.fail("revived"))
+        bound.stop()
+
+
+def test_redirected_input_refused_before_binding(brief):
+    repo, source = brief
+    with source.open("rb") as stream, pytest.raises(assignment.Refused, match="terminal"):
+        with assignment.bind(repo, os.environ, "claude", source, terminal_fd=stream.fileno()):
+            pytest.fail("non-terminal input")
+
+
+def test_changed_terminal_settings_block_start_without_resetting_them(brief, terminal, monkeypatch):
+    repo, source = brief
+    _, tty = terminal
+    fd = tty.fileno()
+    original = termios.tcgetattr(fd)
+    with assignment.bind(repo, os.environ, "claude", source, terminal_fd=fd) as bound:
+        changed = original.copy()
+        changed[3] ^= termios.ECHO
+        with monkeypatch.context() as patch:
+            patch.setattr(termios, "tcgetattr", lambda _: changed)
+            with pytest.raises(assignment.Refused, match="terminal"):
+                bound.reserve(bound.claim, lambda writer: pytest.fail("changed settings"))
+        assert termios.tcgetattr(fd) == original
+        bound.stop()

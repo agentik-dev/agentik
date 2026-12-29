@@ -10,8 +10,10 @@ import hashlib
 import json
 import os
 import secrets
+import select
 import socket
 import stat
+import termios
 import threading
 import time
 from contextlib import contextmanager
@@ -157,11 +159,41 @@ def _private_writer(cwd):
         os.close(fd)
 
 
+class _Terminal:
+    """Borrow the adapter's input descriptor and check it at launch boundaries."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.original = self._snapshot()
+
+    def _snapshot(self):
+        try:
+            info = os.fstat(self.fd)
+            attrs = termios.tcgetattr(self.fd)
+            # A hung-up PTY can still answer both isatty and tcgetattr.
+            poller = select.poll()
+            poller.register(self.fd, select.POLLIN)
+            if not any(mask & (select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                       for _, mask in poller.poll(0)):
+                return info.st_dev, info.st_ino, info.st_rdev, attrs
+        except (OSError, ValueError, termios.error):
+            pass
+        raise Refused("Cannot verify the private terminal.")
+
+    def verify(self):
+        original, self.original = self.original, None
+        if original is None or self._snapshot() != original:
+            raise Refused("The private terminal or its settings changed.")
+        self.original = original
+
+
 class Binding:
     """One supervisor holds the writer lock, the pinned revision and current claim."""
 
-    def __init__(self, directory, name, cwd, identity, host, data, state, parent, marker, writer):
+    def __init__(self, directory, name, cwd, identity, host, data, state, parent, marker, writer,
+                 terminal):
         self._lock = threading.Lock()
+        self._terminal = terminal
         self._writer = writer
         self._directory = directory
         self._cwd = cwd
@@ -250,6 +282,8 @@ class Binding:
         """The adapter passes the borrowed writer descriptor to this child only."""
         with self._lock:
             self._require(claim, "bound")
+            if self._terminal:
+                self._terminal.verify()
             self._advance(claim, "starting")
             # A failed spawn may have created a child. Keep the checkout marker.
             self._claim = None
@@ -402,6 +436,8 @@ class Binding:
         with self._lock:
             self._require(claim, "checkpoint")
             self._exited()
+            if self._terminal:
+                self._terminal.verify()
             self._capture()
             self._child = self._channel = None
             self._advance(Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16)), "bound")
@@ -438,10 +474,11 @@ class Binding:
 
 
 @contextmanager
-def bind(cwd, env, host, source):
+def bind(cwd, env, host, source, *, terminal_fd=None):
     """Bind under checkout exclusion. No child or source path in persisted metadata."""
     if host not in ("claude", "codex"):
         raise Refused("Unsupported private assignment host.")
+    terminal = _Terminal(terminal_fd) if terminal_fd is not None else None
     with _private_writer(cwd) as (writer, identity):
         data = read_brief(source)
         root = resolver.state_dir(env) / "assignments"
@@ -459,7 +496,7 @@ def bind(cwd, env, host, source):
             directory = os.open(name, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
             try:
                 binding = Binding(directory, name, Path(cwd).resolve(), identity, host,
-                                  data, root.parent, parent, active, writer)
+                                  data, root.parent, parent, active, writer, terminal)
                 # The marker also survives a crash before spawning or after child exit.
                 _publish(parent, active, name.encode())
                 try:
