@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from _assignment_child import exit_child, stub
+from _assignment_child import exit_child, reserved
 from claude_session import assignment, gate, resolver
 from test_assignment import brief, private_root  # noqa: F401
 
@@ -42,8 +42,7 @@ def test_private_jobs_are_pinned_before_handoff_and_again_on_exit(brief, host):
         claim = binding.claim
         assert gate.chain_address(binding.job_address)
         assert binding.job_address.startswith("codex:") == (host == "codex")
-        binding.reserve(claim)
-        with stub() as (proc, pipe):
+        with reserved(binding, claim) as (proc, pipe):
             binding.acknowledge(claim, proc, pipe)
             job = entry(repo, binding)
             path = write(job)
@@ -73,8 +72,7 @@ def test_requested_foreign_or_unpinned_job_refused(brief, change):
     repo, source = brief
     with assignment.bind(repo, os.environ, "claude", source) as binding:
         first = binding.claim
-        binding.reserve(first)
-        with stub() as (proc, pipe):
+        with reserved(binding, first) as (proc, pipe):
             binding.acknowledge(first, proc, pipe)
             if change != "missing":
                 job = entry(repo, binding)
@@ -90,8 +88,7 @@ def test_late_oversize_job_disarms_without_replacing_checkpoint(brief):
     repo, source = brief
     with assignment.bind(repo, os.environ, "codex", source) as binding:
         claim = binding.claim
-        binding.reserve(claim)
-        with stub() as (proc, pipe):
+        with reserved(binding, claim) as (proc, pipe):
             binding.acknowledge(claim, proc, pipe)
             binding.checkpoint(claim)
             write(entry(repo, binding, branch="x" * assignment.LIMIT))

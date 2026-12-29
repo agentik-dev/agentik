@@ -50,3 +50,10 @@ def exit_child(proc, code=0):
     proc.stdin.write(f"{code}\n".encode())
     proc.stdin.flush()
     assert proc.wait(timeout=5) == code
+
+
+@contextmanager
+def reserved(binding, claim, mode="ok"):
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        yield binding.reserve(claim, lambda: stack.enter_context(stub(mode)))

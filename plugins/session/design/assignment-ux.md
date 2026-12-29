@@ -16,8 +16,14 @@ and a clean child exit are both required for rotation. A newer charter never
 replaces the pinned brief. Each private assignment has a separate gate address.
 Checkpoint and exit capture jobs for that address and checkout. Reports keep
 the original job ID, branch and commit. A finished job says nothing about a
-newer commit. Host routing, stop, crash recovery and terminal behavior still
-need evidence before a host adapter can enable launch.
+newer commit.
+
+A stop revokes the next start. The adapter receives the exact child handle
+and must confirm exit before the supervisor removes its private checkout
+marker. A crash leaves the marker in place and blocks a new private binding
+in the same state directory. There is no automatic recovery. Ordinary queue
+launchers do not consult this marker. Host routing, cooperative shutdown,
+terminal restoration and recovery across launchers still need evidence.
 
 ## Proposal
 

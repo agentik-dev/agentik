@@ -133,19 +133,23 @@ def _identity(cwd):
 class Binding:
     """One supervisor holds the writer lock, the pinned revision and current claim."""
 
-    def __init__(self, directory, name, cwd, identity, host, data, state):
+    def __init__(self, directory, name, cwd, identity, host, data, state, parent, marker):
         self._lock = threading.Lock()
         self._directory = directory
         self._cwd = cwd
         self._identity = identity
         self._host = host
         self._state = state
+        self._parent = parent
+        self._marker = marker
         self._jobs = {}
         prefix = gate.CODEX_PREFIX if host == "codex" else ""
         self._address = prefix + "private-" + name
         self._revision = hashlib.sha256(data).hexdigest()
         self._claim = None
         self._record = None
+        self._channel = None
+        self._stopping = None
         self._child = None
         _publish(directory, "brief", data)
         self._advance(Claim(name, 1, secrets.token_hex(16)), "bound")
@@ -182,6 +186,9 @@ class Binding:
             raise Refused("Stale private assignment.")
         try:
             if (self._identity != _identity(self._cwd)
+                    or _read(self._parent, self._marker) != claim.assignment.encode()
+                    or not os.path.samestat(os.fstat(self._directory), os.stat(
+                        claim.assignment, dir_fd=self._parent, follow_symlinks=False))
                     or _read(self._directory, "binding.json") != self._record):
                 raise Refused("Private binding changed.")
             data = _read(self._directory, "brief")
@@ -197,11 +204,16 @@ class Binding:
             raise Refused("Private assignment is in another phase.")
         return text
 
-    def reserve(self, claim):
-        """Spend this generation's single start before the adapter starts a child."""
+    def reserve(self, claim, spawn):
+        """Serialize the adapter's single child start with the supervisor's stop."""
         with self._lock:
             self._require(claim, "bound")
             self._advance(claim, "starting")
+            # A failed spawn may have created a child. Keep the checkout marker.
+            self._claim = None
+            self._child, self._channel = spawn()
+            self._advance(claim, "starting")
+            return self._child, self._channel
 
     def acknowledge(self, claim, child, channel, *, timeout=5):
         """The adapter owns the Popen handle and its dedicated inherited socket.
@@ -211,7 +223,8 @@ class Binding:
         """
         with self._lock:
             text = self._require(claim, "starting")
-            self._child = child
+            if child is not self._child or channel is not self._channel:
+                raise Refused("Wrong private child or channel.")
             payload = bytes.fromhex(claim.nonce) + text.encode("utf-8")
             expected = hashlib.sha256(child.pid.to_bytes(8, "big") + payload).digest()
             deadline = time.monotonic() + timeout
@@ -313,9 +326,31 @@ class Binding:
             self._require(claim, "checkpoint")
             self._exited()
             self._capture()
-            self._child = None
+            self._child = self._channel = None
             self._advance(Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16)), "bound")
             return self.claim
+
+    def stop(self):
+        """Revoke all starts. Return the exact live handle for adapter shutdown.
+
+        The adapter must call again after reaping it. Never infer exit from a PID.
+        """
+        with self._lock:
+            if self._status in ("complete", "stopped"):
+                return None
+            if self._stopping is None:
+                claim = self.claim
+                try:
+                    self._resolve(claim)
+                finally:
+                    self._claim = None
+                self._advance(claim, "stopping")
+                self._stopping = claim
+            if self._child is not None and self._child.poll() is None:
+                return self._child
+            self._capture()
+            self._advance(self._stopping, "stopped")
+            return None
 
     def finish(self, claim):
         with self._lock:
@@ -335,16 +370,32 @@ def bind(cwd, env, host, source):
         data = read_brief(source)
         root = resolver.state_dir(env) / "assignments"
         with _directory(root, checkout=identity) as parent:
+            active = "active-%d-%d" % identity
+            try:
+                os.stat(active, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Refused("An earlier private assignment exists. Check its child and reconcile first.")
             name = secrets.token_hex(16)
             os.mkdir(name, 0o700, dir_fd=parent)
             os.fsync(parent)
             directory = os.open(name, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                binding = Binding(directory, name, Path(cwd).resolve(), identity, host, data, root.parent)
+                binding = Binding(directory, name, Path(cwd).resolve(), identity, host,
+                                  data, root.parent, parent, active)
+                # A crash releases the advisory lock. Keep a durable hold until
+                # this supervisor proves a terminal outcome under that same lock.
+                _publish(parent, active, name.encode())
                 try:
                     yield binding
                 finally:
                     with binding._lock:
-                        binding._claim = None
+                        binding._claim = binding._stopping = None
+                        if (binding._status in ("complete", "stopped")
+                                and _read(directory, "binding.json") == binding._record
+                                and _read(parent, active) == name.encode()):
+                            os.unlink(active, dir_fd=parent)
+                            os.fsync(parent)
             finally:
                 os.close(directory)
