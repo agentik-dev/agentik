@@ -47,7 +47,7 @@ def test_private_jobs_are_pinned_before_handoff_and_again_on_exit(brief, host):
             job = entry(repo, binding)
             path = write(job)
             write(entry(repo, binding, id="20261218-101114-9", chain="other"))
-            binding.checkpoint(claim)
+            binding.checkpoint(claim, progress="verify")
             assert record(claim)["jobs"] == [{"job_id": GID, "branch": "topic", "expected_sha": SHA}]
             write(entry(repo, binding, id=SECOND))
             exit_child(proc)
@@ -79,7 +79,7 @@ def test_requested_foreign_or_unpinned_job_refused(brief, change):
                 job[change] = None
                 write(job)
             with pytest.raises(assignment.Refused):
-                binding.checkpoint(first, jobs=[GID])
+                binding.checkpoint(first, progress="verify", jobs=[GID])
             assert record(first)["status"] == "acknowledged"
             exit_child(proc)
 
@@ -90,7 +90,7 @@ def test_late_oversize_job_disarms_without_replacing_checkpoint(brief):
         claim = binding.claim
         with reserved(binding, claim) as (proc, pipe):
             binding.acknowledge(claim, proc, pipe)
-            binding.checkpoint(claim)
+            binding.checkpoint(claim, progress="verify")
             write(entry(repo, binding, branch="x" * assignment.LIMIT))
             exit_child(proc)
         with pytest.raises(assignment.Refused):

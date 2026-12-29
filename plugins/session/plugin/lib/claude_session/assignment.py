@@ -143,6 +143,7 @@ class Binding:
         self._parent = parent
         self._marker = marker
         self._jobs = {}
+        self._progress = None
         prefix = gate.CODEX_PREFIX if host == "codex" else ""
         self._address = prefix + "private-" + name
         self._revision = hashlib.sha256(data).hexdigest()
@@ -161,7 +162,8 @@ class Binding:
                                  id=claim.assignment, generation=claim.generation,
                                  nonce=claim.nonce, status=status,
                                  pid=self._child.pid if self._child else None,
-                                 jobs=list(self._jobs.values())), sort_keys=True).encode()
+                                 jobs=list(self._jobs.values()), progress=self._progress),
+                            sort_keys=True).encode()
         if len(record) > LIMIT:
             raise Refused("Private job record exceeds the snapshot limit.")
         _publish(self._directory, "binding.json", record)
@@ -179,7 +181,13 @@ class Binding:
     def context(self, claim):
         """Resolve only the current private generation, including before each launch."""
         with self._lock:
-            return self._resolve(claim)
+            return self._resolve(claim)[0].decode("utf-8")
+
+    def progress(self, claim):
+        """The prior private checkpoint, separate from the pinned brief."""
+        with self._lock:
+            data = self._resolve(claim)[1]
+            return data.decode("utf-8") if data else None
 
     def _resolve(self, claim):
         if self.claim != claim:
@@ -194,15 +202,21 @@ class Binding:
             data = _read(self._directory, "brief")
             if hashlib.sha256(data).hexdigest() != self._revision:
                 raise Refused("Private brief changed.")
-            return data.decode("utf-8")
+            progress = b""
+            if self._progress:
+                name = "progress-%d" % self._progress["generation"]
+                progress = _read(self._directory, name)
+                if hashlib.sha256(progress).hexdigest() != self._progress["digest"]:
+                    raise Refused("Private checkpoint changed.")
+            return data, progress
         except (OSError, ValueError, checkout_writer.Unavailable):
             raise Refused("Cannot verify private assignment.") from None
 
     def _require(self, claim, status):
-        text = self._resolve(claim)
+        snapshot = self._resolve(claim)
         if self._status != status:
             raise Refused("Private assignment is in another phase.")
-        return text
+        return snapshot
 
     def reserve(self, claim, spawn):
         """Serialize the adapter's single child start with the supervisor's stop."""
@@ -222,10 +236,11 @@ class Binding:
         It proves a read by the cooperating adapter, never that work has begun.
         """
         with self._lock:
-            text = self._require(claim, "starting")
+            brief, progress = self._require(claim, "starting")
             if child is not self._child or channel is not self._channel:
                 raise Refused("Wrong private child or channel.")
-            payload = bytes.fromhex(claim.nonce) + text.encode("utf-8")
+            # Fixed nonce, length-prefixed authority, then optional progress to EOF.
+            payload = bytes.fromhex(claim.nonce) + len(brief).to_bytes(4, "big") + brief + progress
             expected = hashlib.sha256(child.pid.to_bytes(8, "big") + payload).digest()
             deadline = time.monotonic() + timeout
             receipt = bytearray()
@@ -308,13 +323,23 @@ class Binding:
                 evidence.append(item)
             return evidence
 
-    def checkpoint(self, claim, *, jobs=()):
+    def checkpoint(self, claim, *, progress, jobs=()):
         """A checkpoint records intent to rotate. It cannot start the next child."""
         with self._lock:
             self._require(claim, "acknowledged")
             if self._child.poll() is not None:
                 raise Refused("Cannot checkpoint an exited child.")
+            try:
+                data = progress.encode("utf-8") if isinstance(progress, str) else b""
+            except UnicodeError:
+                raise Refused("Private progress requires UTF-8 text.") from None
+            if not data or len(data) > LIMIT or b"\0" in data or not progress.strip():
+                raise Refused("Provide bounded non-empty private progress.")
             self._capture(jobs)
+            # The prior binding stays authoritative until both writes are durable.
+            self._claim = None
+            _publish(self._directory, "progress-%d" % claim.generation, data)
+            self._progress = dict(generation=claim.generation, digest=hashlib.sha256(data).hexdigest())
             self._advance(claim, "checkpoint")
 
     def _exited(self):

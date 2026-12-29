@@ -35,7 +35,7 @@ def test_stop_owns_child_until_exit(brief, phase):
         if phase != "starting":
             binding.acknowledge(claim, child, pipe)
         if phase == "checkpoint":
-            binding.checkpoint(claim)
+            binding.checkpoint(claim, progress="verify")
         assert binding.stop() is child
         assert status(claim)["status"] == "stopping"
         with pytest.raises(assignment.Refused):
@@ -56,7 +56,7 @@ def test_stop_races_successor_once(brief):
         first = binding.claim
         child, pipe = binding.reserve(first, lambda: stack.enter_context(stub()))
         binding.acknowledge(first, child, pipe)
-        binding.checkpoint(first)
+        binding.checkpoint(first, progress="verify")
         exit_child(child)
         with ThreadPoolExecutor(2) as pool:
             stop = pool.submit(binding.stop)

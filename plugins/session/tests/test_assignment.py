@@ -105,7 +105,7 @@ def test_private_rotation(brief, host):
         assert binding.context(first) == "private goal"
         with reserved(binding, first) as (proc, pipe):
             binding.acknowledge(first, proc, pipe)
-            binding.checkpoint(first)
+            binding.checkpoint(first, progress="verify")
             with pytest.raises(assignment.Refused):
                 binding.rotate(first)
             exit_child(proc)

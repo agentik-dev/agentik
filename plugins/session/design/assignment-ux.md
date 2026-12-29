@@ -12,8 +12,10 @@ before a host starts. Ordinary starts retain automatic selection.
 The internal supervisor tests use disposable children and a dedicated socket.
 The child confirms the bytes it read, its generation nonce and its process ID.
 This receipt proves neither model behavior nor a first action. A checkpoint
-and a clean child exit are both required for rotation. A newer charter never
-replaces the pinned brief. Each private assignment has a separate gate address.
+and a clean child exit are both required for rotation. The supervisor stores
+each generation's progress separately from the brief and records its digest
+with the pinned jobs. The next child confirms both parts. A newer charter
+never replaces the pinned brief. Each private assignment has a separate gate address.
 Checkpoint and exit capture jobs for that address and checkout. Reports keep
 the original job ID, branch and commit. A finished job says nothing about a
 newer commit.

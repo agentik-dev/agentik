@@ -13,6 +13,8 @@ if mode == "missing":
 with channel.makefile("rb") as reader:
     payload = reader.read()
     pid = os.getpid() + int(mode == "wrong-child")
+    if mode == "omit-progress":
+        payload = payload[:20 + int.from_bytes(payload[16:20], "big")]
     if mode == "wrong-revision":
         payload = payload[:-1]
     if mode == "wrong-generation":
