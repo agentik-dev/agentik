@@ -2,7 +2,7 @@
 
     agentik-consult --help | --version | version | help [VERB]
     agentik-consult check [PATH...] [--components] [--json] [-- PATH...]
-    agentik-consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes]
+    agentik-consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes] [-- PATH...]
     agentik-consult describe --json
     agentik-consult doctor [--json]
     agentik-consult install-cli [--prefix P] [--force]
@@ -65,7 +65,7 @@ DETAIL = {
         "and the exit stays the same.",
     ),
     "review": (
-        "usage: agentik consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes]",
+        "usage: agentik consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes] [-- PATH...]",
         "",
         "Asks a model, through `agentik-harness exec`, to review each CLAUDE.md, AGENTS.md,",
         "skill and agent definition of each PATH's repository (. by default), or each file",
@@ -78,8 +78,9 @@ DETAIL = {
         "own defaults choose the lane, host and model. It starts only from a terminal or with",
         "--yes; it takes at most 10 files a run. Every file git lists is hashed before and",
         "after each file's run: a change is a fail row and stops the run. --dry-run prints",
-        "each file's kind, rubric, prompt size and command, and starts nothing. Exit 0 when",
-        "every file was reviewed, 1 on a fail, 3 when a file could not be reviewed.",
+        "each file's kind, rubric, prompt size and command. It runs only a ledger's",
+        "read-only audit. Exit 0 when every file was reviewed, 1 on a fail, 3 when a",
+        "file could not be reviewed. Use -- before paths that start with a dash.",
         "",
         "A format-2 %s is reviewed too (a ledger of another format is left out with" % LEDGER,
         "one line naming `%s migrate --plan`). Its prompt adds the" % LEDGER_TOOL.replace("-", " ", 1),
@@ -184,15 +185,18 @@ def cmd_describe(t, rest):
     return 0
 
 
+def path_args(rest: list[str]) -> tuple[list[str], list[str]]:
+    """Everything after the first separator is a path, including help flags."""
+    if "--" not in rest:
+        return list(rest), []
+    at = rest.index("--")
+    return rest[:at], rest[at + 1:]
+
+
 def cmd_check(t, rest):
     paths, as_json, components = [], False, False
-    words = list(rest)
-    while words:
-        word = words.pop(0)
-        if word == "--":
-            # n6: every word after `--` is a path, one that starts with `-` included
-            paths += words
-            break
+    words, tail = path_args(rest)
+    for word in words:
         if word == "--json" and not as_json:
             as_json = True
         elif word == "--components" and not components:
@@ -202,11 +206,12 @@ def cmd_check(t, rest):
         else:
             paths.append(word)
     from . import check
-    return check.run_check(t, paths, as_json, os.environ, components=components)
+    return check.run_check(t, paths + tail, as_json, os.environ, components=components)
 
 
 def cmd_review(t, rest):
-    paths, flags, out, words = [], set(), None, list(rest)
+    paths, flags, out = [], set(), None
+    words, tail = path_args(rest)
     while words:
         word = words.pop(0)
         if word in ("--json", "--dry-run", "--yes") and word not in flags:
@@ -226,7 +231,7 @@ def cmd_review(t, rest):
     except (ValueError, OSError):
         tty = False
     from . import review
-    return review.run_review(t, paths, as_json="--json" in flags, out=out,
+    return review.run_review(t, paths + tail, as_json="--json" in flags, out=out,
                              dry="--dry-run" in flags, yes="--yes" in flags, env=os.environ,
                              tty=tty)
 
@@ -298,7 +303,8 @@ def _run(t, argv):
         return _bad_option(t, None, first)
     if first not in COMMANDS:
         return _unknown_verb(t, first)
-    if "-h" in rest or "--help" in rest:
+    options = path_args(rest)[0] if first in ("check", "review") else rest
+    if "-h" in options or "--help" in options:
         return _page(t, verb_help(first))
     if first != "describe":
         # GUIDE section 10: the launcher's record undone before a verb can start a process

@@ -77,6 +77,20 @@ class N6Arguments(c1.Base):
         self.assertEqual(p.returncode, 2)
         self.assertIn("--json is in no git repository", p.stderr)
 
+    def test_review_takes_a_dash_prefixed_path_after_the_separator(self):
+        top = self.repo(name="-x")
+        p = self.run_tool("review", "--dry-run", "--json", "--", "-x/CLAUDE.md", cwd=self.tmp)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        [row] = json.loads(p.stdout)["files"]
+        self.assertEqual((row["repo"], row["file"]), (top, "CLAUDE.md"))
+
+    def test_help_after_the_separator_is_a_path(self):
+        top = self.repo(name="--help")
+        for args in (("check",), ("review", "--dry-run")):
+            p = self.run_tool(*args, "--json", "--", "--help", cwd=self.tmp)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual({r["repo"] for r in json.loads(p.stdout)["files"]}, {top})
+
 
 class N7Mutations(c1.Base):
     """n7: one test for each of review 1's mutations that left the suite green."""

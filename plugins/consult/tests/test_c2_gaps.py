@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 from tests.test_c1_check import CLEAN, RECORDED, STUB, Base, Readonly, rows_of, write
-from consult import gaps, table  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
+from consult import discover, gaps, table  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
 
 WORD = table.LEDGER_TOOL[len("agentik-"):]
 # c1's stub, which also counts its describe runs in the file CONSULT_DESCRIBED names
@@ -195,6 +195,14 @@ class References(Base):
             ("warn", "CLAUDE.md:3: reference `../outside.md` does not resolve"),
             ("warn", "plugin/skills/paint/SKILL.md:6: reference `corpus/gone.yaml` does not "
              "resolve")])
+
+    def test_plugin_root_stops_before_a_sibling_with_the_same_prefix(self):
+        top = self.repo("app", files={gaps.PLUGIN: "{}"})
+        sibling = self.repo("app-other", files={gaps.PLUGIN: "{}", "CLAUDE.md": "# Other"})
+        os.symlink(sibling, os.path.join(top, "linked"))
+        for rel in ("../app-other/CLAUDE.md", "linked/CLAUDE.md"):
+            self.assertIsNone(gaps.plugin_root(discover.File(top, rel, rel)), rel)
+        self.assertEqual(gaps.plugin_root(discover.File(top, "a/b.md", "a/b.md")), top)
 
     def test_references_only_the_ruled_bases_resolve(self):
         # B3: a stale path is caught though a file elsewhere in the repo ends with its parts

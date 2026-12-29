@@ -219,14 +219,16 @@ def path_of(token, kind=None, bases=()):
 def plugin_root(f):
     """The plugin root that holds `f`: the nearest folder above it, up to its base, with a
     `.claude-plugin/plugin.json`, looked for with `os.path.exists` alone; None where none."""
-    folder = os.path.dirname(f.path)
+    base = os.path.realpath(f.base)
+    folder = os.path.dirname(os.path.realpath(f.path))
+    if os.path.commonpath((base, folder)) != base:
+        return None
     while True:
         if os.path.exists(os.path.join(folder, PLUGIN)):
             return folder
-        up = os.path.dirname(folder)
-        if folder == f.base or up == folder or not folder.startswith(f.base):
+        if folder == base:
             return None
-        folder = up
+        folder = os.path.dirname(folder)
 
 
 def resolves(path, bases, home):
