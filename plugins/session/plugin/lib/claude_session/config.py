@@ -34,7 +34,10 @@ def state_dir(env) -> Path:
     resolved file here, and everything this tool keeps (overlays, configs, sessions, the
     ledger) lives under it. `CLAUDE_SESSION_STATE_DIR` is retired (ADV6-6)."""
     xdg = env.get("XDG_STATE_HOME")
-    if xdg:
+    if xdg == "~" or (xdg and xdg.startswith("~/")):
+        home = env.get("HOME")
+        base = (Path(home) if home else Path.home()) / xdg[1:].lstrip("/")
+    elif xdg:
         base = Path(xdg).expanduser()
     else:
         home = env.get("HOME")
@@ -42,17 +45,22 @@ def state_dir(env) -> Path:
     return pick(base / APP, base / OLD_APP)
 
 
-STATE_DIR = state_dir(os.environ)
+def __getattr__(name: str) -> Path:
+    """Compatibility for callers reading STATE_DIR. Never freeze a home at import."""
+    if name == "STATE_DIR":
+        return state_dir(os.environ)
+    raise AttributeError(name)
 
 MAX_UNTRACKED_DIFF_BYTES = 256 * 1024
 MAX_PATCH_BYTES = 4 * 1024 * 1024
 
 
-def ensure_dirs() -> None:
+def ensure_dirs(env=None) -> Path:
     """Create the state dir 0700."""
-    for d in (STATE_DIR,):
-        d.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            d.chmod(0o700)
-        except OSError:
-            pass
+    root = state_dir(os.environ if env is None else env)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        root.chmod(0o700)
+    except OSError:
+        pass
+    return root

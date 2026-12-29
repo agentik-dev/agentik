@@ -8,6 +8,17 @@ def isolated(tmp_path, monkeypatch):
     config.ensure_dirs()
 
 
+def test_two_homes_in_one_process_keep_independent_policies(tmp_path):
+    first, second = ({"HOME": str(tmp_path / name), "XDG_STATE_HOME": "~/state"}
+                     for name in ("first", "second"))
+    (tmp_path / "first" / "state" / config.OLD_APP).mkdir(parents=True)
+    policystore.save_policy(budget.Policy(reserve_pct=15, notice_pct=70, winddown_pct=80), first)
+    policystore.save_policy(budget.Policy(reserve_pct=10, notice_pct=70, winddown_pct=80), second)
+    assert policystore.load_policy(first).reserve_pct == 15
+    assert policystore.load_policy(second).reserve_pct == 10
+    assert not (tmp_path / "first" / "state" / config.APP).exists()
+
+
 def test_policy_roundtrip_and_privacy():
     policystore.save_policy(budget.Policy(reserve_pct=15, notice_pct=70, winddown_pct=80))
     p = policystore.load_policy()

@@ -138,8 +138,8 @@ class SessionConfig:
 PASS_NO_FLAG = {"permission_mode": "auto"}
 
 
-def _path(name: str) -> Path:
-    return cfgmod.STATE_DIR / name
+def _path(name: str, env=None) -> Path:
+    return cfgmod.state_dir(os.environ if env is None else env) / name
 
 
 def from_profile(name: str, cwd=None, env=None) -> SessionConfig:
@@ -180,11 +180,11 @@ def load_configs(cwd=None, env=None) -> dict[str, SessionConfig]:
     return out
 
 
-def stored() -> dict[str, SessionConfig]:
+def stored(env=None) -> dict[str, SessionConfig]:
     """`configs.json`, which no verb writes since packet mt1 (R4): a file an earlier release
     wrote is read for the hooks' checkpoint cadence alone (`effective`), one release more."""
     out: dict[str, SessionConfig] = {}
-    p = _path(CONFIGS_FILE)
+    p = _path(CONFIGS_FILE, env)
     if p.exists():
         try:
             for name, d in (json.loads(store.read_regular(p)) or {}).items():
@@ -208,20 +208,20 @@ def save_configs(configs: dict[str, SessionConfig]) -> None:
 
 # --- the ephemeral overlay ---------------------------------------------------
 
-def session_id() -> str | None:
-    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+def session_id(env=None) -> str | None:
+    sid = (os.environ if env is None else env).get("CLAUDE_CODE_SESSION_ID")
     return sid if sid and len(sid) >= 8 else None
 
 
-def overlay_path(sid: str | None = None) -> Path | None:
-    sid = sid or session_id()
+def overlay_path(sid: str | None = None, env=None) -> Path | None:
+    sid = sid or session_id(env)
     if not sid:
         return None
-    return cfgmod.STATE_DIR / OVERLAY_DIR / f"{sid}.json"
+    return _path(OVERLAY_DIR, env) / f"{sid}.json"
 
 
-def load_overlay(sid: str | None = None) -> dict:
-    p = overlay_path(sid)
+def load_overlay(sid: str | None = None, env=None) -> dict:
+    p = overlay_path(sid, env)
     if not p or not p.exists():
         return {}
     try:
@@ -231,11 +231,11 @@ def load_overlay(sid: str | None = None) -> dict:
         return {}
 
 
-def save_overlay(patch: dict, sid: str | None = None) -> bool:
-    p = overlay_path(sid)
+def save_overlay(patch: dict, sid: str | None = None, env=None) -> bool:
+    p = overlay_path(sid, env)
     if not p:
         return False
-    cur = load_overlay(sid)
+    cur = load_overlay(sid, env)
     cur.update(patch)
     cur["_updated_at"] = time.time()
     store._write_private(p, json.dumps(cur, indent=2))
@@ -252,7 +252,7 @@ def clear_overlay(sid: str | None = None) -> bool:
 
 def prune_overlays(max_age_seconds: int = 7 * 86400) -> int:
     """Overlays are session-scoped, but a session that dies hard leaves one."""
-    d = cfgmod.STATE_DIR / OVERLAY_DIR
+    d = _path(OVERLAY_DIR)
     if not d.is_dir():
         return 0
     now, n = time.time(), 0
@@ -294,21 +294,21 @@ def last_started() -> str | None:
         return None
 
 
-def get_active() -> str | None:
+def get_active(env=None) -> str | None:
     """The configuration THIS session is running, or None.
 
     Only the environment variable can answer this. A session not started
     through `agentik session start` has no active configuration, and saying so
     is more useful than guessing from a file that some other process wrote.
     """
-    return os.environ.get("CLAUDE_SESSION_CONFIG") or None
+    return (os.environ if env is None else env).get("CLAUDE_SESSION_CONFIG") or None
 
 
-def effective(name: str | None = None) -> tuple[SessionConfig, dict]:
+def effective(name: str | None = None, env=None) -> tuple[SessionConfig, dict]:
     """The hooks' policy for this session (posture, reserve, checkpoint cadence), plus the
     overlay applied to it; the resolved file outranks its posture (hooks._policy). No
     profile is resolved here, so a hook never pays for one."""
-    name = name or get_active() or "balanced"
-    base = stored().get(name) or SessionConfig(name=name)
-    ov = load_overlay()
+    name = name or get_active(env) or "balanced"
+    base = stored(env).get(name) or SessionConfig(name=name)
+    ov = load_overlay(env=env)
     return base.merged(ov), ov

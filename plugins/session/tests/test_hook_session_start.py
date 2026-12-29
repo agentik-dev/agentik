@@ -134,13 +134,12 @@ def test_cli_garbage_stdin_exits_0(tmp_path):
 
 
 def test_set_rewrites_the_resolved_file(tmp_path, monkeypatch):
-    from claude_session import cli, config
+    from claude_session import cli
     env = env_for(tmp_path)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "test-session")
     monkeypatch.delenv("CLAUDE_SESSION_PROFILE", raising=False)
-    monkeypatch.setattr(config, "STATE_DIR", tmp_path / "state/agentik-session")
     hooks.session_start(payload(), env)
     path = tmp_path / "state/agentik-session/sessions/test-session/resolved.json"
     assert json.loads(path.read_text())["session"]["posture"] == "signal"

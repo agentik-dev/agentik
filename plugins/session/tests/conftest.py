@@ -83,7 +83,7 @@ INHERITED = ("ANTHROPIC_MODEL", "CLAUDE_SESSION_PROFILE", "CLAUDE_SESSION_CONFIG
              "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")
 for _k in INHERITED:
     _ENV.delenv(_k, raising=False)
-from claude_session.config import APP  # noqa: E402  (after the env: STATE_DIR is read at import)
+from claude_session.config import APP  # noqa: E402
 
 _PLANTED = []
 for _sid in SENTINEL_SIDS:
@@ -148,7 +148,6 @@ def sigterm_as_found():
 def temp_state_roots(sigterm_as_found, tmp_path_factory, monkeypatch):  # the restore comes last
     """Per test: `HOME` and `XDG_STATE_HOME` at fresh temp roots, `config.STATE_DIR` on
     the same root. A test that needs a narrower root still sets its own."""
-    from claude_session import config
     forget_made_code(tmp_path_factory.getbasetemp())
     home = tmp_path_factory.mktemp("home")
     xdg = home / ".local" / "state"
@@ -159,7 +158,6 @@ def temp_state_roots(sigterm_as_found, tmp_path_factory, monkeypatch):  # the re
     # git reads its identity from HOME; the temp HOME has none.
     for k in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
         monkeypatch.setenv(k, "test")
-    monkeypatch.setattr(config, "STATE_DIR", config.state_dir({"XDG_STATE_HOME": str(xdg)}))
     # Packet b1 R7: the ledger's effort reads the nearest `claude` ancestor's argv through
     # `harness._ps`; the suite runs inside sittings, so no test reads the live process tree.
     from claude_session import harness

@@ -833,9 +833,9 @@ def test_lp3_a_pipe_as_a_configuration_never_holds_the_answer(box, warm, name):
     ("policy.json", policystore.load_policy),
     (f"overlays/{SID}.json", lambda: sessionconfig.load_overlay(SID))])
 def test_lp3_a_pipe_as_a_configuration_is_not_read(tmp_path, monkeypatch, alarm, name, load, fed):
-    monkeypatch.setattr(config, "STATE_DIR", tmp_path)
-    at, text, none = tmp_path / name, b'{"name": {}, "reserve_pct": 7}', load()
-    at.parent.mkdir(exist_ok=True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    at, text, none = tmp_path / config.APP / name, b'{"name": {}, "reserve_pct": 7}', load()
+    at.parent.mkdir(parents=True, exist_ok=True)
     at.write_bytes(text)
     assert load() != none               # each reads the object from a plain file
     at.unlink()
@@ -843,8 +843,12 @@ def test_lp3_a_pipe_as_a_configuration_is_not_read(tmp_path, monkeypatch, alarm,
     if fed:
         fd = os.open(at, os.O_RDWR | os.O_NONBLOCK)
         os.write(fd, text)
-    assert load() == none
-    assert not fed or os.read(fd, 99) == text
+    try:
+        assert load() == none
+        assert not fed or os.read(fd, 99) == text
+    finally:
+        if fed:
+            os.close(fd)
 
 
 @pytest.mark.parametrize("at, tool, given, times", [     # the folder whose list is a pipe
