@@ -2866,7 +2866,7 @@ def cmd_run(args, extra_env=None) -> int:
         except resolver.ResolveError as exc:
             _die(f"{RUN}: {exc}", 2)
         report = preview.inspect(host, cwd, env, section.get("profile"), _charter_dir(section),
-                                 starter, brief=briefs[0] if briefs else None)
+                                 starter, run=section.get("run"), brief=briefs[0] if briefs else None)
         print(plug.dumps(report))
         return 1 if report["blockers"] else 0
     if getattr(args, "rex_driver", False):

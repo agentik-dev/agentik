@@ -40,7 +40,34 @@ def _nested(host, env):
     return delegated_inside_session(env)
 
 
-def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
+def _prompt_problem(host, cwd, env, run):
+    """Check automatic arguments without returning any part of the configured prompt."""
+    from . import chain, codex_chain
+    if host == "codex":
+        text = codex_chain.prompt(run["prompt"])
+        tag = codex_chain.tag(codex_chain.default_name(cwd, env))
+        if "\0" in text or len(text) + 1 + len(tag) > codex_chain.PROMPT_MAX:
+            return (f"Check run.prompt for NUL characters or shorten it. The Codex prompt "
+                    f"including launch instructions must fit {codex_chain.PROMPT_MAX} characters.")
+    elif host == "claude":
+        args = ["--model", run["model"]] if run.get("model") else []
+        if chain.refusal([*args, run["prompt"]], env, where=False):
+            return "Check run.prompt and run.model for a refused Claude argument."
+    return None
+
+
+def _codex_directory(cwd, directory):
+    """The checkpoint reader requires a repository-relative path without links."""
+    try:
+        root = Path(cwd).resolve()
+        folder = root / directory
+        return (not Path(directory).is_absolute() and folder.resolve() == folder
+                and folder.is_relative_to(root))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def inspect(host, cwd, env, profile, directory, starter, *, run=None, brief=None):
     delegated = host in ("agy", "auggie")
     search = env.get("PATH", os.defpath)
     program = host
@@ -62,6 +89,9 @@ def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
         blockers.append("Run agentik session setup to select a restarting profile.")
     elif not delegated and brief is None:
         from . import chain, resolver
+        problem = _prompt_problem(host, cwd, env, run) if run else None
+        if problem:
+            blockers.append(problem)
         try:
             if chain.guards(cwd, env, {})["cap"] == 0:
                 rotation = "disabled"
@@ -85,7 +115,11 @@ def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
         if state in ("unset", "broken"):
             blockers.append(f"Resolve records ({state}) before choosing a charter.")
         elif state == "out" and host == "codex":
+            rotation = "disabled"
             blockers.append("Codex checkpointing needs a charter committed in this checkout.")
+        elif host == "codex" and not _codex_directory(cwd, directory):
+            rotation = "disabled"
+            blockers.append("Choose a repository-relative charter directory without symbolic links.")
         else:
             folder = records.folder(answer, directory) if state == "out" else Path(cwd) / directory
             note = charter.newest(folder)

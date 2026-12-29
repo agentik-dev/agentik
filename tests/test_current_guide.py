@@ -209,3 +209,65 @@ class CurrentGuide(unittest.TestCase):
             self.assertEqual(code, 1, report)
             self.assertIn("repository root", report["next"])
             self.assertFalse((home / "started").exists())
+
+    def test_preview_reports_refused_automatic_prompts_without_printing_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / "python3").symlink_to(sys.executable)
+            env = {"HOME": folder, "PATH": folder + ":/usr/bin:/bin"}
+            subprocess.run(["git", "init", "-q", str(home)], check=True, env=env)
+            note = home / "history/sittings/2026-12-01-1.md"
+            note.parent.mkdir(parents=True)
+            note.write_text("# Sitting 2026-12-01-1: demo, preview\n"
+                            "| goal | check |\n| budget | 1 |\n| pin | here |\n"
+                            "| window | 100 |\n| agents | one |\n"
+                            "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+            config = home / ".claude/agentik/config.local.yaml"
+            config.parent.mkdir(parents=True)
+            for host, prompt in (("codex", "private" * 2400), ("claude", "private /compact")):
+                with self.subTest(host=host):
+                    tool = home / host
+                    tool.write_text("#!/bin/sh\ntouch started\n")
+                    tool.chmod(0o755)
+                    config.write_text("session:\n  run:\n    prompt: " + prompt + "\n")
+                    command = [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
+                               "--profile", "frontier", "--harness", host]
+                    dry = subprocess.run([*command, "--dry-run"], cwd=home, env=env, timeout=20,
+                                         capture_output=True, text=True)
+                    self.assertEqual(dry.returncode, 2, dry.stderr)
+                    self.assertIn("run.prompt" if host == "codex" else "/compact", dry.stderr)
+                    result = subprocess.run([*command, "--preview"], cwd=home, env=env, timeout=20,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertIn("run.prompt", report["next"])
+                    self.assertEqual(report["readiness"], "blocked")
+                    self.assertNotIn("private", result.stdout + result.stderr)
+                    self.assertFalse((home / "started").exists())
+
+    def test_codex_preview_rejects_linked_charter_directory_before_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / "python3").symlink_to(sys.executable)
+            env = {"HOME": folder, "PATH": folder + ":/usr/bin:/bin"}
+            repo = home / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+            tool = home / "codex"
+            tool.write_text("#!/bin/sh\ntouch started\n")
+            tool.chmod(0o755)
+            external = home / "private-records"
+            external.mkdir()
+            (external / "2026-12-01-1.md").write_text("private text")
+            (repo / "history").mkdir()
+            (repo / "history/sittings").symlink_to(external)
+            result = subprocess.run(
+                [ROOT / "plugins/session/plugin/bin/agentik-session", "run", "--preview",
+                 "--profile", "frontier", "--harness", "codex"], cwd=repo, env=env,
+                timeout=20, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertIsNone(report["charter"])
+            self.assertEqual(report["rotation"], "disabled")
+            self.assertIn("charter directory", report["next"])
+            self.assertNotIn("private-records", result.stdout + result.stderr)
+            self.assertFalse((repo / "started").exists())
