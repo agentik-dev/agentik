@@ -164,3 +164,36 @@ def test_terminal_hangup_during_job_capture(brief, terminal, monkeypatch, transi
                 getattr(bound, transition)(claim)
         assert bound.stop() is None
     assert not list(repo.iterdir())
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("fault", ["hangup", "mode"])
+def test_terminal_changes_while_publishing_start(brief, terminal, monkeypatch, host, fault):
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=fd) as bound:
+        claim = bound.claim
+        publish = assignment._publish
+        changed = termios.tcgetattr(fd)
+        changed[3] ^= termios.ECHO
+
+        def interrupt(*args):
+            publish(*args)
+            if fault == "hangup":
+                send.close()
+            else:
+                termios.tcsetattr(fd, termios.TCSANOW, changed)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(assignment, "_publish", interrupt)
+            with pytest.raises(assignment.Refused, match="terminal"):
+                bound.reserve(claim, lambda writer: pytest.fail("start on changed terminal"))
+        with pytest.raises(assignment.Refused):
+            bound.context(claim)
+        if fault == "mode":
+            assert termios.tcgetattr(fd) == changed
+        with pytest.raises(assignment.Refused):
+            bound.reserve(claim, lambda writer: pytest.fail("retry after refused start"))
+        assert bound.stop() is None
+    assert not list(repo.iterdir())

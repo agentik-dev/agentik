@@ -307,6 +307,14 @@ class Binding:
             # A failed spawn may have created a child. Keep the checkout marker.
             self._claim = None
             self._verify()
+            if self._terminal:
+                try:
+                    self._terminal.verify()
+                except Refused:
+                    # No child was created. Permit explicit stop, never a retry.
+                    self._advance(claim, "stopping")
+                    self._stopping = claim
+                    raise
             self._child, self._channel = spawn(self._writer)
             self._advance(claim, "starting")
             return self._child, self._channel

@@ -30,10 +30,12 @@ synthetic job under its own environment. No runner executes these commands.
 The supervisor refuses a different state directory or a conflicting session.
 
 In the interactive fixture the adapter supplies a terminal descriptor.
-Before each start and after a successful child exit the supervisor checks
-the device, terminal attributes and hangup status. If the terminal has
-changed, the supervisor refuses rotation and completion. The adapter can
-still stop the assignment. The supervisor never resets terminal settings. Tests use a disposable terminal and a cooperating
+The supervisor checks the device, terminal attributes and hangup status
+before saving the start record, again immediately before launching the
+child and after a successful child exit. A change during publication
+cancels the launch. A change at exit blocks rotation and completion.
+The adapter can still stop the assignment. The supervisor never resets
+terminal settings. Tests use a disposable terminal and a cooperating
 interpreter. They leave the parent terminal and keyboard modes alone.
 
 A stop revokes the next start. The adapter receives the exact child handle
