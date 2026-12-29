@@ -239,3 +239,51 @@ def test_terminal_changes_during_exit_publication(brief, terminal, monkeypatch, 
         assert bound.stop() is None
         assert status(claim)["status"] == "stopped"
     assert not list(repo.iterdir())
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("transition", ["finish", "rotate"])
+@pytest.mark.parametrize("written", [False, True])
+def test_exit_hangup_with_failed_stop_preserves_marker(brief, terminal, monkeypatch, host, transition, written):
+    from test_assignment import private_root
+    from test_assignment_child import status
+
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=fd) as bound, ExitStack() as stack:
+        claim = bound.claim
+        proc, channel = bound.reserve(claim, lambda writer: stack.enter_context(child(writer, fd)))
+        bound.acknowledge(claim, proc, channel)
+        if transition == "rotate":
+            bound.checkpoint(claim, progress="verify")
+        send.write(b"0\n")
+        assert proc.wait(timeout=5) == 0
+        publish = assignment._publish
+
+        def interrupt(*args):
+            if send.closed:
+                if written:
+                    publish(*args)
+                raise OSError("stop write failed")
+            publish(*args)
+            send.close()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(assignment, "_publish", interrupt)
+            with pytest.raises(OSError, match="stop write failed"):
+                getattr(bound, transition)(claim)
+        record = status(claim)
+        assert record["generation"] == (2 if transition == "rotate" else 1)
+        expected = "bound" if transition == "rotate" else "complete"
+        assert record["status"] == ("stopping" if written else expected)
+        with pytest.raises(assignment.Refused):
+            _ = bound.claim
+        with pytest.raises(assignment.Refused):
+            bound.stop()
+    marker, = private_root().glob("active-*")
+    assert marker.read_text() == claim.assignment
+    assert status(claim) == record
+    with pytest.raises(assignment.Refused, match="reconcile"), assignment.bind(repo, os.environ, host, source):
+        pytest.fail("restarted with an unresolved stop")
+    assert not list(repo.iterdir())
