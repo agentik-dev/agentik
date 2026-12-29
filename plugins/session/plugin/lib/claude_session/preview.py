@@ -3,9 +3,21 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from pathlib import Path
 
-from . import charter, records
+from . import SEMVER, charter, codex_record, records
+
+
+def _file_state(path):
+    """Presence is observable without loading a rule, reading a hook or running a driver."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unknown"
+    return "present" if stat.S_ISREG(mode) else "unknown"
 
 
 def inspect(host, cwd, env, profile, directory, starter):
@@ -50,7 +62,14 @@ def inspect(host, cwd, env, profile, directory, starter):
     follow = ("Check the installed Harness driver and its rotation settings." if delegated else
               "Run agentik session doctor --host codex --json and review hook trust." if host == "codex"
               else "Review the charter and check agentik session doctor.")
+    protections = {"trust": "unknown", "observed": "unknown"}
+    if host == "codex":
+        folder = codex_record.home(env)
+        protections.update(hooks=_file_state(folder / "hooks.json"),
+                           policy=_file_state(folder / "rules/agentik.rules"))
     return {"schema": "agentik.session.preview/1", "host": host, "executable": binary,
+            "session_version": SEMVER, "protections": protections,
+            "driver_version": "unknown" if delegated else SEMVER,
             "driver": driver if delegated else "session", "profile": "starter" if starter else profile,
             "source": "driver" if delegated else "charter", "charter": selected,
             "rotation": "delegated" if delegated else "disabled" if starter else "checkpoint",
