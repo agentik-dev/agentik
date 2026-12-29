@@ -90,7 +90,7 @@ ANSWER_VALUES = (("--pick", None, "pick_label"), ("--say", None, "say"))
 ANSWER_FLAGS = WRITE_FLAGS + ANSWER_VALUES  # what `inbox answer` takes beyond inbox's own
 INSTALL_FLAGS = (("--force", None, "force"),)  # place over a newer command (row up3-forward-only R2)
 VERB_FLAGS = {verb: WRITE_FLAGS for verb in WRITES}
-VERB_FLAGS["setup"] = WRITE_FLAGS + PICK_FLAGS
+VERB_FLAGS["setup"] = WRITE_FLAGS + PICK_FLAGS + STATUS_FLAGS
 VERB_FLAGS["install-cli"] = WRITE_FLAGS + INSTALL_FLAGS
 VERB_FLAGS["config"] = CONFIG_FLAGS
 VERB_FLAGS["status"] = STATUS_FLAGS + STATUS_ALL_FLAGS
@@ -907,6 +907,9 @@ class Command:
     # ---- setup ----------------------------------------------------------------------------
 
     def do_setup(self, nouns):
+        check = self.opts["check"]
+        if check and (self.opts["yes"] or self.opts["pick"]):
+            self._bad_flag("--yes" if self.opts["yes"] else "--pick")
         for noun in nouns:
             if not NOUN.match(noun):
                 raise Refusal("bad_name", "err.setup.name", self.say("setup", "--dry-run"), name=noun)
@@ -924,18 +927,25 @@ class Command:
         hosts = plan.resolve_hosts(self.opts.get("host"), self.env)
         has_claude = "claude" in hosts
         names = list(dict.fromkeys(nouns)) or (plan.default_set(self.lib) if has_claude else [])
-        if not self.opts["dry_run"]:
+        if not (check or self.opts["dry_run"]):
             return apply.run(self, names, hosts=hosts)
-        steps = plan.build(names, self.env, self.lib, self.tool, self.version, cwd=self.cwd, hosts=hosts)
+        steps = plan.build(names, self.env, self.lib, self.tool, self.version, cwd=self.cwd,
+                           hosts=hosts, check_hosts=check)
         t, slots = self.t, self.slots()  # a held row names the config line (row fk2-plan R4)
         for s in steps:
             s["detail"] = t.text(s["mid"], **dict(slots, **s["values"]))
+        blockers = [s["subject"] for s in steps if s["state"] == "blocked"]
         if self.opts["json"]:
-            t.json({"schema": SCHEMA % "setup", "ok": True, "dry_run": True,
-                    "hosts": list(hosts), "plugins": names,
-                    "steps": [apply.step_json(s) for s in steps]})
-            return 0
+            result = {"schema": SCHEMA % "setup", "ok": True, "dry_run": True,
+                      "hosts": list(hosts), "plugins": names,
+                      "steps": [apply.step_json(s) for s in steps]}
+            if check:
+                result.update(ok=not blockers, blocked=blockers, check=True)
+            t.json(result)
+            return int(check and bool(blockers))
         apply.plan_screen(self, steps, names, dry=True, hosts=hosts)  # the run's plan, no question (row sc8 R1)
+        if check and blockers:
+            return 1
         mid, values = self._closing(steps, nouns)
         if mid in ("hint.setup.next", "hint.setup.done"):  # setup while a yes runs a command
             t.hint(mid, values, **self.slots())

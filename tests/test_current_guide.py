@@ -55,3 +55,49 @@ class CurrentGuide(unittest.TestCase):
         check = self.preview("agentik session run --harness codex --unattended --diagnose")
         self.assertNotEqual(check.returncode, 0)
         self.assertFalse(json.loads(check.stdout)["prelaunch"])
+
+    def test_strict_setup_check_does_not_apply(self):
+        for host in ("claude", "agy", "auggie", "all"):
+            with self.subTest(host=host):
+                result = self.preview("./plugins/harness/setup",
+                                      "--host", host, "--check", "--json")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                doc = json.loads(result.stdout)
+                self.assertFalse(doc["ok"])
+                self.assertTrue(doc["dry_run"])
+                self.assertCountEqual(doc["blocked"], doc["hosts"])
+
+    def test_supervised_preview_distinguishes_driver_and_charter(self):
+        for host in ("claude", "codex", "agy", "auggie"):
+            with self.subTest(host=host):
+                result = self.preview("agentik session run --harness " + host, "--preview")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                doc = json.loads(result.stdout)
+                self.assertTrue(doc["blockers"])
+                self.assertIsNone(doc["executable"])
+                self.assertEqual(doc["guards"], "unknown")
+                if host in ("agy", "auggie"):
+                    self.assertIsNone(doc["driver"])
+                    self.assertEqual(doc["rotation"], "delegated")
+                else:
+                    self.assertIsNone(doc["charter"])
+                    self.assertIn("No charter", str(doc["blockers"]))
+
+    def test_preview_uses_executables_without_starting_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            for name in ("agentik-harness", "override"):
+                tool = home / name
+                tool.write_text("#!/bin/sh\necho started > marker\nexit 1\n")
+                tool.chmod(0o755)
+            result = subprocess.run(
+                [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
+                 "--harness", "agy", "--preview"], cwd=home, timeout=20, text=True,
+                env={"HOME": folder, "PATH": folder + ":/usr/bin:/bin", "AGY_BIN": "override"},
+                capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["executable"], str(home / "override"))
+            self.assertEqual(report["driver"], str(home / "agentik-harness"))
+            self.assertEqual(report["runtime"], "unknown")
+            self.assertFalse((home / "marker").exists())

@@ -351,7 +351,7 @@ def _plugin_row(n, name, row, home):
     return _step(n, "plugin", "todo", subject, "setup.plugin.gone"), None
 
 
-def build(names, env, lib, tool, version, cwd=None, hosts=None):
+def build(names, env, lib, tool, version, cwd=None, hosts=None, check_hosts=False):
     from . import tools  # tools imports this module at its top
     active_hosts = ("claude",) if hosts is None else tuple(hosts)
     has_claude = "claude" in active_hosts
@@ -369,11 +369,15 @@ def build(names, env, lib, tool, version, cwd=None, hosts=None):
             steps.append(_step(1, "prereqs", "ok", cmd, "setup.cmd.found", path=found))
         else:
             steps.append(_step(1, "prereqs", "blocked", cmd, "setup.cmd.missing"))
-    if not has_claude:
+    if check_hosts or not has_claude:
         for hcmd in active_hosts:
+            if hcmd == "claude":
+                continue
             found = shutil.which(hcmd, path=search)
             if found:
                 steps.append(_step(1, "prereqs", "ok", hcmd, "setup.cmd.found", path=found))
+            elif check_hosts:
+                steps.append(_step(1, "prereqs", "blocked", hcmd, "setup.cmd.missing"))
     ver = "%d.%d.%d" % sys.version_info[:3]
     floor = "%d.%d" % FLOOR
     if sys.version_info[:2] >= FLOOR:

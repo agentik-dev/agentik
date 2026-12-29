@@ -2623,7 +2623,7 @@ def _offer_style(args, env, profile=None):
 
 
 def _codex_session(cwd, env) -> dict:
-    """The resolved session section a Codex chain reads, as its chain resolves it."""
+    """The resolved session section for a supervised chain."""
     from . import chain
     return resolver.resolve(cwd, chain._GUARD_SESSION, env,
                             profile=env.get("CLAUDE_SESSION_PROFILE") or None, overlay={},
@@ -2847,6 +2847,27 @@ def cmd_run(args, extra_env=None) -> int:
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
     every start carries; None, as `run` itself passes, changes nothing."""
     from . import chain
+    if getattr(args, "preview", False):
+        from . import preview
+        if (args.claude_args or args.rejoin is not None or args.style or args.rex_driver
+                or args.dry_run or args.diagnose or args.unattended or args.chain is not None
+                or any(getattr(args, k, None) is not None for k in resolver.RESPAWN_KEYS)):
+            _die("--preview checks automatic selection only. Use --harness and optional --profile", 2)
+        host = args.host or "claude"
+        if args.profile is not None and (not args.profile or host in ("agy", "auggie")):
+            _die("--preview accepts a named profile for Claude or Codex only", 2)
+        env = dict(os.environ)
+        if args.profile:
+            env["CLAUDE_SESSION_PROFILE"] = args.profile
+        cwd = os.getcwd()
+        try:
+            starter = host == "claude" and run_starter(cwd, env)
+            section = {} if host in ("agy", "auggie") else _codex_session(cwd, env)
+        except resolver.ResolveError as exc:
+            _die(f"{RUN}: {exc}", 2)
+        report = preview.inspect(host, cwd, env, section.get("profile"), _charter_dir(section), starter)
+        print(plug.dumps(report))
+        return 1 if report["blockers"] else 0
     if getattr(args, "rex_driver", False):
         if args.host != "codex":
             _die("--rex-driver requires --harness codex", 2)
@@ -4359,6 +4380,9 @@ def build_parser() -> argparse.ArgumentParser:
                                     "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",
                     help="print the first start's command instead of starting the chain")
+    rn.add_argument("--preview", action="store_true",
+                    help="check automatic launch inputs as JSON without starting a host. "
+                         "Exit 1 for known blockers. Runtime checks remain unknown.")
     rn.add_argument("--rex-driver", action="count", default=0,
                     help="for a direct Rex tab running --harness codex, start the interactive "
                          "shell after the final foreground command exits")
