@@ -32,8 +32,10 @@ The supervisor refuses a different state directory or a conflicting session.
 In the interactive fixture the adapter supplies a terminal descriptor.
 The supervisor checks the device, terminal attributes and hangup status
 before saving the start record, again immediately before launching the
-child and after a successful child exit. A change during publication
-cancels the launch. A change at exit blocks rotation and completion.
+child and after a successful child exit. It checks again after saving the
+successor or completion record, before releasing a claim or allowing
+cleanup. A change during either write requires an explicit stop. A failed
+stop write leaves the private marker for reconciliation.
 The adapter can still stop the assignment. The supervisor never resets
 terminal settings. Tests use a disposable terminal and a cooperating
 interpreter. They leave the parent terminal and keyboard modes alone.

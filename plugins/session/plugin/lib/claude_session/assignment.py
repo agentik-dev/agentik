@@ -216,7 +216,7 @@ class Binding:
         _publish(directory, "brief", data)
         self._advance(Claim(name, 1, secrets.token_hex(16)), "bound")
 
-    def _advance(self, claim, status, *, jobs=None):
+    def _advance(self, claim, status, *, jobs=None, after_exit=False):
         if jobs is None:
             jobs = self._jobs
         self._claim = None  # Any failed transition disarms the supervisor.
@@ -236,6 +236,15 @@ class Binding:
         _publish(self._directory, "binding.json", record)
         self._jobs = jobs
         self._record = record
+        if after_exit and self._terminal:
+            # The durable write can outlast the last check during job capture.
+            # Never expose the next claim or authorize cleanup before this check.
+            try:
+                self._terminal.verify()
+            except Refused:
+                self._advance(claim, "stopping")
+                self._stopping = claim
+                raise
         self._status = status
         if status in ("bound", "starting", "acknowledged", "checkpoint"):
             self._claim = claim
@@ -508,7 +517,7 @@ class Binding:
             jobs = self._capture_after_exit()
             self._child = self._channel = None
             successor = Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16))
-            self._advance(successor, "bound", jobs=jobs)
+            self._advance(successor, "bound", jobs=jobs, after_exit=True)
             return self.claim
 
     def stop(self):
@@ -544,7 +553,7 @@ class Binding:
         with self._lock:
             self._require(claim, "acknowledged")
             jobs = self._capture_after_exit()
-            self._advance(claim, "complete", jobs=jobs)
+            self._advance(claim, "complete", jobs=jobs, after_exit=True)
 
 
 @contextmanager

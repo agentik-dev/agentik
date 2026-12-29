@@ -197,3 +197,45 @@ def test_terminal_changes_while_publishing_start(brief, terminal, monkeypatch, h
             bound.reserve(claim, lambda writer: pytest.fail("retry after refused start"))
         assert bound.stop() is None
     assert not list(repo.iterdir())
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("transition", ["finish", "rotate"])
+@pytest.mark.parametrize("fault", ["hangup", "mode"])
+def test_terminal_changes_during_exit_publication(brief, terminal, monkeypatch, host, transition, fault):
+    from test_assignment_child import status
+
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=fd) as bound, ExitStack() as stack:
+        claim = bound.claim
+        proc, channel = bound.reserve(claim, lambda writer: stack.enter_context(child(writer, fd)))
+        bound.acknowledge(claim, proc, channel)
+        if transition == "rotate":
+            bound.checkpoint(claim, progress="verify")
+        send.write(b"0\n")
+        assert proc.wait(timeout=5) == 0
+        publish = assignment._publish
+        changed = termios.tcgetattr(fd)
+        changed[3] ^= termios.ECHO
+
+        def interrupt(*args):
+            publish(*args)
+            monkeypatch.setattr(assignment, "_publish", publish)
+            if fault == "hangup":
+                send.close()
+            else:
+                termios.tcsetattr(fd, termios.TCSANOW, changed)
+
+        monkeypatch.setattr(assignment, "_publish", interrupt)
+        with pytest.raises(assignment.Refused, match="terminal"):
+            getattr(bound, transition)(claim)
+        if fault == "mode":
+            assert termios.tcgetattr(fd) == changed
+        assert status(claim)["status"] == "stopping"
+        with pytest.raises(assignment.Refused):
+            _ = bound.claim
+        assert bound.stop() is None
+        assert status(claim)["status"] == "stopped"
+    assert not list(repo.iterdir())
