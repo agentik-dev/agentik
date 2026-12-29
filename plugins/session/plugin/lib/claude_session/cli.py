@@ -613,7 +613,8 @@ def cmd_schedule(args) -> int:
 def cmd_resume(args) -> int:
     from . import gate, resume
     try:
-        doc = resume.inspect(os.environ, os.getcwd(), args.handoff, args.pending_gate)
+        doc = resume.inspect(os.environ, os.getcwd(), args.handoff, args.pending_gate,
+                             report=args.record)
     except (gate.GateError, OSError, ValueError, RuntimeError) as e:
         if args.json:
             print(plug.dumps({"ok": False, "error": str(e)}))
@@ -4239,8 +4240,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="carry this gate job by ID in the Codex handoff (repeatable)")
     cp.set_defaults(func=cmd_checkpoint)
 
-    rs = sub.add_parser("resume", help="inspect the next action and gate jobs without writing")
-    rs.add_argument("--inspect", action="store_true", required=True)
+    rs = sub.add_parser("resume", allow_abbrev=False,
+                        help="inspect a handoff or record a local successor report")
+    mode = rs.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--inspect", action="store_true", help="read the next action and jobs without writing")
+    mode.add_argument("--record", choices=("acknowledged", "first_action", "stopped"),
+                      help="report a milestone for the current verified Codex handoff")
     rs.add_argument("--json", action="store_true")
     rs.add_argument("--handoff", metavar="FILE", help="a committed Codex handoff from another chain")
     rs.add_argument("--pending-gate", action="append", default=[], metavar="ID")

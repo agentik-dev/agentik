@@ -65,9 +65,31 @@ A checkpoint carries the chain's open gate jobs. Add `--pending-gate ID` for eac
 job from another chain. On either host, `agentik session resume --inspect [--json]`
 reads the handoff and checks each job's ID, repository, branch and commit. To inspect
 a different chain's handoff, specify `--handoff FILE`. The report compares landing
-instructions against local `origin/main` without fetching. A moved branch and a result
-for another commit need reconciliation. `gate status` and `gate wait ID` only observe
+instructions against local `origin/main` without fetching. It shows the ref value
+and the time of the local read. The remote's current state remains unknown.
+For a push or publication step, check a fresh receipt for the destination and
+commit before acting. A moved branch and a result for another commit need
+reconciliation. `gate status` and `gate wait ID` only observe
 the queue. They neither start the runner nor take another chain's inbox messages.
+
+### Record progress after a restart
+
+In the incoming Codex session, run `agentik session resume --inspect --json`.
+Check `recovery.committed` and `recovery.handoff_published` against the expected
+commit and local generation. Each job names the original job, current attempt,
+expected commit and local comparison. A missing handoff after a commit calls
+for checking HEAD and the checkpoint result before retrying.
+
+The successor can optionally report milestones while the incoming commit and
+charter still match. Run `agentik session resume --record acknowledged` once
+you have checked the assignment. After starting that action, run
+`agentik session resume --record first_action`. If you stop at this checkpoint,
+use `agentik session resume --record stopped`, even if you never acknowledged it.
+Each report records its first timestamp in private chain state. A stop closes
+the sequence. A changed action requires another inspection.
+
+These are self-reports. Missing reports appear as unknown. Inspection writes
+nothing and no report triggers a launch, job or remote operation.
 
 `agentik session status --host codex` (the default inside Codex, where `CODEX_THREAD_ID` is
 set or `AGENTIK_CODEX_CHAIN` names a chain) reads only the current thread. Use

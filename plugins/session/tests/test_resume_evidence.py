@@ -1,0 +1,123 @@
+"""Offline recovery with disposable checkouts, a stub chain and no remote."""
+from pathlib import Path
+
+import pytest
+
+from claude_session import gate, resume
+from test_handoff_continuity import CHECK, NOTE, _run, git, launch, note, save, write
+from test_handoff_continuity import box as _box
+
+box = _box
+
+
+@pytest.mark.parametrize("verb", ["publish", "push", "1. Publish"])
+def test_local_tracking_is_not_a_publication_receipt(box, verb):
+    first = save("- [ ] review")
+    second = save("- [ ] review\n- [ ] verify")
+    write(f"## Next act\nRESPAWN: {verb} {second} then verify release\n")
+    for tip, contains in [(None, None), (first, False), (second, True), (None, None)]:
+        if tip:
+            git("update-ref", "refs/remotes/origin/main", tip)
+        else:
+            git("update-ref", "-d", "refs/remotes/origin/main")
+        doc = resume.inspect(box["env"], box["crate"])
+        assert "fresh remote receipt" in doc["next_act"]
+        assert doc["next_act"].endswith(f"{verb} {second} then verify release")
+        check, = doc["comparisons"]
+        assert check["source"] == "local" and check["target"] == second
+        assert check["ref_sha"] == tip and check["ancestor"] is contains
+        assert check["remote_freshness"] == "unknown" and check["observed_at"] > 0
+        summary = "\n".join(resume.lines(doc))
+        assert (tip or "unavailable") in summary and "remote freshness unknown" in summary
+    assert git("remote") == ""
+
+
+def test_committed_handoff_does_not_imply_a_successor(box):
+    folder, env = launch(box)
+    write(note("- [ ] review"))
+    assert _run(box, *CHECK, env=env)[0] == 0
+    path = folder / "handoff-gen-1.json"
+    data = path.read_bytes()
+    path.unlink()
+    with pytest.raises(ValueError, match="Check HEAD"):
+        resume.inspect(box["env"], box["crate"], path)
+    path.write_bytes(data)
+    before = set(folder.iterdir())
+    doc = resume.inspect(box["env"], box["crate"], path)
+    assert doc["recovery"] == dict(committed=git("rev-parse", "HEAD"), handoff_published=1,
+                                   acknowledged=None, first_action=None, stopped=None)
+    assert path.read_bytes() == data and set(folder.iterdir()) == before
+    Path(NOTE).write_text(note("- [ ] review") + " ")
+    with pytest.raises(ValueError, match="differs"):
+        resume.inspect(box["env"], box["crate"], path)
+    Path(NOTE).write_text(note("- [ ] review"))
+    git("commit", "--allow-empty", "-qm", "moved")
+    with pytest.raises(ValueError, match="not HEAD"):
+        resume.inspect(box["env"], box["crate"], path)
+
+
+def test_rerun_record_cannot_replace_the_pinned_candidate(box, monkeypatch):
+    sha = save("- [ ] review")
+    git("update-ref", "refs/remotes/origin/main", sha)
+    repo = str(box["crate"])
+    job = dict(job_id="20261218-101112-7", expected_sha=sha, repo=repo,
+               branch=git("branch", "--show-current"))
+    attempt = "20261218-101113-8"
+    monkeypatch.setattr(gate, "followed", lambda root, gid: attempt)
+    result = dict(id=attempt, repo=repo, head=sha, exit=0)
+    monkeypatch.setattr(gate, "show", lambda root, gid: result)
+    def observe():
+        return resume._observe(box["state"], job, set())
+    passed = observe()
+    assert passed["state"] == "passed" and passed["attempt_id"] == attempt
+    assert passed["tracking"]["ref_sha"] == sha
+    result["head"] = "0" * 40
+    changed = observe()
+    assert changed["state"] == "mismatch"
+    assert resume._completed(sha, [changed], repo) is None
+
+
+def test_successor_reports_are_explicit_private_and_idempotent(box):
+    from test_continuity_matrix import pinned
+
+    folder, env, sha = pinned(box, "- [ ] private task name")
+    record = folder / "recovery-gen-2.json"
+
+    def run(*args):
+        return _run(box, "resume", *args, "--json", env=env)
+
+    assert run("--inspect")[0] == 0 and not record.exists()
+    assert run("--record", "first_action")[0] == 1
+    assert run("--record", "acknowledged", "--handoff", env["AGENTIK_HANDOFF"])[0] == 1
+    assert run("--inspect", "--record", "acknowledged")[0] == 2
+    assert not record.exists()
+    for event in ("acknowledged", "first_action", "stopped"):
+        rc, out, err = run("--record", event)
+        assert rc == 0, (out, err)
+        raw = record.read_bytes()
+        assert record.stat().st_mode & 0o777 == 0o600
+        assert b"private task name" not in raw and b"verify results" not in raw
+        assert run("--record", event)[0] == 0 and record.read_bytes() == raw
+        stage = resume.inspect(box["env"], box["crate"], env["AGENTIK_HANDOFF"])["recovery"]
+        assert stage["committed"] == sha and stage[event] > 0
+    assert git("status", "--porcelain") == ""
+    record.write_text("{}")
+    assert run("--record", "stopped")[0] == 1 and record.read_text() == "{}"
+    assert '"unverified"' in run("--inspect")[1]
+
+
+def test_stop_before_acknowledgement_and_stale_launch(box):
+    from test_continuity_matrix import pinned
+
+    folder, env, _ = pinned(box, "- [ ] to do")
+    env = {**box["env"], **env}
+    stale = dict(env, AGENTIK_CHAIN_GEN="3")
+    with pytest.raises(ValueError, match="precede"):
+        resume.inspect(stale, box["crate"], report="acknowledged")
+    stage = resume.inspect(env, box["crate"], report="stopped")["recovery"]
+    assert stage["stopped"] and stage["acknowledged"] is None
+    with pytest.raises(ValueError, match="already reported"):
+        resume.inspect(env, box["crate"], report="acknowledged")
+    (folder / "launch.json").write_text("{}")
+    with pytest.raises(ValueError, match="generation"):
+        resume.inspect(env, box["crate"], report="stopped")

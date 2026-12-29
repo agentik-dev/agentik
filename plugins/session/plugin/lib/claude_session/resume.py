@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from . import charter, config, gate
@@ -19,9 +20,15 @@ def home(state, name: str) -> Path | None:
     return Path(state) / HOME / name
 
 
+def _offline_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
 def _git(cwd, *args) -> str:
     try:
-        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
+        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE, env=_offline_env(),
                                        timeout=5).decode().rstrip("\n")
     except subprocess.SubprocessError as e:
         raise ValueError("cannot verify the committed charter. Check repository history") from e
@@ -104,40 +111,44 @@ def capture(root, env, requested=(), inherited=()):
     return validate(list(jobs.values()))
 
 
-def _ancestor(repo, sha):
-    """Check the local remote-tracking ref only. Missing history is unknown."""
+def _tracking(repo, sha):
+    """Pin the exact local ref used for this comparison, even if a fetch races it."""
+    ref = "refs/remotes/origin/main"
+    evidence = {"source": "local", "ref": ref, "ref_sha": None, "target": sha,
+                "observed_at": time.time(), "remote_freshness": "unknown", "ancestor": None}
+    env = _offline_env()
     try:
-        p = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha,
-                            "refs/remotes/origin/main"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
-                           env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        tip = subprocess.check_output(["git", "-C", repo, "rev-parse", "--verify", ref + "^{commit}"],
+                                      stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      timeout=3, env=env, text=True).strip()
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", tip):
+            return evidence
+        evidence["ref_sha"] = tip
+        p = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, tip],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=3, env=env)
+        if p.returncode in (0, 1):
+            evidence["ancestor"] = p.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return None
-    return p.returncode == 0 if p.returncode in (0, 1) else None
+        pass
+    return evidence
 
 
 def _observe(root, job, running):
     gid, repo, sha = job["job_id"], job["repo"], job["expected_sha"]
     current = gate.followed(root, gid)
     record = gate.show(root, current)
-    head, landed = [], None
+    head = []
+    tracking = _tracking(repo, sha)
     try:
-        # These two local reads are independent. Keep both bounded and reap on a timeout.
-        with subprocess.Popen(["git", "-C", repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
-                              stderr=subprocess.DEVNULL, env={k: v for k, v in os.environ.items()
-                                                              if not k.startswith("GIT_")}) as proc:
-            try:
-                landed = _ancestor(repo, sha)
-                output, _ = proc.communicate(timeout=3)
-                if proc.returncode == 0:
-                    head = output.splitlines()
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
+        head = subprocess.check_output(
+            ["git", "-C", repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+            env=_offline_env(), timeout=3).splitlines()
     except (OSError, subprocess.SubprocessError):
         pass
-    evidence = {**job, "state": "unavailable", "on_origin_main": landed,
+    evidence = {**job, "state": "unavailable", "on_origin_main": tracking["ancestor"],
+                "tracking": tracking, "attempt_id": current,
                 "moved": head != [sha, job["branch"]], "clean_check": None}
     if current != gid:
         evidence["rerun"] = current
@@ -165,13 +176,13 @@ def _observe(root, job, running):
     return evidence
 
 
-_SHA = re.compile(r"[0-9a-f]{7,40}")
+_SHA = re.compile(r"[0-9a-f]{7,64}")
 _LAND = re.compile(r"^(?:[-*]\s+|[0-9]+\.\s+)?(?:land|merge|push|publish)\b\s*", re.I)
 _TARGET = re.compile(r"[\w][\w./-]*")
 _THEN = re.compile(r"\s*(?:[,;.] +(?:and +|then +)?| +(?:and +(?:then +)?|then +))", re.I)
 
 
-def _completed(target, jobs, cwd):
+def _completed(target, jobs, cwd, comparisons=None):
     """Return True only for the exact target. Do not infer landing proof from exit 0."""
     names = target.rstrip(".").replace("`", "").split()
     if not names or len(names) > 2 or any(not _TARGET.fullmatch(n) for n in names):
@@ -187,6 +198,10 @@ def _completed(target, jobs, cwd):
             return None
         job = matches[0]
         if sha and not job["expected_sha"].startswith(sha):
+            return None
+        if comparisons is not None and "tracking" in job:
+            comparisons.append(job["tracking"])
+        if job["state"] in ("mismatch", "unavailable"):
             return None
         if job["on_origin_main"] is True and (sha or not job["moved"]):
             return True
@@ -207,10 +222,14 @@ def _completed(target, jobs, cwd):
             return None
         if not head.startswith(sha):
             return None
-    return True if _ancestor(cwd, ref) is True else None
+        ref = head
+    tracking = _tracking(cwd, ref)
+    if comparisons is not None:
+        comparisons.append(tracking)
+    return True if tracking["ancestor"] is True else None
 
 
-def _next(text, jobs, cwd):
+def _next(text, jobs, cwd, comparisons=None):
     from agentik_core import continuity
     lines = iter(continuity.prose(text).splitlines())
     for line in lines:
@@ -227,7 +246,9 @@ def _next(text, jobs, cwd):
             if not verb:
                 return action
             pieces = _THEN.split(action[verb.end():], maxsplit=1)
-            result = _completed(pieces[0], jobs, cwd)
+            result = _completed(pieces[0], jobs, cwd, comparisons)
+            if re.search(r"\b(?:push|publish)\b", verb.group(), re.I):
+                return f"Reconcile the destination and commit with a fresh remote receipt before {action}"
             if result is False:
                 return action
             if result is not True:
@@ -237,10 +258,14 @@ def _next(text, jobs, cwd):
     return None
 
 
-def inspect(env, cwd, handoff=None, requested=()):
+def inspect(env, cwd, handoff=None, requested=(), *, report=None):
     root = config.state_dir(env)
     source = handoff or env.get("AGENTIK_HANDOFF")
+    if report and (handoff or requested or not source or not env.get("AGENTIK_CHAIN_GEN")):
+        raise ValueError("report only the current successor's handoff without overrides")
     inherited = []
+    recovery = dict(committed=None, handoff_published=None, acknowledged=None,
+                    first_action=None, stopped=None)
     if not source and int(env.get("AGENTIK_CHAIN_GEN") or 0) > 1:
         from . import codex_chain
         folder = home(root, env.get("AGENTIK_CHAIN"))
@@ -248,7 +273,9 @@ def inspect(env, cwd, handoff=None, requested=()):
             raise ValueError("missing predecessor handoff. Restore AGENTIK_HANDOFF before resuming")
     if source:
         path = Path(source)
-        data = gate._load(path, strict=True) or {}
+        data = gate._load(path, strict=True)
+        if data is None:
+            raise ValueError("missing handoff. Check HEAD and the checkpoint result before retrying")
         gen = data.get("gen")
         rel = data.get("charter_path")
         if (type(gen) is not int or gen < 1 or path.name != f"handoff-gen-{gen}.json"
@@ -273,6 +300,7 @@ def inspect(env, cwd, handoff=None, requested=()):
             raise ValueError("wrong charter blob")
         text = raw.decode()
         inherited = validate(data.get("pending_gate_jobs"))
+        recovery.update(committed=data["commit_sha"], handoff_published=gen)
     else:
         note = charter.newest(Path(cwd) / charter.DEFAULT_DIR)
         text = charter._read_regular(note)[0].decode() if note else ""
@@ -280,18 +308,42 @@ def inspect(env, cwd, handoff=None, requested=()):
     identities = capture(root, env, requested, inherited)
     running = set(gate._running_ids(root))
     jobs = [_observe(root, j, running) for j in identities]
+    comparisons = []
+    action = _next(text, jobs, cwd, comparisons)
+    if source:
+        from . import recovery as receipts
+        recovery.update(receipts.observe(path.parent, data, action, report, env, cwd))
     return {"chain": gate.environment_chain(env), "charter_path": str(note) if note else None,
-            "next_act": _next(text, jobs, cwd), "jobs": jobs,
+            "next_act": action, "jobs": jobs,
+            "recovery": recovery, "comparisons": comparisons,
             "open_lines": continuity.open_lines(text)}
 
 
 def lines(doc):
     yield "next    " + (doc["next_act"] or "no unfinished instruction")
+    recovery = doc["recovery"]
+    if recovery["committed"]:
+        yield f"resume  commit {recovery['committed'][:12]} · local handoff {recovery['handoff_published']}"
+        events = ("acknowledged", "first_action", "stopped")
+        yield "reports " + " · ".join(k.replace("_", " ") + (" reported" if recovery[k] else " unknown")
+                                       for k in events)
+        if recovery.get("record"):
+            yield "record  " + recovery["record"]
     if doc["open_lines"]:
         locations = ", ".join(map(str, doc["open_lines"][:12]))
         yield f"open    {len(doc['open_lines'])} items, see charter lines {locations} (data only)"
     for j in doc["jobs"]:
-        flags = (" · moved" if j["moved"] else "") + (" · on origin/main" if j["on_origin_main"] else "")
+        flags = " · moved" if j["moved"] else ""
+        if j.get("rerun"):
+            flags += " · attempt " + j["rerun"]
         if j.get("clean_check") is False:
             flags += " · dirty check"
         yield f"gate    {j['job_id']} {j['branch']} {j['expected_sha'][:9]} {j['state']}{flags}"
+    seen = set()
+    for check in doc["comparisons"] + [j["tracking"] for j in doc["jobs"]]:
+        key = (check["target"], check["ref_sha"], check["observed_at"])
+        if key not in seen:
+            seen.add(key)
+            tip = check["ref_sha"] or "unavailable"
+            when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(check["observed_at"]))
+            yield f"local   origin/main {tip} at {when} · remote freshness unknown"
