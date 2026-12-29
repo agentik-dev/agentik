@@ -347,6 +347,53 @@ class SessionLoopTest(HarnessBase):
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(fresh))
 
+    def test_worker_thread_leaves_signal_handlers_to_main(self):
+        self.set_plan([{"cid": "conv-worker"}])
+        supervisor = self.sup([])
+        results = []
+        worker = threading.Thread(target=lambda: results.append(supervisor.run()))
+        worker.start()
+        worker.join(timeout=10)
+        self.assertEqual(results, [0])
+
+    def test_child_handles_terminal_interrupt_after_exec(self):
+        # Python installs its own handler on startup unless SIGINT was ignored.
+        child = """
+import os, signal
+if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+    raise SystemExit(3)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.write(1, b'R')
+signal.pause()
+"""
+        script = os.path.join(self.tmp, "interrupt.py")
+        self.write(script, child)
+        supervisor = SessionSupervisor([script], agy_bin=sys.executable)
+        launch = subprocess.Popen
+        wait = supervisor.wait_child
+
+        def ready_then_interrupt():
+            proc = supervisor.child
+            try:
+                with proc.stdout:
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                    self.assertEqual(proc.stdout.read(1), b"R")
+                    proc.send_signal(signal.SIGINT)
+                    proc.wait(timeout=5)
+                    return wait()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        with mock.patch.object(session_loop.subprocess, "Popen",
+                               side_effect=lambda *a, **kw: launch(*a, stdout=subprocess.PIPE, **kw)), \
+                mock.patch.object(supervisor, "wait_child", side_effect=ready_then_interrupt):
+            self.assertEqual(supervisor.run(), 130)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
     def test_termios_restored_and_child_ended_on_sigterm(self):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
@@ -566,11 +613,16 @@ class SessionLoopTest(HarnessBase):
 
         exec_calls = []
 
-        def fake_execvp(exe, argv):
-            exec_calls.append((exe, list(argv), dict(os.environ)))
+        def fake_execvpe(exe, argv, env):
+            exec_calls.append((exe, list(argv), dict(env)))
 
-        with mock.patch("agentik_harness.session_loop.os.execvp", side_effect=fake_execvp):
+        parent = dict(os.environ)
+        s.env["ONLY_FOR_CHILD"] = "present"
+        with mock.patch("agentik_harness.session_loop.os.execvpe", side_effect=fake_execvpe):
             rc = s.run()
+        self.assertEqual(dict(os.environ), parent)
+        self.assertEqual(exec_calls[0][2]["ONLY_FOR_CHILD"], "present")
+        self.assertNotIn("AGENTIK_SUPERVISOR_PID", exec_calls[0][2])
         self.assertEqual(rc, 0)
         self.assertEqual(len(exec_calls), 1)
         self.assertEqual(exec_calls[0][0], self.agy)
@@ -694,12 +746,12 @@ class SessionLoopTest(HarnessBase):
         self.set_plan([{"cid": "conv-x", "successor": "conv-d", "exit": 0}])
         os.remove(self.log)
         s2 = self.sup([], exec_reattach=True)
-        exec_calls = []
-        with mock.patch("agentik_harness.session_loop.os.execvp", side_effect=lambda e, a: exec_calls.append((e, list(a)))):
+        with mock.patch("agentik_harness.session_loop.os.execvpe") as execute:
             self.assertEqual(s2.run(), 0)
-        self.assertEqual(exec_calls[0][1], [self.agy, "-r", "conv-d", "-i", "Orient once."])
+        _, argv, child_env = execute.call_args.args
+        self.assertEqual(argv, [self.agy, "-r", "conv-d", "-i", "Orient once."])
         self.assertFalse(read_meter("conv-d").get("initial_prompt_consumed"))
-        bind_launch("conv-d")
+        bind_launch("conv-d", env=child_env)
         self.assertTrue(read_meter("conv-d")["initial_prompt_consumed"])
 
         os.remove(self.log)

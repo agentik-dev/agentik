@@ -215,10 +215,10 @@ class AuggieSessionTest(HarnessBase):
         self.assertFalse(a["launch"])
         self.assertFalse(b["launch"])
         self.assertEqual(b["args"], ["--example", "value", "second"])
-        with mock.patch("os.execvp", side_effect=SystemExit(0)) as execute:
+        with mock.patch("os.execvpe", side_effect=SystemExit(0)) as execute:
             with self.assertRaises(SystemExit):
                 self.run_cli("session", "--host", "auggie", "--exec", "--", "--example")
-            execute.assert_called_once_with(str(self.host), [str(self.host), "--example"])
+            execute.assert_called_once_with(str(self.host), [str(self.host), "--example"], mock.ANY)
 
     def test_charter_from_subdirectory(self):
         self.fake(FAKE)

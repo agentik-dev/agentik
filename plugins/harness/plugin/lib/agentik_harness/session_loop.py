@@ -375,6 +375,10 @@ def resolve_session_host(explicit_host=None, prefs=None, env=None, agy_opt=None)
     return "agy", "auto"
 
 
+def _keep_waiting(_signum, _frame):
+    """Leave Ctrl-C to the foreground child."""
+
+
 class SessionSupervisor(object):
     """One launch chain: spawn `agy`, wait or poll, hop to the successor, repeat."""
 
@@ -687,10 +691,14 @@ class SessionSupervisor(object):
 
             threading.Thread(target=escalate, daemon=True).start()
 
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            previous[sig] = signal.signal(sig, on_signal)
-        previous[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    previous[sig] = signal.signal(sig, on_signal)
+                # The terminal sends Ctrl-C to both processes. A caught signal
+                # resets on exec, whereas an ignored one stays ignored.
+                if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+                    previous[signal.SIGINT] = signal.signal(signal.SIGINT, _keep_waiting)
             rc = self._loop()
         finally:
             for sig, handler in previous.items():
@@ -699,11 +707,11 @@ class SessionSupervisor(object):
         if self._pending_exec is not None:
             exe, argv = self._pending_exec
             self._pending_exec = None
-            os.environ["AGENTIK_LAUNCH_ID"] = self.launch_id
-            os.environ.pop("AGENTIK_SUPERVISOR_PID", None)
-            os.environ.pop("AGENTIK_INTERACTIVE_WRAPPER", None)
+            env = self.child_env()
+            env.pop("AGENTIK_SUPERVISOR_PID", None)
+            env.pop("AGENTIK_INTERACTIVE_WRAPPER", None)
             try:
-                os.execvp(exe, argv)
+                os.execvpe(exe, argv, env)
             except OSError as exc:
                 self._recovery()
                 refuse(self._term, "session", "cannot exec %s: %s" % (exe, exc), state="failed")
@@ -901,10 +909,8 @@ def _run_host_passthrough(cmd_argv, env, exec_reattach=False, err=None, term_obj
     err = err or sys.stderr
     t = term_obj or make_term(err=err, env=env)
     if exec_reattach:
-        for k, v in env.items():
-            os.environ[k] = str(v)
         try:
-            os.execvp(cmd_argv[0], cmd_argv)
+            os.execvpe(cmd_argv[0], cmd_argv, dict(env))
         except OSError as exc:
             refuse(t, "session", "cannot start %s: %s" % (cmd_argv[0], exc), state="failed")
             return 127
