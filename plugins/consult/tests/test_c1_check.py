@@ -195,6 +195,7 @@ class Discovery(Base):
         shown = [f for f in got["files"] if f["file"].endswith("HANDOFF.md")]
         self.assertEqual([(f["file"], f["kind"]) for f in shown],
                          [(os.path.join(records, "HANDOFF.md"), "backlog")])
+        self.assertNotIn("hygiene", shown[0]["checkers"])
         doclint = [r["file"] for r in rows_of(got, "doclint")]
         self.assertEqual(doclint, [".", records])
 

@@ -436,8 +436,9 @@ def call_readme(mod, run):
 
 
 def runs_hygiene(repo):
-    return [Run("hygiene", ["hygiene", "--repo", repo.top, "--json"], ".", list(repo.files),
-                script="hygiene")]
+    # The scanner lists files from this worktree alone.
+    return [Run("hygiene", ["hygiene", "--repo", repo.top, "--json"], ".",
+                [f for f in repo.files if not f.records], script="hygiene")]
 
 
 def call_hygiene(mod, run):

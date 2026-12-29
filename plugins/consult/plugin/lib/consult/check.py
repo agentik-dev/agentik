@@ -176,6 +176,9 @@ def in_process(repo, checker, run, env):
 
 
 def mark_read(checker, run, rows):
+    """A finding is a verdict. A failed or unreadable invocation gives no coverage."""
+    if any(r["status"] == "unknown" for r in rows):
+        return rows
     for f in run.reads:
         if checker.id not in f.read:
             f.read.append(checker.id)
@@ -248,6 +251,9 @@ def check_repo(top, env, walls, under=(), ctx=None, repo=None, leave=()):
     c9 R9)."""
     repo = repo or discover.Repo(top, env)
     rows, ran = [], 0
+    for f in repo.files:
+        f.read.clear()
+        f.bytes = f.tokens = None
     if repo.unread:
         rows.append({"name": "files", "status": "unknown", "detail": repo.unread, "remedy": None,
                      "repo": top, "kind": None, "checker": None, "file": ".", "line": None,
@@ -274,9 +280,6 @@ def check_repo(top, env, walls, under=(), ctx=None, repo=None, leave=()):
                          "detail": "not checked: no checker reads %s yet" % f.kind,
                          "remedy": None, "repo": top, "kind": f.kind, "checker": None,
                          "file": f.shown, "line": None, "command": None})
-    for f in repo.files:
-        if "hygiene" not in f.read:
-            f.read.append("hygiene")
     return rows, repo.files, ran
 
 

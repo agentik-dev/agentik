@@ -417,5 +417,38 @@ class SpecKind(ReviewBase):
         self.assertFalse(os.path.exists(mark), "review started the spec tool")
 
 
+class Provenance(Base):
+    def setUp(self):
+        super().setUp()
+        self.top = self.repo(files={"widgets.py": "# example\n"})
+        self.repo_view = discover.Repo(self.top, self.env)
+
+    def scan(self, leave=()):
+        rows, files, _ = check.check_repo(self.top, self.env, {}, repo=self.repo_view, leave=leave)
+        [source] = files
+        return [r["status"] for r in rows if r["checker"] == "hygiene"], source.read.copy()
+
+    def test_skip_after_clean_clears_previous_coverage(self):
+        self.assertEqual(self.scan(), (["ok"], ["hygiene"]))
+        self.assertEqual(self.scan(leave=("hygiene",)), ([], []))
+
+    def test_no_verdict(self):
+        with mock.patch.object(loaded("hygiene"), "main", return_value=2):
+            self.assertEqual(self.scan(), (["unknown"], []))
+
+    def test_invalid_json(self):
+        with mock.patch.object(loaded("hygiene"), "main", return_value=0):
+            self.assertEqual(self.scan(), (["unknown"], []))
+
+    def test_script_exception(self):
+        with mock.patch.object(loaded("hygiene"), "main", side_effect=ValueError):
+            self.assertEqual(self.scan(), (["fail"], []))
+
+    def test_finding_is_a_completed_scan(self):
+        with open(os.path.join(self.top, "widgets.py"), "a") as fh:
+            fh.write("# " + ADDRESS + "\n")
+        self.assertEqual(self.scan(), (["fail"], ["hygiene"]))
+
+
 if __name__ == "__main__":
     unittest.main()
