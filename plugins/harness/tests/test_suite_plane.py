@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agentik_harness import VERSION
 from agentik_harness.cli import main as cli_main
@@ -384,6 +385,95 @@ class HostDetectionAndSetupTest(SuitePlaneBase):
         doc = json.loads(out_d)
         self.assertEqual(doc["failed"], 0)
         self.assertEqual(doc["hosts"], ["agy"])
+
+    def test_remove_from_frozen_tree_finishes_after_removing_its_launcher(self):
+        self.make_stub("agy")
+        rc, out, err = self.run_exec(self.plugin_copy(), "setup", "--host", "agy", "--yes", "--json")
+        self.assertEqual(rc, 0, out + err)
+        frozen = Path(self.bindir, "agentik-harness")
+        tree = Path(self.home, ".local/share/agentik-harness")
+        plugin = Path(self.home, ".gemini/config/plugins/agentik-agy")
+        self.assertTrue(tree.is_dir() and plugin.is_dir())
+        rc, out, err = self.run_exec(frozen, "remove", "--all", "--host", "agy", "--yes", "--json")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(str(plugin), json.loads(out)["removed"])
+        for path in (plugin, frozen, tree):
+            self.assertFalse(path.exists(), path)
+
+    def test_remove_reports_failed_plugin_cleanup(self):
+        plugin = Path(self.home, ".gemini/config/plugins/agentik-agy")
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.json").write_text('{"name":"agentik-agy"}', encoding="utf-8")
+        with mock.patch.dict(os.environ, self.make_env(), clear=True), \
+                mock.patch("agentik_suite.remove.os.unlink", side_effect=PermissionError("read only")) as remove:
+            rc, out, err = self.run_inproc("remove", "--all", "--host", "agy", "--yes", "--json")
+        self.assertEqual(rc, 1, out + err)
+        remove.assert_called_once_with("plugin.json", dir_fd=mock.ANY)
+        report = json.loads(out)
+        self.assertFalse(report["ok"])
+        self.assertNotIn(str(plugin), report["removed"])
+        self.assertIn("read only", report["error"]["message"])
+        self.assertTrue(plugin.is_dir())
+
+    def test_unrecognized_override_is_kept(self):
+        plugin = Path(self.tmp, "unrelated")
+        plugin.mkdir()
+        with mock.patch.dict(os.environ, self.make_env(), clear=True):
+            rc, out, err = self.run_inproc("remove", "--all", "--host", "agy", "--yes", "--json",
+                                          AGENTIK_AGY_PLUGIN_DIR=str(plugin))
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(plugin.is_dir())
+
+    def test_plugin_removal_requires_own_manifest_and_exclusively_managed_files(self):
+        from agentik_suite import remove
+
+        plugin = Path(self.tmp, "plugin")
+        plugin.mkdir()
+        manifest = plugin / "plugin.json"
+        other = Path(self.tmp, "outside")
+        other.write_text('{"name":"agentik-agy"}', encoding="utf-8")
+        manifest.symlink_to(other)
+        self.assertIsNone(remove._agy_inventory(str(plugin)))
+        manifest.unlink()
+        manifest.write_bytes(other.read_bytes())
+        (plugin / "rules").mkdir()
+        (plugin / "rules/notes").write_text("keep", encoding="utf-8")
+        self.assertIsNone(remove._agy_inventory(str(plugin)))
+
+    def test_plugin_removal_refuses_replacement_after_preview(self):
+        from agentik_suite import remove
+
+        plugin = Path(self.tmp, "plugin")
+        plugin.mkdir()
+        manifest = plugin / "plugin.json"
+        manifest.write_text('{"name":"agentik-agy"}', encoding="utf-8")
+        inventory = remove._agy_inventory(str(plugin))
+        self.assertIsNotNone(inventory)
+        plugin.rename(plugin.with_name("old"))
+        plugin.mkdir()
+        manifest.write_text('{"name":"agentik-agy"}', encoding="utf-8")
+        result = remove._remove_agy(str(plugin), inventory)
+        self.assertIn("changed since planning", result[2])
+        self.assertTrue(manifest.is_file())
+
+    def test_plugin_removal_preserves_file_added_during_cleanup(self):
+        from agentik_suite import remove
+
+        plugin = Path(self.tmp, "plugin")
+        plugin.mkdir()
+        (plugin / "plugin.json").write_text('{"name":"agentik-agy"}', encoding="utf-8")
+        inventory = remove._agy_inventory(str(plugin))
+        late = plugin / "late"
+        unlink = os.unlink
+
+        def add_file(*args, **kwargs):
+            late.write_text("keep", encoding="utf-8")
+            unlink(*args, **kwargs)
+
+        with mock.patch.object(os, "unlink", side_effect=add_file):
+            result = remove._remove_agy(str(plugin), inventory)
+        self.assertTrue(result[2].startswith("kept: partly removed"))
+        self.assertEqual(late.read_text(encoding="utf-8"), "keep")
 
     def test_setup_host_auggie_without_claude_writes_augment_rules(self):
         rc, out, err = self.run_exec(SETUP_SH, "--host", "auggie", "--yes", "--json", cwd=self.work)

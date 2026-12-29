@@ -21,10 +21,12 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 
 import agentik_install
+from agentik_harness.agy_assets import render_agy_plugin_files
 
 from . import apply, plan, settings, sources, term, tools, update
 
@@ -160,6 +162,82 @@ def cache_fate(env, home, guard=(), acted=()):
     return path, None, root, None
 
 
+def _agy_identity(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
+def _agy_inventory(path):
+    """Plan only a recognized plugin containing exclusively generated paths."""
+    manifest = os.path.join(path, "plugin.json")
+    try:
+        if not stat.S_ISREG(os.lstat(manifest).st_mode):
+            return None
+        data = plan._read_json(manifest)
+        if not isinstance(data, dict) or data.get("name") != "agentik-agy":
+            return None
+        files = set(render_agy_plugin_files({}))
+        folders = {""}
+        for name in files:
+            while os.path.dirname(name):
+                name = os.path.dirname(name)
+                folders.add(name)
+        inventory = {}
+
+        def visit(rel):
+            target = os.path.join(path, rel) if rel else path
+            info = os.lstat(target)
+            inventory[rel] = _agy_identity(info)
+            if rel in folders and stat.S_ISDIR(info.st_mode):
+                for child in os.listdir(target):
+                    visit(os.path.join(rel, child))
+            elif rel not in files or not stat.S_ISREG(info.st_mode):
+                raise OSError("unmanaged plugin content")
+
+        visit("")
+        return inventory if "plugin.json" in inventory else None
+    except OSError:
+        return None
+
+
+def _remove_agy(path, inventory):
+    """Remove only planned entries. A late addition must survive, even during cleanup."""
+    def prune(name, rel, parent=None):
+        fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if inventory.get(rel) != _agy_identity(info):
+                raise OSError("plugin directory changed since planning")
+            for child in os.listdir(fd):
+                key = os.path.join(rel, child)
+                info = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                if inventory.get(key) != _agy_identity(info):
+                    raise OSError("plugin entry changed since planning")
+                if stat.S_ISDIR(info.st_mode):
+                    prune(child, key, fd)
+                elif stat.S_ISREG(info.st_mode):
+                    os.unlink(child, dir_fd=fd)
+                else:
+                    raise OSError("unexpected plugin entry")
+        finally:
+            os.close(fd)
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != inventory[rel][:2]:
+            raise OSError("plugin directory replaced during removal")
+        os.rmdir(name, dir_fd=parent)
+
+    try:
+        if _agy_inventory(path) != inventory:
+            raise OSError("plugin directory changed since planning")
+        prune(path, "")
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return path, "agy-plugin", "removed"
+        raise OSError("plugin directory still exists")
+    except OSError as exc:
+        return path, "agy-plugin", "kept: partly removed, " + term.clean(exc.strerror or str(exc))
+
+
 class Remove:
     def __init__(self, cmd, nouns):
         self.cmd, self.t, self.env, self.o = cmd, cmd.t, cmd.env, cmd.opts
@@ -177,6 +255,7 @@ class Remove:
         self.tools, self.others, self.extra, self.keep = [], [], [], []
         self.spare, self.suite_rows, self.cache, self.cache_root = (), [], (None, ""), None
         self.user_files = {}  # {tool: the `user` layer its config read names, or None} (ak10c5 R6)
+        self.agy_plugin = None
         self.guard = []  # every path R7 names, standing or not: the cache walk reaches none (F1)
         self.soft = set()  # kept rows named only where they stand: gone after the run, no fault
         self.remedy = cmd.say("remove")  # every word the close prints, filled before step 5 (R6)
@@ -300,7 +379,11 @@ class Remove:
                 from agentik_harness.sync import default_agy_plugin_dir
                 pdir = default_agy_plugin_dir(self.env)
                 if agentik_install._real_dir(pdir):
-                    self.suite_rows.append((pdir, "agy-plugin", "would remove"))
+                    inventory = _agy_inventory(pdir)
+                    if inventory is not None:
+                        self.agy_plugin = (pdir, inventory)
+                    fate = "would remove" if inventory else "kept: unrecognized plugin or contents"
+                    self.suite_rows.append((pdir, "agy-plugin", fate))
             steps += self.rows_steps(5, self.suite_rows)
             state = os.path.dirname(apply.journal_path(self.env, self.home))
             self.guard += [settings.user_path(self.env), state]
@@ -570,14 +653,13 @@ class Remove:
                 if failure is None:
                     if self.own_tool != "agentik-suite" and os.path.lexists(self.launcher(SUITE)):
                         self.uninstall("agentik-suite", door=False, dry=False)
+                    untouched = [row for row in self.suite_rows if row[1] == "agy-plugin"
+                                 and row[2].startswith("kept:")]
                     self.suite_rows = self.uninstall(self.own_tool, door=True, dry=False)  # R6: the tree may go
-                    if "agy" in self.hosts:
-                        from agentik_harness.sync import default_agy_plugin_dir
-                        pdir = default_agy_plugin_dir(self.env)
-                        if agentik_install._real_dir(pdir):
-                            shutil.rmtree(pdir, ignore_errors=True)
-                            self.suite_rows.append((pdir, "agy-plugin", "removed"))
+                    self.suite_rows.extend(untouched)
                     failure = self.take(self.suite_rows, removed, kept)
+                    if failure is None and self.agy_plugin:
+                        failure = self.take([_remove_agy(*self.agy_plugin)], removed, kept)
                 if failure is None:
                     failure = self.drop_cache(removed, kept)
         except KeyboardInterrupt:
