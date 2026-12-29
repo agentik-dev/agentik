@@ -6,7 +6,7 @@ import pytest
 
 from _assignment_child import exit_child, reserved
 from claude_session import assignment, gate, resolver
-from test_assignment import brief, private_root  # noqa: F401
+from test_assignment import brief as brief, private_root
 
 GID = "20261218-101112-7"
 SECOND = "20261218-101113-8"
@@ -99,3 +99,59 @@ def test_late_oversize_job_disarms_without_replacing_checkpoint(brief):
         with pytest.raises(assignment.Refused):
             binding.context(claim)
         assert record(claim)["status"] == "checkpoint"
+
+
+@pytest.mark.parametrize("transition", ["checkpoint", "rotate", "finish", "stop"])
+def test_changed_record_while_reading_jobs_cannot_be_overwritten(brief, monkeypatch, transition):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, "codex", source) as binding:
+        claim = binding.claim
+        path = private_root() / claim.assignment / "binding.json"
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            if transition == "rotate":
+                binding.checkpoint(claim, progress="verify")
+            if transition != "checkpoint":
+                exit_child(proc)
+            original = gate.entries
+
+            def replace(*args, **kwargs):
+                rows = original(*args, **kwargs)
+                path.write_text("changed")
+                return rows
+
+            monkeypatch.setattr(gate, "entries", replace)
+            with pytest.raises(assignment.Refused):
+                if transition == "checkpoint":
+                    binding.checkpoint(claim, progress="verify")
+                elif transition == "stop":
+                    binding.stop()
+                elif transition == "rotate":
+                    binding.rotate(claim)
+                else:
+                    binding.finish(claim)
+            assert path.read_text() == "changed"
+            if transition == "checkpoint":
+                assert binding.stop() is proc
+                exit_child(proc)
+    assert list(private_root().glob("active-*"))
+    assert not list(repo.iterdir())
+
+
+def test_exit_during_capture_cannot_publish_progress(brief, monkeypatch):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, "claude", source) as binding:
+        claim = binding.claim
+        with reserved(binding, claim) as (proc, channel):
+            binding.acknowledge(claim, proc, channel)
+            capture = binding._capture
+
+            def exiting(jobs):
+                capture(jobs)
+                exit_child(proc)
+
+            monkeypatch.setattr(binding, "_capture", exiting)
+            with pytest.raises(assignment.Refused, match="exited"):
+                binding.checkpoint(claim, progress="verify")
+            assert record(claim)["status"] == "acknowledged"
+            assert not (private_root() / claim.assignment / "progress-1").exists()

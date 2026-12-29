@@ -226,6 +226,10 @@ class Binding:
                             sort_keys=True).encode()
         if len(record) > LIMIT:
             raise Refused("Private job record exceeds the snapshot limit.")
+        # A spawn, receipt, or gate read can outlive the snapshot checked
+        # at entry. Never replace a binding that changed during that work.
+        if self._record is not None:
+            self._verify(claim)
         _publish(self._directory, "binding.json", record)
         self._record = record
         self._status = status
@@ -451,23 +455,28 @@ class Binding:
             if not data or len(data) > LIMIT or b"\0" in data or not progress.strip():
                 raise Refused("Provide bounded non-empty private progress.")
             self._capture(jobs)
+            self._verify(claim)
+            if self._child.poll() is not None:
+                raise Refused("Cannot checkpoint an exited child.")
             # The prior binding stays authoritative until both writes are durable.
             self._claim = None
             _publish(self._directory, "progress-%d" % claim.generation, data)
             self._progress = dict(generation=claim.generation, digest=hashlib.sha256(data).hexdigest())
             self._advance(claim, "checkpoint")
 
-    def _exited(self):
+    def _capture_after_exit(self):
         if self._child.poll() != 0:
             raise Refused("Private child has no verified successful exit.")
+        if self._terminal:
+            self._terminal.verify()
+        self._capture()
         if self._terminal:
             self._terminal.verify()
 
     def rotate(self, claim):
         with self._lock:
             self._require(claim, "checkpoint")
-            self._exited()
-            self._capture()
+            self._capture_after_exit()
             self._child = self._channel = None
             self._advance(Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16)), "bound")
             return self.claim
@@ -505,8 +514,7 @@ class Binding:
     def finish(self, claim):
         with self._lock:
             self._require(claim, "acknowledged")
-            self._exited()
-            self._capture()
+            self._capture_after_exit()
             self._advance(claim, "complete")
 
 

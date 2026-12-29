@@ -137,3 +137,30 @@ def test_completion_checks_the_borrowed_terminal_after_exit(brief, terminal, hos
         with pytest.raises(assignment.Refused):
             bound.rotate(claim)
     assert not list(repo.iterdir())
+
+
+@pytest.mark.parametrize("transition", ["finish", "rotate"])
+def test_terminal_hangup_during_job_capture(brief, terminal, monkeypatch, transition):
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    with assignment.bind(repo, os.environ, "claude", source, terminal_fd=fd) as bound, ExitStack() as stack:
+        claim = bound.claim
+        proc, channel = bound.reserve(claim, lambda writer: stack.enter_context(child(writer, fd)))
+        bound.acknowledge(claim, proc, channel)
+        if transition == "rotate":
+            bound.checkpoint(claim, progress="verify")
+        send.write(b"0\n")
+        assert proc.wait(timeout=5) == 0
+        capture = bound._capture
+
+        def hangup():
+            capture()
+            send.close()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(bound, "_capture", hangup)
+            with pytest.raises(assignment.Refused, match="terminal"):
+                getattr(bound, transition)(claim)
+        assert bound.stop() is None
+    assert not list(repo.iterdir())

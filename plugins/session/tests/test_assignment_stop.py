@@ -9,7 +9,7 @@ import pytest
 
 from _assignment_child import exit_child, stub
 from claude_session import assignment
-from test_assignment import brief, private_root  # noqa: F401
+from test_assignment import brief as brief, private_root
 from test_assignment_child import status
 
 
@@ -198,4 +198,28 @@ def test_stop_does_not_overwrite_changed_record_while_reaping(brief):
         with pytest.raises(assignment.Refused):
             binding.stop()
         assert record.read_text() == "changed"
+    assert list(private_root().glob("active-*"))
+
+
+def test_spawn_cannot_overwrite_changed_binding(brief):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, "claude", source) as binding, ExitStack() as stack:
+        claim = binding.claim
+        path = private_root() / claim.assignment / "binding.json"
+        child = None
+
+        def spawn(writer):
+            nonlocal child
+            child, channel = stack.enter_context(stub(writer))
+            path.write_text("changed")
+            return child, channel
+
+        with pytest.raises(assignment.Refused):
+            binding.reserve(claim, spawn)
+        assert child is not None and binding.stop() is child
+        child.terminate()
+        child.wait(timeout=5)
+        with pytest.raises(assignment.Refused):
+            binding.stop()
+        assert path.read_text() == "changed"
     assert list(private_root().glob("active-*"))
