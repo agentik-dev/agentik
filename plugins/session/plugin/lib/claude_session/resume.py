@@ -163,20 +163,25 @@ def _gate_snapshot(record):
     return json.dumps({key: record[key] for key in keys if key in record}, sort_keys=True)
 
 
-def _observe(root, job, running):
-    gid, repo, sha = job["job_id"], job["repo"], job["expected_sha"]
-    current = gate.followed(root, gid)
-    record = gate.show(root, current)
-    snapshot = _gate_snapshot(record) if record else None
-    head = []
-    tracking = _tracking(repo, sha)
+def _checkout_head(repo):
     try:
-        head = subprocess.check_output(
+        return subprocess.check_output(
             ["git", "-C", repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
             env=_offline_env(), timeout=3).splitlines()
     except (OSError, subprocess.SubprocessError):
-        pass
+        return []
+
+
+def _observe(root, job, running, *, snapshots=None):
+    gid, repo, sha = job["job_id"], job["repo"], job["expected_sha"]
+    current = gate.followed(root, gid)
+    record = gate.show(root, current)
+    snapshot = _gate_snapshot(record) if record else None
+    tracking = _tracking(repo, sha)
+    head = _checkout_head(repo)
+    if snapshots is not None:
+        snapshots[gid] = (snapshot, head)
     evidence = {**job, "state": "unavailable", "on_origin_main": _current_ancestry(tracking),
                 "tracking": tracking, "attempt_id": current,
                 "moved": head != [sha, job["branch"]], "clean_check": None}
@@ -288,6 +293,30 @@ def _next(text, jobs, cwd, comparisons=None):
     return None
 
 
+def _recheck_evidence(root, cwd, comparisons, jobs, snapshots):
+    """Only recheck inputs consulted to resolve the action. Other jobs may finish."""
+    for check in comparisons:
+        job = next((j for j in jobs if j["tracking"] is check), None)
+        repo = job["repo"] if job else cwd
+        changed = "evidence changed during inspection. Inspect the handoff and gate results again"
+        # A moving ref already requires reconciliation. For a stable comparison
+        # check the names again without repeating the ancestry walk.
+        if _current_ancestry(check) is not None:
+            if (check["target"] != check["target_sha"]
+                    and _local_tip(repo, check["target"]) != check["target_sha"]):
+                raise ValueError(changed)
+            if _local_tip(repo, check["ref"]) != check["ref_sha"]:
+                raise ValueError(changed)
+        if job and job["state"] not in ("mismatch", "unavailable"):
+            gid, attempt = job["job_id"], job["attempt_id"]
+            snapshot, head = snapshots[gid]
+            if _checkout_head(repo) != head:
+                raise ValueError(changed)
+            latest = gate.show(root, attempt)
+            if not latest or _gate_snapshot(latest) != snapshot or gate.followed(root, gid) != attempt:
+                raise ValueError(changed)
+
+
 def inspect(env, cwd, handoff=None, requested=(), *, report=None):
     root = config.state_dir(env)
     source = handoff or env.get("AGENTIK_HANDOFF")
@@ -337,7 +366,8 @@ def inspect(env, cwd, handoff=None, requested=(), *, report=None):
     from agentik_core import continuity
     identities = capture(root, env, requested, inherited)
     running = set(gate._running_ids(root))
-    jobs = [_observe(root, j, running) for j in identities]
+    snapshots = {}
+    jobs = [_observe(root, j, running, snapshots=snapshots) for j in identities]
     comparisons = []
     action = _next(text, jobs, cwd, comparisons)
     advice = None
@@ -347,6 +377,7 @@ def inspect(env, cwd, handoff=None, requested=(), *, report=None):
         def recheck():
             # Gate comparisons and report reads can outlive the checkpoint.
             # Check the same inputs before showing or extending a receipt.
+            _recheck_evidence(root, cwd, comparisons, jobs, snapshots)
             if (_git(cwd, "rev-parse", "HEAD") != data["commit_sha"]
                     or _note(cwd, launch, rel) != raw
                     or receipts._digest(gate._load(path, strict=True)) != receipts._digest(data)):

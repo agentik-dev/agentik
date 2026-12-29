@@ -101,7 +101,10 @@ you have checked the assignment. After starting that action, run
 `agentik session resume --record first_action`. If you stop at this checkpoint,
 use `agentik session resume --record stopped`, even if you never acknowledged it.
 Each report records its first timestamp in private chain state. A stop closes
-the sequence. A changed action requires another inspection.
+the sequence. A changed action requires another inspection. If a local ref,
+checkout or gate result used to select the action changes while reading the
+report, inspect again before recording progress. Unrelated jobs can finish
+during inspection.
 
 These are self-reports. Inspection shows report times in UTC. Missing reports
 appear as unknown. A clock that moves backwards can leave a report unverified.

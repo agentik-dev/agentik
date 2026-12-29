@@ -357,3 +357,59 @@ def test_invalid_report_is_never_extended(box, defect):
     rc, out, _ = _run(box, "resume", "--record", "stopped", "--json", env=launch_env)
     assert rc == 1 and json.loads(out)["ok"] is False
     assert path.read_text() == raw
+
+
+@pytest.mark.parametrize("report", [None, "first_action"])
+@pytest.mark.parametrize("change", ["branch", "tracking", "result", "rerun", "checkout", "unrelated"])
+def test_recheck_selected_evidence_after_receipt_read(box, monkeypatch, change, report):
+    import json
+    import test_handoff_continuity as fixture
+    from claude_session import recovery
+    from test_continuity_matrix import pinned
+
+    gid, retry = "20261218-101112-7", "20261218-101113-8"
+    target = "candidate" if change in ("branch", "unrelated") else gid
+    monkeypatch.setattr(fixture, "ACT", f"\n## Next act\nRESPAWN: land {target} then verify results\n")
+    folder, launch_env, sha = pinned(box, "- [ ] inspect results")
+    env = {**box["env"], **launch_env}
+    git("branch", "candidate", sha)
+    git("update-ref", "refs/remotes/origin/main", sha)
+    path = gate.result_path(box["state"], gid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    job = dict(job_id=gid, repo=str(box["crate"]), branch=git("branch", "--show-current"),
+               expected_sha=sha)
+    result = dict(id=gid, repo=job["repo"], head=sha, exit=0)
+    path.write_text(json.dumps(result))
+    handoff = Path(env["AGENTIK_HANDOFF"])
+    handoff.write_text(json.dumps(dict(json.loads(handoff.read_text()), pending_gate_jobs=[job])))
+    assert resume.inspect(env, box["crate"], report="acknowledged")["next_act"] == "verify results"
+    record = folder / "recovery-gen-2.json"
+    before = record.read_bytes()
+    read = recovery._read
+
+    def replace_evidence(*args):
+        events = read(*args)
+        if change == "branch":
+            git("branch", "-D", "candidate")
+        elif change == "tracking":
+            git("update-ref", "-d", "refs/remotes/origin/main")
+        elif change == "checkout":
+            git("checkout", "-q", "candidate")
+        elif change in ("result", "unrelated"):
+            path.write_text(json.dumps(dict(result, exit=1)))
+        else:
+            other = gate.result_path(box["state"], retry)
+            other.parent.mkdir(parents=True, exist_ok=True)
+            other.write_text(json.dumps(dict(result, id=retry)))
+            path.write_text(json.dumps(dict(result, flake=gate.FLAKE, rerun=retry)))
+        return events
+
+    monkeypatch.setattr(recovery, "_read", replace_evidence)
+    if change == "unrelated":
+        doc = resume.inspect(env, box["crate"], report=report)
+        assert doc["next_act"] == "verify results"
+        assert bool(doc["recovery"]["first_action"]) == bool(report)
+        return
+    with pytest.raises(ValueError, match="evidence changed during inspection"):
+        resume.inspect(env, box["crate"], report=report)
+    assert record.read_bytes() == before
