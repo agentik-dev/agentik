@@ -419,6 +419,18 @@ def test_gate_joins_the_sections_from_the_repo_layers(world):
     assert r.sections["gate"] == {"wall": 60} and r.unknown == []
 
 
+@pytest.mark.parametrize("url", ["file:///tmp/example", "ftp://example.invalid",
+                                 "javascript:void(0)", "https:///empty", "https://[",
+                                 "http://example.invalid:bad", "https://example.invalid?q=x"])
+def test_bad_notification_base_only_disables_notifications(world, url):
+    env, _, put = world
+    put("user", f"gate:\n  ntfy_url: '{url}'\n  wall: 20\n")
+    logs = []
+    cfg = resolver.gate_config(env, logs.append)
+    assert cfg["ntfy_url"] is None and cfg["wall"] == 20
+    assert len(logs) == 1 and "ntfy_url" in logs[0] and url not in logs[0]
+
+
 def test_gate_config_reads_the_user_layer_alone(world):
     env, _, put = world
     # nw5 R9: the kept check's three keys, their defaults, in the user layer alone.

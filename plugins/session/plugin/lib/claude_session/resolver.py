@@ -60,6 +60,7 @@ import re
 import stat
 import time
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -720,6 +721,18 @@ def confidence(env, cwd) -> int | None:
         return None    # RuntimeError: no such home, or a file nested too deep to parse
 
 
+def valid_ntfy_url(url: str) -> bool:
+    """An HTTP base URL to which we can append one path segment."""
+    if not url.isprintable() or any(c.isspace() or c in "?#\\" for c in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return (parts.scheme in ("https", "http") and bool(parts.hostname)
+                and parts.username is None and parts.port != 0)
+    except ValueError:  # invalid brackets or port
+        return False
+
+
 def gate_config(env, log=None, tree=None) -> dict:
     """The gate section's user layer (design/gate-r1.md ruling 4): the top-level `gate:`
     mapping of the user's profiles.yaml, read alone. A key unset, mistyped or unreadable
@@ -742,7 +755,11 @@ def gate_config(env, log=None, tree=None) -> dict:
     for k in ("ntfy_url", "ntfy_topic"):
         v = g.get(k)
         if isinstance(v, str) and v.strip():
-            out[k] = v.strip()
+            if k == "ntfy_url" and not valid_ntfy_url(v.strip()):
+                if log:
+                    log("gate.ntfy_url requires an HTTP or HTTPS base URL")
+            else:
+                out[k] = v.strip()
     w = g.get("wall")
     if isinstance(w, int) and not isinstance(w, bool) and w > 0:
         out["wall"] = w

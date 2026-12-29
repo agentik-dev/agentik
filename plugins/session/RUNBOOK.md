@@ -1655,7 +1655,8 @@ agentik session gate import-results               # every kept result.json into 
   `~/.claude/agentik/profiles.yaml` the runner POSTs each result line to
   `<url>/<topic>`, `Title: gate <repo>: exit <code>`; a failure is one line in
   `runner.log`. The runner reads that user layer alone, since it serves every
-  repo.
+  repo. Use an HTTP or HTTPS base URL without credentials, query or fragment.
+  The runner encodes the topic as one path segment and omits it from errors.
 
 The runner (`gate serve`, internal), one process holding a set of children it
 polls, is spawned detached by `run`, `wait` and `status` while the queue is not

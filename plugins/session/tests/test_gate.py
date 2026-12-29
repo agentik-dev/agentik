@@ -329,11 +329,32 @@ def test_a_failed_post_is_one_line_in_the_runner_log(w):
     w.ntfy()
 
     def boom(*a):
-        raise OSError("refused")
+        raise OSError(f"refused {a[0]}")
     w.put("a")
     gate.serve(w.root, w.fx(post=boom))
     hits = [x for x in w.logs if "ntfy" in x]
-    assert len(hits) == 1 and "\n" not in hits[0] and "refused" in hits[0]
+    assert len(hits) == 1 and "\n" not in hits[0] and "OSError" in hits[0]
+    assert "gates" not in hits[0]
+
+
+@pytest.mark.parametrize("url", ["file:///x", "ftp://x.invalid", "javascript:x", "http:///"])
+def test_notify_rechecks_the_base_before_post(url, monkeypatch):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: pytest.fail("unexpected POST"))
+    posts = []
+    cfg = {"ntfy_url": url, "ntfy_topic": "private"}
+    err = gate.notify(_results(1)[0], cfg, lambda *a: posts.append(a))
+    assert posts == [] and err and "private" not in err
+    with pytest.raises(ValueError, match="invalid notification"):
+        gate._default_post(url, b"", {}, 5)
+
+
+@pytest.mark.parametrize("scheme", ["https", "http"])
+def test_notify_encodes_one_topic_segment(scheme):
+    posts = []
+    base = scheme + "://x.invalid:8080/path/"
+    cfg = {"ntfy_url": base, "ntfy_topic": "two /?#%é"}
+    assert gate.notify(_results(1)[0], cfg, lambda *a: posts.append(a[0])) is None
+    assert posts == [base + "two%20%2F%3F%23%25%C3%A9"]
 
 
 def test_notify_needs_both_keys():

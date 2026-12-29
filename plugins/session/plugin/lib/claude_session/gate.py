@@ -1723,8 +1723,11 @@ def spawn_serve(root, popen=None) -> bool:
 
 def _default_post(url, data, headers, timeout):
     import urllib.request
+    from .resolver import valid_ntfy_url
+    if not valid_ntfy_url(url):
+        raise ValueError("invalid notification URL")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:      # noqa: S310 (an https URL)
+    with urllib.request.urlopen(req, timeout=timeout) as r:      # noqa: S310 (HTTP or HTTPS)
         r.read()
 
 
@@ -4024,12 +4027,16 @@ def notify(result: dict, cfg: dict, post=None) -> str | None:
     url, topic = (cfg or {}).get("ntfy_url"), (cfg or {}).get("ntfy_topic")
     if not (isinstance(url, str) and url and isinstance(topic, str) and topic):
         return None
-    target = url.rstrip("/") + "/" + topic
+    from urllib.parse import quote
+    from .resolver import valid_ntfy_url
+    if not valid_ntfy_url(url) or topic in (".", ".."):
+        return f"gate {result.get('id')}: invalid ntfy destination"
     try:
+        target = url.rstrip("/") + "/" + quote(topic, safe="")
         (post or _default_post)(target, wait_line(result).encode(),
                                 {"Title": f"gate {result.get('repo')}: exit {result.get('exit')}"},
                                 5)
     except Exception as e:                              # noqa: BLE001
-        return " ".join(f"gate {result.get('id')}: ntfy {target}: {type(e).__name__}: "
-                        f"{e}".split())
+        # Both the target and transport exceptions may contain the private topic.
+        return f"gate {result.get('id')}: ntfy failed ({type(e).__name__})"
     return None
