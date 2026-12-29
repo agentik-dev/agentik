@@ -113,27 +113,47 @@ def capture(root, env, requested=(), inherited=()):
     return validate(list(jobs.values()))
 
 
-def _tracking(repo, sha):
-    """Pin the exact local ref used for this comparison, even if a fetch races it."""
-    ref = "refs/remotes/origin/main"
-    evidence = {"source": "local", "ref": ref, "ref_sha": None, "target": sha,
-                "observed_at": time.time(), "remote_freshness": "unknown", "ancestor": None}
-    env = _offline_env()
+def _local_tip(repo, ref):
+    """Resolve one commit without fetching. A hex-looking name must match its object ID."""
     try:
-        tip = subprocess.check_output(["git", "-C", repo, "rev-parse", "--verify", ref + "^{commit}"],
-                                      stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                      timeout=3, env=env, text=True).strip()
-        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", tip):
-            return evidence
-        evidence["ref_sha"] = tip
-        p = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, tip],
+        tip = _git(repo, "rev-parse", "--verify", ref + "^{commit}")
+    except (OSError, ValueError):
+        return None
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", tip):
+        return None
+    if not ref.startswith("refs/") and not tip.startswith(ref):
+        return None
+    return tip
+
+
+def _tracking(repo, target):
+    """Compare pinned object IDs, then check that the names still identify those commits."""
+    ref = "refs/remotes/origin/main"
+    tip = _local_tip(repo, ref)
+    candidate = _local_tip(repo, target)
+    evidence = {"source": "local", "ref": ref, "ref_sha": tip, "target": target,
+                "target_sha": candidate, "target_moved": None, "ref_moved": None,
+                "observed_at": time.time(), "remote_freshness": "unknown", "ancestor": None}
+    if not tip or not candidate:
+        return evidence
+    try:
+        p = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", candidate, tip],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=3, env=env)
+                           stderr=subprocess.DEVNULL, timeout=3, env=_offline_env())
         if p.returncode in (0, 1):
             evidence["ancestor"] = p.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        pass
+        return evidence
+    # An immutable commit ID needs no second lookup. A lost reference also needs review.
+    evidence["target_moved"] = target != candidate and _local_tip(repo, target) != candidate
+    evidence["ref_moved"] = _local_tip(repo, ref) != tip
     return evidence
+
+
+def _current_ancestry(check):
+    if check["target_moved"] is False and check["ref_moved"] is False:
+        return check["ancestor"]
+    return None
 
 
 def _observe(root, job, running):
@@ -149,7 +169,7 @@ def _observe(root, job, running):
             env=_offline_env(), timeout=3).splitlines()
     except (OSError, subprocess.SubprocessError):
         pass
-    evidence = {**job, "state": "unavailable", "on_origin_main": tracking["ancestor"],
+    evidence = {**job, "state": "unavailable", "on_origin_main": _current_ancestry(tracking),
                 "tracking": tracking, "attempt_id": current,
                 "moved": head != [sha, job["branch"]], "clean_check": None}
     if current != gid:
@@ -217,18 +237,12 @@ def _completed(target, jobs, cwd, comparisons=None):
     if ".." in name or gate.ID.fullmatch(name):
         return None
     ref = name if name == sha else "refs/heads/" + name
-    if len(names) == 2:
-        try:
-            head = _git(cwd, "rev-parse", "--verify", ref)
-        except (OSError, ValueError):
-            return None
-        if not head.startswith(sha):
-            return None
-        ref = head
     tracking = _tracking(cwd, ref)
     if comparisons is not None:
         comparisons.append(tracking)
-    return True if tracking["ancestor"] is True else None
+    if sha and not (tracking["target_sha"] or "").startswith(sha):
+        return None
+    return True if _current_ancestry(tracking) is True else None
 
 
 def _next(text, jobs, cwd, comparisons=None):
@@ -356,4 +370,9 @@ def lines(doc):
             seen.add(key)
             tip = check["ref_sha"] or "unavailable"
             when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(check["observed_at"]))
-            yield f"local   origin/main {tip} at {when} · remote freshness unknown"
+            target = check["target_sha"] or "unavailable"
+            flags = " · target moved or unavailable" if check["target_moved"] else ""
+            if check["ref_moved"]:
+                flags += " · tracking ref moved or unavailable"
+            yield (f"local   candidate {target} · origin/main {tip} at {when}{flags}"
+                   " · remote freshness unknown")

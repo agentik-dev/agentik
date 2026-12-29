@@ -167,3 +167,77 @@ def test_recovery_refuses_out_of_order_receipts(box, monkeypatch):
     assert "reconcile" in doc["recovery_advice"]
     with pytest.raises(ValueError, match="invalid recovery events"):
         resume.inspect(env, box["crate"], report="stopped")
+
+
+def test_moving_branch_cannot_change_the_comparison_or_skip_work(box, monkeypatch):
+    import subprocess
+
+    first = save("- [ ] review")
+    git("branch", "candidate")
+    second = save("- [ ] review\n- [ ] verify")
+    git("update-ref", "refs/remotes/origin/main", second)
+    write("## Next act\nRESPAWN: land candidate then verify release\n")
+    run = subprocess.run
+    calls = []
+
+    def move_before_comparison(argv, *args, **kwargs):
+        if "merge-base" in argv and "--is-ancestor" in argv:
+            calls.append(argv[-2:])
+            git("update-ref", "refs/heads/candidate", second)
+            git("update-ref", "refs/remotes/origin/main", first)
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", move_before_comparison)
+    doc = resume.inspect(box["env"], box["crate"])
+    assert calls == [[first, second]]
+    check, = doc["comparisons"]
+    assert check["target"] == "refs/heads/candidate"
+    assert check["target_sha"] == first and check["ref_sha"] == second
+    assert check["ancestor"] is True and check["target_moved"] is True
+    assert doc["next_act"].startswith("Reconcile")
+    summary = "\n".join(resume.lines(doc))
+    assert first in summary and second in summary and "target moved" in summary
+
+
+def test_short_commit_is_expanded_and_a_missing_target_stays_unknown(box):
+    sha = save("- [ ] review")
+    git("update-ref", "refs/remotes/origin/main", sha)
+    for target, expected in ((sha[:10], sha), ("missing", None)):
+        write(f"## Next act\nRESPAWN: land {target} then verify release\n")
+        doc = resume.inspect(box["env"], box["crate"])
+        check, = doc["comparisons"]
+        assert check["target_sha"] == expected
+        assert check["ref_sha"] == sha
+        if expected:
+            assert check["ancestor"] is True
+            assert doc["next_act"] == "verify release"
+        else:
+            assert check["ancestor"] is None
+            assert doc["next_act"].startswith("Reconcile")
+
+
+def test_lost_tracking_ref_cannot_settle_a_gate_result(box, monkeypatch):
+    import subprocess
+
+    sha = save("- [ ] review")
+    ref = "refs/remotes/origin/main"
+    git("update-ref", ref, sha)
+    repo = str(box["crate"])
+    job = dict(job_id="20261218-101112-7", expected_sha=sha, repo=repo,
+               branch=git("branch", "--show-current"))
+    result = dict(id=job["job_id"], repo=repo, head=sha, exit=0, dirty=dict(start=0, end=0))
+    monkeypatch.setattr(gate, "followed", lambda root, gid: gid)
+    monkeypatch.setattr(gate, "show", lambda root, gid: result)
+    run = subprocess.run
+
+    def drop_ref(argv, *args, **kwargs):
+        if "merge-base" in argv:
+            git("update-ref", "-d", ref)
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", drop_ref)
+    observed = resume._observe(box["state"], job, set())
+    assert observed["state"] == "passed"
+    assert observed["tracking"]["ancestor"] is True and observed["tracking"]["ref_moved"]
+    assert observed["on_origin_main"] is None
+    assert resume._completed(sha, [observed], repo) is None

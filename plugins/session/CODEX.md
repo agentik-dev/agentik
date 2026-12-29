@@ -65,8 +65,10 @@ A checkpoint carries the chain's open gate jobs. Add `--pending-gate ID` for eac
 job from another chain. On either host, `agentik session resume --inspect [--json]`
 reads the handoff and checks each job's ID, repository, branch and commit. To inspect
 a different chain's handoff, specify `--handoff FILE`. The report compares landing
-instructions against local `origin/main` without fetching. It shows the ref value
-and the time of the local read. The remote's current state remains unknown.
+instructions against local `origin/main` without fetching. It shows the candidate commit,
+the tracking commit and the time of the local read. If a name changes or
+disappears during comparison, inspect again before continuing. The ancestry
+result describes the recorded commits. The remote's current state remains unknown.
 For a push or publication step, check a fresh receipt for the destination and
 commit before acting. A moved branch and a result for another commit need
 reconciliation. `gate status` and `gate wait ID` only observe
