@@ -95,6 +95,9 @@ class SessionLoopTest(HarnessBase):
 
     def setUp(self):
         super().setUp()
+        # The parallel interpreter runs its own supervisors with real checkout locks.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
         os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
         self.agy = os.path.join(self.tmp, "fake-agy")
         self.write(self.agy, FAKE_AGY % {"python": sys.executable})

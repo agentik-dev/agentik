@@ -20,6 +20,9 @@ PRIVATE = "Only the local project should see this line."
 class StyledSessionTest(HarnessBase):
     def setUp(self):
         super().setUp()
+        # The parallel interpreter runs its own supervisors with real checkout locks.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
         folder = Path(self.tmp)
         self.log = folder / "calls"
         self.probes = folder / "probes"
