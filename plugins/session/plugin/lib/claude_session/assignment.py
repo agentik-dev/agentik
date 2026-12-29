@@ -252,6 +252,10 @@ class Binding:
     def _resolve(self, claim):
         if self.claim != claim:
             raise Refused("Stale private assignment.")
+        return self._verify(claim)
+
+    def _verify(self, claim):
+        """Also check the stored record after stop has revoked the launch claim."""
         try:
             if (self._identity != _identity(self._cwd)
                     or _read(self._parent, self._marker) != claim.assignment.encode()
@@ -452,17 +456,25 @@ class Binding:
             if self._status in ("complete", "stopped"):
                 return None
             if self._stopping is None:
-                claim = self.claim
+                # Even a failed publication must leave the adapter able to reap
+                # its child. The marker stays for reconciliation in that case.
                 try:
+                    claim = self.claim
                     self._resolve(claim)
+                    self._advance(claim, "stopping")
+                except (Refused, OSError):
+                    if self._child is not None and self._child.poll() is None:
+                        return self._child
+                    raise
                 finally:
                     self._claim = None
-                self._advance(claim, "stopping")
                 self._stopping = claim
             if self._child is not None and self._child.poll() is None:
                 return self._child
+            stopping, self._stopping = self._stopping, None
+            self._verify(stopping)
             self._capture()
-            self._advance(self._stopping, "stopped")
+            self._advance(stopping, "stopped")
             return None
 
     def finish(self, claim):

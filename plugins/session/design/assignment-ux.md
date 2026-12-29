@@ -31,7 +31,10 @@ interpreter. They leave the parent terminal and keyboard modes alone.
 
 A stop revokes the next start. The adapter receives the exact child handle
 and must confirm exit before the supervisor removes its private checkout
-marker. A crash leaves the marker in place and blocks a new private binding
+marker. If a write fails or the private files change, the adapter can
+still stop the child by its original handle. The supervisor leaves the
+marker for reconciliation and refuses to certify a clean stop. It checks
+the record again after the child exits. A crash leaves the marker in place and blocks a new private binding
 in the same state directory. A cooperating child retains the checkout lock
 across a supervisor crash. The disposable child test checks that all four
 queue launchers refuse that checkout even with different state directories.

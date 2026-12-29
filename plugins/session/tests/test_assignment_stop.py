@@ -133,3 +133,69 @@ def test_spawn_fault_cannot_retry(brief):
             binding.reserve(first, lambda writer: pytest.fail("retry"))
     with pytest.raises(assignment.Refused), assignment.bind(repo, os.environ, "codex", source):
         pytest.fail("new start")
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("fault", ["spawn_record", "progress", "stop_record", "changed_brief"])
+def test_failed_transition_preserves_shutdown_handle_and_crash_hold(brief, host, fault, monkeypatch):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, host, source) as binding, ExitStack() as stack:
+        first = binding.claim
+        marker, = private_root().glob("active-*")
+        directory = private_root() / first.assignment
+
+        def fail(*args):
+            raise OSError("disk full")
+
+        def spawn(writer):
+            nonlocal child
+            child, pipe = stack.enter_context(stub(writer))
+            if fault == "spawn_record":
+                monkeypatch.setattr(assignment, "_publish", fail)
+            return child, pipe
+
+        child = None
+        if fault == "spawn_record":
+            with pytest.raises(OSError):
+                binding.reserve(first, spawn)
+        else:
+            child, pipe = binding.reserve(first, spawn)
+            binding.acknowledge(first, child, pipe)
+            if fault == "changed_brief":
+                (directory / "brief").write_text("changed")
+            else:
+                monkeypatch.setattr(assignment, "_publish", fail)
+                if fault == "progress":
+                    with pytest.raises(OSError):
+                        binding.checkpoint(first, progress="test")
+
+        before = status(first)
+        assert binding.stop() is child
+        assert binding.stop() is child
+        with pytest.raises(assignment.Refused):
+            binding.context(first)
+        child.terminate()
+        child.wait(timeout=5)
+        with pytest.raises(assignment.Refused):
+            binding.stop()
+        assert status(first) == before
+    assert marker.read_text() == first.assignment
+    with pytest.raises(assignment.Refused, match="reconcile"), assignment.bind(
+            repo, os.environ, host, source):
+        pytest.fail("lost crash hold")
+
+
+def test_stop_does_not_overwrite_changed_record_while_reaping(brief):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, "codex", source) as binding, ExitStack() as stack:
+        first = binding.claim
+        child, pipe = binding.reserve(first, lambda writer: stack.enter_context(stub(writer)))
+        binding.acknowledge(first, child, pipe)
+        assert binding.stop() is child
+        record = private_root() / first.assignment / "binding.json"
+        record.write_text("changed")
+        exit_child(child)
+        with pytest.raises(assignment.Refused):
+            binding.stop()
+        assert record.read_text() == "changed"
+    assert list(private_root().glob("active-*"))
