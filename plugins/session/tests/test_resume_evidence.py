@@ -413,3 +413,36 @@ def test_recheck_selected_evidence_after_receipt_read(box, monkeypatch, change, 
     with pytest.raises(ValueError, match="evidence changed during inspection"):
         resume.inspect(env, box["crate"], report=report)
     assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize("tail", [b"", b" {}", b" " * 4096], ids=["complete", "extra", "oversize"])
+def test_short_reads_do_not_hide_invalid_successor_reports(box, monkeypatch, tail):
+    import os
+    from test_continuity_matrix import pinned
+
+    folder, launch_env, _ = pinned(box, "- [ ] inspect results")
+    env = {**box["env"], **launch_env}
+    stamp = resume.inspect(env, box["crate"], report="acknowledged")["recovery"]["acknowledged"]
+    path = folder / "recovery-gen-2.json"
+    prefix = path.read_bytes()
+    path.write_bytes(prefix + tail)
+
+    # End the first read on a valid JSON boundary when more bytes follow.
+    original = path.stat()
+    read = os.read
+
+    def short_read(fd, size):
+        if os.path.samestat(original, os.fstat(fd)):
+            size = min(size, len(prefix) if tail else 7)
+        return read(fd, size)
+
+    monkeypatch.setattr(os, "read", short_read)
+    stage = resume.inspect(env, box["crate"])["recovery"]
+    if tail:
+        with pytest.raises(ValueError):
+            resume.inspect(env, box["crate"], report="first_action")
+        assert path.read_bytes() == prefix + tail
+        assert stage["record"] == "unverified" and stage["acknowledged"] is None
+    else:
+        assert stage["acknowledged"] == stamp
+        assert resume.inspect(env, box["crate"], report="first_action")["recovery"]["first_action"]

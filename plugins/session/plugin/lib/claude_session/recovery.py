@@ -59,7 +59,14 @@ def _read(path, identity):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("invalid recovery record")
-        raw = os.read(fd, 4097)
+        # A short read can end at a valid JSON prefix. Require EOF before
+        # accepting a report, including one we are about to extend.
+        raw = bytearray()
+        while len(raw) <= 4096:
+            chunk = os.read(fd, 4097 - len(raw))
+            if not chunk:
+                break
+            raw.extend(chunk)
     finally:
         os.close(fd)
     if len(raw) > 4096:
