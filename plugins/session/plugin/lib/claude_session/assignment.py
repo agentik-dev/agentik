@@ -45,7 +45,7 @@ def _check_parent(fd, checkout):
 
 
 @contextmanager
-def _directory(path, *, checkout=None):
+def _directory(path, *, checkout=None, create=False):
     """Walk existing directories by descriptor. Create only for private state."""
     if not path.is_absolute() or ".." in path.parts:
         raise Refused("Use an absolute location without parent traversal.")
@@ -58,7 +58,7 @@ def _directory(path, *, checkout=None):
             try:
                 child = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
-                if checkout is None:
+                if checkout is None or not create:
                     raise
                 if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX:
                     raise Refused("Unsafe private state parent.")
@@ -196,6 +196,7 @@ class Binding:
         self._terminal = terminal
         self._writer = writer
         self._directory = directory
+        self._name = name
         self._cwd = cwd
         self._identity = identity
         self._host = host
@@ -231,7 +232,7 @@ class Binding:
         # A spawn, receipt, or gate read can outlive the snapshot checked
         # at entry. Never replace a binding that changed during that work.
         if self._record is not None:
-            self._verify(claim)
+            self._verify()
         _publish(self._directory, "binding.json", record)
         self._jobs = jobs
         self._record = record
@@ -259,17 +260,24 @@ class Binding:
     def _resolve(self, claim):
         if self.claim != claim:
             raise Refused("Stale private assignment.")
-        return self._verify(claim)
+        return self._verify()
 
-    def _verify(self, claim):
-        """Also check the stored record after stop has revoked the launch claim."""
+    def _verify(self):
+        """Verify the named state even after stop has revoked the launch claim."""
         try:
-            if (self._identity != _identity(self._cwd)
-                    or _read(self._parent, self._marker) != claim.assignment.encode()
-                    or not os.path.samestat(os.fstat(self._directory), os.stat(
-                        claim.assignment, dir_fd=self._parent, follow_symlinks=False))
-                    or _read(self._directory, "binding.json") != self._record):
-                raise Refused("Private binding changed.")
+            # A descriptor survives a rename, but job routing and crash recovery
+            # use the configured path. A check must never recreate missing state.
+            with _directory(self._state / "assignments", checkout=self._identity) as parent:
+                if not os.path.samestat(os.fstat(self._parent), os.fstat(parent)):
+                    raise Refused("Private state changed.")
+                info = _check_parent(self._directory, self._identity)
+                if (info.st_uid != os.getuid() or info.st_mode & 0o077
+                        or not os.path.samestat(info, os.stat(
+                            self._name, dir_fd=parent, follow_symlinks=False))
+                        or self._identity != _identity(self._cwd)
+                        or _read(parent, self._marker) != self._name.encode()
+                        or _read(self._directory, "binding.json") != self._record):
+                    raise Refused("Private binding changed.")
             data = _read(self._directory, "brief")
             if hashlib.sha256(data).hexdigest() != self._revision:
                 raise Refused("Private brief changed.")
@@ -298,6 +306,7 @@ class Binding:
             self._advance(claim, "starting")
             # A failed spawn may have created a child. Keep the checkout marker.
             self._claim = None
+            self._verify()
             self._child, self._channel = spawn(self._writer)
             self._advance(claim, "starting")
             return self._child, self._channel
@@ -466,7 +475,7 @@ class Binding:
             if not data or len(data) > LIMIT or b"\0" in data or not progress.strip():
                 raise Refused("Provide bounded non-empty private progress.")
             captured = self._capture(jobs)
-            self._verify(claim)
+            self._verify()
             if self._child.poll() is not None:
                 raise Refused("Cannot checkpoint an exited child.")
             # The prior binding stays authoritative until both writes are durable.
@@ -519,7 +528,7 @@ class Binding:
             if self._child is not None and self._child.poll() is None:
                 return self._child
             stopping, self._stopping = self._stopping, None
-            self._verify(stopping)
+            self._verify()
             self._advance(stopping, "stopped", jobs=self._capture())
             return None
 
@@ -539,7 +548,7 @@ def bind(cwd, env, host, source, *, terminal_fd=None):
     with _private_writer(cwd) as (writer, identity):
         data = read_brief(source)
         root = resolver.state_dir(env) / "assignments"
-        with _directory(root, checkout=identity) as parent:
+        with _directory(root, checkout=identity, create=True) as parent:
             active = "active-%d-%d" % identity
             try:
                 os.stat(active, dir_fd=parent, follow_symlinks=False)
@@ -557,13 +566,13 @@ def bind(cwd, env, host, source, *, terminal_fd=None):
                 # The marker also survives a crash before spawning or after child exit.
                 _publish(parent, active, name.encode())
                 try:
+                    binding._verify()
                     yield binding
                 finally:
                     with binding._lock:
                         binding._claim = binding._stopping = None
-                        if (binding._status in ("complete", "stopped")
-                                and _read(directory, "binding.json") == binding._record
-                                and _read(parent, active) == name.encode()):
+                        if binding._status in ("complete", "stopped"):
+                            binding._verify()
                             os.unlink(active, dir_fd=parent)
                             os.fsync(parent)
             finally:

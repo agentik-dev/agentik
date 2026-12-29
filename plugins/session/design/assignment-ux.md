@@ -41,7 +41,12 @@ and must confirm exit before the supervisor removes its private checkout
 marker. If a write fails or the private files change, the adapter can
 still stop the child by its original handle. The supervisor leaves the
 marker for reconciliation and refuses to certify a clean stop. It checks
-the record again after the child exits. A crash leaves the marker in place and blocks a new private binding
+the record again after the child exits. Before spawning or removing the
+marker it checks that the configured path still leads to the same private
+directories and that the saved inputs still match. A missing directory
+stays missing. If the state directory moved, reconcile the marker at its
+new location before starting another supervisor. A crash leaves the
+marker in place and blocks a new private binding
 in the same state directory. A cooperating child retains the checkout lock
 across a supervisor crash. The disposable child test checks that all four
 queue launchers refuse that checkout even with different state directories.

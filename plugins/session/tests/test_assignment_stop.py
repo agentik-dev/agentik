@@ -223,3 +223,89 @@ def test_spawn_cannot_overwrite_changed_binding(brief):
             binding.stop()
         assert path.read_text() == "changed"
     assert list(private_root().glob("active-*"))
+
+
+@pytest.mark.parametrize("change", ["missing", "replacement", "alias", "parent_mode", "mode"])
+def test_moved_or_exposed_state_cannot_start_a_child(brief, change):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, "codex", source) as binding:
+        first = binding.claim
+        root = private_root()
+        held = root
+        if change in ("missing", "replacement", "alias"):
+            held = root.rename(root.with_name("parked"))
+            if change == "replacement":
+                root.mkdir(mode=0o700)
+            if change == "alias":
+                root.symlink_to(held)
+        elif change == "parent_mode":
+            root.chmod(0o755)
+        else:
+            (root / first.assignment).chmod(0o755)
+
+        with pytest.raises(assignment.Refused):
+            binding.reserve(first, lambda writer: pytest.fail("spawn on changed private state"))
+        if change == "missing":
+            assert not root.exists()
+        if change == "replacement":
+            assert not list(root.iterdir())
+        assert next(held.glob("active-*")).read_text() == first.assignment
+
+
+@pytest.mark.parametrize("change", ["directory", "brief", "marker"])
+def test_stop_rechecks_snapshot_before_clearing_the_hold(brief, change):
+    repo, source = brief
+    with pytest.raises(assignment.Refused):
+        with assignment.bind(repo, os.environ, "claude", source) as binding:
+            claim = binding.claim
+            directory = private_root() / claim.assignment
+            marker, = private_root().glob("active-*")
+            binding.stop()
+            if change == "directory":
+                directory.rename(directory.with_name("moved"))
+                directory.mkdir(mode=0o700)
+            elif change == "brief":
+                (directory / "brief").write_text("changed")
+            else:
+                marker.write_text("other")
+    assert marker.read_text() == ("other" if change == "marker" else claim.assignment)
+    with pytest.raises(assignment.Refused, match="reconcile"), assignment.bind(
+            repo, os.environ, "codex", source):
+        pytest.fail("lost crash hold")
+
+
+def test_moved_state_during_start_publication_prevents_spawn(brief, monkeypatch):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, "claude", source) as binding:
+        first = binding.claim
+        publish = assignment._publish
+        root = private_root()
+
+        def move_after_publish(*args):
+            publish(*args)
+            root.rename(root.with_name("parked"))
+
+        monkeypatch.setattr(assignment, "_publish", move_after_publish)
+        with pytest.raises(assignment.Refused):
+            binding.reserve(first, lambda writer: pytest.fail("spawn after move"))
+        assert not root.exists()
+        with pytest.raises(assignment.Refused):
+            binding.context(first)
+
+
+def test_moved_state_keeps_the_live_child_handle(brief):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, "codex", source) as binding, ExitStack() as stack:
+        first = binding.claim
+        child, pipe = binding.reserve(first, lambda writer: stack.enter_context(stub(writer)))
+        binding.acknowledge(first, child, pipe)
+        root = private_root()
+        held = root.rename(root.with_name("parked"))
+        with pytest.raises(assignment.Refused):
+            binding.checkpoint(first, progress="verify")
+        assert binding.stop() is child
+        exit_child(child)
+        with pytest.raises(assignment.Refused):
+            binding.stop()
+    assert next(held.glob("active-*")).read_text() == first.assignment
+    assert not root.exists()
