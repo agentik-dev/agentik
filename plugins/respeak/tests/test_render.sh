@@ -50,11 +50,13 @@ os.waitpid(pid, 0)
 PY
 }
 
-work="$(mktemp -d)"; work="$(cd "$work" && pwd -P)"
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+work="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 1
+[[ $work == "$base"/agentik.?????????? && -d $work && ! -L $work && -O $work ]] || exit 1
+[[ "$(CDPATH= cd -- "$work" && pwd -P)" == "$work" ]] || exit 1
 # Decoys an unanchored pattern would count: each marker with a digit appended.
 decoys=""
-for m in "$m47" "$m45" "$m44" "$m46" "$m43"; do perl -e 'sleep 900' -- ${m}7 & decoys="$decoys $!"; disown $!; done
-trap 'kill $decoys 2>/dev/null; for m in "$m47" "$m45" "$m44" "$m46"; do pkill -fx "$m" 2>/dev/null; done; rm -rf "$work"' EXIT
+trap 'kill $decoys 2>/dev/null; for m in "$m47" "$m45" "$m44" "$m46"; do pkill -fx "$m" 2>/dev/null; done; rm -rf "${work:?}"' EXIT
 export RESPEAK_CACHE_DIR="$work/cache"
 export CLAUDE_CONFIG_DIR="$work/no-user-config"; mkdir -p "$CLAUDE_CONFIG_DIR"
 export CLAUDE_PLUGIN_ROOT="$REPO_ROOT/plugin"

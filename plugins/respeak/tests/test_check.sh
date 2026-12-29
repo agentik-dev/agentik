@@ -12,8 +12,11 @@ check() { if [ "$2" -eq "$3" ]; then pass=$((pass + 1)); echo "ok   - $1"; else 
 check_out() { if printf '%s' "$3" | grep -q -- "$2"; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected '$2' in: $3)"; fi; }
 check_eq() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected: $2; got: $3)"; fi; }
 
-work="$(mktemp -d)"; work="$(cd "$work" && pwd -P)"
-trap 'rm -rf "$work"' EXIT
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+work="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 1
+[[ $work == "$base"/agentik.?????????? && -d $work && ! -L $work && -O $work ]] || exit 1
+[[ "$(CDPATH= cd -- "$work" && pwd -P)" == "$work" ]] || exit 1
+trap 'rm -rf "${work:?}"' EXIT
 export RESPEAK_CACHE_DIR="$work/cache"
 export CLAUDE_CONFIG_DIR="$work/no-user-config"; mkdir -p "$CLAUDE_CONFIG_DIR"
 export CLAUDE_PLUGIN_ROOT="$REPO_ROOT/plugin"

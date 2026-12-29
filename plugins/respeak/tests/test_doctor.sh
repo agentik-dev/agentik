@@ -24,8 +24,11 @@ check_in() {
   else fail=$((fail + 1)); echo "FAIL - $1 (expected '$2' in: $3)"; fi
 }
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+work="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 1
+[[ $work == "$base"/agentik.?????????? && -d $work && ! -L $work && -O $work ]] || exit 1
+[[ "$(CDPATH= cd -- "$work" && pwd -P)" == "$work" ]] || exit 1
+trap 'rm -rf "${work:?}"' EXIT
 py="$("${PYTHON:-python3}" -c 'import sys; print(sys.executable)')"
 pyver="$("$py" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')"
 manifest="$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$REPO_ROOT/plugin/.claude-plugin/plugin.json")"

@@ -9,7 +9,11 @@ FRESH="$(cd "$HERE/.." && pwd)/scripts/readme-fresh.sh"
 pass=0; fail=0
 check() { if [ "$2" -eq "$3" ] && printf '%s' "$5" | grep -q -- "$4"; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected exit $2 and '$4', got $3: $5)"; fi; }
 
-work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+work="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 1
+[[ $work == "$base"/agentik.?????????? && -d $work && ! -L $work && -O $work ]] || exit 1
+[[ "$(CDPATH= cd -- "$work" && pwd -P)" == "$work" ]] || exit 1
+trap 'rm -rf "${work:?}"' EXIT
 echo "# readme" > "$work/README.md"
 
 out="$(bash "$FRESH" --repo "$work" 2>&1)"

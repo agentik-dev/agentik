@@ -24,8 +24,12 @@ last() { tail -1 "$1" 2>/dev/null; }
 # would count: each marker with a digit appended, alive through every survivor case.
 m353="sleep 353.$$"; m32="sleep 32.$$"
 decoys=""
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+work="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 1
+[[ $work == "$base"/agentik.?????????? && -d $work && ! -L $work && -O $work ]] || exit 1
+[[ "$(CDPATH= cd -- "$work" && pwd -P)" == "$work" ]] || exit 1
+trap 'kill $decoys 2>/dev/null; pkill -fx "$m353" 2>/dev/null; pkill -fx "$m32" 2>/dev/null; rm -rf "${work:?}"' EXIT
 for m in "$m353" "$m32"; do perl -e 'sleep 900' -- ${m}7 & decoys="$decoys $!"; disown $!; done
-work="$(mktemp -d)"; trap 'kill $decoys 2>/dev/null; pkill -fx "$m353" 2>/dev/null; pkill -fx "$m32" 2>/dev/null; rm -rf "$work"' EXIT
 
 # The three stop-line cases run bounded at depth 0 (env -u BOUNDED_DEPTH): under make check this
 # suite runs inside bounded, where a stop reads `bounded: nested stop: <why>` (ADV11-2).
