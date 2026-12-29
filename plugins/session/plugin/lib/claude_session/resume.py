@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -156,10 +157,17 @@ def _current_ancestry(check):
     return None
 
 
+def _gate_snapshot(record):
+    # Compare only evidence used here. JSON distinguishes a false flag from exit code zero.
+    keys = ("id", "repo", "branch", "expected_sha", "head", "exit", "dirty", "flake", "rerun")
+    return json.dumps({key: record[key] for key in keys if key in record}, sort_keys=True)
+
+
 def _observe(root, job, running):
     gid, repo, sha = job["job_id"], job["repo"], job["expected_sha"]
     current = gate.followed(root, gid)
     record = gate.show(root, current)
+    snapshot = _gate_snapshot(record) if record else None
     head = []
     tracking = _tracking(repo, sha)
     try:
@@ -176,13 +184,19 @@ def _observe(root, job, running):
         evidence["rerun"] = current
     if not record:
         return evidence
+    # Git comparisons can outlive a result or a rerun. A changed observation cannot
+    # settle the instruction, even if the original candidate is on the tracking ref.
+    latest = gate.show(root, current)
+    if not latest or _gate_snapshot(latest) != snapshot or gate.followed(root, gid) != current:
+        evidence.update(state="mismatch", changed=True)
+        return evidence
     if (record.get("id") != current or record.get("repo") != repo
             or record.get("branch", job["branch"]) != job["branch"]
             or record.get("expected_sha", sha) != sha):
         evidence["state"] = "mismatch"
     elif "exit" in record:
         code = record["exit"]
-        if record.get("head") != sha or type(code) is not int:
+        if record.get("head") != sha or type(code) is not int or not 0 <= code <= 255:
             evidence["state"] = "mismatch"
         else:
             evidence.update(state="passed" if code == 0 else "failed", exit=code)
@@ -360,6 +374,8 @@ def lines(doc):
         flags = " · moved" if j["moved"] else ""
         if j.get("rerun"):
             flags += " · attempt " + j["rerun"]
+        if j.get("changed"):
+            flags += " · gate evidence changed during inspection, inspect again"
         if j.get("clean_check") is False:
             flags += " · dirty check"
         yield f"gate    {j['job_id']} {j['branch']} {j['expected_sha'][:9]} {j['state']}{flags}"

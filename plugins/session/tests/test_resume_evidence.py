@@ -241,3 +241,60 @@ def test_lost_tracking_ref_cannot_settle_a_gate_result(box, monkeypatch):
     assert observed["tracking"]["ancestor"] is True and observed["tracking"]["ref_moved"]
     assert observed["on_origin_main"] is None
     assert resume._completed(sha, [observed], repo) is None
+
+
+@pytest.mark.parametrize("change", ["replace", "retire", "rerun", "exit_type"])
+def test_changed_result_during_inspection_never_settles_work(box, monkeypatch, change):
+    import json
+
+    sha = save("- [ ] review")
+    git("update-ref", "refs/remotes/origin/main", sha)
+    gid, attempt = "20261218-101112-7", "20261218-101113-8"
+    repo = str(box["crate"])
+    job = dict(job_id=gid, expected_sha=sha, repo=repo, branch=git("branch", "--show-current"))
+    root = box["state"]
+    path = gate.result_path(root, gid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    result = dict(id=gid, repo=repo, head=sha, exit=0, dirty=dict(start=0, end=0))
+    path.write_text(json.dumps(result))
+    if change == "rerun":
+        retry = gate.result_path(root, attempt)
+        retry.parent.mkdir(parents=True, exist_ok=True)
+        retry.write_text(json.dumps(dict(result, id=attempt)))
+        path.write_text(json.dumps(dict(result, flake=gate.FLAKE, rerun=attempt)))
+    compare = resume._tracking
+
+    def changed(*args):
+        tracking = compare(*args)
+        if change == "retire":
+            path.unlink()
+        elif change == "rerun":
+            # The old attempt still exists unchanged, but the gate no longer follows it.
+            path.write_text(json.dumps(result))
+        elif change == "exit_type":
+            path.write_text(json.dumps(dict(result, exit=False)))
+        else:
+            path.write_text(json.dumps(dict(result, exit=1)))
+        return tracking
+
+    monkeypatch.setattr(resume, "_tracking", changed)
+    observed = resume._observe(root, job, set())
+    action = resume._next(f"## Next act\nRESPAWN: land {gid} then verify release", [observed], repo)
+    assert action.startswith("Reconcile") and gid in action
+    assert observed["state"] == "mismatch" and "exit" not in observed
+    assert observed["attempt_id"] == (attempt if change == "rerun" else gid)
+    assert observed["changed"] and observed["clean_check"] is None
+
+
+@pytest.mark.parametrize("code", [-1, 256, False])
+def test_invalid_gate_exit_cannot_settle_work(box, monkeypatch, code):
+    sha = save("- [ ] review")
+    git("update-ref", "refs/remotes/origin/main", sha)
+    repo = str(box["crate"])
+    job = dict(job_id="20261218-101112-7", expected_sha=sha, repo=repo,
+               branch=git("branch", "--show-current"))
+    result = dict(id=job["job_id"], repo=repo, head=sha, exit=code)
+    monkeypatch.setattr(gate, "show", lambda root, gid: result)
+    observed = resume._observe(box["state"], job, set())
+    assert observed["state"] == "mismatch" and "exit" not in observed
+    assert resume._completed(sha, [observed], repo) is None
