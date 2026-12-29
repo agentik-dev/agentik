@@ -20,7 +20,10 @@ never replaces the pinned brief. Each private assignment has a separate gate add
 Checkpoint and exit capture jobs for that address and checkout. The supervisor
 reads the queue first, then checks notices against completed results without
 consuming them. This includes jobs that finish before the first checkpoint.
-Reports keep the original job ID, branch and commit. A finished job says
+Reports keep the original job ID, branch and commit. New jobs appear only
+after the supervisor saves the updated binding. Reports recheck the binding
+and each pinned job. A changed result is unavailable until the next read.
+A changed binding invalidates the report. A finished job says
 nothing about a newer commit. The routing fixture starts two generations
 of disposable children with inherited queue variables. Each child queues a
 synthetic job under its own environment. No runner executes these commands.

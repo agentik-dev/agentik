@@ -215,14 +215,16 @@ class Binding:
         _publish(directory, "brief", data)
         self._advance(Claim(name, 1, secrets.token_hex(16)), "bound")
 
-    def _advance(self, claim, status):
+    def _advance(self, claim, status, *, jobs=None):
+        if jobs is None:
+            jobs = self._jobs
         self._claim = None  # Any failed transition disarms the supervisor.
         record = json.dumps(dict(schema="agentik.assignment/1", checkout=self._identity,
                                  host=self._host, revision=self._revision, on_finish="pause",
                                  id=claim.assignment, generation=claim.generation,
                                  nonce=claim.nonce, status=status,
                                  pid=self._child.pid if self._child else None,
-                                 jobs=list(self._jobs.values()), progress=self._progress),
+                                 jobs=list(jobs.values()), progress=self._progress),
                             sort_keys=True).encode()
         if len(record) > LIMIT:
             raise Refused("Private job record exceeds the snapshot limit.")
@@ -231,6 +233,7 @@ class Binding:
         if self._record is not None:
             self._verify(claim)
         _publish(self._directory, "binding.json", record)
+        self._jobs = jobs
         self._record = record
         self._status = status
         if status in ("bound", "starting", "acknowledged", "checkpoint"):
@@ -393,7 +396,7 @@ class Binding:
             yield gid, self._pin_job(gid, result)
 
     def _capture(self, requested=()):
-        """Persist only identity fields. Jobs already pinned never acquire new inputs."""
+        """Stage pins for the next record. A refused transition must not expose them."""
         jobs = self._jobs.copy()
         try:
             entries = {e["id"]: e for e in gate.entries(self._state, strict=True)
@@ -409,7 +412,27 @@ class Binding:
                     jobs[gid] = self._pin_job(gid, entry)
         except (gate.GateError, ValueError, RecursionError):
             raise Refused("Cannot read private gate jobs.") from None
-        self._jobs = jobs
+        return jobs
+
+    def _job_status(self, gid, pin):
+        try:
+            result = gate._load(gate.result_path(self._state, gid), strict=True)
+            entry = result if result is not None else gate._load(
+                gate._queue(self._state) / (gid + ".json"), strict=True)
+            if entry is None:
+                return dict(state="unavailable")
+            if self._pin_job(gid, entry) != pin:
+                return dict(state="mismatch")
+            if result is None:
+                return dict(state="pending")
+            if (result.get("head") != pin["expected_sha"]
+                    or type(result.get("exit")) is not int or not 0 <= result["exit"] <= 255):
+                return dict(state="mismatch")
+            return dict(state="finished", exit=result["exit"])
+        except Refused:
+            return dict(state="mismatch")
+        except (gate.GateError, ValueError, RecursionError):
+            return dict(state="unavailable")
 
     def job_evidence(self, claim):
         """Report results only for the original attempt and its exact inputs.
@@ -418,28 +441,16 @@ class Binding:
         """
         with self._lock:
             self._resolve(claim)
+            # A result can change while reading a later job. Compare only the
+            # reported fields of pinned jobs, leaving unrelated work alone.
+            observed = {gid: self._job_status(gid, pin) for gid, pin in self._jobs.items()}
             evidence = []
             for gid, pin in self._jobs.items():
-                item = dict(pin, state="unavailable")
-                try:
-                    result = gate._load(gate.result_path(self._state, gid), strict=True)
-                    entry = result if result is not None else gate._load(
-                        gate._queue(self._state) / (gid + ".json"), strict=True)
-                    if entry is not None:
-                        if self._pin_job(gid, entry) != pin:
-                            item["state"] = "mismatch"
-                        elif result is None:
-                            item["state"] = "pending"
-                        elif (result.get("head") != pin["expected_sha"]
-                              or type(result.get("exit")) is not int or not 0 <= result["exit"] <= 255):
-                            item["state"] = "mismatch"
-                        else:
-                            item.update(state="finished", exit=result["exit"])
-                except Refused:
-                    item["state"] = "mismatch"
-                except (gate.GateError, ValueError, RecursionError):
-                    pass
-                evidence.append(item)
+                status = observed[gid]
+                if self._job_status(gid, pin) != status:
+                    status = dict(state="unavailable")
+                evidence.append(dict(pin, **status))
+            self._resolve(claim)
             return evidence
 
     def checkpoint(self, claim, *, progress, jobs=()):
@@ -454,7 +465,7 @@ class Binding:
                 raise Refused("Private progress requires UTF-8 text.") from None
             if not data or len(data) > LIMIT or b"\0" in data or not progress.strip():
                 raise Refused("Provide bounded non-empty private progress.")
-            self._capture(jobs)
+            captured = self._capture(jobs)
             self._verify(claim)
             if self._child.poll() is not None:
                 raise Refused("Cannot checkpoint an exited child.")
@@ -462,23 +473,25 @@ class Binding:
             self._claim = None
             _publish(self._directory, "progress-%d" % claim.generation, data)
             self._progress = dict(generation=claim.generation, digest=hashlib.sha256(data).hexdigest())
-            self._advance(claim, "checkpoint")
+            self._advance(claim, "checkpoint", jobs=captured)
 
     def _capture_after_exit(self):
         if self._child.poll() != 0:
             raise Refused("Private child has no verified successful exit.")
         if self._terminal:
             self._terminal.verify()
-        self._capture()
+        jobs = self._capture()
         if self._terminal:
             self._terminal.verify()
+        return jobs
 
     def rotate(self, claim):
         with self._lock:
             self._require(claim, "checkpoint")
-            self._capture_after_exit()
+            jobs = self._capture_after_exit()
             self._child = self._channel = None
-            self._advance(Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16)), "bound")
+            successor = Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16))
+            self._advance(successor, "bound", jobs=jobs)
             return self.claim
 
     def stop(self):
@@ -507,15 +520,14 @@ class Binding:
                 return self._child
             stopping, self._stopping = self._stopping, None
             self._verify(stopping)
-            self._capture()
-            self._advance(stopping, "stopped")
+            self._advance(stopping, "stopped", jobs=self._capture())
             return None
 
     def finish(self, claim):
         with self._lock:
             self._require(claim, "acknowledged")
-            self._capture_after_exit()
-            self._advance(claim, "complete")
+            jobs = self._capture_after_exit()
+            self._advance(claim, "complete", jobs=jobs)
 
 
 @contextmanager

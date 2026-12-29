@@ -144,14 +144,61 @@ def test_exit_during_capture_cannot_publish_progress(brief, monkeypatch):
         claim = binding.claim
         with reserved(binding, claim) as (proc, channel):
             binding.acknowledge(claim, proc, channel)
+            write(entry(repo, binding))
             capture = binding._capture
 
             def exiting(jobs):
-                capture(jobs)
+                captured = capture(jobs)
                 exit_child(proc)
+                return captured
 
             monkeypatch.setattr(binding, "_capture", exiting)
             with pytest.raises(assignment.Refused, match="exited"):
                 binding.checkpoint(claim, progress="verify")
             assert record(claim)["status"] == "acknowledged"
             assert not (private_root() / claim.assignment / "progress-1").exists()
+            assert binding.job_evidence(claim) == record(claim)["jobs"] == []
+
+
+@pytest.mark.parametrize("change", ["binding", "exit", "removed", "unrelated"])
+def test_job_report_rechecks_original_claim_and_selected_results(brief, monkeypatch, change):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, "codex", source) as binding:
+        claim = binding.claim
+        with reserved(binding, claim) as (proc, channel):
+            binding.acknowledge(claim, proc, channel)
+            job = entry(repo, binding)
+            write(job)
+            write(entry(repo, binding, id=SECOND))
+            binding.checkpoint(claim, progress="verify")
+            exit_child(proc)
+        successor = binding.rotate(claim)
+        first = write(dict(job, head=SHA, exit=0), True)
+        last = write(dict(job, id=SECOND, head=SHA, exit=1), True)
+        original = gate._load
+
+        def replace(path, strict=False):
+            result = original(path, strict=strict)
+            if path == last:
+                if change == "binding":
+                    (private_root() / claim.assignment / "binding.json").write_text("changed")
+                elif change == "exit":
+                    write(dict(job, head=SHA, exit=1), True)
+                elif change == "removed":
+                    first.unlink(missing_ok=True)
+                else:
+                    write(dict(job, id="20261218-101114-9", head=SHA, exit=1), True)
+            return result
+
+        monkeypatch.setattr(gate, "_load", replace)
+        if change == "binding":
+            with pytest.raises(assignment.Refused):
+                binding.job_evidence(successor)
+        else:
+            report = binding.job_evidence(successor)
+            assert [row["job_id"] for row in report] == [GID, SECOND]
+            assert report[1]["exit"] == 1
+            if change == "unrelated":
+                assert report[0]["exit"] == 0
+            else:
+                assert report[0]["state"] == "unavailable" and "exit" not in report[0]
