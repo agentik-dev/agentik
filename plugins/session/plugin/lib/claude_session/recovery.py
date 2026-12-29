@@ -19,6 +19,30 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def _validate(events):
+    if (not isinstance(events, dict) or not events.keys() <= set(EVENTS)
+            or ("first_action" in events and "acknowledged" not in events)
+            or any(type(t) not in (int, float) or not 0 < t < 1e12 or not math.isfinite(t)
+                   for t in events.values())):
+        raise ValueError("invalid recovery events")
+    times = [events[key] for key in EVENTS if key in events]
+    if times != sorted(times):
+        raise ValueError("invalid recovery events. Check the clock and successor reports")
+
+
+def advice(stage):
+    """Explain how to reconcile an interrupted launch without changing the charter action."""
+    if stage.get("record"):
+        return "Check the handoff and reconcile the successor's report with the selected action."
+    if stage["stopped"]:
+        return "The successor reported it stopped. Check its work and outstanding jobs before restarting."
+    if stage["first_action"]:
+        return "Inspect the successor's output and jobs. It reported starting work, so do not repeat the action."
+    if stage["acknowledged"]:
+        return "Check whether the successor already started work before acting on the acknowledged task."
+    return "Verify which successor has the handoff before starting work. Acknowledgement is unknown."
+
+
 def _read(path, identity):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -35,12 +59,7 @@ def _read(path, identity):
     data = json.loads(raw)
     if not isinstance(data, dict) or data.get("handoff") != identity:
         raise ValueError("recovery record belongs to a different handoff")
-    events = data.get("events")
-    if (not isinstance(events, dict) or not events.keys() <= set(EVENTS)
-            or ("first_action" in events and "acknowledged" not in events)
-            or any(type(t) not in (int, float) or not 0 < t < 1e12 or not math.isfinite(t)
-                   for t in events.values())):
-        raise ValueError("invalid recovery events")
+    _validate(data.get("events"))
     return data
 
 
@@ -84,6 +103,7 @@ def observe(folder, data, action, event, env, cwd):
             if event == "first_action" and ("acknowledged" not in events or not action):
                 raise ValueError("acknowledge the selected action before reporting work")
             events[event] = time.time()
+            _validate(events)
             store._write_private(path, json.dumps(record) + "\n")
         return events
     finally:

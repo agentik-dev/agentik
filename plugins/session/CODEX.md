@@ -101,8 +101,18 @@ use `agentik session resume --record stopped`, even if you never acknowledged it
 Each report records its first timestamp in private chain state. A stop closes
 the sequence. A changed action requires another inspection.
 
-These are self-reports. Missing reports appear as unknown. Inspection writes
-nothing and no report triggers a launch, job or remote operation.
+These are self-reports. Inspection shows report times in UTC. Missing reports
+appear as unknown. A clock that moves backwards can leave a report unverified.
+Check `recovery_advice` before acting on `next_act`. If work has already started,
+compare its output and outstanding jobs with the charter before repeating it.
+Inspection writes nothing and no report triggers a launch, job or remote operation.
+
+To try the recovery checks offline, use the Session test environment from
+`plugins/session`. Run `PYTHONPATH=plugin/lib .venv/bin/python -m pytest -v tests/test_resume_evidence.py`.
+The tests use temporary checkouts and a stub host. They interrupt a checkpoint
+between commit and handoff, change the candidate and replay successor reports.
+They also remove the local tracking ref and check that even a matching ref
+leaves remote freshness unknown.
 
 `agentik session status --host codex` (the default inside Codex, where `CODEX_THREAD_ID` is
 set or `AGENTIK_CODEX_CHAIN` names a chain) reads only the current thread. Use

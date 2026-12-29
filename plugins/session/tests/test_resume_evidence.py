@@ -121,3 +121,49 @@ def test_stop_before_acknowledgement_and_stale_launch(box):
     (folder / "launch.json").write_text("{}")
     with pytest.raises(ValueError, match="generation"):
         resume.inspect(env, box["crate"], report="stopped")
+
+
+def test_recovery_guidance_preserves_the_original_action_without_suggesting_replay(box):
+    from test_continuity_matrix import pinned
+
+    folder, env, _ = pinned(box, "- [ ] check output")
+    env = {**box["env"], **env}
+    for event, advice in [(None, "successor"), ("acknowledged", "already started"),
+                          ("first_action", "do not repeat"), ("stopped", "stopped")]:
+        if event:
+            resume.inspect(env, box["crate"], report=event)
+        before = {p: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+        doc = resume.inspect(env, box["crate"])
+        assert doc["next_act"] == "verify results"
+        assert advice in doc["recovery_advice"]
+        text = list(resume.lines(doc))
+        assert advice in text[0] and "verify results" in text[1]
+        if event:
+            assert "UTC" in next(line for line in text if line.startswith("reports"))
+        assert before == {p: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+
+
+def test_recovery_refuses_out_of_order_receipts(box, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from claude_session import recovery
+    from test_continuity_matrix import pinned
+
+    folder, env, _ = pinned(box, "- [ ] check output")
+    env = {**box["env"], **env}
+    resume.inspect(env, box["crate"], report="acknowledged")
+    path = folder / "recovery-gen-2.json"
+    before = path.read_bytes()
+    data = json.loads(before)
+    early = data["events"]["acknowledged"] - 1
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: early))
+    with pytest.raises(ValueError, match="Check the clock"):
+        resume.inspect(env, box["crate"], report="first_action")
+    assert path.read_bytes() == before
+    data["events"]["first_action"] = early
+    path.write_text(json.dumps(data))
+    doc = resume.inspect(env, box["crate"])
+    assert doc["recovery"]["record"] == "unverified"
+    assert "reconcile" in doc["recovery_advice"]
+    with pytest.raises(ValueError, match="invalid recovery events"):
+        resume.inspect(env, box["crate"], report="stopped")

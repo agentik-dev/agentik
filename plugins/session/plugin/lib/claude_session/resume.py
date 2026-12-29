@@ -66,13 +66,15 @@ def _proof(cwd, launch, rel, sha, baseline=None):
     raw = _note(cwd, launch, rel)
     prefix, head, blob = _git(cwd, "rev-parse", "--show-prefix", "HEAD", f"HEAD:{rel}").splitlines()
     if prefix or not sha or sha != head:
-        raise ValueError("the checkpoint commit is not HEAD at the repository root")
+        raise ValueError("the checkpoint commit is not HEAD at the repository root. "
+                         "Compare HEAD with the handoff commit before continuing")
     if not _git(cwd, "diff-tree", "--root", "-r", "--name-only", head, "--", rel):
         raise ValueError("the checkpoint did not commit a charter change")
     # Hash exactly the bytes whose marker was read, including Git's blob header.
     digest = hashlib.sha256 if len(blob) == 64 else hashlib.sha1
     if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob:
-        raise ValueError("the charter differs from its committed blob")
+        raise ValueError("the charter differs from its committed blob. "
+                         "Review the charter diff against HEAD before continuing")
     from agentik_core import continuity
     continuity.verify(Path(cwd) / rel, raw, predecessor=baseline, published=True,
                       base=launch.get("base"), unborn="base" in launch and launch["base"] is None)
@@ -310,23 +312,31 @@ def inspect(env, cwd, handoff=None, requested=(), *, report=None):
     jobs = [_observe(root, j, running) for j in identities]
     comparisons = []
     action = _next(text, jobs, cwd, comparisons)
+    advice = None
     if source:
         from . import recovery as receipts
         recovery.update(receipts.observe(path.parent, data, action, report, env, cwd))
+        advice = receipts.advice(recovery)
     return {"chain": gate.environment_chain(env), "charter_path": str(note) if note else None,
             "next_act": action, "jobs": jobs,
-            "recovery": recovery, "comparisons": comparisons,
+            "recovery": recovery, "recovery_advice": advice, "comparisons": comparisons,
             "open_lines": continuity.open_lines(text)}
 
 
 def lines(doc):
-    yield "next    " + (doc["next_act"] or "no unfinished instruction")
+    if doc.get("recovery_advice"):
+        yield "check   " + doc["recovery_advice"]
+    label = "action  " if doc.get("recovery_advice") else "next    "
+    yield label + (doc["next_act"] or "no unfinished instruction")
     recovery = doc["recovery"]
     if recovery["committed"]:
         yield f"resume  commit {recovery['committed'][:12]} · local handoff {recovery['handoff_published']}"
         events = ("acknowledged", "first_action", "stopped")
-        yield "reports " + " · ".join(k.replace("_", " ") + (" reported" if recovery[k] else " unknown")
-                                       for k in events)
+        def reported(key):
+            when = recovery[key]
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(when)) if when else "unknown"
+            return key.replace("_", " ") + " " + stamp
+        yield "reports " + " · ".join(map(reported, events))
         if recovery.get("record"):
             yield "record  " + recovery["record"]
     if doc["open_lines"]:
