@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
 import copy
 import dataclasses
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -5633,6 +5635,25 @@ CAPTURE_MAX = 5
 _CAPTURED = re.compile(r"^(SubagentStop|PostToolUse)-([0-9]{1,6})\.json\Z")
 
 
+@contextlib.contextmanager
+def _capture_lock(sdir: Path):
+    # A mark is replaced on every decrement. Lock a stable file outside captures/.
+    fd = os.open(sdir / ".capture.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        until = time.monotonic() + 0.5
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    raise
+                time.sleep(0.005)
+        yield
+    finally:
+        os.close(fd)
+
+
 def capture_mark(sdir: Path, event: str, count: int) -> Path:
     """P6: `captures/<event>.mark.json` {event, left, at}: the next `count` payloads of
     `event` are kept. Raises ValueError for another event or count."""
@@ -5640,7 +5661,9 @@ def capture_mark(sdir: Path, event: str, count: int) -> Path:
             or not isinstance(count, int) or not 1 <= count <= CAPTURE_MAX:
         raise ValueError("capture: SubagentStop or PostToolUse, a count of 1 to 5")
     p = sdir / CAPTURES / f"{event}.mark.json"
-    store._write_private(p, json.dumps({"event": event, "left": count, "at": time.time()}))
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _capture_lock(sdir):
+        store._write_private(p, json.dumps({"event": event, "left": count, "at": time.time()}))
     return p
 
 
@@ -5673,17 +5696,21 @@ def _capture(event: str, raw: str, payload: dict, env) -> None:
         if sdir is None:
             return
         mark = sdir / CAPTURES / f"{name}.mark.json"
-        left = _state_json(mark).get("left")
-        if not isinstance(left, int) or isinstance(left, bool) or left < 1:
+        if not mark.exists():
             return
-        left = min(left, CAPTURE_MAX)
-        got = [int(m.group(2)) for n in os.listdir(mark.parent)
-               if (m := _CAPTURED.match(n)) and m.group(1) == name]
-        store._write_private(sdir / CAPTURES / f"{name}-{max(got, default=0) + 1}.json", raw)
-        if left <= 1:
-            mark.unlink()
-        else:
-            store._write_private(mark, json.dumps({**_state_json(mark), "left": left - 1}))
+        with _capture_lock(sdir):
+            state = _state_json(mark)
+            left = state.get("left")
+            if not isinstance(left, int) or isinstance(left, bool) or left < 1:
+                return
+            left = min(left, CAPTURE_MAX)
+            got = [int(m.group(2)) for n in os.listdir(mark.parent)
+                   if (m := _CAPTURED.match(n)) and m.group(1) == name]
+            store._write_private(mark.parent / f"{name}-{max(got, default=0) + 1}.json", raw)
+            if left == 1:
+                mark.unlink()
+            else:
+                store._write_private(mark, json.dumps({**state, "left": left - 1}))
     except Exception:                                   # noqa: BLE001 - never fails a hook
         pass
 

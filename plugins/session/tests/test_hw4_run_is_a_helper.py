@@ -536,6 +536,26 @@ def test_p6_show_lists_the_captures_and_the_mark(monkeypatch, capsys):
     assert rc == 0 and "SubagentStop-1.json" in out and "SubagentStop: 1 left" in out
 
 
+def test_simultaneous_captures_consume_different_slots():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    sdir = _session()
+    hooks.capture_mark(sdir, "PostToolUse", 3)
+    start = Barrier(4, timeout=5)
+
+    def submit(i):
+        payload = _bash_post(index=i)
+        start.wait()
+        hooks._capture("PostToolUse", json.dumps(payload), payload, os.environ)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(submit, range(4)))
+    names, marks = hooks.captures(sdir)
+    assert names == [f"PostToolUse-{i}.json" for i in (1, 2, 3)] and not marks
+    assert len({json.loads((sdir / "captures" / n).read_text())["index"] for n in names}) == 3
+
+
 def test_p6_a_fault_in_the_capture_is_swallowed(monkeypatch, capsys):
     _session()
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SID)
