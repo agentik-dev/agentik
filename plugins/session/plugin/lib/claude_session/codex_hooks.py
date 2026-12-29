@@ -187,7 +187,7 @@ def handle(event, payload, env):
 
 def dispatch(event):
     try:
-        result = handle(event, json.load(sys.stdin), os.environ)
+        result = handle(event, json.loads(hooks.read_payload(sys.stdin)), os.environ)
     except Exception as e:
         if event == "PreToolUse":
             result = hooks._deny(f"Codex guard unavailable ({type(e).__name__})", None)

@@ -157,6 +157,55 @@ def test_dispatch_never_crashes_a_tool_call(capsys, monkeypatch):
     assert json.loads(capsys.readouterr().out) == {}
 
 
+@pytest.mark.parametrize("event", ["PreToolUse", "pre-tool-use"])
+def test_dispatch_denies_a_protected_call_on_callback_error(event, capsys, monkeypatch):
+    def broken(payload):
+        raise RuntimeError(payload["detail"])
+
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"tool_name":"Edit","detail":"private"}'))
+    monkeypatch.setitem(hooks.HANDLERS, event, broken)
+    assert hooks.dispatch(event) == 0
+    reply = capsys.readouterr()
+    assert json.loads(reply.out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert event in reply.err and "private" not in reply.out + reply.err
+
+
+@pytest.mark.parametrize("event,expected", [("PostToolUse", "{}\n"), ("PreCompact", ""),
+                                             ("InstructionsLoaded", "")])
+def test_dispatch_callback_error_keeps_event_protocol(event, expected, capsys, monkeypatch):
+    def broken(payload):
+        raise RuntimeError("private")
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    monkeypatch.setitem(hooks.HANDLERS, event, broken)
+    assert hooks.dispatch(event) == 0
+    reply = capsys.readouterr()
+    assert reply.out == expected and "private" not in reply.err
+    assert bool(reply.err) == bool(expected)
+
+
+@pytest.mark.parametrize("event", ["PreToolUse", "PostToolUse", "Stop"])
+def test_dispatch_caps_input_before_parsing(event, capsys, monkeypatch):
+    stream = io.BytesIO(b"{" + b" " * 100)
+    monkeypatch.setattr("sys.stdin", stream)
+    monkeypatch.setattr(hooks, "MAX_PAYLOAD_BYTES", 10)
+    monkeypatch.setitem(hooks.HANDLERS, event, lambda p: pytest.fail("partial payload"))
+    assert hooks.dispatch(event) == 0
+    assert stream.tell() == 11
+    out = capsys.readouterr().out
+    if event == "PreToolUse":
+        assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    else:
+        assert out == ("" if event == "Stop" else "{}\n")
+
+
+def test_payload_limit_counts_utf8_bytes(monkeypatch):
+    monkeypatch.setattr(hooks, "MAX_PAYLOAD_BYTES", 2)
+    assert hooks.read_payload(io.StringIO("é")) == "é"
+    with pytest.raises(hooks.PayloadTooLarge):
+        hooks.read_payload(io.StringIO("éa"))
+
+
 def test_dispatch_survives_a_broken_handler(capsys, monkeypatch):
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO("{}"))
     monkeypatch.setitem(hooks.HANDLERS, "pre-tool-use",

@@ -30,6 +30,21 @@ def dispatch(two, tmp_path, monkeypatch, capsys, plain):
     return run
 
 
+@pytest.mark.parametrize("event", ["PreToolUse", "PreCompact", "PostToolUse"])
+def test_oversize_uses_codex_input_failure_contract(event, monkeypatch, capsys):
+    monkeypatch.setattr(codex_hooks.hooks, "MAX_PAYLOAD_BYTES", 1)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    monkeypatch.setattr(codex_hooks, "handle", lambda *a: pytest.fail("unexpected callback"))
+    rc = codex_hooks.dispatch(event)
+    reply = capsys.readouterr()
+    if event == "PreToolUse":
+        assert rc == 0 and json.loads(reply.out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    elif event == "PreCompact":
+        assert rc == 0 and not json.loads(reply.out)["continue"]
+    else:
+        assert rc == 1 and not reply.out
+
+
 def fail_writes(monkeypatch, path, error=PermissionError):
     original = store._write_private
     failures = []

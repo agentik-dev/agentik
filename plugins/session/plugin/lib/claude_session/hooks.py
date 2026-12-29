@@ -5715,6 +5715,23 @@ def _capture(event: str, raw: str, payload: dict, env) -> None:
         pass
 
 
+MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
+
+
+class PayloadTooLarge(ValueError):
+    """The host sent more than one hook can inspect."""
+
+
+def read_payload(stream) -> str:
+    """Bound the read before decoding. Embedded callers may have only a text stream."""
+    data = getattr(stream, "buffer", stream).read(MAX_PAYLOAD_BYTES + 1)
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if len(data) > MAX_PAYLOAD_BYTES:
+        raise PayloadTooLarge
+    return data.decode("utf-8")
+
+
 def dispatch(event: str) -> int:
     """Read the payload on stdin, print JSON on stdout.
 
@@ -5731,15 +5748,26 @@ def dispatch(event: str) -> int:
         harness.rotate(resolver.state_dir(os.environ))
     except Exception:            # noqa: BLE001 - a measure never fails a hook
         pass
+    oversized = False
     raw = ""
     try:
-        raw = sys.stdin.read()
+        raw = read_payload(sys.stdin)
         payload = json.loads(raw or "{}")
         if not isinstance(payload, dict):
             payload = {}
+    except PayloadTooLarge:
+        oversized = True
+        payload = {}
     except Exception:            # a bad encoding, bad JSON, a payload too deep to parse
         payload = {}
     harness.note_call(event, payload)   # hk1-hook-log: the row's sid, agent, trigger
+    if oversized:
+        # No tool identity is reliable in a truncated payload. Never pass it to a guard.
+        if event in harness.PRE_TOOL:
+            print(json.dumps(_deny("agentik-session: hook input exceeds the byte limit", None)))
+        elif event not in SILENT and event not in QUIET_PASS:
+            print("{}")
+        return 0
     if event in CAPTURE_EVENTS:  # hw4 P6: never raises, changes nothing printed
         _capture(event, raw, payload, os.environ)
     if event not in ("subagent-stop", "SubagentStop"):
@@ -5748,6 +5776,9 @@ def dispatch(event: str) -> int:
         out = HANDLERS[event](payload)
     except Exception as e:       # s2-hook-fail-closed R2: a gated tool's PreToolUse denies
         out = _dispatch_failed(event, payload, e)
+        if event in HANDLERS and event not in SILENT and event not in QUIET_PASS:
+            with contextlib.suppress(OSError, ValueError):
+                print(f"agentik-session: {event} handler failed", file=sys.stderr)
     if (event in SILENT and not (event in ("subagent-stop", "SubagentStop", "stop", "Stop")
             and out.get("decision") == "block")
             and not (event in ("stop", "Stop") and isinstance(out, dict)    # s2-stop-hook R2:
