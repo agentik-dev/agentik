@@ -17,27 +17,20 @@ import os
 import shlex
 import shutil
 import io
-import signal
-import subprocess
+from subprocess import TimeoutExpired as Timeout
 
 from agentik_term import term
 
-from . import discover, gaps, inprocess, table
+from . import discover, gaps, inprocess, proc, table
 from .activity import activity
 
 OUT_BYTES = 1 << 20
-# seconds the pipes of a child killed at its wall are still read
-REAP = 3
 # the kinds no checker reads today, whose files get a note (c1 R5); the kinds a host loads
 # are read by check's own rules (gaps.py, packet c2-gaps R5)
 UNCHECKED = ("design",)
 STATUSES = ("fail", "unknown", "warn", "note", "ok")
 # characters of a row's detail the text form shows; --json keeps it whole (c2-gaps R6, n4)
 DETAIL_CUT = 300
-
-
-class Timeout(Exception):
-    pass
 
 
 def child_env(env):
@@ -50,33 +43,7 @@ def child_env(env):
 def bounded(argv, cwd, env, wall, cap=OUT_BYTES):
     """(exit, stdout, stderr) of `argv`, killed with its process group at `wall` seconds; each
     stream is cut at `cap` bytes."""
-    child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             start_new_session=True)
-    try:
-        out, err = child.communicate(timeout=wall)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            child.communicate(timeout=REAP)
-        except subprocess.TimeoutExpired:
-            # a process that left the group holds a pipe: the pipes are let go, and the child,
-            # the group's leader and killed with it, is waited for
-            for pipe in (child.stdout, child.stderr):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-            try:
-                child.wait(timeout=REAP)
-            except subprocess.TimeoutExpired:
-                pass
-        raise Timeout()
-    decode = lambda b: b[:cap].decode("utf-8", errors="replace")
-    return child.returncode, decode(out), decode(err)
+    return proc.run(argv, env, wall, cap, cwd=cwd).text()
 
 
 def row(repo, run, status, detail, remedy=None, line=None, command=None, kind=None, about=None):

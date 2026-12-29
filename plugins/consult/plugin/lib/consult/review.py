@@ -21,14 +21,12 @@ import os
 import re
 import shlex
 import shutil
-import signal
-import subprocess
 import sys
 import tempfile
 
 from agentik_term import term
 
-from . import check, discover, gaps, table
+from . import check, discover, gaps, proc, table
 from .activity import activity
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -150,43 +148,6 @@ def word_room(argv, env):
     if sys.platform.startswith("linux"):
         room = min(room, LINUX_WORD - 1)
     return max(room, 0)
-
-
-def end_group(pid):
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        pass
-
-
-def run_harness(argv, cwd, env, wall, cap):
-    """check.bounded's run, in its own process group, and that group ended at the harness's exit
-    too, before the after-hash, so a child it left behind in the group writes nothing later
-    (n14). A child that leaves the group is out of reach and is not ended."""
-    child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             start_new_session=True)
-    try:
-        out, err = child.communicate(timeout=wall)
-    except subprocess.TimeoutExpired:
-        end_group(child.pid)
-        try:
-            child.communicate(timeout=check.REAP)
-        except subprocess.TimeoutExpired:
-            for pipe in (child.stdout, child.stderr):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-            try:
-                child.wait(timeout=check.REAP)
-            except subprocess.TimeoutExpired:
-                pass
-        raise check.Timeout()
-    # the group keeps the leader's id while any member lives, so no other process holds it
-    end_group(child.pid)
-    decode = lambda b: b[:cap].decode("utf-8", errors="replace")  # noqa: E731
-    return child.returncode, decode(out), decode(err)
 
 
 # --- the reply ---------------------------------------------------------------------------------
@@ -696,7 +657,7 @@ def ask(top, rel, kind, prompt_of, base, ctx):
     try:
         argv = harness_argv(exe, cwd, prompt)
         try:
-            code, out, err = run_harness(argv, cwd, env, ctx["wall"], REPLY_BYTES + 1)
+            result = proc.run(argv, env, ctx["wall"], REPLY_BYTES, cwd=cwd, end_group=True)
         except check.Timeout:
             return file_row(top, rel, kind, "unknown", "%s gave no reply inside its wall of %d s"
                             % (HARNESS, ctx["wall"])), None
@@ -706,17 +667,22 @@ def ask(top, rel, kind, prompt_of, base, ctx):
     finally:
         shutil.rmtree(cwd, ignore_errors=True)
     raw = base + ".reply.txt"
-    whole = out.encode("utf-8")
-    if code == 0 and len(whole) > REPLY_BYTES:
-        write_bytes(raw, whole[:REPLY_BYTES])
+    if result.code == 0 and result.out_cut:
+        write_bytes(raw, result.stdout)
         return file_row(top, rel, kind, "unknown", "%s's reply is over 1 MiB, so it was not read; "
                         "its first 1 MiB is kept in %s" % (HARNESS, raw), output=raw), None
-    if code != 0:
+    if result.code != 0:
+        code, out, err = result.text()
         said = next(iter(table.lines(err) + table.lines(out)), "")
-        write_text(raw, out + err)
+        write_bytes(raw, result.stdout + result.stderr)
         return file_row(top, rel, kind, "unknown", "%s exited %d%s; its output is kept in %s"
                         % (HARNESS, code, ": " + said if said else "", raw), output=raw), None
-    return None, out
+    try:
+        return None, result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        write_bytes(raw, result.stdout)
+        return file_row(top, rel, kind, "unknown", "%s gave invalid UTF-8; its raw reply is "
+                        "kept in %s" % (HARNESS, raw), output=raw), None
 
 
 def review_file(top, rel, kind, rows, ctx):

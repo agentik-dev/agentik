@@ -27,13 +27,12 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 
 from agentik_term import term
 
-from . import VERSION
+from . import VERSION, proc
 from .activity import activity
 from .review import HARNESS, HARNESS_REMEDY
 from .table import REMEDY, TOOLS
@@ -61,18 +60,9 @@ def _home(env):
 def bounded(argv, env, timeout=None):
     """(exit code, stdout as text) of `argv`, in a session of its own, stdin /dev/null and
     stderr dropped; its process group is killed at `timeout` and TimeoutExpired raised."""
-    child = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, env=dict(env), start_new_session=True)
-    try:
-        data, _ = child.communicate(timeout=TIMEOUT if timeout is None else timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        child.communicate()
-        raise
-    return child.returncode, data[:OUT_BYTES].decode("utf-8", errors="replace")
+    result = proc.run(argv, env, TIMEOUT if timeout is None else timeout, OUT_BYTES,
+                      capture_stderr=False)
+    return result.code, result.stdout.decode("utf-8", "replace")
 
 
 def check_python(version=None, prefix=None):

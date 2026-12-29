@@ -24,7 +24,7 @@ import shutil
 import stat
 import tempfile
 
-from . import check, review, table
+from . import check, proc, review, table
 
 KIND = review.LEDGER
 # the ledger tool as a person types it through the suite's command
@@ -110,16 +110,16 @@ def run_audit(path, top, env, tops):
     if not exe:
         return None, "audit: " + why, False
     try:
-        code, out, err = check.bounded(audit_argv(exe, path), top, check.child_env(env),
-                                       table.WALL, cap=check.OUT_BYTES + 1)
+        result = proc.run(audit_argv(exe, path), check.child_env(env), table.WALL,
+                          check.OUT_BYTES, cwd=top)
+        code, out, err = result.text()
     except check.Timeout:
         return None, "audit: no answer inside its wall of %d s" % table.WALL, False
     except OSError as exc:
         return None, "audit: could not start: %s" % (exc.strerror or exc), False
     if code == 0 and out.strip():
-        data = out.encode("utf-8", "surrogateescape")
-        if len(data) > check.OUT_BYTES:
-            return data[:check.OUT_BYTES].decode("utf-8", errors="ignore"), None, True
+        if result.out_cut:
+            return result.stdout.decode("utf-8", errors="ignore"), None, True
         return out, None, False
     return None, "audit: " + sentence(code, out, err), False
 
