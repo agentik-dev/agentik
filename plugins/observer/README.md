@@ -168,8 +168,8 @@ Never `claude`, never a relay binary, never `tmux`, never a signal, never a writ
 
 ## Design of record
 
-[`design/observer-r1.md`](/design/observer-r1.md): the sources, the verdicts and their order, the report, the cursor, the findings, the guard, and the acceptance criteria.
-The decisions in force are in [`DECISIONS.md`](/DECISIONS.md).
+[`design/observer-r1.md`](https://github.com/agentik-dev/agentik/blob/main/plugins/observer/design/observer-r1.md): the sources, the verdicts and their order, the report, the cursor, the findings, the guard, and the acceptance criteria.
+The decisions in force are in [`DECISIONS.md`](https://github.com/agentik-dev/agentik/blob/main/plugins/observer/DECISIONS.md).
 
 ## Tests
 

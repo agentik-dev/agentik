@@ -4,7 +4,7 @@ hide: [toc]
 
 # Sources
 
-Every source behind this site, one line each, grouped by evidence level: the sources its pages cite, and the further sources the research notes read. The 430 lines come from 469 notes in the repository's `research/sources/` folder, which record what was opened and when.[^notes]
+Every source behind this site, one line each, grouped by evidence level: the sources its pages cite, and the further sources the research notes read. The 431 lines come from 470 notes in the repository's `research/sources/` folder, which record what was opened and when.[^notes]
 
 A web source is one line per address, so a second note on the same address joins its line. A repository source is one line per repository, paths and commit, so a file read at two commits is on two lines: the notes read 61 files and 15 folders at two or more commits. Each line gives the author or organization, the title, the date the source states, where it was read, and one line of what it says. The browse below filters the lines by level, kind, question, year and the page that cites each one. A source that states no publication date sits under the year "undated", even when its note records when it was read.
 
@@ -315,7 +315,7 @@ Issue reporters and unsigned pages are not named in the text. An issue in a pers
 
 ## Our use: the agentik repositories
 
-146 lines by kind: repository 146.
+147 lines by kind: repository 147.
 
 - agentik-dev, "a static include file a repo ships (include r1)", 2026-10-11. [agentik-respeak `design/include-r1.md` @ 319f060](https://github.com/agentik-dev/agentik-respeak/blob/319f060/design/include-r1.md). Status line: design r1, 2026-10-11, docs only, from the owner's ruling of that day made after a study of Claude Code mods.
 - agentik-dev, "ADV6, ADV10 and ADV11: three adversarial reviews of agentik-session (design/review-adv6.md, review-adv10.md, review-adv11.md)", 2026-09-23. agentik-dev/agentik-session, `design/review-adv6.md, design/review-adv10.md, design/review-adv11.md`, at [e7f0723](https://github.com/agentik-dev/agentik-session/tree/e7f0723). ADV6-3 (medium): every hook ran the live checkout, or the current directory's tree. Adding a conflict marker to a copy of `meter.py` made the wrapper exit 1 with `SyntaxError` on `hook PostToolUse`, so one bad merge …
@@ -426,6 +426,7 @@ Issue reporters and unsigned pages are not named in the text. An issue in a pers
 - agentik-dev, "The twelve components in the unified repository", undated. [agentik `components.tsv` @ e5fefd36f](https://github.com/agentik-dev/agentik/blob/e5fefd36f/components.tsv).
 - agentik-dev, "UX1: the printed surface at a6a2eba", undated. [agentik-relay `design/ux-review.md` @ a326550](https://github.com/agentik-dev/agentik-relay/blob/a326550/design/ux-review.md). Packet UX1 reviewed the human lines of `plan`, `run`, `status`, `report`, `doctor`, `resume` and `attach` against a seven-point checklist, including: the first line says what state the night is in.
 - agentik-dev, "What is left open, none of it blocking (NICE_TO_HAVE.md of the respeak repository)", 2026-10-13. [agentik-respeak `NICE_TO_HAVE.md` @ eb7d642](https://github.com/agentik-dev/agentik-respeak/blob/eb7d642/NICE_TO_HAVE.md). Lines 11-18 are the include-file work (`/respeak:include`, `/respeak:init`) and its review rounds, unchanged in substance from the earlier survey at 319f060:.
+- agentik-dev, "What the Session charter summary shows", undated. [agentik `plugins/session/plugin/lib/claude_session/charter.py` @ e5fefd36f](https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/charter.py).
 - agentik-dev (the owner's facts, written into the brief), "The site sitting's brief, section "The owner's record"", 2026-10-14. [agentik-site `history/sessions/PROMPT-2026-10-14-cloud-site.md` @ 576aaa1](https://github.com/agentik-dev/agentik-site/blob/576aaa1/history/sessions/PROMPT-2026-10-14-cloud-site.md). The section gives facts from the owner's private repositories, read on 2026-10-14, with generic names to use. Its evidence level is our use.
 - agentik-dev (the suite owner), ".hygiene-allow: hygiene exceptions", undated. [agentik-commons `.hygiene-allow` @ e456f4b](https://github.com/agentik-dev/agentik-commons/blob/e456f4b/.hygiene-allow). Format: `<path-glob>: <group>[,<group>]`, `*` inside one path segment, and every row sits under a reason comment (packet ruling 6).
 - agentik-dev (the suite owner), "agentik (marketplace)", undated. [agentik-commons `.claude-plugin/marketplace.json` @ e456f4b](https://github.com/agentik-dev/agentik-commons/blob/e456f4b/.claude-plugin/marketplace.json). A marketplace named `agentik`, owner `agentik-dev`, with five plugin entries: session, decisions, respeak, relay and agents.

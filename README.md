@@ -1,15 +1,17 @@
 # agentik
 
-`agentik` is the unified repository for the agentik suite: nine plugins, two shared Python packages, and the documentation site.
-Agentik helps a coding session pick up the right work after a restart and lets you check what ran before accepting changes. Session supports Claude Code, Codex, Antigravity and Auggie. Each host has different setup and restart behavior.
+The [Agentik](https://github.com/agentik-dev) suite includes nine plugins, two shared Python packages and the documentation site.
+Use it when a coding session needs to pick up the right work after a restart or you need to check what ran before accepting changes.
+Session supports Claude Code, Codex, Antigravity and Auggie. Each host has different setup and restart behavior.
 
-## Try Agentik
-
-From this checkout, preview the Claude Code installation with Git and Python 3.9 or later.
+On macOS with Git and Python 3.9 or later, start in the folder containing the clone and preview the Claude Code installation.
 
 ```sh
+cd agentik
 ./plugins/harness/setup --host claude --dry-run
 ```
+
+## Check the plan
 
 Read the plan for blocked steps. The default Claude selection includes Session, Decisions and Agents. If the plan matches what you want, repeat it without `--dry-run` and review the confirmation. Put `~/.local/bin` on PATH, then run `agentik doctor` to check the installation and `agentik status` to inspect work.
 

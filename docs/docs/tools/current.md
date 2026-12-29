@@ -35,7 +35,7 @@ Setup and Session answer different questions. Setup targets Claude Code, Antigra
 | Antigravity | `agentik session run --harness agy --dry-run` | Session delegates rotation to Harness. Check the installed driver. |
 | Auggie | `agentik session run --harness auggie --dry-run` | The preview can name a driver even when that driver is absent. |
 
-For Codex, start in a project with a charter under `history/sittings/`. Check the goal, limits and next action with `agentik session charter show .`. Preview the launch before starting it.[^codex]
+For Codex, start in a project with a charter under `history/sittings/`. Run `agentik session charter show .` to see the selected charter, next action and any waits. If the project appears under `skipped`, resolve the reason first. Open the charter itself to check the goal and limits. The launch preview can print a command even when the charter is missing.[^charter][^codex][^run]
 
 ```text
 agentik session run --harness codex --dry-run
@@ -71,6 +71,7 @@ Observer watches Claude Code, Antigravity and Auggie. Use Session for Codex read
 [^cli]: agentik-dev/agentik, "plugins/harness/plugin/lib/agentik_suite/cli.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/harness/plugin/lib/agentik_suite/cli.py>.
 [^harness]: agentik-dev/agentik, "plugins/harness/README.md", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/harness/README.md>.
 [^run]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/cli.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/cli.py>.
+[^charter]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/charter.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/charter.py>.
 [^codex]: agentik-dev/agentik, "plugins/session/CODEX.md", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/CODEX.md>.
 [^resume]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/resume.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/resume.py>.
 [^registry]: agentik-dev/agentik, "plugins/harness/plugin/lib/public.json", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/harness/plugin/lib/public.json>.

@@ -84,12 +84,12 @@ Configuration resolves from layers, and the layer nearest the target wins:
 | provider | the `respeak` section of `agentik-session`'s resolved file (major 2) | the session's tone; optional |
 | invocation | `/respeak:respeak bluf`, `--mode`, `--set` | this one render |
 
-Folder, user, and provider layers set tone only; `gate.enabled`, `gate.include`, `gate.exclude` and `never_compress` are project-only. The knobs are tone axes (formality, directness, confidence), `tech_level` 1–5 with audience profiles, and per-mode sentence budgets. They live in [`plugin/config/respeak.config.yaml`](/plugin/config/respeak.config.yaml). The contract and worked examples: [`plugin/docs/config-layers.md`](/plugin/docs/config-layers.md); a runnable tree: [`examples/layered/`](/examples/layered/).
+Folder, user, and provider layers set tone only; `gate.enabled`, `gate.include`, `gate.exclude` and `never_compress` are project-only. The knobs are tone axes (formality, directness, confidence), `tech_level` 1–5 with audience profiles, and per-mode sentence budgets. They live in [`plugin/config/respeak.config.yaml`](https://github.com/agentik-dev/agentik/blob/main/plugins/respeak/plugin/config/respeak.config.yaml). The contract and worked examples: [`plugin/docs/config-layers.md`](https://github.com/agentik-dev/agentik/blob/main/plugins/respeak/plugin/docs/config-layers.md); a runnable tree: [`examples/layered/`](https://github.com/agentik-dev/agentik/tree/main/plugins/respeak/examples/layered).
 
 ## Design of record
 
-- [`docs/architecture.md`](/docs/architecture.md): the translator, the corpus, the layers, the callers.
-- [`docs/references.md`](/docs/references.md): the published sources behind each design concept.
+- [`docs/architecture.md`](https://github.com/agentik-dev/agentik/blob/main/plugins/respeak/docs/architecture.md): the translator, the corpus, the layers, the callers.
+- [`docs/references.md`](https://github.com/agentik-dev/agentik/blob/main/plugins/respeak/docs/references.md): the published sources behind each design concept.
 - `research/`: the source studies; they keep their words, the machine lane's included.
 - `design/packets/`: one build packet per change, with its rulings and acceptance lines; `r19-cut.md` is the cut.
 - `history/sittings/`: one charter per working session.
@@ -127,7 +127,7 @@ A confident wrong BLUF is worse than the raw transcript. `never_compress` and th
 
 ## Status
 
-Status: version `0.19.3`, rendered `2026-12-10`, `487` unittest cases and `6` bash suites.
+Status: version `0.19.3`, rendered `2026-12-28`, `487` unittest cases and `6` bash suites.
 
 | Surface | State |
 |---|---|
@@ -180,7 +180,7 @@ research/                  11 source studies, 4 synthesis passes
 
 Third-party material: the research notes summarize published sources under
 their own terms, with links. The catalog of AI-writing tells condensed in
-[`research/sources/deai-language-landscape.md`](/research/sources/deai-language-landscape.md)
+[`research/sources/deai-language-landscape.md`](https://github.com/agentik-dev/agentik/blob/main/plugins/respeak/research/sources/deai-language-landscape.md)
 §1 derives from Wikipedia's
 ["Signs of AI writing"](https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing)
 by Wikipedia contributors (CC BY-SA 4.0). That section is available under

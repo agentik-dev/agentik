@@ -26,7 +26,7 @@ You keep starting each host the native way; `agentik harness sync` translates on
 
 ## Codex and the setup hosts
 
-Session can launch Codex through `agentik session run --harness codex`. Preview host integration with `agentik harness sync --host codex --dry-run`. Check readiness with `agentik session doctor --host codex --json`. The setup host selector below has a different scope. See the [Codex guide](../session/CODEX.md).
+Session can launch Codex through `agentik session run --harness codex`. Preview host integration with `agentik harness sync --host codex --dry-run`. Check readiness with `agentik session doctor --host codex --json`. The setup host selector below has a different scope. See the [Codex guide](https://github.com/agentik-dev/agentik/blob/main/plugins/session/CODEX.md).
 
 ### How the three setup hosts fit together
 
@@ -223,7 +223,7 @@ For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `C
 
 Stdlib `unittest`, run under both Python 3.12 and macOS `/usr/bin/python3` (3.9 floor) with a cleared environment and temp `HOME`, `XDG_CONFIG_HOME`, and `XDG_STATE_HOME`:
 
-| Class in [tests/](/tests/) | What it pins |
+| Class in [tests/](https://github.com/agentik-dev/agentik/tree/main/plugins/harness/tests) | What it pins |
 | --- | --- |
 | `YamlAndLayersTest` | nested maps, lists, multiline `>-` blocks, and five-layer preference precedence |
 | `BandAndMeterTest` | `steady`, `paced`, `conserve`, and `reserve` transitions, `claude` (`3p-*`) vs `gemini` model bucket routing, live nested `buckets[]` schema, sleep math, and `OK` / `CHECKPOINT` / `RESPAWN` marks |
@@ -244,7 +244,7 @@ Stdlib `unittest`, run under both Python 3.12 and macOS `/usr/bin/python3` (3.9 
 ## Conventions shared with the sibling plugins
 
 This tool is built to the same conventions as its siblings, the agentik guide (`GUIDE.md` in agentik-commons).
-`scripts/agentik` (the front door), `scripts/hygiene` (the name and path lint), `scripts/recordlint`, `scripts/readme-top`, `scripts/bounded`, `scripts/plugin-version-check`, and `scripts/plugin-description-bytes` are vendored from agentik-commons, their sha256 pinned in `scripts/vendored.sha256`, which `make check` verifies; `scripts/doclint` (charters, packets, links) is byte-identical across them, pinned by hash in the [Makefile](/Makefile).
+`scripts/agentik` (the front door), `scripts/hygiene` (the name and path lint), `scripts/recordlint`, `scripts/readme-top`, `scripts/bounded`, `scripts/plugin-version-check`, and `scripts/plugin-description-bytes` are vendored from agentik-commons, their sha256 pinned in `scripts/vendored.sha256`, which `make check` verifies; `scripts/doclint` (charters, packets, links) is byte-identical across them, pinned by hash in the [Makefile](https://github.com/agentik-dev/agentik/blob/main/plugins/harness/Makefile).
 `scripts/hygiene` keeps only generic patterns. The private ones (a person, a private repo, a host, a domain) live outside it, in `$AGENTIK_HYGIENE_PRIVATE` or `~/.config/agentik/hygiene-private.tsv`, `group<TAB>regex` rows.
 Without it the scan warns once and runs the generic groups; `--require-private` exits 2.
 Each README is rendered from its source, and the sidecar `design/readme/rendered.sha256` holds the two hashes `make check` reads.
@@ -270,7 +270,7 @@ Status: version `0.5.63`, rendered `2026-12-26`, `936` unittest cases.
 | Same-pane terminal supervisor (`session`) | Working |
 | Suite plug (`describe`, `describe config`, `doctor`, `install-cli`) | Working |
 
-The decisions in force are in [DECISIONS.md](/DECISIONS.md), rendered into [CLAUDE.md](/CLAUDE.md) and [AGENTS.md](/AGENTS.md).
+The decisions in force are in [DECISIONS.md](https://github.com/agentik-dev/agentik/blob/main/plugins/harness/DECISIONS.md), rendered into [CLAUDE.md](https://github.com/agentik-dev/agentik/blob/main/plugins/harness/CLAUDE.md) and [AGENTS.md](https://github.com/agentik-dev/agentik/blob/main/plugins/harness/AGENTS.md).
 
 ## Layout
 
