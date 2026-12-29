@@ -105,7 +105,22 @@ def _scan(mod, top, prefix, owner, names, root_allow):
     else:
         entries = mod.parse_allow(root_allow, mod.ALLOW_FILE, groups, bool(private))
     declared = mod.tree_declares(folder, None) or (not prefix and mod.declares(root_allow))
-    result = mod.scan(folder, entries, compiled, declared)
+    # Discovery can predate this scan by several checker runs. Observe the
+    # scanner's own enumeration inside the serial as_child call. A second
+    # listing could differ again. Restore the cached module on every exit.
+    listed = set()
+    files = mod.files
+
+    def inventory(repo):
+        paths = files(repo)
+        listed.update(os.path.join(prefix, path) for path in paths)
+        return paths
+
+    mod.files = inventory
+    try:
+        result = mod.scan(folder, entries, compiled, declared)
+    finally:
+        mod.files = files
     rows = []
     for hit in result["files"]:
         path = os.path.join(prefix, hit["path"])
@@ -114,7 +129,7 @@ def _scan(mod, top, prefix, owner, names, root_allow):
         if not prefix and hit["group"] == "sibling" and _names_only(mod, top, path, compiled, names):
             continue
         rows.append(("fail", "%s: %s, %s line(s)" % (path, hit["group"], hit["lines"]), None))
-    return table.Found(bool(rows), rows, "clean in this scope")
+    return table.Found(bool(rows), rows, "clean in this scope"), listed
 
 
 def checks(repo, env, execute, row):
@@ -130,14 +145,13 @@ def checks(repo, env, execute, row):
     def owner(path):
         return next((p for p in prefixes if path.startswith(p + "/")), "")
 
-    completed = set()
+    completed = {}
 
     def call(mod, run):
         prefix = run.about if run.about != "." else ""
         try:
             allow = "" if prefix else _index(repo.top, env, mod.ALLOW_FILE) or ""
-            result = _scan(mod, repo.top, prefix, owner, names, allow)
-            completed.add(prefix)
+            result, completed[prefix] = _scan(mod, repo.top, prefix, owner, names, allow)
             return result
         except Incomplete as exc:
             raise table.Usage(str(exc)) from None
@@ -156,8 +170,18 @@ def checks(repo, env, execute, row):
         if not prefix and missing:
             rows.append(row(repo, run, "unknown", missing + ". Scanning without component scopes."))
         results, _ = execute(repo, checker, run, env)
-        rows.extend(results)
-        if prefix in completed:
+        scanned = completed.pop(prefix, None)
+        if scanned is not None:
+            missing_count = 0
             for f in reads:
-                f.read.append("hygiene")
+                if f.rel in scanned:
+                    f.read.append("hygiene")
+                else:
+                    missing_count += 1
+            if missing_count:
+                results = [r for r in results if r["status"] != "ok"]
+                results.append(row(repo, run, "unknown",
+                                   "%d discovered file(s) missing from the hygiene scan. "
+                                   "Check the working tree and run again." % missing_count))
+        rows.extend(results)
     return rows

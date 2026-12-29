@@ -126,3 +126,57 @@ exec /usr/bin/git "$@"
                             for r in payload["checks"]))
         self.assertTrue(any(r["status"] == "fail" and r["checker"] == "hygiene"
                             for r in payload["checks"]))
+
+    def test_component_coverage_tracks_the_scanners_file_list(self):
+        from consult import check, components, inprocess
+
+        top = self.sample()
+        repo = discover.Repo(top, self.env)
+        scanner = inprocess.load("hygiene")
+        files = scanner.files
+
+        def run():
+            rows = components.checks(repo, self.env, check.in_process, check.row)
+            self.assertIs(scanner.files, files)
+            covered = {f.rel for f in repo.files if "hygiene" in f.read}
+            self.assertIn("lib/sub/bad.txt", covered)
+            self.assertTrue(any(r["status"] == "fail" and "bad.txt" in r["detail"] for r in rows))
+            missing = {r["file"] for r in rows if r["status"] == "unknown"}
+            return covered, missing
+
+        covered, missing = run()
+        self.assertIn("lib/ok.txt", covered)
+        self.assertFalse(missing)
+        # The file still exists, but Git stops listing it after discovery.
+        write(top, {"lib/.gitignore": "/ok.txt\n"})
+        covered, missing = run()
+        self.assertNotIn("lib/ok.txt", covered)
+        self.assertIn("lib/sub/ok.txt", covered)
+        self.assertEqual(missing, {"lib"})
+        write(top, {"lib/.gitignore": "ok.txt\n"})
+        covered, missing = run()
+        self.assertNotIn("lib/ok.txt", covered)
+        self.assertNotIn("lib/sub/ok.txt", covered)
+        self.assertEqual(missing, {"lib", "lib/sub"})
+        os.unlink(os.path.join(top, "lib/.gitignore"))
+        os.unlink(os.path.join(top, "lib/sub/ok.txt"))
+        covered, missing = run()
+        self.assertIn("lib/ok.txt", covered)
+        self.assertNotIn("lib/sub/ok.txt", covered)
+        self.assertEqual(missing, {"lib/sub"})
+
+    def test_failed_scan_restores_the_cached_scanner_and_clears_coverage(self):
+        from consult import check, components, inprocess
+
+        repo = discover.Repo(self.sample(), self.env)
+        scanner = inprocess.load("hygiene")
+        files = scanner.files
+        components.checks(repo, self.env, check.in_process, check.row)
+        self.assertTrue(any("hygiene" in f.read for f in repo.files))
+        with mock.patch.object(scanner, "files", side_effect=scanner.Failure("unavailable")) as failed:
+            rows = components.checks(repo, self.env, check.in_process, check.row)
+            self.assertIs(scanner.files, failed)
+            self.assertEqual(failed.call_count, 3)
+        self.assertIs(scanner.files, files)
+        self.assertEqual([r["status"] for r in rows], ["unknown"] * 3)
+        self.assertFalse(any("hygiene" in f.read for f in repo.files))
