@@ -60,7 +60,7 @@ def test_restart_validates_snapshot_before_spawn(brief, how):
         elif how == "linked":
             path.symlink_to(source)
         with pytest.raises(assignment.Refused):
-            binding.reserve(new, lambda: pytest.fail("used corrupt snapshot"))
+            binding.reserve(new, lambda writer: pytest.fail("used corrupt snapshot"))
 
 
 def test_refuse_invalid_progress_and_hold_uncertain_publish(brief, monkeypatch):

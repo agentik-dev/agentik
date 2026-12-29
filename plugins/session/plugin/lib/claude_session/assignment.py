@@ -5,6 +5,7 @@ to reclaim a crashed supervisor's child or substitute a queue handoff.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -130,11 +131,38 @@ def _identity(cwd):
     return info.st_dev, info.st_ino
 
 
+@contextmanager
+def _private_writer(cwd):
+    """Use the queue's directory lock, with an explicit descriptor for a cooperating child.
+
+    checkout_writer.hold keeps its descriptor private. Here the child must retain a
+    copy until exit. Never explicitly unlock the shared open file description.
+    """
+    try:
+        root = checkout_writer._root(cwd)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except (OSError, RuntimeError) as exc:
+        raise checkout_writer.Unavailable("Cannot verify the checkout.") from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            identity = info.st_dev, info.st_ino
+            if identity != _identity(cwd):
+                raise checkout_writer.Unavailable("Checkout changed during binding.")
+        except (OSError, RuntimeError) as exc:
+            raise checkout_writer.Unavailable("Cannot acquire the checkout writer lock.") from exc
+        yield fd, identity
+    finally:
+        os.close(fd)
+
+
 class Binding:
     """One supervisor holds the writer lock, the pinned revision and current claim."""
 
-    def __init__(self, directory, name, cwd, identity, host, data, state, parent, marker):
+    def __init__(self, directory, name, cwd, identity, host, data, state, parent, marker, writer):
         self._lock = threading.Lock()
+        self._writer = writer
         self._directory = directory
         self._cwd = cwd
         self._identity = identity
@@ -219,13 +247,13 @@ class Binding:
         return snapshot
 
     def reserve(self, claim, spawn):
-        """Serialize the adapter's single child start with the supervisor's stop."""
+        """The adapter passes the borrowed writer descriptor to this child only."""
         with self._lock:
             self._require(claim, "bound")
             self._advance(claim, "starting")
             # A failed spawn may have created a child. Keep the checkout marker.
             self._claim = None
-            self._child, self._channel = spawn()
+            self._child, self._channel = spawn(self._writer)
             self._advance(claim, "starting")
             return self._child, self._channel
 
@@ -241,7 +269,9 @@ class Binding:
                 raise Refused("Wrong private child or channel.")
             # Fixed nonce, length-prefixed authority, then optional progress to EOF.
             payload = bytes.fromhex(claim.nonce) + len(brief).to_bytes(4, "big") + brief + progress
-            expected = hashlib.sha256(child.pid.to_bytes(8, "big") + payload).digest()
+            device, inode = self._identity
+            owner = f"{child.pid}:{device}:{inode}:".encode("ascii")
+            expected = hashlib.sha256(owner + payload).digest()
             deadline = time.monotonic() + timeout
             receipt = bytearray()
             try:
@@ -390,8 +420,7 @@ def bind(cwd, env, host, source):
     """Bind under checkout exclusion. No child or source path in persisted metadata."""
     if host not in ("claude", "codex"):
         raise Refused("Unsupported private assignment host.")
-    with checkout_writer.hold(cwd):
-        identity = _identity(cwd)
+    with _private_writer(cwd) as (writer, identity):
         data = read_brief(source)
         root = resolver.state_dir(env) / "assignments"
         with _directory(root, checkout=identity) as parent:
@@ -408,9 +437,8 @@ def bind(cwd, env, host, source):
             directory = os.open(name, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
             try:
                 binding = Binding(directory, name, Path(cwd).resolve(), identity, host,
-                                  data, root.parent, parent, active)
-                # A crash releases the advisory lock. Keep a durable hold until
-                # this supervisor proves a terminal outcome under that same lock.
+                                  data, root.parent, parent, active, writer)
+                # The marker also survives a crash before spawning or after child exit.
                 _publish(parent, active, name.encode())
                 try:
                     yield binding

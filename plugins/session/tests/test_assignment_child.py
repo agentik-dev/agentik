@@ -13,7 +13,7 @@ def status(claim):
     return json.loads((private_root() / claim.assignment / "binding.json").read_bytes())
 
 
-@pytest.mark.parametrize("mode", ["wrong-child", "wrong-revision", "wrong-generation", "missing", "silent"])
+@pytest.mark.parametrize("mode", ["wrong-child", "wrong-checkout", "wrong-revision", "wrong-generation", "missing", "silent"])
 def test_no_receipt_no_rotation(brief, mode):
     repo, source = brief
     with assignment.bind(repo, os.environ, "codex", source) as binding:
@@ -35,7 +35,7 @@ def test_generation_ack_and_exit(brief, host):
         with reserved(binding, first) as (proc, pipe):
             assert status(first)["status"] == "starting"
             with pytest.raises(assignment.Refused):
-                binding.reserve(first, lambda: pytest.fail("duplicate"))
+                binding.reserve(first, lambda writer: pytest.fail("duplicate"))
             binding.acknowledge(first, proc, pipe)
             assert status(first)["status"] == "acknowledged"
             assert status(first)["pid"] == proc.pid

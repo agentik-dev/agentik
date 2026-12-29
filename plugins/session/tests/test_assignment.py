@@ -84,6 +84,14 @@ def test_input_refusals(brief, kind):
         assignment.read_brief(path)
 
 
+def test_queue_writer_holds_private_start_before_snapshot(brief):
+    repo, source = brief
+    with checkout_writer.hold(repo), pytest.raises(checkout_writer.Unavailable):
+        with assignment.bind(repo, os.environ, "claude", source):
+            pytest.fail("queue writer already present")
+    assert not private_root().exists()
+
+
 @pytest.mark.parametrize("host", ["claude", "codex"])
 def test_private_rotation(brief, host):
     repo, source = brief
@@ -154,7 +162,7 @@ def test_uncertain_publication_disarms(brief, monkeypatch):
             raise OSError("full")
         monkeypatch.setattr(os, "replace", fail)
         with pytest.raises(OSError):
-            binding.reserve(claim, lambda: pytest.fail("start after failed write"))
+            binding.reserve(claim, lambda writer: pytest.fail("start after failed write"))
         with pytest.raises(assignment.Refused):
             binding.context(claim)
 

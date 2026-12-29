@@ -10,7 +10,8 @@ Preview creates no assignment. Omitting `--preview` with a brief exits 2
 before a host starts. Ordinary starts retain automatic selection.
 
 The internal supervisor tests use disposable children and a dedicated socket.
-The child confirms the bytes it read, its generation nonce and its process ID.
+The child confirms the bytes it read, its generation nonce, process ID and
+the checkout device and inode from its inherited writer descriptor.
 This receipt proves neither model behavior nor a first action. A checkpoint
 and a clean child exit are both required for rotation. The supervisor stores
 each generation's progress separately from the brief and records its digest
@@ -23,9 +24,13 @@ newer commit.
 A stop revokes the next start. The adapter receives the exact child handle
 and must confirm exit before the supervisor removes its private checkout
 marker. A crash leaves the marker in place and blocks a new private binding
-in the same state directory. There is no automatic recovery. Ordinary queue
-launchers do not consult this marker. Host routing, cooperative shutdown,
-terminal restoration and recovery across launchers still need evidence.
+in the same state directory. A cooperating child retains the checkout lock
+across a supervisor crash. The disposable child test checks that all four
+queue launchers refuse that checkout even with different state directories.
+When the child closes the descriptor, those launchers can acquire the lock
+again. They do not consult the private marker. There is no automatic recovery.
+Actual host descriptor retention, job routing, cooperative shutdown and
+terminal restoration still need evidence.
 
 ## Proposal
 

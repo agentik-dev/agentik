@@ -20,7 +20,7 @@ def test_stop_before_start_has_no_side_effects(brief):
         assert binding.stop() is None
         assert status(first)["status"] == "stopped"
         with pytest.raises(assignment.Refused):
-            binding.reserve(first, lambda: pytest.fail("unexpected spawn"))
+            binding.reserve(first, lambda writer: pytest.fail("unexpected spawn"))
     with assignment.bind(repo, os.environ, "codex", source) as new:
         assert new.claim != first
         new.stop()
@@ -31,7 +31,7 @@ def test_stop_owns_child_until_exit(brief, phase):
     repo, source = brief
     with assignment.bind(repo, os.environ, "codex", source) as binding, ExitStack() as stack:
         claim = binding.claim
-        child, pipe = binding.reserve(claim, lambda: stack.enter_context(stub()))
+        child, pipe = binding.reserve(claim, lambda writer: stack.enter_context(stub(writer)))
         if phase != "starting":
             binding.acknowledge(claim, child, pipe)
         if phase == "checkpoint":
@@ -54,7 +54,7 @@ def test_stop_races_successor_once(brief):
     repo, source = brief
     with assignment.bind(repo, os.environ, "claude", source) as binding, ExitStack() as stack:
         first = binding.claim
-        child, pipe = binding.reserve(first, lambda: stack.enter_context(stub()))
+        child, pipe = binding.reserve(first, lambda writer: stack.enter_context(stub(writer)))
         binding.acknowledge(first, child, pipe)
         binding.checkpoint(first, progress="verify")
         exit_child(child)
@@ -66,7 +66,7 @@ def test_stop_races_successor_once(brief):
             assert isinstance(rotate.exception(), assignment.Refused)
         else:
             with pytest.raises(assignment.Refused):
-                binding.reserve(rotate.result(), lambda: pytest.fail("revived"))
+                binding.reserve(rotate.result(), lambda writer: pytest.fail("revived"))
         assert status(first)["status"] == "stopped"
 
 
@@ -78,7 +78,7 @@ import os, sys
 from claude_session import assignment
 with assignment.bind(os.getcwd(), os.environ, "codex", sys.argv[1]) as bound:
     if sys.argv[2] == "during":
-        bound.reserve(bound.claim, lambda: os._exit(14))
+        bound.reserve(bound.claim, lambda writer: os._exit(14))
     os._exit(14)
 """
     result = subprocess.run([sys.executable, "-c", script, str(source), crash],
@@ -103,7 +103,7 @@ def test_changed_marker_refuses_start(brief):
         marker, = private_root().glob("active-*")
         marker.write_text("other")
         with pytest.raises(assignment.Refused):
-            binding.reserve(claim, lambda: pytest.fail("lost checkout hold"))
+            binding.reserve(claim, lambda writer: pytest.fail("lost checkout hold"))
     assert marker.read_text() == "other"
 
 
@@ -118,18 +118,18 @@ def test_invalid_state_cannot_revive_after_a_stop(brief):
             binding.stop()
         path.write_bytes(original)
         with pytest.raises(assignment.Refused):
-            binding.reserve(claim, lambda: pytest.fail("revived after stop"))
+            binding.reserve(claim, lambda writer: pytest.fail("revived after stop"))
 
 
 def test_spawn_fault_cannot_retry(brief):
     repo, source = brief
     with assignment.bind(repo, os.environ, "claude", source) as binding:
         first = binding.claim
-        def fail():
+        def fail(writer):
             raise OSError("failed")
         with pytest.raises(OSError):
             binding.reserve(first, fail)
         with pytest.raises(assignment.Refused):
-            binding.reserve(first, lambda: pytest.fail("retry"))
+            binding.reserve(first, lambda writer: pytest.fail("retry"))
     with pytest.raises(assignment.Refused), assignment.bind(repo, os.environ, "codex", source):
         pytest.fail("new start")

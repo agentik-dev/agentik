@@ -9,6 +9,31 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PRIVATE_CHILD = """
+import os, sys
+writer = int(sys.argv[1])
+os.set_inheritable(writer, False)
+print("alive", flush=True)
+sys.stdin.readline()
+os.close(writer)
+print("released", flush=True)
+"""
+
+CRASH = """
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / 'plugins/session/plugin/lib'))
+from claude_session import assignment
+with assignment.bind(os.getcwd(), os.environ, "codex", sys.argv[2]) as binding:
+    def spawn(writer):
+        assert not os.get_inheritable(writer)
+        child = subprocess.Popen([sys.executable, "-I", "-c", sys.argv[3], str(writer)],
+                                 pass_fds=(writer,))
+        return child, None
+    binding.reserve(binding.claim, spawn)
+    os._exit(14)
+"""
+
 CHILD = """
 import sys
 from pathlib import Path
@@ -87,3 +112,28 @@ class CheckoutWriter(unittest.TestCase):
         (sub / ".git").write_text("gitdir: missing\n")
         self.attempt("claude", sub, 2)
         self.attempt("codex", sub, 2)
+
+    def test_surviving_private_child_blocks_all_queue_launchers_across_state_roots(self):
+        source = self.home / "brief"
+        source.write_text("inspect only")
+        source.chmod(0o600)
+        env = dict(self.env, XDG_STATE_HOME=str(self.home / "separate"))
+        args = [sys.executable, "-I", "-B", "-c", CRASH, str(ROOT), str(source), PRIVATE_CHILD]
+        with subprocess.Popen(args, cwd=self.repo, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as supervisor:
+            try:
+                self.assertEqual(supervisor.wait(timeout=10), 14)
+                self.assertTrue(select.select([supervisor.stdout], [], [], 10)[0])
+                self.assertEqual(supervisor.stdout.readline(), b"alive\n")
+                sub = self.repo / "sub"
+                sub.mkdir()
+                for host in ("codex", "claude", "agy", "auggie"):
+                    self.attempt(host, sub, 2)
+            finally:
+                supervisor.stdin.close()
+                if supervisor.poll() is None:
+                    supervisor.kill()
+            self.assertTrue(select.select([supervisor.stdout], [], [], 10)[0])
+            self.assertEqual(supervisor.stdout.readline(), b"released\n")
+        self.attempt("claude", self.repo, 0)
+        self.assertEqual(self.git("status", "--porcelain"), b"")

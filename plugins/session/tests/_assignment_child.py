@@ -5,9 +5,13 @@ import sys
 from contextlib import contextmanager
 
 STUB = """
-import hashlib, os, socket, sys
+import fcntl, hashlib, os, socket, sys
 channel = socket.socket(fileno=int(sys.argv[1]))
 mode = sys.argv[2]
+writer = int(sys.argv[3])
+os.set_inheritable(writer, False)
+fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+info = os.fstat(writer)
 if mode == "missing":
     sys.exit(3)
 with channel.makefile("rb") as reader:
@@ -20,16 +24,18 @@ with channel.makefile("rb") as reader:
     if mode == "wrong-generation":
         payload = bytes(16) + payload[16:]
     if mode != "silent":
-        channel.sendall(hashlib.sha256(pid.to_bytes(8, "big") + payload).digest())
+        inode = info.st_ino + int(mode == "wrong-checkout")
+        owner = f"{pid}:{info.st_dev}:{inode}:".encode("ascii")
+        channel.sendall(hashlib.sha256(owner + payload).digest())
     sys.exit(int(sys.stdin.readline()))
 """
 
 
 @contextmanager
-def stub(mode="ok"):
+def stub(writer, mode="ok"):
     with channel_pair() as (parent, child):
-        with subprocess.Popen([sys.executable, "-c", STUB, str(child.fileno()), mode],
-                              pass_fds=(child.fileno(),), stdin=subprocess.PIPE,
+        with subprocess.Popen([sys.executable, "-c", STUB, str(child.fileno()), mode, str(writer)],
+                              pass_fds=(child.fileno(), writer), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             child.close()
             try:
@@ -58,4 +64,4 @@ def exit_child(proc, code=0):
 def reserved(binding, claim, mode="ok"):
     from contextlib import ExitStack
     with ExitStack() as stack:
-        yield binding.reserve(claim, lambda: stack.enter_context(stub(mode)))
+        yield binding.reserve(claim, lambda writer: stack.enter_context(stub(writer, mode)))
