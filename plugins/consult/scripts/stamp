@@ -7,7 +7,8 @@ Sets the `"version"` line of plugin/.claude-plugin/plugin.json, the one place th
 kept (pyproject.toml reads it through the package, `dynamic`), so the landing's stamp step
 reads a change to that one line. With --version, that version, which must be above the
 base's. Without it: a version already above the base's is kept; else the base's with its last
-number raised by one (0.1.0 to 0.1.1, 1.0.0-alpha.3 to 1.0.0-alpha.4). A base with no
+number raised by one (0.1.0 to 0.1.1, 1.0.0-alpha.3 to 1.0.0-alpha.4). A prerelease without a number
+gains .1. A base with no
 plugin.json reads below any version, so the working version is kept. The base's manifest is
 read at the same path from the folder the stamp runs in; where a base older than the import
 has none there, at the old repo's top, where its `"name"` is the working one. --base defaults to
@@ -20,17 +21,21 @@ base that is no commit, an unreadable manifest, or a --version not above the bas
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 
 MANIFEST = "plugin/.claude-plugin/plugin.json"
-SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"  # a pre-release identifier
+SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+                    r"(?:-(%s(?:\.%s)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?" % (_ID, _ID))
 LINE = re.compile(r'^(\s*"version"\s*:\s*")([^"]*)(".*)$')
 
 
 def precedence(version):
     """A sort key by semver precedence: numbers by number, a release above its pre-releases."""
-    m = SEMVER.match(version)
+    m = SEMVER.fullmatch(version)
     if not m:
         raise ValueError("not a version: %s" % version)
     core = tuple(int(m.group(i)) for i in (1, 2, 3))
@@ -41,10 +46,16 @@ def precedence(version):
 
 
 def next_of(version):
-    """The version with its last number raised by one."""
+    """Advance the release or prerelease, dropping build metadata."""
     precedence(version)
-    m = list(re.finditer(r"\d+", version.split("+", 1)[0]))[-1]
-    return version[:m.start()] + str(int(m.group()) + 1) + version.split("+", 1)[0][m.end():]
+    head = version.split("+", 1)[0]
+    _, _, pre = head.partition("-")
+    number = re.search(r"[0-9]+$", pre or head)
+    if not number:
+        return head + ".1"
+    bumped = head[:-len(number.group())] + str(int(number.group()) + 1)
+    # Alphanumeric identifiers compare lexically, so rc10 precedes rc9.
+    return bumped if precedence(bumped) > precedence(head) else head + ".1"
 
 
 def manifest_at(base, path):
@@ -72,7 +83,29 @@ def base_version(base, name):
         if found is not None and found.get("name") != name:
             found = None
     version = found.get("version") if found is not None else None
-    return version if isinstance(version, str) and SEMVER.match(version) else None
+    if version is not None:
+        if not isinstance(version, str):
+            raise ValueError("base version must be a string")
+        precedence(version)
+    return version
+
+
+def write_manifest(path, text):
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    fh = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".stamp-",
+                                     mode="w", encoding="utf-8", newline="", delete=False)
+    try:
+        with fh:
+            fh.write(text)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+        os.replace(fh.name, path)
+    except BaseException:
+        try:
+            os.unlink(fh.name)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def main(argv):
@@ -102,13 +135,14 @@ def main(argv):
         working = json.loads(text)
         current = working["version"]
         precedence(current)
+        was = base_version(base, working.get("name"))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print("stamp: %s: %s" % (MANIFEST, exc), file=sys.stderr)
         return 2
-    was = base_version(base, working.get("name"))
     if given is not None:
         try:
-            above = was is None or precedence(given) > precedence(was)
+            requested = precedence(given)
+            above = was is None or requested > precedence(was)
         except ValueError as exc:
             print("stamp: %s" % exc, file=sys.stderr)
             return 2
@@ -131,10 +165,11 @@ def main(argv):
         return 2
     m = LINE.match(lines[hits[0]])
     lines[hits[0]] = m.group(1) + target + m.group(3) + lines[hits[0]][len(m.group(0)):]
-    tmp = MANIFEST + ".stamp"
-    with open(tmp, "w", encoding="utf-8", newline="") as fh:
-        fh.write("".join(lines))
-    os.replace(tmp, MANIFEST)
+    try:
+        write_manifest(MANIFEST, "".join(lines))
+    except OSError as exc:
+        print("stamp: %s: %s" % (MANIFEST, exc), file=sys.stderr)
+        return 2
     print("stamp: plugin %s" % target)
     return 0
 

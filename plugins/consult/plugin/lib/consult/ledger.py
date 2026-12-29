@@ -373,7 +373,7 @@ def unified(rel, old, new):
     return "".join(out).encode("utf-8")
 
 
-def keep(n, before, after, folder):
+def keep(n, before, after, folder, under):
     """The change `new` made in its copy, under `folder`/n: a file it created whole, and of a
     file it changed, `<file>.diff`, its unified diff against the copy's original; their paths."""
     kept = []
@@ -384,9 +384,9 @@ def keep(n, before, after, folder):
         name, data = (rel, after[rel]) if old is None else (rel + ".diff",
                                                            unified(rel, old, after[rel]))
         path = os.path.join(folder, str(n), name)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as fh:
-            fh.write(data)
+        if review.holder(os.path.dirname(path), under):
+            raise Copy("the proposal output is inside a repo under review")
+        review.write_bytes(path, data)
         kept.append(path)
     return kept
 
@@ -443,8 +443,12 @@ def prove(proposals, top, ctx, folder):
                 return results, link_why("after proposal %d, the temp copy's" % n, found,
                                          results), None
             if code == 0:
+                try:
+                    written = keep(n, before, files_of(copy), folder, ctx["tops"])
+                except Copy as exc:
+                    return results, "%s, %s" % (exc, stopped(results)), None
                 got.update(verdict="accepted", said=table.lines(out), warnings=table.lines(err),
-                           written=keep(n, before, files_of(copy), folder),
+                           written=written,
                            lint=render_lint(exe, led, copy, ctx["env"]))
             else:
                 got.update(verdict=REFUSED, sentence=sentence(code, out, err))

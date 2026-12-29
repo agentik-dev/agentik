@@ -616,10 +616,25 @@ def ledger_line(repo, path, proposed, env, tops):
     return "exit %d: %s" % (code, "; ".join(ln for ln in every if ln) or "no line")
 
 
+def write_bytes(path, data):
+    """Publish one complete private file beside its final name."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    fh = tempfile.NamedTemporaryFile(dir=folder, prefix=".review-", delete=False)
+    try:
+        with fh:
+            fh.write(data)
+        os.replace(fh.name, path)
+    except BaseException:
+        try:
+            os.unlink(fh.name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def write_text(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    write_bytes(path, text.encode("utf-8"))
 
 
 def review_page(shown, kind, rubric_path, findings, measures, ledger, proposed):
@@ -693,9 +708,7 @@ def ask(top, rel, kind, prompt_of, base, ctx):
     raw = base + ".reply.txt"
     whole = out.encode("utf-8")
     if code == 0 and len(whole) > REPLY_BYTES:
-        os.makedirs(os.path.dirname(raw), exist_ok=True)
-        with open(raw, "wb") as fh:
-            fh.write(whole[:REPLY_BYTES])
+        write_bytes(raw, whole[:REPLY_BYTES])
         return file_row(top, rel, kind, "unknown", "%s's reply is over 1 MiB, so it was not read; "
                         "its first 1 MiB is kept in %s" % (HARNESS, raw), output=raw), None
     if code != 0:
