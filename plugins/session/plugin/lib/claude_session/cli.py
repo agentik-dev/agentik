@@ -2848,6 +2848,9 @@ def cmd_run(args, extra_env=None) -> int:
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
     every start carries; None, as `run` itself passes, changes nothing."""
     from . import chain
+    briefs = getattr(args, "brief", None)
+    if briefs is not None and (len(briefs) != 1 or not args.preview):
+        _die("Use one --brief FILE with --preview. Private launches are disabled.", 2)
     if getattr(args, "preview", False):
         from . import preview
         if (args.claude_args or args.rejoin is not None or args.style or args.rex_driver
@@ -2866,7 +2869,8 @@ def cmd_run(args, extra_env=None) -> int:
             section = {} if host in ("agy", "auggie") else _codex_session(cwd, env)
         except resolver.ResolveError as exc:
             _die(f"{RUN}: {exc}", 2)
-        report = preview.inspect(host, cwd, env, section.get("profile"), _charter_dir(section), starter)
+        report = preview.inspect(host, cwd, env, section.get("profile"), _charter_dir(section),
+                                 starter, brief=briefs[0] if briefs else None)
         print(plug.dumps(report))
         return 1 if report["blockers"] else 0
     if getattr(args, "rex_driver", False):
@@ -4388,6 +4392,8 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--preview", action="store_true",
                     help="check automatic launch inputs as JSON without starting a host. "
                          "Exit 1 for known blockers. Runtime checks remain unknown.")
+    rn.add_argument("--brief", metavar="FILE", action="append",
+                    help="with --preview, validate a private UTF-8 brief. Launch is disabled.")
     rn.add_argument("--rex-driver", action="count", default=0,
                     help="for a direct Rex tab running --harness codex, start the interactive "
                          "shell after the final foreground command exits")

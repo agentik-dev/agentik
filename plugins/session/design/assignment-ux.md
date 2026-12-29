@@ -1,6 +1,22 @@
 # Start with the right work
 
-Proposal for Session, Harness and Observer. The examples below describe a proposed interface. They do not change the current launch protocol.
+## Available in this checkout
+
+`agentik session run --preview --brief FILE` checks a single owner-only
+UTF-8 text file up to 64 KiB. Use a regular file without links. The path is
+visible to the shell. The report omits it and the text, leaves the charter
+unselected and exits 1 because private launch is disabled on every host.
+Preview creates no assignment. Omitting `--preview` with a brief exits 2
+before a host starts. Ordinary starts retain automatic selection.
+
+The internal snapshot tests cover a single supervisor holding the checkout
+lock. Its generation claim validates the same stored bytes on rotation.
+It cannot yet prove child acknowledgment, job ownership, stop or recovery
+after a crash. Keep live launch disabled until those checks are in place.
+
+## Proposal
+
+The remaining examples describe proposed behavior for Session, Harness and Observer.
 
 A developer normally wants the next item in the repository. Sometimes the same developer needs a blank conversation, a single investigation, or a campaign that can span many contexts. The checkout and its protections stay the same. The source of work and the condition for stopping change.
 

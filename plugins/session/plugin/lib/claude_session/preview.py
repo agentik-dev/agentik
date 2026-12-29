@@ -20,7 +20,7 @@ def _file_state(path):
     return "present" if stat.S_ISREG(mode) else "unknown"
 
 
-def inspect(host, cwd, env, profile, directory, starter):
+def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
     delegated = host in ("agy", "auggie")
     search = env.get("PATH", os.defpath)
     program = host
@@ -37,7 +37,16 @@ def inspect(host, cwd, env, profile, directory, starter):
     if starter:
         blockers.append("Run agentik session setup to select a restarting profile.")
     selected = None
-    if not delegated:
+    if brief is not None:
+        from . import assignment
+        try:
+            assignment.read_brief(brief)
+            valid = True
+        except assignment.Refused as exc:
+            valid = False
+            blockers.insert(0, str(exc))
+        blockers.append("Private launches are disabled. No queue task will be selected.")
+    elif not delegated:
         answer = records.answer(cwd)
         state = records.state(answer)
         if state in ("unset", "broken"):
@@ -67,7 +76,7 @@ def inspect(host, cwd, env, profile, directory, starter):
         folder = codex_record.home(env)
         protections.update(hooks=_file_state(folder / "hooks.json"),
                            policy=_file_state(folder / "rules/agentik.rules"))
-    return {"schema": "agentik.session.preview/1", "host": host, "executable": binary,
+    report = {"schema": "agentik.session.preview/1", "host": host, "executable": binary,
             "session_version": SEMVER, "protections": protections,
             "driver_version": "unknown" if delegated else SEMVER,
             "driver": driver if delegated else "session", "profile": "starter" if starter else profile,
@@ -75,3 +84,8 @@ def inspect(host, cwd, env, profile, directory, starter):
             "rotation": "delegated" if delegated else "disabled" if starter else "checkpoint",
             "guards": "unknown", "runtime": "unknown", "blockers": blockers,
             "next": blockers[0] if blockers else follow}
+    if brief is not None:
+        report.update(source="brief", rotation="disabled", on_finish="pause",
+                      input_valid=valid, launch_supported=False, correlation="unknown",
+                      driver_validation="unknown", checkpoint="unavailable")
+    return report
