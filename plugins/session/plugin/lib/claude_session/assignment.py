@@ -307,12 +307,34 @@ class Binding:
             raise Refused("Cannot verify a private gate job and its inputs.")
         return dict(job_id=gid, branch=entry["branch"], expected_sha=entry["expected_sha"])
 
+    def _delivered(self, known):
+        """Find fast jobs without consuming the private chain's result notices."""
+        inbox = gate.chain_inbox(self._state, self._address)
+        for name in sorted(gate._listdir(inbox, strict=True)):
+            if not name.endswith(".json"):
+                continue
+            gid = name[:-5]
+            if gid in known or not gate.ID.fullmatch(gid):
+                continue
+            notice = gate._load(inbox / name, strict=True)
+            result = gate._load(gate.result_path(self._state, gid), strict=True)
+            if (not notice or not result or notice.get("kind") != "gate"
+                    or any(notice.get(k) != result.get(k)
+                           for k in ("id", "chain", "repo", "head", "exit"))
+                    or type(notice.get("exit")) is not int or type(result.get("exit")) is not int
+                    or not 0 <= result["exit"] <= 255):
+                raise Refused("Cannot verify a delivered private job.")
+            yield gid, self._pin_job(gid, result)
+
     def _capture(self, requested=()):
         """Persist only identity fields. Jobs already pinned never acquire new inputs."""
         jobs = self._jobs.copy()
         try:
             entries = {e["id"]: e for e in gate.entries(self._state, strict=True)
                        if e.get("chain") == self._address}
+            # Gate writes the notice before removing the queue entry. Read the
+            # queue first so a completion cannot fall between the two reads.
+            jobs.update(self._delivered(jobs.keys() | entries.keys()))
             for gid in [*entries, *requested]:
                 if not isinstance(gid, str) or not gate.ID.fullmatch(gid):
                     raise Refused("Invalid private gate job identifier.")
