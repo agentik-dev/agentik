@@ -24,7 +24,10 @@ const NO_METER = 'session: no meter · agentik-session doctor'
 // design/04 §2: the tool under this plugin's own root, never PATH. A rejected run is the
 // caller's one debug line, as every failure of the mod is.
 const TOOL = 'agentik-session'
-async function runTool($: EngineInterface, argv: string[], opts: any): Promise<any> {
+type Fields = Record<string, unknown>
+type ToolOptions = { stdin?: string, timeoutMs: number }
+type ProcessResult = { exitCode: number, stdout: string, stderr: string }
+async function runTool($: EngineInterface, argv: string[], opts: ToolOptions): Promise<ProcessResult> {
   // With no absolute root the path would be relative, `undefined/bin/...`, and could run a file
   // in the cwd: no process, so the band says no meter, as on a refusal.
   const root: unknown = $.plugin.root
@@ -49,9 +52,7 @@ const stampAt = (text: string | null): number | null => {
   } catch { return null }
 }
 export const limitNote = (limited: string | null, turnEnded: string | null): string | null => {
-  let d: any = null
-  try { d = limited === null ? null : JSON.parse(limited) } catch { d = null }
-  if (!d || typeof d !== 'object' || Array.isArray(d) || d.error !== 'rate_limit') return null
+  if (doc(limited)?.error !== 'rate_limit') return null
   const at = stampAt(limited)
   const ended = stampAt(turnEnded)
   return at === null || (ended !== null && at <= ended) ? null : LIMIT_NOTE
@@ -77,8 +78,9 @@ export const windowLabel = (v: unknown): string | null => {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 1) return null
   return v === 1000000 ? '1M' : v < 1000 ? `${Math.floor(v)}` : `${Math.floor(v / 1000)}K`
 }
-const obj = (v: unknown): any => (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
-export const lineFacts = (m: any, measure: any): string | null => {
+const isMap = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Array.isArray(v)
+const obj = (v: unknown): Fields | null => isMap(v) ? v : null
+export const lineFacts = (m: unknown, measure: unknown): string | null => {
   const meter = obj(m)
   const name = modelName(meter?.model)
   const w = windowLabel(meter?.window)
@@ -94,11 +96,9 @@ export const lineFacts = (m: any, measure: any): string | null => {
 // other marker, one with no chain or one that does not parse, reads `respawn marked`. The
 // hash is the launcher's and the prompt line's test, never the band's.
 export const respawnWord = (marker: string, confirm: string | null): string => {
-  let mk: any = null
-  try { mk = obj(JSON.parse(marker)) } catch { mk = null }
+  const mk = doc(marker)
   if (!mk || typeof mk.chain !== 'string' || mk.chain === '') return 'respawn marked'
-  let c: any = null
-  try { c = confirm === null ? null : obj(JSON.parse(confirm)) } catch { c = null }
+  const c = doc(confirm)
   const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
   if (!c || !num(c.at)) return 'respawn unconfirmed'
   return num(mk.written) && c.at < mk.written ? 'respawn unconfirmed' : 'respawn marked'
@@ -120,7 +120,7 @@ export type RespawnFiles = { marker: string | null, confirm: string | null, held
   guards: string | null, ended: string | null, activity: string | null, first: string | null,
   helper?: string | null, open?: boolean | null }   // `open`: a helper's call or park stands; null, not known
 export type RespawnPart = { word: string, color: 'yellow' | 'red', counted: boolean }
-const doc = (text: string | null): any => {
+const doc = (text: string | null): Fields | null => {
   try { return text === null ? null : obj(JSON.parse(text)) } catch { return null }
 }
 // `1:12`, and from an hour up `1:02:05`; part of a second is the next second.
@@ -146,29 +146,32 @@ export const respawnPart = (f: RespawnFiles, sid: string, nowMs: number): Respaw
   const reason = h !== null && h.session === sid ? h.reason : null
   const holds = reason === 'helpers' || reason === 'draft'
   if (f.held !== null && h === null) return today
-  if (reason !== null && !(past(h.since) && (holds || reason === 'floor'))) return today
+  if (reason !== null && !(past(h?.since) && (holds || reason === 'floor'))) return today
   const count = (v: unknown): v is number =>
     typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= CD_AHEAD_S
   const gd = doc(f.guards)
-  const g = gd !== null && gd.session === sid && count(gd.settle) && count(gd.hold_max) ? gd : null
+  const g = gd !== null && gd.session === sid && count(gd.settle) && count(gd.hold_max)
+    ? { settle: gd.settle, hold_max: gd.hold_max, floor_until: gd.floor_until } : null
   const near = (v: unknown): v is number =>
     typeof v === 'number' && Number.isFinite(v) && v <= now + CD_AHEAD_S
   // The launcher's end, where the turn's end stands: after the mark, and nothing ran since.
   const te = doc(f.ended)?.at, act = doc(f.activity)?.at
-  const stood = g !== null && near(g.floor_until) && past(te) && te > mk.written && past(act) && act <= te
+  const floor = g?.floor_until
+  const stood = g !== null && near(floor) && past(te) && te > mk.written && past(act) && act <= te
   // The ceiling: held.json's own `until`, else the first mark plus `hold_max` as chain.py's
   // first_mark reads it. Past it the launcher waits on no helper and no draft.
   const fm = doc(f.first)
   const first = fm !== null && fm.session === sid && typeof fm.at === 'number' && fm.at >= CD_AT_FLOOR
     && fm.at <= 1e11 ? fm.at : mk.written
-  const ceiling = near(h?.until) && h.until >= CD_AT_FLOOR ? h.until
+  const until = h?.until
+  const ceiling = near(until) && until >= CD_AT_FLOOR ? until
     : g !== null && g.hold_max > 0 && past(first) ? first + g.hold_max : null
   // With no helper's call open the helpers hold by their stamp alone, `settle` long (chain.py's
   // helper_hold), so a helper that has handed back leaves a known moment (review 1, H1).
   const ha = doc(f.helper ?? null)?.at
   const quiet = g !== null && f.open === false && past(ha) ? Math.min(ha + g.settle, ceiling ?? Infinity) : null
   const settled = stood ? Math.max(te + g.settle, quiet ?? 0) : 0
-  const end = stood ? Math.max(settled, g.floor_until) : null
+  const end = stood ? Math.max(settled, floor) : null
   // held.json says the floor alone while a helper is out behind it (review 1, note 2).
   const behind = reason === 'floor' && f.open === true && end !== null && (ceiling === null || ceiling > end)
   if (behind || reason === 'draft' || (reason === 'helpers' && (quiet === null || end === null))) {
@@ -180,13 +183,13 @@ export const respawnPart = (f: RespawnFiles, sid: string, nowMs: number): Respaw
   }
   if (end === null || end - now < -CD_OVERDUE_S) return today
   const n = cdSeconds(end - now)
-  return { word: `respawn ${g.floor_until > settled ? 'at the floor in' : 'in'} ${cdClock(n)}`,
+  return { word: `respawn ${end > settled ? 'at the floor in' : 'in'} ${cdClock(n)}`,
            color: n <= CD_RED_S ? 'red' : 'yellow', counted: true }
 }
 
 // One line as the engine's Text, clipped to the columns; the part `[start, length, color]` is a
 // Text inside it with `color`, the mod API's own property, and the rest keeps its colour.
-const paint = (line: string, columns: number, part: [number, number, string] | null = null): any => {
+const paint = (line: string, columns: number, part: [number, number, string] | null = null) => {
   const text = clip(line, columns)
   if (part === null || part[0] < 0 || part[0] >= text.length) return { type: 'Text', props: {}, children: [text] }
   const [a, size, color] = part
@@ -199,13 +202,10 @@ const paint = (line: string, columns: number, part: [number, number, string] | n
 export const bandLine = (meter: string | null, respawn: boolean | string, nowMs: number,
                          limited: string | null = null, turnEnded: string | null = null,
                          measure: string | null = null, counted = false, columns = 0): string => {
-  let m: any = null
-  try { m = meter === null ? null : JSON.parse(meter) } catch { m = null }
+  const m = doc(meter)
   const note = limitNote(limited, turnEnded)
   if (!m || typeof m !== 'object' || m.zone === undefined) return note ? `session: ${note}` : NO_METER
-  let x: any = null
-  try { x = measure === null ? null : JSON.parse(measure) } catch { x = null }
-  const facts = lineFacts(m, x)
+  const facts = lineFacts(m, doc(measure))
   // Packet pl1 R2: the zone's word is said unless it is `clear`; `status` keeps `zone clear`.
   const zone = note ?? (m.zone === 'clear' ? null : m.zone)
   // Packet sd1-opus-default D4: the context ceiling the percent is a share of, in brackets.
@@ -248,12 +248,12 @@ const bandPath = (d: string): string => {
 // The band this session draws (packet S35 ruling 5), the twin of Python's session_band:
 // band.json's accounts[sessions[id]] when both are there and it is an object; else the top
 // level, which is all a band.json from before S35, or with one account, holds.
-const own = (o: any, k: unknown): any =>
-  o && typeof o === 'object' && !Array.isArray(o) && typeof k === 'string'
+const own = (o: unknown, k: unknown): unknown =>
+  isMap(o) && typeof k === 'string'
     && Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined
-export const sessionBand = (b: any, id: string): any => {
+export const sessionBand = (b: Fields, id: string): Fields => {
   const a = own(b.accounts, own(b.sessions, id))
-  return a && typeof a === 'object' && !Array.isArray(a) ? a : b
+  return obj(a) ?? b
 }
 
 // A stamp's weekday from its own date digits (packet S43 ruling 2): arithmetic, so no locale,
@@ -271,7 +271,7 @@ const weekday = (v: string): string | null => {
 }
 
 // The line's last part: the age past STALE_S (no mode's word since packet pl1 R1).
-const lineEnd = (b: any, nowMs: number): string[] => {
+const lineEnd = (b: Fields, nowMs: number): string[] => {
   const parts: string[] = []
   const a = wall(b.at)
   const age = a ? Math.floor((nowMs - a[2]) / 1000) : NaN
@@ -286,12 +286,11 @@ const lineEnd = (b: any, nowMs: number): string[] => {
 // `next <family>` and `mix no reading` are `status`'s since pl1. Rounded as _pct is,
 // floor(x + 0.5), all digits past 1e21; it never throws, so a malformed mix leaves the line
 // as it was.
-const isMap = (v: unknown): boolean => !!v && typeof v === 'object' && !Array.isArray(v)
 const pctOf = (n: number): string => {
   const r = Math.floor(n + 0.5)
   return Math.abs(r) < 1e21 ? String(r) : BigInt(r).toString()
 }
-export const mixPart = (mx: any, nowMs: number): string[] => {
+export const mixPart = (mx: unknown, nowMs: number): string[] => {
   try {
     if (!isMap(mx)) return []
     const pts = own(mx, 'points'), bud = own(mx, 'budgets')
@@ -326,7 +325,7 @@ const weekPart = (v: unknown, nowMs: number): string | null => {
 // since pl1. No countdown, ceiling, room or deferred.
 // `head` is `5h no reading` on a five-hour login's week (packet S51). Packet al15c-band-words:
 // `sub N` in the helpers' place when `sub` is given.
-const lineNone = (b: any, nowMs: number, head = 'no 5h window', lane: string | null = null,
+const lineNone = (b: Fields, nowMs: number, head = 'no 5h window', lane: string | null = null,
                   sub: number | null = null): string[] => {
   const parts = [head]
   const p7 = fig(b.P7), running = fig(b.running)
@@ -373,7 +372,7 @@ const apiBeatMs = (v: unknown): number | null => {
 export const apiPart = (texts: string[], nowMs: number, spend: string | null = null): string | null => {
   const by = new Map<string, number>()
   for (const text of texts) {
-    let r: any = null
+    let r: unknown = null
     try { r = JSON.parse(text) } catch { continue }
     if (!isMap(r) || own(r, 'schema') !== API_SCHEMA || own(r, 'ended') !== null) continue
     const running = own(r, 'running'), beat = apiBeatMs(own(r, 'beat'))
@@ -406,7 +405,7 @@ const spendNum = (v: unknown): number | null => (typeof v === 'number' ? v : nul
 const two = (n: number): string => String(n).padStart(2, '0')
 export const spendPart = (text: string | null, nowMs: number): string | null => {
   if (text === null) return null
-  let r: any = null
+  let r: unknown = null
   try { r = JSON.parse(text) } catch { return null }
   if (!isMap(r) || own(r, 'schema') !== SPEND_SCHEMA) return null
   const t = new Date(nowMs), y = t.getUTCFullYear(), mo = t.getUTCMonth() + 1
@@ -439,19 +438,18 @@ export const subCount = (band: string | null, id: string): number => {
 // range, which the host refuses for a pipe, socket or device: a FIFO never hangs the band.
 // fs.list's kind is the entry's own, so a link is `other`, never followed.
 async function apiRecords($: EngineInterface, folder: string): Promise<string[]> {
-  let entries: any[] = []
+  let entries: unknown[] = []
   try { entries = list(await $.fs.list(folder)) } catch { return [] }
-  const names = entries.filter((e: any) => isMap(e) && typeof e.name === 'string' && e.name.endsWith('.json')
+  const names = entries.filter(isMap).filter(e => typeof e.name === 'string' && e.name.endsWith('.json')
     && e.kind === 'file' && e.isLink !== true && typeof e.size === 'number' && e.size <= API_MAX)
-    .map((e: any) => String(e.name)).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)).slice(0, API_FILES)
-  const out: string[] = []
-  for (const name of names) {
+    .map(e => String(e.name)).sort().slice(0, API_FILES)
+  const records = await Promise.all(names.map(async name => {
     try {
       const text = String(await $.fs.read(`${folder}/${name}`, { length: API_MAX + 1 }))
-      if (text.length <= API_MAX) out.push(text)
-    } catch { /* a record that cannot be read counts nothing */ }
-  }
-  return out
+      return text.length <= API_MAX ? text : null
+    } catch { return null }
+  }))
+  return records.filter((text): text is string => text !== null)
 }
 
 // spend.json beside the lane's live folder (`<state>/live/<session>`): read only where the
@@ -459,9 +457,9 @@ async function apiRecords($: EngineInterface, folder: string): Promise<string[]>
 async function apiSpend($: EngineInterface, live: string): Promise<string | null> {
   const state = /^(\/.*)\/live\/[^/]+\/?$/.exec(live)?.[1]
   if (!state) return null
-  let entries: any[] = []
+  let entries: unknown[] = []
   try { entries = list(await $.fs.list(state)) } catch { return null }
-  if (!entries.some((e: any) => isMap(e) && e.name === 'spend.json' && e.kind === 'file' && e.isLink !== true
+  if (!entries.some(e => isMap(e) && e.name === 'spend.json' && e.kind === 'file' && e.isLink !== true
     && typeof e.size === 'number' && e.size <= SPEND_MAX)) return null
   try {
     const text = String(await $.fs.read(`${state}/spend.json`, { length: SPEND_MAX + 1 }))
@@ -475,10 +473,9 @@ async function apiSpend($: EngineInterface, live: string): Promise<string | null
 export const admissionLine = (band: string | null, nowMs: number, id = '',
                               api: string[] = [], sub: number | null = null,
                               spend: string | null = null): string | null => {
-  let b: any = null
-  try { b = band === null ? null : JSON.parse(band) } catch { b = null }
-  if (!b || typeof b !== 'object' || Array.isArray(b)) return null
-  b = sessionBand(b, id)
+  const parsed = doc(band)
+  if (!parsed) return null
+  const b = sessionBand(parsed, id)
   const lane = api.length || spend !== null ? apiPart(api, nowMs, spend) : null   // al5-band, sb1
   if (b.window === 'none') return lineNone(b, nowMs, 'no 5h window', lane, sub).join(' · ')
   const P = fig(b.P), peak = fig(b.peak), c = fig(b.ceiling)
@@ -533,16 +530,17 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 // One reading per window, by the fields the types name (SessionRateLimit), read defensively.
 const limits = (v: unknown): unknown[] =>
-  list(v).map((r: any) => ({ kind: str(r?.kind), percentUsed: num(r?.percentUsed),
+  list(v).map(obj).map(r => ({ kind: str(r?.kind), percentUsed: num(r?.percentUsed),
     resetsAt: str(r?.resetsAt) }))
 
 const admissionArgv = (id: unknown): string[] =>
   [TOOL, 'admission', 'record', '--session', String(id)]
-const exited = (fields: Record<string, unknown>, r: any): string | null =>
+const exited = (fields: Fields, r: ProcessResult): string | null =>
   Number(r?.exitCode) === 0 ? null
     : `admission: record ${fields.kind}: exit ${r?.exitCode}: ${String(r?.stderr ?? '').trim()}`.slice(0, 300)
-const failed = (fields: Record<string, unknown>, err: any): string =>
-  `admission: record ${fields.kind}: ${String(err?.message ?? err)}`.slice(0, 300)
+const errorText = (err: unknown): string => String(obj(err)?.message ?? err)
+const failed = (fields: Fields, err: unknown): string =>
+  `admission: record ${fields.kind}: ${errorText(err)}`.slice(0, 300)
 
 // A host call raced against a short wait (fix round 1, F2): one that never answers leaves
 // LATE after BOUND_MS, never a hung hook. A refused clock leaves the call unbounded.
@@ -575,13 +573,13 @@ async function record($: EngineInterface, fields: Record<string, unknown>, id: s
 
 // session.start's part, after `next`: `start`, and whether the session is interactive.
 async function admitStart($: EngineInterface, e: unknown): Promise<void> {
-  await record($, { kind: 'start', interactive: bool((e as any)?.isInteractive) })
+  await record($, { kind: 'start', interactive: bool(obj(e)?.isInteractive) })
 }
 
 // turn.complete's part, after `next`: a helper's turn (it carries agentId) is `done`.
 async function admitDone($: EngineInterface, e: unknown): Promise<void> {
-  const x: any = e
-  if (!str(x?.agentId)) return
+  const x = obj(e)
+  if (!x || !str(x.agentId)) return
   await record($, { kind: 'done', agentId: str(x.agentId), durationMs: num(x.durationMs),
     usage: x.usage && typeof x.usage === 'object' ? x.usage : null })
 }
@@ -601,13 +599,12 @@ async function admitCall($: EngineInterface, fields: Record<string, unknown>,
   say: (line: string) => Promise<void>): Promise<void> {
   const who = await within($, () => $.session.id())
   if (who === LATE) throw new Error(`no session id in ${BOUND_MS} ms`)
-  const r: any = await runTool($, admitArgv(who), { stdin: JSON.stringify(fields), timeoutMs: ADMIT_MS })
+  const r = await runTool($, admitArgv(who), { stdin: JSON.stringify(fields), timeoutMs: ADMIT_MS })
   if (Number(r?.exitCode) !== 0) {
     await say(`admission: admit: exit ${r?.exitCode}: ${String(r?.stderr ?? '').trim()}`)
     return
   }
-  let a: any = null
-  try { a = JSON.parse(String(r?.stdout ?? '')) } catch { a = null }
+  const a = doc(String(r?.stdout ?? ''))
   const text = str(a?.text)
   await say(`admission: admit ${str(a?.verdict) ?? 'unreadable'} (${str(a?.mode) ?? '?'}, peak `
     + `${num(a?.peak) ?? '-'})${text ? `: ${text}` : ''}`)
@@ -620,12 +617,12 @@ async function admit($: EngineInterface, fields: Record<string, unknown>): Promi
   try {
     const r = await within($, () => admitCall($, fields, say), ADMIT_MS)
     if (r === LATE) await say(`admission: admit: no answer in ${ADMIT_MS} ms`)
-  } catch (err: any) { await say(`admission: admit: ${String(err?.message ?? err)}`) }
+  } catch (err) { await say(`admission: admit: ${errorText(err)}`) }
 }
 
 // The usage read before `next`, bounded: a late or refused read is no reading.
-async function usageNow($: EngineInterface): Promise<any> {
-  try { const u = await within($, () => $.session.usage()); return u === LATE ? null : u } catch { return null }
+async function usageNow($: EngineInterface): Promise<Fields | null> {
+  try { return obj(await within($, () => $.session.usage())) } catch { return null }
 }
 
 // ---- The measure (design/mod-r1.md §2 row M2, §6 S2; packet M2): it records. ----
@@ -637,12 +634,12 @@ const measureArgv = (id: unknown): string[] =>
   [TOOL, 'measure', 'record', '--session', String(id)]
 
 const measureFields = (e: unknown): Record<string, unknown> => {
-  const x: any = e
-  const c: any = x?.context && typeof x.context === 'object' ? x.context : null
+  const x = obj(e)
+  const c = obj(x?.context), cost = obj(x?.cost)
   return {
     context: c ? { tokens: num(c.tokens), window: num(c.window), percent: num(c.percent) } : null,
     rateLimits: limits(x?.rateLimits),
-    cost: x?.cost && typeof x.cost === 'object' ? { usd: num(x.cost.usd) } : null,
+    cost: cost ? { usd: num(cost.usd) } : null,
     changed: list(x?.changed).map(str),
   }
 }
@@ -656,11 +653,11 @@ async function measured($: EngineInterface, e: unknown): Promise<void> {
   try {
     const who = await within($, () => $.session.id())
     if (who === LATE) throw new Error(`no session id in ${BOUND_MS} ms`)
-    const r: any = await within($, () => runTool($, measureArgv(who),
+    const r = await within($, () => runTool($, measureArgv(who),
       { stdin: JSON.stringify(measureFields(e)), timeoutMs: LIMIT_MS }), LIMIT_MS + BOUND_MS)
     if (r === LATE) throw new Error(`no answer in ${LIMIT_MS + BOUND_MS} ms`)
     if (Number(r?.exitCode) !== 0) await say(`measure: record: exit ${r?.exitCode}: ${String(r?.stderr ?? '').trim()}`)
-  } catch (err: any) { await say(`measure: record: ${String(err?.message ?? err)}`) }
+  } catch (err) { await say(`measure: record: ${errorText(err)}`) }
 }
 
 // ---- The band ----
@@ -705,11 +702,13 @@ function draftQueue(op: () => Promise<void>): void {
   draftChain = draftChain.then(op).catch(() => { /* the next event writes */ })
 }
 
-async function draftWrite($: EngineInterface, seq: number, text: string, at: string): Promise<void> {
+async function draftWrite($: EngineInterface, seq: number, text: string, at: string, gen: number): Promise<void> {
+  if (gen !== generation) return
   // Review 1's B3: a clear overtaken here is owed, as one overtaken before its write (n637).
   const owe = (): void => { if (text === '' && draftLen > 0) draftOwed = true }
   if (!at || seq !== draftSeq) return owe()
   const now = Number(await $.clock.now())
+  if (gen !== generation) return
   if (seq !== draftSeq) return owe()        // a later event spoke while the clock answered
   draftAt = now
   draftLen = text.length
@@ -717,56 +716,61 @@ async function draftWrite($: EngineInterface, seq: number, text: string, at: str
   await $.fs.write(`${at}/${DRAFT}`, JSON.stringify({ at: now / 1000, length: text.length, text }) + '\n')
   // Fix of review 1, O: D1's 0600. The engine's write takes no mode, so the file one makes is
   // narrowed by `mod private`, once a file, after its write and never waited on.
-  if (!draftMade && sid) {
+  if (gen === generation && !draftMade && sid) {
     draftMade = true
     void runTool($, [TOOL, 'mod', 'private', '--session', sid], { timeoutMs: EVERY_MS })
-      .catch(() => { draftMade = false })
+      .catch(() => { if (gen === generation) draftMade = false })
   }
 }
 
 // Fix of review 1, O: the launcher's hold for a draft is said in its chain's held.json
 // (S37 ruling 2), never the terminal; the band names it where it names this session.
 export const heldWord = (held: string | null, session: string): string | null => {
-  let d: any = null
-  try { d = held === null ? null : obj(JSON.parse(held)) } catch { d = null }
+  const d = doc(held)
   return session && d && d.reason === 'draft' && d.session === session ? 'respawn held: draft' : null
 }
 
 // A box event: takes the next number at once, before any await, and queues its call.
 function draftSaw($: EngineInterface, text: unknown): void {
   if (typeof text !== 'string' || !dir) return
+  const gen = generation
   const seq = ++draftSeq
   const at = dir
   draftNext = null
   draftQueue(async () => {
+    if (gen !== generation) return
     const owe = (): void => { if (text.length === 0 && draftLen > 0) draftOwed = true }
     if (seq !== draftSeq) return owe()
     if (text.length === 0 && draftLen === 0) return
     const now = Number(await $.clock.now())
+    if (gen !== generation) return
     if (seq !== draftSeq) return owe()
-    if (text.length === 0 || !(now - draftAt < DRAFT_EVERY_MS)) return draftWrite($, seq, text, at)
-    if (draftOwed) await draftWrite($, seq, '', at)   // n637: the superseded clear, now
+    if (text.length === 0 || !(now - draftAt < DRAFT_EVERY_MS)) return draftWrite($, seq, text, at, gen)
+    if (draftOwed) await draftWrite($, seq, '', at, gen)   // n637: the superseded clear, now
     if (seq !== draftSeq) return
     draftNext = { seq, text, at }
     if (draftFlushing) return
     draftFlushing = true
     const wait = Math.max(0, DRAFT_EVERY_MS - (now - draftAt))
     void (async () => {
-      try { await $.clock.sleep(wait) } catch { /* the next edit writes */ } finally { draftFlushing = false }
+      try { await $.clock.sleep(wait) } catch { /* write now */ }
+      if (gen !== generation) return
+      draftFlushing = false
       const last = draftNext
       draftNext = null
-      if (last !== null) draftQueue(() => draftWrite($, last.seq, last.text, last.at))   // B1: its own folder
+      if (last !== null) draftQueue(() => draftWrite($, last.seq, last.text, last.at, gen))
     })()
   })
 }
 
 // A submit: the next number, so no write queued or throttled before it lands; then the remove.
 function draftGone($: EngineInterface): void {
+  const gen = generation
   draftSeq += 1
   draftNext = null
   const at = dir                            // n636: this session's file, whatever starts after
   draftQueue(async () => {
-    if (at === dir) {
+    if (gen === generation && at === dir) {
       draftLen = 0
       draftAt = -Infinity
       draftMade = false
@@ -778,102 +782,119 @@ function draftGone($: EngineInterface): void {
 
 // D3: one try a tick while the box cannot take it or holds the person's own text, up to
 // MAX_TRIES; an empty, unreadable or old file is left where it is and never tried again.
-async function restore($: EngineInterface): Promise<void> {
+async function restore($: EngineInterface, gen: number): Promise<void> {
   const path = draftFrom
   if (!path) return
   draftTries += 1
   if (draftTries > MAX_TRIES) { draftFrom = ''; return }
-  let d: any = null
-  try { d = JSON.parse(String(await $.fs.read(path))) } catch { d = null }
+  let d: Fields | null = null
+  try { d = doc(String(await $.fs.read(path))) } catch { d = null }
+  if (gen !== generation) return
   const text = typeof d?.text === 'string' ? d.text : ''
   const at = num(d?.at)
   const length = num(d?.length)
   const now = Number(await $.clock.now())
+  if (gen !== generation) return
   if (!text || length === null || length <= 0 || at === null || !(now - at * 1000 <= DRAFT_DAY_MS)) {
     draftFrom = ''
     return
   }
   let box = ''
   try { box = String((await $.prompt.read())?.text ?? '') } catch { box = '' }
-  if (box) return
-  const f: any = await $.prompt.fill({ text, mode: 'replace' })
-  if (f?.isFilled !== true) return
+  if (gen !== generation || box) return
+  const f = await $.prompt.fill({ text, mode: 'replace' })
+  if (gen !== generation || f?.isFilled !== true) return
   draftFrom = ''
   try { $.ui.toast(DRAFT_RESTORED) } catch { /* the box holds it either way */ }
   await $.fs.remove(path)
 }
 
+// Every start and end invalidates work already awaiting the engine. A sleeping
+// clock has no cancel method, so check ownership again on every wake.
+let generation = 0
+let starting: Promise<void> | null = null
+
+function resetBand(): number {
+  generation += 1
+  starting = null
+  sid = dir = lanes = heldAt = draftFrom = ''
+  tries = draftTries = draftLen = 0
+  legacyEnabled = draftMade = draftFlushing = draftOwed = false
+  draftSeq += 1
+  draftNext = null
+  draftAt = -Infinity
+  return generation
+}
+
+async function startMod($: EngineInterface, gen: number): Promise<void> {
+  if (!dir && sid && tries < MAX_TRIES) {
+    tries += 1
+    try {
+      const p = await runTool($, [TOOL, 'mod', 'start', '--session', sid], { timeoutMs: EVERY_MS })
+      if (gen !== generation) return
+      const out = obj(JSON.parse(String(p?.stdout ?? '')))
+      const path = (v: unknown): string => typeof v === 'string' && v.startsWith('/') ? v : ''
+      dir = path(out?.dir)
+      lanes = path(out?.api)
+      heldAt = path(out?.held)
+      if (dir) draftFrom = path(out?.draft)
+    } catch { return }  // SessionStart may not have made the directory yet
+  }
+  if (gen === generation && draftFrom) {
+    try { await restore($, gen) } catch { /* the next tick */ }
+  }
+}
+
+async function ensureModStarted($: EngineInterface, gen: number): Promise<void> {
+  if (gen !== generation) return
+  if (starting) return starting
+  starting = startMod($, gen)
+  try { await starting } finally { if (gen === generation) starting = null }
+}
+
+async function refreshBand($: EngineInterface, gen: number): Promise<void> {
+  try {
+    await ensureModStarted($, gen)
+    if (gen === generation) await $.ui.invalidate('ui.render')
+  } catch { /* a refused redraw does not end the loop */ }
+}
+
+async function pollBand($: EngineInterface, gen: number): Promise<void> {
+  while (gen === generation) {
+    try { await $.clock.sleep(EVERY_MS) } catch { return }  // no clock, no spin
+    if (gen !== generation) return
+    await refreshBand($, gen)
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    const gen = resetBand()
     const r = await next(e)
-    dir = ''
-    lanes = ''
-    tries = 0
-    legacyEnabled = false
-    draftFrom = ''
-    draftSeq += 1                     // a call queued before this start is a no-op
-    draftMade = false
-    heldAt = ''
-    draftFlushing = false
-    draftNext = null
-    draftTries = 0
-    draftLen = 0
-    draftAt = -Infinity
-    draftOwed = false
-    try {
-      try {
-        legacyEnabled = String((await $.env.get('AGENTIK_LEGACY_ABOVE_PROMPT')) ?? '') === '1'
-      } catch { legacyEnabled = false }
-      try { sid = String(await $.session.id()) } catch { sid = '' }
-      // The classic SessionStart hook may make the session dir after this hook has run (fix
-      // round 1): a failed `mod start` leaves dir unknown, and each 5 s tick tries again.
-      const start = async (): Promise<void> => {
-        if (dir || !sid || tries >= MAX_TRIES) return
-        tries += 1
-        try {
-          const p: any = await runTool($, [TOOL, 'mod', 'start', '--session', sid],
-            { timeoutMs: EVERY_MS })
-          const out = JSON.parse(String(p?.stdout ?? ''))
-          dir = String(out.dir ?? '')
-          lanes = typeof out.api === 'string' && out.api.startsWith('/') ? out.api : ''
-          heldAt = typeof out.held === 'string' && out.held.startsWith('/') ? out.held : ''
-          if (dir && typeof out.draft === 'string' && out.draft.startsWith('/')) draftFrom = out.draft
-        } catch { dir = ''; lanes = '' }
-      }
-      const fill = async (): Promise<void> => {
-        try { await restore($) } catch { /* the next tick */ }
-      }
-      await start()
-      await fill()
-      await $.ui.invalidate('ui.render')
-      void (async () => {
-        for (;;) {
-          // A refused sleep ends the loop: nothing is left to pace on, and a clock that refuses
-          // at once would spin. A refused redraw does not: the next tick tries again (S50).
-          try { await $.clock.sleep(EVERY_MS) } catch { return }
-          try { await start(); await fill(); await $.ui.invalidate('ui.render') } catch { /* the next tick */ }
-        }
-      })()
-    } catch { /* the band's failure skips neither admission's part nor the answer */ }
+    if (gen !== generation) return r
+    let enabled = false
+    try { enabled = String(await $.env.get('AGENTIK_LEGACY_ABOVE_PROMPT')) === '1' } catch { /* off */ }
+    if (gen !== generation) return r
+    legacyEnabled = enabled
+    let id = ''
+    try { id = String(await $.session.id()) } catch { /* no session yet */ }
+    if (gen !== generation) return r
+    sid = id
+    await refreshBand($, gen)
+    if (gen !== generation) return r
+    void pollBand($, gen)
     try { await admitStart($, e) } catch { /* admission never throws; nor does this */ }
     return r
   })
   on('turn.complete', async ($, e, next) => {
+    const gen = generation
     const r = await next(e)
-    try {
-      if (!dir && sid && tries < MAX_TRIES) {
-        tries += 1
-        try {
-          const p: any = await runTool($, [TOOL, 'mod', 'start', '--session', sid],
-            { timeoutMs: EVERY_MS })
-          const out = JSON.parse(String(p?.stdout ?? ''))
-          dir = String(out.dir ?? '')
-          lanes = typeof out.api === 'string' && out.api.startsWith('/') ? out.api : ''
-          heldAt = typeof out.held === 'string' && out.held.startsWith('/') ? out.held : ''
-        } catch { dir = ''; lanes = '' }
-      }
-      await $.ui.invalidate('ui.render')
-    } catch { /* the band's failure skips neither admission's part nor the answer */ }
+    if (gen !== generation) return r
+    if (!dir) await refreshBand($, gen)
+    else {
+      try { await $.ui.invalidate('ui.render') } catch { /* the next tick */ }
+    }
+    if (gen !== generation) return r
     try { await admitDone($, e) } catch { /* admission never throws; nor does this */ }
     return r
   })
@@ -883,82 +904,94 @@ export const register: Register = on => {
   // ref, which draws nothing here without a survey) is left out, as M1's band left it.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (!legacyEnabled) return next(e)
-    const props: any = (e as any).props ?? {}
+    const gen = generation
+    const props = obj(e.props) ?? {}
     if (props.hasSurvey === true) return next(e)
-    let below: any = null
+    let below: unknown = null
     try { below = await next(e) } catch { below = null }
+    if (gen !== generation) return below
     const columns = Number(props.bodyColumns ?? 0)
-    const rows: any[] = []
+    const rows: unknown[] = []
     if (!dir) rows.push(paint(NO_METER, columns))
     else {
-      let meter: string | null = null
-      let band: string | null = null
-      try { meter = String(await $.fs.read(`${dir}/meter.json`)) } catch { meter = null }
+      const folder = dir, hold = heldAt, live = lanes
       const read = async (path: string): Promise<string | null> => {
         try { return String(await $.fs.read(path)) } catch { return null }
       }
       // A folder's names; null where it cannot be listed.
       const names = async (path: string): Promise<string[] | null> => {
-        try { return list(await $.fs.list(path)).map((e: any) => String(e?.name)) } catch { return null }
+        try { return list(await $.fs.list(path)).map(entry => String(obj(entry)?.name)) } catch { return null }
       }
-      const marker = await read(`${dir}/respawn.json`)
-      let held = heldAt ? await read(heldAt) : null
+      const at = bandPath(folder)
+      const [meter, marker, stored, limited, measure, band, api, spend] = await Promise.all([
+        read(`${folder}/meter.json`), read(`${folder}/respawn.json`), hold ? read(hold) : null,
+        read(`${folder}/limited.json`), read(`${folder}/measure.json`), at ? read(at) : null,
+        live ? apiRecords($, live) : [], live ? apiSpend($, live) : null,
+      ])
+      if (gen !== generation) return below
+      let held = stored
       // A refused read is one error, absent or unreadable: the home's names tell them apart, and
       // '' is a held.json that is there and says nothing (review 1, note 7).
-      const [, home, base] = /^(.*)\/([^/]+)$/.exec(heldAt) ?? ['', '', '']
-      if (marker !== null && heldAt && held === null && (await names(home))?.includes(base)) held = ''
-      const limited = await read(`${dir}/limited.json`)
-      const ended = marker !== null || limited !== null ? await read(`${dir}/turn-ended.json`) : null
+      const [, home, base] = /^(.*)\/([^/]+)$/.exec(hold) ?? ['', '', '']
+      const of = (name: string) => marker === null ? null : read(`${folder}/${name}`)
+      const [inHome, ended, inside, confirm, activity, first, guards] = await Promise.all([
+        marker !== null && hold && held === null ? names(home) : null,
+        marker !== null || limited !== null ? read(`${folder}/turn-ended.json`) : null,
+        marker !== null && hold ? names(folder) : null, of('respawn-main.json'),
+        of('activity.json'), of('respawn-first.json'),
+        marker !== null && hold ? read(`${home}/guards.json`) : null,
+      ])
+      if (gen !== generation) return below
+      if (inHome?.includes(base)) held = ''
       // A helper's calls and parks, listed before the stamp is read, as the launcher reads them.
       let open: boolean | null = null
-      const inside = marker !== null && heldAt ? await names(dir) : null
       if (inside !== null) {
         open = false
         for (const name of ['calls', 'parked']) {
           if (!inside.includes(name)) continue
-          const got = await names(`${dir}/${name}`)
+          const got = await names(`${folder}/${name}`)
+          if (gen !== generation) return below
           if (got === null) { open = null; break }
           if (got.some(n => !n.startsWith('.'))) { open = true; break }
         }
       }
-      const of = (name: string): Promise<string | null> | null => (marker === null ? null : read(`${dir}/${name}`))
-      const files: RespawnFiles = { marker, held, ended, confirm: await of('respawn-main.json'),
-        activity: await of('activity.json'), first: await of('respawn-first.json'),
-        helper: await of('helper-activity.json'), open,
-        guards: marker !== null && heldAt ? await read(`${home}/guards.json`) : null }
-      let measure: string | null = null    // S41: the engine's window, display only
-      try { measure = String(await $.fs.read(`${dir}/measure.json`)) } catch { measure = null }
-      const at = bandPath(dir)
-      if (at) { try { band = String(await $.fs.read(at)) } catch { band = null } }
+      const files: RespawnFiles = { marker, held, ended, confirm, activity, first,
+        helper: await of('helper-activity.json'), open, guards }
+      if (gen !== generation) return below
       const now = Number(await $.clock.now())
-      const sid = /\/sessions\/([^/]+)\/?$/.exec(dir)?.[1] ?? ''
+      if (gen !== generation) return below
+      const sid = /\/sessions\/([^/]+)\/?$/.exec(folder)?.[1] ?? ''
       const part = respawnPart(files, sid, now)                              // cd1: the countdown
       const said = bandLine(meter, part?.word ?? false, now, limited, ended, measure, part?.counted ?? false, columns)
       rows.push(paint(said, columns, part && [said.lastIndexOf(part.word), part.word.length, part.color]))
-      const api = lanes ? await apiRecords($, lanes) : []
-      const spend = lanes ? await apiSpend($, lanes) : null                   // sb1-band-dollars
       const line = admissionLine(band, now, sid, api, subCount(band, sid), spend)   // al15c: the owner's form
       if (line !== null) rows.push(paint(line, columns, weekPaint(line)))
     }
-    if (below && typeof below === 'object' && below.type !== 'engine') rows.push(below)
+    if (below && typeof below === 'object' && obj(below)?.type !== 'engine') rows.push(below)
     return { type: 'Box', props: { flexDirection: 'column' }, children: rows }
   })
 
   // ---- The draft's three hooks (sd1-draft-hold D1): `next` first, every fault swallowed ----
   on('prompt.edit', async ($, e, next) => {
-    const r: any = await next(e)
-    try { draftSaw($, r?.text) } catch { /* the box is the engine's either way */ }
+    const gen = generation
+    const r = await next(e)
+    if (gen !== generation) return r
+    try { draftSaw($, obj(r)?.text) } catch { /* the box is the engine's either way */ }
     return r
   })
   on('prompt.change', async ($, e, next) => {
+    const gen = generation
     const r = await next(e)
-    try { draftSaw($, (e as any)?.text) } catch { /* as above */ }
+    if (gen !== generation) return r
+    try { draftSaw($, e?.text) } catch { /* as above */ }
     return r
   })
   on('prompt.submit', async ($, e, next) => {
+    const gen = generation
     const r = await next(e)
+    if (gen !== generation) return r
     try {
-      if ((e as any)?.origin?.kind !== 'plugin') draftGone($)   // another plugin's send leaves the box
+      if (obj(e?.origin)?.kind !== 'plugin') draftGone($)   // another plugin's send leaves the box
     } catch { /* as above */ }
     return r
   })
@@ -970,8 +1003,8 @@ export const register: Register = on => {
   on('session.measure', async ($, e, next) => {
     const r = await next(e)
     const parts: Array<() => Promise<void>> = [() => measured($, e)]
-    if (list((e as any)?.changed).includes('rateLimits')) {
-      parts.push(() => record($, { kind: 'reading', rateLimits: limits((e as any).rateLimits) }))
+    if (list(e?.changed).includes('rateLimits')) {
+      parts.push(() => record($, { kind: 'reading', rateLimits: limits(e.rateLimits) }))
     }
     await Promise.all(parts.map(async part => {
       try { await within($, part, LIMIT_MS + 2 * BOUND_MS) } catch { /* each part never throws */ }
@@ -983,21 +1016,22 @@ export const register: Register = on => {
   // nothing (next's answer has no model), so it is not recorded (fix round 1, F1).
   // Packet S26: the spawn is admitted (observed) before `next`, from the same usage read.
   on('agent.spawn', async ($, e, next) => {
-    const x: any = e
-    const usage: any = await usageNow($)
+    const x = e
+    const usage = await usageNow($)
+    const context = obj(usage?.context)
     await admit($, {
       subagentType: str(x.subagentType), model: str(x.model), parentModel: str(x.parentModel),
       background: bool(x.background), fork: bool(x.fork), tool_use_id: str(x.tool_use_id),
       rateLimits: limits(usage?.rateLimits), resume: false,
     })
-    const r: any = await next(e)
-    if (str(r?.model) === null) return r
+    const r = await next(e)
+    if (str(obj(r)?.model) === null) return r
     await record($, {
       kind: 'spawn', subagentType: str(x.subagentType), model: str(x.model),
       parentModel: str(x.parentModel), background: bool(x.background), fork: bool(x.fork),
-      description: str(x.description), tool_use_id: str(x.tool_use_id), agentId: str(r?.agentId),
-      context: usage?.context ? { tokens: num(usage.context.tokens),
-        window: num(usage.context.window), percent: num(usage.context.percent) } : null,
+      description: str(x.description), tool_use_id: str(x.tool_use_id), agentId: str(obj(r)?.agentId),
+      context: context ? { tokens: num(context.tokens),
+        window: num(context.window), percent: num(context.percent) } : null,
       rateLimits: limits(usage?.rateLimits),
     })
     return r
@@ -1006,20 +1040,21 @@ export const register: Register = on => {
   // Packet S26: it is admitted (observed) before `next` with `resume: true`, the call's id and
   // the window's readings only (the message is never sent).
   on('tool.call', { tool: 'SendMessage' }, async ($, e, next) => {
-    const usage: any = await usageNow($)
+    const usage = await usageNow($)
     await admit($, { subagentType: null, model: null, parentModel: null, background: null,
-      fork: null, tool_use_id: str((e as any).tool_use_id), rateLimits: limits(usage?.rateLimits),
+      fork: null, tool_use_id: str(e.tool_use_id), rateLimits: limits(usage?.rateLimits),
       resume: true })
     const r = await next(e)
-    await record($, { kind: 'resume', to: str((e as any).to) })
+    await record($, { kind: 'resume', to: str(e.to) })
     return r
   }).catch(($, e, next) => next(e))
   // The end runs first, inside session.end's one short bound, under the ending session's
   // id (a /clear goes on under another); the tool sweeps its open spawns in the same lock.
   on('session.end', async ($, e, next) => {
-    const left = Number((next as any).budget?.remainingMs)
+    resetBand()
+    const left = Number(next.budget?.remainingMs)
     const ms = Number.isFinite(left) && left > 0 ? Math.min(LIMIT_MS, left) : LIMIT_MS
-    await record($, { kind: 'end', reason: str((e as any).reason) }, str((e as any).sessionId), ms)
+    await record($, { kind: 'end', reason: str(e.reason) }, str(e.sessionId), ms)
     return next(e)
   })
 }

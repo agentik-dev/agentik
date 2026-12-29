@@ -469,6 +469,16 @@ SS1_SID = "ss1-zero-sess-0000-2222"
 NO_METER = "session: no meter · agentik-session doctor"
 
 
+def test_module_lifecycle():
+    import shutil
+    if not (HOOKS_DIR / "session.ts").exists():
+        pytest.skip("no plugin/hooks/*.ts: the classic path stands alone")
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node required for the offline lifecycle tests")
+    subprocess.run([node, str(ROOT / "tests/session_lifecycle.mjs")], check=True, timeout=60)
+
+
 def _band_line(meter_text):
     """The module's own `bandLine(meter, false, now)`."""
     mod = HOOKS_DIR / "session.ts"
