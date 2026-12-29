@@ -13,6 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 GUIDE = (ROOT / "docs/docs/tools/current.md").read_text(encoding="utf-8")
 
 
+HOSTS = ("claude", "codex", "agy", "auggie")
+
+
+def launcher_env(home, **extra):
+    # The launcher prefers system Python even when another python3 is on PATH.
+    return {"HOME": str(home), "PATH": str(home) + ":/usr/bin:/bin",
+            "AGENTIK_PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1", **extra}
+
+
 class CurrentGuide(unittest.TestCase):
     def test_plugin_table_matches_components(self):
         plugins = {row.split("\t")[0] for row in (ROOT / "components.tsv").read_text().splitlines()
@@ -35,7 +44,7 @@ class CurrentGuide(unittest.TestCase):
                 plugin = args.pop(0)
                 program = f"plugins/{plugin}/plugin/bin/agentik-{plugin}"
             return subprocess.run([ROOT / program, *args, *extra], cwd=home, timeout=20,
-                                  env={"HOME": folder, "PATH": str(tools), "PYTHONDONTWRITEBYTECODE": "1"},
+                                  env=launcher_env(home, PATH=str(tools)),
                                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
     def test_setup_can_plan_with_blocked_host(self):
@@ -68,12 +77,14 @@ class CurrentGuide(unittest.TestCase):
                 self.assertCountEqual(doc["blocked"], doc["hosts"])
 
     def test_supervised_preview_distinguishes_driver_and_charter(self):
-        for host in ("claude", "codex", "agy", "auggie"):
+        for host in HOSTS:
             with self.subTest(host=host):
-                result = self.preview("agentik session run --harness " + host, "--preview")
+                result = self.preview(f"agentik session run --harness {host} --preview")
                 self.assertEqual(result.returncode, 1, result.stderr)
                 doc = json.loads(result.stdout)
-                self.assertTrue(doc["blockers"])
+                self.assertEqual(doc["readiness"], "blocked")
+                self.assertEqual(doc["next"], doc["blockers"][0])
+                self.assertIn(f"Check the {host} executable", " ".join(doc["blockers"]))
                 self.assertIsNone(doc["executable"])
                 self.assertEqual(doc["guards"], "unknown")
                 self.assertEqual(doc["protections"]["trust"], "unknown")
@@ -91,7 +102,7 @@ class CurrentGuide(unittest.TestCase):
                     self.assertIn("No charter", str(doc["blockers"]))
 
     def test_preview_rejects_forwarding_on_every_host(self):
-        for host in ("claude", "codex", "agy", "auggie"):
+        for host in HOSTS:
             with self.subTest(host=host):
                 result = self.preview("agentik session run --harness " + host,
                                       "--preview", "--", "private-text")
@@ -112,7 +123,7 @@ class CurrentGuide(unittest.TestCase):
                     result = subprocess.run(
                         [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
                          "--harness", host, "--preview"], cwd=home, timeout=20, text=True,
-                        env={"HOME": folder, "PATH": folder + ":/usr/bin:/bin", mark: "private-id"},
+                        env=launcher_env(home, **{mark: "private-id"}),
                         capture_output=True)
                     self.assertEqual(result.returncode, 1, result.stderr)
                     report = json.loads(result.stdout)
@@ -124,7 +135,7 @@ class CurrentGuide(unittest.TestCase):
     def test_checkout_preview_skips_old_launcher_and_untrusted_hooks(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
-            for name in ("codex", "agentik-session", "agentik-harness"):
+            for name in (*HOSTS, "agentik", "agentik-session", "agentik-harness"):
                 tool = home / name
                 tool.write_text("#!/bin/sh\necho started > marker\nexit 1\n")
                 tool.chmod(0o755)
@@ -132,22 +143,72 @@ class CurrentGuide(unittest.TestCase):
             (config / "rules").mkdir(parents=True)
             (config / "hooks.json").write_text("private untrusted input")
             (config / "rules/agentik.rules").symlink_to(config / "hooks.json")
+            manifest = ROOT / "plugins/session/plugin/.claude-plugin/plugin.json"
+            version = json.loads(manifest.read_text())["version"]
             command = "./plugins/session/plugin/bin/agentik-session run --harness codex --preview"
             self.assertIn(command, (ROOT / "README.md").read_text())
-            program, *args = command.split()
-            result = subprocess.run(
-                [ROOT / program, *args], cwd=home, timeout=20, text=True,
-                env={"HOME": folder, "CODEX_HOME": str(config), "PATH": folder + ":/usr/bin:/bin"},
-                capture_output=True)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            report = json.loads(result.stdout)
-            self.assertEqual(report["executable"], str(home / "codex"))
-            self.assertEqual(report["protections"], {"hooks": "present", "policy": "unknown",
-                                                     "trust": "unknown", "observed": "unknown"})
-            manifest = ROOT / "plugins/session/plugin/.claude-plugin/plugin.json"
-            self.assertEqual(report["session_version"], json.loads(manifest.read_text())["version"])
-            self.assertNotIn("private untrusted input", result.stdout + result.stderr)
-            self.assertFalse((home / "marker").exists())
+            self.assertIn(command, GUIDE)
+            program, *_ = command.split()
+            for host in HOSTS:
+                with self.subTest(host=host):
+                    result = subprocess.run(
+                        [ROOT / program, "run", "--harness", host, "--preview"],
+                        cwd=home, timeout=20, text=True, stdin=subprocess.DEVNULL,
+                        env=launcher_env(home, CODEX_HOME=str(config)), capture_output=True)
+                    delegated = host in ("agy", "auggie")
+                    self.assertEqual(result.returncode, 0 if delegated else 1, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["executable"], str(home / host))
+                    self.assertEqual(report["session_version"], version)
+                    self.assertEqual(report["protections"]["trust"], "unknown")
+                    self.assertEqual(report["protections"]["observed"], "unknown")
+                    self.assertEqual(report["runtime"], "unknown")
+                    self.assertIsNone(report["charter"])
+                    self.assertNotIn("private untrusted input", result.stdout + result.stderr)
+                    self.assertFalse((home / "marker").exists())
+                    if delegated:
+                        self.assertEqual(report["source"], "driver")
+                        self.assertEqual(report["driver"], str(home / "agentik-harness"))
+                        self.assertEqual(report["driver_version"], "unknown")
+                        self.assertEqual(report["rotation"], "delegated")
+                        self.assertEqual(report["readiness"], "unknown")
+                        self.assertEqual(report["blockers"], [])
+                        self.assertIn("Harness", report["next"])
+                    else:
+                        self.assertEqual(report["source"], "charter")
+                        self.assertEqual(report["driver"], "session")
+                        self.assertEqual(report["driver_version"], version)
+                        self.assertEqual(report["readiness"], "blocked")
+                        self.assertIn("No charter", " ".join(report["blockers"]))
+                        if host == "claude":
+                            self.assertEqual(report["profile"], "starter")
+                            self.assertEqual(report["rotation"], "disabled")
+                            self.assertIn("session setup", report["next"])
+                        else:
+                            self.assertIn("No charter", report["next"])
+                            self.assertEqual(report["protections"]["hooks"], "present")
+                            self.assertEqual(report["protections"]["policy"], "unknown")
+
+    def test_preview_distinguishes_missing_driver_from_missing_host(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            for host in ("agy", "auggie"):
+                with self.subTest(host=host):
+                    tool = home / host
+                    tool.write_text("#!/bin/sh\necho started > marker\n")
+                    tool.chmod(0o755)
+                    result = subprocess.run(
+                        [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
+                         "--harness", host, "--preview"], cwd=home, timeout=20,
+                        text=True, env=launcher_env(home), capture_output=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["executable"], str(tool))
+                    self.assertIsNone(report["driver"])
+                    self.assertEqual(report["readiness"], "blocked")
+                    self.assertEqual(report["blockers"], [report["next"]])
+                    self.assertIn("agentik-harness", report["next"])
+                    self.assertFalse((home / "marker").exists())
 
     def test_preview_uses_executables_without_starting_them(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -159,7 +220,7 @@ class CurrentGuide(unittest.TestCase):
             result = subprocess.run(
                 [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
                  "--harness", "agy", "--preview"], cwd=home, timeout=20, text=True,
-                env={"HOME": folder, "PATH": folder + ":/usr/bin:/bin", "AGY_BIN": "override"},
+                env=launcher_env(home, AGY_BIN="override"),
                 capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
@@ -173,7 +234,7 @@ class CurrentGuide(unittest.TestCase):
     def test_preview_checks_restart_cap_and_codex_working_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
-            env = {"HOME": folder, "PATH": folder + ":/usr/bin:/bin"}
+            env = launcher_env(home)
             repo = home / "repo"
             subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
             for host in ("claude", "codex"):
@@ -214,7 +275,7 @@ class CurrentGuide(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
             (home / "python3").symlink_to(sys.executable)
-            env = {"HOME": folder, "PATH": folder + ":/usr/bin:/bin"}
+            env = launcher_env(home)
             subprocess.run(["git", "init", "-q", str(home)], check=True, env=env)
             note = home / "history/sittings/2026-12-01-1.md"
             note.parent.mkdir(parents=True)
@@ -249,7 +310,7 @@ class CurrentGuide(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
             (home / "python3").symlink_to(sys.executable)
-            env = {"HOME": folder, "PATH": folder + ":/usr/bin:/bin"}
+            env = launcher_env(home)
             repo = home / "repo"
             subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
             tool = home / "codex"

@@ -12,7 +12,7 @@ cd agentik
 ./plugins/harness/setup --host claude --dry-run
 ```
 
-Read the prerequisite rows first. A successful preview means the planner could describe the steps. A missing host can still appear as **blocked**. In JSON, inspect each entry in `steps` even when `ok` is true. Fix missing prerequisites before installing.[^cli]
+Read the prerequisite rows first. A dry run can succeed with a **blocked** step.[^cli] For a check that exits 1 on missing prerequisites, run `./plugins/harness/setup --host claude --check --json` in this checkout. Read `blocked` and the individual `steps` before installing.
 
 If you want the listed changes, repeat the command without `--dry-run` and review the confirmation. The default Claude setup selects Session, Decisions and Agents. Check that `~/.local/bin` is on your PATH. Open a fresh terminal if you changed your shell configuration.[^setup]
 
@@ -26,16 +26,20 @@ Doctor checks the installation. Status describes work. Read any warnings even on
 
 ## Pick the host separately
 
-Setup and Session answer different questions. Setup targets Claude Code, Antigravity or Auggie. Session can also launch Codex. A launch preview shows what the launcher would try. It cannot prove the host will start or that its hooks ran.[^setup][^run][^codex]
+Setup supports Claude Code, Antigravity and Auggie. Session can also launch Codex.[^setup][^run] Check automatic task selection from the project where you intend to work. The preview looks for the executable without starting the host.
 
 | Host | First check | What to look for |
 |---|---|---|
-| Claude Code | `agentik session run --harness claude --dry-run` | A new folder may select the starter profile. Follow its setup guidance before expecting automatic restarts. |
-| Codex | `agentik session doctor --host codex --json` | Distinguish configured, loadable and observed hooks. Review hook trust in the host. |
-| Antigravity | `agentik session run --harness agy --dry-run` | Session delegates rotation to Harness. Check the installed driver. |
-| Auggie | `agentik session run --harness auggie --dry-run` | The preview can name a driver even when that driver is absent. |
+| Claude Code | `agentik session run --harness claude --preview` | The starter profile disables automatic restarts. Follow the setup guidance in `next`. |
+| Codex | `agentik session run --harness codex --preview` | Check the selected charter and start at the repository root for checkpointing. |
+| Antigravity | `agentik session run --harness agy --preview` | Check both the host executable and the Harness driver. |
+| Auggie | `agentik session run --harness auggie --preview` | Harness controls rotation. The preview leaves its version unverified. |
 
-For Codex, start in a project with a charter under `history/sittings/`. Run `agentik session charter show .` to see the selected charter, next action and any waits. If the project appears under `skipped`, resolve the reason first. Open the charter itself to check the goal and limits. The launch preview can print a command even when the charter is missing.[^charter][^codex][^run]
+Read `readiness` and `next` first. A known blocker gives `blocked` and exit 1. Exit 0 means `unknown`. The host still has to start and load its hooks. For Codex, run `agentik session doctor --host codex --json` and review hook trust in the host. A hook file can be present without being trusted.[^codex]
+
+If an older installation lacks `--preview`, try `./plugins/session/plugin/bin/agentik-session run --harness codex --preview` from the checkout. Substitute your host and check `session_version` and `executable`. The preview reads the current directory. To check another project, change to that directory and use the launcher’s absolute path.
+
+For Codex, start in a project with a charter under `history/sittings/`. Run `agentik session charter show .` to see the selected charter, next action and any waits. If the project appears under `skipped`, resolve the reason first. Open the charter itself to check the goal and limits. Use `--dry-run` separately to see the command. It can print a command even when the charter is missing.[^charter][^codex][^run]
 
 ```text
 agentik session run --harness codex --dry-run
@@ -68,9 +72,9 @@ Observer watches Claude Code, Antigravity and Auggie. Use Session for Codex read
 
 [^components]: agentik-dev/agentik, "components.tsv", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/components.tsv>.
 [^setup]: agentik-dev/agentik, "plugins/harness/plugin/lib/agentik_suite/plan.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/harness/plugin/lib/agentik_suite/plan.py>.
-[^cli]: agentik-dev/agentik, "plugins/harness/plugin/lib/agentik_suite/cli.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/harness/plugin/lib/agentik_suite/cli.py>.
+[^cli]: agentik-dev/agentik, "plugins/harness/plugin/lib/agentik_suite/cli.py", commit e5fefd36f. For the checkout’s `--check` behavior see `tests/test_current_guide.py`. <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/harness/plugin/lib/agentik_suite/cli.py>.
 [^harness]: agentik-dev/agentik, "plugins/harness/README.md", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/harness/README.md>.
-[^run]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/cli.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/cli.py>.
+[^run]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/cli.py", commit e5fefd36f. For the checkout’s `--preview` behavior see `plugins/session/plugin/lib/claude_session/preview.py` and `tests/test_current_guide.py`. <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/cli.py>.
 [^charter]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/charter.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/charter.py>.
 [^codex]: agentik-dev/agentik, "plugins/session/CODEX.md", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/CODEX.md>.
 [^resume]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/resume.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/resume.py>.
