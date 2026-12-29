@@ -13,7 +13,7 @@ description: What goes wrong when Claude Code runs for hours, for days or unatte
 
 <p class="ak-lede">Long and unattended Claude Code runs fail in predictable ways. This site reviews the published evidence, its limits, and the small tools one owner built in response.</p>
 
-<p class="ak-actions" markdown>[The five findings](#five-findings-that-matter-most){ .md-button .md-button--primary } [The two-page summary](summary.md){ .md-button }</p>
+<p class="ak-actions" markdown>[Start with Agentik](tools/current.md){ .md-button .md-button--primary } [The five findings](#five-findings-that-matter-most){ .md-button } [The two-page summary](summary.md){ .md-button }</p>
 
 </div>
 
@@ -30,11 +30,11 @@ What fails in long sessions and unattended runs, and what studies, vendor docs, 
 </div>
 
 <div class="ak-door" markdown>
-<p class="ak-door-kicker">Part 2 · five tools</p>
+<p class="ak-door-kicker">Part 2 · five case studies</p>
 
 ## [The tools](tools/index.md)
 
-Why each agentik tool exists: its problem, design, rejected alternatives, and open gaps.
+Read what led to the original five tools and what each case study found.
 
 <p class="ak-door-go">Meet the tools →</p>
 </div>
@@ -73,7 +73,9 @@ These five findings matter most. Each includes its number, source, and action. V
 
 ## The tools, in one line each
 
-- [agentik-session](tools/session.md) meters a session, writes a charter at 80 percent, and restarts the next run from that charter instead of compacting.
+These five case studies describe October 2026. For all nine plugins, installation and host support, see [Start with Agentik](tools/current.md).
+
+- [agentik-session](tools/session.md) signals when a handoff is due. A supervised run can restart from the charter the session commits.
 - [agentik-relay](tools/relay.md) runs queued packets headless in isolated worktrees, with a deterministic gate, thirty stop reasons, and two spend caps.
 - [agentik-decisions](tools/decisions.md) keeps one capped decision ledger per repository and renders a short block into CLAUDE.md.
 - [agentik-respeak](tools/respeak.md) separates agent shorthand from human prose and gates the prose.

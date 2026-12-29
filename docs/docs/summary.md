@@ -1,12 +1,12 @@
 ---
-description: A two-page summary of how long Claude Code work fails, the five agentik tools and their CLI entry point, and the practices with evidence.
+description: A two-page summary of how long Claude Code work fails, five Agentik case studies, and the practices with evidence.
 ---
 
 # Summary
 
 Long Claude Code runs fail in five main ways: context growth, lossy compaction, bad fan-out, closed review loops, and false success reports. Measured studies settle the direction on context length, fan-out, and review loops. One benchmark measures the false-success rate[^advani]. October 2026 vendor docs and practitioner reports cover the rest.
 
-The five agentik tools target those failures, and agentik-commons gives them one CLI entry point. Their own records show which mechanisms remain untested. This page condenses all three parts of the site.
+This summary covers five tools studied in October 2026. [Start with Agentik](tools/current.md) covers the current suite, host choices and setup checks.
 
 ## The problem
 
@@ -31,7 +31,9 @@ James Reason described organizational defences as layers with holes: "In reality
 
 ## Part 2: five tools and one entry point
 
-- [agentik-session](tools/session.md) meters the transcript, writes a charter at 80 percent, blocks auto-compaction, and restarts from the charter[^sessionreadme]. Its premise has directional support but no measured effect size. Its window table is cautious by design. Until 2026-10-14, its record listed a 60-second hook timeout, unconditional one-hour cache, and 0.1 cache read rate. Commit `2aa18b3` corrected the timeout to Claude Code's 600-second default without changing constants. Commit `b40baa8` fixed the cache terms and the 0.05 and 0.025 read rates[^sessionhead]. Those fixes update the record, not the evidence.
+The descriptions below refer to the versions in the October study.
+
+- [agentik-session](tools/session.md) meters the transcript and prompts the session to write a charter at its checkpoint. A supervised launch can restart from that charter[^sessionreadme]. Its premise has directional support but no measured effect size. Its window table is cautious by design. Until 2026-10-14, its record listed a 60-second hook timeout, unconditional one-hour cache, and 0.1 cache read rate. Commit `2aa18b3` corrected the timeout to Claude Code's 600-second default without changing constants. Commit `b40baa8` fixed the cache terms and the 0.05 and 0.025 read rates[^sessionhead]. Those fixes update the record, not the evidence.
 - [agentik-relay](tools/relay.md) runs overnight packet queues with one worktree and child per row. It enforces a deterministic gate, thirty stop reasons, two spend caps, and an external watchdog. Its record covers one owner's runs. It lacks a sandbox, and its record shows no stall yet[^relayreadme][^relaydesign][^relaycode].
 - [agentik-decisions](tools/decisions.md) maintains one ledger per repository, capped at 25 active entries and 7 rendered into CLAUDE.md. It batches owner questions. Mechanics are documented; benefits are unmeasured[^decisionsreadme]. The caps come from the owner's 2026-09-25 rulings, with no outside source[^decisionsd17].
 - [agentik-respeak](tools/respeak.md) splits agent shorthand from human prose, gates prose, and checks structure. An appended false paragraph still passes the verifier. Agent shorthand and readability grades are unmeasured[^respeakreadme]. Human-prose tooling rests on our use: one field test (n=1) and a run over about 2,000 files[^respeakreadme][^respeakchangelog].

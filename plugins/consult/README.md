@@ -6,7 +6,7 @@ Use it when the instructions your sessions read have grown and you want each che
 Install it in a terminal, then type the second line in a new Claude Code session:
 
 ```
-claude plugin marketplace add agentik-dev/agentik-commons; claude plugin install consult@agentik
+claude plugin marketplace add agentik-dev/agentik; claude plugin install consult@agentik
 /consult:doctor
 ```
 

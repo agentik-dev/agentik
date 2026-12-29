@@ -23,11 +23,6 @@ EXCEPT = (
         "legacy suite entry that marketplace-check must refuse (R6)",
     ),
     (
-        "plugins/session/tests/test_readme.py",
-        '"claude plugin marketplace add agentik-dev/agentik-commons"',
-        "session README fixture owned by L4 qa4-readmes-and-public-docs (R6, Open 5)",
-    ),
-    (
         "plugins/harness/plugin/lib/agentik_suite/plan.py",
         'FORMER_SOURCES = ("agentik-dev/agentik-commons",)',
         "former marketplace source still removable by remove --all (R2)",

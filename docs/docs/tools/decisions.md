@@ -1,5 +1,7 @@
 # agentik-decisions
 
+> **October 2026 case study.** Versions, commands and open issues below describe the surveyed revision. See [Start with Agentik](current.md) for the current commands and host support.
+
 agentik-decisions gives a repository's owner and its Claude Code sessions one short, sectioned decision ledger, `DECISIONS.md`. It caps the ledger at 25 entries in force, with at most 7 loaded in every session. It renders a small block of the ledger into CLAUDE.md and batches the owner's open questions into one ask per session. The evidence is our use, by one owner, and the benefit is unmeasured. Everything on this page is the repo's record at commit 569a120, its head on 2026-10-14, unless marked otherwise.
 
 ## The problem

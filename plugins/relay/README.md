@@ -8,7 +8,7 @@ Use it when you have several well-specified tasks and would sooner read one repo
 Both lines are typed in a terminal:
 
 ```
-claude plugin marketplace add agentik-dev/agentik-commons; claude plugin install relay@agentik; GOBIN="$HOME/.local/bin" go install github.com/agentik-dev/agentik-relay/cmd/agentik-relay@latest
+claude plugin marketplace add agentik-dev/agentik; claude plugin install relay@agentik; GOBIN="$HOME/.local/bin" go install github.com/agentik-dev/agentik-relay/cmd/agentik-relay@latest
 ~/.local/bin/agentik-relay doctor
 ```
 
@@ -33,7 +33,7 @@ Part of [agentik](https://github.com/agentik-dev): the other tools, and how to l
 agentik-relay is a static Go binary, `agentik-relay` (`relay` a link to it until 2026-12-31), and a Claude Code plugin, `relay`, that run queued packet sittings headless and unattended. A packet is one markdown file in a fixed shape, and [`examples/packet.md`](/examples/packet.md) is a complete one to copy. Each queue row gets one git worktree, one branch and one session, and a row merges into `main` only when its gate reads green.
 
 ```
-claude plugin marketplace add agentik-dev/agentik-commons
+claude plugin marketplace add agentik-dev/agentik
 claude plugin install relay@agentik
 GOBIN="$HOME/.local/bin" go install github.com/agentik-dev/agentik-relay/cmd/agentik-relay@latest
 ```

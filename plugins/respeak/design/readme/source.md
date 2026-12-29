@@ -8,7 +8,7 @@ Use it when a report is correct and unreadable.
 Install it in a terminal, then type the second line in a new Claude Code session:
 
 ```
-claude plugin marketplace add agentik-dev/agentik-commons; claude plugin install respeak@agentik
+claude plugin marketplace add agentik-dev/agentik; claude plugin install respeak@agentik
 /respeak:respeak bluf README.md
 ```
 
@@ -42,7 +42,7 @@ Prerequisites: Claude Code ≥ 2.1.196, a plugin path without spaces, bash 3.2 o
 One marketplace, `agentik`, lists respeak and its sibling plugins:
 
 ```sh
-claude plugin marketplace add agentik-dev/agentik-commons
+claude plugin marketplace add agentik-dev/agentik
 claude plugin install respeak@agentik
 # optionally: --config default_mode=bluf --config tech_level=2
 ```

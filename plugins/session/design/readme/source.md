@@ -9,7 +9,7 @@ Use it when a session runs long enough to lose its thread.
 Install it in a terminal, then type the second line in a new Claude Code session:
 
 ```
-claude plugin marketplace add agentik-dev/agentik-commons; claude plugin install session@agentik
+claude plugin marketplace add agentik-dev/agentik; claude plugin install session@agentik
 /session:status
 ```
 

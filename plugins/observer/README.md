@@ -1,6 +1,6 @@
 # agentik-observer
 
-agentik-observer is a stdlib Python tool, `agentik-observer`, plus a Claude Code plugin, `observer@agentik`, that watches your open Claude Code and Antigravity (`agy`) sessions.
+agentik-observer is a stdlib Python tool, `agentik-observer`, plus a Claude Code plugin, `observer@agentik`, that watches your open Claude Code, Antigravity (`agy`) and Auggie sessions.
 For each session it will say what it did since you last looked, what it waits on, and whether it is stuck, with your own moves first.
 It reads; it never acts on a watched session.
 

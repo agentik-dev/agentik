@@ -6,7 +6,7 @@ Use it when more than one session is open and you have lost track.
 Install it in a terminal, then type the second line in a new Claude Code session:
 
 ```
-claude plugin marketplace add agentik-dev/agentik-commons; claude plugin install agents@agentik
+claude plugin marketplace add agentik-dev/agentik; claude plugin install agents@agentik
 /agents:status
 ```
 
@@ -27,7 +27,7 @@ Four things for Claude Code on one Mac, under one command, `agentik agents <verb
 The plugin, from the agentik marketplace. It runs its tools from its own folder, with no checkout:
 
 ```sh
-claude plugin marketplace add agentik-dev/agentik-commons
+claude plugin marketplace add agentik-dev/agentik
 claude plugin install agents@agentik
 ```
 

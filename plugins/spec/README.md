@@ -5,7 +5,7 @@ Use it when a product's requirements live in one Markdown file and you want each
 Type the first line in a terminal, then the second in a new Claude Code session:
 
 ```
-claude plugin marketplace add agentik-dev/agentik-commons; claude plugin install spec@agentik
+claude plugin marketplace add agentik-dev/agentik; claude plugin install spec@agentik
 /spec:doctor
 ```
 

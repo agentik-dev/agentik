@@ -1,5 +1,7 @@
 # Practices
 
+The tool references here reflect the October 2026 survey. For installation and current host differences, see [Start with Agentik](tools/current.md).
+
 This page groups twenty-six practices for long-running and multi-agent Claude Code work by research question. Each row states the action, rationale, evidence level with sources, and automating tool if one exists.
 
 Measured studies support the direction of three practices: fresh context from a short brief[^laban], fan-out only for decomposable work[^kim], and sign-off outside the reviewer[^huang]. A fourth, verifying "done" claims against tool output, rests on a measured false-success rate; the verification effect itself is unmeasured[^advani]. Other rows rely on October 2026 vendor documentation, reports, or partial measurements. The Evidence column marks conjecture wherever no outside evidence exists, including owner rules and extrapolations.

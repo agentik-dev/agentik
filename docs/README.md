@@ -1,6 +1,6 @@
 # agentik-site
 
-A public research site on long-running and multi-agent Claude Code work, and on why the agentik tools exist. Once GitHub Pages is enabled, it lives at <https://agentik-dev.github.io/agentik-site/>.
+The public [research site](https://agentik-dev.github.io/agentik-site/) covers long-running Claude Code work. The [current suite guide](docs/tools/current.md) separates today’s commands from the October 2026 case studies.
 
 The site answers three questions. First, what fails when Claude Code runs for hours, days, or unattended, and what evidence says helps. Second, why each agentik tool exists: its problem, human example, design, evidence, and open gaps. Third, which practices follow, each tied to evidence and any automating tool. A dated journal records what we tried, what worked, what failed, and what changed.
 
@@ -16,7 +16,7 @@ make serve   # http://127.0.0.1:8000
 make shots   # every page at 390, 768, 1280 and 1680 px, light and dark, into .cache/shots/
 ```
 
-`make setup` links each agentik-dev component listed in `components.tsv` under `.sources/`. It links local checkouts or shallow-clones remaining repos from GitHub, then installs packages from `requirements.txt` and `package.json`.
+`make setup` prepares the historical research sources listed in `scripts/sources`. It links components found in the unified checkout and looks for the remaining repositories locally before trying GitHub.
 
 Where pyenv is installed, `make venv` creates the `agentik-site` virtualenv on Python 3.12.7 and installs Python packages. `make setup` runs it, and all targets use that Python. Elsewhere targets use `python3`, and `PY=<path>` overrides either.
 
@@ -24,7 +24,7 @@ The `a11y`, `links`, and `shots` targets need Playwright Chromium. Run `npx play
 
 `make check` runs the style gate and hygiene scan from this repository's respeak and commons folders (or `.sources/` when standalone). It must pass before pushing, and the pull request workflow runs it.
 
-`.github/workflows/pages.yml` builds with `mkdocs build --strict` and deploys via `actions/deploy-pages` on every push to `main`.
+The [Pages workflow](../.github/workflows/pages.yml) runs only on manual dispatch. Merging documentation does not publish it.
 
 ## Layout
 

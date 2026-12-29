@@ -1,5 +1,7 @@
 # agentik-session
 
+> **October 2026 case study.** Versions, commands and open issues below describe the surveyed revision. See [Start with Agentik](current.md) for the current commands and host support.
+
 agentik-session meters a Claude Code session against two ceilings. At 80 percent of either ceiling, its meter prints a checkpoint line, and the session writes its handoff into a charter. Its launcher then starts the next sitting, a fresh session, from that charter instead of compacting.[^readme][^overhaul] It is for runs where nobody watches the terminal.[^readme] Its evidence is our use: one owner's record, and no test of a restart against compaction.
 
 ## The problem

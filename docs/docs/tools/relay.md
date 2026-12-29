@@ -1,5 +1,7 @@
 # agentik-relay
 
+> **October 2026 case study.** Versions, commands and open issues below describe the surveyed revision. See [Start with Agentik](current.md) for the current commands and host support.
+
 agentik-relay runs a night of queued packets while nobody watches. Each queue row gets one git worktree, one branch and one `claude -p` child, and a deterministic gate decides whether the branch merges. It is for one owner who wants planned work built overnight and read in the morning. Its evidence is our use: one owner's nights on one Mac, from 2026-09-22 to 2026-10-13. Everything on this page is that record unless marked otherwise.[^sittings][^nth]
 
 ## The problem

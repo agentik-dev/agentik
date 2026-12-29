@@ -24,7 +24,11 @@ Antigravity and Auggie wire the same concerns differently. Antigravity loads roo
 `agentik-harness` is a compiler and bridge, not a wrapper around `claude` or `agy`.
 You keep starting each host the native way. `agentik harness sync` translates one set of YAML preferences, project vocabulary rules, and `DECISIONS.md` entries into the exact files each host loads at startup.
 
-## How the three hosts fit together
+## Codex and the setup hosts
+
+Session can launch Codex through `agentik session run --harness codex`. Preview host integration with `agentik harness sync --host codex --dry-run`. Check readiness with `agentik session doctor --host codex --json`. The setup host selector below has a different scope. See the [Codex guide](../session/CODEX.md).
+
+### How the three setup hosts fit together
 
 | Host | How you start a session | What runs natively | What `agentik-harness` provides |
 | --- | --- | --- | --- |
@@ -33,7 +37,7 @@ You keep starting each host the native way. `agentik harness sync` translates on
 | Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, `.augment/commands/agentik-*.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) and edit guards (`PreToolUse`), and meters the 140K context ceiling |
 
 Nothing requires two hosts to run in the same checkout at the same time.
-All three hosts read the same `DECISIONS.md`, `HANDOFF.md`, `NICE_TO_HAVE.md`, `OPEN-QUESTIONS.md`, `history/sittings/`, and `.agentik/vocabulary.yaml`. A sitting started in Claude Code hands off cleanly to Antigravity or Auggie on the next turn.
+Shared project files carry instructions and decisions across hosts. Check which files the target host loads and verify the next action before switching. A host conversation and its restart state belong to its launcher.
 
 ## Install
 

@@ -8,7 +8,7 @@ Use it when sessions keep deciding again what you already ruled.
 Install it in a terminal, then type the second line in a new Claude Code session, in your repository:
 
 ```
-claude plugin marketplace add agentik-dev/agentik-commons; claude plugin install decisions@agentik
+claude plugin marketplace add agentik-dev/agentik; claude plugin install decisions@agentik
 /decisions:init
 ```
 

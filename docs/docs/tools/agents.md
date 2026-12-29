@@ -1,5 +1,7 @@
 # agentik-agents
 
+> **October 2026 case study.** Versions, commands and open issues below describe the surveyed revision. See [Start with Agentik](current.md) for the current commands and host support.
+
 agentik-agents routes the work a Claude Code session delegates to one of three lanes: headless runs billed to an API key, the interactive subscription seat, or a local model behind a loopback router. It is for one owner who hands work out of Claude Code sessions. Its evidence is our use. Every measurement in the repo is that owner's: the local lane on one Mac, one model family and small tasks, and the API lane on a handful of runs.[^readme][^design01]
 
 ## The problem

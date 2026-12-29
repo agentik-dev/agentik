@@ -2,8 +2,8 @@ site_name: Long-running Claude Code
 site_url: https://agentik-dev.github.io/agentik-site/
 site_description: Research on long-running and multi-agent Claude Code sessions, and why the agentik tools exist.
 site_author: agentik-dev
-repo_url: https://github.com/agentik-dev/agentik-site
-repo_name: agentik-dev/agentik-site
+repo_url: https://github.com/agentik-dev/agentik
+repo_name: agentik-dev/agentik
 edit_uri: ""
 # The footer's line, raw HTML in the theme's copyright partial: it also carries the
 # one link from every page back to the suite's own page.
@@ -144,6 +144,7 @@ nav:
       - field/telling-people.md
   - The tools:
       - tools/index.md
+      - tools/current.md
       - tools/session.md
       - tools/relay.md
       - tools/decisions.md

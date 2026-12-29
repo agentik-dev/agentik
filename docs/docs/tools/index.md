@@ -1,6 +1,8 @@
 # The agentik tools
 
-The agentik suite comprises seven public repositories under one GitHub organization, written by one owner. The organization profile states its purpose: guardrails for long, unattended Claude Code work[^profile]. Five repositories are Claude Code plugins, four backed by CLI tools, each targeting one failure mode. The sixth, agentik-commons, supplies the shared CLI entry point and conventions[^commonsrecord]. The seventh, `.github`, holds the organization profile[^profile]. All evidence here is our use by one owner. No source measures whether any tool beats the alternative it replaced.
+**Using Agentik today?** [Start with Agentik](current.md) covers installation, nine plugins and host support.
+
+This chapter describes the October 2026 survey. At that time, five plugins and a shared command were spread across separate repositories.[^profile][^commonsrecord] The evidence comes from one owner. It cannot establish that a tool outperforms the alternative it replaced.
 
 ## The problem
 
@@ -10,7 +12,7 @@ Tool versions as of 2026-10-13:
 
 - [agentik-session](session.md), version 2.0.0-alpha.14.
     - **Failure targeted**. A session hits its limit with no room to hand off, requiring manual restart.
-    - **Mechanism**. It meters the session transcript, checkpoints at 80 percent, writes a charter under 4 KB, and restarts from that charter instead of compacting[^sessionreadme].
+    - **Mechanism**. It meters the session transcript, signals a checkpoint at 80 percent and can restart from a charter under 4 KB written by the session instead of compacting[^sessionreadme].
 - [agentik-relay](relay.md), version 0.1.3.
     - **Failure targeted**. An unattended overnight queue forks past machine limits, overspends, or damages the repository.
     - **Mechanism**. A Go binary executes queued packets headless with one worktree and child per row, a deterministic gate, thirty stop reasons, and two spend caps[^relayreadme][^relayr1][^relaycode].

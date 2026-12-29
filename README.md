@@ -1,9 +1,21 @@
 # agentik
 
 `agentik` is the unified repository for the agentik suite: nine plugins, two shared Python packages, and the documentation site.
-Use it to meter sessions, run unattended task queues, enforce repository rules, and inspect multi-agent work across Claude Code, Antigravity, and Auggie.
+Agentik helps a coding session pick up the right work after a restart and lets you check what ran before accepting changes. Session supports Claude Code, Codex, Antigravity and Auggie. Each host has different setup and restart behavior.
 
-## Quick start
+## Try Agentik
+
+From this checkout, preview the Claude Code installation with Git and Python 3.9 or later.
+
+```sh
+./plugins/harness/setup --host claude --dry-run
+```
+
+Read the plan for blocked steps. The default Claude selection includes Session, Decisions and Agents. If the plan matches what you want, repeat it without `--dry-run` and review the confirmation. Put `~/.local/bin` on PATH, then run `agentik doctor` to check the installation and `agentik status` to inspect work.
+
+For an existing Codex setup, run `agentik session doctor --host codex --json` and review the hook checks. From a project with a charter, preview `agentik session run --harness codex --dry-run`. Remove `--dry-run` to launch. See the [Codex guide](plugins/session/CODEX.md) and [current suite guide](docs/docs/tools/current.md) for prerequisites and limits.
+
+## Check a development checkout
 
 Run the root checks and every component changed on your branch:
 
@@ -39,7 +51,7 @@ To bootstrap a workstation with the suite, use [plugins/harness](plugins/harness
 | `spec` | `plugins/spec/` | `requirements/1` specification lint and acceptance trace checker |
 | `agents` | `plugins/agents/` | Cross-session activity table and local-model helper routing |
 | `consult` | `plugins/consult/` | Read-only auditor for `CLAUDE.md`, `AGENTS.md`, skills, and ledgers |
-| `observer` | `plugins/observer/` | Read-only status watcher for active Claude Code and Antigravity sessions |
+| `observer` | `plugins/observer/` | Watch Claude Code, Antigravity and Auggie sessions and record local observations |
 | `harness` | `plugins/harness/` | Multi-host setup and control plane for Claude Code, Antigravity, and Auggie |
 | `respeak` | `plugins/respeak/` | Audience-aware report rewriter (`eli5`, `bluf`, `technical`) and prose metrics |
 | `site` | `docs/` | Public documentation and research articles on long-running agent workflows |

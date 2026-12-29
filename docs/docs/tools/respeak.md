@@ -1,5 +1,7 @@
 # agentik-respeak
 
+> **October 2026 case study.** Versions, commands and open issues below describe the surveyed revision. See [Start with Agentik](current.md) for the current commands and host support.
+
 agentik-respeak is a Claude Code plugin that splits communication into two lanes. Agents may write shorthand to each other, but only for terms a lexicon ratifies. You read a translator subagent's narrative in one of three modes; a style gate checks it, and a verifier checks that an editorial pass kept the structure.[^readme] It is for you if you supervise agents that hand work to each other. The evidence is our use on one owner's repos and sites. It covers the human lane's tooling, not the problem or the machine lane.
 
 ## The problem
