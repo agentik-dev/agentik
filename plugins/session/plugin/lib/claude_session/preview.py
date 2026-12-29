@@ -20,6 +20,26 @@ def _file_state(path):
     return "present" if stat.S_ISREG(mode) else "unknown"
 
 
+def delegated_inside_session(env):
+    """The delegated launcher and its preview must refuse the same nested starts."""
+    from . import codex_chain
+    marks = ("AGENTIK_CHAIN", "AGENTIK_SUPERVISOR_PID", "AGENTIK_LAUNCH_ID",
+             "AGENTIK_SESSION_ID", "AGENTIK_INTERACTIVE_WRAPPER", "AGENTIK_AUGGIE_LAUNCH",
+             "ANTIGRAVITY_CONVERSATION_ID", "AUGGIE_SESSION_ID", "AUGMENT_SESSION_ID")
+    return bool(codex_chain.marks(env) or any(env.get(key) for key in marks)
+                or env.get("AGENTIK_ROLE") not in (None, "", "driver"))
+
+
+def _nested(host, env):
+    from . import chain, codex_chain
+    if host == "claude":
+        # With no arguments and a known executable, only session checks remain.
+        return chain.refusal([], env) is not None
+    if host == "codex":
+        return bool(codex_chain.marks(env))
+    return delegated_inside_session(env)
+
+
 def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
     delegated = host in ("agy", "auggie")
     search = env.get("PATH", os.defpath)
@@ -30,6 +50,8 @@ def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
     binary = shutil.which(program, path=search)
     driver = shutil.which("agentik-harness", path=search) if delegated else None
     blockers = []
+    if binary and _nested(host, env):
+        blockers.append("Inside an agent session. Start from a plain terminal.")
     if delegated and not driver:
         blockers.append("Install agentik-harness or check PATH.")
     if not binary:
@@ -76,14 +98,15 @@ def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
         folder = codex_record.home(env)
         protections.update(hooks=_file_state(folder / "hooks.json"),
                            policy=_file_state(folder / "rules/agentik.rules"))
-    report = {"schema": "agentik.session.preview/1", "host": host, "executable": binary,
+    report = {"schema": "agentik.session.preview/1", "host": host,
+            "readiness": "blocked" if blockers else "unknown",
+            "next": blockers[0] if blockers else follow, "executable": binary,
             "session_version": SEMVER, "protections": protections,
             "driver_version": "unknown" if delegated else SEMVER,
             "driver": driver if delegated else "session", "profile": "starter" if starter else profile,
             "source": "driver" if delegated else "charter", "charter": selected,
             "rotation": "delegated" if delegated else "disabled" if starter else "checkpoint",
-            "guards": "unknown", "runtime": "unknown", "blockers": blockers,
-            "next": blockers[0] if blockers else follow}
+            "guards": "unknown", "runtime": "unknown", "blockers": blockers}
     if brief is not None:
         report.update(source="brief", rotation="disabled", on_finish="pause",
                       input_valid=valid, launch_supported=False, correlation="unknown",

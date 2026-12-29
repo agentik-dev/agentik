@@ -2779,7 +2779,7 @@ def _status_codex(args) -> int:
 def _run_harness(args) -> int:
     """Give the existing interactive supervisor the terminal and the host's arguments."""
     import shutil
-    from . import chain, codex_chain
+    from . import chain, preview
 
     host = args.host
     for name in ("chain", "profile", "floor", "rejoin"):
@@ -2806,11 +2806,7 @@ def _run_harness(args) -> int:
         print(shlex.join(argv))
         return 0
 
-    marks = ("AGENTIK_CHAIN", "AGENTIK_SUPERVISOR_PID", "AGENTIK_LAUNCH_ID",
-             "AGENTIK_SESSION_ID", "AGENTIK_INTERACTIVE_WRAPPER", "AGENTIK_AUGGIE_LAUNCH",
-             "ANTIGRAVITY_CONVERSATION_ID", "AUGGIE_SESSION_ID", "AUGMENT_SESSION_ID")
-    if (codex_chain.marks(env) or any(env.get(key) for key in marks)
-            or env.get("AGENTIK_ROLE") not in (None, "", "driver")):
+    if preview.delegated_inside_session(env):
         _die("session run: inside an agent session. Start from a plain terminal", 2)
     if not chain.on_tty():
         _die("session run: stdin and stdout must be a terminal", 2)

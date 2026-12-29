@@ -99,6 +99,28 @@ class CurrentGuide(unittest.TestCase):
                 self.assertIn("automatic selection", result.stderr)
                 self.assertNotIn("private-text", result.stdout + result.stderr)
 
+    def test_preview_reports_nested_launch_without_exposing_session_marks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            for name in ("claude", "codex", "agy", "auggie", "agentik-harness"):
+                tool = home / name
+                tool.write_text("#!/bin/sh\necho started > marker\nexit 1\n")
+                tool.chmod(0o755)
+            for host, mark in (("claude", "CLAUDE_SESSION_CHAIN"), ("codex", "AGENTIK_CODEX_CHAIN"),
+                               ("agy", "ANTIGRAVITY_CONVERSATION_ID"), ("auggie", "AUGMENT_SESSION_ID")):
+                with self.subTest(host=host):
+                    result = subprocess.run(
+                        [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
+                         "--harness", host, "--preview"], cwd=home, timeout=20, text=True,
+                        env={"HOME": folder, "PATH": folder + ":/usr/bin:/bin", mark: "private-id"},
+                        capture_output=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertIn("plain terminal", report["next"])
+                    self.assertEqual(report["readiness"], "blocked")
+                    self.assertNotIn("private-id", result.stdout + result.stderr)
+            self.assertFalse((home / "marker").exists())
+
     def test_checkout_preview_skips_old_launcher_and_untrusted_hooks(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
@@ -145,4 +167,5 @@ class CurrentGuide(unittest.TestCase):
             self.assertEqual(report["driver"], str(home / "agentik-harness"))
             self.assertEqual(report["driver_version"], "unknown")
             self.assertEqual(report["runtime"], "unknown")
+            self.assertEqual(report["readiness"], "unknown")
             self.assertFalse((home / "marker").exists())
