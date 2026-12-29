@@ -32,6 +32,7 @@ import agentik_install
 import agentik_records
 
 from . import apply, init, plan, prog, settings, sources, status, term, tools
+from .activity import activity
 
 DEADLINE = 30.0
 RESERVED = ("update", "init", "completion", "inbox")
@@ -502,7 +503,7 @@ def last_line(err):
     return lines[-1] if lines else None
 
 
-def own_doctors(cmd, entries, described=None, at=None, has_claude=True):
+def own_doctors(cmd, entries, described=None, at=None, has_claude=True, phase=None):
     """[group] for each listed tool but the suite, in the list's order. A group is {name,
     checks, one, nocmd, exe}; `one` marks a group of a single check the suite wrote (R2).
     `described` is the describes `read` made for the claims (row ak9c R3), else read here. Each
@@ -520,7 +521,16 @@ def own_doctors(cmd, entries, described=None, at=None, has_claude=True):
             for name, exe in exes.items()]
     answers = {}
 
+    completed = set()
+
     def then(key, result):
+        follow = answer(key, result)
+        if not follow and phase:
+            completed.add(key[0])
+            phase("live.tools", done=len(completed), total=len(jobs))
+        return follow
+
+    def answer(key, result):
         name, round_ = key
         code, out, state = result
         if round_ == 2 or state != "ran":
@@ -531,6 +541,8 @@ def own_doctors(cmd, entries, described=None, at=None, has_claude=True):
         answers[name] = got
         return ()
 
+    if phase and jobs:
+        phase("live.tools", done=0, total=len(jobs))
     errs = {}  # each job's stderr: a silent doctor's last line (row up1-tree-gone R3)
     results = tools.run_all(jobs, cmd.env, then=then, errs=errs,
                             deadline=time.monotonic() + DEADLINE, cwd=at) if jobs else {}
@@ -841,14 +853,18 @@ def screen(cmd, groups, failed, warned, total, entries=(), unknown=None):
         apply.workflow_guidance(t)
 
 
-def read(cmd, at=None, hosts=None, flow=False):
+def read(cmd, at=None, hosts=None, flow=False, phase=None):
     """(groups, failed, warned, total, entries): the one read `doctor` prints and `update` closes on;
     `flow` adds the check of the repository's own config, `doctor`'s alone."""
     active_hosts = plan.resolve_hosts(cmd.opts.get("host"), cmd.env, for_doctor=True) if hosts is None else hosts
     on_path = cmd._on_path()
     suite = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
     entries = tools.listed(suite, on_path, cmd.env, cwd=at)
+    if phase:
+        phase("live.describe")
     described = describes(cmd, entries[1:])
+    if phase:
+        phase("live.plan")
     prows = plan_rows(cmd, at, hosts=active_hosts)
     from agentik_harness.doctor import harness_checks
     hchecks = harness_checks(cwd=getattr(cmd, "cwd", None) or at, env=cmd.env,
@@ -858,7 +874,7 @@ def read(cmd, at=None, hosts=None, flow=False):
         + (flow_config(cmd) if flow else [])
     groups = [{"name": entries[0]["name"], "checks": own, "one": False, "nocmd": False, "exe": None,
                "source": None, "suite": True}]
-    groups += own_doctors(cmd, entries[1:], described, at, has_claude="claude" in active_hosts)
+    groups += own_doctors(cmd, entries[1:], described, at, has_claude="claude" in active_hosts, phase=phase)
     checks = [c for g in groups for c in g["checks"]]
     failed = sum(c["status"] == "fail" for c in checks)
     warned = sum(c["status"] == "warn" for c in checks)
@@ -872,8 +888,9 @@ def do_doctor(cmd, nouns):
     if cmd.opts.get("dry_run"):
         raise cmd.Refusal("dry_run_alone", "err.doctor.dry", cmd.say("doctor", "--fix", "--dry-run"))
     active_hosts = plan.resolve_hosts(cmd.opts.get("host"), cmd.env, for_doctor=True)
-    groups, failed, warned, total, entries = read(cmd, at=home_folder(cmd.env), hosts=active_hosts,
-                                                  flow=True)
+    with activity(cmd.t, "live.doctor", "live.discover", cmd.opts["json"]) as phase:
+        groups, failed, warned, total, entries = read(
+            cmd, at=home_folder(cmd.env), hosts=active_hosts, flow=True, phase=phase)
     checks = [c for g in groups for c in g["checks"]]
     unknown = sum(c["status"] == "unknown" for c in checks)
     exit_code = term.grade_exit(checks)

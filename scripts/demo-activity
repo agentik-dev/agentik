@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Offline preview of real Agentik command renderers with synthetic probe results."""
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def suite(delay, flags):
+    from agentik_suite import cli, doctor
+
+    def run_all(jobs, env, then, **kwargs):
+        # Exercise the real fallback path too. One tool needs a second round.
+        results = {}
+        for key, _ in jobs:
+            time.sleep(delay)
+            row = dict(name="dependencies", status="ok", detail="ready", remedy=None)
+            data = json.dumps(dict(schema=doctor.SCHEMA, checks=[row])).encode()
+            if key[0] == "agents":
+                data = b"legacy"
+            results[key] = (0, data, "ran")
+            for retry, _ in then(key, results[key]):
+                results[retry] = (0, b"healthy", "ran")
+                then(retry, results[retry])
+        return results
+
+    def read(cmd, *, phase, **kwargs):
+        phase("live.describe")
+        time.sleep(delay)
+        phase("live.plan")
+        time.sleep(delay)
+        entries = [dict(name=name, exe="agentik-" + name, source=None)
+                   for name in ("session", "agents", "consult")]
+        described = {entry["name"]: ("answers", None) for entry in entries}
+        checks = [dict(name="setup", status="ok", detail="ready", remedy=None)]
+        group = dict(name="harness", checks=checks, suite=True, one=False,
+                     nocmd=False, exe=None, source=None)
+        groups = [group] + doctor.own_doctors(cmd, entries, described, phase=phase)
+        return groups, 0, 0, sum(len(g["checks"]) for g in groups), entries
+
+    with patch.object(doctor, "read", read), patch.object(doctor.tools, "run_all", run_all):
+        return cli.main(["doctor"] + flags)
+
+
+def consult(verb, delay, flags):
+    from consult import check, cli, discover, doctor, review
+
+    def probes(*args):
+        time.sleep(delay)
+        return [("python", "ok", "ready", None), ("plugin", "ok", "enabled", None)]
+
+    def inspect(*args, **kwargs):
+        time.sleep(delay)
+        files = [SimpleNamespace(kind="design", shown=name, read=[], bytes=None, tokens=None)
+                 for name in ("design/start.md", "design/finish.md")]
+        return [dict(name="instructions", status="ok", detail="ready", remedy=None)], files, 2
+
+    def proposal(top, rel, kind, *args):
+        time.sleep(delay)
+        return review.file_row(top, rel, kind, "ok", "No edits suggested")
+
+    tops = ["sample", "library"]
+    files = [(tops[0], name, "instructions") for name in ("AGENTS.md", "CLAUDE.md")]
+    with patch.object(doctor, "run_checks", probes), \
+            patch.object(discover, "repos_of", return_value=tops), \
+            patch.object(discover, "Repo", return_value=SimpleNamespace(records=None)), \
+            patch.object(check, "context"), patch.object(check, "check_repo", inspect), \
+            patch.object(review, "targets", return_value=files), \
+            patch.object(review, "snapshots", return_value={}), \
+            patch.object(review, "review_file", proposal):
+        options = ["--yes", "--out", "preview"] if verb == "review" else []
+        return cli.main([verb] + options + flags)
+
+
+def main(args):
+    if not args:
+        for case in ("suite", "doctor", "check", "review"):
+            print("\n  Offline sample  /  " + ("agentik doctor" if case == "suite"
+                                               else "agentik consult " + case), flush=True)
+            subprocess.run([sys.executable, "-B", __file__, case], check=True)
+        return 0
+    case, flags = args[0], args[1:]
+    if case not in ("suite", "doctor", "check", "review") or any(
+            f not in ("--json", "--plain", "--accessible", "--quiet", "--ascii") for f in flags):
+        raise SystemExit("usage: scripts/demo-activity [suite|doctor|check|review]")
+    plugin = "harness" if case == "suite" else "consult"
+    sys.path.insert(0, str(ROOT / "plugins" / plugin / "plugin/lib"))
+    delay = 0.55 if sys.stderr.isatty() and sys.stdout.isatty() else 0
+    with tempfile.TemporaryDirectory() as home, ExitStack() as stack:
+        stack.callback(os.chdir, os.getcwd())
+        os.chdir(home)
+        env = {key: os.environ[key] for key in ("TERM", "LANG", "COLORTERM", "NO_COLOR",
+               "CI", "CLI_ACCESSIBLE", "AGENTIK_ACCESSIBLE", "LC_ALL", "LC_CTYPE")
+               if key in os.environ}
+        with patch.dict(os.environ, dict(env, HOME=home, PATH=""), clear=True):
+            if case == "suite":
+                return suite(delay, flags)
+            return consult(case, delay, flags)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

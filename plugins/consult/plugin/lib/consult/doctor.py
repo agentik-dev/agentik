@@ -34,6 +34,7 @@ import sys
 from agentik_term import term
 
 from . import VERSION
+from .activity import activity
 from .review import HARNESS, HARNESS_REMEDY
 from .table import REMEDY, TOOLS
 
@@ -254,7 +255,8 @@ def _grade(statuses):
 
 
 def cmd_doctor(t, as_json=False, env=None):
-    checks = run_checks(env)
+    with activity(t, "live.doctor", "live.dependencies", as_json):
+        checks = run_checks(env)
     statuses = [status for _, status, _, _ in checks]
     code = term.grade_exit(statuses)
     if as_json:

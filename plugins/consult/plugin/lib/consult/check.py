@@ -23,6 +23,7 @@ import subprocess
 from agentik_term import term
 
 from . import discover, gaps, inprocess, table
+from .activity import activity
 
 OUT_BYTES = 1 << 20
 # seconds the pipes of a child killed at its wall are still read
@@ -334,25 +335,27 @@ def run_check(t, paths, as_json, env, walls=None):
     walls = walls or {}
     unread = []
     try:
-        tops = discover.repos_of(paths or ["."], env, unread)
+        with activity(t, "live.check", "live.discover", as_json) as phase:
+            tops = discover.repos_of(paths or ["."], env, unread)
+            every, listing, reports = [], [], []
+            # n12: every repo's top and records folder is under review, for the runner's inside test
+            # and the describe cache alike, so each repo is read before any checker runs
+            repos = [discover.Repo(top, env) for top in tops]
+            under = list(tops) + [r.records for r in repos if r.records and r.records not in tops]
+            ctx = context(env, under)
+            machine = []
+            for index, (top, repo) in enumerate(zip(tops, repos), 1):
+                phase("live.repo", index=index, total=len(tops))
+                rows, files, ran = check_repo(top, env, walls, under, ctx, repo)
+                machine += [r for r in rows if of_machine(r)]
+                rows = [r for r in rows if not of_machine(r)]
+                every += rows
+                listing += [{"repo": top, "file": f.shown, "kind": f.kind, "checkers": f.read,
+                             "bytes": f.bytes, "tokens": f.tokens} for f in files]
+                reports.append((top, rows, counting(top, files, ran, rows)))
     except discover.Refused as exc:
         t.error("usage.check_path", path=exc.args[0])
         return 2
-    every, listing, reports = [], [], []
-    # n12: every repo's top and records folder is under review, for the runner's inside test
-    # and the describe cache alike, so each repo is read before any checker runs
-    repos = [discover.Repo(top, env) for top in tops]
-    under = list(tops) + [r.records for r in repos if r.records and r.records not in tops]
-    ctx = context(env, under)
-    machine = []
-    for top, repo in zip(tops, repos):
-        rows, files, ran = check_repo(top, env, walls, under, ctx, repo)
-        machine += [r for r in rows if of_machine(r)]
-        rows = [r for r in rows if not of_machine(r)]
-        every += rows
-        listing += [{"repo": top, "file": f.shown, "kind": f.kind, "checkers": f.read,
-                     "bytes": f.bytes, "tokens": f.tokens} for f in files]
-        reports.append((top, rows, counting(top, files, ran, rows)))
     machine = machine_rows(machine)
     every = machine + every
     held = {}  # one report a folder, however many of its children are not checked (N8)

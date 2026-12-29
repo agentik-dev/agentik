@@ -29,6 +29,7 @@ import tempfile
 from agentik_term import term
 
 from . import check, discover, gaps, table
+from .activity import activity
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUBRICS = os.path.join(HERE, "rubrics")
@@ -842,27 +843,30 @@ def run_review(t, paths, as_json=False, out=None, dry=False, yes=False, env=None
     ctx = {"out": folder, "env": env, "tops": tops, "wall": wall, "repo": repo,
            "names": names,
            "harness": os.path.abspath(found) if found else None}
-    checked = check.context(env, tops)
-    every = []
-    for top, rel, kind in files:
-        before = snapshots(tops, env)
-        if top not in rows_of:
-            rows_of[top] = check.check_repo(top, env, walls or {}, tops, checked,
-                                            leave=NOT_RUN)[0]
-        if kind == LEDGER:
-            from . import ledger
-            mine = [r for r in rows_of[top] if discover.kind_of(r.get("file") or "") == "ledger"]
-            got = ledger.review_ledger(top, rel, mine, ctx)
-        else:
-            mine = [r for r in rows_of[top] if r.get("file") == rel]
-            got = review_file(top, rel, kind, mine, ctx)
-        moved = moves(top, before, snapshots(tops, env))
-        if moved:
-            got = file_row(top, rel, kind, "fail", "the repo's files changed during this file's "
-                           "run, so the run stopped: %s" % ", ".join(moved), changed=moved)
+    with activity(t, "live.review", "live.prepare", as_json) as phase:
+        checked = check.context(env, tops)
+        every = []
+        for index, (top, rel, kind) in enumerate(files, 1):
+            phase("live.file", index=index, total=len(files))
+            before = snapshots(tops, env)
+            if top not in rows_of:
+                rows_of[top] = check.check_repo(top, env, walls or {}, tops, checked,
+                                                leave=NOT_RUN)[0]
+            if kind == LEDGER:
+                from . import ledger
+                mine = [r for r in rows_of[top] if discover.kind_of(r.get("file") or "") == "ledger"]
+                got = ledger.review_ledger(top, rel, mine, ctx)
+            else:
+                mine = [r for r in rows_of[top] if r.get("file") == rel]
+                got = review_file(top, rel, kind, mine, ctx)
+            phase("live.verify", index=index, total=len(files))
+            moved = moves(top, before, snapshots(tops, env))
+            if moved:
+                got = file_row(top, rel, kind, "fail", "the repo's files changed during this file's "
+                               "run, so the run stopped: %s" % ", ".join(moved), changed=moved)
+                every.append(got)
+                break
             every.append(got)
-            break
-        every.append(got)
     return report(t, every, as_json, folder, left, stale)
 
 

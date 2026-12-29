@@ -1138,3 +1138,11 @@ The picker's fixed words (row sc12-picker); a refusal's `!` is the writer's mark
 - `workflow.exec.cmd`:     agentik harness exec --host claude --model opus -- "<prompt>"
 - `workflow.observer.label`: Open the live multi-project session and quota monitor:
 - `workflow.observer.cmd`:     agentik observer watch
+
+## Live checks
+
+- `live.doctor`: agentik doctor
+- `live.discover`: Finding installed tools
+- `live.describe`: Reading tool capabilities
+- `live.plan`: Checking host setup
+- `live.tools`: Tool checks complete  {done}/{total}

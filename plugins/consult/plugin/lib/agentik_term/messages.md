@@ -37,3 +37,15 @@ This catalogue is the tool's own, not a vendored copy: scripts/sync wrote it onc
 - `review.ledger_left_no_folder`: {path} says format 2 but has no {folder}/ folder, so it is left out
 - `review.stale_copy`: {path}: a ledger's temp copy an earlier run left in the output folder; review does not remove it
 - `review.ledger_left`: {path}: a format-{format} ledger, left out: review reads a format-2 one; `{migrate}` shows the move
+
+## Live checks
+
+- `live.doctor`: agentik consult doctor
+- `live.dependencies`: Checking dependencies
+- `live.check`: agentik consult check
+- `live.discover`: Finding repositories
+- `live.repo`: Checking repository {index}/{total}
+- `live.review`: agentik consult review
+- `live.prepare`: Preparing review
+- `live.file`: Reviewing file {index}/{total}
+- `live.verify`: Verifying file {index}/{total}
