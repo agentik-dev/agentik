@@ -59,45 +59,51 @@ def _number(tok: str):
     return f if _FLOAT.fullmatch(tok) else None
 
 
-def _strip_comment(text: str) -> str:
-    """Drop a `#` comment that is outside quotes and preceded by space."""
+def _unquoted(text: str, ln: int | None = None):
+    """Yield positions outside quoted spans, leaving the scalar escapes intact."""
     quote = None
-    for i, ch in enumerate(text):
+    i = 0
+    while i < len(text):
+        ch = text[i]
         if quote:
+            if (quote == '"' and ch == "\\") or (quote == "'" and text.startswith("''", i)):
+                i += 2
+                continue
             if ch == quote:
                 quote = None
         elif ch in "\"'":
             quote = ch
-        elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
+        else:
+            yield i, ch
+        i += 1
+    if quote and ln is not None:
+        raise YAMLSubsetError(ln, "unterminated quote")
+
+
+def _strip_comment(text: str) -> str:
+    """Drop a comment outside quotes preceded by space."""
+    for i, ch in _unquoted(text):
+        if ch == "#" and (i == 0 or text[i - 1] in " \t"):
             return text[:i].rstrip()
     return text.rstrip()
 
 
 def _split_flow(body: str, ln: int) -> list[str]:
     """Split `a, b, "c, d"` at top-level commas; refuse nesting."""
-    parts, cur, quote = [], "", None
-    for ch in body:
-        if quote:
-            cur += ch
-            if ch == quote:
-                quote = None
-        elif ch in "\"'":
-            quote = ch
-            cur += ch
-        elif ch in "[]{}":
+    parts: list[str] = []
+    start = 0
+    for i, ch in _unquoted(body, ln):
+        if ch in "[]{}":
             raise YAMLSubsetError(ln, "nested flow collection")
         elif ch == ",":
-            item = cur.strip()
+            item = body[start:i].strip()
             if not item:
                 raise YAMLSubsetError(ln, "empty flow item")
             parts.append(item)
-            cur = ""
-        else:
-            cur += ch
-    if quote:
-        raise YAMLSubsetError(ln, "unterminated quote")
-    if cur.strip():
-        parts.append(cur.strip())
+            start = i + 1
+    tail = body[start:].strip()
+    if tail:
+        parts.append(tail)
     elif parts:
         raise YAMLSubsetError(ln, "empty flow item")
     return parts

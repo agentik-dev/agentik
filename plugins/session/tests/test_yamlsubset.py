@@ -293,6 +293,23 @@ class TestDumpWritesAFiniteFloatAsAFloat(_RoundTrip):
 class TestDumpRoundTripProperty(_RoundTrip):
     __test__ = True
 
+    def test_quoted_punctuation_stays_in_the_scalar(self):
+        values = ['hello " # world', 'x, "y, z"', 'x\\', '"[]{}"', "it's # here"]
+        values.extend("x" + "\\" * n + '"' + tail for n in range(5)
+                      for tail in (" # comment", ",", "[", "]", "{", "}"))
+        self.assertRoundTrips(values)
+
+    def test_doubled_single_quote_and_real_comment(self):
+        for reader in READERS:
+            with self.subTest(reader=reader), _reader(reader):
+                self.assertEqual(load("a: ['it''s # here, []', z] # ignored\n"),
+                                 {"a": ["it's # here, []", "z"]})
+
+    def test_escaped_quote_does_not_close_an_unterminated_item(self):
+        for reader in READERS:
+            with self.subTest(reader=reader), _reader(reader), self.assertRaises(YAMLSubsetError):
+                load('a: ["open\\"]\n')
+
     ALPHABET = ".0123456789eE+-_/aZ"
     MIXED_IN = SPELLINGS + ("yes", "On", ".inf", ".NaN", " ", "#", ": ", "\n", "\r", "\u2028",
                             "\x85")
