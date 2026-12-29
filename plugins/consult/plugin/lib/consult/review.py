@@ -599,8 +599,9 @@ def ledger_line(repo, path, proposed, env, tops):
     if not exe:
         return "not measured: %s is not on PATH" % tool
     exe = os.path.abspath(exe)
-    if check.inside(exe, [repo.top] + list(tops)):
-        return "not measured: the %s found on PATH is inside the repo under review" % tool
+    held = check.inside(exe, [repo.top, repo.records] + list(tops))
+    if held:
+        return "not measured: the %s found on PATH is inside the repo under review %s" % (tool, held)
     argv = [exe, "render", "--lint", "--ledger", led.path, "--draft", proposed, "--into", path]
     try:
         code, out, err = check.bounded(argv, repo.top, check.child_env(env), MEASURE_WALL)
@@ -835,22 +836,24 @@ def run_review(t, paths, as_json=False, out=None, dry=False, yes=False, env=None
     if not files:
         t.line("review.none")
         return 0
+    # Only Git roots get snapshots. Tool lookup also excludes their records folders.
+    under = tops + [path for _, path in records]
     if dry:
         return dry_run(t, files, as_json, folder, shutil.which(HARNESS, path=env.get("PATH")),
-                       env, tops, left, stale)
+                       env, under, left, stale)
     os.makedirs(folder, exist_ok=True)
     found = shutil.which(HARNESS, path=env.get("PATH"))
-    ctx = {"out": folder, "env": env, "tops": tops, "wall": wall, "repo": repo,
+    ctx = {"out": folder, "env": env, "tops": under, "wall": wall, "repo": repo,
            "names": names,
            "harness": os.path.abspath(found) if found else None}
     with activity(t, "live.review", "live.prepare", as_json) as phase:
-        checked = check.context(env, tops)
+        checked = check.context(env, under)
         every = []
         for index, (top, rel, kind) in enumerate(files, 1):
             phase("live.file", index=index, total=len(files))
             before = snapshots(tops, env)
             if top not in rows_of:
-                rows_of[top] = check.check_repo(top, env, walls or {}, tops, checked,
+                rows_of[top] = check.check_repo(top, env, walls or {}, under, checked,
                                                 leave=NOT_RUN)[0]
             if kind == LEDGER:
                 from . import ledger

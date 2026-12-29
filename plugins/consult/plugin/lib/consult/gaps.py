@@ -122,11 +122,10 @@ class Context(object):
             return None, "the %s found on PATH, %s, is inside the repo under review %s, so it " \
                 "is not run" % (command, exe, held)
         if command not in self.described:
-            self.described[command] = self._describe(command, repo)
+            self.described[command] = self._describe(command, repo, exe)
         return self.described[command]
 
-    def _describe(self, command, repo):
-        exe = self.which(command)
+    def _describe(self, command, repo, exe):
         if not exe:
             return None, "%s is not on PATH" % command
         try:
