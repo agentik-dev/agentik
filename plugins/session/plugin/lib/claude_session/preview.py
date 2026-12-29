@@ -56,8 +56,19 @@ def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
         blockers.append("Install agentik-harness or check PATH.")
     if not binary:
         blockers.append(f"Check the {host} executable and PATH.")
+    rotation = "delegated" if delegated else "checkpoint"
     if starter:
+        rotation = "disabled"
         blockers.append("Run agentik session setup to select a restarting profile.")
+    elif not delegated and brief is None:
+        from . import chain, resolver
+        try:
+            if chain.guards(cwd, env, {})["cap"] == 0:
+                rotation = "disabled"
+                blockers.append("Automatic restarts are disabled. Review respawn.cap before continuing.")
+        except resolver.ResolveError:
+            rotation = "unknown"
+            blockers.append("Check the Session restart settings for this profile.")
     selected = None
     if brief is not None:
         from . import assignment
@@ -90,6 +101,17 @@ def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
                         blockers.append("Check the selected charter and its Next act before starting.")
                 except (OSError, ValueError):
                     blockers.append("Cannot read the selected charter.")
+        if host == "codex" and selected:
+            # The first interactive launch can work where checkpoint cannot.
+            from . import resume
+            try:
+                top = resume._git(cwd, "rev-parse", "--show-toplevel")
+                at_root = os.path.samefile(top, cwd)
+            except (OSError, ValueError):
+                at_root = False
+            if not at_root:
+                rotation = "disabled"
+                blockers.append("Start Codex at the repository root to enable checkpointing.")
     follow = ("Check the installed Harness driver and its rotation settings." if delegated else
               "Run agentik session doctor --host codex --json and review hook trust." if host == "codex"
               else "Review the charter and check agentik session doctor.")
@@ -105,7 +127,7 @@ def inspect(host, cwd, env, profile, directory, starter, *, brief=None):
             "driver_version": "unknown" if delegated else SEMVER,
             "driver": driver if delegated else "session", "profile": "starter" if starter else profile,
             "source": "driver" if delegated else "charter", "charter": selected,
-            "rotation": "delegated" if delegated else "disabled" if starter else "checkpoint",
+            "rotation": rotation,
             "guards": "unknown", "runtime": "unknown", "blockers": blockers}
     if brief is not None:
         report.update(source="brief", rotation="disabled", on_finish="pause",

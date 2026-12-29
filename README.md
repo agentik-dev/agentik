@@ -15,7 +15,7 @@ cd agentik
 
 In this checkout, `./plugins/harness/setup --host claude --check --json` reports blocked prerequisites and exits 1 if any are missing. It never applies the plan. The ordinary dry run still exits 0 when it can produce a plan.
 
-Use `agentik session run --harness codex --preview` to check automatic task selection and executable discovery. Substitute `claude`, `agy` or `auggie` as appropriate. Read `readiness` and `next` first. A known blocker such as a nested launch reports `blocked` and exits 1. An exit of 0 reports `unknown` because runtime behavior and hook trust still need verification. Use `--dry-run` separately to see the command.
+Use `agentik session run --harness codex --preview` to check automatic task selection and executable discovery. Substitute `claude`, `agy` or `auggie` as appropriate. Read `readiness` and `next` first. A known blocker such as a nested launch reports `blocked` and exits 1. An exit of 0 reports `unknown` because runtime behavior and hook trust still need verification. A zero `respawn.cap` disables automatic restarts for Claude and Codex. For Codex checkpointing, start at the repository root. Use `--dry-run` separately to see the command.
 
 If an older installation lacks `--preview`, use `./plugins/session/plugin/bin/agentik-session run --harness codex --preview` from this checkout. Check the reported Session version and executable path. The preview leaves external driver versions unknown because it never runs them. Codex reports whether hook and policy files are present. Trust and live observation require separate checks.
 

@@ -169,3 +169,43 @@ class CurrentGuide(unittest.TestCase):
             self.assertEqual(report["runtime"], "unknown")
             self.assertEqual(report["readiness"], "unknown")
             self.assertFalse((home / "marker").exists())
+
+    def test_preview_checks_restart_cap_and_codex_working_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            env = {"HOME": folder, "PATH": folder + ":/usr/bin:/bin"}
+            repo = home / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+            for host in ("claude", "codex"):
+                exe = home / host
+                exe.write_text("#!/bin/sh\ntouch \"$HOME/started\"\n")
+                exe.chmod(0o755)
+
+            def inspect(host, cwd, cap):
+                config = cwd / ".claude/agentik/config.local.yaml"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(f"session:\n  respawn:\n    cap: {cap}\n")
+                note = cwd / "history/sittings/2026-12-01-1.md"
+                note.parent.mkdir(parents=True, exist_ok=True)
+                note.write_text("# Sitting 2026-12-01-1: demo, preview\n"
+                                "| goal | check |\n| budget | 1 |\n| pin | here |\n"
+                                "| window | 100 |\n| agents | one |\n"
+                                "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+                result = subprocess.run(
+                    [ROOT / "plugins/session/plugin/bin/agentik-session", "run", "--preview",
+                     "--harness", host, "--profile", "frontier"], cwd=cwd, env=env,
+                    timeout=20, capture_output=True, text=True)
+                return result.returncode, json.loads(result.stdout)
+
+            for host in ("claude", "codex"):
+                with self.subTest(host=host):
+                    code, report = inspect(host, repo, 0)
+                    self.assertEqual((code, report["rotation"]), (1, "disabled"), report)
+                    self.assertIn("respawn.cap", report["next"])
+                    code, report = inspect(host, repo, 3)
+                    self.assertEqual((code, report["rotation"]), (0, "checkpoint"), report)
+                    self.assertEqual(report["readiness"], "unknown")
+            code, report = inspect("codex", repo / "sub", 3)
+            self.assertEqual(code, 1, report)
+            self.assertIn("repository root", report["next"])
+            self.assertFalse((home / "started").exists())
