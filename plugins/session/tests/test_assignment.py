@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from _assignment_child import exit_child, stub
 from claude_session import assignment, cli, resolver
 from agentik_core import checkout_writer
 
@@ -102,6 +103,13 @@ def test_private_rotation(brief, host):
         queued.parent.mkdir(parents=True)
         queued.write_text("RESPAWN: do different work")
         assert binding.context(first) == "private goal"
+        binding.reserve(first)
+        with stub() as (proc, pipe):
+            binding.acknowledge(first, proc, pipe)
+            binding.checkpoint(first)
+            with pytest.raises(assignment.Refused):
+                binding.rotate(first)
+            exit_child(proc)
         with ThreadPoolExecutor(2) as pool:
             tries = [pool.submit(binding.rotate, first) for _ in range(2)]
         assert sum(isinstance(t.exception(), assignment.Refused) for t in tries) == 1
@@ -110,6 +118,10 @@ def test_private_rotation(brief, host):
         assert binding.context(second) == "private goal"
         with pytest.raises(assignment.Refused):
             binding.finish(first)
+        binding.reserve(second)
+        with stub() as (proc, pipe):
+            binding.acknowledge(second, proc, pipe)
+            exit_child(proc)
         binding.finish(second)
         with pytest.raises(assignment.Refused):
             binding.rotate(second)
@@ -144,7 +156,7 @@ def test_uncertain_publication_disarms(brief, monkeypatch):
             raise OSError("full")
         monkeypatch.setattr(os, "replace", fail)
         with pytest.raises(OSError):
-            binding.rotate(claim)
+            binding.reserve(claim)
         with pytest.raises(assignment.Refused):
             binding.context(claim)
 

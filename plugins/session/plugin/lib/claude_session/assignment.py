@@ -9,8 +9,10 @@ import hashlib
 import json
 import os
 import secrets
+import socket
 import stat
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,6 +142,7 @@ class Binding:
         self._revision = hashlib.sha256(data).hexdigest()
         self._claim = None
         self._record = None
+        self._child = None
         _publish(directory, "brief", data)
         self._advance(Claim(name, 1, secrets.token_hex(16)), "bound")
 
@@ -147,11 +150,13 @@ class Binding:
         record = json.dumps(dict(schema="agentik.assignment/1", checkout=self._identity,
                                  host=self._host, revision=self._revision, on_finish="pause",
                                  id=claim.assignment, generation=claim.generation,
-                                 nonce=claim.nonce, status=status), sort_keys=True).encode()
+                                 nonce=claim.nonce, status=status,
+                                 pid=self._child.pid if self._child else None), sort_keys=True).encode()
         self._claim = None  # an uncertain write or directory sync disarms the supervisor
         _publish(self._directory, "binding.json", record)
         self._record = record
-        if status == "bound":
+        self._status = status
+        if status in ("bound", "starting", "acknowledged", "checkpoint"):
             self._claim = claim
 
     @property
@@ -179,16 +184,75 @@ class Binding:
         except (OSError, ValueError, checkout_writer.Unavailable):
             raise Refused("Cannot verify private assignment.") from None
 
-    def rotate(self, claim):
-        """Caller must first verify checkpoint, job ownership and child exit."""
+    def _require(self, claim, status):
+        text = self._resolve(claim)
+        if self._status != status:
+            raise Refused("Private assignment is in another phase.")
+        return text
+
+    def reserve(self, claim):
+        """Spend this generation's single start before the adapter starts a child."""
         with self._lock:
-            self._resolve(claim)
+            self._require(claim, "bound")
+            self._advance(claim, "starting")
+
+    def acknowledge(self, claim, child, channel, *, timeout=5):
+        """The adapter owns the Popen handle and its dedicated inherited socket.
+
+        A receipt binds the exact bytes, fresh generation nonce and expected PID.
+        It proves a read by the cooperating adapter, never that work has begun.
+        """
+        with self._lock:
+            text = self._require(claim, "starting")
+            self._child = child
+            payload = bytes.fromhex(claim.nonce) + text.encode("utf-8")
+            expected = hashlib.sha256(child.pid.to_bytes(8, "big") + payload).digest()
+            deadline = time.monotonic() + timeout
+            receipt = bytearray()
+            try:
+                if child.poll() is not None:
+                    raise Refused("Private child already exited.")
+                channel.settimeout(timeout)
+                channel.sendall(payload)
+                channel.shutdown(socket.SHUT_WR)
+                while len(receipt) < len(expected):
+                    channel.settimeout(max(0, deadline - time.monotonic()))
+                    part = channel.recv(len(expected) - len(receipt))
+                    if not part:
+                        break
+                    receipt.extend(part)
+                if receipt != expected or child.poll() is not None:
+                    raise Refused("Private child did not confirm its assignment.")
+                self._resolve(claim)
+            except (OSError, Refused):
+                self._advance(claim, "unconfirmed")
+                raise Refused("Private child acknowledgment failed.") from None
+            self._advance(claim, "acknowledged")
+
+    def checkpoint(self, claim):
+        """A checkpoint records intent to rotate. It cannot start the next child."""
+        with self._lock:
+            self._require(claim, "acknowledged")
+            if self._child.poll() is not None:
+                raise Refused("Cannot checkpoint an exited child.")
+            self._advance(claim, "checkpoint")
+
+    def _exited(self):
+        if self._child.poll() != 0:
+            raise Refused("Private child has no verified successful exit.")
+
+    def rotate(self, claim):
+        with self._lock:
+            self._require(claim, "checkpoint")
+            self._exited()
+            self._child = None
             self._advance(Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16)), "bound")
             return self.claim
 
     def finish(self, claim):
         with self._lock:
-            self._resolve(claim)
+            self._require(claim, "acknowledged")
+            self._exited()
             self._advance(claim, "complete")
 
 

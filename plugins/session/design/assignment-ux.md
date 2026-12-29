@@ -9,10 +9,12 @@ unselected and exits 1 because private launch is disabled on every host.
 Preview creates no assignment. Omitting `--preview` with a brief exits 2
 before a host starts. Ordinary starts retain automatic selection.
 
-The internal snapshot tests cover a single supervisor holding the checkout
-lock. Its generation claim validates the same stored bytes on rotation.
-It cannot yet prove child acknowledgment, job ownership, stop or recovery
-after a crash. Keep live launch disabled until those checks are in place.
+The internal supervisor tests use disposable children and a dedicated socket.
+The child confirms the bytes it read, its generation nonce and its process ID.
+This receipt proves neither model behavior nor a first action. A checkpoint
+and a clean child exit are both required for rotation. A newer charter never
+replaces the pinned brief. Job ownership, stop, crash recovery and terminal
+behavior still need evidence before a host adapter can enable launch.
 
 ## Proposal
 
