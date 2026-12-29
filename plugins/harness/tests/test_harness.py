@@ -3,6 +3,7 @@
 import io
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
@@ -540,6 +541,39 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             "**Recommendation.** Keep 180 seconds.\n\n"
             "**Your answer:**\n",
         )
+
+    def test_sync_scopes_preferences_to_each_target_in_either_order(self):
+        user = Path(self.config, "agentik", "preferences.yaml")
+        self.write(user, "context:\n  ceiling_tokens: 333000\n")
+        repos = [self.repo, os.path.join(self.tmp, "second")]
+        os.makedirs(os.path.join(repos[1], ".git"))
+        expected = {}
+        for i, repo in enumerate(repos):
+            config = Path(repo, ".agentik", "config.yaml")
+            self.write(config, f"context:\n  ceiling_tokens: {110000 * (i + 1)}\n")
+            expected[repo] = [str(user), str(config)]
+            self.write(Path(repo, "DECISIONS.md"), "# Decisions\n")
+            self.write(Path(repo, "CLAUDE.md"), "<!-- BEGIN GENERATED: decisions -->\n"
+                       f"Only repo {i}\n<!-- END GENERATED: decisions -->\n")
+
+        rules = Path(self.plugin_dir, "rules", "AGENTS.md")
+        targets = [rules] + [Path(repo, "AGENTS.md") for repo in repos]
+        with mock.patch("os.getcwd", return_value=self.repo):
+            preview = sync_targets(host="agy", repos=repos, env=self.env, dry_run=True)
+            self.assertEqual(preview["repo_layers"], expected)
+            self.assertFalse(any(path.exists() for path in targets))
+            for order in (repos, repos[::-1]):
+                with self.subTest(order=order):
+                    result = sync_targets(host="agy", repos=order, env=self.env)
+                    self.assertEqual(result["layers"], [str(user)])
+                    self.assertEqual(result["repo_layers"], expected)
+                    self.assertIn("333,000", rules.read_text(encoding="utf-8"))
+                    for i, path in enumerate(targets[1:]):
+                        self.assertIn(f"Only repo {i}", path.read_text(encoding="utf-8"))
+                    before = [path.stat().st_ino for path in targets]
+                    repeat = sync_targets(host="agy", repos=order, env=self.env)
+                    self.assertEqual({a["status"] for a in repeat["actions"]}, {"fresh"})
+                    self.assertEqual([path.stat().st_ino for path in targets], before)
 
     def test_sync_writes_agy_plugin_auggie_rules_and_dual_agents_md(self):
         rc, out, err = self.run_cli("sync", "--host", "all", self.repo)

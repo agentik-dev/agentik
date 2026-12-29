@@ -333,6 +333,10 @@ def _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env):
     return _write_if_changed(settings_path, text, dry_run=dry_run)
 
 
+def _present_paths(layers):
+    return [layer["path"] for layer in layers if layer["present"] and layer["path"]]
+
+
 def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None, force=False, driver=None,
                  instructions=False):
     env = os.environ if env is None else env
@@ -346,8 +350,16 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
             raise SyncSettingsError(str(exc)) from exc
     if instructions:
         raise SyncSettingsError("--instructions requires --host codex")
-    primary_cwd = repos[0] if repos else os.getcwd()
-    prefs, layers = load_merged_preferences(cwd=primary_cwd, env=env)
+    # The native plugin is shared by every repository, including the current
+    # working directory. Never choose its settings from a repository layer.
+    try:
+        prefs, layers = load_merged_preferences(env=env, user_only=True)
+        repo_layers = {}
+        for repo in repos:
+            _, local = load_merged_preferences(cwd=repo, env=env)
+            repo_layers[repo] = _present_paths(local)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SyncSettingsError(str(exc)) from exc
     hosts = ("agy", "claude", "auggie") if eff_host == "all" else (eff_host,)
     actions = []
 
@@ -399,7 +411,8 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
         "ok": True,
         "host": eff_host,
         "dry_run": bool(dry_run),
-        "layers": [ly["path"] for ly in layers if ly["present"] and ly["path"]],
+        "layers": _present_paths(layers),
+        "repo_layers": repo_layers,
         "actions": actions,
     }
 

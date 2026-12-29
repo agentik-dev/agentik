@@ -599,9 +599,8 @@ def _extract_host_defaults_only(doc):
     return sub
 
 
-def load_merged_preferences(cwd=None, env=None, sources=None):
+def load_merged_preferences(cwd=None, env=None, sources=None, *, user_only=False):
     """Return `(merged_preferences, layers)` from default, user, tree, repo, and local files."""
-    cwd = os.getcwd() if cwd is None else os.path.abspath(cwd)
     env = os.environ if env is None else env
     merged = copy.deepcopy(DEFAULT_PREFERENCES)
     layers = [{"name": "default", "path": None, "present": True, "travels": False}]
@@ -640,7 +639,10 @@ def load_merged_preferences(cwd=None, env=None, sources=None):
     if cfg_present:
         merged = merge_file(cfg_path, "user")
 
-    top = find_git_top(cwd)
+    if user_only:
+        return merged, layers
+
+    top = find_git_top(os.getcwd() if cwd is None else cwd)
     if top:
         tree_dir = os.path.dirname(top)
         tree_cfg = os.path.join(tree_dir, ".agentik", "config.yaml")
