@@ -298,3 +298,62 @@ def test_invalid_gate_exit_cannot_settle_work(box, monkeypatch, code):
     observed = resume._observe(box["state"], job, set())
     assert observed["state"] == "mismatch" and "exit" not in observed
     assert resume._completed(sha, [observed], repo) is None
+
+
+@pytest.mark.parametrize("report", [None, "first_action"])
+@pytest.mark.parametrize("change", ["commit", "charter", "handoff", "generation_type"])
+def test_recheck_checkpoint_during_report_read(box, monkeypatch, change, report):
+    from claude_session import recovery
+    from test_continuity_matrix import pinned
+
+    folder, launch_env, _ = pinned(box, "- [ ] inspect results")
+    env = {**box["env"], **launch_env}
+    resume.inspect(env, box["crate"], report="acknowledged")
+    record = folder / "recovery-gen-2.json"
+    before = record.read_bytes()
+    read = recovery._read
+
+    def change_checkpoint(*args):
+        events = read(*args)
+        if change == "commit":
+            git("commit", "--allow-empty", "-qm", "new work")
+        elif change == "charter":
+            Path(NOTE).write_bytes(Path(NOTE).read_bytes() + b" ")
+        elif change == "generation_type":
+            import json
+            path = Path(env["AGENTIK_HANDOFF"])
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), gen=True)))
+        else:
+            Path(env["AGENTIK_HANDOFF"]).write_text("{}")
+        return events
+
+    monkeypatch.setattr(recovery, "_read", change_checkpoint)
+    with pytest.raises(ValueError, match="changed during inspection"):
+        resume.inspect(env, box["crate"], report=report)
+    assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize("defect", ["missing_action", "no_events", "duplicate_events"])
+def test_invalid_report_is_never_extended(box, defect):
+    import json
+    from test_continuity_matrix import pinned
+
+    folder, launch_env, _ = pinned(box, "- [ ] inspect results")
+    env = {**box["env"], **launch_env}
+    resume.inspect(env, box["crate"], report="acknowledged")
+    path = folder / "recovery-gen-2.json"
+    data = json.loads(path.read_text())
+    if defect == "missing_action":
+        del data["action"]
+    elif defect == "no_events":
+        data["events"] = {}
+    raw = json.dumps(data)
+    if defect == "duplicate_events":
+        raw = '{"events":{"stopped":1},' + raw[1:]
+    path.write_text(raw)
+    doc = resume.inspect(env, box["crate"])
+    assert doc["recovery"]["record"] == "unverified"
+    assert doc["recovery"]["acknowledged"] is None
+    rc, out, _ = _run(box, "resume", "--record", "stopped", "--json", env=launch_env)
+    assert rc == 1 and json.loads(out)["ok"] is False
+    assert path.read_text() == raw

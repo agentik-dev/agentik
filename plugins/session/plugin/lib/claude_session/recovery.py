@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ def _digest(value):
 
 
 def _validate(events):
-    if (not isinstance(events, dict) or not events.keys() <= set(EVENTS)
+    if (not isinstance(events, dict) or not events or not events.keys() <= set(EVENTS)
             or ("first_action" in events and "acknowledged" not in events)
             or any(type(t) not in (int, float) or not 0 < t < 1e12 or not math.isfinite(t)
                    for t in events.values())):
@@ -43,6 +44,13 @@ def advice(stage):
     return "Verify which successor has the handoff before starting work. Acknowledgement is unknown."
 
 
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate recovery field")
+    return obj
+
+
 def _read(path, identity):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -56,14 +64,17 @@ def _read(path, identity):
         os.close(fd)
     if len(raw) > 4096:
         raise ValueError("oversized recovery record")
-    data = json.loads(raw)
+    data = json.loads(raw, object_pairs_hook=_unique)
     if not isinstance(data, dict) or data.get("handoff") != identity:
         raise ValueError("recovery record belongs to a different handoff")
+    action = data.get("action")
+    if not isinstance(action, str) or not re.fullmatch(r"[a-f0-9]{64}", action):
+        raise ValueError("invalid recovery action")
     _validate(data.get("events"))
     return data
 
 
-def observe(folder, data, action, event, env, cwd):
+def observe(folder, data, action, event, env, cwd, *, recheck):
     """Only a successor of this exact checkpoint may report. A replay retains its first time."""
     generation = data["gen"] + 1
     path = folder / f"recovery-gen-{generation}.json"
@@ -73,6 +84,8 @@ def observe(folder, data, action, event, env, cwd):
             record = _read(path, identity)
         except (OSError, ValueError, RecursionError):
             return {"record": "unverified"}
+        finally:
+            recheck()
         if record and record.get("action") != _digest(action):
             return {"record": "changed action"}
         return record.get("events", {})
@@ -87,11 +100,12 @@ def observe(folder, data, action, event, env, cwd):
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("invalid recovery lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record = _read(path, identity)
+        recheck()
         launch = codex_chain._launch(folder, generation, cwd)
         if (launch.get("incoming") is not True or launch.get("base") != data["commit_sha"]
                 or launch.get("charter_dir") != str(Path(data["charter_path"]).parent)):
             raise ValueError("verify the current launch and incoming handoff")
-        record = _read(path, identity)
         if not record:
             record = {"handoff": identity, "action": _digest(action), "events": {}}
         if record["action"] != _digest(action):

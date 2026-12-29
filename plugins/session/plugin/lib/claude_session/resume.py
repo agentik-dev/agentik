@@ -343,7 +343,16 @@ def inspect(env, cwd, handoff=None, requested=(), *, report=None):
     advice = None
     if source:
         from . import recovery as receipts
-        recovery.update(receipts.observe(path.parent, data, action, report, env, cwd))
+
+        def recheck():
+            # Gate comparisons and report reads can outlive the checkpoint.
+            # Check the same inputs before showing or extending a receipt.
+            if (_git(cwd, "rev-parse", "HEAD") != data["commit_sha"]
+                    or _note(cwd, launch, rel) != raw
+                    or receipts._digest(gate._load(path, strict=True)) != receipts._digest(data)):
+                raise ValueError("checkpoint changed during inspection. Check HEAD, charter and handoff again")
+
+        recovery.update(receipts.observe(path.parent, data, action, report, env, cwd, recheck=recheck))
         advice = receipts.advice(recovery)
     return {"chain": gate.environment_chain(env), "charter_path": str(note) if note else None,
             "next_act": action, "jobs": jobs,
