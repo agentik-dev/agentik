@@ -1,7 +1,7 @@
 """The command line of agentik-consult (CLI style guide sections 1 and 4.7; GUIDE section 10).
 
     agentik-consult --help | --version | version | help [VERB]
-    agentik-consult check [PATH...] [--json] [-- PATH...]
+    agentik-consult check [PATH...] [--components] [--json] [-- PATH...]
     agentik-consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes]
     agentik-consult describe --json
     agentik-consult doctor [--json]
@@ -48,13 +48,15 @@ EXITS = (
 
 DETAIL = {
     "check": (
-        "usage: agentik consult check [PATH...] [--json] [-- PATH...]",
+        "usage: agentik consult check [PATH...] [--components] [--json] [-- PATH...]",
         "",
         "Runs the suite's own checkers over each PATH's git repository (. by default), and",
         "over each checkout a folder of checkouts holds, and prints one report: each repo's",
         "rows that are not ok, then a line counting its files by kind, the checkers run and",
         "the rows by status. A row's status is its checker's verdict; a checker that gives",
         "none, or whose command is absent, is unknown. It writes nothing and starts no model.",
+        "--components checks hygiene under the indexed components.tsv and each component's",
+        "allowlist. Missing or invalid scopes are unknown. Other checkers keep their scope.",
         "Its own rules (checker consult) read the files a host loads (CLAUDE.md, AGENTS.md,",
         "rules, skills, agents, commands): an AGENTS.md over 3,000 B fails; a code span naming",
         "a path or an `agentik` verb that does not resolve warns; each file's bytes and an",
@@ -183,7 +185,7 @@ def cmd_describe(t, rest):
 
 
 def cmd_check(t, rest):
-    paths, as_json = [], False
+    paths, as_json, components = [], False, False
     words = list(rest)
     while words:
         word = words.pop(0)
@@ -193,12 +195,14 @@ def cmd_check(t, rest):
             break
         if word == "--json" and not as_json:
             as_json = True
+        elif word == "--components" and not components:
+            components = True
         elif word.startswith("-"):
             return _bad_option(t, "check", word)
         else:
             paths.append(word)
     from . import check
-    return check.run_check(t, paths, as_json, os.environ)
+    return check.run_check(t, paths, as_json, os.environ, components=components)
 
 
 def cmd_review(t, rest):

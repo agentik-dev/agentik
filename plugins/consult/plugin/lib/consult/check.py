@@ -331,7 +331,7 @@ def machine_rows(found):
     return rows
 
 
-def run_check(t, paths, as_json, env, walls=None):
+def run_check(t, paths, as_json, env, walls=None, *, components=False):
     walls = walls or {}
     unread = []
     try:
@@ -346,7 +346,12 @@ def run_check(t, paths, as_json, env, walls=None):
             machine = []
             for index, (top, repo) in enumerate(zip(tops, repos), 1):
                 phase("live.repo", index=index, total=len(tops))
-                rows, files, ran = check_repo(top, env, walls, under, ctx, repo)
+                leave = ("hygiene",) if components else ()
+                rows, files, ran = check_repo(top, env, walls, under, ctx, repo, leave)
+                if components:
+                    from .components import checks
+                    rows.extend(checks(repo, env, in_process, row))
+                    ran += 1
                 machine += [r for r in rows if of_machine(r)]
                 rows = [r for r in rows if not of_machine(r)]
                 every += rows

@@ -26,6 +26,15 @@ Status: version `0.7.17`. It has:
 
 ## What check reads
 
+Use `agentik consult check --components . --json` for a checkout with
+an indexed `components.tsv` (name, directory, source, separated by tabs).
+Hygiene uses the indexed root allowlist and each component's local allowlist.
+The deepest declared directory owns a file. A missing or malformed manifest
+adds an unknown result and a repository-wide scan. A component without a
+verdict stays unchecked. Other tools retain their normal scope.
+This is a working-tree content check. The repository gate still owns
+Git metadata, edit guards and history. No review is submitted.
+
 Each PATH (`.` by default) answers the top of its git working tree, a linked worktree its own; a folder whose direct children are checkouts answers each of them. The files are what `git ls-files -co --exclude-standard` lists there, and in the repository's records folder where its records are kept outside the clone. Each file gets one kind by its path, one of fourteen: `claude-md`, `agents-md`, `rule`, `ledger`, `requirements` (`requirements/<key>.md` at the top), `spec` (`SPEC.md` at the top and the files under `spec/`), `backlog`, `charter`, `packet`, `design`, `skill`, `agent`, `command` or `readme`. A file of the records folder is never of the kinds `requirements` or `spec`.
 
 Each kind is read by the checker that owns its rules, and `check` holds none of those rules: the ledger tool's `render --lint --ceiling`, `render --check` and `audit` for the ledger and the CLAUDE.md beside it; its `backlog --check` for `HANDOFF.md`; the session tool's `charter check` for the newest charter; the spec tool's `lint --json` for each requirements file, with `--history` and `--proposals` naming the logs beside it where they exist, and its `render --check` once for a repository whose top holds `SPEC.md` or `spec/`; and the suite's scripts `recordlint`, `doclint`, `plugin-description-bytes`, `readme-top` and the public-hygiene scan, run in `check`'s own process from this plugin's copies of them: each one's own function is called and its verdict read as data, or its `main` where the verdict is reached only there (`plugin-description-bytes` and the hygiene scan), and one that raises is a single `fail` row naming it and the exception's class. A row's status is its checker's verdict; a checker that gives none, or whose command is not installed, is `unknown`, and a design record, which no checker reads, is a `note`. Nothing is written, and no model is started.
