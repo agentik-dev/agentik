@@ -19,7 +19,7 @@ from pathlib import Path
 
 from agentik_core import checkout_writer
 
-from . import resolver
+from . import gate, resolver
 
 LIMIT = 65536
 
@@ -133,12 +133,16 @@ def _identity(cwd):
 class Binding:
     """One supervisor holds the writer lock, the pinned revision and current claim."""
 
-    def __init__(self, directory, name, cwd, identity, host, data):
+    def __init__(self, directory, name, cwd, identity, host, data, state):
         self._lock = threading.Lock()
         self._directory = directory
         self._cwd = cwd
         self._identity = identity
         self._host = host
+        self._state = state
+        self._jobs = {}
+        prefix = gate.CODEX_PREFIX if host == "codex" else ""
+        self._address = prefix + "private-" + name
         self._revision = hashlib.sha256(data).hexdigest()
         self._claim = None
         self._record = None
@@ -147,12 +151,15 @@ class Binding:
         self._advance(Claim(name, 1, secrets.token_hex(16)), "bound")
 
     def _advance(self, claim, status):
+        self._claim = None  # Any failed transition disarms the supervisor.
         record = json.dumps(dict(schema="agentik.assignment/1", checkout=self._identity,
                                  host=self._host, revision=self._revision, on_finish="pause",
                                  id=claim.assignment, generation=claim.generation,
                                  nonce=claim.nonce, status=status,
-                                 pid=self._child.pid if self._child else None), sort_keys=True).encode()
-        self._claim = None  # an uncertain write or directory sync disarms the supervisor
+                                 pid=self._child.pid if self._child else None,
+                                 jobs=list(self._jobs.values())), sort_keys=True).encode()
+        if len(record) > LIMIT:
+            raise Refused("Private job record exceeds the snapshot limit.")
         _publish(self._directory, "binding.json", record)
         self._record = record
         self._status = status
@@ -229,12 +236,72 @@ class Binding:
                 raise Refused("Private child acknowledgment failed.") from None
             self._advance(claim, "acknowledged")
 
-    def checkpoint(self, claim):
+    @property
+    def job_address(self):
+        """Stable private gate destination independent of any inherited queue chain."""
+        return self._address
+
+    def _pin_job(self, gid, entry):
+        if (not entry or entry.get("id") != gid or entry.get("chain") != self._address
+                or entry.get("repo") != str(self._cwd)
+                or not gate._clean_head(entry.get("expected_sha"))
+                or not isinstance(entry.get("branch"), str) or not entry["branch"]):
+            raise Refused("Cannot verify a private gate job and its inputs.")
+        return dict(job_id=gid, branch=entry["branch"], expected_sha=entry["expected_sha"])
+
+    def _capture(self, requested=()):
+        """Persist only identity fields. Jobs already pinned never acquire new inputs."""
+        jobs = self._jobs.copy()
+        try:
+            entries = {e["id"]: e for e in gate.entries(self._state, strict=True)
+                       if e.get("chain") == self._address}
+            for gid in [*entries, *requested]:
+                if not isinstance(gid, str) or not gate.ID.fullmatch(gid):
+                    raise Refused("Invalid private gate job identifier.")
+                if gid not in jobs:
+                    entry = entries.get(gid) or gate._load(gate.result_path(self._state, gid), strict=True)
+                    jobs[gid] = self._pin_job(gid, entry)
+        except (gate.GateError, ValueError, RecursionError):
+            raise Refused("Cannot read private gate jobs.") from None
+        self._jobs = jobs
+
+    def job_evidence(self, claim):
+        """Report results only for the original attempt and its exact inputs.
+
+        A finished job is historical evidence. It never authorizes a different HEAD.
+        """
+        with self._lock:
+            self._resolve(claim)
+            evidence = []
+            for gid, pin in self._jobs.items():
+                item = dict(pin, state="unavailable")
+                try:
+                    result = gate._load(gate.result_path(self._state, gid), strict=True)
+                    entry = result if result is not None else gate._load(
+                        gate._queue(self._state) / (gid + ".json"), strict=True)
+                    if entry is not None:
+                        if self._pin_job(gid, entry) != pin:
+                            item["state"] = "mismatch"
+                        elif result is None:
+                            item["state"] = "pending"
+                        elif result.get("head") != pin["expected_sha"] or type(result.get("exit")) is not int:
+                            item["state"] = "mismatch"
+                        else:
+                            item.update(state="finished", exit=result["exit"])
+                except Refused:
+                    item["state"] = "mismatch"
+                except (gate.GateError, ValueError, RecursionError):
+                    pass
+                evidence.append(item)
+            return evidence
+
+    def checkpoint(self, claim, *, jobs=()):
         """A checkpoint records intent to rotate. It cannot start the next child."""
         with self._lock:
             self._require(claim, "acknowledged")
             if self._child.poll() is not None:
                 raise Refused("Cannot checkpoint an exited child.")
+            self._capture(jobs)
             self._advance(claim, "checkpoint")
 
     def _exited(self):
@@ -245,6 +312,7 @@ class Binding:
         with self._lock:
             self._require(claim, "checkpoint")
             self._exited()
+            self._capture()
             self._child = None
             self._advance(Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16)), "bound")
             return self.claim
@@ -253,6 +321,7 @@ class Binding:
         with self._lock:
             self._require(claim, "acknowledged")
             self._exited()
+            self._capture()
             self._advance(claim, "complete")
 
 
@@ -271,7 +340,7 @@ def bind(cwd, env, host, source):
             os.fsync(parent)
             directory = os.open(name, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                binding = Binding(directory, name, cwd, identity, host, data)
+                binding = Binding(directory, name, Path(cwd).resolve(), identity, host, data, root.parent)
                 try:
                     yield binding
                 finally:
