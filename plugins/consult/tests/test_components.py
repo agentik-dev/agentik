@@ -1,8 +1,10 @@
 """Component hygiene uses the installed scanner and never runs reviewed code."""
 import json
 import os
+from unittest import mock
 
 from tests.test_c1_check import ADDRESS, Base, table, write
+from consult import discover
 
 
 class Components(Base):
@@ -83,6 +85,37 @@ class Components(Base):
         write(top, {"bad": ADDRESS, ".hygiene-allow": "bad: lan\n"})
         _, rows, _ = self.scoped(top)
         self.assertTrue(any(r["detail"].startswith("bad: lan") for r in rows))
+
+    def test_missing_index_objects_stay_offline_without_claiming_coverage(self):
+        top = self.sample()
+        self.env["GIT_NO_LAZY_FETCH"] = "0"
+        self.stub("git", """#!/bin/sh
+case " $* " in
+    *" cat-file "*)
+        if [ "$GIT_NO_LAZY_FETCH" != 1 ]; then
+            touch "$HOME/fetch-attempt"
+        fi
+        exit 1 ;;
+esac
+exec /usr/bin/git "$@"
+""")
+        code, rows, coverage = self.scoped(top)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "fetch-attempt")))
+        self.assertEqual(code, 3)
+        self.assertTrue(all(r["status"] == "unknown" for r in rows))
+        self.assertFalse(coverage)
+
+    def test_records_lookup_restores_the_callers_fetch_setting_on_error(self):
+        top = self.sample()
+
+        def fail(folder):
+            self.assertEqual(os.environ.get("GIT_NO_LAZY_FETCH"), "1")
+            raise OSError("unavailable")
+
+        with mock.patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "0"}):
+            with mock.patch.object(discover.agentik_records, "resolve", fail), self.assertRaises(OSError):
+                discover.Repo(top, self.env)
+            self.assertEqual(os.environ["GIT_NO_LAZY_FETCH"], "0")
 
     def test_missing_checker_does_not_hide_rejection(self):
         top = self.sample()

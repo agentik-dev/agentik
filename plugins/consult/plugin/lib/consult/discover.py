@@ -45,6 +45,8 @@ def git_env(env):
     out = {k: v for k, v in env.items() if k not in GIT_DROP
            and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
     out["GIT_OPTIONAL_LOCKS"] = "0"
+    # Reading an indexed manifest or policy must not populate a partial clone.
+    out["GIT_NO_LAZY_FETCH"] = "1"
     out["GIT_CONFIG_COUNT"] = str(len(NO_PROGRAM))
     for n, (key, value) in enumerate(NO_PROGRAM):
         out["GIT_CONFIG_KEY_%d" % n], out["GIT_CONFIG_VALUE_%d" % n] = key, value
@@ -354,10 +356,19 @@ class Repo(object):
         store = SPEC_FILE in names and holds_store(top)
         self.files = [File(top, rel, rel, store=store) for rel in names
                       if os.path.isfile(os.path.join(top, rel))]
+        # The bundled records reader also reads HEAD blobs, using the process
+        # environment rather than the one supplied to discover.git.
+        previous = os.environ.get("GIT_NO_LAZY_FETCH")
         try:
+            os.environ["GIT_NO_LAZY_FETCH"] = "1"
             answer = agentik_records.resolve(top)
         except agentik_records.NoRepo:
             answer = {"state": "own"}
+        finally:
+            if previous is None:
+                os.environ.pop("GIT_NO_LAZY_FETCH", None)
+            else:
+                os.environ["GIT_NO_LAZY_FETCH"] = previous
         self.records_state = answer.get("state")
         self.records_why = answer.get("why")
         if self.records_state == "out" and answer.get("records"):
