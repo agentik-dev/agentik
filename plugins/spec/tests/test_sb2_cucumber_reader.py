@@ -301,6 +301,35 @@ class Report(unittest.TestCase):
                                             "steps": [step("passed")]}]}])
         self.assertEqual(self.read(report), [cucumber.Result(URI, 3, True)])
 
+    def test_r4_a_location_in_another_file_than_the_uri_is_refused(self):
+        """A line read from a location that names another file is no line of the uri."""
+        report = json.dumps([{"uri": "a.feature", "elements": [
+            {"location": "b.feature:9", "steps": [step("passed")]}]}])
+        with self.assertRaises(Refusal) as caught:
+            self.read(report)
+        for words in ("feature 1, element 1", "b.feature", "a.feature"):
+            self.assertIn(words, str(caught.exception))
+
+    def test_r4_a_location_in_the_uri_file_by_another_spelling_is_read(self):
+        for uri, where in ((URI, "./" + URI), ("./" + URI, URI),
+                           (URI, URI.replace("/", "\\")),
+                           ("file://" + ROOT + "/" + URI, URI),
+                           (ROOT + "/" + URI, "file:" + ROOT + "/" + URI)):
+            with self.subTest(uri=uri, location=where):
+                report = json.dumps([{"uri": uri, "elements": [
+                    {"location": where + ":4", "steps": [step("passed")]}]}])
+                self.assertEqual(self.read(report), [cucumber.Result(uri, 4, True)])
+
+    def test_r4_with_no_uri_the_location_gives_path_and_line(self):
+        report = json.dumps([{"elements": [
+            {"location": "b.feature:9", "steps": [step("passed")]}]}])
+        self.assertEqual(self.read(report), [cucumber.Result("b.feature", 9, True)])
+
+    def test_r4_an_element_line_ignores_the_location(self):
+        report = json.dumps([{"uri": "a.feature", "elements": [
+            {"line": 4, "location": "b.feature:9", "steps": [step("passed")]}]}])
+        self.assertEqual(self.read(report), [cucumber.Result("a.feature", 4, True)])
+
     def status(self, test, found):
         test = test._replace(path=os.path.join(ROOT, test.path))
         states, _ = cucumber.outcomes([test], [(os.path.join(ROOT, "report.json"), found)])

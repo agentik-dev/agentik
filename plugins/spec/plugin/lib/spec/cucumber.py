@@ -179,6 +179,9 @@ def _results(path, value):
             line = element.get("line")
             if line is None:
                 line = number_at
+                if uri and fallback and not _same(uri, fallback, path):
+                    raise Refusal("trace: %s: %s holds the location %s in another file "
+                                  "than the uri %s" % (path, here, _shown(fallback), _shown(uri)))
             if type(line) is not int or line < 1:
                 raise Refusal("trace: %s: %s holds a line that is no integer from 1"
                               % (path, here))
@@ -228,14 +231,8 @@ def _file(path):
     return info.st_dev, info.st_ino
 
 
-def _named(uri, report, paths, tails):
-    """The files read, keys of `paths` {file: path} as `_file` gives them, that the
-    `uri` of the result file `report` names: at most one, or a Refusal naming them all,
-    each path escaped as the uri is.
-    A local `file:` uri is read as its path. A relative uri names a file whose real path
-    or path as read, in `tails` {file: (parts, parts)}, ends in its components; with none
-    or several, it names the file it reaches from the folder of `report` or the nearest
-    folder above, the same file by `os.stat`."""
+def _local(uri, report):
+    """`uri` as a path, `\\` read as `/`: a local `file:` uri is read as its path."""
     if uri.startswith("file:"):
         # urlsplit drops raw tabs and newlines. The default unquote replaces
         # malformed UTF-8. Either change can name a different feature file.
@@ -251,7 +248,34 @@ def _named(uri, report, paths, tails):
         except ValueError:
             raise Refusal("trace: %s: invalid file URI %s" %
                           (_shown(report), _shown(uri))) from None
-    uri_path = uri.replace("\\", "/")
+    return uri.replace("\\", "/")
+
+
+def _same(uri, other, report):
+    """Whether the names `uri` and `other` of the result file `report` name one file by
+    `_named`'s rules: two absolute paths by `_file`, two relative ones by their
+    components, and a relative one an absolute one whose path ends in its components."""
+    names = sorted((_local(uri, report), _local(other, report)), key=os.path.isabs)
+    absolute = [os.path.isabs(name) for name in names]
+    if all(absolute):
+        return _file(names[0]) == _file(names[1])
+    parts = _parts(names[0])
+    if absolute[1]:
+        ends = [end.split(os.sep) for end in (_real(names[1]), os.path.abspath(names[1]))
+                if end is not None]
+        return bool(parts) and any(end[-len(parts):] == parts for end in ends)
+    return parts == _parts(names[1])
+
+
+def _named(uri, report, paths, tails):
+    """The files read, keys of `paths` {file: path} as `_file` gives them, that the
+    `uri` of the result file `report` names: at most one, or a Refusal naming them all,
+    each path escaped as the uri is.
+    A local `file:` uri is read as its path. A relative uri names a file whose real path
+    or path as read, in `tails` {file: (parts, parts)}, ends in its components; with none
+    or several, it names the file it reaches from the folder of `report` or the nearest
+    folder above, the same file by `os.stat`."""
+    uri_path = _local(uri, report)
     if os.path.isabs(uri_path):
         found = _file(uri_path)
         return [found] if found is not None and found in paths else []
