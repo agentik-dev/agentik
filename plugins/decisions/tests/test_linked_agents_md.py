@@ -491,7 +491,7 @@ class OtherCallersTest(Base):
         text = self.read(self.ledger)
         state = format2.adrlog.fold(format2.folder_of(self.ledger))
         return [os.path.basename(path) for path, _old, _new in
-                format2._stage(self.ledger, text, state, "accept")]
+                format2.stage_views(self.ledger, text, state, "accept")]
 
     def test_a_format_2_accept_stages_a_symbolic_link_s_file_once(self):
         for link in (symbolic, reverse, both):

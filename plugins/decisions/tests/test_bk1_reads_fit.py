@@ -123,7 +123,7 @@ class Prime(Many):
             common.records_prime(self.repos)
             took = time.monotonic() - start
             for key in keys:
-                got = common._RESOLVED[key]
+                got = common._RESOLVED.get()[key]
                 if key.endswith("plum-3"):
                     self.assertEqual(got, ({"state": "timeout", "repo": key}, []))
                 else:
@@ -171,7 +171,7 @@ class Prime(Many):
         self.addCleanup(common.records_reset)
         with mock.patch.object(common.shutil, "which", lambda name: None):
             common.records_prime(self.repos)
-        self.assertEqual(common._RESOLVED, {})
+        self.assertEqual(common._RESOLVED.get(), {})
 
 
 
@@ -237,6 +237,43 @@ class Window(Hermetic):
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertEqual(json.loads(got.stdout), ["own"] * 60)
 
+    def test_ready_child_releases_a_slot_ahead_of_stalled_first_child(self):
+        folders = self.made(3, git_init=False)
+        children = [mock.Mock() for _ in folders]
+        children[0].poll.return_value = None
+        for child in children[1:]:
+            child.poll.return_value = 0
+        order = []
+
+        def collect(child, timeout):
+            order.append(children.index(child))
+            return 0, "{}"
+
+        with mock.patch.object(common, "PRIME_WIDTH", 2), \
+                mock.patch.object(common, "_start", side_effect=children), \
+                mock.patch.object(common, "_collect", collect):
+            common.records_prime(folders)
+        self.assertEqual(order, [1, 2, 0])
+
+    def test_direct_records_reads_do_not_reuse_an_earlier_answer(self):
+        with mock.patch.object(common, "_resolved", side_effect=[
+                ({"state": "own"}, []), ({"state": "unset"}, [])]):
+            self.assertEqual(common.records_answer(self.tmp)["state"], "own")
+            self.assertEqual(common.records_answer(self.tmp)["state"], "unset")
+
+    def test_nested_reads_restore_the_outer_memos_even_on_failure(self):
+        with common.records_memo(), common.git_memo():
+            outer = common._RESOLVED.get(), common._GIT_MEMO.get()
+            with self.assertRaises(KeyboardInterrupt):
+                with common.records_memo(), common.git_memo():
+                    self.assertIsNot(common._RESOLVED.get(), outer[0])
+                    self.assertIsNot(common._GIT_MEMO.get(), outer[1])
+                    raise KeyboardInterrupt
+            self.assertIs(common._RESOLVED.get(), outer[0])
+            self.assertIs(common._GIT_MEMO.get(), outer[1])
+        self.assertIsNone(common._RESOLVED.get())
+        self.assertIsNone(common._GIT_MEMO.get())
+
     def test_never_more_than_the_width_uncollected(self):
         folders = self.made(40, git_init=False)
         log = []
@@ -252,7 +289,7 @@ class Window(Hermetic):
         self.assertEqual(most, width(), log)
         self.assertEqual(sorted(e[1] for e in log if e[0] == "start"), folders)
         self.assertEqual(len([e for e in log if e[0] == "collect"]), 40)
-        self.assertEqual(sorted(common._RESOLVED), folders)
+        self.assertEqual(sorted(common._RESOLVED.get()), folders)
 
     def test_a_failed_start_caches_nothing(self):
         repos = self.made(6)
@@ -276,11 +313,11 @@ class Window(Hermetic):
             common.records_prime(repos)
         self.assertEqual(log, ["start"] * 3 + ["fail"] + ["collect"] * 3 + ["start"] * 2
                          + ["collect"] * 2)
-        self.assertNotIn(keys[3], common._RESOLVED)
-        self.assertEqual({k: common._RESOLVED[k] for k in keys if k != keys[3]},
+        self.assertNotIn(keys[3], common._RESOLVED.get())
+        self.assertEqual({k: common._RESOLVED.get()[k] for k in keys if k != keys[3]},
                          {k: want[k] for k in keys if k != keys[3]})
         self.assertEqual(common.records_answer(repos[3]), want[keys[3]][0])
-        self.assertEqual(common._RESOLVED[keys[3]], want[keys[3]])
+        self.assertEqual(common._RESOLVED.get()[keys[3]], want[keys[3]])
 
     def test_an_interrupt_in_the_starts_leaves_no_child(self):
         repos = self.made(6, git_init=False)
@@ -313,7 +350,7 @@ class Window(Hermetic):
                 mock.patch.object(common, "GIT_TIMEOUT", 2), \
                 mock.patch.object(common, "PRIME_WIDTH", 1, create=True):
             common.records_prime(repos)
-        self.assertEqual({k: common._RESOLVED[k] for k in keys}, want)
+        self.assertEqual({k: common._RESOLVED.get()[k] for k in keys}, want)
 
 
 def counted(log):
@@ -321,7 +358,7 @@ def counted(log):
     real = common.bounded_err
 
     def spy(argv, timeout, **kwargs):
-        log.append((tuple(argv), kwargs.get("cwd"), getattr(common, "_GIT_MEMO", None) is not None))
+        log.append((tuple(argv), kwargs.get("cwd"), common._GIT_MEMO.get() is not None))
         return real(argv, timeout, **kwargs)
     return mock.patch.object(common, "bounded_err", spy)
 
@@ -354,7 +391,7 @@ class Memo(Rows):
         twice = sorted(set(p for p in pairs if pairs.count(p) > 1))
         self.assertEqual(twice, [])
         self.assertGreater(len(pairs), 10)
-        self.assertIsNone(getattr(common, "_GIT_MEMO", None))
+        self.assertIsNone(common._GIT_MEMO.get())
 
 
 class Fresh(Depot):
@@ -364,7 +401,7 @@ class Fresh(Depot):
         read_log, close_log = [], []
         with counted(read_log):
             self.assertIn("p1-crate", self.view())
-        self.assertIsNone(getattr(common, "_GIT_MEMO", None))
+        self.assertIsNone(common._GIT_MEMO.get())
         with counted(close_log):
             code, out, err = self.close("close", "p1-crate", "--dry-run")
         self.assertEqual((code, err), (0, ""))

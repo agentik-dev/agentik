@@ -113,14 +113,14 @@ class Head(Repo, Base):
                      if b.number == number)
         lines = [line.strip() for line in
                  block.text.split(decisions.questions.ANSWER)[0].splitlines() if line.strip()]
-        return " ".join(list(block.stray) + [l for l in lines if l not in block.stray]
+        return " ".join(list(block.stray) + [line for line in lines if line not in block.stray]
                         + ([typed] if typed else []))
 
     def answered(self, expected, title="Pin the interpreter", number=9):
         code, out, err = self.answer(*((str(number),) + OTHER[1:]))
         self.assertEqual(code, 0, err)
-        answered = [l for l in self.read(self.questions).splitlines()
-                    if l.startswith("- %d." % number)]
+        answered = [line for line in self.read(self.questions).splitlines()
+                    if line.startswith("- %d." % number)]
         self.assertEqual(answered, ["- %d. %s: Other: Follow, but later; the owner's line: %s "
                                     "(2026-09-28; chat)" % (number, title, expected)])
 
@@ -147,7 +147,7 @@ class Head(Repo, Base):
         self.new("Name the gate", "--report", "The probe's page.")
         self.commit()
         text = self.read(self.questions)
-        line = next(l for l in text.splitlines() if l.startswith("**Report.**"))
+        line = next(line for line in text.splitlines() if line.startswith("**Report.**"))
         self.swap(line, "%s\nRead it, %s" % (line, TYPED))
         self.refused(("10", "--pick", "Pin", "--source", "chat", "--no-entry"), 10)
         self.assertIn("Read it, " + TYPED, self.whole(10))

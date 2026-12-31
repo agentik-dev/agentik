@@ -269,7 +269,7 @@ class Text(Rows):
         # ux13 R2: the form moved from the top help to the verb's
         self.assertIn("rows [check] [--json] [--root DIR] [REPO...]", out.getvalue())
         for text in (out.getvalue(), decisions.cli.__doc__):
-            self.assertTrue(all(len(l) <= 100 for l in text.splitlines()))
+            self.assertTrue(all(len(line) <= 100 for line in text.splitlines()))
 
 
 class Stale(Rows):

@@ -690,7 +690,10 @@ class ExpireFoldTwo(Fixture):
                     self.write_bytes(self.archive, old)
                     os.chmod(self.archive, 0o604)
                 self.assertEqual(self.run_cli(self.repo, "--write")[0], 0)
-                mode = lambda p: os.stat(p).st_mode & 0o7777
+
+                def mode(p):
+                    return os.stat(p).st_mode & 0o7777
+
                 self.assertEqual(mode(self.nice), 0o640)
                 self.assertEqual(mode(self.archive), 0o666 & ~umask if old is None else 0o604)
 

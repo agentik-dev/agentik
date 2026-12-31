@@ -260,9 +260,9 @@ class R5Help(Stated):
         out = io.StringIO()
         self.assertEqual(decisions.main(["rows", "--help"], out=out, err=io.StringIO()), 0)
         lines = out.getvalue().splitlines()
-        self.assertEqual(len([l for l in lines if "--json --closed" in l]), 1, lines)
-        self.assertEqual(len([l for l in lines if "`statements`" in l]), 1, lines)
-        self.assertTrue(all(len(l) <= 100 for l in lines))
+        self.assertEqual(len([line for line in lines if "--json --closed" in line]), 1, lines)
+        self.assertEqual(len([line for line in lines if "`statements`" in line]), 1, lines)
+        self.assertTrue(all(len(line) <= 100 for line in lines))
 
 
 class AtThePin(Stated):

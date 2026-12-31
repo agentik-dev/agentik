@@ -1088,37 +1088,10 @@ func (x sitting) facts(headAfter string) relay.Facts {
 	return f
 }
 
-// RedChecks reads the names of a gate's red checks, in the order the gate
-// marks them (AR45). internal/gate sets it to gate.Red wherever the gate
-// is linked (the gate imports the night, never the reverse), so the
-// `sitting` line's `gate.red` and the `gate` events are read through one
-// function. Nil, no gate is linked, and the line names none.
-var RedChecks func(relay.Gate) []string
-
-// RedCause reads a gate's cause, the first fact of each red check (AR62
-// act 2): internal/gate sets it to gate.Cause beside RedChecks. Nil, no
-// gate is linked, and the cause is "".
-var RedCause func(relay.Gate) string
-
-// cause is the `sitting` line's `gate.cause`: "" when none is red or no
-// gate is linked, never absent; the orphans the sweep added are in it.
-func (x sitting) cause() string {
-	if RedCause == nil {
-		return ""
-	}
-	return RedCause(x.g)
-}
-
-// red is the `sitting` line's `gate.red`: the gate's red checks by name,
-// `[]` and never null when none is red, the gate did not gather or none
-// ran.
-func (x sitting) red() []string {
-	red := []string{}
-	if RedChecks != nil {
-		red = append(red, RedChecks(x.g)...)
-	}
-	return red
-}
+// cause and red are the sitting record's gate facts, including orphans
+// the sweep added. A gate that never ran still has a non-nil red list.
+func (x sitting) cause() string { return x.g.Cause(os.Getenv("HOME")) }
+func (x sitting) red() []string { return x.g.RedChecks() }
 
 // write puts the `sitting` line: every key of the stand-in's (row, repo the
 // root, cwd the worktree, mode, branch, base, the hashes, model, max_turns,

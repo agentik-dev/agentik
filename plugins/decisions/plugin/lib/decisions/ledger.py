@@ -28,9 +28,11 @@ import collections
 import os
 import re
 import shlex
+from typing import NamedTuple, Optional
 
 from .common import VERSION, Refusal, git_top, ledger_top, read_text, records_of
 from . import questions
+from .syntax import final_parenthetical
 
 __all__ = ["Entry", "Area", "Ledger", "parse", "load", "locate", "where", "in_the_way", "display",
            "check_entry", "lint", "repeats", "sentences", "dropped", "unclosed",
@@ -83,22 +85,6 @@ Entry = collections.namedtuple("Entry", "number title body text section area hea
 Area = collections.namedtuple("Area", "name heads line")
 # legacy: (the marker's 1-based line, the lines below it), or None.
 Ledger = collections.namedtuple("Ledger", "path entries areas problems legacy")
-
-
-def final_parenthetical(text):
-    """The inside of the parenthetical `text` ends in, or None."""
-    text = text.rstrip()
-    if not text.endswith(")"):
-        return None
-    depth = 0
-    for i in range(len(text) - 1, -1, -1):
-        if text[i] == ")":
-            depth += 1
-        elif text[i] == "(":
-            depth -= 1
-            if depth == 0:
-                return text[i + 1:-1]
-    return None
 
 
 def bold_title(title):
@@ -301,7 +287,7 @@ def format_of(text):
     is left. One leading byte-order mark does not hide the front matter (F2); `parse`
     keeps not seeing it, as at main."""
     lines = text.splitlines()
-    if lines and lines[0].startswith("﻿"):
+    if lines and lines[0].startswith("\ufeff"):
         lines[0] = lines[0][1:]
     if not lines or lines[0].strip() != "---":
         return READ_FORMAT
@@ -686,7 +672,7 @@ def in_the_way(path):
     return "%s is %s, not a ledger; move it away or name a file with --ledger" % (path, kind)
 
 
-def locate(ledger=None, cwd=None):
+def _existing(ledger, cwd):
     """The ledger's path, by `where`; a refusal when no file is there, naming `init`."""
     path = where(ledger, cwd)
     if not os.path.isfile(path):
@@ -697,7 +683,32 @@ def locate(ledger=None, cwd=None):
         # dc1 R5: the refusal names the next act
         raise Refusal("no ledger at %s; `agentik decisions init%s` makes one"
                       % (path, " --ledger %s" % shlex.quote(ledger) if ledger else ""))
-    return format_guard(path, cwd)  # d45 R3: each caller of `locate` reads past the guard
+    return path
+
+
+class LedgerRef(NamedTuple):
+    path: str
+    version: str
+    text: Optional[str]
+
+
+def resolve_ledger(ledger=None, cwd=None) -> LedgerRef:
+    """Read the format for dispatch once. The verb owns the later read under
+    its lock, including the diagnostic for an unreadable file (d45 R3)."""
+    path = _existing(ledger, cwd)
+    try:
+        text = read_text(path)
+    except Refusal:
+        return LedgerRef(path, READ_FORMAT, None)
+    version = format_of(text)
+    if version not in (READ_FORMAT, "2"):
+        refuse_format(path, text, cwd)
+    return LedgerRef(path, version, text)
+
+
+def locate(ledger=None, cwd=None):
+    """Format-1 callers keep the d45 guard."""
+    return format_guard(_existing(ledger, cwd), cwd)
 
 
 def display(path, cwd=None):

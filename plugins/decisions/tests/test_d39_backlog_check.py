@@ -403,7 +403,7 @@ class Reds(Orchard):
         self.table((1, "pear", "building p1-live"), (2, "pear", "building p9-none; later"))
         code, out, err = self.check()
         self.assertEqual(code, 1, err)
-        red = [l for l in out.splitlines() if "stale" in l and l.startswith("2")]
+        red = [line for line in out.splitlines() if "stale" in line and line.startswith("2")]
         self.assertEqual(len(red), 1, out)
         self.assertIn("building p9-none", red[0])
         self.assertNotIn("p1-live", out)
@@ -433,7 +433,7 @@ class Skipped(Orchard):
         absent = os.path.join(self.tmp, "plum")
         code, out, err = self.check(repos=[self.pear, absent])
         self.assertEqual(code, 0, out + err)
-        skip = [l for l in out.splitlines() if l.startswith("skipped")]
+        skip = [line for line in out.splitlines() if line.startswith("skipped")]
         self.assertEqual(len(skip), 1, out)
         self.assertIn("2 plum", skip[0])
 
@@ -470,7 +470,7 @@ class Write(Orchard):
         self.assertEqual(code, 0, out + err)
         with open(self.handoff, encoding="utf-8") as handle:
             after = handle.read()
-        landed = [l for l in before.splitlines(True) if l.startswith("| 8 |")]
+        landed = [line for line in before.splitlines(True) if line.startswith("| 8 |")]
         self.assertEqual(after, before.replace(landed[0], ""))
         with open(self.done, encoding="utf-8") as handle:
             done = handle.read()
@@ -604,7 +604,7 @@ class Round1(Orchard):
         self.assertTrue(row["skipped"])
         self.assertEqual(self.bytes_of(self.handoff, self.done), snap)
         code, out, _ = self.check(repos=[kiwi])
-        self.assertIn("3 kiwi", [l for l in out.splitlines() if l.startswith("skipped")][0])
+        self.assertIn("3 kiwi", [line for line in out.splitlines() if line.startswith("skipped")][0])
 
     def test_f5_a_branch_word_loses_backticks_and_one_trailing_mark(self):
         got, _ = self.reds((1, "pear", "building `p1-live`"), (2, "pear", "building p1-live: its review"),
@@ -624,7 +624,7 @@ class Round1(Orchard):
         self.assertEqual(code, 0, out + err)
         with open(self.handoff, encoding="utf-8", newline="") as handle:
             after = handle.read()
-        row = [l for l in text.split("\n") if l.startswith("| 8 |")][0] + "\n"
+        row = [line for line in text.split("\n") if line.startswith("| 8 |")][0] + "\n"
         self.assertEqual(after, text.replace(row, ""))
 
 

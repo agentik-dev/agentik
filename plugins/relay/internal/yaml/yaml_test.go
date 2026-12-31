@@ -178,3 +178,11 @@ func TestAK8_KVLine(t *testing.T) {
 		}
 	}
 }
+
+func TestUnknownKind(t *testing.T) {
+	for k, want := range map[Kind]string{-1: "Kind(-1)", 3: "Kind(3)"} {
+		if got := k.String(); got != want {
+			t.Errorf("kind %d: got %q, want %q", k, got, want)
+		}
+	}
+}

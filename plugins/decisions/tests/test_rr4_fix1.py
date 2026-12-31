@@ -202,7 +202,7 @@ class OneRepoOnce(Records):
         self.nice()
         code, out, err = self.run_cli("backlog", self.repo, self.sub, self.link)
         self.assertEqual(code, 0, err)
-        heads = [l for l in out.splitlines() if l.startswith("== ")]
+        heads = [line for line in out.splitlines() if line.startswith("== ")]
         self.assertEqual(len(heads), 1, out)
         self.assertTrue(heads[0].startswith("== widget  "), out)
         self.assertEqual(out.count("an old S4 on no step"), 1, out)

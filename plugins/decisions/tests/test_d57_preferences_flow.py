@@ -44,12 +44,12 @@ class Fixture(D56):
         for number in numbers:
             self.draft(number, departing(number, "History in SQLite %d" % number, idents,
                                          in_prose(self)))
-        with mock.patch("decisions.ask.today", return_value=LATER):
+        with mock.patch("decisions.common.today_iso", return_value=LATER):
             self.ok("accept", *[str(n) for n in numbers] + ["--source", "q"])
         return repo
 
     def confirm(self, *argv, date=CONFIRMED):
-        with mock.patch("decisions.ask.today", return_value=date):
+        with mock.patch("decisions.common.today_iso", return_value=date):
             return self.run_cli("prefer", "confirm", *argv)
 
     def lines(self):
@@ -182,7 +182,7 @@ class R2(Fixture):
         for number in (12, 13):
             self.draft(number, departing(number, "History in SQLite %d" % number,
                                          "P1, P2, P3, P4, P5", in_prose(self)))
-        with mock.patch("decisions.ask.today", return_value=LATER):
+        with mock.patch("decisions.common.today_iso", return_value=LATER):
             self.ok("accept", "12", "13", "--source", "q")
         asked, err = self.asked()
         self.assertEqual([q["question"].split(" ", 1)[0] for q in asked],
@@ -368,7 +368,7 @@ class ReviewOne(Fixture):
         self.assertNotIn("Preference", self.ok("ask"))
         self.assertIn("P1 has 0 departures since", self.refused(repo, "ask", "P1"))
         self.draft(14, departing(14, "History in SQLite 14", in_prose_form=in_prose(self)))
-        with mock.patch("decisions.ask.today", return_value="2099-01-06"):
+        with mock.patch("decisions.common.today_iso", return_value="2099-01-06"):
             self.ok("accept", "14", "--source", "q")
         self.assertEqual(self.ok("prefs", "--departs", "P1"),
                          "ADR 14: History in SQLite 14 (2099-01-06)\n"
@@ -377,7 +377,7 @@ class ReviewOne(Fixture):
     def test_r1_b1_reword_on_the_departures_day_still_counts(self):
         # d56's rule, on or after, for a last line of any other kind
         self.departed()
-        with mock.patch("decisions.ask.today", return_value=LATER):
+        with mock.patch("decisions.common.today_iso", return_value=LATER):
             self.ok("prefer", "reword", "P1", "--text", REWORDED, "--source", "q")
         self.assertEqual(self.ok("prefs", "--departs", "P1"),
                          "ADR 12: History in SQLite 12 (%s)\nADR 13: History in SQLite 13 (%s)\n"

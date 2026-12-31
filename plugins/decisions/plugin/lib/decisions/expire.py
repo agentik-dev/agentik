@@ -157,7 +157,7 @@ def disk_bytes(path):
         with open(path, "rb") as handle:
             return handle.read()
     except OSError as exc:
-        raise Refusal("%s: unreadable: %s" % (path, exc))
+        raise Refusal("%s: unreadable: %s" % (path, exc)) from exc
 
 
 def expiring(repo, ordered, days, today, write=False):
@@ -173,7 +173,7 @@ def expiring(repo, ordered, days, today, write=False):
     try:
         text, breaks = parsed(data)
     except UnicodeDecodeError as exc:
-        raise Refusal("%s: unreadable: %s" % (nice, exc))
+        raise Refusal("%s: unreadable: %s" % (nice, exc)) from exc
     rows, closed = view_of(repo, ordered, text, home)
     lines = text.splitlines()
     found = list(backlog.blocks(text))
@@ -253,7 +253,10 @@ def moved_bytes(v, data, old, days, today, sha):
     """(NICE_TO_HAVE.md's new bytes, the archive's new bytes or None when it gains
     nothing), cut from `data`; `old` is the archive's bytes, None when absent."""
     lines = byte_lines(data)
-    whole = lambda x: x if x.endswith(b"\n") else x + b"\n"
+
+    def whole(x):
+        return x if x.endswith(b"\n") else x + b"\n"
+
     gone, rows, bullets = set(), [], []
     held, index = byte_lines(old or b""), {}
     for i, line in enumerate(held):
@@ -269,7 +272,10 @@ def moved_bytes(v, data, old, days, today, sha):
         return nice, None
     first = byte_lines(old)[0] if old else lines[0]
     eol = b"\r\n" if first.endswith(b"\r\n") else b"\n"
-    ended = lambda text: text.replace("\n", eol.decode()).encode("utf-8")
+
+    def ended(text):
+        return text.replace("\n", eol.decode()).encode("utf-8")
+
     body = (ended(ROW_HEAD) + b"".join(rows) if rows else b"") + (
         (eol if rows else b"") + b"".join(bullets) if bullets else b"")
     heading = ended("## %s: `expire --days %d`, from %s\n" % (today.isoformat(), days, sha))
@@ -315,7 +321,7 @@ def replaced(path, data):
             except OSError:
                 pass
         if isinstance(exc, OSError):
-            raise Refusal("%s: unwritable: %s" % (path, exc))
+            raise Refusal("%s: unwritable: %s" % (path, exc)) from exc
         raise
 
 
@@ -381,7 +387,7 @@ def moved(v, days, today, err):
             try:
                 os.makedirs(os.path.dirname(v["archive"]), exist_ok=True)
             except OSError as exc:
-                raise Refusal("%s: unwritable: %s" % (v["archive"], exc))
+                raise Refusal("%s: unwritable: %s" % (v["archive"], exc)) from exc
             replaced(v["archive"], archive)
             v["archived"] = True
         try:
@@ -389,7 +395,7 @@ def moved(v, days, today, err):
         except Refusal as exc:
             raise Refusal("%s; %s holds the items and so does NICE_TO_HAVE.md: run "
                           "--write again to finish" % (exc, ARCHIVE)
-                          if archive is not None else str(exc))
+                          if archive is not None else str(exc)) from exc
     v["moved"] = True
     v["bytes"] = [len(data), len(nice)]
 
@@ -482,7 +488,7 @@ def cmd_expire(args, out, err):
                 done = [os.path.basename(w["repo"]) for w in todo if w["moved"]]
                 tail = ("moved already: " + ", ".join(done) if done
                         else None if v.get("archived") else "nothing written")
-                raise Refusal("%s; %s" % (exc, tail) if tail else str(exc))
+                raise Refusal("%s; %s" % (exc, tail) if tail else str(exc)) from exc
     if getattr(args, "json", False):
         out.write(json.dumps({"days": days, "today": today.isoformat(), "write": write,
                               "repos": [as_json(v) for v in views], "skipped": skipped},

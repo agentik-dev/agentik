@@ -12,9 +12,10 @@ not one block or a block another ledger rendered."""
 import os
 
 from .common import Refusal, commit_texts, disk_text, keeps_crlf, read_text
+from .initial_files import held_files, held_said
 from .ledger import (IN_FORCE, PROPOSED, SUPERSEDED, display, in_the_way, lint, parse,
                      where)
-from .render import (AGENTS_TARGET, TARGET, _checkout_top, apply, block, gate_said, growth,
+from .render import (AGENTS_TARGET, TARGET, checkout_top, apply, block, gate_said, growth,
                      hand_said, hard_names, holds_markers, is_ledger, link_again, list_gate,
                      one_block, refuse_another, refuse_link_to_nothing, same_file,
                      seed_agents_text)
@@ -120,7 +121,6 @@ def init_format2(args, out, err):
     as format 1 writes it; in a checkout, `decisions/log.jsonl merge=union` once in the
     `.gitattributes` beside the ledger. All or none; a ledger already there is refused."""
     from . import adrlog, format2
-    from .migrate import held_files, held_said
     path = where(getattr(args, "ledger", None), os.getcwd())
     if os.path.lexists(path):
         way = in_the_way(path)
@@ -148,13 +148,13 @@ def init_format2(args, out, err):
     except OSError as exc:
         # s4c r1 B2: a folder that cannot be listed counts as holding a file
         raise Refusal("init: %s cannot be listed: %s; nothing written"
-                      % (display(exc.filename or adrs), exc.strerror or exc))
+                      % (display(exc.filename or adrs), exc.strerror or exc)) from exc
     if held:
         # s4c R5, r1 B1: the temp files and empty folders an interrupted run left count as
         # absent; a written file is named
         raise Refusal("init: %s is already there%s; nothing written"
                       % (display(adrs), held_said(adrs, held, display)))
-    state = adrlog._fold({}, [])
+    state = adrlog.State({}, [])
     view = format2.live_view(FRONT2, state)
     texts = [(path, view), (os.path.join(adrs, adrlog.LOG), "")]
     said = []
@@ -172,7 +172,7 @@ def init_format2(args, out, err):
         said.append((dest, disk_text(dest), new, keeps_crlf(dest), old))
     attributes = os.path.join(folder, ".gitattributes")
     union = None
-    if _checkout_top(os.path.abspath(path)) is not None:
+    if checkout_top(os.path.abspath(path)) is not None:
         old = read_text(attributes) if os.path.exists(attributes) else ""
         if not union_held(old):
             union = old + ("\n" if old and not old.endswith("\n") else "") + format2.UNION + "\n"

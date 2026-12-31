@@ -83,7 +83,7 @@ func TestAR27B_1_HelperIsRow(t *testing.T) {
 				t.Errorf("%v: %q = %v, %q; want denied by %s", env, tc.cmd, deny, why, tc.guard)
 			}
 		}
-		if g, ok := fileDoor("/w/.git/config", "/w", h); !ok || g.Name != GitDir.Name {
+		if g, ok := fileDoor("/w/.git/config", "/w", h, nil); !ok || g.Name != GitDir.Name {
 			t.Errorf("%v: the file door on .git = %v, %v; want git-dir", env, g.Name, ok)
 		}
 	}

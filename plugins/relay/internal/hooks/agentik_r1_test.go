@@ -83,13 +83,13 @@ func TestAgentikR1_3_StateRootNewElseOld(t *testing.T) {
 		return ""
 	}
 	nw, old := filepath.Join(base, "agentik-relay"), filepath.Join(base, "agent-relay")
-	if got := stateRoot(env); got != nw {
+	if got := stateRoot(env, OS{}.Exists); got != nw {
 		t.Errorf("neither: stateRoot = %q, want %q", got, nw)
 	}
 	if err := os.Mkdir(old, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := stateRoot(env); got != old {
+	if got := stateRoot(env, OS{}.Exists); got != old {
 		t.Errorf("the old only: stateRoot = %q, want %q", got, old)
 	}
 	if got, want := SoftPath(env, "s1"), filepath.Join(old, "sessions", "s1", "soft.json"); got != want {
@@ -98,23 +98,21 @@ func TestAgentikR1_3_StateRootNewElseOld(t *testing.T) {
 	if err := os.Mkdir(nw, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := stateRoot(env); got != nw {
+	if got := stateRoot(env, OS{}.Exists); got != nw {
 		t.Errorf("both: stateRoot = %q, want %q", got, nw)
 	}
 	home := t.TempDir()
-	was := PidDir
-	t.Cleanup(func() { PidDir = was })
-	PidDir = func() (string, error) { return filepath.Join(home, ".local", "state", "agentik-relay"), nil }
+	pidDir := func() (string, error) { return filepath.Join(home, ".local", "state", "agentik-relay"), nil }
 	for _, p := range []string{
 		filepath.Join(nw, "x"), filepath.Join(old, "ledger", "x"),
 		filepath.Join(home, ".local", "state", "agent-relay", "relay.pid"),
 		filepath.Join(home, ".local", "state", "agentik-relay", "relay.pid"),
 	} {
-		if g, ok := fileDoor(p, base, env); !ok || g.Name != StateRoot.Name && g.Name != PidLock.Name {
+		if g, ok := fileDoor(p, base, env, pidDir); !ok || g.Name != StateRoot.Name && g.Name != PidLock.Name {
 			t.Errorf("fileDoor(%q) = %q, %v; want the state root or the pid lock", p, g.Name, ok)
 		}
 	}
-	if g, ok := fileDoor(filepath.Join(base, "agentik-relayx", "y"), base, env); ok {
+	if g, ok := fileDoor(filepath.Join(base, "agentik-relayx", "y"), base, env, pidDir); ok {
 		t.Errorf("a sibling of the state root is denied by %s", g.Name)
 	}
 }

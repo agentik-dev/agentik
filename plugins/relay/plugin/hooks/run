@@ -5,7 +5,11 @@
 # to the old name `relay` (its alias until 2026-12-31). With none, a sitting
 # (RELAY_ROW set) fails closed: its Bash calls are denied (ADV10-15); outside
 # one the hook says {} (agentik-relay doctor reports the missing binary).
-if [ -n "$RELAY_BIN" ] && [ -x "$RELAY_BIN" ]; then
+set -u
+if [ "$#" -eq 0 ]; then
+  set -- ""
+fi
+if [ -n "${RELAY_BIN:-}" ] && [ -x "$RELAY_BIN" ]; then
   exec "$RELAY_BIN" hook "$1"
 fi
 if command -v agentik-relay >/dev/null 2>&1; then
@@ -15,7 +19,7 @@ if command -v relay >/dev/null 2>&1; then
   exec relay hook "$1"
 fi
 cat >/dev/null
-if [ -n "$RELAY_ROW" ] && [ "$1" = PreToolUse ]; then
+if [ -n "${RELAY_ROW:-}" ] && [ "$1" = PreToolUse ]; then
   echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"relay: no-binary: no relay binary answers the guards, so a sitting runs nothing until it is found"}}'
 else
   echo '{}'

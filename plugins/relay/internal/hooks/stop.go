@@ -40,7 +40,7 @@ func stop(b []byte, env func(string) string, fx Effects) any {
 	if err != nil {
 		return nil
 	}
-	path := statePath(env, in.SessionID)
+	path := statePath(env, in.SessionID, fx.Exists)
 	st, haveState := loadState(fx, path)
 	var reason string
 	if n := countLines(porcelain); n > 0 {

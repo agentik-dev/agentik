@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 
 import decisions
-from decisions import ask
 from unittest import mock
 from tests.hermetic import Hermetic, SAMPLE
 from tests.test_expire import HEADER, ago, row
@@ -61,7 +60,7 @@ class Records(Hermetic):
         write(os.path.join(self.hold, "README.md"), "hold\n")
         git(self.hold, "add", "README.md")
         git(self.hold, "commit", "-q", "-m", "start")
-        patcher = mock.patch.object(ask, "today", lambda: "2026-09-28")
+        patcher = mock.patch("decisions.common.today_iso", lambda: "2026-09-28")
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -276,9 +275,9 @@ class Analyze(Records):
         git(self.hold, "commit", "-q", "-m", "nice")
         code, out, err = self.run_cli("analyze", "churn")
         self.assertEqual(code, 0, err)
-        self.assertTrue(any(l.startswith("== widget") and l.endswith("NICE - - 1")
-                            for l in out.splitlines()), out)
-        said = [l for l in out.splitlines() if l.startswith("records  out at %s" % self.records)]
+        self.assertTrue(any(line.startswith("== widget") and line.endswith("NICE - - 1")
+                            for line in out.splitlines()), out)
+        said = [line for line in out.splitlines() if line.startswith("records  out at %s" % self.records)]
         self.assertEqual(len(said), 1, out)
         self.assertIn("dated by the holder's commits (%s)" % self.hold, said[0])
 

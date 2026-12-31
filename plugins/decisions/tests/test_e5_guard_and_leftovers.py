@@ -206,7 +206,7 @@ class R2Records(Records):
 
 
 class R3Legacy(D45Base):
-    """R3 (n281): a legacy line's number longer than `migrate.MAX_DIGITS` is refused, as
+    """R3 (n281): a legacy line's number longer than `syntax.MAX_DIGITS` is refused, as
     `next_number` refuses a heading's, before it is converted."""
 
     def test_r3_legacy_numbers_refuses_a_long_number(self):

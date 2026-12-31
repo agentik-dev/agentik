@@ -96,7 +96,7 @@ class Ux15TermTest(Hermetic):
         self.assertIn("\n    agentik decisions --json\n", term.visible(err))
 
     def test_zero_io_help_version_and_describe(self):
-        with mock.patch("decisions.cli.locate", side_effect=AssertionError("unexpected locate")):
+        with mock.patch("decisions.cli.resolve_ledger", side_effect=AssertionError("unexpected locate")):
             for argv in (["--help"], ["help"], ["help", "ledger"], ["help", "records"],
                          ["help", "system"], ["help", "flags"], ["help", "all"],
                          ["show", "--help"], ["--version"], ["version"], ["describe", "--json"]):

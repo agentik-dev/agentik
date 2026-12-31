@@ -15,7 +15,7 @@ class Next(Depot):
     def line(self, name):
         code, out, _ = self.rows()
         self.assertEqual(code, 0, out)
-        return next(l for l in out.splitlines() if l.startswith(name + "  "))
+        return next(line for line in out.splitlines() if line.startswith(name + "  "))
 
     def test_r1_every_box_ticked_names_the_close(self):
         self.pushed("p1-crate", owed=("- [x] the install", "- [x] the line"))

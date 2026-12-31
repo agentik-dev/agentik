@@ -23,7 +23,11 @@ const (
 )
 
 func (k Kind) String() string {
-	return [...]string{"scalar", "list", "map"}[k]
+	names := [...]string{"scalar", "list", "map"}
+	if k < 0 || int(k) >= len(names) {
+		return fmt.Sprintf("Kind(%d)", int(k))
+	}
+	return names[k]
 }
 
 // Node is one value of the tree. Map preserves the document's key order.
@@ -438,11 +442,16 @@ func quoted(s string, n int) (string, string, error) {
 				return "", "", refuse(n, "unterminated quote")
 			}
 			i++
-			e, ok := map[byte]string{'\\': `\`, '"': `"`, '/': "/", 'n': "\n", 't': "\t"}[s[i]]
-			if !ok {
+			switch s[i] {
+			case '\\', '"', '/':
+				b.WriteByte(s[i])
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			default:
 				return "", "", refuse(n, "unsupported escape \\%c", s[i])
 			}
-			b.WriteString(e)
 		default:
 			b.WriteByte(c)
 		}
@@ -453,7 +462,10 @@ func quoted(s string, n int) (string, string, error) {
 // flow parses `[a, b]` or `{k: v}`, one level deep, filling the whole of s.
 func flow(s string, n int) (Node, error) {
 	open := s[0]
-	closer := map[byte]byte{'[': ']', '{': '}'}[open]
+	closer := byte(']')
+	if open == '{' {
+		closer = '}'
+	}
 	end := -1
 	var nested bool
 	scan(s, func(i int) bool {

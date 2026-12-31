@@ -5,10 +5,12 @@ with the records beside the ledger and in another checkout; `unchanged` a format
 and a repo whose records are unset. The project is the made-up spool daemon `spoold`;
 every folder is made under a temp dir."""
 
+import io
 import os
 import subprocess
+from unittest import mock
 
-from decisions import common, format2
+from decisions import common, format2, render
 from tests.test_d48_format2_writes import DRAFTS, DRAFTS_PROSE, GATED, Base, in_prose
 from tests.test_d55_preferences_verbs import P2_ADD, add_argv
 
@@ -28,8 +30,8 @@ class Fixture(Base):
         """The non-comment lines of the list `gates`; none where it is absent."""
         if not os.path.exists(gates):
             return []
-        return [l.strip() for l in self.read(gates).splitlines()
-                if l.strip() and not l.startswith("#")]
+        return [line.strip() for line in self.read(gates).splitlines()
+                if line.strip() and not line.startswith("#")]
 
     def own(self, top):
         return os.path.join(top, ".claude", "edit-gates")
@@ -64,6 +66,31 @@ class R1Seven(Fixture):
     # c2 R1: the prose tests, on the prose form of the shared fixture
     PROSE = ("test_r1_records_beside_the_ledger", "test_r1_records_in_another_checkout")
 
+    def test_one_gate_write_per_list_and_none_when_current(self):
+        repo = self.repo(drafts={})
+        ledger = os.path.join(repo, "DECISIONS.md")
+        gates = self.own(repo)
+        self.write(gates, "# Keep this comment")
+        err = io.StringIO()
+        with mock.patch.object(render, "write_text", wraps=render.write_text) as write:
+            listed = format2.list_gates(ledger, err, "render", preferences=True)
+            again = format2.list_gates(ledger, err, "render", preferences=True)
+        self.assertEqual(err.getvalue(), "")
+        write.assert_called_once()
+        self.assertEqual([where for _, where in listed], [gates] * 7)
+        self.assertEqual([where for _, where in again], [None] * 7)
+        self.assertEqual(self.read(gates).splitlines(), ["# Keep this comment"] + GATED + PREFS)
+
+    def test_busy_gate_folder_preserves_the_list_and_warns(self):
+        repo = self.repo(drafts={})
+        gates = self.own(repo)
+        before, err = self.read(gates), io.StringIO()
+        with mock.patch.object(render, "flocked", return_value=False), \
+                mock.patch.object(render, "NEW_WAIT", 0):
+            self.assertIsNone(render.list_gate(os.path.join(repo, "file.md"), err))
+        self.assertIn("another writer", err.getvalue())
+        self.assertEqual(self.read(gates), before)
+
     def test_r1_records_beside_the_ledger(self):
         for verb in ("render", "accept", "prefer"):
             with self.subTest(verb=verb):
@@ -90,8 +117,8 @@ class R1Seven(Fixture):
                     self.draft(number, (DRAFTS_PROSE if in_prose(self) else DRAFTS)[number])
                 self.held(repo, verb, [self.own(repo), self.own(hold)],
                           [GATED, ["repos/spoold/" + p for p in PREFS]])
-                self.assertFalse([l for l in self.lines(self.own(repo))
-                                  if l.endswith(PREFS[0]) or l.endswith(PREFS[1])])
+                self.assertFalse([line for line in self.lines(self.own(repo))
+                                  if line.endswith(PREFS[0]) or line.endswith(PREFS[1])])
                 self.assertEqual(len(self.lines(self.own(hold))), 2)
 
 

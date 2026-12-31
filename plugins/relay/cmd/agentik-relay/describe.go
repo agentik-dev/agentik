@@ -49,14 +49,16 @@ func describeVerb(args []string, stdout, stderr io.Writer) int {
 	switch {
 	case !asJSON:
 	case len(words) == 0:
-		writeJSON(stdout, describeAnswer())
+		if !writeJSON(stdout, stderr, describeAnswer()) {
+			return exitUsage
+		}
 		return exitOK
 	case words[0] == "config" && len(words) <= 2:
 		key := ""
 		if len(words) == 2 {
 			key = words[1]
 		}
-		return configRead(key, stdout)
+		return configRead(key, stdout, stderr)
 	}
 	fmt.Fprintln(stderr, describeUse)
 	return exitUsage
@@ -335,7 +337,7 @@ func repoAbove(dir string) string {
 
 // configRead is `describe config --json [KEY]`: the layers, the settings
 // (KEY's alone, or none when no setting is KEY) and the warnings.
-func configRead(key string, stdout io.Writer) int {
+func configRead(key string, stdout, stderr io.Writer) int {
 	repo := ""
 	if cwd, err := describeCwd(); err == nil && filepath.IsAbs(cwd) {
 		repo = repoAbove(cwd)
@@ -346,13 +348,17 @@ func configRead(key string, stdout io.Writer) int {
 	}
 	cfg, err := loadConfig(fsys, getenv, repo)
 	if err != nil {
-		writeJSON(stdout, configFailed{"agentik.config/1", false, "relay",
-			readError{"bad_file", strings.Join(strings.Fields(quotesNoValue(err)), " "), nil}})
+		if !writeJSON(stdout, stderr, configFailed{"agentik.config/1", false, "relay",
+			readError{"bad_file", strings.Join(strings.Fields(quotesNoValue(err)), " "), nil}}) {
+			return exitUsage
+		}
 		return exitUsage
 	}
 	shipped, err := effects.LoadConfig(noFiles{}, func(string) string { return "" }, "")
 	if err != nil { // what ships always loads; a failure here is a bug
-		writeJSON(stdout, configFailed{"agentik.config/1", false, "relay", readError{"internal", err.Error(), nil}})
+		if !writeJSON(stdout, stderr, configFailed{"agentik.config/1", false, "relay", readError{"internal", err.Error(), nil}}) {
+			return exitUsage
+		}
 		return exitUsage
 	}
 	paths := effects.ConfigPaths(fsys, getenv, repo)
@@ -403,7 +409,9 @@ func configRead(key string, stdout io.Writer) int {
 			out.Warnings = append(out.Warnings, warningRow{"tmux", "choice", cfg.Tmux, row.Path, row.Line})
 		}
 	}
-	writeJSON(stdout, out)
+	if !writeJSON(stdout, stderr, out) {
+		return exitUsage
+	}
 	return exitOK
 }
 

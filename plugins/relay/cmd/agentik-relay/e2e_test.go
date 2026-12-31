@@ -342,13 +342,48 @@ func field(l map[string]any, path string) any {
 	return v
 }
 
+// Only a target repo needs a queue. The suite checkout can have none.
+func queueInfo(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	must(t, err)
+	return info
+}
+
+func queueUnchanged(before, after os.FileInfo) bool {
+	if before == nil || after == nil {
+		return before == after
+	}
+	return os.SameFile(before, after) && before.ModTime().Equal(after.ModTime()) &&
+		before.Size() == after.Size() && before.Mode() == after.Mode()
+}
+
+func TestE2E_0_QueueGuard(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.yaml")
+	absent := queueInfo(t, path)
+	must(t, os.WriteFile(path, []byte("version: 1\n"), 0o600))
+	present := queueInfo(t, path)
+	if !queueUnchanged(present, queueInfo(t, path)) || !queueUnchanged(absent, absent) {
+		t.Fatal("unchanged queue reported as changed")
+	}
+	if queueUnchanged(absent, present) || queueUnchanged(present, absent) {
+		t.Fatal("queue creation or removal went undetected")
+	}
+	must(t, os.WriteFile(path, nil, 0o600))
+	if queueUnchanged(present, queueInfo(t, path)) {
+		t.Fatal("queue truncation went undetected")
+	}
+}
+
 // TestE2E_0_FixtureOnly: the wall (D7). Every path is outside the checkout,
 // the child's env is §7's (of CLAUDE*, only the session budget), the fixture has no remote, the real queue is not
 // touched and the prompt names the row's packet and the queue's words.
 func TestE2E_0_FixtureOnly(t *testing.T) {
 	realQueue := filepath.Join(checkout, "relay", "queue.yaml")
-	before, err := os.Stat(realQueue)
-	must(t, err)
+	before := queueInfo(t, realQueue)
 	f := fixture(t)
 	f.row("r1", rowOpts{Acts: 1})
 	code, _ := f.run(t, "run", "--no-tmux", "--rows", "r1")
@@ -379,10 +414,8 @@ func TestE2E_0_FixtureOnly(t *testing.T) {
 	if r := f.git(t, "remote"); r != "" {
 		t.Errorf("the fixture has a remote: %s", r)
 	}
-	after, err := os.Stat(realQueue)
-	must(t, err)
-	if !after.ModTime().Equal(before.ModTime()) {
-		t.Errorf("the real queue's mtime moved: %s to %s", before.ModTime(), after.ModTime())
+	if !queueUnchanged(before, queueInfo(t, realQueue)) {
+		t.Error("the checkout's queue was created, removed or changed")
 	}
 	prompt := awaitFile(t, filepath.Join(f.Rec, "r1.prompt"), time.Second)
 	for _, want := range []string{"# Packet r1: an e2e row", f.words} {

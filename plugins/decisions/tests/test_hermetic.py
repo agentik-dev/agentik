@@ -68,7 +68,8 @@ class GuardFires(Hermetic):
 
     def test_the_environment_is_cleared(self):
         self.assertEqual(sorted(os.environ),
-                         ["HOME", "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"])
+                         ["HOME", "PATH", "TMPDIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"])
+        self.assertEqual(os.environ["TMPDIR"], tempfile.gettempdir())
         self.assertTrue(os.environ["HOME"].startswith(tempfile.gettempdir()))
 
     def test_xdg_config_home_is_a_temp_dir(self):

@@ -26,7 +26,7 @@ import os
 import re
 
 from .common import Refusal, commit_texts, held, read_text, records_of
-from . import common, vocab
+from . import common, syntax, vocab
 from .ledger import (LEGACY, NAME as LEDGER, PROPOSED, SUPERSEDED, bold_title, check_entry,
                      display, parse, section_of)
 from .questions import (ANSWERED, ANSWERED_LINE, DECIDED, LABELS, OPEN_CAP, OPTIONS_MAX,
@@ -62,11 +62,6 @@ SENTENCE = re.compile(r"^(.+?(?:[!?]|(?<!\be\.g)(?<!\bi\.e)(?<!\betc)(?<!\bvs)\.
                       re.IGNORECASE)
 
 
-def today():
-    """Today's date as YYYY-MM-DD, read through `common.today` at call time (s4f5 R1)."""
-    return common.today().isoformat()
-
-
 def clean(text):
     """`text` on one line: every run of whitespace one space."""
     return " ".join((text or "").split())
@@ -74,18 +69,17 @@ def clean(text):
 
 def legacy_numbers(ledger_text, name=LEDGER):
     """The numbers of the `N.` lines below the legacy marker. e5 R3: a number longer than
-    `migrate.MAX_DIGITS` is measured before it is converted and refused, naming the ledger
+    `syntax.MAX_DIGITS` is measured before it is converted and refused, naming the ledger
     as `name` and the line, as `next_number` refuses a question's."""
-    from .migrate import MAX_DIGITS  # migrate imports this module's readers
     lines = ledger_text.splitlines()
-    marker = next((i for i, l in enumerate(lines) if l.strip() == LEGACY), len(lines))
+    marker = next((i for i, line in enumerate(lines) if line.strip() == LEGACY), len(lines))
     rows = [(n, m) for n, m in enumerate(map(LEGACY_ENTRY.match, lines[marker + 1:]),
                                          marker + 2) if m]
     for n, m in rows:
-        if len(m.group(1)) > MAX_DIGITS:
+        if len(m.group(1)) > syntax.MAX_DIGITS:
             raise Refusal("new: %s:%d: a legacy ledger line's number has %d digits, more than "
                           "the %d a number of the ledger can hold; nothing written"
-                          % (name, n, len(m.group(1)), MAX_DIGITS))
+                          % (name, n, len(m.group(1)), syntax.MAX_DIGITS))
     return [int(m.group(1)) for _n, m in rows]
 
 
@@ -95,10 +89,9 @@ def next_number(ledger, questions_text, ledger_text="", questions_name=QUESTIONS
     `ledger_text`), the open questions and the Answered lines, so an answered
     number stays retired. e2 R3: a heading's or an Answered line's number is measured
     before it is converted, as `questions.parse` measures it: one longer than
-    `migrate.MAX_DIGITS` is a refusal that names its line. e5 R2: the refusal names the
+    `syntax.MAX_DIGITS` is a refusal that names its line. e5 R2: the refusal names the
     questions file as `questions_name`, which `cmd_new` passes as `check_open` shows it.
     e5 R3: a legacy line's number is measured too, the ledger named as `ledger_name`."""
-    from .migrate import MAX_DIGITS  # migrate imports this module's readers
     numbers = [e.number for e in ledger.entries if e.number is not None]
     numbers += legacy_numbers(ledger_text, ledger_name)
     rows = [(n, m, "a question heading's")
@@ -107,10 +100,10 @@ def next_number(ledger, questions_text, ledger_text="", questions_name=QUESTIONS
     rows += [(n, m, "an Answered line's")
              for n, m in ((n, ANSWERED_LINE.match(t)) for n, t in answered) if m]
     for n, m, what in rows:
-        if len(m.group(1)) > MAX_DIGITS:
+        if len(m.group(1)) > syntax.MAX_DIGITS:
             raise Refusal("new: %s:%d: %s number has %d digits, more than the %d a number of "
                           "the ledger can hold; nothing written"
-                          % (questions_name, n, what, len(m.group(1)), MAX_DIGITS))
+                          % (questions_name, n, what, len(m.group(1)), syntax.MAX_DIGITS))
     numbers += [int(m.group(1)) for _n, m, _what in rows]
     return max(numbers, default=0) + 1
 
@@ -138,7 +131,7 @@ def parse_options(raw):
             problem = "a label over five words"
         elif not effect:
             problem = "empty effect; write `Label: effect`"
-        elif label.lower() in (l.lower() for l, _e in options):
+        elif label.lower() in (option.lower() for option, _e in options):
             problem = "the same label as another option, ignoring case"
         else:
             options.append((label, effect))
@@ -186,14 +179,14 @@ def insert_proposed(text, line):
     """`text` with `line` last under `## Proposed`, the section made when absent;
     above the legacy marker when the ledger holds one (L4)."""
     lines = text.splitlines(keepends=True)
-    marker = next((i for i, l in enumerate(lines) if l.strip() == LEGACY), None)
+    marker = next((i for i, line in enumerate(lines) if line.strip() == LEGACY), None)
     if marker is not None:
         above = insert_proposed("".join(lines[:marker]).rstrip("\n") + "\n", line)
         return above + "\n" + "".join(lines[marker:])
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
-    heads = [(i, section_of(l.rstrip()[3:])) for i, l in enumerate(lines)
-             if l.startswith("## ")]
+    heads = [(i, section_of(line.rstrip()[3:])) for i, line in enumerate(lines)
+             if line.startswith("## ")]
     proposed = [i for i, name in heads if name == PROPOSED]
     if proposed:
         start = proposed[0]
@@ -212,7 +205,7 @@ def insert_proposed(text, line):
 def proposed_line(number, heading, sentence):
     """The Proposed line for `number`, when the ledger's lint takes it with `heading`
     as its title; else a Refusal, before anything is written (F1)."""
-    rest = "%s %s (proposed %s; %s)" % (bold_title(heading), sentence, today(), QUESTIONS)
+    rest = "%s %s (proposed %s; %s)" % (bold_title(heading), sentence, common.today_iso(), QUESTIONS)
     problems = []
     if check_entry(PROPOSED, number, rest, problems, 1) != heading or problems:
         raise Refusal("new: the ledger's lint cannot take the title %r (it may hold a single "

@@ -19,9 +19,9 @@ class Install(unittest.TestCase):
                                universal_newlines=True, timeout=60)
             self.assertEqual(p.returncode, 0, p.stdout)
             lines = p.stdout.splitlines()
-            build = next(i for i, l in enumerate(lines) if l.startswith("go build") and "agentik-relay" in l)
-            guard = next(i for i, l in enumerate(lines) if "git status --porcelain" in l and "plugin/lib" in l)
-            cli = next(i for i, l in enumerate(lines) if "plugin/bin/agentik-relay-serve install-cli" in l)
+            build = next(i for i, line in enumerate(lines) if line.startswith("go build") and "agentik-relay" in line)
+            guard = next(i for i, line in enumerate(lines) if "git status --porcelain" in line and "plugin/lib" in line)
+            cli = next(i for i, line in enumerate(lines) if "plugin/bin/agentik-relay-serve install-cli" in line)
             self.assertLess(build, guard)
             self.assertLess(guard, cli)
             self.assertIn('--prefix "%s"' % tmp, lines[cli])
@@ -43,8 +43,8 @@ class ShippedConf(unittest.TestCase):
 
     def test_every_key_reads(self):
         with open(os.path.join(LIB, self.ai.CONF), encoding="utf-8") as f:
-            written = {l.split("=", 1)[0]: l.split("=", 1)[1] for l in f.read().splitlines()
-                       if l and not l.startswith("#")}
+            written = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in f.read().splitlines()
+                       if line and not line.startswith("#")}
         got = self.ai.names(LIB)                          # raises on a line the reader refuses
         self.assertEqual(sorted(got), sorted(self.ai.KEYS))
         self.assertEqual(got, written)
@@ -60,7 +60,7 @@ class ShippedConf(unittest.TestCase):
         with open(os.path.join(ROOT, "plugin", "commands", "install-cli.md"), encoding="utf-8") as f:
             lines = f.read().splitlines()
         self.assertIn("!`${CLAUDE_PLUGIN_ROOT}/bin/%s install-cli $ARGUMENTS`" % tool, lines)
-        self.assertEqual([l for l in lines if "/bin/%s install-cli" % tool in l and "allowed-tools" not in l],
+        self.assertEqual([line for line in lines if "/bin/%s install-cli" % tool in line and "allowed-tools" not in line],
                          ["!`${CLAUDE_PLUGIN_ROOT}/bin/%s install-cli $ARGUMENTS`" % tool])
 
 

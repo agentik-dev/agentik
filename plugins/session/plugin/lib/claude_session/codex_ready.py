@@ -37,7 +37,7 @@ OWNER_FILES = {
             "9b88df18e4ef9bc59cd36eee80eb5d885712d2eb85f860a0ec37f09e7e62539e"},
     "decisions": {
         "decisions/batchaccept.py":
-            "431556381947960250e2d1218f3176c400f1ddeeb7497b1c49f3f3643531cfa9"},
+            "b90380485546ba5d0edcef9adcb356a025a3eeed651076ee7b785b117d9ee3b1"},
 }
 
 

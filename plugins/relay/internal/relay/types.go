@@ -8,6 +8,7 @@ package relay
 
 import (
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -220,12 +221,7 @@ var SittingFailures = []StopReason{StreamError, NoCommit, DirtyTree, CeilingKill
 func AccountStop(r StopReason) bool { return r == UsageLimit || r == Auth }
 
 func listed(r StopReason, in []StopReason) bool {
-	for _, x := range in {
-		if x == r {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(in, r)
 }
 
 // NightState is a node of the night machine.
@@ -310,8 +306,6 @@ var (
 	ErrIllegal = errors.New("illegal transition")
 	// ErrTerminal is returned for any event on a terminal state.
 	ErrTerminal = errors.New("terminal state")
-	// ErrNotImplemented is returned by the verbs cmd/agentik-relay still stubs.
-	ErrNotImplemented = errors.New("not implemented")
 )
 
 // Sitting is one Claude Code session building one packet.
@@ -327,7 +321,3 @@ type Night struct {
 	State  NightState
 	Reason StopReason
 }
-
-// Packet is one unit of work from the queue; its schema is §2's, a later
-// packet's.
-type Packet struct{}

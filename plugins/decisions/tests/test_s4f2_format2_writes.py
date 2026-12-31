@@ -7,7 +7,7 @@ import os
 import stat
 from unittest import mock
 
-from decisions import adr, preferences
+from decisions import adr, format2, preferences, render
 from decisions.ledger import display
 from tests.test_d45_format_guard import snapshot
 from tests.test_d46_adr_log import make
@@ -27,6 +27,7 @@ ADR15 = make(15, ["- 15.1 " + X15, "- 15.2 %s (rewords 3.2)" % Y15, "- retires 3
 class R1Render(Base):
     # c2 R1: the prose tests, on the prose form of the shared fixture
     PROSE = ("test_r1_failed_block_write_leaves_no_file",
+             "test_joined_write_is_local_to_one_render",
              "test_r1_lines_in_their_order",
              "test_r1_refused_block_leaves_no_file",)
 
@@ -45,6 +46,20 @@ class R1Render(Base):
         self.write(self.claude, block.replace("-->\n", "-->\nstale\n", 1))
         self.assertNotEqual(self.read(self.claude), block)
         return repo
+
+    def test_joined_write_is_local_to_one_render(self):
+        self.stale()
+        original, commit = render.commit_texts, format2.commit_texts
+
+        def observe(writes, **kwargs):
+            self.assertIs(render.commit_texts, original)
+            self.assertEqual([os.path.basename(w[0]) for w in writes],
+                             ["DECISIONS.md", "CLAUDE.md"])
+            return commit(writes, **kwargs)
+
+        with mock.patch.object(format2, "commit_texts", side_effect=observe) as batch:
+            self.ok("render")
+        batch.assert_called_once()
 
     def test_r1_failed_block_write_leaves_no_file(self):
         repo = self.stale()
@@ -206,7 +221,7 @@ class R6Prefs(d55.Fixture):
         text = d55.P1_TEXT.replace(" ", "  ", 1) + "\nIt yields to a tested library."
         self.ok(*d55.add_argv(text=text))
         out = self.ok("prefs")
-        para = preferences._one_line(text)
+        para = preferences.one_line(text)
         self.assertIn("  ", para)
         self.assertIn("\n%s\n" % para, out)
         self.assertIn(para, self.read(self.target))

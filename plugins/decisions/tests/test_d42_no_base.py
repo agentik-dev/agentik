@@ -228,5 +228,8 @@ class NoGit(NoBase):
                 self.assertIsNone(self.open_nine())
                 # rr4: the records resolver's reads (`git --no-replace-objects -C ...`) are the
                 # one git ask and answer start; their own code still calls none
-                calls = open(log).read().splitlines() if os.path.exists(log) else []
+                calls = []
+                if os.path.exists(log):
+                    with open(log, encoding="utf-8") as stream:
+                        calls = stream.read().splitlines()
                 self.assertEqual([c for c in calls if not resolver_call(c)], [], scene)

@@ -18,7 +18,7 @@ from tests.test_render import Base
 
 def lines(path):
     with open(path, encoding="utf-8") as handle:
-        return [l.strip() for l in handle if l.strip() and not l.startswith("#")]
+        return [line.strip() for line in handle if line.strip() and not line.startswith("#")]
 
 
 class RenderLists(Base):
@@ -140,7 +140,7 @@ class Skill(Base):
 
     def test_steps_6_and_7_name_the_lane(self):
         front, _ = split_frontmatter(read(INSTRUCT))
-        allowed = next(l for l in front if l.startswith("allowed-tools:"))
+        allowed = next(line for line in front if line.startswith("allowed-tools:"))
         self.assertIn("Bash(agentik session gates*)", allowed)
         text = " ".join(read(INSTRUCT).split())
         for needed in ("`agentik session gates write <file> --from <draft> --preview`",
