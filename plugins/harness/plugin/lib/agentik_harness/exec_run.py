@@ -7,14 +7,15 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import threading
 import time
 import unicodedata
 import uuid
+from contextlib import suppress
 
 from . import drivers
-from .band import state_dir
+from .state import state_dir
+from .io_util import atomic_write_text
 from .session_loop import _search_path, resolve_session_host
 from .term_io import refuse, term_from_args
 from .yaml_lite import HOST_CONFIG_CHOICES, load_merged_preferences
@@ -226,27 +227,9 @@ def resolve_repo(cwd):
 def _write_run_record(path, record):
     parent = os.path.dirname(path)
     os.makedirs(parent, mode=0o700, exist_ok=True)
-    with _suppress_oserror():
+    with suppress(OSError):
         os.chmod(parent, 0o700)
-    tmp = os.path.join(parent, ".%s.tmp.%d" % (os.path.basename(path), os.getpid()))
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(record, fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp, path)
-    except BaseException:
-        with _suppress_oserror():
-            os.unlink(tmp)
-        raise
-
-
-class _suppress_oserror(object):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, _exc, _tb):
-        return exc_type is not None and issubclass(exc_type, OSError)
+    atomic_write_text(path, json.dumps(record, indent=2) + "\n", mode=0o600)
 
 
 def _find_binary(name, env, explicit=None):
@@ -512,7 +495,7 @@ def _pump_stream(stream, logf, log_lock, chunks, mirror_stream=None):
                 mirror_stream.write(text)
                 mirror_stream.flush()
     finally:
-        with _suppress_oserror():
+        with suppress(OSError):
             stream.close()
 
 
@@ -553,7 +536,7 @@ def _install_signal_handlers(proc_ref, sig_state):
         proc = proc_ref[0]
         if proc is None or proc.poll() is not None:
             return
-        with _suppress_oserror():
+        with suppress(OSError):
             proc.send_signal(signum)
 
         def escalate():
@@ -561,7 +544,7 @@ def _install_signal_handlers(proc_ref, sig_state):
                 time.sleep(2.0)
                 if proc.poll() is not None:
                     return
-                with _suppress_oserror():
+                with suppress(OSError):
                     proc.send_signal(sig)
 
         threading.Thread(target=escalate, daemon=True).start()

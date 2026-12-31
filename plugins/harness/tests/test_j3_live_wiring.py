@@ -11,12 +11,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agentik_harness import band
+from agentik_harness import band, usage_agy, usage_auggie
 from agentik_harness import conversations_client as cc
 from agentik_harness import doctor
 from agentik_harness import drivers
 from agentik_harness import hooks
-from agentik_harness import statusline
 from agentik_harness import sync
 from agentik_harness.band import patch_meter, read_meter, session_dir
 from agentik_harness.hooks import handle_hook_event
@@ -265,19 +264,21 @@ class AuggieDriverAndQuotaWiringTest(HarnessBase):
                 self.assertFalse(json.loads(out_j)["ok"])
 
     def test_band_has_zero_js_bundle_or_https_scraping(self):
-        band_src = Path(band.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(band_src)
-        imported = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported.add(alias.name)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module)
-        for forbidden in ("urllib", "urllib.request", "urllib.parse", "urllib.error", "http.client"):
-            self.assertNotIn(forbidden, imported)
-        self.assertFalse(hasattr(band, "_discover_auggie_bundle_endpoints"))
-        self.assertFalse(hasattr(band, "_probe_auggie_https"))
+        for module in (band, usage_agy, usage_auggie):
+            with self.subTest(module=module.__name__):
+                band_src = Path(module.__file__).read_text(encoding="utf-8")
+                tree = ast.parse(band_src)
+                imported = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            imported.add(alias.name)
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        imported.add(node.module)
+                for forbidden in ("urllib", "urllib.request", "urllib.parse", "urllib.error", "http.client"):
+                    self.assertNotIn(forbidden, imported)
+                self.assertFalse(hasattr(module, "_discover_auggie_bundle_endpoints"))
+                self.assertFalse(hasattr(module, "_probe_auggie_https"))
 
     def test_honest_auggie_unread_quota_exits_3_for_driver_and_1_for_worker_or_service(self):
         nojson_auggie = os.path.join(self.tmp, "bin", "auggie")

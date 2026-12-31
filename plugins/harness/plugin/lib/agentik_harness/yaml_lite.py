@@ -29,6 +29,7 @@ __all__ = [
     "load_merged_preferences",
     "load_yaml_file",
     "parse_yaml",
+    "preferences_or_defaults",
     "resolve_clean_workspace",
 ]
 
@@ -396,6 +397,18 @@ def load_yaml_file(path):
             return parse_yaml(fh.read())
     except (ValueError, RecursionError) as exc:
         raise YamlError(f"{path}: {exc}") from exc
+
+
+def preferences_or_defaults(cwd=None, env=None, user_only=False):
+    """`load_merged_preferences`, or the defaults where a settings file cannot be read.
+
+    For hooks and the status line: a bad settings file never denies a tool call or stops a
+    status line or Stop hook."""
+    try:
+        return load_merged_preferences(cwd=cwd, env=env, user_only=user_only)
+    except (YamlError, OSError):
+        return copy.deepcopy(DEFAULT_PREFERENCES), [
+            {"name": "default", "path": None, "present": True, "travels": False}]
 
 
 def deep_merge(base, override):

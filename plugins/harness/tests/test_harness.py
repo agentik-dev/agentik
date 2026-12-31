@@ -478,6 +478,20 @@ class VocabularyScannerTest(HarnessBase):
         hits = check_text("usage window, bad window, context window", self.spec)
         self.assertEqual([hit["match"] for hit in hits], ["window"])
 
+    def test_invalid_vocabulary_reports_a_file_error_and_denies_questions(self):
+        self.write(self.vpath, 'retired:\n  - pattern: "["\n')
+        code, out, err = self.run_cli("vocabulary", "check", "--vocabulary", self.vpath, "--json")
+        self.assertEqual(code, 2, err)
+        self.assertIn("invalid vocabulary rule", json.loads(out)["error"])
+        payload = {"cwd": self.repo, "toolCall": {"name": "ask_question",
+                   "args": {"questions": [{"question": "Allow?"}]}}}
+        reply = handle_hook_event("PreToolUse", payload, host="agy", env=self.env)
+        self.assertEqual(reply["decision"], "deny")
+        self.assertIn("vocabulary.yaml", reply["reason"])
+        disabled = dict(self.env, AGENTIK_NO_AUTO_VOCAB="1")
+        self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy", env=disabled),
+                         {"decision": "allow"})
+
     def test_missing_explicit_vocabulary_is_an_error(self):
         code, out, err = self.run_cli("vocabulary", "check", "--vocabulary", self.vpath + ".missing", "--json")
         self.assertEqual(code, 2, err)
@@ -691,6 +705,44 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             "**Recommendation.** Keep 180 seconds.\n\n"
             "**Your answer:**\n",
         )
+
+    def test_sync_creates_new_host_files_with_the_umask_mode(self):
+        # Hold 3 of pile B: a new target is 0666 less the umask, as the audited open() made it,
+        # never the atomic writer's private 0600; an existing file keeps its own mode.
+        hooks = os.path.join(self.plugin_dir, "hooks.json")
+        old = os.umask(0o022)
+        try:
+            sync_targets(host="agy", repos=[self.repo], env=self.env)
+            self.assertEqual(stat.S_IMODE(os.stat(hooks).st_mode), 0o644)
+            os.chmod(hooks, 0o600)
+            os.remove(os.path.join(self.plugin_dir, "plugin.json"))
+            with open(hooks, "a", encoding="utf-8") as fh:
+                fh.write("\n")
+            sync_targets(host="agy", repos=[self.repo], env=self.env)
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(hooks).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.plugin_dir, "plugin.json")).st_mode), 0o644)
+
+    def test_a_bad_settings_file_falls_back_to_the_defaults_outside_the_guards(self):
+        # Hold 1's condition: a settings file that cannot be read never stops the status line or
+        # the Stop hook, which use the defaults; a command guard still fails closed on it.
+        from agentik_harness import hooks
+        from agentik_harness.yaml_lite import YamlError
+        prefs = os.path.join(self.config, "agentik", "preferences.yaml")
+        os.makedirs(os.path.dirname(prefs))
+        with open(prefs, "wb") as fh:
+            fh.write(b"context:\n  ceiling_tokens: \xff\xfe\n")
+        line = render_statusline({"cwd": self.repo}, host="agy", color=False, env=self.env)
+        self.assertTrue(line)
+        self.assertIsInstance(handle_hook_event("Stop", {"cwd": self.repo}, host="agy", env=self.env), dict)
+        payload = {"cwd": self.repo, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+        with self.assertRaises((YamlError, OSError, UnicodeDecodeError)):
+            handle_hook_event("PreToolUse", payload, host="agy", env=self.env)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            hooks._run_hook("PreToolUse", self.env, "agy", out, err)
+        self.assertEqual(json.loads(out.getvalue())["decision"], "deny")
 
     def test_sync_scopes_preferences_to_each_target_in_either_order(self):
         user = Path(self.config, "agentik", "preferences.yaml")
@@ -983,7 +1035,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertEqual({b["id"] for b in buckets}, {"gemini-5h", "gemini-weekly"})
 
         with mock.patch.dict(os.environ, {"AGENTIK_AUGGIE_BIN": ""}), mock.patch(
-            "agentik_harness.band.subprocess.run",
+            "subprocess.run",
             side_effect=AssertionError("unexpected subprocess call"),
         ):
             snap = collect_band_snapshot(cwd=self.repo)
@@ -1276,10 +1328,8 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertEqual(res_a2["actions"][0]["status"], "fresh")
 
     def test_statusline_observer_alert_glyphs_counts_regex_and_ascii_fallback(self):
-        import io
         import unicodedata
         from agentik_harness.agy_assets import render_agy_plugin_files
-        from agentik_harness.doctor import cmd_doctor
         from agentik_harness.yaml_lite import DEFAULT_PREFERENCES
 
         obs_dir = os.path.join(self.state, "agentik-observer")
@@ -1384,11 +1434,14 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("agentik observer watch", session_md)
         self.assertIn("agentik observer inspect", session_md)
 
-        doc_out, doc_err = io.StringIO(), io.StringIO()
-        doc_args = type("Args", (), {"json": False})()
-        rc_doc = cmd_doctor(doc_args, doc_out, doc_err)
-        self.assertEqual(rc_doc, 0)
-        doc_txt = doc_out.getvalue()
+    def test_doctor_prints_session_guidance_on_healthy_check(self):
+        from agentik_harness.doctor import harness_checks
+        from tests._fixtures import doctor_read
+
+        checks = harness_checks(cwd=self.repo, env=self.env)
+        with mock.patch("agentik_suite.doctor.read", return_value=doctor_read(checks)):
+            rc_doc, doc_txt, err = self.run_cli("doctor", "--plain")
+        self.assertEqual(rc_doc, 0, err)
         self.assertIn("agentik harness session", doc_txt)
         self.assertIn("agentik harness session --host claude --profile orchestrator-opus --park", doc_txt)
         self.assertIn('agentik harness exec --host claude --model opus -- "<prompt>"', doc_txt)
@@ -1445,7 +1498,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
 
         # Cached read succeeds with zero subprocess calls; band snapshot classifies paced at 72%
         with mock.patch(
-            "agentik_harness.band.subprocess.run",
+            "subprocess.run",
             side_effect=AssertionError("should use auggie-usage.json cache"),
         ):
             cached_res = read_auggie_usage(refresh=False, ttl_seconds=180, env=env, now=1796533250.0)
