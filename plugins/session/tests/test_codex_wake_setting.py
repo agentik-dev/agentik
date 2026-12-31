@@ -1,5 +1,6 @@
 """design/71 section 7: `wake.codex` ships off, and is read again at the launch, the offer and
 the acceptance. With it off nothing is written, offered or refused. No Codex runs."""
+import contextlib
 import json
 import os
 import subprocess
@@ -11,7 +12,7 @@ import pytest
 
 from claude_session import codex_chain, codex_wake, plug, resolver
 from test_codex_chain import NOTE, _chain, _run, box as _box
-from test_codex_wake import Writer, blocked
+from test_codex_wake import SID, Writer, blocked
 
 box = _box
 ON = "session:\n  wake: {codex: \"on\"}\n"
@@ -107,7 +108,49 @@ def test_off_an_owner_prompt_that_quotes_a_wake_goes_through(box):
                    codex_wake.PREFIX + "go" + tag, "plain words"):
         out = w.submit(prompt)
         assert not blocked(out) and "decision" not in out, prompt
-    assert _untouched(w)
+    assert not w.marker.exists() and not (w.home / "wake-accepted.json").exists()
+    assert not (w.home / "wake-refused.json").exists()
+
+
+def _owner(w, turn="turn-2"):
+    """The owner's prompt at the wake's own entry: an unreadable setting stops the other hooks."""
+    return codex_wake.submitted(w.env, {"prompt": "do this", "session_id": SID, "cwd": w.cwd,
+                                        "turn_id": turn})
+
+
+UNREAD = pytest.mark.parametrize("setting", [OFF, "session: [\n"], ids=["off", "torn"])
+
+
+@UNREAD
+@pytest.mark.parametrize("lock", ["free", "held"])
+def test_off_owner_input_takes_the_marker(box, monkeypatch, setting, lock):
+    """Review 3, F2: the owner's turn may be interrupted, with no Stop hook, and the key come back
+    on: neither the wake queued before nor a fresh offer is for the idle turn that has passed."""
+    monkeypatch.setattr(codex_wake, "LOCK_WAIT", 0.2)
+    w, text = _offered_then(box, setting)
+    with codex_chain.transition(w.home) if lock == "held" else contextlib.nullcontext():
+        assert _owner(w) is None
+    on(box)
+    assert not w.marker.exists() and w.offer() is None
+    out = w.submit(text, turn="turn-3")
+    assert blocked(out) and "passed" in out["reason"]
+    assert not (w.home / "wake-accepted.json").exists()
+
+
+@UNREAD
+@pytest.mark.parametrize("chain", ["opted in", "never", "no folder", "unnamed"])
+def test_off_owner_input_creates_nothing(box, setting, chain):
+    w = Writer(box, wake=chain == "opted in")
+    on(box)
+    (box["crate"] / resolver.REPO_DIR / "config.yaml").write_text(setting)
+    if chain == "no folder":
+        w.launch.unlink()
+        w.home.rmdir()
+    elif chain == "unnamed":
+        w.env.update({"AGENTIK_CHAIN": "", codex_chain.CHAIN_VAR: ""})
+    before = sorted(Path(w.state).rglob("*"))
+    assert _owner(w) is None
+    assert sorted(Path(w.state).rglob("*")) == before
 
 
 PARTLY = {
