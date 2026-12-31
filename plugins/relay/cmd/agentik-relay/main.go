@@ -174,7 +174,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if len(args) > 1 {
 			event = args[1]
 		}
-		return hooks.Run(event, stdin, stdout, os.Getenv, hooks.OS{})
+		return hooks.Run(event, stdin, stdout, os.Getenv, hooks.OS{AccountDir: night.PidDir})
 	case stubs[verb]:
 		if asJSON {
 			writeJSON(stdout, struct {

@@ -48,7 +48,7 @@ func pw1Says(t *testing.T, env func(string) string, tool string, input map[strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := preToolUse(in, env)
+	out := preToolUse(in, env, nil)
 	if out == nil {
 		return ""
 	}

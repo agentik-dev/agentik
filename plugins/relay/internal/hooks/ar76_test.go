@@ -15,20 +15,17 @@ func TestAR76_4_HookStateTilde(t *testing.T) {
 		return map[string]string{"HOME": home, "XDG_STATE_HOME": "~/x", "RELAY_ROW": "ar76"}[k]
 	}
 	dir := filepath.Join(home, "x", "agentik-relay", "sessions", "s1")
-	if got, want := statePath(env, "s1"), filepath.Join(dir, "start.json"); got != want {
+	if got, want := statePath(env, "s1", OS{}.Exists), filepath.Join(dir, "start.json"); got != want {
 		t.Errorf("statePath = %q, want %q", got, want)
 	}
 	if got, want := SoftPath(env, "s1"), filepath.Join(dir, "soft.json"); got != want {
 		t.Errorf("SoftPath = %q, want %q", got, want)
 	}
-	was := PidDir
-	t.Cleanup(func() { PidDir = was })
-	PidDir = nil
 	ledger := filepath.Join(home, "x", "agentik-relay", "ledger", "a.jsonl")
-	if g, ok := fileDoor(ledger, home, env); !ok || g.Name != StateRoot.Name {
+	if g, ok := fileDoor(ledger, home, env, nil); !ok || g.Name != StateRoot.Name {
 		t.Errorf("fileDoor(%q) = %q, %v; want %s", ledger, g.Name, ok, StateRoot.Name)
 	}
-	if got := statePath(func(string) string { return "" }, "s1"); got != "" {
+	if got := statePath(func(string) string { return "" }, "s1", OS{}.Exists); got != "" {
 		t.Errorf("no HOME, no XDG_STATE_HOME: statePath = %q, want none", got)
 	}
 }

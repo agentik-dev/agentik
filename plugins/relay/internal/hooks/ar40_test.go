@@ -26,7 +26,7 @@ func helperSays(t *testing.T, cmd, agentID, agentType string, row bool) string {
 		p["agent_type"] = agentType
 	}
 	in, _ := json.Marshal(p)
-	out := preToolUse(in, env)
+	out := preToolUse(in, env, nil)
 	if out == nil {
 		return ""
 	}

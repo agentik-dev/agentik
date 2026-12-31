@@ -38,12 +38,17 @@ func TestAR20_6_PushDeniedInSitting(t *testing.T) {
 // it denies, "" when it allows.
 func fileSays(t *testing.T, env func(string) string, tool, cwd, path string) string {
 	t.Helper()
+	return fileSaysWithPid(t, env, tool, cwd, path, nil)
+}
+
+func fileSaysWithPid(t *testing.T, env func(string) string, tool, cwd, path string, pidDir func() (string, error)) string {
+	t.Helper()
 	key := "file_path"
 	if tool == "NotebookEdit" {
 		key = "notebook_path"
 	}
 	in, _ := json.Marshal(map[string]any{"tool_name": tool, "cwd": cwd, "tool_input": map[string]string{key: path}})
-	b, _ := json.Marshal(preToolUse(in, env))
+	b, _ := json.Marshal(preToolUse(in, env, pidDir))
 	s := string(b)
 	if s == "null" {
 		return ""

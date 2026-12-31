@@ -90,6 +90,7 @@ type panicFx struct {
 }
 
 func (p panicFx) StatusPorcelain(string) (string, error) { *p.n++; panic("boom") }
+func (p panicFx) PidDir() (string, error)                { *p.n++; panic("boom") }
 func (p panicFx) ReadFile(string) ([]byte, error)        { *p.n++; panic("boom") }
 
 // TestAR44_2_PanicDenies: a panic while the guards read a Bash command is a
@@ -97,10 +98,9 @@ func (p panicFx) ReadFile(string) ([]byte, error)        { *p.n++; panic("boom")
 // guard for a subagent's call; with neither, and for every other tool and
 // event, a panic is still the empty answer.
 func TestAR44_2_PanicDenies(t *testing.T) {
-	base, pidDir, calls := Guards, PidDir, 0
-	t.Cleanup(func() { Guards, PidDir = base, pidDir })
+	base, calls := Guards, 0
+	t.Cleanup(func() { Guards = base })
 	Guards = append(base[:len(base):len(base)], Guard{Name: "boom", Shape: func([]string) bool { calls++; panic("boom") }})
-	PidDir = func() (string, error) { calls++; panic("boom") }
 	row := func(k string) string { return map[string]string{"RELAY_ROW": "ar44", "HOME": "/h"}[k] }
 	none := func(string) string { return "" }
 	fx := panicFx{&Fake{}, &calls}
