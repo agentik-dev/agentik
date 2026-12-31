@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from _timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HYGIENE = os.path.join(ROOT, "scripts", "hygiene")
@@ -43,7 +44,7 @@ class PrivateListTests(unittest.TestCase):
         if xdg:
             env["XDG_CONFIG_HOME"] = xdg
         return subprocess.run([sys.executable, HYGIENE, "--repo", self.repo, *args],
-                              capture_output=True, text=True, env=env, timeout=60)
+                              capture_output=True, text=True, env=env, timeout=scaled(60))
 
     def test_a_private_group_hit_counts_and_never_prints_its_regex(self):
         with open(self.listfile, "w", encoding="utf-8") as fh:

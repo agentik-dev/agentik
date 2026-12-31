@@ -26,6 +26,7 @@ RESPEAK_TERM_PY = os.path.join(SCRIPTS, "respeak_term.py")
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 from agentik_term import term  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -51,7 +52,7 @@ def run_pty(cmd, env=None, cwd=None):
         os.close(slave)
     chunks = []
     while True:
-        r, _, _ = select.select([master], [], [], 10.0)
+        r, _, _ = select.select([master], [], [], scaled(10.0))
         if not r:
             break
         try:
@@ -62,7 +63,7 @@ def run_pty(cmd, env=None, cwd=None):
             break
         chunks.append(data)
     os.close(master)
-    rc = proc.wait(timeout=30)
+    rc = proc.wait(timeout=scaled(30))
     return rc, b"".join(chunks).decode("utf-8", "replace").replace("\r\n", "\n")
 
 

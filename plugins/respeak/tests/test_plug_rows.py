@@ -30,7 +30,7 @@ def _yaml_in_a_new_home():
     home = tempfile.mkdtemp(prefix="respeak-yaml-")
     try:
         return subprocess.run([test_plug.PY, "-c", "import yaml"], env={"HOME": home, "PATH": "/usr/bin:/bin"},
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(30)).returncode == 0
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -136,7 +136,7 @@ class Launcher(Case):
     def test_n8_cdpath_and_a_relative_path(self):
         p = subprocess.run(["bash", "-c", "plugin/bin/agentik-respeak --version"],
                            cwd=test_plug.REPO, env=self.box.env(CDPATH="."),
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         with open(test_plug.MANIFEST) as f:
             version = json.load(f)["version"]
         self.assertEqual(p.stdout.decode(), "agentik-respeak %s\n" % version, p.stderr)
@@ -171,7 +171,7 @@ class Unpinned(Case):
         env = self.box.env(PATH=self.box.bin + ":/usr/bin:/bin")
         del env["RESPEAK_PYTHON"]
         p = subprocess.run([LAUNCHER, "describe", "config", "--json"], cwd=self.box.proj, env=env,
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         obj = json.loads(p.stdout.decode("utf-8"))
         if not obj["ok"] and obj["error"]["code"] == "missing_need":
             self.skipTest("no python3 with PyYAML on /usr/bin:/bin")

@@ -14,6 +14,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_plug  # noqa: E402
 import test_plug_rows  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 Case = test_plug.Case
 needs_yaml = test_plug_rows.needs_yaml
@@ -26,7 +27,7 @@ class DeepSet(Case):
     def resolve(self, value):
         return subprocess.run(["bash", test_plug.WRAPPER, "resolve", "--set", "a=" + value],
                               cwd=self.box.proj, env=self.box.env(), stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=60)
+                              capture_output=True, timeout=scaled(60))
 
     def refused(self, value):
         p = self.resolve(value)
@@ -107,7 +108,7 @@ class LedgerIdiomsCostNoBudget(unittest.TestCase):
                 f.write("# Record\n\n" + "".join(lines))
             p = subprocess.run([sys.executable, MEASURE, doc, "--fail-on", "warn", "--json"],
                                cwd=box, env=dict(os.environ, HOME=box), stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, timeout=scaled(60))
         self.assertEqual(p.returncode, 0, p.stdout[-400:] + p.stderr[-400:])
         d = json.loads(p.stdout)[0]
         self.assertEqual((d["warn_hits"], d["density_hits"]), (0, 0))

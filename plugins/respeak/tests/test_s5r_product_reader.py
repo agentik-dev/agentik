@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from _timing import scaled
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -69,7 +70,7 @@ class Box:
             argv += ["--project", project, "--for", target or project, "--walk-from", walk or self.root,
                      "--plugin-root", plugin]
         return subprocess.run(argv, cwd=project, env=self.env(home, cfgdir), stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=scaled(60))
 
     def narrative(self, *args, **kw):
         p = self.run("resolve", *args, "--format", "json", **kw)
