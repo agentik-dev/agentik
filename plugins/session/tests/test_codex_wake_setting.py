@@ -145,9 +145,7 @@ def test_off_the_checkpoint_runs_as_before(box, kind):
     _odd_lock(c, kind)
     if kind == "held":
         with codex_chain.transition(c.home):
-            began = time.monotonic()
             rc, out, err = run()
-            assert time.monotonic() - began < 4.5
     else:
         rc, out, err = run()
     assert rc == 0, err

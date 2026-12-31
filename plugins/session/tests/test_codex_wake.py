@@ -1,6 +1,7 @@
 """design/71 section 4: a wake starts at most one turn, and only the idle turn it was offered for.
 
 Every launch here is a hand-written `launch.json` in a temporary state folder; no Codex runs."""
+import contextlib
 import json
 import os
 import subprocess
@@ -199,9 +200,8 @@ def test_owner_input_outlasts_a_transition(writer, monkeypatch, freed):
             assert done and "decision" not in done[0]
     owner.join(20)
     assert done and "decision" not in done[0]
-    assert writer.marker.exists() is not freed
-    if freed:
-        assert blocked(writer.submit(text))
+    assert not writer.marker.exists()                  # spent either way (review 2, F3)
+    assert blocked(writer.submit(text))
 
 
 def test_a_lock_held_past_one_second(writer):
@@ -214,7 +214,33 @@ def test_a_lock_held_past_one_second(writer):
         assert codex_wake.LOCK_WAIT <= time.monotonic() - began < 10
         began = time.monotonic()
         assert blocked(writer.submit(text)) and time.monotonic() - began < codex_wake.LOCK_WAIT
-    assert writer.marker.exists()
+    assert not writer.marker.exists()                  # the owner's input spent it (F3)
+
+
+@pytest.mark.parametrize("lock", ["held", "link", "folder"])
+def test_owner_input_past_the_wait_still_spends_the_marker(writer, monkeypatch, lock):
+    """Review 2, F3: the owner's turn may then be interrupted, with no Stop hook; the wake queued
+    behind it must not be accepted for the idle turn that has passed."""
+    monkeypatch.setattr(codex_wake, "LOCK_WAIT", 0.2)
+    writer.end()
+    text = writer.offer()
+    path = writer.home / codex_chain.TRANSITION
+    held = contextlib.ExitStack()
+    if lock == "held":
+        held.enter_context(codex_chain.transition(writer.home))
+    else:
+        path.unlink()
+        path.symlink_to(writer.home / "elsewhere") if lock == "link" else path.mkdir()
+    with held:
+        began = time.monotonic()
+        assert "decision" not in writer.submit("owner: do this instead")
+        assert time.monotonic() - began < 0.2 + 5          # never delayed past the wait, but load
+        assert not writer.marker.exists()
+    if lock != "held":
+        path.unlink() if lock == "link" else path.rmdir()
+    out = writer.submit(text, turn="turn-3")
+    assert blocked(out) and "passed" in out["reason"]
+    assert not (writer.home / "wake-accepted.json").exists()
 
 
 def test_no_opt_in_records_nothing(box):

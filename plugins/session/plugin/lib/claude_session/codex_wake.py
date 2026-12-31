@@ -28,6 +28,7 @@ LOCK_WAIT = 1.0                         # s: a Stop or owner input waits this lo
 IDLE = codex_chain.IDLE
 ACCEPTED = "wake-accepted.json"
 REFUSED = "wake-refused.json"
+SPENT = "idle-spent.json"            # a marker the owner's input spent without the lock
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _MAX = 4096
 # Asks for nothing risky, since a hook that fails lets it through (section 4).
@@ -180,10 +181,16 @@ def submitted(env, payload):
     try:
         name, folder, gen = where(env)
         if tag is None:
-            # Owner input: wait up to LOCK_WAIT for the lock, then go through regardless.
+            # Owner input: wait up to LOCK_WAIT for the lock, then go through regardless. A lock
+            # that cannot be had still spends the marker, by one rename without it, so no wake
+            # queued behind this turn is accepted for the idle turn that has passed.
             if folder.is_dir():
-                with suppress(OSError, ValueError), codex_chain.transition(folder, LOCK_WAIT):
-                    (folder / IDLE).unlink(missing_ok=True)
+                try:
+                    with codex_chain.transition(folder, LOCK_WAIT):
+                        (folder / IDLE).unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    with suppress(OSError):
+                        os.rename(folder / IDLE, folder / SPENT)
             return None
         if _helper(env, payload):
             raise ValueError("a helper cannot take a wake")
