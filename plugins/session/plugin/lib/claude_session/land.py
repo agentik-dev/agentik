@@ -56,10 +56,15 @@ from agentik_runner import land as _runner
 # The names session's modules and tests read through `land.<name>` and the check proof's
 # bodies use; none that a landing rebinds (r1-m5-land-train).
 from agentik_runner.land import (
-    CUT, DROPPED, FRESH, MAIN, MAKE_VARS, NO_FSMONITOR, STOPS, USAGE, has_target, job_steps,
-    log_size, note, on_cut, precedence, range_scan, read, read_z, Red, require_main, resolve_repo,
-    run, run_scan, tail_lines, tree_scan, unscanned, version_in, worktree_dirt, worktrees,
-    git_config_env, sanitized_git_env,
+    CUT as CUT, DROPPED as DROPPED, FRESH as FRESH, MAIN as MAIN, MAKE_VARS as MAKE_VARS,
+    NO_FSMONITOR as NO_FSMONITOR, STOPS as STOPS, USAGE as USAGE, has_target as has_target,
+    job_steps as job_steps, log_size as log_size, note as note, on_cut as on_cut,
+    precedence as precedence, range_scan as range_scan, read as read, read_z as read_z,
+    Red as Red, require_main as require_main, resolve_repo as resolve_repo, run as run,
+    run_scan as run_scan, tail_lines as tail_lines, tree_scan as tree_scan,
+    unscanned as unscanned, version_in as version_in, worktree_dirt as worktree_dirt,
+    worktrees as worktrees, git_config_env as git_config_env,
+    sanitized_git_env as sanitized_git_env,
 )
 
 # ---- one check proves a landing (packet nw5-check-proof, design/31 items 21 to 24) ---------
@@ -1475,7 +1480,8 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
                         checks=SessionChecks() if checks is None else checks)
 
 
-def main(argv, log=None, dry=False, root=None, gid=None, fresh=None, checks=None):
+def main(argv: list[str], log=None, dry: bool = False, root=None, gid=None, fresh=None,
+         checks=None) -> int:
     """`agentik_runner.land.main`, its seam object session's check proof by default."""
     return _runner.main(argv, log, dry, root, gid, fresh,
                         checks=SessionChecks() if checks is None else checks)
