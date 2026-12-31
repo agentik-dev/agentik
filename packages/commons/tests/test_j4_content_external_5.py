@@ -66,6 +66,8 @@ class _CloneBase(_Base):
         o = os.path.join(self.tmp, "origin")
         os.makedirs(o)
         self.git(o, "init", "-q")
+        self.git(o, "config", "maintenance.auto", "false")  # no background repack while it is cloned
+        self.git(o, "config", "gc.auto", "0")
         self.git(o, "config", "user.name", "Test Bot")
         self.git(o, "config", "user.email", "test" + "@" + "example.invalid")
         _write(os.path.join(o, ".claude", "agentik", "config.yaml"),

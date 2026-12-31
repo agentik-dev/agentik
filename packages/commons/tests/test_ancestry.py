@@ -80,6 +80,8 @@ class Git:
         path.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "-C", str(path.parent), "init", "-q", "-b", "main", str(path)],
                        env=self.env, check=True)
+        for key, value in (("maintenance.auto", "false"), ("gc.auto", "0")):  # no background repack
+            subprocess.run(["git", "-C", str(path), "config", key, value], env=self.env, check=True)
 
     def git(self, *args, check=True):
         out = subprocess.run(["git", "-C", str(self.path)] + list(args),

@@ -175,7 +175,10 @@ class Base(unittest.TestCase):
     def git(self, cwd, *args):
         env = {"PATH": BASE_PATH, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t",
-               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t"}
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t",
+               # each repository the fixture makes starts no background repack
+               "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+               "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0"}
         subprocess.run([GIT, "-C", str(cwd)] + list(args), env=env, check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
