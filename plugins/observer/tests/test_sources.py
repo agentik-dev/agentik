@@ -530,5 +530,30 @@ class TestSessionBandDemand(unittest.TestCase):
             self.assertEqual(self.read(demand), want, demand)
 
 
+
+class TestDeeplyNestedJson(kit.FixtureCase):
+    """Valid JSON nested past the parser's recursion limit reads as misshapen, never a crash."""
+
+    DEEP = "[" * 10 ** 6 + "]" * 10 ** 6
+
+    def test_a_state_file_reads_as_misshapen(self):
+        path = os.path.join(self.tmp, "deep.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(self.DEEP)
+        errors = []
+        self.assertIsNone(sources.read_json(path, errors))
+        self.assertEqual(errors, [{"path": path, "what": "misshapen: not JSON"}])
+
+    def test_a_transcript_line_or_tool_result_is_skipped(self):
+        self.assertIsNone(sources._row(self.DEEP))
+        self.assertEqual(sources._unquote_arg(self.DEEP), self.DEEP)
+        self.assertEqual(sources._extract_generic_json_objects("{" + self.DEEP + "}"), [])
+        path = os.path.join(self.tmp, "transcript.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "user", "timestamp": "2026-01-02T03:04:05Z"}) + "\n")
+            fh.write(self.DEEP + "\n")
+        self.assertIsNotNone(sources.transcript_tail(path, cap=10 ** 7))
+
+
 if __name__ == "__main__":
     unittest.main()
