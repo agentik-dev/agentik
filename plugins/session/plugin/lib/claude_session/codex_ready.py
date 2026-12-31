@@ -29,15 +29,15 @@ OWNER_FILES = {
         "claude_session/gatesbatch.py":
             "937fdd5c7ae3579ef2f7663968094ad7993690acc509e3bc7bb3fd116f414b27",
         "claude_session/gatesconfirm.py":
-            "83e8828d5d8fc6bbd5afc5e9d6efda193f6e1f5e794639fba50abc6e5c01564d"},
+            "e5a1afb58a81c306087480aa7c89b25a480291cada2207f123062f24a3f0917f"},
     "harness": {
         "agentik_suite/inbox.py":
-            "f0efcf8b5cb8d9f4cae7e157ccfa5db7d5f70569ce15153daf78f77daf359612",
+            "d41c556578764edf19ebf9eac8769a608ca73f1dd62f406b748dd5024ef14cb0",
         "agentik_suite/send.py":
             "9b88df18e4ef9bc59cd36eee80eb5d885712d2eb85f860a0ec37f09e7e62539e"},
     "decisions": {
         "decisions/batchaccept.py":
-            "4656258a5fab812ac617b77f1739b8bf33161df1bb20fe6f69bff6114802742e"},
+            "431556381947960250e2d1218f3176c400f1ddeeb7497b1c49f3f3643531cfa9"},
 }
 
 

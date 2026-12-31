@@ -191,6 +191,37 @@ class CodexAnswerYes(Base):
         self.assertEqual(self.started, [[self.exe, inbox.WRITER, "3", "--say=north", "--yes"]])
 
 
+class OwnersTmpdir(Base):
+    """Row s2-session-owner-tmpdir: the owner's login shell exports `CLAUDE_CODE_TMPDIR`."""
+
+    def test_the_owners_tmpdir_alone_passes_on(self):
+        rc, out, err = self.answer("--say", "north", "--yes", CLAUDE_CODE_TMPDIR="/x")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.started, [[self.exe, inbox.WRITER, "3", "--say=north", "--yes"]])
+
+    def test_the_owners_tmpdir_still_reads_the_ancestors(self):
+        self.host(["zsh", "claude", "login"])
+        err = self.refused("--say", "north", "--yes", CLAUDE_CODE_TMPDIR="/x")
+        self.assertIn("`claude`", err)
+        self.assertEqual(self.tty_log, [])
+
+    def test_the_owners_tmpdir_beside_an_agents_name_is_refused(self):
+        for name in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT",
+                     "AGENTIK_ROLE"):
+            with self.subTest(name=name):
+                err = self.refused("--say", "north", "--yes", CLAUDE_CODE_TMPDIR="/x",
+                                   **{name: "1"})
+                self.assertIn("the environment holds %s" % name, err)
+        self.assertEqual(self.tty_log, [])
+
+    def test_a_name_near_the_owners_tmpdir_is_refused(self):
+        for name in ("CLAUDE_CODE_TMPDIR_X", "CLAUDE_CODE_TMPDIRS", "CLAUDE_CODE_TMP"):
+            with self.subTest(name=name):
+                err = self.refused("--say", "north", "--yes", **{name: "/x"})
+                self.assertIn("the environment holds %s" % name, err)
+        self.assertEqual(self.tty_log, [])
+
+
 class RealPs(unittest.TestCase):
     """R4 (review 1 F1): the real `ps` shows a Codex parent with its arguments, or as an
     interpreter's script; `inbox answer --yes` refuses both, as the session's check does."""
@@ -227,6 +258,7 @@ class CopiesAreEqual(unittest.TestCase):
         lists = next(iter(seen.values()))
         self.assertIn("CODEX_", lists[1])
         self.assertIn("codex", lists[3])
+        self.assertEqual(lists[2], ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR", "CODEX_HOME"))
 
 
 # R6 (review 2 F2): a script named `codex` in a folder with a space, run by a real interpreter
