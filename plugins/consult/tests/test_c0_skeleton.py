@@ -82,7 +82,7 @@ class Home(unittest.TestCase):
         env = dict(self.env, **more)
         return subprocess.run([exe] + list(argv), env=env, cwd=self.home, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=60)
+                              universal_newlines=True, timeout=scaled(60))
 
     def files(self):
         found = set()
@@ -254,7 +254,7 @@ class Row4Install(Home):
         prefix = os.path.join(self.tmp, "pfx")
         p = subprocess.run(["make", "-s", "install", "PREFIX=" + prefix, "PY=" + sys.executable],
                            cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(60))
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIn("install: refused", p.stderr)
         self.assertFalse(os.path.exists(prefix))
@@ -300,7 +300,7 @@ class Stamp(Home):
         return subprocess.run(["make", "-s", "stamp", "PY=" + sys.executable] + list(more),
                               cwd=self.repo, env=self.genv, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=60)
+                              universal_newlines=True, timeout=scaled(60))
 
     def changed_lines(self):
         diff = self.git("diff", "-U0", "HEAD")
@@ -391,7 +391,7 @@ class StampBelowTheTop(Home):
         return subprocess.run(["make", "-s", "stamp", "PY=" + sys.executable] + list(more),
                               cwd=self.comp, env=self.genv, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=60)
+                              universal_newlines=True, timeout=scaled(60))
 
     def test_the_next_patch_above_the_components_version_at_the_base(self):
         self.manifest("0.1.0")

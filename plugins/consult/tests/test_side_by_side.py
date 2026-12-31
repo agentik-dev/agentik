@@ -13,13 +13,14 @@ import sys
 import tempfile
 import time
 import unittest
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The rule's two variables: the Python whose output is shown as it comes, then the held one.
 LIVE, HELD = "PY", "FLOOR"
 # Seconds: bounds for a loaded machine, spent only where the rule is wrong.
 MEET = 30
-BOUND = 90
+BOUND = scaled(90)
 # Stops while the rule starts: how many, and the latest, in seconds.
 STOPS = 9
 LATEST = 0.18
