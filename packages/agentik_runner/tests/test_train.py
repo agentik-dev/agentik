@@ -2,11 +2,16 @@
 default seam object, `land.PlainChecks`, in a child interpreter, in a made-up repo in a temp
 folder (its own HOME and git identity)."""
 
+import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
+
+from agentik_runner import land, train
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_land import Scratch  # noqa: E402
@@ -14,6 +19,68 @@ from test_land import Scratch  # noqa: E402
 DRIVE = ("import sys\n"
          "from agentik_runner import train\n"
          "sys.exit(train.main(sys.argv[1:]))\n")
+
+
+class TrainRules(unittest.TestCase):
+    def test_window_cannot_turn_part_of_a_line_into_a_verdict(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "log")
+            tail = b"land repo: partial\ntrain repo: ok\n"
+            with open(path, "wb") as log:
+                log.write(b"prefix" + tail.ljust(65536, b"x"))
+            self.assertEqual(train.log_lines(path, "g", "repo"), ["train repo: ok"])
+
+    def test_post_forward_error_reports_the_head_without_missing_id(self):
+        with mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            train.red_after("repo", land.Red("remove", 3), "b", "head", None)
+        self.assertEqual(out.getvalue(), "train repo: red remove exit 3, at b, main at head\n")
+
+    def test_after_check_stops_at_moved_main(self):
+        car = train.Car("branch", "sha", "msg")
+        with mock.patch.object(land, "require_main"), \
+                mock.patch.object(land, "require_main_unmoved", side_effect=land.Red("sha")) as guard, \
+                mock.patch.object(land, "worktrees") as trees, self.assertRaises(land.Red):
+            train.after_check("repo", [car], "base", "head")
+        guard.assert_called_once_with("repo", "base", "head", "branch")
+        trees.assert_not_called()
+
+
+class ScratchCleanup(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.repo = home.name
+        self.path = train.scratch_path(self.repo, "job")
+        self.owned = os.lstat(self.path)
+
+    def test_existing_folder_cannot_be_claimed(self):
+        with self.assertRaises(land.Red):
+            train.scratch_path(self.repo, "job")
+        self.assertTrue(os.path.isdir(self.path))
+
+    def test_replacement_is_left_in_place(self):
+        os.rename(self.path, self.path + "-moved")
+        os.mkdir(self.path)
+        with mock.patch.object(land, "read", return_value=(0, "")) as read, \
+                mock.patch.object(train, "note"):
+            train.scratch_remove(self.repo, self.path, [], self.owned)
+        self.assertTrue(os.path.isdir(self.path))
+        self.assertNotIn("remove", [c.args[2] for c in read.call_args_list])
+
+    def test_cut_during_remove_still_prunes_and_returns_cut(self):
+        cut = land.Red("cut", land.CUT)
+        with mock.patch.object(land, "read", side_effect=[cut, (0, ""), (0, "")]) as read, \
+                mock.patch.object(train, "note"):
+            self.assertIs(train.scratch_remove(self.repo, self.path, [], self.owned), cut)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual([c.args[2] for c in read.call_args_list], ["remove", "prune", "list"])
+
+    def test_remove_error_is_reported_before_fallback(self):
+        with mock.patch.object(land, "read", side_effect=[OSError("failed"), (0, ""), (0, "")]), \
+                mock.patch.object(train, "note") as note:
+            self.assertIsNone(train.scratch_remove(self.repo, self.path, [], self.owned))
+        self.assertFalse(os.path.exists(self.path))
+        note.assert_called_once_with("scratch: failed")
 
 
 class TwoCars(unittest.TestCase):
@@ -42,11 +109,67 @@ class TwoCars(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (0, (
             "land repo: ok %s, main readied\n"     # M5f-R4 (F7): no id, no `, check None`
             "land repo: ok %s, main readied\n"
-            "train repo: ok %s, 2 cars, check None\n") % (one, two, main)))
+            "train repo: ok %s, 2 cars\n") % (one, two, main)))
         self.assertIn("land-step: check: make check in %s" % s.repo, p.stderr)
         self.assertEqual([s.git(s.repo, "rev-parse", "main^2"),
                           s.git(s.repo, "rev-parse", "main^1^2")], [two, one])
         self.assertFalse(os.path.exists(s.tree) or os.path.exists(self.two))
+
+    def test_next_train_failure_has_no_previous_fast_forward(self):
+        s = self.s
+        one = s.work()
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        args = [s.repo, "one", one, s.message, "two", two, self.message2]
+        checks = mock.Mock(spec=land.PlainChecks)
+        checks.links.return_value = []
+        checks.place.return_value = None
+        checks.run.return_value = (0, None)
+        with mock.patch.dict(os.environ, s.env, clear=True), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as out, \
+                tempfile.TemporaryFile(mode="w+") as err, mock.patch.object(sys, "stderr", err):
+            self.assertEqual(train.main(args, checks=checks, gid="first"), 0)
+            checks.run.assert_called_once()
+            self.assertIn("2 cars, check first", out.getvalue())
+            with mock.patch.object(train, "land_cars") as cleanup:
+                self.assertEqual(train.main([], checks=land.PlainChecks()), 2)
+            cleanup.assert_not_called()
+            self.assertEqual(out.getvalue().splitlines()[-1], "train ?: red usage exit 2, none landed")
+
+    def test_cut_while_checking_a_link_cannot_land_the_train(self):
+        s = self.s
+        one = s.work()
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        before = s.main_head()
+        os.mkdir(os.path.join(s.repo, ".venv"))
+        driver = """
+import signal
+import sys
+from agentik_runner import land, train
+
+class Links(land.PlainChecks):
+    def links(self, tree=None):
+        return [".venv"]
+
+read = land.read
+def interrupt(cwd, *words, **kwargs):
+    if words[:1] == ("check-ignore",):
+        signal.raise_signal(signal.SIGTERM)
+    return read(cwd, *words, **kwargs)
+
+land.read = interrupt
+sys.exit(train.main(sys.argv[1:], checks=Links()))
+"""
+        result = subprocess.run([sys.executable, "-c", driver, s.repo, "one", one, s.message,
+                                 "two", two, self.message2], cwd=s.top, env=s.env,
+                                capture_output=True, text=True, timeout=90)
+        self.assertEqual(s.main_head(), before, result.stdout)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("red cut exit 124, none landed", result.stdout)
+        self.assertNotIn("check: make check", result.stderr)
+        self.assertEqual(s.git(s.repo, "rev-parse", "one"), one)
+        self.assertEqual(s.git(s.repo, "rev-parse", "two"), two)
+        self.assertTrue(os.path.isdir(s.tree) and os.path.isdir(self.two))
+        self.assertEqual(os.listdir(os.path.join(s.repo, ".claude", "worktrees")), [])
 
     def test_red_at_the_second_car(self):
         s = self.s

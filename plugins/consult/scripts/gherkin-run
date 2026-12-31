@@ -91,6 +91,7 @@ NO_STEP = {"match": {"location": "gherkin-run: no step of its own"},
                       "error_message": "The scenario has no step of its own."}}
 
 STEPS = []  # (compiled pattern, function), in the order bound
+_STEP_MODULES = {}  # Only remove modules still owned by the previous load.
 
 
 def step(pattern):
@@ -184,7 +185,7 @@ def parse(path, text):
     scenarios}, where `scenarios` are the runnable elements in file order, an outline's
     each Examples row at the row's line. Each step is {keyword, text, line, rows, doc}.
     A text outside the subset raises Refused."""
-    if text.startswith("﻿"):
+    if text.startswith("\ufeff"):
         text = text[1:]
     feature, background, held, last, table, fence = None, None, None, None, None, None
     made, tags, tags_at, header, where = [], [], 0, True, "top"
@@ -507,20 +508,29 @@ def _files(paths):
 
 def _load(steps_dir):
     """Load every steps file; an error message, or None when all loaded."""
+    STEPS.clear()
+    for label, previous in _STEP_MODULES.items():
+        if sys.modules.get(label) is previous:
+            del sys.modules[label]
+    _STEP_MODULES.clear()
     module = types.ModuleType("gherkin_run")
     module.step, module.Context = step, Context
     sys.modules["gherkin_run"] = module
     top = os.getcwd()
     if top not in sys.path:
         sys.path.insert(0, top)
-    for name in sorted(os.listdir(steps_dir)):
+    for index, name in enumerate(sorted(os.listdir(steps_dir))):
         path = os.path.join(steps_dir, name)
         if not name.endswith(".py") or not os.path.isfile(path):
             continue
-        label = "gherkin_steps_" + re.sub(r"\W", "_", name[:-3])
+        # Steps import helpers such as _fixture by this published module name.
+        # Keep non-identifiers separate so a-b.py cannot shadow a_b.py.
+        stem = name[:-3]
+        label = "gherkin_steps_" + stem if stem.isidentifier() else "gherkin_file_%d" % index
         spec = importlib.util.spec_from_file_location(label, path)
         mod = importlib.util.module_from_spec(spec)
         sys.modules[label] = mod
+        _STEP_MODULES[label] = mod
         bound = len(STEPS)
         try:
             spec.loader.exec_module(mod)

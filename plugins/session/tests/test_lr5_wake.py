@@ -1081,3 +1081,50 @@ def test_checkout_wait_after_cd_with_inherited_thread(on, monkeypatch):
     text(alpha)
     assert wait(beta) == waiter.WAKE
     assert not lock_file(beta).exists()
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_waiter_record_survives_short_io(on, monkeypatch, operation):
+    checkout = str(on[0].resolve())
+    if operation == "write":
+        write = os.pwrite
+        monkeypatch.setattr(os, "pwrite", lambda fd, data, offset: write(fd, data[:2], offset))
+    fd = waiter._hold(state(), checkout, SID, time.sleep, {})
+    assert fd is not None
+    try:
+        if operation == "read":
+            read = os.read
+            monkeypatch.setattr(os, "read", lambda fd, n: read(fd, min(n, 2)))
+        assert waiter.holder(state(), checkout) == SID
+    finally:
+        os.close(fd)
+
+
+def test_waiter_releases_lock_on_stalled_record_write(on, monkeypatch):
+    checkout = str(on[0].resolve())
+    sleeps = []
+    with monkeypatch.context() as m:
+        m.setattr(os, "pwrite", lambda fd, data, offset: 0)
+        fd = waiter._hold(state(), checkout, SID, sleeps.append, {})
+        if fd is not None:
+            os.close(fd)
+        assert fd is None
+    assert len(sleeps) <= 2
+    fd = waiter._hold(state(), checkout, SID, time.sleep, {})
+    assert fd is not None
+    os.close(fd)
+
+
+def test_waiter_never_reports_an_oversized_lock_record(on, monkeypatch):
+    checkout = str(on[0].resolve())
+    with monkeypatch.context() as m:
+        m.setattr(waiter, "_launch", lambda env: ("x" * 4096, False))
+        assert waiter._hold(state(), checkout, SID, time.sleep, {}) is None
+    fd = waiter._hold(state(), checkout, SID, time.sleep, {})
+    assert fd is not None
+    try:
+        data = json.dumps({"session": SID}).encode().ljust(4096) + b"x"
+        assert os.pwrite(fd, data, 0) == len(data)
+        assert waiter.holder(state(), checkout) is None
+    finally:
+        os.close(fd)

@@ -89,7 +89,9 @@ class Narrator(unittest.TestCase):
             self.assertIn(word, contract)
         script = read(os.path.join(PLUGIN, "scripts", "respeak-render.sh"))
         self.assertIn("config: approximated from files (no resolved block)", " ".join(read(AGENT).split()))
-        self.assertIn(r"config: approximated from files \(no resolved block\)", script)
+        self.assertIn('"$SCRIPT_DIR/respeak_reply.py"', script)
+        parser = read(os.path.join(PLUGIN, "scripts", "respeak_reply.py"))
+        self.assertIn(r"config: approximated from files \(no resolved block\)", parser)
 
     def test_a_contracts_render_names_the_agent(self):
         # 0.11.0 handed the render to the agent and passed under agentik-relay's

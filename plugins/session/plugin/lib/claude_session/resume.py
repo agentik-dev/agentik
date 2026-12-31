@@ -23,7 +23,10 @@ def home(state, name: str) -> Path | None:
 
 def _offline_env():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["GIT_NO_LAZY_FETCH"] = "1"
+    # Compare the stored commits, as the gate does. Replacement objects
+    # and legacy grafts can each change ancestry without moving either ref.
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
+               GIT_GRAFT_FILE=os.devnull, GIT_ADVICE="0")
     return env
 
 
@@ -85,12 +88,18 @@ def _proof(cwd, launch, rel, sha, baseline=None):
 def validate(jobs):
     if not isinstance(jobs, list):
         raise ValueError("missing pending_gate_jobs")
+    pins = {}
     for job in jobs:
         if not (isinstance(job, dict) and isinstance(job.get("job_id"), str)
                 and gate.ID.fullmatch(job["job_id"]) and gate._clean_head(job.get("expected_sha"))
                 and isinstance(job.get("repo"), str) and os.path.isabs(job["repo"])
                 and isinstance(job.get("branch"), str) and job["branch"]):
             raise ValueError("invalid pending gate job")
+        # Capture indexes by ID. Reject conflicting inputs before it can drop
+        # a pin or checkpoint can discard one as already settled.
+        pin = (job["repo"], job["branch"], job["expected_sha"])
+        if pins.setdefault(job["job_id"], pin) != pin:
+            raise ValueError("conflicting pending gate job inputs. Reconcile the handoff before continuing")
     return jobs
 
 
@@ -99,10 +108,26 @@ def capture(root, env, requested=(), inherited=()):
     stays identifiable by ID. Carried identities never get rebound to a newer HEAD."""
     name = gate.environment_chain(env)
     jobs = {j["job_id"]: j for j in validate(list(inherited))}
-    ids = list(requested)
+    ids = dict.fromkeys(requested)
+    # A result can coexist with its queue entry. Keep the inputs observed
+    # here even when show() prefers a result or the handoff already pins the ID.
+    queued = {}
     if name:
-        ids.extend(e["id"] for e in gate.entries(root, strict=True) if e.get("chain") == name)
-    for gid in dict.fromkeys(ids):
+        for entry in gate.entries(root, strict=True):
+            gid = entry["id"]
+            if entry.get("chain") == name:
+                ids[gid] = None
+            if gid in ids or gid in jobs:
+                queued[gid] = entry
+    else:
+        # A standalone inspection has no chain to enumerate. Read only the
+        # requested and inherited jobs, leaving unrelated queues alone.
+        for gid in ids.keys() | jobs.keys():
+            if isinstance(gid, str) and gate.ID.fullmatch(gid):
+                entry = gate._load(gate._queue(root) / f"{gid}.json", strict=True)
+                if entry is not None:
+                    queued[gid] = entry
+    for gid in ids:
         if gid in jobs:
             continue
         record = gate.show(root, gid)
@@ -111,13 +136,19 @@ def capture(root, env, requested=(), inherited=()):
         repo = record["repo"]
         jobs[gid] = {"job_id": gid, "repo": repo, "branch": record.get("branch") or gate._branch(repo),
                      "expected_sha": record.get("expected_sha") or record.get("head")}
+    for gid, entry in queued.items():
+        if not _matches_job(entry, jobs[gid], gid):
+            raise ValueError(f"gate job {gid}: queued inputs disagree. Reconcile before continuing")
     return validate(list(jobs.values()))
 
 
 def _local_tip(repo, ref):
     """Resolve one commit without fetching. A hex-looking name must match its object ID."""
     try:
-        tip = _git(repo, "rev-parse", "--verify", ref + "^{commit}")
+        # Even a full ref passed to rev-parse can fall back to a similarly
+        # named tag or branch. Resolve the exact ref before peeling its object.
+        target = _git(repo, "show-ref", "--verify", "--hash", ref) if ref.startswith("refs/") else ref
+        tip = _git(repo, "rev-parse", "--verify", target + "^{commit}")
     except (OSError, ValueError):
         return None
     if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", tip):
@@ -159,25 +190,142 @@ def _current_ancestry(check):
 
 def _gate_snapshot(record):
     # Compare only evidence used here. JSON distinguishes a false flag from exit code zero.
-    keys = ("id", "repo", "branch", "expected_sha", "head", "exit", "dirty", "flake", "rerun")
+    keys = ("id", "repo", "branch", "expected_sha", "head", "exit", "dirty", "flake", "rerun", "rerun_of",
+            "cut", "started", "dropped")
     return json.dumps({key: record[key] for key in keys if key in record}, sort_keys=True)
 
 
 def _checkout_head(repo):
     try:
-        return subprocess.check_output(
-            ["git", "-C", repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+        sha, ref = subprocess.check_output(
+            ["git", "-C", repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"],
             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
-            env=_offline_env(), timeout=3).splitlines()
-    except (OSError, subprocess.SubprocessError):
+            env=_offline_env(), timeout=3).removesuffix("\n").split("\n")
+        branch = gate._branch_name(ref)
+        return [sha, branch] if branch else [sha]
+    except (OSError, ValueError, subprocess.SubprocessError):
         return []
+
+
+def _matches_job(record, job, attempt):
+    return (record.get("id") == attempt and record.get("repo") == job["repo"]
+            and record.get("branch", job["branch"]) == job["branch"]
+            and record.get("expected_sha", job["expected_sha"]) == job["expected_sha"])
+
+
+def _terminal(record, job):
+    code = record.get("exit")
+    if record.get("head") != job["expected_sha"] or type(code) is not int or not 0 <= code <= 255:
+        return False
+    # A queued job dropped before it ran cannot prove any HEAD.
+    if record.get("dropped", False) is not False:
+        return False
+    cut = record.get("cut")
+    if cut is None or cut is False:
+        return True  # A command can also return a reserved exit code on its own.
+    # Only an uncut command can trigger a load retry (gate._close).
+    if not isinstance(cut, str) or "flake" in record or "rerun" in record:
+        return False
+    return code == {gate.CUT_WALL: 124, gate.CUT_DIED: 125, gate.CUT_LOCK: 126,
+                    gate.CUT_CALLER: gate.CALLER_EXIT}.get(cut)
+
+
+def _final_attempt(record, retry):
+    """Only a failed original can have a withdrawn retry. A retry cannot spawn another."""
+    if "flake" not in record and "rerun" not in record:
+        return True
+    target = record.get("rerun")
+    return (not retry and record.get("flake") == gate.NOT_RERUN
+            and type(record.get("exit")) is int and record["exit"] > 0
+            and isinstance(target, str) and gate.ID.fullmatch(target) is not None
+            and target != record["id"])
+
+
+def _queue_agrees(root, job, gid, result):
+    """A matching queue entry can disappear during normal result delivery."""
+    try:
+        entry = gate._load(gate._queue(root) / f"{gid}.json", strict=True)
+    except (gate.GateError, RecursionError):
+        return False
+    return entry is None or (_matches_job(entry, job, gid)
+                             and entry.get("rerun_of") == result.get("rerun_of"))
+
+
+def _withdrawn(result):
+    """gate._left acknowledges withdrawal before start, without proving a check."""
+    return (result is not None and result.get("flake") == gate.NOT_RERUN and "rerun" not in result
+            and result.get("cut") == gate.CUT_CALLER and type(result.get("exit")) is int
+            and result["exit"] == gate.CALLER_EXIT and result.get("started", False) is None
+            and result.get("head", False) is None)
+
+
+def _withdrawal_evidence(root, job, retry):
+    """A withdrawn retry leaves a receipt before its queue entry is removed."""
+    try:
+        receipt = gate._load(gate.result_path(root, retry), strict=True)
+        if receipt is None:
+            # A retained original can stand alone, but a pending retry cannot.
+            entry = gate._load(gate._queue(root) / f"{retry}.json", strict=True)
+            return "absent" if entry is None else "mismatch"
+    except (gate.GateError, RecursionError):
+        return "mismatch"
+    if (_withdrawn(receipt) and _matches_job(receipt, job, retry)
+            and receipt.get("rerun_of") == job["job_id"]
+            and _queue_agrees(root, job, retry, receipt)):
+        return "confirmed"
+    return "mismatch"
+
+
+def _attempt(root, job, *, queued=False):
+    """Read both sides of a rerun. The selected ID alone does not prove the link."""
+    gid = job["job_id"]
+    attempt = gate.followed(root, gid)
+    result = gate._load(gate.result_path(root, attempt))
+    record = result if result is not None or not queued else gate.show(root, attempt)
+    # A checkpoint can capture the retry itself while it is queued. Validate
+    # the reverse link even if we did not reach this ID through followed().
+    retry = attempt != gid or "rerun_of" in (record or {})
+    original = gid if attempt != gid else (record or {}).get("rerun_of")
+    parent = None
+    if isinstance(original, str) and gate.ID.fullmatch(original) and original != attempt:
+        parent = gate._load(gate.result_path(root, original))
+    # A result can mask a conflicting entry that appeared after capture.
+    # Recheck both IDs for a retry, without pinning unrelated queue changes.
+    agrees = ((parent is None or _queue_agrees(root, job, original, parent))
+              and (result is None or _queue_agrees(root, job, attempt, result)))
+    snapshot = (attempt, _gate_snapshot(parent or {}), _gate_snapshot(record or {}),
+                result is not None, agrees)
+    matches = bool(agrees and record and _matches_job(record, job, attempt))
+    valid = matches and _final_attempt(record, retry) and (
+        "exit" not in record if result is None else _terminal(record, job))
+    if valid and result is not None and result.get("flake") == gate.NOT_RERUN:
+        withdrawal = _withdrawal_evidence(root, job, result["rerun"])
+        snapshot += (withdrawal,)
+        valid = withdrawal != "mismatch"
+    withdrawn_from = None
+    if retry:
+        linked = bool(matches and parent and _matches_job(parent, job, original) and _terminal(parent, job)
+                      and parent["exit"] > 0 and "rerun_of" not in parent
+                      and parent.get("rerun") == attempt and record.get("rerun_of") == original)
+        valid = valid and linked and parent.get("flake") == gate.FLAKE
+        if linked and parent.get("flake") == gate.NOT_RERUN and _withdrawn(result):
+            withdrawn_from = original
+    return snapshot, record, valid, withdrawn_from
+
+
+def settled(root, job):
+    """Retire an inherited pin only on stable terminal evidence for its candidate."""
+    try:
+        snapshot, _, valid, _ = _attempt(root, job)
+        return valid and _attempt(root, job)[0] == snapshot
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def _observe(root, job, running, *, snapshots=None):
     gid, repo, sha = job["job_id"], job["repo"], job["expected_sha"]
-    current = gate.followed(root, gid)
-    record = gate.show(root, current)
-    snapshot = _gate_snapshot(record) if record else None
+    snapshot, record, valid, withdrawn_from = _attempt(root, job, queued=True)
+    current = snapshot[0]
     tracking = _tracking(repo, sha)
     head = _checkout_head(repo)
     if snapshots is not None:
@@ -191,58 +339,101 @@ def _observe(root, job, running, *, snapshots=None):
         return evidence
     # Git comparisons can outlive a result or a rerun. A changed observation cannot
     # settle the instruction, even if the original candidate is on the tracking ref.
-    latest = gate.show(root, current)
-    if not latest or _gate_snapshot(latest) != snapshot or gate.followed(root, gid) != current:
+    if _attempt(root, job, queued=True)[0] != snapshot:
         evidence.update(state="mismatch", changed=True)
         return evidence
-    if (record.get("id") != current or record.get("repo") != repo
-            or record.get("branch", job["branch"]) != job["branch"]
-            or record.get("expected_sha", sha) != sha):
+    if not valid:
         evidence["state"] = "mismatch"
+        if withdrawn_from:
+            evidence["withdrawn_from"] = withdrawn_from
     elif "exit" in record:
         code = record["exit"]
-        if record.get("head") != sha or type(code) is not int or not 0 <= code <= 255:
-            evidence["state"] = "mismatch"
-        else:
-            evidence.update(state="passed" if code == 0 else "failed", exit=code)
-            dirty = record.get("dirty")
-            if isinstance(dirty, dict):
-                counts = [dirty.get(k) for k in ("start", "end")]
-                if any(type(n) is int and n > 0 for n in counts):
-                    evidence["clean_check"] = False
-                elif all(type(n) is int and n == 0 for n in counts):
-                    evidence["clean_check"] = True
+        evidence.update(state="passed" if code == 0 else "failed", exit=code)
+        dirty = record.get("dirty")
+        if isinstance(dirty, dict):
+            counts = [dirty.get(k) for k in ("start", "end")]
+            if any(type(n) is int and n > 0 for n in counts):
+                evidence["clean_check"] = False
+            elif all(type(n) is int and n == 0 for n in counts):
+                evidence["clean_check"] = True
     else:
         evidence["state"] = "running" if current in running else "queued"
     return evidence
 
 
 _SHA = re.compile(r"[0-9a-f]{7,64}")
-_LAND = re.compile(r"^(?:[-*]\s+|[0-9]+\.\s+)?(?:land|merge|push|publish)\b\s*", re.I)
+_LAND = re.compile(r"^(?:(?:[-*+]|[0-9]+[.)])\s+)?(?:land|merge|push|publish)\b\s*", re.I)
 _TARGET = re.compile(r"[\w][\w./-]*")
-_THEN = re.compile(r"\s*(?:[,;.] +(?:and +|then +)?| +(?:and +(?:then +)?|then +))", re.I)
+_CODE_SPAN = re.compile(r"`[^`]+`")
+_CONNECTOR = r"(?:and +(?:then +)?|then +)"
+_THEN = re.compile(rf"\s*(?:(?:[,;]|(?<!\.)\.) +{_CONNECTOR}?| +{_CONNECTOR})", re.I)
 
 
-def _completed(target, jobs, cwd, comparisons=None):
+class _LandingRefs:
+    """Mutable names used to select a landing, checked again before reporting."""
+
+    def __init__(self):
+        self.repositories = {}
+        self.abbreviations = {}
+
+    def same_repository(self, cwd, repo):
+        key = gate.repo_key(str(cwd))
+        if gate.repo_key(repo) != key:
+            return False
+        self.repositories.setdefault(str(cwd), key)
+        self.repositories.setdefault(repo, key)
+        return True
+
+    def matches(self, repo, sha, expected):
+        if sha == expected:
+            return True
+        # A job or branch tip with a matching prefix does not establish
+        # which commit Git would select for that abbreviation.
+        if not expected or not expected.startswith(sha) or _local_tip(repo, sha) != expected:
+            return False
+        self.abbreviations.setdefault((repo, sha), expected)
+        return True
+
+    def recheck(self):
+        for path, key in self.repositories.items():
+            if gate.repo_key(path) != key:
+                raise ValueError("repository changed during inspection. Inspect the handoff and gate results again")
+        for (repo, sha), expected in self.abbreviations.items():
+            if _local_tip(repo, sha) != expected:
+                raise ValueError("commit changed during inspection. Inspect the handoff and gate results again")
+
+
+def _completed(target, jobs, cwd, comparisons=None, refs=None):
     """Return True only for the exact target. Do not infer landing proof from exit 0."""
-    names = target.rstrip(".").replace("`", "").split()
-    if not names or len(names) > 2 or any(not _TARGET.fullmatch(n) for n in names):
+    # A code span may quote a name, a commit, or the pair. Removing arbitrary
+    # backticks or a trailing Git range can turn another target into a landed one.
+    target = target.removesuffix(".")
+    if _CODE_SPAN.fullmatch(target):
+        target = target[1:-1]
+    names = [n[1:-1] if _CODE_SPAN.fullmatch(n) else n for n in target.split()]
+    if not names or len(names) > 2 or any(not _TARGET.fullmatch(n) or n.endswith(".") for n in names):
         return None
     name = names[0]
     sha = names[-1] if _SHA.fullmatch(names[-1]) else None
     if len(names) == 2 and not sha:
         return None
+    refs = refs if refs is not None else _LandingRefs()
     matches = [j for j in jobs if name in (j["job_id"], j["branch"])
                or (name == sha and j["expected_sha"].startswith(sha))]
     if matches:
         if len(matches) != 1:
             return None
         job = matches[0]
-        if sha and not job["expected_sha"].startswith(sha):
+        if sha and not refs.matches(job["repo"], sha, job["expected_sha"]):
             return None
+        # Cross-repository jobs can be named by ID or by branch and commit
+        # together. A lone name can also identify work in the current repo.
+        if len(names) == 1 and name != job["job_id"]:
+            if not refs.same_repository(cwd, job["repo"]):
+                return None
         if comparisons is not None and "tracking" in job:
             comparisons.append(job["tracking"])
-        if job["state"] in ("mismatch", "unavailable"):
+        if job["state"] not in ("passed", "failed"):
             return None
         if job["on_origin_main"] is True and (sha or not job["moved"]):
             return True
@@ -259,29 +450,20 @@ def _completed(target, jobs, cwd, comparisons=None):
     tracking = _tracking(cwd, ref)
     if comparisons is not None:
         comparisons.append(tracking)
-    if sha and not (tracking["target_sha"] or "").startswith(sha):
+    if sha and ref != sha and not refs.matches(cwd, sha, tracking["target_sha"]):
         return None
     return True if _current_ancestry(tracking) is True else None
 
 
-def _next(text, jobs, cwd, comparisons=None):
+def _next(text, jobs, cwd, comparisons=None, refs=None):
     from agentik_core import continuity
-    lines = iter(continuity.prose(text).splitlines())
-    for line in lines:
-        if line.rstrip() == charter.NEXT_ACT:
-            break
-    for line in lines:
-        if line.startswith("## "):
-            break
-        action = re.sub(r"^RESPAWN\b[:.]?\s*", "", line.strip())
-        if not action or action.lower().startswith("- [x]"):
-            continue
+    for action in charter.instructions(continuity.prose(text)):
         while action:
             verb = _LAND.match(action)
             if not verb:
                 return action
             pieces = _THEN.split(action[verb.end():], maxsplit=1)
-            result = _completed(pieces[0], jobs, cwd, comparisons)
+            result = _completed(pieces[0], jobs, cwd, comparisons, refs)
             if re.search(r"\b(?:push|publish)\b", verb.group(), re.I):
                 return f"Reconcile the destination and commit with a fresh remote receipt before {action}"
             if result is False:
@@ -293,8 +475,9 @@ def _next(text, jobs, cwd, comparisons=None):
     return None
 
 
-def _recheck_evidence(root, cwd, comparisons, jobs, snapshots):
+def _recheck_evidence(root, cwd, comparisons, jobs, snapshots, refs):
     """Only recheck inputs consulted to resolve the action. Other jobs may finish."""
+    refs.recheck()
     for check in comparisons:
         job = next((j for j in jobs if j["tracking"] is check), None)
         repo = job["repo"] if job else cwd
@@ -308,16 +491,37 @@ def _recheck_evidence(root, cwd, comparisons, jobs, snapshots):
             if _local_tip(repo, check["ref"]) != check["ref_sha"]:
                 raise ValueError(changed)
         if job and job["state"] not in ("mismatch", "unavailable"):
-            gid, attempt = job["job_id"], job["attempt_id"]
-            snapshot, head = snapshots[gid]
+            snapshot, head = snapshots[job["job_id"]]
             if _checkout_head(repo) != head:
                 raise ValueError(changed)
-            latest = gate.show(root, attempt)
-            if not latest or _gate_snapshot(latest) != snapshot or gate.followed(root, gid) != attempt:
+            if _attempt(root, job, queued=True)[0] != snapshot:
                 raise ValueError(changed)
+
+
+def _fresh_charter(root, env, cwd):
+    """Use the launch's pinned directory or the standalone default under the same path rules."""
+    directory = charter.DEFAULT_DIR
+    if env.get("AGENTIK_CHAIN_GEN"):
+        from . import codex_chain
+        gen = int(env["AGENTIK_CHAIN_GEN"])
+        folder = home(root, env.get("AGENTIK_CHAIN"))
+        if folder is None:
+            raise ValueError("missing Codex chain. Check the launch before resuming")
+        launch = codex_chain._launch(folder, gen, cwd)
+        if launch.get("incoming", gen > 1) is not False:
+            raise ValueError("missing predecessor handoff. Restore AGENTIK_HANDOFF before resuming")
+        directory = launch.get("charter_dir")
+    if not charter.codex_directory(cwd, directory):
+        raise ValueError("check the repository-relative charter directory and remove symbolic links")
+    note = charter.newest(Path(cwd) / directory)
+    if note is not None and note.is_symlink():
+        raise ValueError("choose a regular charter file instead of a symbolic link")
+    return note
 
 
 def inspect(env, cwd, handoff=None, requested=(), *, report=None):
+    if env.get(gate.PRIVATE_MARK) and (not handoff or report):
+        raise ValueError("Private assignment active. Use its supervisor for progress and the next action.")
     root = config.state_dir(env)
     source = handoff or env.get("AGENTIK_HANDOFF")
     if report and (handoff or requested or not source or not env.get("AGENTIK_CHAIN_GEN")):
@@ -325,11 +529,6 @@ def inspect(env, cwd, handoff=None, requested=(), *, report=None):
     inherited = []
     recovery = dict(committed=None, handoff_published=None, acknowledged=None,
                     first_action=None, stopped=None)
-    if not source and int(env.get("AGENTIK_CHAIN_GEN") or 0) > 1:
-        from . import codex_chain
-        folder = home(root, env.get("AGENTIK_CHAIN"))
-        if not folder or codex_chain._launch(folder, int(env["AGENTIK_CHAIN_GEN"]), cwd).get("incoming", True):
-            raise ValueError("missing predecessor handoff. Restore AGENTIK_HANDOFF before resuming")
     if source:
         path = Path(source)
         data = gate._load(path, strict=True)
@@ -340,7 +539,8 @@ def inspect(env, cwd, handoff=None, requested=(), *, report=None):
         if (type(gen) is not int or gen < 1 or path.name != f"handoff-gen-{gen}.json"
                 or not isinstance(rel, str)):
             raise ValueError("invalid handoff")
-        if not handoff and env.get("AGENTIK_CHAIN_GEN"):
+        current = not handoff and bool(env.get("AGENTIK_CHAIN_GEN"))
+        if current:
             folder = home(root, env.get("AGENTIK_CHAIN"))
             if not folder or path.parent != folder or gen + 1 != int(env["AGENTIK_CHAIN_GEN"]):
                 raise ValueError("this handoff does not precede the current launch")
@@ -361,15 +561,17 @@ def inspect(env, cwd, handoff=None, requested=(), *, report=None):
         inherited = validate(data.get("pending_gate_jobs"))
         recovery.update(committed=data["commit_sha"], handoff_published=gen)
     else:
-        note = charter.newest(Path(cwd) / charter.DEFAULT_DIR)
-        text = charter._read_regular(note)[0].decode() if note else ""
+        note = _fresh_charter(root, env, cwd)
+        raw = charter._read_regular(note)[0] if note else b""
+        text = raw.decode()
     from agentik_core import continuity
     identities = capture(root, env, requested, inherited)
     running = set(gate._running_ids(root))
     snapshots = {}
     jobs = [_observe(root, j, running, snapshots=snapshots) for j in identities]
     comparisons = []
-    action = _next(text, jobs, cwd, comparisons)
+    refs = _LandingRefs()
+    action = _next(text, jobs, cwd, comparisons, refs)
     advice = None
     if source:
         from . import recovery as receipts
@@ -377,14 +579,24 @@ def inspect(env, cwd, handoff=None, requested=(), *, report=None):
         def recheck():
             # Gate comparisons and report reads can outlive the checkpoint.
             # Check the same inputs before showing or extending a receipt.
-            _recheck_evidence(root, cwd, comparisons, jobs, snapshots)
+            _recheck_evidence(root, cwd, comparisons, jobs, snapshots, refs)
             if (_git(cwd, "rev-parse", "HEAD") != data["commit_sha"]
                     or _note(cwd, launch, rel) != raw
                     or receipts._digest(gate._load(path, strict=True)) != receipts._digest(data)):
                 raise ValueError("checkpoint changed during inspection. Check HEAD, charter and handoff again")
+            # A write verifies the launch under the report lock in observe.
+            if current and not report:
+                receipts.verify_successor(path.parent, data, cwd)
 
         recovery.update(receipts.observe(path.parent, data, action, report, env, cwd, recheck=recheck))
         advice = receipts.advice(recovery)
+    else:
+        # Without a handoff there is no receipt read to trigger the final checks.
+        # A newer charter can supersede the one we read even when its bytes match.
+        _recheck_evidence(root, cwd, comparisons, jobs, snapshots, refs)
+        if (_fresh_charter(root, env, cwd) != note
+                or (note is not None and charter._read_regular(note)[0] != raw)):
+            raise ValueError("charter changed during inspection. Inspect the current launch again")
     return {"chain": gate.environment_chain(env), "charter_path": str(note) if note else None,
             "next_act": action, "jobs": jobs,
             "recovery": recovery, "recovery_advice": advice, "comparisons": comparisons,
@@ -414,6 +626,8 @@ def lines(doc):
         flags = " · moved" if j["moved"] else ""
         if j.get("rerun"):
             flags += " · attempt " + j["rerun"]
+        if j.get("withdrawn_from"):
+            flags += " · retry withdrawn before checking a commit · original " + j["withdrawn_from"]
         if j.get("changed"):
             flags += " · gate evidence changed during inspection, inspect again"
         if j.get("clean_check") is False:

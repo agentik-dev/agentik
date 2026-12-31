@@ -1,8 +1,8 @@
-"""Git selection for the state store's one repository identity read.
+"""Git selection from independent registration or for a store identity read.
 
-This lookup has no independently registered common directory. Keep Git's checkout
-discovery, including separate metadata and linked worktrees. Its answer identifies
-a store row only and cannot authorize another Git operation.
+The store's identity lookup has no independently registered common directory.
+It keeps Git's checkout discovery, including separate metadata and linked worktrees.
+Its answer identifies a store row only and cannot authorize another Git operation.
 """
 import os
 import stat
@@ -28,6 +28,144 @@ def _has(folder, name):
 def _shape(folder):
     return _has(folder, "HEAD") and (
         _has(folder, "commondir") or _has(folder, "objects") and _has(folder, "refs"))
+
+
+class RegistrationRefused(Exception):
+    """The registered paths do not identify one working checkout."""
+
+
+def _registration_path(directory, name):
+    """Git writes a path and a final newline. Relative paths start here."""
+    path = os.path.join(directory, name)
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise RegistrationRefused("expected a regular " + name + " record")
+    with open(path, "rb") as record:
+        raw = record.read(65537)
+    if len(raw) > 65536 or b"\0" in raw:
+        raise RegistrationRefused("invalid " + name + " record")
+    raw = raw.removesuffix(b"\n").removesuffix(b"\r")
+    if not raw:
+        raise RegistrationRefused("empty " + name + " record")
+    return os.path.join(directory, os.fsdecode(raw))
+
+
+def _directory_stat(path, entry):
+    """Resolve a directory without letting the kernel follow a working symlink."""
+    if entry is None or not stat.S_ISLNK(entry.st_mode):
+        return os.stat(path)
+
+    # Even lstat follows intermediate links, including one before a trailing
+    # slash or dot. Inspect one component at a time, expanding other links
+    # relative to their containing directory before processing any '..'.
+    directory = os.sep
+    pending = path.split(os.sep)[::-1]
+    links = 0
+    while pending:
+        name = pending.pop()
+        if not name:
+            continue
+        child = os.path.join(directory, name)
+        info = os.lstat(child)
+        if stat.S_ISDIR(info.st_mode):
+            directory = child
+            continue
+        if not stat.S_ISLNK(info.st_mode):
+            raise NotADirectoryError(child)
+        if os.path.samestat(info, entry):
+            raise RegistrationRefused("metadata path uses the checkout pointer")
+        links += 1
+        if links > 40:
+            raise RegistrationRefused("too many links in registration path")
+        target = os.readlink(child)
+        if os.path.isabs(target):
+            directory = os.sep
+        pending.extend(reversed(target.split(os.sep)))
+    return os.stat(directory)
+
+
+def _backlink_matches(directory, top, working, entry):
+    parent, leaf = os.path.split(_registration_path(directory, "gitdir"))
+    try:
+        if not os.path.samestat(_directory_stat(parent, entry), working):
+            return False
+    except (FileNotFoundError, NotADirectoryError):
+        # A stale path elsewhere cannot identify this existing top.
+        return False
+    if leaf == ".git":
+        return True
+    # Accept a spelling alias only if this volume maps it to the same
+    # entry. A hard link with a different name is ambiguous.
+    if (entry is None or entry.st_nlink != 1 or leaf.lower() != ".git"
+            or not os.path.samestat(os.lstat(os.path.join(top, leaf)), entry)):
+        raise RegistrationRefused("invalid worktree backlink")
+    return True
+
+
+def _registered_directory(common, top):
+    # Inspect the entry itself only. In a linked checkout even its target
+    # can change independently of the registration.
+    dot = os.path.join(top, ".git")
+    try:
+        entry = os.lstat(dot)
+    except FileNotFoundError:
+        entry = None
+
+    source = _directory_stat(common, entry)
+    working = os.stat(top)
+    if (not stat.S_ISDIR(source.st_mode) or not stat.S_ISDIR(working.st_mode)
+            or os.path.samestat(source, working)
+            or _has(common, "commondir")
+            or not stat.S_ISREG(os.lstat(os.path.join(common, "HEAD")).st_mode)
+            or not all(stat.S_ISDIR(os.lstat(os.path.join(common, name)).st_mode)
+                       for name in ("objects", "refs"))):
+        raise RegistrationRefused("expected a working top and a common Git directory")
+
+    selected = None
+    if entry is not None and stat.S_ISDIR(entry.st_mode):
+        if not os.path.samestat(entry, source):
+            raise RegistrationRefused("the primary metadata directory differs")
+        selected = dot
+
+    if _has(common, "worktrees"):
+        registrations = os.path.join(common, "worktrees")
+        if not stat.S_ISDIR(os.lstat(registrations).st_mode):
+            raise RegistrationRefused("expected a worktrees directory")
+        for name in os.listdir(registrations):
+            directory = os.path.join(registrations, name)
+            if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                raise RegistrationRefused("expected a worktree registration directory")
+            if not _backlink_matches(directory, top, working, entry):
+                continue
+            if selected is not None:
+                raise RegistrationRefused("ambiguous checkout registration")
+            shared = _registration_path(directory, "commondir")
+            if (not os.path.samestat(_directory_stat(shared, entry), source)
+                    or not stat.S_ISREG(os.lstat(os.path.join(directory, "HEAD")).st_mode)):
+                raise RegistrationRefused("inconsistent worktree metadata")
+            selected = directory
+    if selected is None:
+        raise RegistrationRefused("no registration for this working top")
+    return selected
+
+
+def registered_checkout(common, top):
+    """Return (git_dir, work_tree) as filesystem strings or raise RegistrationRefused.
+
+    The caller must independently know the registered absolute paths, including
+    that top is a working checkout, and establish authorization separately.
+    This checks their association only. A path from discovery or identity_read
+    is insufficient. Separate primary metadata needs evidence outside this
+    interface. A linked checkout needs only the common directory's records.
+    """
+    try:
+        if common is None or top is None:
+            raise RegistrationRefused("both registration paths are required")
+        common, top = os.fsdecode(common), os.fsdecode(top)
+        if not os.path.isabs(common) or not os.path.isabs(top):
+            raise RegistrationRefused("registration paths must be absolute")
+        return _registered_directory(common, top), top
+    except (OSError, ValueError) as exc:
+        raise RegistrationRefused("cannot read checkout registration") from exc
 
 
 class IdentityRefused(Exception):

@@ -616,10 +616,6 @@ class CLI(unittest.TestCase):
         self.assertIn("mode=bluf", r.stdout)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ---------------------------------------------------------------------------
 # v0.4.1: regressions for the adversarial-review findings (docs/config-layers.md)
 # ---------------------------------------------------------------------------
@@ -828,7 +824,8 @@ class CLIv041(unittest.TestCase):
             self.env.pop(k, None)
 
     def run_cli(self, *args, **kw):
-        env = dict(self.env); env.update(kw.get("env", {}))
+        env = dict(self.env)
+        env.update(kw.get("env", {}))
         return subprocess.run([sys.executable, RESOLVER] + list(args) + ["--plugin-root", PLUGIN],
                               capture_output=True, text=True, env=env)
 
@@ -918,7 +915,7 @@ class V043Paths(unittest.TestCase):
         alt_home = _case_variant(self.fx.home)
         if alt_home:
             os.makedirs(os.path.join(self.fx.project, ".git"), exist_ok=True)
-            plain = self.fx.doc("b.md")
+            self.fx.doc("b.md")
             alt_doc = os.path.join(alt_home, "code", "proj", "b.md")
             res = rc.resolve(target=alt_doc, plugin_root=PLUGIN, env=self.fx.env(), walk_from=self.fx.root)
             self.assertNotEqual(rc.path_key(res.project), rc.path_key(self.fx.home))
@@ -963,7 +960,8 @@ class V043Merge(unittest.TestCase):
         self.assertTrue(any("not a known profile" in w for w in res.warnings))
 
     def test_set_glob_values_are_literal(self):
-        ns = type("A", (), {})(); ns.mode = ns.profile = ns.context = None
+        ns = type("A", (), {})()
+        ns.mode = ns.profile = ns.context = None
         ns.set = ["gate.include=**/*.md", "gate.exclude=*.tmp.md", "gate.allow=[a-z"]
         ov = rc.parse_overrides(ns)
         self.assertEqual(ov["gate"]["include"], ["**/*.md"])
@@ -1059,3 +1057,7 @@ class NeverCompress(unittest.TestCase):
                 text = " ".join(f.read().split())
             for phrase in ("error messages", "security findings", "user quotes", "numbers with units"):
                 self.assertIn(phrase, text, path)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -286,7 +286,7 @@ class UpdateAncestry(SuitePlaneBase):
         out, err = self.assertNothingRan("--yes")
         self.assertEqual(out, "")
         self.assertIn("ancestry: refused: not-ancestor: " + KEY, err)
-        self.assertIn("update --dry-run", err.splitlines()[-1])
+        self.assertIn("update --host claude --dry-run", err.splitlines()[-1])
 
     def test_update_refuses_a_format_1_root_ledger(self):
         self.install(self.imported(ledger=LEDGER_1))
@@ -321,7 +321,7 @@ class UpdateAncestry(SuitePlaneBase):
                 findings = "\n".join(doc["error"]["findings"])
                 self.assertIn("not-ancestor: " + KEY, findings)
                 self.assertIn("root-ledger: DECISIONS.md", findings)
-                self.assertIn("update --dry-run", doc["error"]["remedy"])
+                self.assertIn("update --host claude --dry-run", doc["error"]["remedy"])
                 self.assertEqual(said(err), [])
 
     def test_unreadable_input_is_2(self):
@@ -470,7 +470,7 @@ class UpdateAncestry(SuitePlaneBase):
         self.assertEqual(len(doc["ran"]), 1)
         self.assertIn("root-ledger: DECISIONS.md", doc["error"]["findings"][0])
         self.assertIn("installed nothing from it", doc["error"]["message"])
-        self.assertIn("update --dry-run", doc["error"]["remedy"])
+        self.assertIn("update --host agy --dry-run", doc["error"]["remedy"])
         self.assertEqual(self.installed_from(), [])
 
     def test_a_refused_pull_leaves_no_moved_plugin_without_its_command(self):

@@ -57,6 +57,7 @@ import sys
 
 import reqlint
 
+from . import options
 from .intake import Refusal, error_object, holder_of, is_live, shown_path, within
 
 SCHEMA = "agentik.spec.status-check/1"
@@ -203,21 +204,14 @@ def scan(start, strict=False):
     return waiting, unreadable
 
 
-def repo_value(argv, i, word, repo):
-    """(DIR, next index) of `--repo` at `argv[i]`, in either form, as the store's verbs read
-    it; a Refusal where it is given twice or has no value, an empty one among them, so that no
-    form with `--repo` reads the working folder. Both forms of `status` parse it here."""
-    from .allocation import _value
+def repo_value(arg, repo):
+    """An empty --repo must never select the working folder."""
     if repo is not None:
         raise Refusal("%s is given twice; agentik spec status --help" % REPO)
-    try:
-        value, i = _value(argv, i, word, REPO)
-    except Refusal as exc:
-        raise Refusal(exc.message.replace("agentik spec allocation --help",
-                                          "agentik spec status --help"))
-    if value == "":
+    value = arg.require("status", Refusal)
+    if not value:
         raise Refusal("%s needs a value; agentik spec status --help" % REPO)
-    return value, i
+    return value
 
 
 def start_of(repo):
@@ -275,26 +269,20 @@ def parse_args(argv, sending=False):
     `sending`; a Refusal for a usage error."""
     check = as_json = False
     repo = send = None
-    i = 0
-    while i < len(argv):
-        word = argv[i]
-        if word == "--check" and not check:
-            check, i = True, i + 1
-        elif word == "--json" and not as_json:
-            as_json, i = True, i + 1
-        elif word.split("=", 1)[0] == REPO:
-            repo, i = repo_value(argv, i, word, repo)
-        elif word.split("=", 1)[0] == SEND:
+    for arg in options.parse("status", argv).items:
+        word, name = arg.word, arg.name
+        if name == "--check" and not check:
+            check = True
+        elif name == "--json" and not as_json:
+            as_json = True
+        elif name == REPO:
+            repo = repo_value(arg, repo)
+        elif name == SEND:
             if send is not None:
                 raise Refusal("%s is given twice; agentik spec status --help" % SEND)
-            if word == SEND:
-                if i + 1 >= len(argv) or not argv[i + 1] or argv[i + 1].startswith("-"):
-                    raise Refusal("%s needs a checkout; agentik spec status --help" % SEND)
-                send, i = argv[i + 1], i + 2
-            else:
-                send, i = word.split("=", 1)[1], i + 1
-                if not send:
-                    raise Refusal("%s needs a checkout; agentik spec status --help" % SEND)
+            if not arg.value or (word == SEND and arg.value.startswith("-")):
+                raise Refusal("%s needs a checkout; agentik spec status --help" % SEND)
+            send = arg.value
         elif PLAIN.match(word):
             raise Refusal("status takes no word `%s`; agentik spec status --help" % word)
         else:
@@ -427,32 +415,24 @@ def send_lines(start, waiting, checkout, env):
 def parse_states(argv):
     """(key or None, the --statements values, as_json, write, DIR or None) of the states'
     form; a Refusal for a usage error."""
-    from .allocation import _value
     words, files, as_json, write, repo = [], [], False, False, None
-    i = 0
-    while i < len(argv):
-        word = argv[i]
-        name = word.split("=", 1)[0]
-        if word == "--json" and not as_json:
-            as_json, i = True, i + 1
-        elif word == "--write" and not write:
-            write, i = True, i + 1
+    for arg in options.parse("status", argv).items:
+        word, name = arg.word, arg.name
+        if name == "--json" and not as_json:
+            as_json = True
+        elif name == "--write" and not write:
+            write = True
         elif name == "--statements":
-            try:
-                value, i = _value(argv, i, word, name)
-            except Refusal as exc:
-                raise Refusal(exc.message.replace("agentik spec allocation --help",
-                                                  "agentik spec status --help"))
+            value = arg.require("status", Refusal)
             if value == "-" and "-" in files:
                 raise Refusal("--statements - reads standard input once, and it is given twice")
             files.append(value)
         elif name == REPO:
-            repo, i = repo_value(argv, i, word, repo)
-        elif word.startswith("-"):
+            repo = repo_value(arg, repo)
+        elif name is not None:
             raise Refusal("no option `%s`; agentik spec status --help" % reqlint.shown(word))
         else:
             words.append(word)
-            i += 1
     if len(words) > 1:
         raise Refusal("status takes one key or none; agentik spec status --help")
     if as_json and write:
@@ -758,13 +738,14 @@ def run_states(argv, stdin):
     return 0, "".join(said_)
 
 
-def main(argv, out, err, stdin=None):
-    argv = list(argv)
-    if "--check" not in argv:
+def main(argv, out, err, stdin=None, env=None):
+    env = os.environ if env is None else env
+    argv = options.parse("status", argv)
+    if not argv.check:
         try:
             code, text = run_states(argv, stdin if stdin is not None else sys.stdin.buffer)
         except Refusal as exc:
-            if "--json" in argv:
+            if argv.json:
                 reqlint.write(out, error_object(STATES_SCHEMA, exc))
             reqlint.write(err, "status: %s\n" % exc.message)
             return 2
@@ -775,7 +756,7 @@ def main(argv, out, err, stdin=None):
         start = start_of(repo)
         waiting, unreadable = scan(start, repo is not None)
     except Refusal as exc:
-        if "--json" in argv:
+        if argv.json:
             reqlint.write(out, error_object(SCHEMA, exc))
         reqlint.write(err, "status: %s\n" % exc.message)
         return 2
@@ -800,7 +781,7 @@ def main(argv, out, err, stdin=None):
     if send is None:
         return 0
     try:
-        sent = send_lines(start, waiting, send, os.environ)
+        sent = send_lines(start, waiting, send, env)
     except Refusal as exc:
         reqlint.write(err, "status: %s\n" % exc.message)
         return 2

@@ -1062,52 +1062,74 @@ def write(stream, text):
     stream.write(text)
 
 
-def main(argv=None, out=None, err=None):
+class Arguments:
+    """Separate file names from flags before selecting help or an error format."""
+
+    def __init__(self, argv):
+        self.files, self.logs = [], {}
+        self.as_json = self.help = False
+        self.version = argv == ["--version"]
+        self.error = None
+        words = iter(argv)
+        positional = False
+        for word in words:
+            name, equals, value = word.partition("=")
+            if positional or not word.startswith("-") or word == "-":
+                self.files.append(word)
+            elif word == "--":
+                positional = True
+            elif word in ("-h", "--help"):
+                self.help = True
+            elif word == "--json" and not self.as_json:
+                self.as_json = True
+            elif name in ("--history", "--proposals"):
+                if not equals:
+                    value = next(words, None)
+                if name in self.logs:
+                    self.error = self.error or "%s is given twice; reqlint.py --help" % name
+                if value is None:
+                    what = "an intake" if name == "--history" else "a proposals"
+                    self.error = self.error or "%s names %s log" % (name, what)
+                self.logs[name] = value
+            else:
+                self.error = self.error or "no option `%s`; reqlint.py --help" % shown(word, 40)
+
+
+def main(argv=None, out=None, err=None, *, default_proposals=None):
     """The program: the exit code; stdout and stderr are plain text in UTF-8."""
-    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv is None:
+        argv = sys.argv[1:]
+    args = argv if isinstance(argv, Arguments) else Arguments(list(argv))
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
-    as_json = "--json" in argv
+    as_json = args.as_json
     try:
-        if "-h" in argv or "--help" in argv:
+        if args.help:
             write(out, HELP)
             return 0
-        if argv == ["--version"]:
+        if args.version:
             write(out, "reqlint %s\n" % FORMAT)
             return 0
-        path, log, words, seen_json = None, None, list(argv), False
-        proposals_log = None
-        while words:
-            word = words.pop(0)
-            if word == "--json" and not seen_json:
-                seen_json = True
-            elif word == "--history" and log is None:
-                if not words:
-                    raise Usage("--history names an intake log")
-                log = words.pop(0)
-            elif word == "--proposals":
-                if proposals_log is not None:
-                    raise Usage("--proposals is given twice; reqlint.py --help")
-                if not words:
-                    raise Usage("--proposals names a proposals log")
-                proposals_log = words.pop(0)
-            elif word.startswith("-") and word != "-":
-                raise Usage("no option `%s`; reqlint.py --help" % shown(word, 40))
-            elif path is None:
-                path = word
-            else:
-                raise Usage("one requirements file at a time; reqlint.py --help")
+        if args.error:
+            raise Usage(args.error)
+        if len(args.files) > 1:
+            raise Usage("one requirements file at a time; reqlint.py --help")
+        path = args.files[0] if args.files else None
+        log = args.logs.get("--history")
+        proposals_log = args.logs.get("--proposals")
         if path is None:
             raise Usage("name a requirements file; reqlint.py --help")
         text = read_text(path, "requirements file")
         log_text = read_text(log, "intake log") if log is not None else None
-        proposals_data = read_bytes(proposals_log, "proposals log") \
-            if proposals_log is not None else None
         doc = parse(text)
         # a log's key is compared only with a key of the right form, so a file with a bad key
         # shows its `key` finding
         key = doc.value("key")
         key = key if key and KEY_VALUE.match(key) else None
+        if proposals_log is None and default_proposals is not None:
+            proposals_log = default_proposals(path, key)
+        proposals_data = (read_bytes(proposals_log, "proposals log")
+                          if proposals_log is not None else None)
         history = proposals = None
         if log_text is not None:
             try:

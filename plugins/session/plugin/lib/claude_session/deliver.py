@@ -1058,6 +1058,17 @@ def each(repo, name, s, found, root, env, dry):
 
 
 def turn(arg, root, env, dry=False, would=False):
+    from agentik_core import activation
+    if dry or not env.get("HOME"):
+        return _turn(arg, root, env, dry, would)
+    try:
+        with activation.exclusive(env):
+            return _turn(arg, root, env, dry, would)
+    except OSError as err:
+        return "install %s: held install: %s" % (os.path.basename(arg), err), 1
+
+
+def _turn(arg, root, env, dry=False, would=False):
     """One repo's install: (its line, its code). `would`: the publish line was a dry
     `would push`, read as pushed. With `--install` and no installable target, in a repository
     read as one (R35) or in one of components (`each`, R40), the line is red, exit 1, its reason
@@ -1086,8 +1097,14 @@ def turn(arg, root, env, dry=False, would=False):
         if code:
             return "install %s: red ancestry exit %d" % (name, code), code
         if found is not None:
+            if not dry and any(c[4] == "agentik" and c[5] in ("session", "harness") for c in found):
+                from agentik_core import activation
+                activation.require(env, explicit=True)
             return each(repo, name, s, found, root, env, dry)
         plug = plugin(_doc(blob(repo, s, ROOT_JSON)), env)
+        if not dry and plug and plug[1] == "agentik" and plug[0] in ("session", "harness"):
+            from agentik_core import activation
+            activation.require(env, explicit=True)
         agreed = bool(plug) and plug[3] is not None and plug[2] == plug[3]
         make = has_install(repo, s)
         steps = []

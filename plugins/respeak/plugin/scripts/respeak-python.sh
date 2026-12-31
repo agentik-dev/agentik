@@ -22,12 +22,12 @@
 #   [ -n "$RESPEAK_PY" ] || exit 2
 #
 # bash 3.2 compatible (macOS default).
-RESPEAK_PY_CANDIDATES="python3 /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.13 python3.12"
+RESPEAK_PY_CANDIDATES=(python3 /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.13 python3.12)
 
 respeak_find_python() {
   # $1 = python snippet the candidate must run cleanly
   local cand
-  for cand in $RESPEAK_PY_CANDIDATES; do
+  for cand in "${RESPEAK_PY_CANDIDATES[@]}"; do
     command -v "$cand" >/dev/null 2>&1 || continue
     "$cand" -c "$1" >/dev/null 2>&1 || continue
     printf '%s\n' "$cand"
@@ -38,7 +38,7 @@ respeak_find_python() {
 
 respeak_is_candidate() {
   local cand
-  for cand in $RESPEAK_PY_CANDIDATES; do
+  for cand in "${RESPEAK_PY_CANDIDATES[@]}"; do
     [ "$1" = "$cand" ] && return 0
   done
   return 1

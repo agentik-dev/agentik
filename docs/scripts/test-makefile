@@ -12,11 +12,15 @@
 # exports to a hook in a linked work tree; with them, `git init` would reinitialise the
 # caller's repository and mark it bare (scripts/test-git-env proves it does not).
 set -u
+unset CDPATH
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 site="$(cd "$(dirname "$0")/.." && pwd -P)"
 makefile="$(cd "$(dirname "${1:-$site/Makefile}")" && pwd -P)/$(basename "${1:-$site/Makefile}")"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+tmp="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 1
+[[ $tmp == "$base"/agentik.?????????? && -d $tmp && ! -L $tmp && -O $tmp ]] || exit 1
+[[ "$(CDPATH= cd -- "$tmp" && pwd -P)" == "$tmp" ]] || exit 1
+trap 'rm -rf "${tmp:?}"' EXIT
 py="$(command -v python3)"
 fail=0
 

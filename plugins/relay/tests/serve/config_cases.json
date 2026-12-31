@@ -1,0 +1,13 @@
+[
+  {"name":"scalar", "text":"relay:\n  serve: on\n", "ok":true, "enabled":true},
+  {"name":"flow section", "text":"relay: {serve: on}\n", "ok":true, "enabled":true},
+  {"name":"block settings", "text":"relay:\n  serve:\n    enabled: YES\n    look: 5\n", "ok":true, "enabled":true},
+  {"name":"flow settings", "text":"relay:\n  serve: {enabled: off, grace: 0.25}\n", "ok":true, "enabled":false},
+  {"name":"missing switch", "text":"relay:\n  serve:\n    look: 10\n", "ok":true, "enabled":false},
+  {"name":"bad switch", "text":"relay:\n  serve: sometimes\n", "ok":false},
+  {"name":"bad enabled", "text":"relay:\n  serve:\n    enabled: invalid\n", "ok":false},
+  {"name":"wrong shape", "text":"relay:\n  serve: [on]\n", "ok":false},
+  {"name":"block sequence", "text":"relay:\n  serve:\n    - on\n", "ok":false},
+  {"name":"list switch", "text":"relay:\n  serve:\n    enabled: [on]\n", "ok":false},
+  {"name":"duplicate", "text":"relay:\n  serve: off\n  serve: on\n", "ok":false}
+]

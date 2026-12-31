@@ -141,17 +141,37 @@ probe_checks() {
     echo "python: missing pyyaml=no"
   fi
 
-  # json_field <python expression over d> [arg]
+  # The selector and lookup value are data, including quotes in a path.
   json_field() {
     [ -n "$py" ] || return 0
     "$py" -B -c 'import json, os, sys
 try:
-    d = json.load(sys.stdin)
-    r = eval(sys.argv[1])
-except Exception:
-    r = None
-if r:
-    print(r)' "$@" 2>/dev/null
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+kind, key = sys.argv[1:]
+if kind == "manifest":
+    if isinstance(data, dict) and data.get("version"):
+        print(data["version"])
+    sys.exit()
+for row in data:
+    if not isinstance(row, dict):
+        continue
+    if kind == "market" and row.get("name") == key:
+        print(row.get("source", "?"), row.get("path") or row.get("repo")
+              or row.get("url") or row.get("installLocation", "?"))
+        break
+    if kind == "plugin" and row.get("id") == key:
+        print(row.get("version", "?"))
+        break
+    path = row.get("installPath")
+    if kind == "folder" and row.get("id") and isinstance(path, str):
+        try:
+            if os.path.samefile(path, key):
+                print(row["id"], row.get("version", "?"))
+                break
+        except (OSError, ValueError):
+            continue' "$@" 2>/dev/null
   }
 
   json_is_list() {
@@ -179,8 +199,7 @@ except Exception:
     if [ -n "$py" ] && ! printf '%s' "$mlist" | json_is_list; then
       echo "marketplace: unknown (unreadable marketplace list)"
     else
-      mkt_of() { printf '%s' "$mlist" | json_field \
-        '" ".join(str(x) for x in next((m.get("source", "?"), m.get("path") or m.get("repo") or m.get("url") or m.get("installLocation", "?")) for m in d if m.get("name") == "'"$1"'"))'; }
+      mkt_of() { printf '%s' "$mlist" | json_field market "$1"; }
       mkt="$(mkt_of "$new_mkt")"
       if [ -n "$mkt" ]; then
         echo "marketplace: $new_mkt $mkt"
@@ -198,10 +217,8 @@ except Exception:
       echo "plugin: unknown (unreadable plugin list)"
       inst="__unknown__"
     else
-      inst_of() { printf '%s' "$plist" | json_field \
-        'next(str(p.get("version", "?")) for p in d if p.get("id") == "'"$1"'")'; }
-      inst_at() { printf '%s' "$plist" | json_field \
-        'next("%s %s" % (p["id"], p.get("version", "?")) for p in d if isinstance(p, dict) and p.get("id") and isinstance(p.get("installPath"), str) and os.path.exists(p["installPath"]) and os.path.samefile(p["installPath"], sys.argv[2]))' "$1"; }
+      inst_of() { printf '%s' "$plist" | json_field plugin "$1"; }
+      inst_at() { printf '%s' "$plist" | json_field folder "$1"; }
       pid="respeak@$new_mkt"; note=""
       hit="$(inst_at "$root")"
       if [ -n "$hit" ]; then
@@ -212,7 +229,7 @@ except Exception:
       fi
       [ -n "$inst" ] && [ "$pid" = "respeak@$old_mkt" ] && note="; old id, use respeak@$new_mkt"
       if [ -n "$inst" ]; then
-        mver="$(json_field 'd.get("version")' < "$root/.claude-plugin/plugin.json")"
+        mver="$(json_field manifest "" < "$root/.claude-plugin/plugin.json")"
         echo "plugin: $pid $inst, manifest ${mver:-unknown}$note"
       else
         echo "plugin: not installed"
@@ -254,9 +271,8 @@ if [ "$probe" -eq 1 ]; then
 fi
 
 if [ -n "$py" ]; then
-  all_flag=""
-  [ "$all_rows" -eq 1 ] && all_flag="--all"
-  probe_checks | "$py" -B "$script_dir/respeak-plug.py" doctor-reading $all_flag ${gflags[@]+"${gflags[@]}"}
+  [ "$all_rows" -eq 1 ] && gflags+=(--all)
+  probe_checks | "$py" -B "$script_dir/respeak-plug.py" doctor-reading ${gflags[@]+"${gflags[@]}"}
   exit $?
 fi
 

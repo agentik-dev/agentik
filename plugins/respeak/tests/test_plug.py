@@ -234,7 +234,7 @@ class Config(Case):
         self.assertEqual(len({s["key"] for s in obj["settings"]}), len(obj["settings"]))
         mode = self.setting(obj, "narrative.default_mode")
         with open(SHIPPED) as f:
-            line = next(i for i, l in enumerate(f, 1) if l.lstrip().startswith("default_mode: technical"))
+            line = next(i for i, text in enumerate(f, 1) if text.lstrip().startswith("default_mode: technical"))
         self.assertEqual((mode["value"], mode["source"]["line"]), ("technical", line))
         self.assertEqual(mode["choices"], ["eli5", "bluf", "technical"])
         self.assertEqual(self.setting(obj, "gate.fail_on")["choices"], ["none", "warn", "error"])
@@ -479,6 +479,29 @@ class Bare(Case):
 class Doctor(Case):
     """A10: doctor --json from the script's own lines; doctor prints them."""
 
+    def test_detached_writer_cannot_hold_the_probe_open(self):
+        probe = load("probe", PLUG)
+        probe.DOCTOR_TIMEOUT = scaled(1)
+        probe.DOCTOR = os.path.join(self.box.root, "probe.sh")
+        # The detached writer exits when the reader closes, with a fallback
+        # deadline in case the reader regresses to an unbounded drain.
+        with open(probe.DOCTOR, "w", encoding="utf-8") as script:
+            script.write("""exec "$PY" - <<'PY'
+import os, select
+if os.fork() == 0:
+    os.setsid()
+    os.write(1, b"python: ready\\n")
+    poll = select.poll()
+    poll.register(1, select.POLLERR)
+    poll.poll(15000)
+PY
+""")
+        start = time.monotonic()
+        output, ended = probe._probe_doctor({"PATH": os.defpath, "PY": PY})
+        self.assertLess(time.monotonic() - start, probe.DOCTOR_TIMEOUT + 3)
+        self.assertFalse(ended)
+        self.assertEqual(output, b"python: ready\n")
+
     def test_doctor_json(self):
         path = self.box.stub()
         p, obj = self.box.json("doctor", "--json", PATH=path)
@@ -509,7 +532,8 @@ class Doctor(Case):
         self.assertEqual(p.returncode, 0, p.stderr)
         plug = [c for c in obj["checks"] if c["name"] == "plugin"][0]
         self.assertEqual((plug["status"], plug["remedy"]), ("ok", None))
-        manifest = json.load(open(MANIFEST))["version"]
+        with open(MANIFEST, encoding="utf-8") as fh:
+            manifest = json.load(fh)["version"]
         self.assertEqual(plug["detail"], "installed from another source 0.12.6, manifest %s" % manifest)
         self.assertEqual(plug["source"], {"id": "respeak@acme-tools", "marketplace": "acme-tools",
                                           "folder": PLUGIN, "version": "0.12.6-acme.1"})

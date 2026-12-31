@@ -26,7 +26,7 @@ _spec.loader.exec_module(rm)
 
 
 def write_tmp(text, suffix=".md"):
-    f = tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False)
+    f = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=suffix, delete=False)
     f.write(text)
     f.close()
     return f.name
@@ -412,10 +412,6 @@ class TestCaseSensitiveEntries(unittest.TestCase):
         self.assertEqual(self.gate("The example user JAXON signs in first.\n"), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SetupErrorsExit2(unittest.TestCase):
     """v0.4.2: every non-verdict failure exits 2, so the gate hook fails open.
     An uncaught exception exits 1 in CPython, which the hook reads as a
@@ -423,19 +419,54 @@ class SetupErrorsExit2(unittest.TestCase):
 
     CLEAN = "# T\n\nThe plan uses the cache and finishes in three steps.\n"
 
+    def fixture(self, text, suffix=".md"):
+        name = write_tmp(text, suffix=suffix)
+        self.addCleanup(os.unlink, name)
+        return name
+
+    def test_yaml_is_utf8_under_ascii_locale(self):
+        config = self.corpus_file("name: café\n")
+        probe = """
+import runpy
+import sys
+config, measure, filename = sys.argv[1:]
+warnings = []
+expected = {"name": "caf" + chr(233)}
+if runpy.run_path(config)["load_yaml_file"](filename, warnings) != expected:
+    sys.exit(ascii(warnings))
+if runpy.run_path(measure)["load_yaml"](filename) != expected:
+    sys.exit("measure did not load UTF-8 YAML")
+"""
+        resolver = os.path.join(os.path.dirname(MEASURE_PATH), "respeak-config.py")
+        env = dict(os.environ, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0", LC_ALL="C")
+        result = subprocess.run([sys.executable, "-c", probe, resolver, MEASURE_PATH, config],
+                                capture_output=True, env=env, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_yaml_depth(self):
+        nested = "key: " + "[" * 2001 + "0" + "]" * 2001
+        for flag in ("--config", "--corpus"):
+            with self.subTest(flag=flag):
+                result = run_measure([self.fixture(self.CLEAN), flag, self.corpus_file(nested)])
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("nests more than 2000", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     def corpus_file(self, text):
-        return write_tmp(text, suffix=".yaml")
+        return self.fixture(text, suffix=".yaml")
 
     def test_non_utf8_doc_is_a_setup_error(self):
         f = tempfile.NamedTemporaryFile(mode="wb", suffix=".md", delete=False)
-        f.write(b"# T\n\nThe plan uses the cache. Caf\xe9 is not UTF-8.\n"); f.close()
+        self.addCleanup(os.unlink, f.name)
+        f.write(b"# T\n\nThe plan uses the cache. Caf\xe9 is not UTF-8.\n")
+        f.close()
         r = run_measure([f.name, "--fail-on", "error"])
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("not UTF-8", r.stderr)
 
     def test_bad_allow_regex_is_a_setup_error(self):
-        cfg = write_tmp("gate:\n  allow: ['(']\n", suffix=".yaml")
-        r = run_measure([write_tmp(self.CLEAN), "--fail-on", "error", "--config", cfg])
+        cfg = self.fixture("gate:\n  allow: ['(']\n", suffix=".yaml")
+        r = run_measure([self.fixture(self.CLEAN), "--fail-on", "error", "--config", cfg])
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("gate.allow", r.stderr)
 
@@ -451,18 +482,18 @@ class SetupErrorsExit2(unittest.TestCase):
             "entry without text": "categories:\n  x:\n    entries:\n      - {severity: error}\n",
         }
         for name, text in cases.items():
-            r = run_measure([write_tmp(self.CLEAN), "--fail-on", "error", "--corpus", self.corpus_file(text)])
+            r = run_measure([self.fixture(self.CLEAN), "--fail-on", "error", "--corpus", self.corpus_file(text)])
             self.assertEqual(r.returncode, 2, "%s: rc=%s stderr=%s" % (name, r.returncode, r.stderr))
             self.assertIn("respeak-measure", r.stderr, name)
             self.assertNotIn("Traceback", r.stderr, name)
 
     def test_config_that_is_not_a_mapping_exits_2(self):
-        cfg = write_tmp("- just\n- a list\n", suffix=".yaml")
-        r = run_measure([write_tmp(self.CLEAN), "--config", cfg])
+        cfg = self.fixture("- just\n- a list\n", suffix=".yaml")
+        r = run_measure([self.fixture(self.CLEAN), "--config", cfg])
         self.assertEqual(r.returncode, 2, r.stderr)
 
     def test_a_real_verdict_still_exits_1(self):
-        r = run_measure([write_tmp("# T\n\nThis is load-bearing.\n"), "--fail-on", "error"])
+        r = run_measure([self.fixture("# T\n\nThis is load-bearing.\n"), "--fail-on", "error"])
         self.assertEqual(r.returncode, 1, r.stderr)
 
 
@@ -472,7 +503,8 @@ class StdinAndEncoding(unittest.TestCase):
     report into a crash (which exits 1, the verdict status)."""
 
     def run_stdin(self, text, *args, env_extra=None):
-        env = dict(os.environ); env.update(env_extra or {})
+        env = dict(os.environ)
+        env.update(env_extra or {})
         return subprocess.run([sys.executable, MEASURE_PATH, "-"] + list(args),
                               input=text, capture_output=True, text=True, env=env)
 
@@ -491,6 +523,7 @@ class StdinAndEncoding(unittest.TestCase):
 
     def test_non_utf8_stdout_does_not_crash_a_warn_only_report(self):
         doc = write_tmp("# T\n\nThe reviewer said “hello” on Monday. Nothing else changed.\n")
+        self.addCleanup(os.unlink, doc)
         for enc in ("ascii", "latin-1"):
             r = subprocess.run([sys.executable, MEASURE_PATH, doc, "--fail-on", "error"],
                                capture_output=True, text=True, env=dict(os.environ, PYTHONIOENCODING=enc))
@@ -570,12 +603,15 @@ class TestSuggestSeverity(unittest.TestCase):
 
     def tearDown(self):
         import shutil
-        shutil.rmtree(self.dir); shutil.rmtree(self.bare)
+        shutil.rmtree(self.dir)
+        shutil.rmtree(self.bare)
         for p in self.tmps:
             os.unlink(p)
 
     def doc(self, text):
-        p = write_tmp(text); self.tmps.append(p); return p
+        p = write_tmp(text)
+        self.tmps.append(p)
+        return p
 
     def loaded(self):
         return rm.load_corpus(self.corpus)
@@ -651,8 +687,8 @@ class TestSuggestSeverity(unittest.TestCase):
             r'\[ledger_idiom\] held for: "The hotfix is held for the release manager\." [\u2192>] "waits for" or "belongs to"',
         )
         lines = r.stdout.splitlines()
-        self.assertLess([i for i, l in enumerate(lines) if l.startswith("em-dashes:")][0],
-                        [i for i, l in enumerate(lines) if l.startswith("suggest:")][0])
+        self.assertLess([i for i, line in enumerate(lines) if line.startswith("em-dashes:")][0],
+                        [i for i, line in enumerate(lines) if line.startswith("suggest:")][0])
         j = json.loads(run_measure([p, "--corpus", self.corpus, "--json"]).stdout)[0]
         self.assertEqual(j["suggest_hits"], 1)
         hit = j["detail"]["suggest"][0]["hits"][0]
@@ -662,7 +698,7 @@ class TestSuggestSeverity(unittest.TestCase):
         long = "The hotfix is held for " + "the very patient release manager " * 8 + ".\n"
         p = self.doc(long * 15)
         r = run_measure([p, "--corpus", self.corpus])
-        cands = [l for l in r.stdout.splitlines() if l.startswith("  [ledger_idiom]")]
+        cands = [line for line in r.stdout.splitlines() if line.startswith("  [ledger_idiom]")]
         self.assertEqual(len(cands), 12)
         self.assertIn("  and 3 more", r.stdout)
         j = json.loads(run_measure([p, "--corpus", self.corpus, "--json"]).stdout)[0]
@@ -674,7 +710,8 @@ class TestSuggestSeverity(unittest.TestCase):
 
     def test_gate_allow_skips_a_suggest_rule(self):
         p = self.doc("The hotfix is held for the release manager.\n")
-        cfg = write_tmp("gate:\n  allow:\n    - 'held'\n", suffix=".yaml"); self.tmps.append(cfg)
+        cfg = write_tmp("gate:\n  allow:\n    - 'held'\n", suffix=".yaml")
+        self.tmps.append(cfg)
         j = json.loads(run_measure([p, "--corpus", self.corpus, "--config", cfg, "--json"]).stdout)[0]
         self.assertEqual(j["suggest_hits"], 0)
 
@@ -741,7 +778,8 @@ class TestSuggestSeverity(unittest.TestCase):
         in at most 1.5 times main's time: the shipped corpus with its sibling
         against the same corpus alone (the children's CPU time, so a loaded
         machine slows both alike)."""
-        import resource, shutil
+        import resource
+        import shutil
         shipped = os.path.join(HERE, "..", "plugin", "corpus", "packs", "agentik-house", "banned-phrases.yaml")
         alone = os.path.join(self.bare, "shipped.yaml")
         shutil.copyfile(shipped, alone)
@@ -760,7 +798,8 @@ class TestSuggestSeverity(unittest.TestCase):
         suggest hit on one row in 40, measures in at most 1.5 times main's
         time: each hit's window and exception search are bounded around the
         hit, not the whole block (children's CPU, as above)."""
-        import resource, shutil
+        import resource
+        import shutil
         shipped = os.path.join(HERE, "..", "plugin", "corpus", "packs", "agentik-house", "banned-phrases.yaml")
         alone = os.path.join(self.bare, "shipped.yaml")
         shutil.copyfile(shipped, alone)
@@ -793,3 +832,7 @@ class TestSuggestSeverity(unittest.TestCase):
                 r = run_measure([p, "--corpus", self.corpus, "--json"])
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(json.loads(r.stdout)[0]["suggest_hits"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

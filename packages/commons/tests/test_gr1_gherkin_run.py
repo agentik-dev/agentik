@@ -13,6 +13,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts" / "gherkin-run"
@@ -116,11 +117,9 @@ VALID = "Feature: first\n  Scenario: runs\n    Given a widget\n"
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.top = os.path.realpath(self.tmp.name)
         self.write("features/steps/steps.py", STEPS)
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def write(self, rel, text):
         path = os.path.join(self.top, rel)
@@ -150,6 +149,36 @@ class Base(unittest.TestCase):
 
 class FileTest(Base):
     """R1: one stdlib file at the floor, its usage and its help."""
+
+    def test_steps_can_share_a_fixture_by_module_name(self):
+        runner = load()
+        self.write("bindings/_fixture.py", "pattern = 'shared'\n")
+        self.write("bindings/case.py",
+                   "import sys\nfrom gherkin_run import step\n"
+                   "@step(sys.modules['gherkin_steps__fixture'].pattern)\ndef run(ctx): pass\n")
+        with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", sys.path.copy()):
+            self.assertIsNone(runner._load(os.path.join(self.top, "bindings")))
+            self.assertEqual([rx.pattern for rx, _ in runner.STEPS], ["shared"])
+
+    def test_a_second_load_cannot_see_removed_fixture_modules(self):
+        runner = load()
+        self.write("first/_fixture.py", "pattern = 'first'\n")
+        self.write("second/case.py", "import sys\nassert 'gherkin_steps__fixture' not in sys.modules\n")
+        with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", sys.path.copy()):
+            self.assertIsNone(runner._load(os.path.join(self.top, "first")))
+            self.assertIsNone(runner._load(os.path.join(self.top, "second")))
+
+    def test_fresh_bindings_for_each_load_and_distinct_module_names(self):
+        runner = load()
+        folder = Path(self.top, "bindings")
+        for name, pattern in (("a-b", "one"), ("a_b", "two")):
+            self.write("bindings/%s.py" % name,
+                       "from gherkin_run import step\n@step(%r)\ndef run(ctx): pass\n" % pattern)
+        with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", sys.path.copy()):
+            for _ in range(2):
+                self.assertIsNone(runner._load(str(folder)))
+                self.assertEqual([rx.pattern for rx, _ in runner.STEPS], ["one", "two"])
+                self.assertEqual(len({fn.__module__ for _, fn in runner.STEPS}), 2)
 
     def test_shape(self):
         text = RUNNER.read_text(encoding="utf-8")

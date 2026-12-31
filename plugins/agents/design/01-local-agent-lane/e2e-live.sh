@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # Live e2e through the PRODUCTION router (bin/agentroute on 127.0.0.1:8787, real Ollama 0.33.2).
 cd "$(dirname "$0")"

@@ -16,8 +16,10 @@
 # at 0755 to a temp file beside DEST, then moves it over DEST with one mv -f,
 # under a lock beside DEST, so runs at once end with the highest door.
 
+set -u
 [ $# -eq 2 ] || { printf '%s\n' "usage: install-door SRC DEST" >&2; exit 2; }
 src=$1
+case $src in -*) src=./$src ;; esac
 door=$2
 # A relative DEST is taken as ./DEST, so mv, rm and install read no name of
 # the script's as an option; the lines name DEST as given.
@@ -77,8 +79,7 @@ me=
 # nothing when PID is no process.
 born() {
 	b=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null) || return 0
-	# Unquoted, echo joins the words with one blank: lstart holds no glob.
-	echo $b | tr ' ' -
+	printf '%s\n' "$b" | awk '{$1=$1; print}' OFS=-
 }
 
 # gone HOLDER: HOLDER, a lock's PID@START, names no living process: no
@@ -88,7 +89,13 @@ gone() {
 	case $1 in [0-9]*@?*) ;; *) return 0 ;; esac
 	pid=${1%%@*}
 	case $pid in *[!0-9]*) return 0 ;; esac
-	[ "$(born "$pid")" != "${1#*@}" ]
+	seen=$(born "$pid")
+	# A failed start-time lookup does not prove the holder exited.
+	if [ -z "$seen" ]; then
+		! kill -0 "$pid" 2>/dev/null
+		return
+	fi
+	[ "$seen" != "${1#*@}" ]
 }
 
 # aged PATH: PATH, never followed, was last changed over a minute ago; the
@@ -101,7 +108,12 @@ aged() {
 take() {
 	miss=0
 	waits=0
-	me=$$@$(born $$)
+	# A wedged live owner keeps its lock. Give up waiting after two
+	# minutes without disturbing the installed door.
+	start=$(date +%s) || return 1
+	self=$(born $$)
+	[ -n "$self" ] || return 1
+	me=$$@$self
 	until ln -s "$me" "$lock" 2>/dev/null; do
 		if [ ! -L "$lock" ]; then
 			# No lock and none made: the folder takes no write, or a
@@ -115,7 +127,13 @@ take() {
 		# looked at on every tenth wait, since ps costs as much.
 		waits=$((waits + 1))
 		holder=
-		[ $((waits % 10)) -ne 0 ] || holder=$(readlink "$lock" 2>/dev/null) || holder=-
+		if [ $((waits % 10)) -eq 0 ]; then
+			now=$(date +%s) || return 1
+			# Also bound retries if the wall clock stalls or moves back.
+			[ "$waits" -lt 12000 ] && [ "$now" -ge "$start" ] &&
+				[ $((now - start)) -lt 120 ] || return 1
+			holder=$(readlink "$lock" 2>/dev/null) || holder=-
+		fi
 		if [ -n "$holder" ] && gone "$holder"; then
 			if mkdir "$takes" 2>/dev/null; then
 				[ "$(readlink "$lock" 2>/dev/null)" != "$holder" ] || rm -f "$lock"
@@ -142,14 +160,9 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# write: under the lock, copy SRC to a temp file and move it over DEST; not
-# yet under it, take it and decide again (place).
+# write: copy SRC beside DEST and move it into place under the lock.
 write() {
-	if [ -z "$held" ]; then
-		take || cannot
-		place
-	fi
-	tmp=$dest.install-door.$$
+	tmp=$(mktemp "$dest.install-door.XXXXXXXX" 2>/dev/null) || cannot
 	if install -m 0755 "$src" "$tmp" 2>/dev/null && mv -f "$tmp" "$dest" 2>/dev/null; then
 		exit 0
 	fi
@@ -162,13 +175,13 @@ cannot() {
 	exit 1
 }
 
-# place: decide what DEST gets, and do it; it always exits.
-place() {
+# Return only when a write is needed. A no-op needs no lock.
+needs_write() {
 	if [ -L "$dest" ]; then
 		printf '%s\n' "the door $door is a link; left alone"
 		exit 0
 	fi
-	[ -e "$dest" ] || write
+	[ -e "$dest" ] || return 0
 	# Only a regular file is read: a FIFO or a device would block awk's open.
 	# One this user cannot read (mode 0000) is said, never taken for no version
 	# (RL4 R3).
@@ -185,7 +198,7 @@ place() {
 		printf '%s\n' "the door $door has no version to compare ($theirs there, $ours here); left alone"
 		exit 0
 	fi
-	above "$ours" "$theirs" && write
+	above "$ours" "$theirs" && return 0
 	# Kept, equal or newer: one this user cannot run is said, never left with
 	# exit 0 (RL4 R3; root reads a 0000 door).
 	if [ ! -x "$dest" ]; then
@@ -195,4 +208,7 @@ place() {
 	exit 0
 }
 
-place
+needs_write
+take || cannot
+needs_write
+write

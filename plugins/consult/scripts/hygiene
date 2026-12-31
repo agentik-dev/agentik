@@ -400,6 +400,7 @@ def why(exc):
 def parse_args(argv):
     opts = {"json": False, "allow": None, "repo": ".", "require_private": False,
             "commits": None}
+    seen = set()
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -408,10 +409,15 @@ def parse_args(argv):
         elif arg == "--require-private":
             opts["require_private"] = True
         elif arg in ("--allow", "--repo", "--commits"):
+            if arg in seen:
+                raise UsageError("%s specified more than once" % arg)
+            seen.add(arg)
             if i + 1 >= len(argv):
                 raise UsageError("%s needs a value" % arg)
-            if arg == "--commits" and (not argv[i + 1] or argv[i + 1].startswith("-")):
-                raise UsageError("--commits needs a revision range, not empty or opening -")
+            if not argv[i + 1] or argv[i + 1].startswith("-"):
+                if arg == "--commits":
+                    raise UsageError("--commits needs a revision range, not empty or opening -")
+                raise UsageError("%s needs a path (use ./ for a name starting with -)" % arg)
             opts[arg[2:]] = argv[i + 1]
             i += 1
         elif arg in ("-h", "--help"):
@@ -694,7 +700,7 @@ def allowed(path, group, entries):
 def files(repo):
     try:
         out = subprocess.run(
-            ["git", "-C", repo, "ls-files", "-z", "--cached", "--others",
+            [*GIT, repo, "ls-files", "-z", "--cached", "--others",
              "--exclude-standard"], capture_output=True, check=True, env=git_env()).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
         raise UsageError("git ls-files failed in %s: %s" % (repo, exc))

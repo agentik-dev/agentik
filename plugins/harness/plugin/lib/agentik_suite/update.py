@@ -513,7 +513,8 @@ class Update:
         self.home = self.env.get("HOME") or ""
         self.config = self.env.get("CLAUDE_CONFIG_DIR") or os.path.join(self.home, ".claude")
         self.bindir = os.path.join(self.home, ".local", "bin")
-        self.slots = dict(cmd.slots(), setup=cmd.say("update"))  # setup's lines name this verb
+        retry = self.again()
+        self.slots = dict(cmd.slots(), setup=retry, update=retry)  # setup's lines name this verb
         self.names, self.tools, self.skips, self.shown, self.absent, self.gone = [], [], {}, [], [], []
         self.suite, self.order = None, []  # a held run's JSON reads no scope (review 1 F1)
         self.current = None  # the row whose command runs now (up4 R5)
@@ -527,6 +528,10 @@ class Update:
 
     # ---- the scope (R2) ---------------------------------------------------------------------
 
+    def again(self, *flags):
+        """Retry only the requested hosts and tools. Approval is never implicit."""
+        return self.cmd.say("update", *apply.host_args(self.cmd), *self.nouns, *flags)
+
     def scope(self):
         self.sources = {} if self.env.get("AGENTIK_SKIP_SOURCE_PULL") else checkouts.load_recorded_sources(self.env)
         known = tools.known(self.env, self.cmd.lib)
@@ -539,8 +544,8 @@ class Update:
             allowed |= {"agentik-harness", "harness"}
         for name in self.nouns:
             if name not in allowed:  # a name, and no tool's (up4 R4)
-                raise self.cmd.Refusal("bad_name", "err.update.unknown", self.cmd.say("update", "--dry-run"),
-                                       name=name)
+                raise self.cmd.Refusal("bad_name", "err.update.unknown",
+                                       self.cmd.say("update", *apply.host_args(self.cmd), "--dry-run"), name=name)
         if not self.has_claude:
             self.names = list(self.nouns)
             self.tools, self.skips, self.absent, self.order = [], {}, [], []
@@ -1339,7 +1344,7 @@ class Update:
     def stop(self, mid, line, **values):
         """The failure that ends the run on `line` (or on the guard's lines)."""
         return mid, values, 1, {"findings": line if isinstance(line, list) else [line],
-                                "again": self.cmd.say("update", "--dry-run")}
+                                "again": self.again("--dry-run")}
 
     # ---- the ancestry (row s2-cutover-ancestry-refusal R6) ------------------------------------
 
@@ -1353,7 +1358,7 @@ class Update:
         """The line to run next: the fetch where a final tag is missing, else the plan again."""
         if any(": final-tag-missing: " in x for x in lines):
             return "git -C %s fetch origin --tags" % shlex.quote(top)
-        return self.cmd.say("update", "--dry-run")
+        return self.again("--dry-run")
 
     def say_named(self, lines):
         for line in lines:
@@ -1383,7 +1388,7 @@ class Update:
         repository is judged at HEAD, what a clone of its `file://` url with no ref checks out."""
         quiet = self.o["json"] or self.o["quiet"]
         code, bad, found, named, again = 0, [], [], [], None
-        dry = self.cmd.say("update", "--dry-run")
+        dry = self.again("--dry-run")
         own, folder = self.own()
         try:
             for top, key in self.repositories():
@@ -1437,7 +1442,7 @@ class Update:
         if self.o["json"]:
             self.json(False, [], held=what)
         else:
-            again = self.cmd.say("update", *(self.nouns + (["--dry-run"] if self.o["dry_run"] else [])))
+            again = self.again("--dry-run") if self.o["dry_run"] else self.again()
             self.t.refusal_card(
                 label="update",
                 state="refused",
@@ -1451,8 +1456,8 @@ class Update:
     def main(self):
         for name in self.nouns:
             if not tools.NAME.match(name):
-                raise self.cmd.Refusal("bad_name", "err.setup.name", self.cmd.say("update", "--dry-run"),
-                                       name=name)
+                raise self.cmd.Refusal("bad_name", "err.setup.name",
+                                       self.cmd.say("update", *apply.host_args(self.cmd), "--dry-run"), name=name)
         told = asked(self.cmd)
         what, unread = holding(self.cmd, told)
         if what:
@@ -1485,7 +1490,7 @@ class Update:
         if blocked:
             missing = ", ".join(s["subject"] for s in blocked)
             if o["json"]:
-                raise self.cmd.Usage("blocked", "err.update.blocked", self.cmd.say("update", "--dry-run"),
+                raise self.cmd.Usage("blocked", "err.update.blocked", self.again("--dry-run"),
                                      missing=missing, **self.slots)
             self.title()
             apply.show(self.cmd, steps)
@@ -1498,7 +1503,7 @@ class Update:
                 claude = any(s["subject"] == "claude" for s in blocked)
                 t.line("update.blocked.why.claude" if claude else "update.blocked.why", err=True, missing=missing,
                        get=t.text("setup.cmd.get"))  # the address, as setup's row has it, held once
-                t.hint("hint.update.blocked", command=self.cmd.say("update", *dict.fromkeys(self.nouns)))
+                t.hint("hint.update.blocked", command=self.again())
             return 2
         if not o["json"]:
             self.title()
@@ -1506,7 +1511,7 @@ class Update:
         todo = self.runnable(steps)
         if todo and not o["yes"]:
             if not apply._terminal(self.cmd) or o["json"]:
-                raise self.cmd.Usage("needs_yes", "err.update.yes", self.cmd.say("update", "--yes"), **self.slots)
+                raise self.cmd.Usage("needs_yes", "err.update.yes", self.again("--yes"), **self.slots)
             self.ask(len(todo))
         return self.run(steps)
 
@@ -1522,7 +1527,7 @@ class Update:
             answer = None
             t.blank(err=True)
         if (answer or "").strip().lower() not in ("y", "yes"):
-            raise self.cmd.Usage("declined", "err.update.declined", self.cmd.say("update"), **self.slots)
+            raise self.cmd.Usage("declined", "err.update.declined", self.again(), **self.slots)
 
     def execute(self, row, ran, wrote):
         """One command, as setup runs one; its result (with `LiveRegion` progress)."""
@@ -1734,7 +1739,7 @@ class Update:
             if self.o["json"]:
                 if said:  # its line stays in the message, as setup's JSON keeps it
                     message = t.text("err.setup.last", message=message, last=said)
-                error = {"code": "step_failed", "message": message, "remedy": self.cmd.say("update")}
+                error = {"code": "step_failed", "message": message, "remedy": self.again()}
                 if judged:
                     error = {"code": "ancestry", "message": message, "remedy": judged["again"],
                              "findings": judged["findings"]}
@@ -1744,8 +1749,8 @@ class Update:
             else:
                 self.restart(moved)
                 t.flush()
-                again = self.cmd.say("update", "--dry-run") if mid == "err.update.todo" else \
-                    self.cmd.say("update") if mid in AGAIN else judged["again"] if judged else None
+                again = self.again("--dry-run") if mid == "err.update.todo" else \
+                    self.again() if mid in AGAIN else judged["again"] if judged else None
                 below = self.placing(before, cause if cause is not failure else None, broke)
                 rows = [("said", said)] if said else []
                 rows += [("note", line) for line in judged["findings"]] if judged else []
@@ -1773,7 +1778,7 @@ class Update:
             error = None
             if short:
                 error = {"code": "step_todo", "message": t.text(short[0], **short[1]),
-                         "remedy": left[0]["command"] or self.cmd.say("update")}
+                         "remedy": left[0]["command"] or self.again()}
             elif gone:
                 error = {"code": "not_installed", "message": self.gone_text(self.gone[0]),
                          "remedy": self.cmd.say("setup", *gone)}

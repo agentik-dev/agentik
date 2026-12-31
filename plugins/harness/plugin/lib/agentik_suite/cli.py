@@ -966,7 +966,7 @@ class Command:
         blocked or one of steps 1 to 6 names a line setup would run (row sm2 R1, R2); done when
         steps 1 to 6 read ok; the add line when it is all that is left; else what this version
         can do is done."""
-        again = "hint.setup.next", {"command": self.say("setup", *dict.fromkeys(nouns))}
+        again = "hint.setup.next", {"command": apply.setup_command(self, nouns)}
         if any(s["state"] == "blocked" for s in steps):
             return again
         early = [s for s in steps if s["n"] <= 6]

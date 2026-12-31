@@ -1,8 +1,10 @@
 """The ledger: exactly LEDGER_KEYS, 0600, no message content, the report's filter."""
 
 import json
+import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -164,3 +166,43 @@ def test_s19_restarts_in_fails_closed(tmp_path, case):
         ledger.append_chain(tmp_path, {"kind": "restart", "chain": "orient", "at": "yesterday"})
         ledger.append_chain(tmp_path, {"kind": "restart", "chain": "orient", "at": _ago(30, now)})
     assert ledger.restarts_in(tmp_path, "orient", now) == 1
+
+
+def test_launcher_does_not_wait_for_a_ledger_pipe(tmp_path):
+    """A new launch must reach its first child even when the restart count is unavailable."""
+    p = ledger.path(tmp_path)
+    os.mkfifo(p)
+    check = """
+import sys
+from pathlib import Path
+from claude_session import chain, ledger
+state = Path(sys.argv[1])
+fx = chain.Effects()
+budget = chain.RestartBudget(fx, state, "demo")
+guards = {"cap": 40, "manual_default": True}
+budget.announce("demo", guards, fx.now(), initial=True)
+assert budget.read(guards, fx.now()) is None
+assert ledger.read_chains(state) == [] and ledger.lines(state) == []
+try:
+    ledger.append_chain(state, {"kind": "stop", "chain": "demo"})
+except OSError:
+    pass
+else:
+    raise AssertionError("accepted a pipe as a ledger")
+"""
+    subprocess.run([sys.executable, "-c", check, str(tmp_path)], timeout=10, check=True)
+    assert stat.S_ISFIFO(p.stat().st_mode)
+
+
+def test_ledger_rejects_pipe_even_with_a_reader(tmp_path):
+    p = ledger.path(tmp_path)
+    os.mkfifo(p)
+    p.chmod(0o640)
+    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(OSError):
+            ledger.append_chain(tmp_path, {"kind": "restart", "chain": "demo"})
+        assert stat.S_IMODE(p.stat().st_mode) == 0o640
+        assert os.read(fd, 1) == b""
+    finally:
+        os.close(fd)

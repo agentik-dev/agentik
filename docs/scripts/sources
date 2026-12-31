@@ -8,12 +8,13 @@
 # names agentik-dev/<repo>) is linked; any other is cloned shallow from GitHub. A
 # repo already under .sources/ is kept. Prints one line per repo; exits 1 if
 # any repo could not be had.
-set -u
+set -uo pipefail
+unset CDPATH
 root="$(git rev-parse --show-toplevel)" || exit 1
 site="$(cd "$(dirname "$0")/.." && pwd -P)" || exit 1
 dest="$site/.sources"
-mkdir -p "$dest"
-repos="agentik-commons agentik-relay agentik-session agentik-decisions agentik-respeak agentik-agents .github"
+mkdir -p "$dest" || exit 1
+repos=(agentik-commons agentik-relay agentik-session agentik-decisions agentik-respeak agentik-agents .github)
 bad=0
 
 # The folder components.tsv at the git top names for the component whose source
@@ -42,16 +43,24 @@ find_attached() {
   return 1
 }
 
-for r in $repos; do
-  if [ -e "$dest/$r" ]; then
+for r in "${repos[@]}"; do
+  if [ -d "$dest/$r" ]; then
     echo "have   $r @ $(git -C "$dest/$r" rev-parse --short HEAD 2>/dev/null || echo '?')"
     continue
   fi
-  if d="$(find_component "$r")"; then
-    ln -s "$d" "$dest/$r" && echo "linked $r -> $d (component)"
-  elif d="$(find_attached "$r")"; then
-    ln -s "$d" "$dest/$r" && echo "linked $r -> $d @ $(git -C "$d" rev-parse --short HEAD)"
-  elif git clone -q --depth 200 "https://github.com/agentik-dev/$r.git" "$dest/$r" 2>/dev/null; then
+  if [ -L "$dest/$r" ] || [ -e "$dest/$r" ]; then
+    echo "MISSING $r: inspect the existing file or broken link at $dest/$r" >&2
+    bad=1
+    continue
+  fi
+  if d="$(find_component "$r")" || d="$(find_attached "$r")"; then
+    if ln -s "$d" "$dest/$r"; then
+      echo "linked $r -> $d"
+    else
+      echo "MISSING $r: could not link $d" >&2
+      bad=1
+    fi
+  elif git clone -q --depth 200 "https://github.com/agentik-dev/$r.git" "$dest/$r"; then
     echo "cloned $r @ $(git -C "$dest/$r" rev-parse --short HEAD)"
   else
     echo "MISSING $r: not attached, and the clone failed (attach it to the session, or widen the network level)" >&2

@@ -21,57 +21,129 @@ It touches only the footnotes extension's own markup.
 """
 import re
 
-REF = re.compile(r'(<sup id="fnref\d*:([^"]+)"><a class="footnote-ref" href="#fn:[^"]+">)(\d+)(</a></sup>)')
-ITEM = re.compile(r'<li id="fn:([^"]+)">')
-TITLE = re.compile(r'(title="Jump back to footnote )\d+( in the text")')
+from html.parser import HTMLParser
+from typing import NamedTuple
 
 SEP = '<span class="ak-fn-sep">,</span>'
-MARK = r'<sup id="fnref\d*:[^"]+"><a class="footnote-ref" href="[^"]*#fn:[^"]+">\d+</a></sup>'
-GAP = r'(?:\s*|' + re.escape(SEP) + r')'
-RUN = re.compile('(?:' + MARK + ')(?:' + GAP + '(?:' + MARK + '))+')
-ONE = re.compile(r'<sup id="fnref\d*:[^"]+"><a class="footnote-ref" href="[^"]*#fn:[^"]+">(\d+)</a></sup>')
+TITLE = re.compile(r'(title="Jump back to footnote )\d+( in the text")')
 
 
-def on_page_content(html, page, config, files):
-    start = html.find('<div class="footnote">')
-    if start < 0:
+class Element(NamedTuple):
+    start: int
+    inner: int
+    close: int
+    end: int
+    attrs: dict[str, str]
+
+
+class Notes(HTMLParser):
+    """Index relevant tags by offset so all other markup survives verbatim."""
+
+    def __init__(self, html: str):
+        super().__init__()
+        self.html = html
+        self.lines = [0] + [m.end() for m in re.finditer("\n", html)]
+        self.literal: list[str] = []
+        self.opened: dict[str, list[tuple[int, int, dict[str, str]]]] = {
+            tag: [] for tag in ("div", "ol", "li", "sup", "a")
+        }
+        self.elements: dict[str, list[Element]] = {tag: [] for tag in self.opened}
+        self.feed(html)
+        self.close()
+
+    def absolute_offset(self) -> int:
+        line, column = self.getpos()
+        return self.lines[line - 1] + column
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("code", "pre", "script", "style", "textarea"):
+            self.literal.append(tag)
+        elif not self.literal and tag in self.opened:
+            start = self.absolute_offset()
+            self.opened[tag].append((start, start + len(self.get_starttag_text() or ""),
+                                     {k: v or "" for k, v in attrs}))
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.literal:
+            if self.literal[-1] == tag:
+                self.literal.pop()
+        elif self.opened.get(tag):
+            start, inner, attrs = self.opened[tag].pop()
+            close = self.absolute_offset()
+            self.elements[tag].append(Element(start, inner, close, self.html.index(">", close) + 1, attrs))
+
+    def marks(self, local: bool):
+        anchors = {a.start: a for a in self.elements["a"]}
+        for sup in self.elements["sup"]:
+            match = re.fullmatch(r"fnref\d*:(.+)", sup.attrs.get("id", ""))
+            a = anchors.get(sup.inner)
+            if not match or not a or a.end != sup.close:
+                continue
+            key = match[1]
+            href = a.attrs.get("href", "")
+            number = self.html[a.inner:a.close]
+            if ("footnote-ref" in a.attrs.get("class", "").split()
+                    and href.endswith("#fn:" + key) and (not local or href.startswith("#"))
+                    and re.fullmatch("[0-9]+", number)):
+                yield sup, a, key, int(number)
+
+
+def on_page_content(html: str, page, config, files) -> str:
+    if "footnote" not in html:
         return html
-    body, notes = html[:start], html[start:]
-
-    order = {}
-    for m in REF.finditer(body):
-        order.setdefault(m.group(2), len(order) + 1)
-    if not order:
+    notes = Notes(html)
+    box = next((div for div in reversed(notes.elements["div"])
+                if "footnote" in div.attrs.get("class", "").split()), None)
+    if not box:
+        return html
+    listing = next((ol for ol in reversed(notes.elements["ol"])
+                    if box.inner <= ol.start and ol.end <= box.close), None)
+    if not listing:
         return html
 
-    body = REF.sub(lambda m: m.group(1) + str(order.get(m.group(2), m.group(3))) + m.group(4), body)
+    order: dict[str, int] = {}
+    parts: list[str] = []
+    pos = 0
+    for sup, a, key, _ in notes.marks(local=True):
+        if sup.start >= box.start:
+            break
+        rank = order.setdefault(key, len(order) + 1)
+        parts.extend((html[pos:a.inner], str(rank)))
+        pos = a.close
 
-    ol_open = notes.find("<ol>")
-    ol_close = notes.rfind("</ol>")
-    if ol_open < 0 or ol_close < ol_open:
-        return body + notes
-    inner = notes[ol_open + len("<ol>"):ol_close]
-    lead, *items = re.split(r'(?=<li id="fn:)', inner)
-    keyed = []
-    for i, item in enumerate(items):
-        m = ITEM.match(item)
-        key = m.group(1) if m else None
-        rank = order.get(key, len(order) + 1 + i)
-        if not item.endswith("\n"):
-            item += "\n"
-        keyed.append((rank, i, TITLE.sub(lambda t: t.group(1) + str(rank) + t.group(2), item) if key in order else item))
-    keyed.sort()
-    inner = lead + "".join(item for _, _, item in keyed)
-    return body + notes[:ol_open + len("<ol>")] + inner + notes[ol_close:]
+    items = [li for li in notes.elements["li"] if listing.inner <= li.start and li.end <= listing.close
+             and li.attrs.get("id", "").startswith("fn:")]
+    keys = [li.attrs["id"][3:] for li in items]
+    if not order or not order.keys() <= set(keys) or len(set(keys)) != len(keys):
+        return html
+    ranked = []
+    for key, li in zip(keys, items):
+        rank = order.get(key, len(order) + 1)
+        item = html[li.start:li.end]
+        if key in order:
+            item = TITLE.sub(lambda m: f"{m[1]}{rank}{m[2]}", item)
+        ranked.append((rank, item))
+
+    # Keep whitespace, nested lists and everything after the note list intact.
+    for li, (_, item) in zip(items, sorted(ranked, key=lambda pair: pair[0])):
+        parts.extend((html[pos:li.start], item))
+        pos = li.end
+    return "".join(parts) + html[pos:]
 
 
-def _sort_run(m):
-    marks = [(int(one.group(1)), i, one.group(0)) for i, one in enumerate(ONE.finditer(m.group(0)))]
-    marks.sort()
-    return SEP.join(mark for _, _, mark in marks)
-
-
-def on_post_page(output, page, config):
-    if 'class="footnote-ref"' not in output:
+def on_post_page(output: str, page, config) -> str:
+    if "footnote-ref" not in output:
         return output
-    return RUN.sub(_sort_run, output)
+    parts: list[str] = []
+    run: list[tuple[int, str]] = []
+    pos = 0
+    for sup, _, _, number in Notes(output).marks(local=False):
+        gap = output[pos:sup.start]
+        if not run or gap.strip() not in ("", SEP):
+            parts.append(SEP.join(mark for _, mark in sorted(run, key=lambda pair: pair[0])))
+            parts.append(gap)
+            run.clear()
+        run.append((number, output[sup.start:sup.end]))
+        pos = sup.end
+    parts.append(SEP.join(mark for _, mark in sorted(run, key=lambda pair: pair[0])))
+    return "".join(parts) + output[pos:]

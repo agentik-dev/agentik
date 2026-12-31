@@ -76,6 +76,25 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         rc = harness_cli.main(argv, out=out, err=err, env=merged_env)
         return rc, out.getvalue(), err.getvalue()
 
+    def test_T2_checkout_ignores_repo_store_and_migrate_names_activation(self):
+        from agentik_core import state_db
+        local = self.repo / "state/state.db"
+        local.parent.mkdir()
+        state_db.open(local, create=True).close()
+        home = self.tmp / "home"
+        home.mkdir()
+        env = {"AGENTIK_STATE_DB": "", "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "cc")}
+        for key in ("STATE", "CACHE", "CONFIG", "DATA"):
+            env["XDG_" + key + "_HOME"] = str(home / key)
+        for argv in (["holdouts", "run", "app"], ["milestone", "distill", "1"]):
+            rc, out, err = self._run(argv + ["--repo", str(self.repo), "--json"], env)
+            self.assertEqual(rc, 2, out + err)
+            self.assertIn("AGENTIK_STATE_DB", out + err)
+            self.assertEqual(list(home.iterdir()), [])
+        rc, out, err = self._run(["state", "migrate", "--db", str(local), "--json"], env)
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("scripts/activate-store", out + err)
+
     def test_r3_verbs_and_version_registered(self):
         self.assertIn("milestone", harness_cli.HARNESS_ONLY_VERBS)
         self.assertIn("milestone", harness_cli.HARNESS_ONLY_SUMMARIES)
@@ -109,7 +128,7 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
     def test_r3_milestone_distill_cli_writes_artifacts(self):
         from agentik_core import state_db
 
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             state_db.park_finding(
                 conn,
@@ -167,7 +186,7 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
     def test_r5_milestone_distill_says_a_standing_snapshot_was_replaced_unread(self):
         from agentik_core import state_db
 
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:        # the store knows the repository as a product's
             state_db.park_finding(
                 conn, records_repo="demo-records",
@@ -197,7 +216,7 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
     def test_r3_milestone_distill_refuses_symlink(self):
         from agentik_core import state_db
 
-        state_db.open(str(self.db_path)).close()
+        state_db.open(str(self.db_path), create=True).close()
         decoy = self.tmp / "decoy.md"
         decoy.write_text("safe\n", encoding="utf-8")
         os.symlink(str(decoy), str(self.repo / "STATE.md"))
@@ -222,7 +241,7 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
     def test_r3_holdouts_run_unknown_target_exits_1(self):
         from agentik_core import state_db
 
-        state_db.open(str(self.db_path)).close()
+        state_db.open(str(self.db_path), create=True).close()
         rc, out, _err = self._run(
             [
                 "holdouts",
@@ -242,7 +261,7 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
     def test_r3_holdouts_run_pass_and_blind_fail_cli(self):
         from agentik_core import state_db
 
-        state_db.open(str(self.db_path)).close()
+        state_db.open(str(self.db_path), create=True).close()
         target_repo = self.tmp / "target-app"
         _init_git_repo(target_repo)
         common = _git_common_dir(target_repo)

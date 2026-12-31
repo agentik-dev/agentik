@@ -606,7 +606,7 @@ class TestSuggestFixesMatchTheSubjectTest(unittest.TestCase):
                         "The rollback stays with the on-call lead until the incident closes.\n")
         self.addCleanup(os.unlink, doc)
         r = run_measure([doc, *CORPUS_ARGS])
-        lines = [l for l in r.stdout.splitlines() if l.startswith("  [ledger_idiom]")]
+        lines = [line for line in r.stdout.splitlines() if line.startswith("  [ledger_idiom]")]
         self.assertEqual(len(lines), 2, r.stdout)
         self.assertTrue(lines[0].endswith(('release manager." \u2192 ' + HELD_FIX, 'release manager." > ' + HELD_FIX)), lines[0])
         self.assertTrue(lines[1].endswith(('incident closes." \u2192 ' + STAYS_FIX, 'incident closes." > ' + STAYS_FIX)), lines[1])

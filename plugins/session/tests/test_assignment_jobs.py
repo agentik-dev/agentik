@@ -68,6 +68,46 @@ def test_private_jobs_are_pinned_before_handoff_and_again_on_exit(brief, host):
         assert not list(repo.iterdir())
 
 
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("fields,valid", [
+    ({"exit": 0}, True),
+    ({"exit": 0, "cut": False, "dropped": False}, True),
+    ({"exit": 124, "cut": None}, True),
+    ({"exit": 124, "cut": gate.CUT_WALL}, True),
+    ({"exit": 125, "cut": gate.CUT_DIED}, True),
+    ({"exit": 126, "cut": gate.CUT_LOCK}, True),
+    ({"exit": gate.CALLER_EXIT, "cut": gate.CUT_CALLER}, True),
+    ({"exit": 0, "cut": gate.CUT_CALLER}, False),
+    ({"exit": 124, "cut": gate.CUT_DIED}, False),
+    ({"exit": 0, "cut": "unknown"}, False),
+    ({"exit": 0, "cut": []}, False),
+    ({"exit": 0, "cut": 0}, False),
+    ({"exit": 0, "dropped": True}, False),
+    ({"exit": gate.CALLER_EXIT, "cut": gate.CUT_CALLER, "dropped": True}, False),
+    ({"exit": 0, "rerun_of": SECOND}, False),
+    ({"exit": 0, "rerun": SECOND}, False),
+    ({"exit": 0, "flake": gate.FLAKE}, False),
+])
+def test_private_evidence_requires_a_consistent_original_attempt(brief, host, fields, valid):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        claim = binding.claim
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            job = entry(repo, binding)
+            queued = write(job)
+            binding.checkpoint(claim, progress="verify")
+            exit_child(proc)
+        successor = binding.rotate(claim)
+        queued.unlink()
+        write(dict(job, head=SHA, **fields), done=True)
+        result, = binding.job_evidence(successor)
+        if valid:
+            assert result["state"] == "finished" and result["exit"] == fields["exit"]
+        else:
+            assert result["state"] == "mismatch" and "exit" not in result
+
+
 @pytest.mark.parametrize("change", ["branch", "expected_sha", "repo", "chain", "missing"])
 def test_requested_foreign_or_unpinned_job_refused(brief, change):
     repo, source = brief
@@ -202,3 +242,113 @@ def test_job_report_rechecks_original_claim_and_selected_results(brief, monkeypa
                 assert report[0]["exit"] == 0
             else:
                 assert report[0]["state"] == "unavailable" and "exit" not in report[0]
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_job_id_disagreement_cannot_drop_a_private_job(brief, host):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        claim = binding.claim
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            job = entry(repo, binding)
+            path = write(job)
+            path.write_text(json.dumps(dict(job, id=SECOND)))
+            with pytest.raises(assignment.Refused, match="Cannot read private gate jobs"):
+                binding.checkpoint(claim, progress="verify")
+            assert record(claim)["status"] == "acknowledged"
+            write(job)
+            binding.checkpoint(claim, progress="verify")
+            assert [j["job_id"] for j in record(claim)["jobs"]] == [GID]
+            exit_child(proc)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("field", ["branch", "repo", "expected_sha", "chain", "same"])
+@pytest.mark.parametrize("operation", ["rotate", "report"])
+def test_conflicting_queue_entry_cannot_be_hidden_by_an_earlier_pin(brief, host, field, operation):
+    repo, source = brief
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        claim = binding.claim
+        with reserved(binding, claim) as (proc, channel):
+            binding.acknowledge(claim, proc, channel)
+            job = entry(repo, binding)
+            write(job)
+            binding.checkpoint(claim, progress="verify")
+            exit_child(proc)
+        if operation == "report":
+            claim = binding.rotate(claim)
+            write(dict(job, head=SHA, exit=0), True)
+        changed = dict(job)
+        if field != "same":
+            changed[field] = {"repo": str(repo.parent), "branch": "other", "chain": "other",
+                              "expected_sha": "b" * 40}[field]
+        write(changed)
+        if operation == "report":
+            status = binding.job_evidence(claim)[0]
+            if field == "same":
+                assert status["state"] == "finished" and status["exit"] == 0
+            else:
+                assert status["state"] == "mismatch" and "exit" not in status
+        else:
+            before = record(claim)
+            if field != "same":
+                with pytest.raises(assignment.Refused):
+                    binding.rotate(claim)
+                assert record(claim) == before
+                write(job)
+            successor = binding.rotate(claim)
+            assert record(successor)["jobs"] == before["jobs"]
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("field", ["branch", "repo", "expected_sha", "chain", "same"])
+@pytest.mark.parametrize("source_kind", ["notice", "request"])
+def test_first_pin_checks_queue_and_result_together(brief, host, field, source_kind):
+    repo, source = brief
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        claim = binding.claim
+        with reserved(binding, claim) as (proc, channel):
+            binding.acknowledge(claim, proc, channel)
+            job = entry(repo, binding)
+            result = dict(job, head=SHA, exit=0)
+            write(result, True)
+            requested = [GID] if source_kind == "request" else []
+            if source_kind == "notice":
+                notice = gate.inbox_write(root, None, result)
+                original = notice.read_bytes()
+            queued = dict(job)
+            if field != "same":
+                queued[field] = {"repo": str(repo.parent), "branch": "other", "chain": "other",
+                                 "expected_sha": "b" * 40}[field]
+            write(queued)
+            if field != "same":
+                before = record(claim)
+                with pytest.raises(assignment.Refused):
+                    binding.checkpoint(claim, progress="verify", jobs=requested)
+                assert record(claim) == before and binding.job_evidence(claim) == []
+                write(job)
+            binding.checkpoint(claim, progress="verify", jobs=requested)
+            assert record(claim)["jobs"] == [dict(job_id=GID, branch="topic", expected_sha=SHA)]
+            if source_kind == "notice":
+                assert notice.read_bytes() == original
+            exit_child(proc)
+
+
+def test_first_pin_preserves_queue_order_during_delivery(brief):
+    repo, source = brief
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, "codex", source) as binding:
+        claim = binding.claim
+        with reserved(binding, claim) as (proc, channel):
+            binding.acknowledge(claim, proc, channel)
+            write(entry(repo, binding))
+            later = entry(repo, binding, id=SECOND)
+            write(later)
+            result = dict(later, head=SHA, exit=0)
+            write(result, True)
+            gate.inbox_write(root, None, result)
+            binding.checkpoint(claim, progress="verify")
+            assert [j["job_id"] for j in record(claim)["jobs"]] == [GID, SECOND]
+            exit_child(proc)

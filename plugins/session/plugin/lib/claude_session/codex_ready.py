@@ -14,9 +14,13 @@ from pathlib import Path
 from . import SEMVER, codex_hooks, codex_record, config, gate, install
 
 PROBE = "agentik session status --host codex"
+PENDING = "Waiting for the first Codex token count"
 START = ("Readiness check only. Run exactly the following shell command in its own call, "
-         "with no other action: " + PROBE + ". Follow the work instructions returned by the "
-         "PreToolUse guard. If none arrive or the command fails, end the turn immediately.")
+         "with no other action: " + PROBE + ". If PreToolUse blocks the first call with "
+         "'" + PENDING + "', retry once in a separate call with the same command. "
+         "On any other failure or a failed retry, end the turn immediately. "
+         "After success follow the work instructions from the PreToolUse guard. "
+         "If none arrive, end the turn immediately.")
 # The owner checks: session's two files as reviewed at dfdc4547a, the others at d759f9a53.
 # Verify the files used by each installed launcher, since an adjacent checkout or a version
 # alone proves nothing. A digest changes only with a review of the file it names.

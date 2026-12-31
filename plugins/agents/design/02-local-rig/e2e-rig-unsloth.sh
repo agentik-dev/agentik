@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # Rig trial, backend "unsloth": Unsloth Studio API (llama-server underneath) on unsloth/Qwen3.8-27B-GGUF:UD-Q8_K_XL.
 cd "$(dirname "$0")"; export PATH="$HOME/.local/bin:$PATH"; STATE=~/.local/state/agentroute; LEDGER=$STATE/requests.jsonl; UL=$STATE/unsloth.log; BIN=~/src/agentik-agents/bin

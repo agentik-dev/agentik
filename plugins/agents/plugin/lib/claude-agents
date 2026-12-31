@@ -369,25 +369,36 @@ def read_ledger(path) -> tuple:
 
 class CostScan:
     """Streams a helper's transcript once and keeps each distinct message.id's usage
-    (the last line that carries it wins). Under --watch it resumes from its offset."""
+    (the last line that carries it wins). Resume active transcripts under --watch.
+    Limit retained input across redraws, even with --all. On overflow, rescan on
+    the next pass so that a repeated id still replaces its original usage."""
+
+    MAX_FILES = 512
+    MAX_INPUT = 32 << 20
 
     def __init__(self):
         self.files = {}
+        self.used = 0
+
+    def retain(self, paths) -> None:
+        for path in self.files.keys() - set(paths):
+            self.used -= self.files.pop(path)["off"]
 
     def scan(self, path) -> dict:
-        try:
-            st = os.stat(path)
-        except (OSError, ValueError):
-            return {"turns": None, "cost": None}
-        c = self.files.get(path)
-        if c is None or c["ino"] != st.st_ino or st.st_size < c["off"]:
-            c = {"ino": st.st_ino, "off": 0, "rest": b"", "msgs": {}}
-            self.files[path] = c
+        c = self.files.pop(path, None)
+        if c is not None:
+            self.used -= c["off"]
         try:
             with open(path, "rb") as f:
+                st = os.fstat(f.fileno())
+                identity = (st.st_dev, st.st_ino)
+                if (c is None or c["identity"] != identity or st.st_size < c["off"]
+                        or (st.st_size == c["off"] and st.st_mtime_ns != c["mtime"])):
+                    c = {"identity": identity, "off": 0, "rest": b"", "msgs": {}}
+                c["mtime"] = st.st_mtime_ns
                 f.seek(c["off"])
-                while True:
-                    chunk = f.read(1 << 20)
+                while c["off"] < st.st_size:
+                    chunk = f.read(min(1 << 20, st.st_size - c["off"]))
                     if not chunk:
                         break
                     c["off"] += len(chunk)
@@ -395,8 +406,11 @@ class CostScan:
                     c["rest"] = lines.pop()
                     for ln in lines:
                         self._line(c["msgs"], ln)
-        except OSError:
-            pass
+        except (OSError, ValueError):
+            return {"turns": None, "cost": None}
+        if len(self.files) < self.MAX_FILES and self.used + c["off"] <= self.MAX_INPUT:
+            self.files[path] = c
+            self.used += c["off"]
         return self._sum(c["msgs"])
 
     @staticmethod
@@ -629,6 +643,7 @@ def collect(args, scanner: CostScan) -> dict:
         seats, absent = list_seats(sessions_dir(), now, since_s, args.all), False
     except FileNotFoundError:
         seats, absent = [], True
+    scanner.retain(p for *_, files in seats for mt, _, p in files if args.all or now - mt <= since_s)
     agents = []
     for _mt, sid, sdir, meter, tpath, files in seats:
         try:

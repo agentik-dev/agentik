@@ -3,7 +3,8 @@ ifndef PY
 PY := $(shell command -v python3)
 endif
 export PY
-# The suite's floor: the tool runs on Apple's /usr/bin/python3 at 3.9.
+# The source suite exercises Apple's Python 3.9 directly from the checkout.
+# Installation from the Python package requires 3.12+ per pyproject.toml.
 FLOOR ?= /usr/bin/python3
 # A run from the checkout leaves no compiled copies beside the source: the guard's
 # test greps the package folder (observer-r1 section 3.8).
@@ -49,13 +50,9 @@ trace:
 	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
 	exit $$rc
 
-# compileall into a throwaway cache, so the tree stays free of compiled copies;
-# pyflakes when the interpreter has it.
+# Private compile cache, pyflakes and the offline TypeScript checks when installed.
 lint:
-	@tmp=$$(mktemp -d) || exit 2; trap 'rm -rf "$$tmp"' EXIT; \
-	PYTHONPYCACHEPREFIX="$$tmp" $(PY) -m compileall -q observer tests features || exit 1; \
-	if $(PY) -c 'import pyflakes' 2>/dev/null; then $(PY) -m pyflakes observer tests features/steps; \
-	else echo "lint: pyflakes absent, compileall only"; fi
+	$(PY) scripts/lint
 
 doclint:
 	$(PY) scripts/doclint

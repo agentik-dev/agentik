@@ -10,7 +10,7 @@ import argparse
 
 import reqlint
 
-from . import eventlog, milestone, store, trace
+from . import environment, eventlog, milestone, store, trace
 
 
 class _Usage(Exception):
@@ -57,7 +57,11 @@ VERBS = {"trace": trace.cmd_trace, "milestone": milestone.cmd_milestone,
 
 def main(verb, argv, out, err, env=None):
     """Run `verb` with `argv`; the exit code."""
-    store._ENV = store.os.environ if env is None else env
+    with environment.using(env):
+        return _dispatch(verb, argv, out, err)
+
+
+def _dispatch(verb, argv, out, err):
     try:
         try:
             args = _parser(verb).parse_args(list(argv))

@@ -382,6 +382,19 @@ def test_k3_a_crash_ends_the_chain(box):
     assert any("exit 3" in l for l in said)
 
 
+def test_short_restart_write_holds_successor(box, monkeypatch):
+    write = os.write
+
+    def short(fd, data):
+        return write(fd, data[:2] if data.startswith(b'{"kind": "restart"') else data)
+
+    monkeypatch.setattr(os, "write", short)
+    _, said, log, c = _chain(box, "respawn,quit")
+    assert len(_starts(log)) == 1 and c.restarts == 0
+    assert _stops(box)[-1]["reason"] == "cap"
+    assert any("no successor starts" in line for line in said)
+
+
 def test_k3_the_cap_holds_the_restart(box):
     rc, said, log, c = _chain(box, "respawn", wait=1.0, guards={"cap": 1})
     assert len(_starts(log)) == 2 and log.count("INT") == 1, log
@@ -497,6 +510,38 @@ def test_k2_an_unread_line_ends_the_chain(box):
     assert _stops(box)[-1]["reason"] == "record"
 
 
+@pytest.mark.parametrize("change", ["truncate", "replace", "rewrite"])
+def test_changed_record_during_settle_holds_restart(box, monkeypatch, change):
+    read = codex_record.Reader.read
+    changed = []
+
+    def update(record):
+        result = read(record)
+        if record.turns_ended and not changed:
+            path = record.path
+            data = path.read_bytes()
+            if change == "truncate":
+                path.write_bytes(b"")
+            elif change == "replace":
+                replacement = path.with_suffix(".tmp")
+                replacement.write_bytes(data)
+                replacement.replace(path)
+            else:
+                prefix, last = data.rstrip(b"\n").rsplit(b"\n", 1)
+                start = json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}).encode()
+                assert len(start) <= len(last)
+                path.write_bytes(prefix + b"\n" + start.ljust(len(last)) + b"\n")
+            changed.append(change)
+        return result
+
+    monkeypatch.setattr(codex_record.Reader, "read", update)
+    _, said, log, chain = _chain(box, "respawn,quit", wait=1.5, guards={"settle": 0.4})
+    assert changed == [change]
+    assert len(_starts(log)) == 1 and "INT" not in log
+    assert chain.restarts == 0 and _stops(box)[-1]["reason"] == "record"
+    assert any("record cannot be read" in line for line in said)
+
+
 def test_k2_the_reader_takes_turns_counts_and_limits(tmp_path):
     p = tmp_path / "rollout-x-made-up-0002.jsonl"
     p.write_text("".join(json.dumps(l) + "\n" for l in (
@@ -508,6 +553,160 @@ def test_k2_the_reader_takes_turns_counts_and_limits(tmp_path):
         f.write(json.dumps(task_complete(NOW)) + "\n" + '{"partial": ')
     r.read()
     assert not r.turn_open and r.turns_ended == 1
+
+
+@pytest.mark.parametrize("change", ["truncate", "new_turn", "partial"])
+def test_own_record_changes_during_other_record_check(box, monkeypatch, change):
+    changed = []
+
+    def update(root, cwd, since, own, **kwargs):
+        if not changed:
+            if change == "truncate":
+                own.write_bytes(b"")
+            else:
+                with own.open("a") as f:
+                    line = json.dumps(task_started(NOW)) + "\n"
+                    f.write(line[:20] if change == "partial" else line)
+            changed.append(change)
+
+    monkeypatch.setattr(codex_record, "other_open", update)
+    _, _, log, chain = _chain(box, "respawn,quit", wait=1.5)
+    assert changed == [change]
+    assert len(_starts(log)) == 1 and "INT" not in log and chain.restarts == 0
+
+
+def test_partial_line_during_settle_delays_restart_until_complete(box, monkeypatch):
+    read = codex_record.Reader.read
+    writes = []
+
+    def update(record):
+        result = read(record)
+        if record.turns_ended and len(writes) == 2:
+            assert record.offset == record.path.stat().st_size
+            writes.append('consumed')
+        if record.turns_ended and len(writes) < 2:
+            part = ('{"type":', '"other"}\n')[len(writes)]
+            with record.path.open("a") as f:
+                f.write(part)
+            writes.append(part)
+        return result
+
+    monkeypatch.setattr(codex_record.Reader, "read", update)
+    _, _, log, chain = _chain(box, "respawn,quit", guards={"settle": 0})
+    assert len(writes) == 3 and len(_starts(log)) == 2 and chain.restarts == 1
+
+
+def test_partial_line_of_resumed_thread_holds_until_complete(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    old = _old_record(day, here, since - 3600)
+    start = json.dumps(task_started(since))
+    with old.open("a") as f:
+        f.write(start[:20])
+    os.utime(old, (since + 1, since + 1))
+    assert codex_record.other_open(root, here, since, own) is not None
+    with old.open("a") as f:
+        f.write(start[20:] + "\n" + json.dumps(task_complete(since + 2)) + "\n")
+    assert codex_record.other_open(root, here, since, own) is None
+
+
+def test_reader_completes_partial_line_once(tmp_path):
+    path = tmp_path / "record.jsonl"
+    start = json.dumps(task_started(NOW))
+    path.write_text(json.dumps(meta_line("made-up-0002", tmp_path, NOW)) + "\n" + start[:20])
+    reader = codex_record.Reader(path).read()
+    assert not reader.turn_open
+    with path.open("a") as f:
+        f.write(start[20:] + "\n" + json.dumps(task_complete(NOW)))
+    assert reader.read().turn_open
+    assert reader.read().turns_ended == 0
+    with path.open("a") as f:
+        f.write("\n")
+    assert not reader.read().turn_open
+    assert reader.read().turns_ended == 1
+
+
+def test_reader_rejects_rewrite_even_when_the_record_grows(tmp_path):
+    path = tmp_path / "record.jsonl"
+    head = json.dumps(meta_line("made-up-0002", tmp_path, NOW)) + "\n"
+    tail = json.dumps(task_complete(NOW)) + "\n"
+    path.write_text(head + tail)
+    reader = codex_record.Reader(path).read()
+    path.write_text(head.replace("0002", "0003") + tail + "{}\n")
+    with pytest.raises(codex_record.Unread):
+        reader.read()
+
+
+_DEEP_LINE = '{"nested":' + '[' * 10000 + '0' + ']' * 10000 + '}\n'
+
+
+@pytest.mark.parametrize("line", [
+    pytest.param(_DEEP_LINE, id="deep"),
+    pytest.param('{"type":"event_msg","payload":{"type":"task_started","type":"task_complete"}}\n',
+                 id="duplicate"),
+])
+def test_unread_event_does_not_terminate_interactive_child(box, monkeypatch, line):
+    read = codex_record.Reader.read
+    changed = []
+
+    def update(record):
+        result = read(record)
+        if record.turns_ended and not changed:
+            with record.path.open("a") as f:
+                f.write(line)
+            changed.append(True)
+        return result
+
+    monkeypatch.setattr(codex_record.Reader, "read", update)
+    _, said, log, chain = _chain(box, "respawn,quit", wait=1.5, guards={"settle": 0.4})
+    assert changed and "exit" in log and "INT" not in log
+    assert len(_starts(log)) == 1 and chain.restarts == 0
+    assert _stops(box)[-1]["reason"] == "record"
+    assert any("record cannot be read" in line for line in said)
+
+
+@pytest.mark.parametrize("scan", [codex_record.files, codex_record.recent])
+def test_removal_during_sort_does_not_abort_record_discovery(tmp_path, monkeypatch, scan):
+    root, day, here, since, own = _here(tmp_path)
+    other = _old_record(day, here, since)
+    os.utime(other, (since + 1, since + 1))
+    stat = Path.stat
+    seen = []
+
+    def disappearing(path, *args, **kwargs):
+        result = stat(path, *args, **kwargs)
+        if path == other:
+            seen.append(result.st_mtime)
+            if len(seen) == 2:
+                other.unlink()
+        return result
+
+    monkeypatch.setattr(Path, "stat", disappearing)
+    assert scan(root, since) == [own, other]
+    assert len(seen) == 1
+
+
+def test_duplicate_identity_cannot_select_a_record(tmp_path):
+    path = tmp_path / "rollout-id.jsonl"
+    meta = json.dumps(meta_line("own", tmp_path, NOW))
+    path.write_text(meta.replace('"id": "own"', '"id": "other", "id": "own"') + "\n")
+    with pytest.raises(codex_record.Unread):
+        codex_record.meta(path)
+    message = json.dumps(user_message(NOW, "own"))
+    path.write_text(meta + "\n" + message.replace('"message": "own"',
+                                               '"message": "other", "message": "own"') + "\n")
+    assert codex_record.tagged(path, "own") is None
+
+
+def test_deep_metadata_is_unread_and_other_status_still_visible(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    other = day / "rollout-other.jsonl"
+    other.write_text(_DEEP_LINE.replace('{"nested"', '{"cwd":' + json.dumps(str(here)) + ',"nested"'))
+    os.utime(other, (since + 1, since + 1))
+    with pytest.raises(codex_record.Unread):
+        codex_record.meta(other)
+    assert codex_record.other_open(root, here, since, own) is not None
+    rows = codex_chain.sittings({"CODEX_HOME": str(tmp_path)}, since)
+    assert [row["session_id"] for row in rows] == ["own"]
 
 
 def test_k2_a_first_line_of_another_form_is_unread(tmp_path):
@@ -706,6 +905,39 @@ def test_k4_exit_past_the_line(box):
         _whole_handoff(out, line)
 
 
+@pytest.mark.parametrize("field", ["total_tokens", "model_context_window"])
+def test_oversize_counts_leave_meter_unavailable(box, field):
+    tid = "made-up-thread-0003"
+    env = {**box["env"], "CODEX_THREAD_ID": tid}
+    path = codex_record.sessions(env) / time.strftime("%Y/%m/%d") / f"rollout-test-{tid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    event = token_count(NOW)
+    info = event["payload"]["info"]
+    start = task_started(NOW)
+    if field == "total_tokens":
+        info["last_token_usage"][field] = 10 ** 400
+    else:
+        info[field] = start["payload"][field] = 10 ** 400
+    path.write_text("".join(json.dumps(row) + "\n" for row in (
+        meta_line(tid, box["crate"], NOW), start, event)))
+    doc, lines, rc = codex_chain.status(env, box["crate"], 0.8)
+    assert rc == 1 and not doc["available"] and doc["pct_context"] is None
+    assert doc["checkpoint"] is None and doc["exit"] is None
+    assert "meter unavailable" in lines[-1]
+    assert codex_chain.sittings(env, NOW)[0]["pct_context"] is None
+    with path.open("a") as f:
+        f.write(json.dumps(token_count(NOW)) + "\n")
+    doc, _, rc = codex_chain.status(env, box["crate"], 0.8)
+    assert rc == 0 and doc["pct_context"] == 25.0
+
+
+@pytest.mark.parametrize("value", [10 ** 400, -1, float("inf"), float("nan")])
+def test_band_invalid_quota_does_not_hide_other_window(value):
+    limits = {"primary": {"used_percent": value, "window_minutes": 300},
+              "secondary": {"used_percent": 103, "window_minutes": 10080}}
+    assert codex_record.band("/made/up/crate", None, limits).endswith("5h unknown · week 103%")
+
+
 def test_k4_no_limits_read_unknown(box):
     rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 1000, limits=False))
     assert "5h unknown · week unknown" in out.splitlines()[0]
@@ -859,6 +1091,13 @@ def test_g1_r6_a_records_start_is_compared_at_its_own_precision(tmp_path, stamp,
     at = codex_record._epoch(since)
     got = codex_record.started_here(tmp_path / "sessions", tmp_path, at)
     assert bool(got) is taken, (stamp, since, got)
+
+
+def test_duplicate_ledger_kind_holds_the_restart_as_cap(box):
+    ledger.path(box["state"]).write_text('{"kind":"restart","chain":"codex:crate-none-codex","kind":"stop"}\n')
+    _, said, log, _ = _chain(box, "respawn,quit", wait=1.0, guards={"cap": 1})
+    assert len(_starts(log)) == 1 and "INT" not in log, log
+    assert any("cap" in line for line in said), said
 
 
 def test_g3_r7_an_unreadable_ledger_holds_the_restart_as_cap(box):
@@ -1559,7 +1798,50 @@ def test_codex_forced_screen_restoration(monkeypatch):
     monkeypatch.setattr(cp.os, "isatty", lambda fd: True)
     monkeypatch.setattr(cp.os, "write", lambda fd, data: writes.append(data))
     cp.restore_screen()
-    assert b"\x1b[?1049l" in b"".join(writes)
+    data = b"".join(writes)
+    for mode in (1000, 1002, 1003, 1006):
+        assert data.index(f"\x1b[?{mode}l".encode()) < data.index(b"\x1b[?1049l")
+    assert b"\x1b[<" not in data and b"\x1b[>4;" not in data
+    writes.clear()
+    monkeypatch.setattr(cp.os, "isatty", lambda fd: False)
+    cp.restore_screen(raw=True)
+    assert not writes
+
+
+@pytest.mark.parametrize("alternate", [True, False])
+def test_codex_abandoned_keyboard_modes(monkeypatch, alternate):
+    from claude_session import codex_process as cp
+    writes = []
+    monkeypatch.setattr(cp.os, "isatty", lambda fd: fd == 1)
+    monkeypatch.setattr(cp.os, "write", lambda fd, data: writes.append(data))
+    cp.restore_screen(raw=True, alternate=alternate)
+    data = b"".join(writes)
+    pop = b"\x1b[<1u"
+    leave = b"\x1b[?1049l"
+    assert data.count(pop) == 1 + alternate
+    if alternate:
+        assert data.index(pop) < data.index(leave) < data.rindex(pop)
+    else:
+        assert leave not in data
+    for flag in (b"\x1b[>4;0m", b"\x1b[?1004l", b"\x1b[?2004l"):
+        assert data.rindex(pop) < data.index(flag) < data.index(b"\x1b[?25h")
+
+
+@pytest.mark.parametrize("plan,raw,expected", [
+    ("quit", False, []), ("crash", True, [True]), ("quit", True, [True]),
+    ("crash", False, []),
+])
+def test_codex_keyboard_cleanup_needs_unrestored_input(box, monkeypatch, plan, raw, expected):
+    import termios
+    from claude_session import codex_process as cp
+    cooked = [0, 0, 0, termios.ISIG | termios.ICANON]
+    saves = iter([cooked, [0, 0, 0, 0] if raw else cooked])
+    monkeypatch.setattr(Fx, "tty_save", lambda self: next(saves))
+    monkeypatch.setattr(Fx, "tty_restore", lambda self, attrs: None)
+    resets = []
+    monkeypatch.setattr(cp, "restore_screen", lambda **kw: resets.append(kw["raw"]))
+    _chain(box, plan)
+    assert resets == expected
 
 
 def test_codex_read_only_preflight(box, monkeypatch):
@@ -1726,6 +2008,41 @@ def test_codex_unattended_probe_only_once(box, monkeypatch):
     assert not ch.handle("PreToolUse", pre, env)
 
 
+def test_codex_unattended_late_first_count(box, monkeypatch):
+    from claude_session import codex_hooks as ch, codex_ready as ready, hooks
+    env = dict(box["env"], **_record(box, 50000), AGENTIK_CHAIN="fixture",
+               AGENTIK_CHAIN_GEN="1", AGENTIK_CODEX_WORK="private task")
+    path = codex_record.by_thread(codex_record.sessions(env), env["CODEX_THREAD_ID"])
+    rows = path.read_bytes().splitlines(keepends=True)
+    pre = {"cwd": str(box["crate"]), "tool_name": "Bash",
+           "tool_input": {"command": ready.PROBE}}
+    calls = []
+    monkeypatch.setitem(hooks.HANDLERS, "PreToolUse", calls.append)
+
+    def denied(payload):
+        result = ch.handle("PreToolUse", payload, env)
+        assert "private task" not in str(result)
+        assert not ready.observed(env, 0) and not calls
+        spec = result["hookSpecificOutput"]
+        assert spec["permissionDecision"] == "deny"
+        return spec["permissionDecisionReason"]
+
+    # A corrupt record is a hard failure. On a fresh thread Codex can write
+    # the first token_count only after returning the first tool result.
+    path.write_bytes(b"broken\n")
+    assert ready.PENDING not in denied(pre)
+    path.write_bytes(b"".join(rows[:-1]))
+    assert ready.PENDING not in denied(dict(pre, tool_input={"command": ready.PROBE + " && pwd"}))
+    assert ready.PENDING in denied(pre)
+    assert ready.PENDING in ready.START and "retry once" in ready.START
+    with path.open("ab") as f:
+        f.write(rows[-1])
+    spec = ch.handle("PreToolUse", pre, env)["hookSpecificOutput"]
+    assert spec["additionalContext"] == "private task"
+    assert len(calls) == 1 and ready.observed(env, 0)
+    assert not ch.handle("PreToolUse", pre, env)
+
+
 def test_codex_first_turn_guard_deadline(box, monkeypatch):
     from claude_session import codex_ready as ready
     monkeypatch.setattr(ready, "doctor", lambda env, cwd: {"prelaunch": True, "roots": []})
@@ -1764,14 +2081,18 @@ def test_codex_first_turn_guard_deadline(box, monkeypatch):
         assert c.run() == 1
         log = path.read_text()
         assert "private task" not in log and "never" in log and "TERM" in log
-        assert any("no verified guard" in line for line in fx.said)
         stop = _stops(box)[-1]
         assert bool(stop["session"]) == (plan == "plain")
         if plan == "norecord":
+            assert stop["reason"] == "record"
+            assert any("no matching" in line for line in fx.said)
             assert stop["sitting_seconds"] >= 1
             assert fx.term_polls == [10]  # first poll at the one-second deadline
             assert not any("no Codex record of this folder" in line for line in fx.said)
         else:
+            assert stop["reason"] == "guard"
+            assert any("no verified guard" in line for line in fx.said)
+            assert all("record could not be read" not in line for line in fx.said)
             assert fx.term_polls == [2]  # read the unguarded turn, then stop
 
 
@@ -2235,3 +2556,173 @@ def test_footer_stdio_thread_and_notice_validation(box, monkeypatch):
     for raw in ("{", " " * 65537 + json.dumps(doc)):
         notice.path.write_text(raw)
         assert _footer({"thread": thread}, now)[0][0].startswith("ctx ")
+
+
+def test_observation_export_only_for_host_scoped_json(box):
+    from claude_session import codex_countdown, codex_hooks
+
+    env = _record(box, 50000)
+    thread = env["CODEX_THREAD_ID"]
+    cwd = str(box["crate"])
+    now = time.time()
+    start = NOW - 1
+    launch = box["state"] / "respawn-codex" / "fixture" / "launch.json"
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps({"gen": 2, "started": start, "cwd": cwd}))
+    notice = codex_countdown.Notice(box["state"], "fixture", cwd)
+    notice.show(thread, 2, start, now, now, "stop file")
+    stamp = codex_hooks.stamp_path({**box["env"], **env})
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    guard = {"thread_id": thread, "chain": "fixture", "generation": "2",
+             "at": now, "pre_tool": True, "extra": "private"}
+    stamp.write_text(json.dumps(guard))
+
+    def listing(*args):
+        rc, raw, err = _run(box, "status", "--all", "--json", *args)
+        assert rc == 0, err
+        row, = json.loads(raw)["sittings"]
+        return row
+
+    assert "observation" not in listing()
+    row = listing("--host", "codex")
+    assert row["observation"] == {"generation": 2, "guard_at": now,
+                                  "hold": "stop file", "at": now}
+    assert all(secret not in json.dumps(row) for secret in (cwd, "private", "fixture"))
+    assert json.loads(stamp.read_text()) == guard
+    assert not box["log"].exists()
+
+
+def test_observation_export_does_not_borrow_other_generations(box):
+    from claude_session import codex_countdown, codex_hooks
+
+    env = {**box["env"], **_record(box, 50000)}
+    thread = env["CODEX_THREAD_ID"]
+    cwd, start = str(box["crate"]), NOW - 1
+    launch = box["state"] / "respawn-codex" / "fixture" / "launch.json"
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps({"gen": 2, "started": start, "cwd": cwd}))
+    notice = codex_countdown.Notice(box["state"], "fixture", cwd)
+    notice.show(thread, 2, start, NOW, NOW, "restart cap")
+    stamp = codex_hooks.stamp_path(env)
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    guard = {"thread_id": thread, "chain": "fixture", "generation": "2",
+             "at": NOW, "pre_tool": True}
+    for bad in ({"thread_id": "other"}, {"chain": "other"}, {"generation": "1"},
+                {"at": NOW + 1}, {"at": start - 1}, {"pre_tool": 1}):
+        stamp.write_text(json.dumps({**guard, **bad}))
+        row, = codex_chain.sittings(env, NOW, observations=True)
+        assert row["observation"]["guard_at"] is None
+    for when in (NOW - 1, NOW + 7):
+        row, = codex_chain.sittings(env, when, observations=True)
+        assert row["observation"] is None
+    launch.write_text(json.dumps({"gen": 3, "started": start, "cwd": cwd}))
+    row, = codex_chain.sittings(env, NOW, observations=True)
+    assert row["observation"] is None
+
+
+@pytest.mark.parametrize("part,first", [
+    ("launch", '"gen":3'), ("notice", '"hold":null'),
+    ("stamp", '"generation":"1"'), ("stamp", '"pre_tool":false'),
+])
+def test_ambiguous_codex_observation_is_unavailable(box, part, first):
+    from claude_session import codex_countdown, codex_hooks, codex_ready
+
+    env = dict(box["env"], **_record(box, 50000))
+    env.update(AGENTIK_CHAIN="fixture", AGENTIK_CHAIN_GEN="2")
+    thread, cwd = env["CODEX_THREAD_ID"], str(box["crate"])
+    launch = box["state"] / "respawn-codex" / "fixture" / "launch.json"
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps({"gen": 2, "started": NOW - 1, "cwd": cwd}))
+    notice = codex_countdown.Notice(box["state"], "fixture", cwd)
+    notice.show(thread, 2, NOW - 1, NOW, NOW, "restart cap")
+    stamp = codex_hooks.stamp_path(env)
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(json.dumps(dict(thread_id=thread, chain="fixture", generation="2", at=NOW, pre_tool=True)))
+    assert codex_ready.observed(env, NOW - 1)
+    assert codex_countdown.observation(env, thread, cwd, NOW)["guard_at"] == NOW
+
+    path = {"launch": launch, "notice": notice.path, "stamp": stamp}[part]
+    ambiguous = "{" + first + "," + path.read_text()[1:]
+    path.write_text(ambiguous)
+    row, = codex_chain.sittings(env, NOW, observations=True)
+    if part == "stamp":
+        assert not codex_ready.observed(env, NOW - 1)
+        assert not codex_hooks.observed(env)
+        assert row["observation"]["guard_at"] is None
+        assert row["observation"]["hold"] == "restart cap"
+    else:
+        assert row["observation"] is None
+        assert codex_countdown.current(env, thread, cwd, NOW) is None
+    assert path.read_text() == ambiguous
+    assert not box["log"].exists()
+
+
+def test_manual_default_codex_run_extends_only_this_launch(box, monkeypatch):
+    from claude_session import chain, cli
+    env = dict(box["env"], STUB_PLAN="respawn,quit", STUB_WAIT="5")
+    for _ in range(40):
+        _claude_restart(box, "codex:X")
+    before = ledger.path(box["state"]).read_bytes()
+    fx = Fx(env)
+    monkeypatch.setattr(os, "environ", env)
+    monkeypatch.setattr(chain, "on_tty", lambda: True)
+    monkeypatch.setattr(cli, "_rex_foreground", lambda: True)
+    monkeypatch.setattr(codex_chain, "Effects", lambda: fx)
+    assert cli.main(["run", "--host", "codex", "--chain", "X", "--profile", "frontier",
+                     "--floor", "0", "--settle", "0"]) == 0
+    assert len(_starts(box["log"].read_text().splitlines())) == 2
+    assert ledger.path(box["state"]).read_bytes().startswith(before)
+    rows = ledger.read_chains(box["state"])
+    assert (rows[-2]["restarts_24h"], rows[-2]["cap"]) == (41, 80)
+    assert any("40 restarts remaining" in line for line in fx.said)
+    assert any("39 restarts remaining" in line for line in fx.said)
+    saved = json.loads((box["state"] / "respawn-codex/X/start.json").read_text())
+    assert "cap" not in saved["flags"] and "--cap" not in saved["argv"]
+
+
+def test_no_restart_if_ledger_fails_after_interrupt(box, monkeypatch):
+    send = Fx.send
+
+    def interrupt(self, proc, sig):
+        send(self, proc, sig)
+        if sig == signal.SIGINT:
+            ledger.path(box["state"]).write_bytes(b"\xff")
+
+    monkeypatch.setattr(Fx, "send", interrupt)
+    rc, said, log, c = _chain(box, "respawn,quit")
+    assert len(_starts(log)) == 1 and "INT" in log
+    assert c.restarts == 0 and any("chain stopped (cap" in line for line in said)
+    assert ledger.path(box["state"]).read_bytes().startswith(b"\xff")
+
+
+def test_only_manual_foreground_launch_qualifies(monkeypatch):
+    from types import SimpleNamespace
+    from claude_session import cli
+    args = SimpleNamespace(_ux_flags={}, unattended=False)
+    monkeypatch.setattr(cli, "_rex_foreground", lambda: False)
+    assert not cli._manual_launch(args)
+    monkeypatch.setattr(cli, "_rex_foreground", lambda: True)
+    assert cli._manual_launch(args)
+    args.unattended = True
+    assert not cli._manual_launch(args)
+    args.unattended = False
+    args._ux_flags["no_input"] = True
+    assert not cli._manual_launch(args)
+
+
+def test_unnamed_codex_launch_honors_frontier_zero_cap(box, monkeypatch):
+    from claude_session import chain, cli, resolver
+    env = dict(box["env"], STUB_PLAN="respawn,quit", STUB_WAIT="5")
+    user = resolver._user_file(env)
+    user.parent.mkdir(parents=True, exist_ok=True)
+    user.write_text("profiles:\n  frontier:\n    respawn: {cap: 0}\n")
+    fx = Fx(env)
+    monkeypatch.setattr(os, "environ", env)
+    monkeypatch.setattr(chain, "on_tty", lambda: True)
+    monkeypatch.setattr(cli, "_rex_foreground", lambda: True)
+    monkeypatch.setattr(codex_chain, "Effects", lambda: fx)
+    assert cli.main(["run", "--host", "codex", "--floor", "0", "--settle", "0"]) == 0
+    log = box["log"].read_text().splitlines()
+    assert len(_starts(log)) == 1 and "INT" not in log
+    assert _stops(box)[-1]["reason"] == "cap"
+    assert any("0 restarts remaining" in line for line in fx.said)

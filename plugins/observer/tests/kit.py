@@ -100,6 +100,7 @@ class FixtureCase(unittest.TestCase):
     AGENTS = True        # a fake agentik-agents on PATH
 
     def setUp(self):
+        sources.clear_wake_cache()
         self.tmp = tempfile.mkdtemp(prefix="observer-test-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.base = os.path.join(self.tmp, "f")

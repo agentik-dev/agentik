@@ -370,6 +370,8 @@ def test_sq3_7_the_queue_by_repo_drain_and_holds(env, monkeypatch):
     res = {x["id"]: x for x in d["queue"]["held"]}
     assert set(res) == {"20261125-110000-2"}
     assert res["20261125-110000-2"]["load_held"] == 120.0
+    for legacy in (h[0], res["20261125-110000-2"]):
+        assert "load_alone" not in legacy and "load_alone_no_jobs" not in legacy
     t = text(d)
     assert "tree-a: 1 running, 1 queued, 30 min to drain" in t
     assert "tree-b: 0 running, 1 queued, no median" in t

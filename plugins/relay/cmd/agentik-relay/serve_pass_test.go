@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/agentik-dev/agentik-relay/internal/effects"
 )
 
 // TestRL1_9_ServePass (rl1-serve R9): serve, ps, say and stop with one
@@ -89,5 +92,46 @@ func TestRL1_9_ServePass(t *testing.T) {
 		if !strings.Contains(u.String(), "\n  "+v) {
 			t.Errorf("usage lacks %q", v)
 		}
+	}
+}
+
+func TestStopRouting(t *testing.T) {
+	for _, args := range [][]string{{"--bogus", "val"}, {"name", "--json"}, {"name", "--wait", "--wait"},
+		{"--now", "name", "--now"}, {"one", "two"}, {"name", "--wait", "--wait=1"}, {"--wait=1"}} {
+		if servePass(append([]string{"stop"}, args...)) {
+			t.Errorf("forwarded %q", args)
+		}
+	}
+	if !servePass([]string{"stop", "--wait=3", "name", "--now"}) {
+		t.Error("did not forward a bounded wait")
+	}
+}
+
+func TestServiceConfig(t *testing.T) {
+	const fixture = "tests/serve/config_cases.json"
+	data, err := os.ReadFile(filepath.Join(copyIn(t, "../..", fixture), fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name, Text string
+		OK         bool
+	}
+	if err := json.Unmarshal(data, &cases); err != nil || len(cases) == 0 {
+		t.Fatalf("fixtures: %v", err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			w := ak8Setup(t, true)
+			ak8Write(t, w.repoFile(), tc.Text)
+			cfg, err := effects.LoadConfig(describeFS, getenv, w.repo)
+			if (err == nil) != tc.OK || len(cfg.Unknown) != 0 || len(cfg.Warnings) != 0 {
+				t.Fatalf("load: %v, unknown %v, warnings %v", err, cfg.Unknown, cfg.Warnings)
+			}
+			code, m, _, _ := ak8Run(t, "describe", "config", "--json")
+			if (code == exitOK) != tc.OK || m["ok"] != tc.OK || tc.OK && len(m["warnings"].([]any)) != 0 {
+				t.Fatalf("describe: %d %v", code, m)
+			}
+		})
 	}
 }

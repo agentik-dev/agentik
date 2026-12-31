@@ -18,11 +18,19 @@ make shots   # every page at 390, 768, 1280 and 1680 px, light and dark, into .c
 
 `make setup` prepares the historical research sources listed in `scripts/sources`. It links components found in the unified checkout and looks for the remaining repositories locally before trying GitHub.
 
-Where pyenv is installed, `make venv` creates the `agentik-site` virtualenv on Python 3.12.7 and installs Python packages. `make setup` runs it, and all targets use that Python. Elsewhere targets use `python3`, and `PY=<path>` overrides either.
+For offline checks, run `make check LINKS_EXTERNAL=0`. The unified checkout supplies
+commons and respeak. The build reads the research notes here and needs no remote
+checkouts. Run `make test` for the Python, Node and shell fixtures. A local
+`make check` without `node_modules` reports incomplete coverage. For full coverage
+use Node 22, the locked npm packages and Playwright Chromium, then run
+`make check-full LINKS_EXTERNAL=0`. This includes mobile and desktop views in both
+themes. Run `make shots` separately for the full screenshot set.
+
+Where pyenv is installed, `make venv` creates the `agentik-site` virtualenv on Python 3.12.7 by default (override with `PY_VER`) and installs Python packages. `make setup` runs it, and all targets use that Python. Elsewhere targets use `python3`, and `PY=<path>` overrides either.
 
 The `a11y`, `links`, and `shots` targets need Playwright Chromium. Run `npx playwright install chromium`, or set `CHROMIUM=<path>` to an existing binary.
 
-`make check` runs the style gate and hygiene scan from this repository's respeak and commons folders (or `.sources/` when standalone). It must pass before pushing, and the pull request workflow runs it.
+`make check` runs the style gate and hygiene scan from this repository's respeak and commons folders (or `.sources/` when standalone). It must pass before pushing. Pull requests and manual Pages builds run `make check-full`.
 
 The [Pages workflow](../.github/workflows/pages.yml) runs only on manual dispatch. Merging documentation does not publish it.
 

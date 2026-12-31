@@ -13,8 +13,8 @@ lives outside every repo). One tool line per sighting, no deduplication across
 runs, no level. Appending goes through `guard.append`, which opens the file
 `O_APPEND` and never reads it first, so two writers (`watch` and a hand-run
 `report`) lose no line. A write that fails partway may leave a fragment with no
-newline; the next append in the same process starts with one, so only the
-fragment is lost, and `read` skips it.
+newline; if it is still at the end of the same file, the next append
+in the same process starts with one. `read` skips invalid fragments.
 """
 import json
 import os
@@ -26,7 +26,6 @@ SESSION_TOOL = "agentik-session"
 RELAY_TOOL = "agentik-relay"
 HARNESS_TOOL = "agentik-harness"
 METER_LAG = 600
-_torn = False  # an append failed partway: the next one starts with a newline
 
 
 def path():
@@ -43,17 +42,10 @@ def _text():
 
 def append(lines):
     """Add the lines (dicts) to the record; its resolved path, or None when there is nothing to add."""
-    global _torn
     if not lines:
         return None
     text = "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines)
-    try:
-        written = guard.append(path(), ("\n" if _torn else "") + text)
-    except BaseException:
-        _torn = True
-        raise
-    _torn = False
-    return written
+    return guard.append(path(), text)
 
 
 def read(since=None, kind=None):

@@ -151,6 +151,87 @@ class Render(unittest.TestCase):
         return sorted(p.name for p in self.repo.rglob("*")
                       if p.is_file() and "__pycache__" not in p.parts)
 
+    def test_failed_source_rename_preserves_original(self):
+        source = self.repo / "design/readme/source.md"
+        source.chmod(0o640)
+        before = self.written()
+        replace = os.replace
+
+        def interrupt(src, dst):
+            if Path(dst) == source.resolve():
+                raise OSError("disk full")
+            replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=interrupt):
+            code, err = self.in_process()
+        self.assertEqual(code, 2, err)
+        self.assertIn("disk full", err)
+        self.assertEqual(source.read_bytes(), SOURCE.encode())
+        self.assertEqual(source.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.written(), before)
+
+    def test_edit_during_render_survives_success_and_failure(self):
+        source = self.repo / "design/readme/source.md"
+        for result in (0, 1):
+            with self.subTest(result=result):
+                source.write_text(SOURCE)
+                self.fake(render=FAKE_RENDER + "echo changed > design/readme/source.md\n"
+                          + "exit %d\n" % result)
+                code, err = self.in_process()
+                self.assertEqual(source.read_bytes(), b"changed\n")
+                self.assertNotEqual(code, 0, err)
+                self.assertFalse((self.repo / "README.md").exists())
+                self.assertFalse((self.repo / "design/readme/rendered.sha256").exists())
+
+    def test_interrupted_stamp_rename_rolls_back_the_render_and_source(self):
+        readme = self.repo / "README.md"
+        stamp = self.repo / "design/readme/rendered.sha256"
+        readme.write_bytes(b"previous\r\n")
+        stamp.write_bytes(b"old source\nold render\n")
+        before = self.written()
+        replace = os.replace
+
+        def interrupt(src, dst):
+            if Path(dst) == stamp.resolve():
+                self.assertIn(b"9.8.7", readme.read_bytes())
+                self.assertEqual(len(Path(src).read_bytes().splitlines()), 2)
+                raise InterruptedError("stamp interrupted")
+            replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=interrupt):
+            code, err = self.in_process()
+        self.assertEqual(code, 2, err)
+        self.assertIn("stamp interrupted", err)
+        self.assertEqual(readme.read_bytes(), b"previous\r\n")
+        self.assertEqual(stamp.read_bytes(), b"old source\nold render\n")
+        self.assertEqual((self.repo / "design/readme/source.md").read_bytes(), SOURCE.encode())
+        self.assertEqual(self.written(), before)
+
+    def test_stamped_source_preserves_line_endings_and_mode(self):
+        source = self.repo / "design/readme/source.md"
+        original = SOURCE.replace("\n", "\r\n").encode()
+        source.write_bytes(original)
+        source.chmod(0o640)
+        code, err = self.in_process()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(source.stat().st_mode & 0o777, 0o640)
+        self.assertIn(b"9.8.7", source.read_bytes())
+        self.assertEqual(source.read_bytes().count(b"\r\n"), original.count(b"\r\n"))
+
+    def test_generated_outputs_do_not_follow_links(self):
+        other = self.tmp / "other"
+        other.write_bytes(b"keep\n")
+        for name in ("README.md", "design/readme/rendered.sha256"):
+            with self.subTest(name=name):
+                target = self.repo / name
+                target.symlink_to(other)
+                code, err = self.in_process()
+                self.assertEqual(code, 2, err)
+                self.assertIn(name, err)
+                self.assertTrue(target.is_symlink())
+                self.assertEqual(other.read_bytes(), b"keep\n")
+                target.unlink()
+
     def test_happy_path_stamps_two_lines(self):
         run = self.run_script("--plugin-root", self.root)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -166,6 +247,13 @@ class Render(unittest.TestCase):
         check = subprocess.run(["shasum", "-a", "256", "-c", "--status",
                                 "design/readme/rendered.sha256"], cwd=self.repo)
         self.assertEqual(check.returncode, 0)
+        shutil.copy(REPO / "Makefile", self.repo)
+        for lines, expected in ((sidecar, 0), (sidecar[:1], 2), (sidecar[1:], 2)):
+            with self.subTest(lines=lines):
+                (self.repo / "design/readme/rendered.sha256").write_text("\n".join(lines) + "\n")
+                result = subprocess.run(["make", "readme-check", "PY=" + sys.executable],
+                                        cwd=self.repo, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
     def test_a_hung_render_is_refused_and_leaves_no_temp(self):
         # ADV10-6: the render has a wall; its temp goes with the refusal

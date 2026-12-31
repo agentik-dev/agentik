@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -359,4 +360,47 @@ func firstVersion(b []byte) string {
 		}
 	}
 	return ""
+}
+
+// A waiter may give up, but must never steal a live lock.
+func TestDoorWaitTimeout(t *testing.T) { checkDoorTimeout(t, false) }
+
+// A transient failure reading the live holder's start time cannot establish
+// that its PID has been reused. Let a second check reach the deadline.
+func TestDoorUnreadableHolder(t *testing.T) { checkDoorTimeout(t, true) }
+
+func checkDoorTimeout(t *testing.T, unreadable bool) {
+	t.Helper()
+	dw1Copy(t)
+	d, bin := t.TempDir(), t.TempDir()
+	door := dw1Door(t, d, "door", "0.0.9", "")
+	before := dw1Read(t, door)
+	pid := strconv.Itoa(os.Getpid())
+	holder := pid + "@" + rl4Born(t, os.Getpid())
+	lock := rl4Lock(t, door, holder)
+	if unreadable {
+		ps, err := exec.LookPath("ps")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shim := "#!/bin/sh\nif [ \"$4\" = " + pid + " ]; then exit 1; fi\nexec '" + ps + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shim := "#!/bin/sh\nif mkdir \"$0.first\" 2>/dev/null || mkdir \"$0.second\" 2>/dev/null; then echo 0; else echo 120; fi\n"
+	if err := os.WriteFile(filepath.Join(bin, "date"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", dw1Script, dw1Vendored, door)
+	rl4Path(bin)(cmd)
+	out, err := cmd.CombinedOutput()
+	if got, readErr := os.Readlink(lock); readErr != nil || got != holder || !bytes.Equal(dw1Read(t, door), before) {
+		t.Fatal("timeout changed the live lock or door")
+	}
+	if err == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(out), "cannot write") {
+		t.Fatalf("timeout: %v, output %q", err, out)
+	}
 }

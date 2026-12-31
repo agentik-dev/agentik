@@ -28,7 +28,7 @@ def today():
 
 # This package's version, one with the three manifests; `agentik-decisions --version`
 # prints it and `doctor` compares the tool on PATH with it.
-VERSION = "0.55.11"
+VERSION = "0.55.13"
 
 # Every child this tool starts is bounded (ADV6-6): a hang is a Refusal or a
 # warn, never a wait. The tests lower it.
@@ -461,10 +461,13 @@ def file_mode(path):
     """The mode `path` has, or the mode a new file gets under the umask."""
     try:
         return os.stat(path).st_mode & 0o7777
-    except OSError:
-        umask = os.umask(0)
-        os.umask(umask)
-        return 0o666 & ~umask
+    except FileNotFoundError:
+        # Let the kernel apply the current umask inside a private directory.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path))) as folder:
+            # The mask can also remove search or write access to the probe directory.
+            os.chmod(folder, 0o700)
+            with open(os.path.join(folder, "mode"), "xb") as probe:
+                return stat.S_IMODE(os.fstat(probe.fileno()).st_mode)
 
 
 def line_end(raw):

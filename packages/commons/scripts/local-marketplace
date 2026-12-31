@@ -44,6 +44,9 @@ import os
 import sys
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from commons_output import replace_text  # noqa: E402
+
 USAGE = "usage: local-marketplace PUBLISHED CODE OVERLAY OUT"
 SUITE = "suite"
 
@@ -152,8 +155,7 @@ def main(argv):
     try:
         data = merged(published, code, overlay)
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        with open(out, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(data, indent=2) + "\n")
+        replace_text(out, json.dumps(data, indent=2) + "\n")
     except Refused as exc:
         sys.stderr.write("local-marketplace: %s\n" % exc)
         return exc.code

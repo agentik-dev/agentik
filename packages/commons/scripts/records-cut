@@ -57,6 +57,7 @@ environment variables dropped, as the resolver drops them, and without optional 
 run leaves even the index as it was. Exit 0 a clean dry run or a finished move, 2 a usage error or
 a refusal, 1 a failed step or proof.
 """
+import ast
 import hashlib
 import os
 import shlex
@@ -331,8 +332,8 @@ def survey_clone(s, refuse, listing):
     if not [e for e in tree if e[0] == SCANNER and e[1] in MODES]:
         refuse(os.path.join(repo, SCANNER), "absent at HEAD, so the move cannot be proved")
     elif not same_names(os.path.join(repo, SCANNER)):
-        refuse(os.path.join(repo, SCANNER), "holds other record names than this script, so the "
-               "move cannot be proved: sync it from commons first")
+        refuse(os.path.join(repo, SCANNER), "expected matching literal RECORD_DIRS and "
+               "RECORD_FILES tuples at module level: sync it from commons first")
 
 
 def remote_urls(top):
@@ -401,18 +402,47 @@ def flagged_records(repo):
 
 
 def same_names(path):
-    """True where the clone's own scanner holds the record names this script holds."""
-    from importlib.machinery import SourceFileLoader
-    import importlib.util
-    try:
-        spec = importlib.util.spec_from_loader("records_cut_scanner", SourceFileLoader(
-            "records_cut_scanner", path))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return (getattr(module, "RECORD_DIRS", None), getattr(module, "RECORD_FILES", None)) == (
-            RECORD_DIRS, RECORD_FILES)
-    except Exception:  # an old or broken scanner proves nothing
+    """Read the two declarations as data. Only the final --go proof runs the scanner."""
+    expected = {"RECORD_DIRS": RECORD_DIRS, "RECORD_FILES": RECORD_FILES}
+    if os.path.islink(path) or not os.path.isfile(path):
         return False
+    try:
+        with open(path, encoding="utf-8") as source:
+            tree = ast.parse(source.read(), filename=path)
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return False
+    declared = {}
+    constants = {"LIVE_FILE": ".hygiene-live"}
+    names = expected.keys() | constants.keys()
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            name = statement.targets[0]
+            if not isinstance(name, ast.Name) or name.id not in names:
+                continue
+            if name.id in declared:
+                return False
+            value = statement.value
+            if name.id in constants:
+                if not isinstance(value, ast.Constant) or value.value != constants[name.id]:
+                    return False
+            else:
+                if not isinstance(value, ast.Tuple):
+                    return False
+                items = []
+                for item in value.elts:
+                    if isinstance(item, ast.Constant):
+                        items.append(item.value)
+                    elif isinstance(item, ast.Name) and item.id in constants and item.id in declared:
+                        items.append(constants[item.id])
+                    else:
+                        return False
+                if tuple(items) != expected[name.id]:
+                    return False
+            declared[name.id] = name
+    # Reject duplicate or conditional assignments, deletions and computed updates.
+    writes = {node for node in ast.walk(tree) if isinstance(node, ast.Name)
+              and node.id in names and not isinstance(node.ctx, ast.Load)}
+    return set(declared.values()) == writes and expected.keys() <= declared.keys()
 
 
 def tips(repo, listing, upstream=None):

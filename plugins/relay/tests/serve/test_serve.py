@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -108,6 +109,7 @@ class Base(unittest.TestCase):
         self.configure("serve:\n    enabled: on\n    floor: 0\n    settle: 0\n"
                        "    grace: 0.3\n    look: 5\n")
         StandIn.started = []
+        self.addCleanup(setattr, cli, "POLL", cli.POLL)
         cli.POLL = 0.02
 
     def tearDown(self):
@@ -506,6 +508,30 @@ class Backoff(Base):
         with open(os.path.join(self.chain_home(), sv.RECORD), "a") as f:
             f.write(json.dumps({"at": at, "kind": "turn_end", "is_error": error}) + "\n")
 
+    def test_backoff_saturates_after_many_errors(self):
+        os.makedirs(self.chain_home())
+        with open(os.path.join(self.chain_home(), sv.RECORD), "w") as f:
+            f.write('{"kind":"turn_end","at":1000,"is_error":true}\n' * 1100)
+        src = sources.Sources(self.chain_home(), self.checkout, "made-hq", self.keys(), env=self.env, clock=Clock())
+        self.assertEqual(src.backoff(), 4600)
+
+    def test_record_restart_and_partial_line(self):
+        os.makedirs(self.chain_home())
+        path = os.path.join(self.chain_home(), sv.RECORD)
+        tail = sources.RecordTailer(self.chain_home())
+        with open(path, "wb") as f:
+            f.write(b'{"first":true}\nbad\n[]\n{"a":')
+        self.assertEqual(list(tail.records()), [{"first": True}])
+        with open(path, "ab") as f:
+            f.write(b'2}\n')
+        self.assertEqual(list(tail.records()), [{"a": 2}])
+        with open(path, "wb") as f:
+            f.write(b'{}\n')
+        self.assertEqual(list(tail.records()), [{}])
+        sources.write_private(path, b'{"rotated":true}\n')
+        self.assertEqual(list(tail.records()), [{"rotated": True}])
+        self.assertEqual(list(tail.records()), [])
+
     def test_backoff(self):
         os.makedirs(os.path.join(self.chain_home(), "say"))
         with open(os.path.join(self.chain_home(), "say", "001.txt"), "w") as f:
@@ -578,6 +604,62 @@ class Ps(Base):
 class SayAndStop(Base):
     """R8."""
 
+    def test_say_refuses_surrogate(self):
+        os.makedirs(self.chain_home())
+        rc, _, err = self.main("say", "made-hq", "bad\udc80")
+        self.assertEqual(rc, 2)
+        self.assertIn("UTF-8", err)
+        self.assertEqual(sources.say_names(self.chain_home()), [])
+
+    def test_short_writes(self):
+        write = os.write
+        path = os.path.join(self.tmp, "request")
+        for writer in (sources.write_private, sources.append_private):
+            with self.subTest(writer=writer.__name__):
+                with mock.patch.object(os, "write", side_effect=lambda fd, b: write(fd, b[:2])):
+                    writer(path, b"abcdefg")
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), b"abcdefg")
+                os.unlink(path)
+
+    def test_say_retries_interruption_after_partial_utf8(self):
+        os.makedirs(self.chain_home())
+        original = os.write
+        calls = 0
+
+        def interrupt(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise InterruptedError()
+            return original(fd, data[:1])
+
+        text = "éclair"
+        with mock.patch.object(os, "write", interrupt):
+            rc, out, err = self.main("say", "made-hq", text)
+        self.assertEqual(rc, 0, err)
+        name = out.splitlines()[0]
+        self.assertEqual(sources.say_names(self.chain_home()), [name])
+        with open(os.path.join(self.chain_home(), sources.SAY, name), encoding="utf-8") as saved:
+            self.assertEqual(saved.read(), text)
+
+    def test_staging_failure_leaves_previous_request(self):
+        os.makedirs(self.chain_home())
+        path = os.path.join(self.chain_home(), "stop")
+        sources.write_private(path, b"previous")
+        for op in ("write", "fchmod", "replace"):
+            with self.subTest(op=op), mock.patch.object(os, op, side_effect=OSError("failed")):
+                self.assertRaises(OSError, sources.write_private, path, b"new")
+                self.assertEqual(os.listdir(self.chain_home()), ["stop"])
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), b"previous")
+
+    def test_zero_progress_refuses_say(self):
+        os.makedirs(self.chain_home())
+        with mock.patch.object(os, "write", return_value=0):
+            self.assertEqual(self.main("say", "made-hq", "hello")[0], 2)
+        self.assertEqual(sources.say_names(self.chain_home()), [])
+
     def test_say_refusals(self):
         self.assertEqual(self.main("say", "made-hq", "text")[0], 2)          # no home
         os.makedirs(self.chain_home())
@@ -603,7 +685,9 @@ class SayAndStop(Base):
             sources.os.replace = real
         name = out.splitlines()[0]
         self.assertEqual(rc, 0)
-        self.assertEqual(renames, [("." + name + ".%d.tmp" % os.getpid(), name)])
+        [(stage, dest)] = renames
+        self.assertEqual(dest, name)
+        self.assertTrue(stage.startswith("." + name + ".") and stage.endswith(".tmp"))
         p = os.path.join(self.chain_home(), "say", name)
         self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
         self.assertIn("no supervisor holds made-hq's lock", out)
@@ -667,6 +751,22 @@ class SayAndStop(Base):
         self.assertEqual(sleeps, [0.5])
         self.assertIn("made-hq stopped", out)
 
+    def test_bounded_wait(self):
+        os.makedirs(self.chain_home())
+        for args in (("--wait", "--wait=1"), ("--wait=1", "--wait=2"), ("--now", "--now"), ("--bogus",)):
+            self.assertEqual(self.main("stop", "made-hq", *args)[0], 2)
+        for bad in ("0", "-1", "inf", "nan", ""):
+            self.assertEqual(self.main("stop", "made-hq", "--wait=" + bad)[0], 2)
+        self.assertFalse(os.path.exists(os.path.join(self.chain_home(), "stop")))
+        sleeps = []
+        with mock.patch.object(cli, "held_by_other", return_value=True), \
+                mock.patch.object(time, "monotonic", side_effect=[3, 3, 3.25]):
+            rc, _, err = self.main("stop", "made-hq", "--wait=0.25", sleep=sleeps.append)
+        self.assertEqual(sleeps, [0.25])
+        self.assertEqual(rc, 1)
+        self.assertIn("request sent", err)
+        self.assertTrue(os.path.isfile(os.path.join(self.chain_home(), "stop")))
+
     def test_old_request_removed_at_start(self):
         home = self.chain_home()
         os.makedirs(home)
@@ -679,6 +779,58 @@ class SayAndStop(Base):
 
 
 class Describe(Base):
+    def test_service_config(self):
+        with open(os.path.join(HERE, "config_cases.json")) as f:
+            cases = json.load(f)
+        with mock.patch.object(os, "getcwd", return_value=self.checkout):
+            for case in cases:
+                with self.subTest(case=case["name"]):
+                    with open(os.path.join(self.checkout, config.REPO[0]), "w") as f:
+                        f.write(case["text"])
+                    rc, out, _ = self.main("describe", "config", "--json", "serve")
+                    doc = json.loads(out)
+                    self.assertEqual((rc, doc["ok"]), (0 if case["ok"] else 2, case["ok"]))
+                    self.assertEqual((doc["schema"], doc["tool"]), ("agentik.config/1", "relay-serve"))
+                    if case["ok"]:
+                        [row] = doc["settings"]
+                        self.assertEqual(row["value"], case["enabled"])
+                        self.assertEqual(doc["warnings"], [])
+                    else:
+                        self.assertEqual(doc["error"]["code"], "bad_file")
+
+    def test_lists_outside_service_do_not_change_its_opt_in(self):
+        self.configure("other:\n  - one\nserve: on")
+        values, _ = config.load(self.checkout, self.home)
+        self.assertTrue(values["enabled"])
+
+    def test_describe_provenance(self):
+        self.user_config("serve:\n  look: 20\n")
+        self.configure("serve:\n    look: 5.5\n    model: ignored\n    other: bad")
+        doc = config.describe(self.checkout, self.home, "serve.look")
+        [row] = doc["settings"]
+        self.assertEqual(row["type"], "number")
+        self.assertEqual(row["source"]["line"], 3)
+        self.assertEqual([v["value"] for v in row["values"]], [15, 20, 5.5])
+        self.assertEqual([w["reason"] for w in doc["warnings"]], ["ignored", "unknown"])
+        self.assertEqual(row["change"]["block"], "relay:\n  serve:\n    look: 5.5")
+        self.assertEqual([d["travels"] for d in doc["layers"]], [False, True, False, False])
+        self.assertTrue(all(d["present"] for d in doc["layers"][:3]))
+
+    def test_no_nonfinite_seconds(self):
+        for raw in ("nan", "inf", "-Inf", "1e999"):
+            with self.subTest(raw=raw):
+                self.configure("serve:\n    look: " + raw)
+                with self.assertRaisesRegex(config.ConfigError, "serve.look"):
+                    config.load(self.checkout, self.home)
+
+    def test_quoted_comments(self):
+        for raw, want in ((r'"abc \" #bar"', 'abc " #bar'), ("'can''t #bar'", "can't #bar"),
+                          ("plain#tag", "plain#tag")):
+            with self.subTest(raw=raw):
+                self.user_config("serve:\n  model: " + raw + " # outside\n")
+                values, _ = config.load(self.checkout, self.home)
+                self.assertEqual(values["model"], want)
+
     def test_keys(self):
         cwd = os.getcwd()
         os.chdir(self.checkout)
@@ -728,6 +880,35 @@ class FixRound(Base):
         self.assertIsNone(stop())                                               # its last event is recent
         self.put_state(session_id="sid-before", state="busy", unanswered=2, last_event=1.0, started=1.0)
         self.assertIsNone(stop())                                               # not a session it started
+
+    def test_successor_after_rotation(self):
+        self.record(kind="start", predecessor="sid-a", session_id="stale", padding="x" * 100)
+        stop = cli.Stopper(self.chain_home(), self.keys(stuck=60), Clock(1000))
+        stop.sid = "sid-a"
+        self.put_state(session_id="stale", state="busy", unanswered=1, last_event=1)
+        self.assertIsNone(stop())
+        path = os.path.join(self.chain_home(), sv.RECORD)
+        sources.write_private(path, b'{"kind":"start","predecessor":"sid-a","session_id":"sid-b"}\n')
+        self.put_state(session_id="sid-b", state="busy", unanswered=1, last_event=1)
+        self.assertEqual(stop(), "stuck")
+
+    def test_rotated_backoff(self):
+        home = self.chain_home()
+        self.record(kind="turn_end", at=1000, is_error=True, padding="x" * 100)
+        src = sources.Sources(home, self.checkout, "made-hq", self.keys(), clock=Clock(1000))
+        self.assertGreater(src.backoff(), 1000)
+        sources.write_private(os.path.join(home, sv.RECORD), b'{"kind":"turn_end","is_error":false}\n')
+        self.assertIsNone(src.backoff())
+
+    def test_malformed_restart_ids_do_not_mask_a_stop(self):
+        self.record(kind="start", session_id="sid-a")
+        stop = cli.Stopper(self.chain_home(), self.keys(stuck=60), Clock(1000))
+        stop.sid = "sid-a"
+        self.record(kind="start", predecessor=[], session_id="bad")
+        self.put_state(session_id=[], state="busy", unanswered=1, last_event=1)
+        self.assertIsNone(stop())
+        sources.write_private(os.path.join(self.chain_home(), cli.STOP), b'{"now":true}\n')
+        self.assertEqual(stop(), "asked")
 
     def test_f4_ids_outside_the_tools_form(self):
         os.makedirs(os.path.join(self.chain_home(), "say"))

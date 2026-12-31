@@ -470,7 +470,7 @@ def test_s20a_guards_hold(case, fake, monkeypatch):
     assert all(p.exists() for p in made)
 
 
-@pytest.mark.parametrize("case", ["window", "cap-0", "unreadable", "torn-line", "deleted",
+@pytest.mark.parametrize("case", ["window", "cap-0", "unreadable", "torn-line", "duplicate-kind", "deleted",
                                   "write-fails"])
 def test_s20a_cap_fails_closed(case, fake, monkeypatch):
     g, seq = dict(G), respawn_seq(fake.charter)
@@ -491,6 +491,10 @@ def test_s20a_cap_fails_closed(case, fake, monkeypatch):
     elif case == "unreadable":
         lp.write_text(line("other", T0 - 60) + "\n")
         lp.chmod(0o200)
+        expect = 1
+    elif case == "duplicate-kind":
+        g["cap"] = 1
+        lp.write_text('{"kind":"restart","chain":"c1","kind":"stop","reason":"prior"}\n')
         expect = 1
     elif case == "torn-line":
         g["cap"] = 2                              # the torn line counts, and never swallows
@@ -1357,3 +1361,143 @@ def test_s48_the_flag_still_overrides(argv, want, fake, monkeypatch):
         user.parent.mkdir(parents=True, exist_ok=True)
         user.write_text("defaults:\n  respawn: {cap: 9}\n")
         assert seen["guards"]()["cap"] == want
+
+
+def test_short_restart_write_holds_successor(fake, monkeypatch):
+    write = os.write
+
+    def short(fd, data):
+        return write(fd, data[:2] if data.startswith(b'{"kind": "restart"') else data)
+
+    monkeypatch.setattr(os, "write", short)
+    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [end(3600)], [end(1)]])
+    _frun(fx, G)
+    assert len(fx.procs) == 1
+    assert _stops() == ["cap"]
+    assert any("no successor starts" in line for line in fx.said)
+
+
+def test_manual_default_stops_after_forty_more(fake, monkeypatch):
+    from claude_session import cli
+    _restarted(40)
+    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [end(3600)]])
+    monkeypatch.setattr(C(), "Effects", lambda: fx)
+    monkeypatch.setattr(C(), "on_tty", lambda: True)
+    monkeypatch.setattr(cli, "_rex_foreground", lambda: True)
+    for k in list(os.environ):
+        if k.startswith(("AGENTIK_", "CODEX_", "CLAUDE_")):
+            monkeypatch.delenv(k)
+    assert _cli("run", "--chain", "c1", "--profile", "frontier", "--floor", "0",
+                "--", "--model", "m", "go")[0] == 0
+    assert len(fx.procs) == 41
+    assert _stops() == ["cap"]
+    assert [r["cap"] for r in _lines("restart")[40:]] == [80] * 40
+    assert any("0 restarts remaining" in line for line in fx.said)
+
+
+@pytest.mark.parametrize("layer", ["user", "profile", "repo", "local", "flag"])
+@pytest.mark.parametrize("cap", [0, 40, 80])
+def test_manual_explicit_caps_are_absolute(fake, layer, cap):
+    env = {"HOME": os.environ["HOME"], "CLAUDE_SESSION_PROFILE": "frontier"}
+    path = resolver._user_file(env)
+    header = "defaults:\n  "
+    flags = {}
+    if layer == "profile":
+        header = "profiles:\n  frontier:\n    "
+    if layer in ("local", "repo"):
+        path = fake.work / resolver.REPO_DIR / ("config.yaml" if layer == "repo" else
+                                                "config.local.yaml")
+        header = "session:\n  "
+    if layer == "flag":
+        flags["cap"] = cap
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(header + f"respawn: {{cap: {cap}}}\n")
+    guards = C().run_guards(fake.work, env, flags, True)
+    assert guards["cap"] == cap and guards["manual_default"] is False
+
+
+@pytest.mark.parametrize("marker", [{"AGENTIK_ROLE": "worker"}, {"AGENTIK_HANDOFF": "saved"},
+                                    {"AGENTIK_CHAIN_GEN": "3"}, {"AGENTIK_SESSION_MODE": "replay"},
+                                    {"CLAUDE_SESSION_PROFILE": "builder"}, {"RELAY_ROW": "1"}])
+def test_manual_launch_excludes_non_driver_contexts(fake, marker):
+    env = {"HOME": os.environ["HOME"], **marker}
+    assert "manual_default" not in C().run_guards(fake.work, env, {}, True)
+
+
+def test_manual_budget_tracks_window_and_lost_ledger(fake, monkeypatch):
+    _restarted(17)
+    fx = _fx(monkeypatch, [])
+    b = C().RestartBudget(fx, _state(), "c1")
+    g = {"cap": 40, "manual_default": True}
+    b.announce("c1", g, T0, initial=True)
+    assert b.limit == 57
+    b.tally.extend([T0] * 40)
+    _restarted(57)
+    b.announce("c1", g, T0, initial=False)
+    assert b.limit == 57
+    ledger.path(_state()).unlink()
+    assert b.read(g, T0) == b.limit == 40
+    assert b.read(g, T0 + 86401) == 0 and b.limit == 40
+
+
+def test_manual_unreadable_at_launch_cannot_gain_credit_later(fake, monkeypatch):
+    _restarted(40)
+    fx = _fx(monkeypatch, [])
+    b = C().RestartBudget(fx, _state(), "c1")
+    g = {"cap": 40, "manual_default": True}
+    ledger.path(_state()).write_bytes(b"\xff")
+    b.announce("c1", g, T0, initial=True)
+    assert b.read(g, T0) is None and "unreadable" in fx.said[-1]
+    _restarted(40)
+    b.announce("c1", g, T0, initial=False)
+    assert b.read(g, T0) == b.limit == 40
+
+
+def test_manual_guard_reread_respects_new_explicit_cap(fake, monkeypatch):
+    _restarted(40)
+    env = {"HOME": os.environ["HOME"], "CLAUDE_SESSION_PROFILE": "frontier"}
+    path = fake.work / resolver.REPO_DIR / "config.local.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    seq = respawn_seq(fake.charter) + [
+        (40, lambda fx, p: path.write_text("session:\n  respawn: {cap: 40}\n")), end(300)]
+    fx = _fx(monkeypatch, [seq])
+    c = _chain(fx, lambda: C().run_guards(fake.work, env, {"floor": 0}, True))
+    c.run()
+    assert any("40 restarts remaining" in line for line in fx.said)
+    assert len(fx.procs) == 1 and not fx.procs[0].signals and _stops() == ["cap"]
+
+
+def test_manual_ledger_error_during_grace_blocks_successor(fake, monkeypatch):
+    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [end(3600)], [end(1)]])
+    sleep = fx.sleep
+
+    def during_grace(seconds):
+        ledger.path(_state()).write_bytes(b"\xff")
+        sleep(seconds)
+
+    fx.sleep = during_grace
+    _frun(fx, {**G, "cap": 40, "manual_default": True})
+    assert len(fx.procs) == 1 and fx.procs[0].signals
+    assert any("cap" in line for line in fx.said)
+
+
+def test_unnamed_launch_honors_frontier_zero_cap(fake, monkeypatch):
+    from claude_session import cli
+    env = {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"],
+           "XDG_STATE_HOME": os.environ["XDG_STATE_HOME"]}
+    monkeypatch.setattr(os, "environ", env)
+    user = resolver._user_file(env)
+    user.parent.mkdir(parents=True, exist_ok=True)
+    user.write_text("profiles:\n  frontier:\n    respawn: {cap: 0, floor: 7}\n")
+    monkeypatch.setattr(cli, "agentik_setup", lambda cwd: True)
+    monkeypatch.setattr(cli, "_rex_foreground", lambda: True)
+    monkeypatch.setattr(C(), "on_tty", lambda: True)
+    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [end(300)], [end(1)]])
+    monkeypatch.setattr(C(), "Effects", lambda: fx)
+    assert _cli("run", "--floor", "0", "--", "--model", "m", "go")[0] == 0
+    assert len(fx.procs) == 1 and not fx.procs[0].signals
+    assert _stops() == ["cap"]
+    assert C().guards(fake.work, env, {})["floor"] == 7
+    assert C().guards(fake.work, env, {"cap": 3})["cap"] == 3
+    assert C().guards(fake.work, dict(env, CLAUDE_SESSION_PROFILE="starter"), {})["cap"] == 40

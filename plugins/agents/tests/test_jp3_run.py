@@ -101,8 +101,8 @@ for what, value in script["turns"][min(turn, len(script["turns"])) - 1]:
         time.sleep(0.5)         # the lane's own first writes are over
         text = json.dumps({"pid": pid, "pid_started": known, "state": "running", "fanout":
                            os.path.basename(os.path.dirname(path)).rsplit("-", 1)[0]})
-        if how == "folder":     # and the lane's last write of it fails
-            os.mkdir("%s.tmp.%d" % (path, os.getppid()))
+        if how == "folder":     # the test directs the lane's last write here
+            os.mkdir(path + ".blocked")
         if how == "loop":
             subprocess.Popen([sys.executable, "-c", FORGE, path, text], start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1886,7 +1886,18 @@ class Z1Group(Waits):
         for how in ("folder", "loop"):
             with self.subTest(how):
                 other, fid = self.stranger(), "z-" + how
-                self.run_job(self.forged(how, fid, other.pid))
+                stage = mod("fs").staging_path
+                blocked = []
+
+                def staging(path):
+                    if path.endswith("/run.json") and os.path.isdir(path + ".blocked"):
+                        blocked.append(path)
+                        return path + ".blocked"
+                    return stage(path)
+
+                with mock.patch.object(mod("fs"), "staging_path", staging):
+                    self.run_job(self.forged(how, fid, other.pid))
+                self.assertEqual(bool(blocked), how == "folder")
                 self.lives(other)
                 with self.assertRaises(OSError):
                     os.killpg(self.noted("start", fid + ".part-1")[4], 0)

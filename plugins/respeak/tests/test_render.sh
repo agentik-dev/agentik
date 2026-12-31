@@ -57,6 +57,7 @@ work="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 1
 # Decoys an unanchored pattern would count: each marker with a digit appended.
 decoys=""
 trap 'kill $decoys 2>/dev/null; for m in "$m47" "$m45" "$m44" "$m46"; do pkill -fx "$m" 2>/dev/null; done; rm -rf "${work:?}"' EXIT
+for m in "$m47" "$m45" "$m44" "$m46" "$m43"; do perl -e 'sleep 900' -- ${m}7 & decoys="$decoys $!"; disown $!; done
 export RESPEAK_CACHE_DIR="$work/cache"
 export CLAUDE_CONFIG_DIR="$work/no-user-config"; mkdir -p "$CLAUDE_CONFIG_DIR"
 export CLAUDE_PLUGIN_ROOT="$REPO_ROOT/plugin"
@@ -109,6 +110,54 @@ printf '{"name": "fixture", "version": "9.8.7"}\n' > "$fx/plugin/.claude-plugin/
 cp "$REPO_ROOT/design/readme/contract.txt" "$fx/design/readme/contract.txt"
 printf '# Fixture\n\nThe old text.\n' > "$fx/README.md"
 src="$fx/design/readme/source.md"; out="$work/out.md"
+
+# Both entrypoints must use a private scratch directory under the selected
+# temporary root. An unrelated path from mktemp never becomes a cleanup target.
+scratch_base="$work/custom temp"
+mkdir -p "$scratch_base/other" "$work/scratch-bin"
+mkdir -p "$work/check/.claude/respeak"
+printf 'version: 3\ngate: {enabled: true, include: ["**/*.md"]}\n' > "$work/check/.claude/respeak/config.yaml"
+printf '# Guide\n\nThe release ships on Friday.\n' > "$work/check/guide.md"
+(cd "$work/check" && git init -q && git add .claude/respeak/config.yaml guide.md) || exit 1
+printf 'keep\n' > "$scratch_base/other/report"
+cat > "$work/scratch-bin/mktemp" <<'SH'
+#!/bin/bash
+if [[ $1 == -d && ${2:-} == "$TMPDIR/respeak-$ENTRY.XXXXXXXXXX" ]]; then
+  echo called >> "$TMPDIR/calls"
+  case "$CREATION" in
+    fail) echo "$TMPDIR/other"; exit 1 ;;
+    unrelated) echo "$TMPDIR/other"; exit 0 ;;
+    link) ln -s other "$TMPDIR/respeak-$ENTRY.0123456789"
+          echo "$TMPDIR/respeak-$ENTRY.0123456789"; exit 0 ;;
+  esac
+fi
+exec "$REAL_MKTEMP" "$@"
+SH
+chmod +x "$work/scratch-bin/mktemp"
+for entry in check render; do
+  if [ "$entry" = check ]; then
+    call=(bash "$REPO_ROOT/plugin/scripts/respeak-check.sh" "$work/check/guide.md")
+  else
+    call=(bash "$RENDER" --mode technical --source "$src" --out "$work/custom.md")
+  fi
+  for creation in ok fail unrelated link; do
+    : > "$scratch_base/calls"; : > "$FAKE_LOG"
+    (cd "$work" && REAL_MKTEMP="$(command -v mktemp)" PATH="$work/scratch-bin:$PATH" \
+      TMPDIR="$scratch_base" ENTRY="$entry" CREATION="$creation" FAKE_MODE=echo "${call[@]}") \
+      >"$work/scratch.log" 2>&1
+    rc=$?
+    check_out "$entry $creation uses custom temporary root" called "$(cat "$scratch_base/calls")"
+    if [ "$creation" = ok ]; then
+      check "$entry succeeds in custom temporary root" 0 "$rc"
+      check "$entry cleaned its scratch" 0 "$(find "$scratch_base" -name "respeak-$entry.*" | wc -l)"
+    else
+      check "$entry refuses $creation" 2 "$rc"
+      check_out "$entry reports $creation" 'mktemp failed' "$(cat "$work/scratch.log")"
+      no_runner "$entry $creation never starts the runner"
+    fi
+    check_out "$entry $creation leaves unrelated files" keep "$(cat "$scratch_base/other/report")"
+  done
+done
 
 # --- the helper alone ------------------------------------------------------
 start=$(date +%s)
@@ -469,5 +518,24 @@ rm -f "$out"
 err="$(FAKE_MODE=quota RESPEAK_RENDER_CMD="$work/bin/agy" bash "$RENDER" --mode technical --source "$src" --out "$out" 2>&1 >/dev/null)"; rc=$?
 check "render: agy quota error exits 4" 4 "$rc"
 check_out "...with account failure message" 'respeak-render: account failure: Quota exceeded' "$err"
+
+: > "$FAKE_LOG"
+for opt in --mode --source --out --contract --max-rounds; do
+  err="$(bash "$RENDER" "$opt" 2>&1)"; rc=$?
+  check "render: missing $opt value" 2 "$rc"
+  check_out "...names $opt" "$opt requires a value" "$err"
+done
+err="$(bash "$RENDER" --mode invalid --source "$src" --out "$out" 2>&1)"
+check "render: invalid mode" 2 "$?"
+check_out "...names the mode" "--mode must be" "$err"
+err="$(bash "$RENDER" --mode technical --source "$src" --out "$out" --contract "$work/missing" 2>&1)"
+check "render: missing contract" 2 "$?"
+check_out "...names the contract" "contract not found" "$err"
+no_runner "bad options never start the runner"
+python3 -c 'print("x" * 122881)' > "$work/large.md"
+err="$(RESPEAK_RENDER_CMD="$work/bin/agy" bash "$RENDER" --mode technical --source "$work/large.md" --out "$out" 2>&1)"; rc=$?
+check "render: oversized agy prompt" 2 "$rc"
+check_out "...names the prompt limit" "agy prompt exceeds" "$err"
+no_runner "...never starts the runner"
 
 echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]

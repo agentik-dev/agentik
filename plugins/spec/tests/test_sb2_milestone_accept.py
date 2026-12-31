@@ -12,8 +12,10 @@ import os
 import unittest
 import subprocess
 import tempfile
+from pathlib import Path
 from unittest import mock
 
+from spec import gherkin, trace
 from spec import speclog as adrlog
 from tests.sb2_fixture import snapshot
 from tests.sb2_fixture import make
@@ -117,6 +119,17 @@ class Reasons(Base):
         self.assertEqual(self.reasons("--results", self.report()),
                          ["stale: features/dumps.feature:4 cites 3.1"])
 
+    def test_a_failed_step_hook_cannot_prove_a_statement(self):
+        self.build_d()
+        report = self.report()
+        with open(report, encoding="utf-8") as handle:
+            features = json.load(handle)
+        step = features[0]["elements"][0]["steps"][0]
+        step["after"] = [{"result": {"status": "failed"}}]
+        with open(report, "w", encoding="utf-8") as handle:
+            json.dump(features, handle)
+        self.assertEqual(self.reasons("--results", report), [DIAG + ":7 did not pass"])
+
     def test_r3_each_reason_alone(self):
         manual = ("  @spec-9.1\n", "  @spec-9.1 @manual\n")
         cases = (
@@ -176,6 +189,57 @@ class Reasons(Base):
 class Usage(Base):
     """Row 2."""
 
+    def test_file_uri_must_name_a_local_file_to_prove_a_statement(self):
+        path = Path(self.build_d(), DIAG).resolve().as_uri()[len("file://"):]
+        report = self.report(uri="file://elsewhere" + path)
+        before = snapshot(self.tmp)
+        code, out, err = self.accepting("--results", report)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("invalid file URI", err)
+        self.assertEqual(len(err.splitlines()), 1)
+        self.assertEqual(snapshot(self.tmp), before)
+        self.accepted("--results", self.report(uri="file://LOCALHOST" + path))
+
+    def test_file_uri_must_not_lose_characters_to_prove_a_statement(self):
+        self.build_d()
+        for control in ("\t", "\r", "\n"):
+            with self.subTest(control=control):
+                report = self.report(uri="file:features/di" + control + "ag.feature")
+                before = snapshot(self.tmp)
+                code, out, err = self.accepting("--results", report)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("invalid file URI", err)
+                self.assertEqual(len(err.splitlines()), 1)
+                self.assertEqual(snapshot(self.tmp), before)
+        self.accepted("--results", self.report(uri="file:features/di%61g.feature"))
+
+    def test_non_json_number_cannot_prove_a_statement(self):
+        self.build_d()
+        report = self.report()
+        with open(report, encoding="utf-8") as handle:
+            text = handle.read()
+        with open(report, "w", encoding="utf-8") as handle:
+            handle.write(text.replace('"duration": 1', '"duration": NaN', 1))
+        before = snapshot(self.tmp)
+        code, out, err = self.accepting("--results", report)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("not JSON", err)
+        self.assertEqual(snapshot(self.tmp), before)
+
+    def test_duplicate_status_cannot_overwrite_a_failure(self):
+        self.build_d()
+        report = self.report()
+        with open(report, encoding="utf-8") as handle:
+            text = handle.read()
+        with open(report, "w", encoding="utf-8") as handle:
+            handle.write(text.replace('"status": "passed"',
+                                      '"status": "failed", "status": "passed"', 1))
+        before = snapshot(self.tmp)
+        code, out, err = self.accepting("--results", report)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("duplicate", err)
+        self.assertEqual(snapshot(self.tmp), before)
+
     def test_r1_refusals_write_nothing(self):
         self.build_d()
         report = self.report()
@@ -225,6 +289,56 @@ class Usage(Base):
 
 class Line(Base):
     """Row 3."""
+
+    def test_one_read_per_input_and_no_display_dependency(self):
+        self.build_d()
+        report = self.report()
+        with open(report, "rb") as handle:
+            raw = b"\xef\xbb\xbf" + handle.read() + b"\r\n"
+        with open(report, "wb") as handle:
+            handle.write(raw)
+        feature = os.path.join(self.repo, DIAG)
+        reads = []
+        real_open = open
+
+        def observe(path, *args, **kwargs):
+            if path in (feature, report):
+                reads.append(path)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=observe), \
+                mock.patch.object(gherkin, "feature_paths", wraps=gherkin.feature_paths) as walk, \
+                mock.patch.object(trace, "statement_line", side_effect=AssertionError):
+            code, out, err = self.accepting("--results", report, report)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(walk.call_count, 1)
+        self.assertCountEqual(reads, [report, feature])
+        event = adrlog.read(self.log)[-1]
+        self.assertEqual(event["results"], ["sha256:" + sha(raw)])
+        self.assertEqual(event["digest"], self.digest(DIAG))
+        self.assertEqual(event["proven"], ["9.1"])
+
+    def test_replaced_report_cannot_supply_the_digest_for_an_earlier_pass(self):
+        self.build_d()
+        report = self.report()
+        replacement = self.report(passed=(15,), failed=(7,))
+        with open(report, "rb") as stream:
+            original = stream.read()
+        real_open = open
+
+        def swap(path, *args, **kwargs):
+            stream = real_open(path, *args, **kwargs)
+            if path == report and os.path.exists(replacement):
+                os.replace(replacement, report)
+            return stream
+
+        with mock.patch("builtins.open", side_effect=swap):
+            code, out, err = self.accepting("--results", report)
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(replacement))
+        event = adrlog.read(self.log)[-1]
+        self.assertEqual(event["proven"], ["9.1"])
+        self.assertEqual(event["results"], ["sha256:" + sha(original)])
 
     def test_r4_the_line_appended(self):
         self.build_d()

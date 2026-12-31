@@ -15,7 +15,7 @@ NAME = "AGENTIK_TEST_TIME_FACTOR"
 FOLDERS = ("packages/agentik_runner/tests", "packages/commons/tests", "plugins/agents/tests",
            "plugins/consult/tests", "plugins/decisions/tests", "plugins/harness/tests",
            "plugins/observer/tests", "plugins/relay/tests/serve", "plugins/respeak/tests",
-           "plugins/session/tests", "plugins/spec/tests")
+           "plugins/session/tests", "plugins/spec/tests", "docs/tests")
 SHELLS = ("plugins/agents/tests/test-rig.sh", "plugins/respeak/tests/test_bounded.sh",
           "plugins/respeak/tests/test_render.sh")
 

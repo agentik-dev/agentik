@@ -8,7 +8,7 @@ import re
 import stat
 import time
 
-from . import lines, resolver
+from . import lines, resolver, store
 
 DISPLAY = 10
 MAX_ENTRIES = 4096
@@ -36,7 +36,7 @@ def _read(path):
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return None
-            raw = os.read(fd, lines._SIDE + 1)
+            raw = store.read_up_to(fd, lines._SIDE + 1)
         finally:
             os.close(fd)
         if len(raw) <= lines._SIDE:

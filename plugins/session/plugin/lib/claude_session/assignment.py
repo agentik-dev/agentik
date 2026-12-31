@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import select
 import socket
@@ -16,7 +17,7 @@ import stat
 import termios
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -180,11 +181,132 @@ class _Terminal:
             pass
         raise Refused("Cannot verify the private terminal.")
 
-    def verify(self):
+    def verify(self, *, child_active=False):
         original, self.original = self.original, None
-        if original is None or self._snapshot() != original:
+        # A running child may change terminal settings until it exits. The
+        # device must still be the one borrowed at launch, without a hangup.
+        current = self._snapshot()
+        if original is None or current[:3] != original[:3] or (
+                not child_active and current[3] != original[3]):
             raise Refused("The private terminal or its settings changed.")
         self.original = original
+
+
+def _finished_attempt(result, expected_sha):
+    """Private jobs have exactly one attempt. A dropped job never ran."""
+    code = result.get("exit")
+    if (result.get("head") != expected_sha or type(code) is not int or not 0 <= code <= 255
+            or result.get("dropped", False) is not False
+            or any(key in result for key in ("flake", "rerun", "rerun_of"))):
+        return False
+    cut = result.get("cut")
+    if cut is None or cut is False:
+        return True  # The command itself may return a reserved exit code.
+    exits = {gate.CUT_WALL: 124, gate.CUT_DIED: 125, gate.CUT_LOCK: 126,
+             gate.CUT_CALLER: gate.CALLER_EXIT}
+    return isinstance(cut, str) and exits.get(cut) == code
+
+
+def _job_path(repo):
+    # The binding stores no working directory name. A subdirectory can share
+    # the checkout lock but its jobs do not match the supervisor's exact path.
+    return hashlib.sha256(os.fsencode(repo)).hexdigest()
+
+
+def _inputs(directory, revision, checkpoint):
+    """Read the snapshots pinned by a supervisor or validated job record."""
+    data = _read(directory, "brief")
+    if hashlib.sha256(data).hexdigest() != revision:
+        raise Refused("Private brief changed.")
+    progress = b""
+    if checkpoint is not None:
+        progress = _read(directory, "progress-%d" % checkpoint["generation"])
+        if hashlib.sha256(progress).hexdigest() != checkpoint.get("digest"):
+            raise Refused("Private checkpoint changed.")
+    return data, progress
+
+
+def _job_inputs(fd, record):
+    # Before checkpoint a child uses the prior generation's progress, if any.
+    generation = record["generation"]
+    if record["status"] == "acknowledged":
+        generation -= 1
+    if "progress" not in record:
+        return False
+    checkpoint = record["progress"]
+    if generation:
+        if (not isinstance(checkpoint, dict) or type(checkpoint.get("generation")) is not int
+                or checkpoint["generation"] != generation):
+            return False
+    elif checkpoint is not None:
+        return False
+    _inputs(fd, record.get("revision"), checkpoint)
+    return True
+
+
+def _marker_file(parent, marker):
+    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    return os.fdopen(fd, "rb")
+
+
+def _supervised(parent, checkout, name):
+    """Check the supervisor's exclusive lock without contending with other readers."""
+    with _directory(parent, checkout=checkout) as directory, \
+            _marker_file(directory, "active-%d-%d" % checkout) as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1
+                or stream.read(33) != name.encode("ascii")):
+            return False
+        try:
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def _binding_object(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise Refused("Ambiguous private binding.")
+    return record
+
+
+def accepts_job(root, repo, env, address, *, publication=None):
+    """Check routing for a cooperating child. A marker alone grants no access."""
+    host = env.get("AGENTIK_HOST")
+    if host not in ("claude", "codex") or root != resolver.state_dir(env):
+        return False
+    try:
+        checkout = _identity(repo)
+        parent = root / "assignments"
+        with _directory(parent, checkout=checkout) as fd:
+            name = _read(fd, "active-%d-%d" % checkout, 32).decode("ascii")
+        prefix = gate.CODEX_PREFIX if host == "codex" else ""
+        if not re.fullmatch("[a-f0-9]{32}", name) or address != prefix + "private-" + name:
+            return False
+        with ExitStack() as probe:
+            # Only the last check under queue.lock keeps the descriptor until
+            # publication. Never wait for the supervisor while holding that lock.
+            scope = probe if publication is None else publication
+            fd = scope.enter_context(_directory(parent / name, checkout=checkout))
+            if publication is not None:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            raw = _read(fd, "binding.json")
+            record = json.loads(raw, object_pairs_hook=_binding_object)
+            return (isinstance(record, dict) and record.get("schema") == "agentik.assignment/1"
+                    and record.get("id") == name and record.get("host") == host
+                    and record.get("checkout") == list(checkout)
+                    and record.get("job_path") == _job_path(repo)
+                    and type(record.get("generation")) is int and record["generation"] > 0
+                    and str(record["generation"]) == env.get("AGENTIK_CHAIN_GEN")
+                    and record.get("on_finish") == "pause"
+                    and record.get("status") in ("acknowledged", "checkpoint")
+                    and _job_inputs(fd, record)
+                    and _read(fd, "binding.json") == raw
+                    and _supervised(parent, checkout, name))
+    except (OSError, ValueError, RecursionError, Refused, checkout_writer.Unavailable):
+        return False
 
 
 class Binding:
@@ -203,6 +325,7 @@ class Binding:
         self._state = state
         self._parent = parent
         self._marker = marker
+        self._admission = None
         self._jobs = {}
         self._progress = None
         prefix = gate.CODEX_PREFIX if host == "codex" else ""
@@ -216,12 +339,29 @@ class Binding:
         _publish(directory, "brief", data)
         self._advance(Claim(name, 1, secrets.token_hex(16)), "bound")
 
-    def _advance(self, claim, status, *, jobs=None, after_exit=False):
-        if jobs is None:
-            jobs = self._jobs
-        self._claim = None  # Any failed transition disarms the supervisor.
+    def _end_admission(self):
+        # The durable record may still allow jobs after a failed write.
+        # Drop only the supervisor lock. Keep the marker and checkout lease.
+        if self._admission is not None:
+            self._admission.close()
+            self._admission = None
+
+    def _advance(self, claim, status, *, jobs=None, after_exit=False, progress=None):
+        self._claim = None
+        try:
+            if progress is not None:
+                _publish(self._directory, "progress-%d" % claim.generation, progress)
+                self._progress = dict(generation=claim.generation,
+                                      digest=hashlib.sha256(progress).hexdigest())
+            self._save(claim, status, self._jobs if jobs is None else jobs, after_exit)
+        finally:
+            if self._claim is None:
+                self._end_admission()
+
+    def _save(self, claim, status, jobs, after_exit):
         record = json.dumps(dict(schema="agentik.assignment/1", checkout=self._identity,
                                  host=self._host, revision=self._revision, on_finish="pause",
+                                 job_path=_job_path(self._cwd),
                                  id=claim.assignment, generation=claim.generation,
                                  nonce=claim.nonce, status=status,
                                  pid=self._child.pid if self._child else None,
@@ -236,15 +376,13 @@ class Binding:
         _publish(self._directory, "binding.json", record)
         self._jobs = jobs
         self._record = record
-        if after_exit and self._terminal:
-            # The durable write can outlast the last check during job capture.
-            # Never expose the next claim or authorize cleanup before this check.
-            try:
-                self._terminal.verify()
-            except Refused:
-                self._advance(claim, "stopping")
-                self._stopping = claim
-                raise
+        # The durable writes can outlast both the terminal and the child.
+        # A clean exit still allows completion or rotation. A failed exit
+        # must revoke admission before returning a usable claim.
+        if status in ("acknowledged", "checkpoint"):
+            self._poll_child(claim)
+        elif after_exit:
+            self._terminal_or_stop(claim)
         self._status = status
         if status in ("bound", "starting", "acknowledged", "checkpoint"):
             self._claim = claim
@@ -287,24 +425,45 @@ class Binding:
                         or _read(parent, self._marker) != self._name.encode()
                         or _read(self._directory, "binding.json") != self._record):
                     raise Refused("Private binding changed.")
-            data = _read(self._directory, "brief")
-            if hashlib.sha256(data).hexdigest() != self._revision:
-                raise Refused("Private brief changed.")
-            progress = b""
-            if self._progress:
-                name = "progress-%d" % self._progress["generation"]
-                progress = _read(self._directory, name)
-                if hashlib.sha256(progress).hexdigest() != self._progress["digest"]:
-                    raise Refused("Private checkpoint changed.")
-            return data, progress
+            return _inputs(self._directory, self._revision, self._progress)
         except (OSError, ValueError, checkout_writer.Unavailable):
             raise Refused("Cannot verify private assignment.") from None
 
     def _require(self, claim, status):
-        snapshot = self._resolve(claim)
-        if self._status != status:
-            raise Refused("Private assignment is in another phase.")
-        return snapshot
+        try:
+            snapshot = self._resolve(claim)
+            if self._status != status:
+                raise Refused("Private assignment is in another phase.")
+            return snapshot
+        except Refused:
+            # Restoring the snapshot can make the saved record routable again.
+            # Check for loss even when the transition failed before capture.
+            if (self._claim is not None and self._claim == claim
+                    and self._status in ("acknowledged", "checkpoint")):
+                self._poll_child(claim)
+            raise
+
+    def _begin_stop(self, claim):
+        self._advance(claim, "stopping")
+        self._stopping = claim
+
+    def _poll_child(self, claim):
+        """Close admission on failure or terminal loss, including on retry paths."""
+        code = self._child.poll()
+        if code is not None and code != 0:
+            self._begin_stop(claim)
+            raise Refused("Private child exited unsuccessfully. Stop the assignment.")
+        self._terminal_or_stop(claim, child_active=code is None)
+        return code
+
+    def _terminal_or_stop(self, claim, *, child_active=False):
+        """On terminal loss allow only shutdown, including reaping a live child."""
+        if self._terminal:
+            try:
+                self._terminal.verify(child_active=child_active)
+            except Refused:
+                self._begin_stop(claim)
+                raise
 
     def reserve(self, claim, spawn):
         """The adapter passes the borrowed writer descriptor to this child only."""
@@ -316,14 +475,7 @@ class Binding:
             # A failed spawn may have created a child. Keep the checkout marker.
             self._claim = None
             self._verify()
-            if self._terminal:
-                try:
-                    self._terminal.verify()
-                except Refused:
-                    # No child was created. Permit explicit stop, never a retry.
-                    self._advance(claim, "stopping")
-                    self._stopping = claim
-                    raise
+            self._terminal_or_stop(claim)
             self._child, self._channel = spawn(self._writer)
             self._advance(claim, "starting")
             return self._child, self._channel
@@ -343,6 +495,7 @@ class Binding:
             device, inode = self._identity
             owner = f"{child.pid}:{device}:{inode}:".encode("ascii")
             expected = hashlib.sha256(owner + payload).digest()
+            self._terminal_or_stop(claim, child_active=True)
             deadline = time.monotonic() + timeout
             receipt = bytearray()
             try:
@@ -363,6 +516,7 @@ class Binding:
             except (OSError, Refused):
                 self._advance(claim, "unconfirmed")
                 raise Refused("Private child acknowledgment failed.") from None
+            self._terminal_or_stop(claim, child_active=True)
             self._advance(claim, "acknowledged")
 
     @property
@@ -390,6 +544,9 @@ class Binding:
                 child = launch.scrub(child)
                 child[gate.CHAIN_VAR] = name
                 child.update(AGENTIK_HOST="claude", AGENTIK_CHAIN_GEN=str(claim.generation))
+            # A private gate address alone looks like an ordinary queue chain.
+            # Mark both hosts after their launch environment has been scrubbed.
+            child[gate.PRIVATE_MARK] = "1"
             if gate.chain_for(self._state, child, None) != self._address:
                 raise Refused("Cannot verify the private gate destination.")
             return child
@@ -425,34 +582,42 @@ class Binding:
         """Stage pins for the next record. A refused transition must not expose them."""
         jobs = self._jobs.copy()
         try:
-            entries = {e["id"]: e for e in gate.entries(self._state, strict=True)
-                       if e.get("chain") == self._address}
             # Gate writes the notice before removing the queue entry. Read the
             # queue first so a completion cannot fall between the two reads.
-            jobs.update(self._delivered(jobs.keys() | entries.keys()))
-            for gid in [*entries, *requested]:
+            # Keep other chains for comparison only. A delivered or requested
+            # job may have the same ID as one of their entries.
+            entries = {e["id"]: e for e in gate.entries(self._state, strict=True)}
+            queued = {gid: e for gid, e in entries.items() if e.get("chain") == self._address}
+            delivered = dict(self._delivered(jobs))
+            # Keep jobs still in the queue in submission order during delivery.
+            jobs.update((gid, pin) for gid, pin in delivered.items() if gid not in queued)
+            for gid in [*queued, *requested]:
                 if not isinstance(gid, str) or not gate.ID.fullmatch(gid):
                     raise Refused("Invalid private gate job identifier.")
-                if gid not in jobs:
-                    entry = entries.get(gid) or gate._load(gate.result_path(self._state, gid), strict=True)
-                    jobs[gid] = self._pin_job(gid, entry)
+                if gid in delivered:
+                    jobs[gid] = delivered[gid]
+                elif gid not in jobs:
+                    # A result can be present before its notice is published.
+                    result = gate._load(gate.result_path(self._state, gid), strict=True)
+                    jobs[gid] = self._pin_job(gid, result if result is not None else entries.get(gid))
+            for gid, pin in jobs.items():
+                if gid in entries and self._pin_job(gid, entries[gid]) != pin:
+                    raise Refused("Queued inputs disagree with a private gate job.")
         except (gate.GateError, ValueError, RecursionError):
             raise Refused("Cannot read private gate jobs.") from None
         return jobs
 
     def _job_status(self, gid, pin):
         try:
-            result = gate._load(gate.result_path(self._state, gid), strict=True)
-            entry = result if result is not None else gate._load(
-                gate._queue(self._state) / (gid + ".json"), strict=True)
-            if entry is None:
-                return dict(state="unavailable")
-            if self._pin_job(gid, entry) != pin:
+            # The result and queue entry can coexist during delivery.
+            entry = gate._load(gate._queue(self._state) / (gid + ".json"), strict=True)
+            if entry is not None and self._pin_job(gid, entry) != pin:
                 return dict(state="mismatch")
+            result = gate._load(gate.result_path(self._state, gid), strict=True)
             if result is None:
-                return dict(state="pending")
-            if (result.get("head") != pin["expected_sha"]
-                    or type(result.get("exit")) is not int or not 0 <= result["exit"] <= 255):
+                return dict(state="pending" if entry is not None else "unavailable")
+            if (self._pin_job(gid, result) != pin
+                    or not _finished_attempt(result, pin["expected_sha"])):
                 return dict(state="mismatch")
             return dict(state="finished", exit=result["exit"])
         except Refused:
@@ -483,7 +648,7 @@ class Binding:
         """A checkpoint records intent to rotate. It cannot start the next child."""
         with self._lock:
             self._require(claim, "acknowledged")
-            if self._child.poll() is not None:
+            if self._poll_child(claim) is not None:
                 raise Refused("Cannot checkpoint an exited child.")
             try:
                 data = progress.encode("utf-8") if isinstance(progress, str) else b""
@@ -491,34 +656,53 @@ class Binding:
                 raise Refused("Private progress requires UTF-8 text.") from None
             if not data or len(data) > LIMIT or b"\0" in data or not progress.strip():
                 raise Refused("Provide bounded non-empty private progress.")
-            captured = self._capture(jobs)
-            self._verify()
-            if self._child.poll() is not None:
+            try:
+                captured = self._capture(jobs)
+                self._verify()
+            finally:
+                # A failed queue read is retryable only while the child and
+                # terminal still permit work. Revoke admission on either loss.
+                code = self._poll_child(claim)
+            if code is not None:
                 raise Refused("Cannot checkpoint an exited child.")
             # The prior binding stays authoritative until both writes are durable.
-            self._claim = None
-            _publish(self._directory, "progress-%d" % claim.generation, data)
-            self._progress = dict(generation=claim.generation, digest=hashlib.sha256(data).hexdigest())
-            self._advance(claim, "checkpoint", jobs=captured)
+            self._advance(claim, "checkpoint", jobs=captured, progress=data)
 
-    def _capture_after_exit(self):
-        if self._child.poll() != 0:
+    @contextmanager
+    def _final_capture(self, claim=None):
+        """Exclude new jobs from the final queue read through the binding write."""
+        try:
+            fcntl.flock(self._directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # An admitted job may finish publishing, but a failed child or a
+            # lost terminal must not admit another one. Stop already revoked
+            # admission and has no active claim to check.
+            if claim is not None:
+                self._poll_child(claim)
+            raise Refused("Cannot close private job admission. Retry after publication.") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(self._directory, fcntl.LOCK_UN)
+
+    def _capture_after_exit(self, claim):
+        if self._poll_child(claim) is None:
             raise Refused("Private child has no verified successful exit.")
-        if self._terminal:
-            self._terminal.verify()
-        jobs = self._capture()
-        if self._terminal:
-            self._terminal.verify()
-        return jobs
+        # Recheck the terminal even if the queue read itself needs a retry.
+        try:
+            return self._capture()
+        finally:
+            self._terminal_or_stop(claim)
 
     def rotate(self, claim):
         with self._lock:
             self._require(claim, "checkpoint")
-            jobs = self._capture_after_exit()
-            self._child = self._channel = None
-            successor = Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16))
-            self._advance(successor, "bound", jobs=jobs, after_exit=True)
-            return self.claim
+            with self._final_capture(claim):
+                jobs = self._capture_after_exit(claim)
+                self._child = self._channel = None
+                successor = Claim(claim.assignment, claim.generation + 1, secrets.token_hex(16))
+                self._advance(successor, "bound", jobs=jobs, after_exit=True)
+                return self.claim
 
     def stop(self):
         """Revoke all starts. Return the exact live handle for adapter shutdown.
@@ -534,26 +718,29 @@ class Binding:
                 try:
                     claim = self.claim
                     self._resolve(claim)
-                    self._advance(claim, "stopping")
+                    self._begin_stop(claim)
                 except (Refused, OSError):
                     if self._child is not None and self._child.poll() is None:
                         return self._child
                     raise
                 finally:
                     self._claim = None
-                self._stopping = claim
+                    self._end_admission()
             if self._child is not None and self._child.poll() is None:
                 return self._child
-            stopping, self._stopping = self._stopping, None
-            self._verify()
-            self._advance(stopping, "stopped", jobs=self._capture())
+            # Keep the stopping claim for a retry if publication is still in flight.
+            with self._final_capture():
+                stopping, self._stopping = self._stopping, None
+                self._verify()
+                self._advance(stopping, "stopped", jobs=self._capture())
             return None
 
     def finish(self, claim):
         with self._lock:
             self._require(claim, "acknowledged")
-            jobs = self._capture_after_exit()
-            self._advance(claim, "complete", jobs=jobs, after_exit=True)
+            with self._final_capture(claim):
+                jobs = self._capture_after_exit(claim)
+                self._advance(claim, "complete", jobs=jobs, after_exit=True)
 
 
 @contextmanager
@@ -582,15 +769,20 @@ def bind(cwd, env, host, source, *, terminal_fd=None):
                                   data, root.parent, parent, active, writer, terminal)
                 # The marker also survives a crash before spawning or after child exit.
                 _publish(parent, active, name.encode())
-                try:
-                    binding._verify()
-                    yield binding
-                finally:
-                    with binding._lock:
-                        binding._claim = binding._stopping = None
-                        if binding._status in ("complete", "stopped"):
-                            binding._verify()
-                            os.unlink(active, dir_fd=parent)
-                            os.fsync(parent)
+                # Only the supervisor keeps this descriptor. The checkout writer
+                # can outlive it in a child, and the marker survives both.
+                with _marker_file(parent, active) as marker:
+                    fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    binding._admission = marker
+                    try:
+                        binding._verify()
+                        yield binding
+                    finally:
+                        with binding._lock:
+                            binding._claim = binding._stopping = None
+                            if binding._status in ("complete", "stopped"):
+                                binding._verify()
+                                os.unlink(active, dir_fd=parent)
+                                os.fsync(parent)
             finally:
                 os.close(directory)

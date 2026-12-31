@@ -294,7 +294,7 @@ def _unlinked_paths(folder, onerror, onlink, top=None):
     return sorted(paths)
 
 
-def read_folder(folder, onlink=None, top=None):
+def read_folder(folder, onlink=None, top=None, onfile=None):
     """(tests, problems) of every `*.feature` file below `folder`, sorted by path. A file
     that cannot be read or is refused is one `path:line: sentence` problem, and the other
     files are still read; a subfolder that cannot be listed, and a `folder` that is absent
@@ -304,7 +304,8 @@ def read_folder(folder, onlink=None, top=None):
     parser splits it, so `common.read_text`'s newline translation is not used here. With
     `onlink`, each symbolic link below `folder` is passed to it as `feature_paths` passes it,
     and is not read; with `top` too, a link from below `top` down to `folder` itself is passed
-    to it, even a dangling one, and nothing is read."""
+    to it, even a dangling one, and nothing is read. When supplied, onfile receives
+    (folder, path, raw bytes) once per file before decoding."""
     if onlink is not None and top is not None:
         above = linked_above(folder, top)
         if above is not None:
@@ -327,6 +328,8 @@ def read_folder(folder, onlink=None, top=None):
         except OSError as exc:
             problems.append("%s:1: The file cannot be read: %s." % (path, exc.strerror or exc))
             continue
+        if onfile is not None:
+            onfile(folder, path, raw)
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:

@@ -2,20 +2,22 @@
 gave, read from the file that `godog` (`--godog.format=cucumber`), Cucumber.js
 (`--format json`) and `pytest-bdd` (`--cucumberjson`) write.
 
-From a report the module reads only each feature's `uri`, each element's `line` and
-`type`, and the `result.status` of its steps and of its `before` and `after` hooks. It
-starts no process and writes no file.
+The reader uses each feature's URI and each element's line and type. It checks
+the element status when present and all step and hook results, including hooks
+attached to individual steps. It starts no process and writes no file.
 
     read(path) -> [Result]
     outcomes(tests, reports, read) -> ({(path, line): "passed" | "failed"}, [note])
 """
 
+import hashlib
 import json
 import os
 import stat
 from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
+from . import speclog
 from .store import Refusal, display
 
 # The largest report read, in bytes; a report may embed screenshots.
@@ -44,10 +46,13 @@ def _integer(text):
     return int(text) if len(text) <= DIGITS else _Long(text)
 
 
-def _passed(entry):
-    """Whether the step or hook `entry` holds `result.status` equal to `passed`."""
-    result = entry.get("result") if isinstance(entry, dict) else None
-    return isinstance(result, dict) and result.get("status") == "passed"
+def _invalid_number(token):
+    # The default decoder also accepts NaN, Infinity and -Infinity.
+    raise ValueError("invalid number %s" % token)
+
+
+def _nonblocking(path, flags):
+    return os.open(path, flags | os.O_NONBLOCK)
 
 
 def _load(path):
@@ -57,7 +62,9 @@ def _load(path):
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):
             raise Refusal("trace: %s: not a regular file" % path)
-        with open(path, "rb") as handle:
+        with open(path, "rb", opener=_nonblocking) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise Refusal("trace: %s: not a regular file" % path)
             raw = handle.read(MAX_BYTES + 1)
     except OSError as exc:
         raise Refusal("trace: %s: unreadable: %s" % (path, exc.strerror or exc))
@@ -71,7 +78,10 @@ def _load(path):
     except UnicodeDecodeError as exc:
         raise Refusal("trace: %s: not UTF-8: byte %d" % (path, skip + exc.start + 1))
     try:
-        return json.loads(text, parse_int=_integer)
+        return json.loads(text, parse_int=_integer, parse_constant=_invalid_number,
+                          object_pairs_hook=speclog._unique), raw
+    except speclog._Twice:
+        raise Refusal("trace: %s: duplicate key in report object" % path) from None
     except RecursionError:
         raise Refusal("trace: %s: nested too deep to read" % path)
     except ValueError as exc:
@@ -83,7 +93,32 @@ def _list(element, key, where, path):
     value = element.get(key, [])
     if not isinstance(value, list):
         raise Refusal("trace: %s: %s holds %s that is no list" % (path, where, key))
+    if any(not isinstance(entry, dict) for entry in value):
+        raise Refusal("trace: %s: %s holds a non-object in %s" % (path, where, key))
     return value
+
+
+def _hook(step):
+    """Cucumber.js can include hooks in the steps array."""
+    keyword = step.get("keyword")
+    return step.get("hidden") is True or (
+        isinstance(keyword, str) and keyword.strip() in ("Before", "After"))
+
+
+def _verdict(element, where, path):
+    """Return whether a step ran and whether all reported outcomes passed."""
+    steps = _list(element, "steps", where, path)
+    entries = steps + _list(element, "before", where, path) + _list(element, "after", where, path)
+    for index, step in enumerate(steps, 1):
+        inner = "%s, step %d" % (where, index)
+        for key in ("before", "after"):
+            entries.extend(_list(step, key, inner, path))
+    passed = element.get("status", "passed") == "passed"
+    for entry in entries:
+        result = entry.get("result")
+        if not isinstance(result, dict) or result.get("status") != "passed":
+            passed = False
+    return any(not _hook(step) for step in steps), passed
 
 
 def read(path):
@@ -92,7 +127,17 @@ def read(path):
     its feature. A feature without `elements` holds no test, and an element without
     `steps` is a test with no step, which failed. A Refusal names the file and what it
     cannot use."""
-    value = _load(path)
+    value, _ = _load(path)
+    return _results(path, value)
+
+
+def read_with_digest(path):
+    """Return the parsed results and a digest of precisely those bytes, BOM included."""
+    value, raw = _load(path)
+    return _results(path, value), "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _results(path, value):
     if not isinstance(value, list):
         raise Refusal("trace: %s: the top level is no array of features" % path)
     results = []
@@ -106,7 +151,7 @@ def read(path):
             raise Refusal("trace: %s: %s holds no string uri" % (path, where))
         if not isinstance(elements, list):
             raise Refusal("trace: %s: %s holds no list elements" % (path, where))
-        carried = []
+        has_step, passed = False, True
         for number, element in enumerate(elements, 1):
             here = "%s, element %d" % (where, number)
             if not isinstance(element, dict):
@@ -115,17 +160,13 @@ def read(path):
             if type(line) is not int or line < 1:
                 raise Refusal("trace: %s: %s holds a line that is no integer from 1"
                               % (path, here))
-            steps = _list(element, "steps", here, path)
-            hooks = _list(element, "before", here, path) + _list(element, "after", here,
-                                                                 path)
+            step, ok = _verdict(element, here, path)
+            has_step |= step
+            passed &= ok
             if element.get("type") == "background":
-                carried.append((steps, hooks))
                 continue
-            steps = [step for own, _ in carried for step in own] + steps
-            hooks = [hook for _, own in carried for hook in own] + hooks
-            carried = []
-            results.append(Result(uri, line, bool(steps)
-                                  and all(_passed(entry) for entry in steps + hooks)))
+            results.append(Result(uri, line, has_step and passed))
+            has_step, passed = False, True
     return results
 
 
@@ -169,12 +210,25 @@ def _named(uri, report, paths, tails):
     """The files read, keys of `paths` {file: path} as `_file` gives them, that the
     `uri` of the result file `report` names: at most one, or a Refusal naming them all,
     each path escaped as the uri is.
-    A `file:` uri is read as its path. A relative uri names a file whose real path
+    A local `file:` uri is read as its path. A relative uri names a file whose real path
     or path as read, in `tails` {file: (parts, parts)}, ends in its components; with none
     or several, it names the file it reaches from the folder of `report` or the nearest
     folder above, the same file by `os.stat`."""
     if uri.startswith("file:"):
-        uri = unquote(urlsplit(uri).path)
+        # urlsplit drops raw tabs and newlines. The default unquote replaces
+        # malformed UTF-8. Either change can name a different feature file.
+        try:
+            if any(c in uri for c in "\t\r\n"):
+                raise ValueError
+            parsed = urlsplit(uri)
+            # A path on another host cannot identify a local feature by stat.
+            # Compare the entire authority so ports and user information fail too.
+            if parsed.netloc.lower() not in ("", "localhost"):
+                raise Refusal("trace: %s: invalid file URI, use a local path" % _shown(report))
+            uri = unquote(parsed.path, errors="strict")
+        except ValueError:
+            raise Refusal("trace: %s: invalid file URI %s" %
+                          (_shown(report), _shown(uri))) from None
     uri_path = uri.replace("\\", "/")
     if os.path.isabs(uri_path):
         found = _file(uri_path)

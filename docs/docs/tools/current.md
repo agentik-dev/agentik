@@ -24,6 +24,12 @@ agentik status
 
 Doctor checks the installation. Status describes work. Read any warnings even on a successful exit. To review a future change, use `agentik update --dry-run` or `agentik remove --all --dry-run`. An update may affect several installed tools and host files.[^harness]
 
+## Try a restart offline
+
+From the checkout root, run `python3 plugins/session/scripts/demo-recovery`. You need Git and Python 3.9 or later. The exercise creates a temporary repository, uses the checkout's Session command and simulates a host restart. It needs no account or installed launcher.[^resume]
+
+Watch what happens when the handoff disappears and when a single charter byte changes. Session refuses both attempts. After the exercise restores the original files, the successor reports acknowledgement, its first action and a stop. Read the advice before repeating work. The exercise removes its temporary repository on exit.
+
 ## Pick the host separately
 
 Setup supports Claude Code, Antigravity and Auggie. Session can also launch Codex.[^setup][^run] Check automatic task selection from the project where you intend to work. The preview looks for the executable without starting the host.
@@ -36,6 +42,8 @@ Setup supports Claude Code, Antigravity and Auggie. Session can also launch Code
 | Auggie | `agentik session run --harness auggie --preview` | Harness controls rotation. The preview leaves its version unverified. |
 
 Read `readiness` and `next` first. A known blocker gives `blocked` and exit 1. Exit 0 means `unknown`. The host still has to start and load its hooks. For Codex, run `agentik session doctor --host codex --json` and review hook trust in the host. A hook file can be present without being trusted.[^codex]
+
+For Claude Code and Codex, preview checks the default chain for a new foreground launch. An unreadable restart ledger or a spent restart cap blocks automatic rotation. A fresh manual launch using the shipped default can still get 40 further restarts. An explicit cap counts earlier restarts even if you set it to 40. Preview reserves nothing. The launcher checks again at startup.
 
 If an older installation lacks `--preview`, try `./plugins/session/plugin/bin/agentik-session run --harness codex --preview` from the checkout. Substitute your host and check `session_version` and `executable`. The preview reads the current directory. To check another project, change to that directory and use the launcher’s absolute path.
 
@@ -77,6 +85,6 @@ Observer watches Claude Code, Antigravity and Auggie. Use Session for Codex read
 [^run]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/cli.py", commit e5fefd36f. For the checkout’s `--preview` behavior see `plugins/session/plugin/lib/claude_session/preview.py` and `tests/test_current_guide.py`. <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/cli.py>.
 [^charter]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/charter.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/charter.py>.
 [^codex]: agentik-dev/agentik, "plugins/session/CODEX.md", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/CODEX.md>.
-[^resume]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/resume.py", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/resume.py>.
+[^resume]: agentik-dev/agentik, "plugins/session/plugin/lib/claude_session/resume.py", commit e5fefd36f. For the checkout exercise see `plugins/session/scripts/demo-recovery` and `tests/test_current_guide.py`. <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/session/plugin/lib/claude_session/resume.py>.
 [^registry]: agentik-dev/agentik, "plugins/harness/plugin/lib/public.json", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/harness/plugin/lib/public.json>.
 [^observer]: agentik-dev/agentik, "plugins/observer/README.md", commit e5fefd36f, <https://github.com/agentik-dev/agentik/blob/e5fefd36f/plugins/observer/README.md>.

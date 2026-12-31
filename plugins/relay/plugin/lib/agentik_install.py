@@ -88,27 +88,30 @@ __STATE_FALLBACK__
 wanted=${AGENTIK_PYTHON:-/usr/bin/python3}; py=$wanted
 [ -f "$py" ] && [ -x "$py" ] || py=$(command -v python3) || refuse "$wanted" "$@"
 [ -f "$TREE/__RUNNER__" ] && [ -r "$TREE/__RUNNER__" ] || refuse "$TREE" "$@"
-cache=${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache
+cache=${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}
+verb=$1
+case $cache in
+    /*) set -- -X "pycache_prefix=$cache/agentik/pycache" "$TREE/__RUNNER__" "$@" ;;
+    *) set -- -B "$TREE/__RUNNER__" "$@" ;;
+esac
 # /usr/bin/python3 adds SDKROOT and LC_CTYPE where unset, and adds to CPATH, LIBRARY_PATH and
 # MANPATH even where set. What this tool spawns may see only what this shell saw: record it
 # here, and the tool restores it first thing (restore_parent_env).
-for v in __APPLE__; do
-    unset "AGENTIK_PARENT_$v"
-    eval "[ -z \"\${$v+x}\" ] || export AGENTIK_PARENT_$v=\"\$$v\""
-done
+__APPLE__
 export AGENTIK_PARENT_ENV=1
 # Any other interpreter may be no Python at all, and exit 2 on these flags where a hook's 2 is a
 # block, so this shell stays to read its exit, as the plugin's launcher does. From what cannot
 # print from Python, a hook's 2, 126 or 127 exits 0 and a verb's failure exits 3. A real Python's
 # exit stands. Apple's is execed: with the runner tested above, it reaches the runner or exits 1.
 if [ "$py" != /usr/bin/python3 ]; then
-    "$py" -I -X pycache_prefix="$cache" "$TREE/__RUNNER__" "$@"; rc=$?
-    if [ "$rc" != 0 ] && { [ "$1" != hook ] || [ "$rc" = 2 ] || [ "$rc" = 126 ] || [ "$rc" = 127 ]; }; then
+    "$py" -I "$@"; rc=$?
+    if [ "$rc" != 0 ] && { [ "$verb" != hook ] || [ "$rc" = 2 ] || [ "$rc" = 126 ] || [ "$rc" = 127 ]; }; then
+        case $1 in -B) shift 2 ;; *) shift 3 ;; esac
         [ "$("$py" -I -c 'print("python")' 2>/dev/null </dev/null)" = python ] || refuse "$py" "$@"
     fi
     exit "$rc"
 fi
-exec "$py" -I -X pycache_prefix="$cache" "$TREE/__RUNNER__" "$@"
+exec "$py" -I "$@"
 '''
 
 # Written only when the tool has the name; under the old name, on a terminal, for a verb other
@@ -160,6 +163,8 @@ def names(lib=None):
         raise ValueError("%s: tool_name %r must match agentik-<tool>" % (CONF, found["tool_name"]))
     if not found["remedy"] or not found["runner"]:
         raise ValueError("%s: remedy and runner must be non-empty" % CONF)
+    if "/" in found["runner"] or found["runner"] in (".", ".."):
+        raise ValueError("%s: runner must be a file name in lib" % CONF)
     return found
 
 
@@ -223,10 +228,10 @@ def _source():
     return (lib, os.path.join(plugin, ".claude-plugin", MANIFEST), os.path.join(plugin, "bin", DOOR))
 
 
-def _walk(root):
+def _walk(root, *, onerror=None):
     """{path under root: path}, every file but bytecode."""
     found = {}
-    for here, dirs, files in os.walk(root):
+    for here, dirs, files in os.walk(root, onerror=onerror):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         for name in files:
             if name not in SKIP_FILES and not name.endswith(".pyc"):
@@ -246,6 +251,21 @@ def _hash(files):
         h.update(("%s\0%d\0" % (rel, len(data))).encode("utf-8", "surrogateescape"))
         h.update(data)
     return h.hexdigest()[:40]
+
+
+def matches_source(tree):
+    """Compare a frozen tree with this plugin using the installer's file set.
+
+    An incomplete comparison raises OSError so doctors can report unknown.
+    """
+    def unreadable(exc):
+        raise exc
+
+    installed = _hash(_walk(tree, onerror=unreadable))
+    lib, manifest, door = _source()
+    files = _walk(lib, onerror=unreadable)
+    files[MANIFEST], files[DOOR] = manifest, door
+    return installed == _hash(files)
 
 
 def _freeze(share, lib, manifest, door, runner):
@@ -300,10 +320,13 @@ def launcher_text(tree, ver, conf=None, checkout=None):
     conf = conf or names()
     word = conf["tool_name"][len("agentik-"):]
     old, old_state = conf["old_name"], conf["old_state"]
+    parent = "\n".join(
+        'unset AGENTIK_PARENT_{0}\n[ -z "${{{0}+x}}" ] || export AGENTIK_PARENT_{0}="${0}"'.format(key)
+        for key in APPLE)
     values = {"__NAME__": conf["tool_name"], "__REMEDY__": conf["remedy"], "__RUNNER__": conf["runner"],
               "__OLD_NOTE__": OLD_NOTE % {"old": old, "word": word} if old else "",
               "__STATE_FALLBACK__": STATE_FALLBACK % {"old": old_state} if old_state else "",
-              "__APPLE__": " ".join(APPLE), "__VERSION__": shlex.quote(ver),
+              "__APPLE__": parent, "__VERSION__": shlex.quote(ver),
               "__TREE__": shlex.quote(str(tree))}
     text = re.sub(r"__[A-Z_]+__", lambda m: values[m.group(0)], LAUNCHER)
     if checkout:
@@ -500,7 +523,24 @@ def _old_link(bin_dir, old):
     return os.path.join(bin_dir, old) if old and os.path.islink(os.path.join(bin_dir, old)) else None
 
 
-def _locked_install(prefix, share, env, conf, ps_timeout=60):
+def _activation():
+    """The installer can run standalone before a runner sets up the bundle."""
+    import sys
+    vendor = os.path.join(_lib(), "_vendor")
+    if not os.path.isfile(os.path.join(vendor, "agentik_core", "activation.py")):
+        return None
+    sys.path.insert(0, vendor)
+    try:
+        from agentik_core import activation
+        return activation
+    finally:
+        sys.path.pop(0)
+
+
+def _locked_install(prefix, share, env, conf, ps_timeout=60, *, activating=False, hook=False):
+    activation = _activation()
+    if activation and not activating and conf["tool_name"] in activation.CLIENTS:
+        activation.require(env, explicit=not hook)
     name, old = conf["tool_name"], conf["old_name"]
     bin_dir = os.path.join(prefix, "bin")
     os.makedirs(bin_dir, exist_ok=True)
@@ -519,7 +559,7 @@ def _locked_install(prefix, share, env, conf, ps_timeout=60):
     checkout = checkout_of(lib, env, launcher)
     _write_launcher(launcher, launcher_text(code, ver, conf, checkout))    # last: what a retry reads
     try:
-        pruned, lines = prune(share, tree, ps_timeout=ps_timeout)
+        pruned, lines = prune(share, tree, ps_timeout=ps_timeout, env=env)
     except Exception as e:                                       # noqa: BLE001
         pruned, lines = 1, ["prune-trees: %s" % e]
     if pruned:
@@ -700,6 +740,14 @@ _PATHS = r"(?<![^\s:='\"])/[^\s:'\"]*"
 _NAME_CHAR = re.compile(r"[A-Za-z0-9._-]")
 
 
+old_link = _old_link
+
+
+def process_paths(text):
+    """Distinct absolute path tokens in process listings, before link resolution."""
+    return set(re.findall(_PATHS, text))
+
+
 def named(text, share, entries):
     """Which of `entries`, the names right under `share`, a process text names. Each absolute
     path in the text is compared by realpath (a symlink or a doubled slash still names its
@@ -711,7 +759,7 @@ def named(text, share, entries):
     found = set()
     for root in {str(share).rstrip("/"), real}:
         found.update(re.findall(re.escape(root) + r"/([^/:\s'\"]+)", text))
-    for token in set(re.findall(_PATHS, text)):
+    for token in process_paths(text):
         try:
             resolved = os.path.realpath(token)
         except (OSError, ValueError):
@@ -730,7 +778,7 @@ def _remove(path):
         os.unlink(path)
 
 
-def prune(share, new, keep=KEEP, ps="ps", ps_timeout=60):
+def prune(share, new, keep=KEEP, ps="ps", ps_timeout=60, env=None):
     """(exit code, the lines to say). Never removes `new`; on doubt removes nothing."""
     share = str(share)
     tree = os.path.join(share, new)
@@ -746,6 +794,9 @@ def prune(share, new, keep=KEEP, ps="ps", ps_timeout=60):
                      key=lambda n: (os.lstat(os.path.join(share, n)).st_mtime_ns, n), reverse=True)
     live = named(text, share, entries)
     newest = set(entries[:keep]) | {new}
+    activation = _activation()
+    if activation:
+        newest.update(activation.pins(share, env))
     seen = [n for n in entries if n in live]
     lines = []
     removed, failed = 0, 0
@@ -1202,7 +1253,7 @@ def _refresh(env, conf):
         return None
     try:
         if _behind(path):
-            _locked_install(prefix, share, env, conf, ps_timeout=REFRESH_PS_TIMEOUT)
+            _locked_install(prefix, share, env, conf, ps_timeout=REFRESH_PS_TIMEOUT, hook=True)
     finally:
         lock.close()
     return None

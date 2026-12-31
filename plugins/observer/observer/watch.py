@@ -41,10 +41,11 @@ nothing in `headline.json`.
 
 `--ticks N` (stop after N reads), `--ps FILE` (re-read at every read) and
 `--now ISO` (the clock starts there and moves `--every` seconds per read) are
-test hooks. A first read that fails exits 2 as `status` does; a later one,
-whatever it raised, prints one stderr line and the loop goes on.
+test hooks. The first read exits 1 for a write or guard failure, 2 for
+invalid arguments and 3 for unreadable session state. A later failure
+prints one stderr line and the loop goes on. Closed terminal input ends
+the interactive loop.
 """
-import io
 import os
 import re
 import select
@@ -384,6 +385,55 @@ def _palette_from_mode(mode):
     }
 
 
+def resource_lines(res, width, color, g, pal, band_hue_map):
+    """Show current readings only. Unavailable meters never draw a zero bar."""
+    out = []
+    cpu = res.get("cpu") or {}
+    disk = res.get("disk") or {}
+    fill_ch = g.bar_done
+    empty_ch = g.bar_left
+    res_rows = [
+        ("cpu", cpu.get("band") or "steady", float(cpu.get("pct") or 0.0),
+         "load %.1f / %d cores" % (float(cpu.get("load_1m") or 0.0), int(cpu.get("cores") or 1))),
+    ]
+    caches = res.get("caches") or []
+    cache_note = ""
+    if caches:
+        top_c = sorted(caches, key=lambda c: float(c.get("gb") or 0.0), reverse=True)[:4]
+        cache_note = "%scaches: %s" % (DOT, ", ".join("%s %.1f GB" % (c["name"], float(c["gb"])) for c in top_c))
+    res_rows.append((
+        "disk", disk.get("band") or "steady", float(disk.get("used_pct") or 0.0),
+        "%s free / %s%s" % (resources.fmt_gb(disk.get("free_gb")),
+                            resources.fmt_gb(disk.get("total_gb")), cache_note),
+    ))
+    for rlabel, rband, rpct, rtail in res_rows:
+        if rband == "unavailable":
+            out.append(verdict.cut(f" {rlabel:<8}  unavailable" + (cache_note if rlabel == "disk" else ""), width))
+            continue
+        filled = max(0, min(10, int(round(rpct / 10.0))))
+        bar_plain = (fill_ch * filled) + (empty_ch * (10 - filled))
+        prefix = " %-8s  " % rlabel
+        band_col = rband.ljust(8)
+        mid = "  %s  %3.0f%%  %s" % (bar_plain, rpct, rtail)
+        plain = verdict.cut(prefix + band_col + mid, width)
+        hue = band_hue_map.get(rband, pal["green"])
+        spans = []
+        b_start = len(prefix)
+        b_end = b_start + len(rband)
+        if b_end <= len(plain):
+            spans.append((b_start, b_end, hue))
+        bar_start = len(prefix) + len(band_col) + 2
+        bar_end = min(len(plain), bar_start + filled)
+        if filled > 0 and bar_start < bar_end:
+            spans.append((bar_start, bar_end, hue))
+        out.append(_paint_spans(plain, spans, color))
+
+    state = res.get("cache_state")
+    if state in ("unavailable", "stale"):
+        out.append(verdict.cut(f" caches    {state}" + (" (live volumes shown)" if caches else ""), width))
+    return out
+
+
 def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width, color, done=()):
     """The live screen as lines; pure (slice 3 rulings 1, 4 and 5).
 
@@ -417,7 +467,9 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
         show_done = bool(meta.get("show_done_children", False))
         interactive = bool(meta.get("interactive", False))
         cursor_sid = meta.get("cursor_sid")
-        is_expanded_fn = lambda _sid, has_attn=False: True if (has_attn or not collapsed) else False
+
+        def is_expanded_fn(_sid, has_attn=False):
+            return bool(has_attn or not collapsed)
 
     top_sessions, kids_map, counts_map, _use_projects, grouped, visible_parents, _with_kids = visible_order(
         sessions, verdict_by_sid, all_sessions=meta.get("all_sessions"), show_done=show_done,
@@ -481,42 +533,7 @@ def screen(sessions, verdict_by_sid, moves, appended, previous, now, meta, width
     res = meta.get("resources")
     if res:
         out += ["", block(RES_BLOCK)]
-        cpu = res.get("cpu") or {}
-        disk = res.get("disk") or {}
-        fill_ch = g.bar_done
-        empty_ch = g.bar_left
-        res_rows = [
-            ("cpu", cpu.get("band") or "steady", float(cpu.get("pct") or 0.0),
-             "load %.1f / %d cores" % (float(cpu.get("load_1m") or 0.0), int(cpu.get("cores") or 1))),
-        ]
-        caches = [c for c in (res.get("caches") or ()) if float(c.get("gb") or 0.0) >= 0.1]
-        cache_note = ""
-        if caches:
-            top_c = sorted(caches, key=lambda c: float(c.get("gb") or 0.0), reverse=True)[:4]
-            cache_note = "%scaches: %s" % (DOT, ", ".join("%s %.1f GB" % (c["name"], float(c["gb"])) for c in top_c))
-        res_rows.append((
-            "disk", disk.get("band") or "steady", float(disk.get("used_pct") or 0.0),
-            "%s free / %s%s" % (resources.fmt_gb(disk.get("free_gb")),
-                                resources.fmt_gb(disk.get("total_gb")), cache_note),
-        ))
-        for rlabel, rband, rpct, rtail in res_rows:
-            filled = max(0, min(10, int(round(rpct / 10.0))))
-            bar_plain = (fill_ch * filled) + (empty_ch * (10 - filled))
-            prefix = " %-8s  " % rlabel
-            band_col = rband.ljust(8)
-            mid = "  %s  %3.0f%%  %s" % (bar_plain, rpct, rtail)
-            plain = verdict.cut(prefix + band_col + mid, width)
-            hue = band_hue_map.get(rband, pal["green"])
-            spans = []
-            b_start = len(prefix)
-            b_end = b_start + len(rband)
-            if b_end <= len(plain):
-                spans.append((b_start, b_end, hue))
-            bar_start = len(prefix) + len(band_col) + 2
-            bar_end = min(len(plain), bar_start + filled)
-            if filled > 0 and bar_start < bar_end:
-                spans.append((bar_start, bar_end, hue))
-            out.append(_paint_spans(plain, spans, color))
+        out += resource_lines(res, width, color, g, pal, band_hue_map)
 
     out += ["", block("YOU")]
     you_pad = max([len(n) for n in top_names.values()] + [len(n) for n in all_names.values()]
@@ -814,13 +831,13 @@ def heap_move(run):
     if not grown:
         return None
     text = "watch  own heap grew %.1fx since read %d - restart: Ctrl-C, then the line below" % (grown, HEAP_BASE_READ)
-    return {"rank": 3, "sid": None, "repo": "watch", "text": text, "paste": "agentik-observer watch"}
+    return {"rank": verdict.RANK["question"], "sid": None, "repo": "watch", "text": text, "paste": "agentik-observer watch"}
 
 
 def maybe_refresh_usage(args, harness_root, now, run_state):
     """Spawn a non-blocking daemon refresh of stale `agy-usage.json` or `auggie-usage.json` (`> 180s`) during live `watch`."""
-    live_mode = (
-        (getattr(args, "ticks", None) is None and getattr(args, "ps", None) is None)
+    live_mode = getattr(args, "ps", None) is None and (
+        getattr(args, "ticks", None) is None
         or os.environ.get("AGENTIK_OBSERVER_REFRESH_USAGE") == "1"
     )
     if not live_mode or not harness_root or not os.path.isdir(harness_root):
@@ -841,9 +858,10 @@ def maybe_refresh_usage(args, harness_root, now, run_state):
 
     def _bg():
         try:
-            sources.refresh_agy_usage(harness_root)
-        except Exception:
-            pass
+            if not sources.refresh_agy_usage(harness_root):
+                print("watch: usage refresh unavailable", file=sys.stderr)
+        except (guard.GuardError, OSError) as exc:
+            print(f"watch: usage refresh failed: {exc}", file=sys.stderr)
 
     thread = threading.Thread(target=_bg, daemon=True)
     run_state["refresh_thread"] = thread
@@ -881,8 +899,6 @@ def tick(args, now, previous, run=None):
     record.append(appended)
     moves = cli._moves(live, verdicts, now, copy_safe=True, spec=meta.get("spec"))
     res_data = meta.get("resources")
-    if res_data is None and getattr(args, "ps", None) is None:
-        res_data = resources.snapshot(now, sessions=sessions, allow_bg=(getattr(args, "ticks", None) is None))
     you_moves = list(moves) + (resources.resource_moves(res_data) if res_data else [])
     grown = heap_move(run)  # the screen's alone: never the record nor headline.json
     if grown:
@@ -933,36 +949,19 @@ def redraw(snap, run_state=None):
     _emit_frame(lines, snap["previous"] or True, mode, run_state if run_state is not None else {})
 
 
-def _read_tty_key(fd):
-    """Read one keypress (including CSI/SS3 arrow sequences) from cbreak `fd`."""
-    try:
+def _read_tty_key(fd: int) -> str:
+    """Read one ready key, including CSI/SS3 arrows. EOF ends the watch."""
+    def byte() -> bytes:
         raw = os.read(fd, 1)
-    except OSError:
-        return None
-    if not raw:
-        return None
-    if raw == b"\x1b":
-        try:
-            ready, _, _ = select.select([fd], [], [], 0.02)
-        except (OSError, ValueError):
-            ready = []
-        if ready:
-            try:
-                nxt = os.read(fd, 1)
-            except OSError:
-                nxt = b""
-            if nxt in (b"[", b"O"):
-                try:
-                    r2, _, _ = select.select([fd], [], [], 0.02)
-                except (OSError, ValueError):
-                    r2 = []
-                if r2:
-                    try:
-                        fin = os.read(fd, 1)
-                    except OSError:
-                        fin = b""
-                    return "\x1b" + nxt.decode("ascii", "ignore") + fin.decode("ascii", "ignore")
-        return "\x1b"
+        if not raw:
+            raise EOFError
+        return raw
+
+    raw = byte()
+    if raw == b"\x1b" and select.select([fd], [], [], 0.02)[0]:
+        nxt = byte()
+        if nxt in (b"[", b"O") and select.select([fd], [], [], 0.02)[0]:
+            return (raw + nxt + byte()).decode("ascii", "ignore")
     return raw.decode("utf-8", "ignore")
 
 
@@ -985,16 +984,23 @@ def run(args, read_key=None):
 
     fd = None
     old_attrs = None
-    if use_tty:
-        try:
-            fd = sys.stdin.fileno()
-            old_attrs = termios.tcgetattr(fd)
-            tty.setcbreak(fd)
-        except (termios.error, OSError, io.UnsupportedOperation):
-            fd = None
-            old_attrs = None
-
     try:
+        if use_tty:
+            try:
+                fd = sys.stdin.fileno()
+                old_attrs = termios.tcgetattr(fd)
+                tty.setcbreak(fd)
+            except (termios.error, OSError, ValueError):
+                # A failed mode switch can still change terminal attributes.
+                # Restore them before continuing without keyboard controls.
+                if old_attrs is not None:
+                    try:
+                        termios.tcsetattr(fd, termios.TCSANOW, old_attrs)
+                    except (termios.error, OSError) as exc:
+                        print("watch: cannot restore terminal: %s" % exc, file=sys.stderr)
+                        return term.EXIT_FAIL
+                    old_attrs = None
+                interactive = view.interactive = run_state["interactive"] = False
         while True:
             now = start + reads * args.every if start is not None else time.time()
             run_state["reads"] = reads + 1
@@ -1010,9 +1016,10 @@ def run(args, read_key=None):
             except (cli.UsageError, guard.GuardError, OSError) as exc:
                 reads += 1
                 if reads == 1:
-                    cli.refusal(label="watch", state=str(exc), fix="agentik-observer watch --help",
-                                args=args, mode=mode)
-                    return term.EXIT_USAGE
+                    usage = isinstance(exc, cli.UsageError)
+                    fix = "agentik-observer watch --help" if usage else "agentik-observer doctor"
+                    cli.refusal(label="watch", state=str(exc), fix=fix, args=args, mode=mode)
+                    return term.EXIT_USAGE if usage else term.EXIT_FAIL
                 print("watch: read %d failed: %s; next in %d s" % (reads, exc, args.every), file=sys.stderr)
             except Exception as exc:  # a later read never ends the loop (ruling 4)
                 reads += 1
@@ -1043,11 +1050,11 @@ def run(args, read_key=None):
                         break
                     try:
                         ready, _, _ = select.select([fd], [], [], remaining)
-                    except (OSError, ValueError):
-                        break
-                    if not ready:
-                        break
-                    key = _read_tty_key(fd)
+                        if not ready:
+                            break
+                        key = _read_tty_key(fd)
+                    except (EOFError, OSError, ValueError):
+                        return term.EXIT_OK
                 snap = run_state.get("snapshot")
                 if snap:
                     _t, _km, counts_map, _up, _grp, vis_parents, with_kids = visible_order(

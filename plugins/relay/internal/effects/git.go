@@ -20,7 +20,16 @@ import (
 )
 
 // OSGit runs the git binary (os/exec), one command per call.
-type OSGit struct{}
+type OSGit struct {
+	remoteCtx context.Context
+}
+
+// WithRemoteContext ties transport reads to the verb's signal trap.
+// A signal must leave local rollback and cleanup commands runnable.
+func (g OSGit) WithRemoteContext(ctx context.Context) OSGit {
+	g.remoteCtx = ctx
+	return g
+}
 
 // worktreesDir is where the relay keeps its worktrees inside the root; the
 // root's Status leaves them out.
@@ -150,9 +159,8 @@ func (OSGit) RevParseCommit(dir, ref string) (string, error) {
 }
 
 // LsRemoteTimeout bounds one ls-remote (ADV11-16): a stalled transport is
-// an error after it, never a gate that waits; a variable so a test can
-// shorten it.
-var LsRemoteTimeout = 30 * time.Second
+// an error after it, never a gate that waits.
+const LsRemoteTimeout = 30 * time.Second
 
 // ErrLsRemoteTimeout is wrapped by LsRemote's error at LsRemoteTimeout, so
 // the gate retries a stalled read and names it remote-timeout (AR88); the
@@ -160,9 +168,8 @@ var LsRemoteTimeout = 30 * time.Second
 var ErrLsRemoteTimeout = errors.New("timed out")
 
 // lsRemoteSSH is LsRemote's GIT_SSH_COMMAND, the one ssh it runs (never
-// this process's GIT_SSH_COMMAND: AR22 act 1); a variable so a test can
-// stall the transport.
-var lsRemoteSSH = "ssh -o BatchMode=yes"
+// this process's GIT_SSH_COMMAND: AR22 act 1).
+const lsRemoteSSH = "ssh -o BatchMode=yes"
 
 // LsRemote is `git ls-remote <url>`, ref name to sha: what the remote
 // holds, which a push by URL changes though no tracking ref moves (ADV10-3).
@@ -175,17 +182,25 @@ var lsRemoteSSH = "ssh -o BatchMode=yes"
 // the pinned env alone (AR22 act 1): an ssh remote it cannot read there is
 // an error, which stage skips.
 // A relative local path is dir's.
-func (OSGit) LsRemote(dir, url string) (map[string]string, error) {
+func (g OSGit) LsRemote(dir, url string) (map[string]string, error) {
+	parent := g.remoteCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	return readRemote(parent, dir, url, lsRemoteSSH, LsRemoteTimeout)
+}
+
+func readRemote(parent context.Context, dir, url, ssh string, timeout time.Duration) (map[string]string, error) {
 	if localPath(url) && !filepath.IsAbs(url) {
 		url = filepath.Join(dir, url)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), LsRemoteTimeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	args := []string{"ls-remote", "--end-of-options", url}
 	p, perr := pinnedEnv()
 	cmd := exec.CommandContext(ctx, p.Git, append(slices.Clone(runnerArgs), args...)...)
 	cmd.Dir = "/"
-	cmd.Env = append(slices.Clone(p.Env), "GIT_SSH_COMMAND="+lsRemoteSSH)
+	cmd.Env = append(slices.Clone(p.Env), "GIT_SSH_COMMAND="+ssh)
 	if perr != nil {
 		cmd.Err = perr
 	}
@@ -195,9 +210,14 @@ func (OSGit) LsRemote(dir, url string) (map[string]string, error) {
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	if ctx.Err() == context.DeadlineExceeded {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // whatever the group still holds
-		return nil, fmt.Errorf("git ls-remote %s: %w after %s", url, ErrLsRemoteTimeout, LsRemoteTimeout)
+	if ctx.Err() != nil {
+		if cmd.Process != nil { // the deadline may have expired before Start
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		if parent.Err() != nil {
+			return nil, parent.Err()
+		}
+		return nil, fmt.Errorf("git ls-remote %s: %w after %s", url, ErrLsRemoteTimeout, timeout)
 	}
 	if msg := strings.TrimSpace(stderr.String()); err != nil || msg != "" {
 		if msg == "" {

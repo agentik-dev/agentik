@@ -1,0 +1,597 @@
+#!/usr/bin/python3
+"""Move the schema 2 store and its clients together. Run from a clean release.
+
+The marketplace must be a local directory with a git-subdir session entry.
+Stop writers, including clients holding old connections, before activation.
+The name must match the committed marketplace. Both switches pin the source
+temporarily, then restore the original file. A rollback can resume after interruption.
+"""
+import argparse
+import base64
+from contextlib import ExitStack, contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+SESSION = ROOT / "plugins/session/plugin/lib"
+HARNESS = ROOT / "plugins/harness/plugin/lib"
+SPEC = ROOT / "plugins/spec/plugin/lib"
+sys.path[:0] = [str(ROOT / "packages/commons/lib"), str(HARNESS), str(SESSION)]
+import agentik_install as harness  # noqa: E402
+from agentik_core import activation, ancestry, settle, state_db as db  # noqa: E402
+from claude_session import config, deliver, gate, install as session, unattended  # noqa: E402
+
+STEPS = ("check ancestry, activity, store, clients and backup",
+         "verify the staged libraries and source commit",
+         "save the journal, pin previous trees and stage both launchers",
+         "back up and migrate schema 2 if present",
+         "check staged reads",
+         "switch launchers and plugin",
+         "check installed reads and close the journal")
+TOOLS = activation.CLIENTS
+LIBRARY = "_vendor/agentik_core/state_db.py"
+PYTHON = "/usr/bin/python3"
+
+
+EXPORT = """
+import contextlib, json, os, sys, time
+tree, store, folder = sys.argv[1:]
+sys.path[:0] = [tree, os.path.join(tree, "_vendor")]
+from agentik_core import state_db as db, work_cli
+with contextlib.closing(db.open(store, readonly=True)) as conn:
+    row = conn.execute("SELECT identity, kind FROM repositories WHERE product_id IS NOT NULL "
+                       "ORDER BY id LIMIT 1").fetchone()
+    if row:
+        data, body, _ = work_cli.snapshot_to_write(conn, folder, time.time(),
+                                                   identity=db.Identity(*row))
+        if body["schema"] != db.SNAPSHOT_SCHEMA or json.loads(data) != body:
+            raise ValueError("snapshot mismatch")
+        with open(os.path.join(folder, "snapshot.json"), "xb") as out:
+            out.write(data)
+    else:
+        # No product has been imported. Exercise the empty projection explicitly.
+        db.export_snapshot(conn, folder, product_id="activation-empty")
+"""
+
+
+def git(*args):
+    return settle.run_git(str(ROOT), args, settle.scrubbed_env())[1]
+
+
+def snapshot(path):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(mode):
+        return {"link": os.readlink(path)}
+    if not stat.S_ISREG(mode):
+        raise ValueError("expected a file at %s" % path)
+    return {"mode": stat.S_IMODE(mode), "bytes": base64.b64encode(path.read_bytes()).decode()}
+
+
+def restore_file(path, saved):
+    if snapshot(path) == saved:
+        return
+    if saved is None:
+        path.unlink()
+        activation.sync(path.parent)
+    elif "link" in saved:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        session._replace(str(path), lambda temp: os.symlink(saved["link"], temp))
+        activation.sync(path.parent)
+    else:
+        activation.replace(path, base64.b64decode(saved["bytes"]), saved["mode"])
+
+
+def schema(source):
+    match = re.search(rb"^SCHEMA_VERSION\s*=\s*(\d+)\s*$", source, re.M)
+    if not match:
+        raise ValueError("cannot verify client schema")
+    return int(match[1])
+
+
+def staged(lib, expr):
+    """Ask the staged bundle itself. Only an installed origin can infer a store."""
+    code = ("import sys,os; sys.path.insert(0,sys.argv[1]); "
+            "from agentik_core import state_db; print(" + expr + ")")
+    return subprocess.check_output([PYTHON, "-IB", "-c", code, lib / "_vendor"],
+                                   text=True, timeout=10).rstrip("\n")
+
+
+class Activation:
+    def __init__(self, path=None, market="agentik"):
+        self.home = Path(os.environ["HOME"]).resolve()
+        self.prefix = self.home / ".local"
+        self.bin = self.prefix / "bin"
+        self.path = Path(path).expanduser().absolute() if path else None
+        self.index = Path(deliver._installed_path(os.environ))
+        self.market = market
+        self.record = {"marks": []}
+        self.trees = {}
+        self.pending_pins = ()
+
+    def ancestry_check(self):
+        result = ancestry.guard(str(ROOT), str(self.index), needed=True,
+                                bindir=str(self.bin))
+        if result.code or not result.applies:
+            raise ValueError(" ".join(result.lines) or "ancestry check does not apply")
+        for line in result.lines:
+            print(line, file=sys.stderr)
+        return git("rev-parse", "--verify", "HEAD").decode().strip()
+
+    def idle(self):
+        root = config.state_dir(os.environ)
+        for job in gate.entries(root, strict=True):
+            if not gate.is_closed(root, job):
+                raise ValueError("gate job %s is open" % job["id"])
+        now = time.time()
+        if (unattended.live(os.environ, now)
+                or (unattended.status(os.environ, now) or {}).get("running")):
+            raise ValueError("an unattended run is active")
+
+    def installed(self):
+        entries = json.loads(self.index.read_bytes())["plugins"][self.record["key"]]
+        user, = [e for e in entries if e.get("scope") == "user"]
+        if not ancestry.is_commit_id(user["gitCommitSha"]):
+            raise ValueError("plugin has no rollback commit")
+        return user
+
+    def source(self, saved=None):
+        if saved is None:
+            saved = Path(self.record["market_file"]).read_bytes()
+        data = json.loads(saved)
+        if data["name"] != self.market:
+            raise ValueError("wrong marketplace")
+        plugin, = [p for p in data["plugins"] if p["name"] == "session"]
+        source = plugin["source"]
+        if (not isinstance(source, dict) or source.get("source") != "git-subdir"
+                or source.get("path", "").strip("/") != "plugins/session/plugin"):
+            raise ValueError("expected the session git-subdir source")
+        return data, source
+
+    def market_path(self):
+        if not deliver.PART.fullmatch(self.market):
+            raise ValueError("invalid marketplace name")
+        known = self.index.with_name("known_marketplaces.json")
+        info = json.loads(known.read_bytes())[self.market]
+        if info["source"]["source"] != "directory":
+            raise ValueError("activation needs a local directory marketplace")
+        path = Path(info["installLocation"]) / ".claude-plugin/marketplace.json"
+        if not path.is_absolute() or path.is_symlink():
+            raise ValueError("expected an absolute local marketplace file")
+        return path
+
+    def clients(self):
+        path = self.market_path()
+        original = snapshot(path)
+        if "old" in self.record and (self.record["market_file"] != str(path)
+                                     or self.record["original"] != original):
+            raise ValueError("marketplace changed during activation")
+        self.record.update(key="session@" + self.market, market_file=str(path),
+                           original=original, market=self.market)
+        self.source()
+        entry = self.installed()
+        if "old" in self.record and entry != self.selected:
+            raise ValueError("checked Session entry changed during activation")
+        self.selected = entry
+        self.record.update(old=entry["gitCommitSha"], version=entry["version"])
+        roots = [Path(entry["installPath"]) / "lib"]
+        trees = {}
+        for name in TOOLS:
+            launcher = self.bin / name
+            if not os.path.lexists(launcher):
+                continue
+            found = harness.read_launcher(str(launcher))
+            if not found or not found["tree"]:
+                raise ValueError("cannot identify launcher tree for " + name)
+            tree = Path(found["tree"])
+            if tree.resolve().parent != (self.prefix / "share" / name).resolve():
+                raise ValueError("unexpected tree for " + name)
+            trees[str(tree)] = name
+            roots.append(tree)
+        self.record["trees"] = trees
+        self.check_trees()
+        for lib in roots:
+            if self.record["previous"] == 2 and schema((lib / LIBRARY).read_bytes()) >= 3:
+                raise ValueError("client already at schema 3 beside schema 2: %s" % lib)
+
+    def check_trees(self):
+        for folder, name in self.record["trees"].items():
+            if not (Path(folder) / name).is_file():
+                raise ValueError("missing rollback runner: " + folder)
+
+    def preflight(self):
+        commit = self.ancestry_check()
+        market = json.loads(git("show", commit + ":" + ancestry.MARKETPLACE))
+        if market["name"] != self.market:
+            raise ValueError("use the checked marketplace " + market["name"])
+        self.idle()
+        if (activation.read(os.environ) or {}).get("status") == "open":
+            raise ValueError("open activation, run scripts/activate-store --rollback")
+        if not self.path:
+            # A checkout must never infer the default. Only the matching staged
+            # installation may supply it before the first write.
+            lib, manifest, door = harness._source()
+            files = harness._walk(lib)
+            files.update({harness.MANIFEST: manifest, harness.DOOR: door})
+            name = harness._hash(files)
+            frozen = self.prefix / "share" / TOOLS[1] / name
+            if not frozen.is_dir() or harness._hash(harness._walk(frozen)) != name:
+                raise ValueError("no matching staged harness, give --db")
+            self.path = Path(staged(frozen, "state_db.default_path(os.environ)")).absolute()
+        if self.path == activation.journal(os.environ):
+            raise ValueError("store overlaps activation journal")
+        if self.path.is_symlink():
+            raise ValueError("use the real store path")
+        self.backup = Path(str(self.path) + ".pre-schema3.bak")
+        if self.path.parent.exists():
+            db._backup_folder(self.backup)
+        else:
+            parent = next(p for p in self.path.parents if p.exists())
+            db._backup_folder(parent / self.backup.name)
+        previous = db.version(self.path) if self.path.exists() else None
+        if previous not in (None, 2):
+            raise ValueError("expected schema 2 or absent store")
+        self.record.update(db=str(self.path), previous=previous, commit=commit,
+                           id=secrets.token_hex(12), home=str(self.home))
+        self.clients()
+
+    def verify_sources(self):
+        commit = self.record["commit"]
+        # Bind the earlier HEAD check to the exact object we are staging.
+        verdict = ancestry.guard(str(ROOT), str(self.index), ref=commit, needed=True,
+                                 bindir=str(self.bin))
+        if verdict.code or not verdict.applies:
+            raise ValueError(" ".join(verdict.lines) or "ancestry check does not apply")
+        # Check the exact rollback revision saved by preflight as well as the
+        # installed file read by the guard. An entry may change between reads.
+        check = ancestry.Ancestry(str(ROOT), str(self.index), commit)
+        check.check_installed({self.record["key"]: [self.selected]}, self.market, commit)
+        if check.refusals or check.stats["plugins"] != 1:
+            raise ValueError("Session rollback commit is not an ancestor of the release")
+        for lib in (SESSION, HARNESS):
+            file = str((lib / LIBRARY).relative_to(ROOT))
+            source = git("show", commit + ":" + file)
+            if (schema(source) != 3 or (lib / LIBRARY).read_bytes() != source
+                    or staged(lib, "state_db.SCHEMA_VERSION") != "3"):
+                raise ValueError("need a staged schema 3 bundle at " + file)
+        if git("status", "--porcelain", "--untracked-files=all"):
+            raise ValueError("activation needs a clean release checkout")
+
+    def session_marker(self, role):
+        name = {"current": config.APP, "legacy": config.OLD_APP}[role]
+        path = activation.state(os.environ) / name / "install-needed"
+        if path == self.path:
+            raise ValueError("store overlaps a Session marker")
+        return path
+
+    def snapshot_launchers(self):
+        paths = [self.bin / p for p in (*TOOLS, session.DOOR, session.AKT, session.OLD_NAME)]
+        paths.append(Path(harness._marker(os.environ, harness.names())))
+        selected = config.state_dir(os.environ)
+        role = "current" if selected.name == config.APP else "legacy"
+        marker = self.session_marker(role)
+        if selected != marker.parent:
+            raise ValueError("unexpected Session marker directory")
+        self.record["session_marker"] = {"role": role, "saved": snapshot(marker)}
+        if self.path in paths:
+            raise ValueError("store overlaps a launcher or marker")
+        self.record["files"] = {str(p): snapshot(p) for p in paths}
+
+    @contextmanager
+    def locked(self):
+        with ExitStack() as stack:
+            for tool in TOOLS:
+                lock = harness._lock(str(self.prefix / "share" / tool), wait=False)
+                if lock is None:
+                    raise ValueError("installer busy: " + tool)
+                stack.enter_context(lock)
+            yield
+
+    def stage(self):
+        for tool, module in zip(TOOLS, (session, harness)):
+            share = self.prefix / "share" / tool
+            extra = [] if module is session else [tool]
+            tree = module._freeze(str(share), *module._source(), *extra)
+            self.trees[tool] = share / tree
+        if not (SPEC / "agentik-spec").is_file():
+            raise ValueError("missing staged spec runner")
+
+    def run(self, argv, *, unavailable=False, export=False):
+        proc = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, AGENTIK_STATE_DB=str(self.path)))
+        text = proc.stdout + proc.stderr
+        if unavailable:
+            if proc.returncode == 2 and not os.path.lexists(self.path):
+                if argv[-1] == "--check" and "no store at " + str(self.path) in text:
+                    return
+                if argv[-1] == "--json":
+                    doc = json.loads(proc.stdout)
+                    if doc.get("ok") is False and doc.get("error", {}).get("code") == "store_unavailable":
+                        return
+            raise ValueError("expected unavailable store from " + str(argv[-1]))
+        if export and proc.returncode == 2:
+            doc = json.loads(proc.stdout)
+            if (doc.get("schema") == db.SNAPSHOT_SCHEMA and doc.get("ok") is False
+                    and doc.get("error", {}).get("code") == "product_unresolved"):
+                return False
+        if proc.returncode:
+            raise ValueError("%s failed (%d): %s" % (argv[0], proc.returncode, text[-300:]))
+        if "--json" in argv and json.loads(proc.stdout).get("ok") is not True:
+            raise ValueError("unexpected response from " + str(argv[0]))
+        return True
+
+    def runner(self, tool, live):
+        if live:
+            path = self.bin / tool
+            found = harness.read_launcher(path)
+            if not found or found["tree"] != str(self.trees[tool]):
+                raise ValueError("unexpected launcher for " + tool)
+            return [path]
+        return [PYTHON, "-IB", self.trees[tool] / tool]
+
+    def migrate(self):
+        self.run(self.runner(TOOLS[1], False) + ["state", "migrate", "--db", self.path])
+
+    def export(self, live, folder, absent):
+        """An unregistered temporary folder has no product identity. In that case
+        verify the same renderer with a stored identity in the selected bundle.
+        Never write a snapshot into a real checkout.
+        """
+        work = self.runner(TOOLS[1], live)
+        command = work + ["state", "export", folder, "--db", self.path, "--json"]
+        if self.run(command, unavailable=absent, export=True) is not False:
+            return
+        tree = self.trees[TOOLS[1]]
+        print("state export: temporary product unresolved, checking bundled snapshot reader")
+        self.run([PYTHON, "-IB", "-c", EXPORT, tree, self.path, folder])
+        print("bundled snapshot reader passed")
+
+    def smoke(self, live):
+        absent = self.record["previous"] is None
+        work = self.runner(TOOLS[1], live)
+        jobs = self.runner(TOOLS[0], live)
+        with tempfile.TemporaryDirectory() as folder:
+            self.run(work + ["work", "status", "--json"], unavailable=absent)
+            self.export(live, folder, absent)
+        self.run(jobs + ["gate", "status"])
+        self.run(jobs + ["gate", "import-results", "--check"], unavailable=absent)
+        spec = [self.bin / "agentik-spec"] if live else [PYTHON, "-IB", SPEC / "agentik-spec"]
+        self.run(spec + ["status", "--json", "--repo", ROOT])
+
+    def launch(self):
+        for name, module in zip(TOOLS, (session, harness)):
+            args = (str(self.prefix), str(self.prefix / "share" / name), os.environ)
+            if module is session:
+                done = module._locked_install(*args)
+            else:
+                done = module._locked_install(*args, harness.names(), activating=True)
+            if Path(done["tree"]) != self.trees[name]:
+                raise ValueError("source changed while activating " + name)
+
+    def claude(self, *args):
+        subprocess.run(["claude", "plugin", *args], check=True, timeout=90)
+
+    def pin(self, revision):
+        """Derive the exact temporary file from the saved bytes, never a later edit."""
+        original = self.record["original"]
+        data, source = self.source(base64.b64decode(original["bytes"]))
+        source["sha"] = revision
+        return {"mode": original["mode"], "bytes": base64.b64encode(json.dumps(data).encode()).decode()}
+
+    def interrupted_pins(self):
+        # A retry may have reached the rollback plugin step but stopped before
+        # replacing the forward pin. Either image can then still be on disk.
+        marks = self.record["marks"]
+        if ["rollback", "plugin", "after"] in marks:
+            return ()
+        pins = []
+        if ["activate", 6, "before"] in marks and ["activate", 6, "after"] not in marks:
+            pins.append(self.pin(self.record["commit"]))
+        if ["rollback", "plugin", "before"] in marks:
+            pins.append(self.pin(self.record["old"]))
+        return tuple(pins)
+
+    def switch_state(self):
+        record = self.record
+        path = self.market_path()
+        if str(path) != record["market_file"]:
+            raise ValueError("marketplace changed since activation")
+        entry = self.installed()
+        revision = entry["gitCommitSha"]
+        if revision not in (record["old"], record["commit"]):
+            raise ValueError("unexpected Session entry revision")
+        if revision == record["old"] and entry["version"] != record["version"]:
+            raise ValueError("unexpected restored plugin version")
+        image = snapshot(path)
+        if image != record["original"] and image not in self.pending_pins:
+            raise ValueError("marketplace changed outside activation, preserve edits and reconcile before retry")
+        return entry, image
+
+    def switch(self, back=False):
+        record = self.record
+        target = record["old" if back else "commit"]
+        path = Path(record["market_file"])
+        try:
+            pin = self.pin(target)
+            entry, _ = self.switch_state()
+            if entry["gitCommitSha"] != target:
+                self.pending_pins = (pin,)
+                activation.replace(path, base64.b64decode(pin["bytes"]), pin["mode"])
+                for command in (("marketplace", "update", self.market), ("update", record["key"])):
+                    current, image = self.switch_state()
+                    if image != pin or current != entry:
+                        raise ValueError("marketplace or Session entry changed before plugin update")
+                    self.claude(*command)
+            current, image = self.switch_state()
+            if current["gitCommitSha"] != target:
+                raise ValueError("plugin did not reach " + target)
+            original = record["original"]
+            if image != original:
+                activation.replace(path, base64.b64decode(original["bytes"]), original["mode"])
+            self.pending_pins = ()
+        except Exception as err:
+            raise ValueError("%s: check pin %s and run claude plugin update %s" %
+                             (err, target, record["key"])) from err
+
+    def mark(self, direction, step, edge):
+        rec = self.record
+        rec["marks"].append([direction, step, edge])
+        if direction == "activate" and step in (1, 2):
+            return  # first durable mark includes the two read-only checks
+        rec["status"] = "open"
+        if edge == "after" and step == 7:
+            rec["status"] = "closed"
+            if rec["previous"] == 2:
+                evidence = activation.evidence(self.path)
+                if db.version(self.path) != 3:
+                    raise ValueError("schema changed during activation")
+                rec.update(schema=3, evidence=evidence if evidence == activation.evidence(self.path) else None)
+        if edge == "after" and step == "finish":
+            rec["status"] = "rolled-back"
+        if direction == "activate" and step == 3 and edge == "before":
+            activation.validate_recovery(os.environ, rec)
+        activation.write(os.environ, rec)
+
+    def forward(self):
+        with activation.exclusive(os.environ):
+            self.mark("activate", 1, "before")
+            self.preflight()
+            self.mark("activate", 1, "after")
+            self.mark("activate", 2, "before")
+            self.verify_sources()
+            self.mark("activate", 2, "after")
+            # Check the same selection again before creating any installer lock.
+            self.idle()
+            self.clients()
+            with self.locked():
+                self.clients()
+                self.idle()
+                self.snapshot_launchers()
+                self.mark("activate", 3, "before")
+                self.stage()
+                self.mark("activate", 3, "after")
+                self.mark("activate", 4, "before")
+                if self.record["previous"] == 2:
+                    self.migrate()
+                    self.record = activation.read(os.environ)
+                    if not self.record.get("digest") or db.version(self.path) != 3:
+                        raise ValueError("incomplete migration")
+                self.mark("activate", 4, "after")
+                self.mark("activate", 5, "before")
+                self.smoke(False)
+                self.mark("activate", 5, "after")
+                if self.switch_state()[0] != self.selected:
+                    raise ValueError("checked Session entry changed during activation")
+                self.mark("activate", 6, "before")
+                role = self.record["session_marker"]["role"]
+                if self.session_marker(role).parent != config.state_dir(os.environ):
+                    raise ValueError("Session marker selection changed during activation")
+                if self.switch_state()[0] != self.selected:
+                    raise ValueError("checked Session entry changed before launch")
+                self.launch()
+                self.switch()
+                self.mark("activate", 6, "after")
+                self.mark("activate", 7, "before")
+                self.smoke(True)
+                self.mark("activate", 7, "after")
+
+    def restore_store(self):
+        def begin():
+            self.mark("rollback", "store", "before")
+
+        if self.record["previous"] is None:
+            if os.path.lexists(self.path):
+                raise ValueError("a store appeared since activation")
+            begin()
+        else:
+            backup = Path(str(self.path) + ".pre-schema3.bak")
+            archive = Path(str(backup) + "." + self.record["id"])
+            if not backup.exists() and not archive.exists():
+                if self.record.get("digest") or db.version(self.path) != 2:
+                    raise ValueError("missing activation backup")
+                begin()
+            else:
+                db.restore(self.path, backup if backup.exists() else archive,
+                           self.record.get("digest"), begin=begin,
+                           backup_digest=self.record.get("backup_digest"))
+                if backup.exists():
+                    if archive.exists():
+                        raise ValueError("backup archive already exists")
+                    backup.rename(archive)
+                    activation.sync(archive.parent)
+        self.mark("rollback", "store", "after")
+
+    def rollback(self):
+        with activation.exclusive(os.environ):
+            self.record = activation.read(os.environ)
+            if not self.record or self.record["status"] == "rolled-back":
+                return
+            activation.validate_recovery(os.environ, self.record)
+            self.path = Path(self.record["db"])
+            marker = self.record["session_marker"]
+            marker_path = self.session_marker(marker["role"])
+            self.market = self.record["market"]
+            self.pending_pins = self.interrupted_pins()
+            _, image = self.switch_state()
+            # Narrow the acceptable retry images before adding any rollback marks.
+            self.pending_pins = () if image == self.record["original"] else (image,)
+            self.check_trees()
+            with self.locked():
+                self.check_trees()
+                self.switch_state()
+                self.restore_store()
+                self.mark("rollback", "launchers", "before")
+                self.switch_state()
+                for path, saved in self.record["files"].items():
+                    restore_file(Path(path), saved)
+                restore_file(marker_path, marker["saved"])
+                self.mark("rollback", "launchers", "after")
+                self.mark("rollback", "plugin", "before")
+                self.switch(back=True)
+                self.mark("rollback", "plugin", "after")
+                self.mark("rollback", "finish", "before")
+                self.mark("rollback", "finish", "after")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--dry-run", action="store_true")
+    action.add_argument("--rollback", action="store_true")
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--market", default="agentik")
+    args = parser.parse_args(argv)
+    if args.dry_run:
+        for number, step in enumerate(STEPS, 1):
+            print(number, step)
+        return 0
+    move = None
+    try:
+        move = Activation(args.db, args.market)
+        if args.rollback:
+            move.rollback()
+            print("rollback complete")
+        else:
+            move.forward()
+            print("activation complete")
+        return 0
+    except Exception as err:
+        print("activation stopped:", err, file=sys.stderr)
+        if args.rollback or (move and move.record and ["activate", 3, "before"] in move.record.get("marks", [])):
+            print("recover with scripts/activate-store --rollback", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

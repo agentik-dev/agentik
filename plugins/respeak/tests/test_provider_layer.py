@@ -183,7 +183,7 @@ class ProviderLayer(unittest.TestCase):
                                   "--plugin-root", PLUGIN, "--walk-from", self.root] + list(args),
                                  capture_output=True, text=True, env=env)
             self.assertEqual(out.returncode, 0, out.stderr)
-            return [l for l in out.stdout.splitlines() if l.startswith("provider: ")]
+            return [line for line in out.stdout.splitlines() if line.startswith("provider: ")]
 
         self.assertEqual(explain("--session", SID),
                          ["provider: agentik-session %s profile deep" % VERSION_OK])

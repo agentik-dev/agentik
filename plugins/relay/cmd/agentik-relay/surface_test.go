@@ -215,7 +215,7 @@ func TestSayTextIsWhole(t *testing.T) {
 	var got []string
 	execServe = func(_ string, argv []string) error { got = argv[1:]; return nil }
 	for _, c := range []struct{ args, want []string }{
-		{[]string{"--plain", "stop", "made-hq", "--json"}, []string{"stop", "made-hq", "--json"}},
+		{[]string{"--plain", "stop", "made-hq", "--now"}, []string{"stop", "made-hq", "--now"}},
 		{[]string{"say", "made-hq", "--plain"}, []string{"say", "made-hq", "--plain"}},
 		{[]string{"--plain", "say", "made-hq", "--json"}, []string{"say", "made-hq", "--json"}},
 	} {
@@ -225,6 +225,11 @@ func TestSayTextIsWhole(t *testing.T) {
 		if !slices.Equal(got, c.want) {
 			t.Errorf("run(%q): the Python side got %q, want %q (%s)", c.args, got, c.want, errb.String())
 		}
+	}
+	got = nil
+	var diag bytes.Buffer
+	if rc := run([]string{"--plain", "stop", "made-hq", "--json"}, strings.NewReader(""), &bytes.Buffer{}, &diag); rc != exitUsage || got != nil || !strings.Contains(diag.String(), "--json and --plain") {
+		t.Errorf("conflicting stop flags: exit %d, forwarded %q, error %q", rc, got, diag.String())
 	}
 }
 

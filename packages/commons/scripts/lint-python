@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Parse library modules and Python scripts with the supported floor grammar."""
+import ast
+from pathlib import Path
+
+
+def sources():
+    yield from Path("lib").rglob("*.py")
+    for path in Path("scripts").iterdir():
+        if path.suffix == ".py":
+            yield path
+        elif not path.suffix and path.is_file():
+            with path.open("rb") as stream:
+                if b"python3" in stream.readline():
+                    yield path
+
+
+if __name__ == "__main__":
+    for source in sorted(sources()):
+        ast.parse(source.read_text(encoding="utf-8"), filename=str(source), feature_version=9)

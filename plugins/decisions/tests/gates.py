@@ -13,6 +13,7 @@ import io
 import os
 import sys
 
+SCRIPTS = ("scripts/readme-render", "plugin/lib/agentik-decisions")
 ROOTS = ("src", "tests", os.path.join("plugin", "lib"))
 SKIPS_ALLOW = "tests/skips.allow"
 PYFLAKES_ABSENT = "pyflakes absent"
@@ -27,7 +28,8 @@ def read_allow(path):
 
     A line without a leading count is an AllowError `<path>:<n>: no count`."""
     try:
-        lines = io.open(path, encoding="utf-8").read().splitlines()
+        with io.open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
     except OSError:
         return {}
     allowed = {}
@@ -43,6 +45,7 @@ def read_allow(path):
 
 
 def sources():
+    yield from SCRIPTS
     for root in ROOTS:
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d != "__pycache__"]
@@ -54,7 +57,8 @@ def sources():
 def syntax_gate():
     bad = 0
     for path in sources():
-        text = io.open(path, encoding="utf-8").read()
+        with io.open(path, encoding="utf-8") as handle:
+            text = handle.read()
         try:
             ast.parse(text, filename=path, feature_version=(3, 12))
         except SyntaxError as exc:
@@ -82,7 +86,7 @@ def pyflakes_gate(skips_allow=SKIPS_ALLOW):
         return 1
     found = 0
     rep = reporter.Reporter(sys.stdout, sys.stderr)
-    for root in ROOTS:
+    for root in ROOTS + SCRIPTS:
         found += api.checkRecursive([root], rep)
     if found:
         sys.stderr.write("gate: pyflakes reported %d\n" % found)

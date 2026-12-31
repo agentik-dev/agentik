@@ -93,7 +93,7 @@ def linked(ctx, which):
     ctx.product = fx.repo(ctx, "proj", {"README.md": "proj\n"})
     ctx.db = os.path.join(ctx.state, "agentik", "state.db")
     os.makedirs(os.path.dirname(ctx.db), exist_ok=True)
-    made = fx.child(ctx, fx.CORE + "from agentik_core import state_db\nstate_db.open(sys.argv[1]).close()\n", ctx.db)
+    made = fx.child(ctx, fx.CORE + "from agentik_core import state_db\nstate_db.open(sys.argv[1], create=True).close()\n", ctx.db)
     assert made.returncode == 0, made.stderr[-600:]
     outside = os.path.join(ctx.tmp, "outside")
     os.makedirs(outside)

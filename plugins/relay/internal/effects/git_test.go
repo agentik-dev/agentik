@@ -1,6 +1,8 @@
 package effects
 
 import (
+	"context"
+	"errors"
 	"go/scanner"
 	"go/token"
 	"os"
@@ -10,6 +12,21 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestLsRemoteCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	git := OSGit{}.WithRemoteContext(ctx)
+	if _, err := git.LsRemote(t.TempDir(), "./missing"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ls-remote returned %v", err)
+	}
+}
+
+func TestLsRemoteExpiredBeforeStart(t *testing.T) {
+	if _, err := readRemote(context.Background(), t.TempDir(), "./missing", lsRemoteSSH, 0); !errors.Is(err, ErrLsRemoteTimeout) {
+		t.Fatalf("expired ls-remote returned %v", err)
+	}
+}
 
 // repoWithRemote is a temp repo on main with one commit, its bare file
 // remote as origin, and git's identity and global config pinned in the

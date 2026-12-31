@@ -528,6 +528,30 @@ def test_fl1_the_mark_names_the_floors_wait_while_it_holds(until, sid, cli_env, 
                                     "before then" if at else "")
 
 
+@pytest.mark.usefixtures("cli_env")
+def test_mark_distinguishes_unreadable_helpers_from_none(monkeypatch):
+    monkeypatch.setenv(hooks.CHAIN_VAR, "c1")
+
+    def failure(*args):
+        raise OSError("private detail")
+
+    monkeypatch.setattr(chain, "helper_hold", failure)
+    line = _mark()
+    assert "helper activity unknown" in line and "private" not in line
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_mark_retains_a_hold_even_if_its_label_fails(monkeypatch):
+    monkeypatch.setenv(hooks.CHAIN_VAR, "c1")
+    _open("a1", "toolu_01", time.time() - 50)
+
+    def failure(*args):
+        raise OSError("private detail")
+
+    monkeypatch.setattr(chain, "labelled", failure)
+    assert '1 helper out: "a helper"' in _mark()
+
+
 def test_y5_the_marks_holders_read_no_guards(cli_env, monkeypatch):
     """The mark's read of what holds takes no `settle`: with every guards read broken it
     names the open call's helper all the same."""
@@ -540,3 +564,29 @@ def test_y5_the_marks_holders_read_no_guards(cli_env, monkeypatch):
     _open("a1", "toolu_01", time.time() - 50)
     _stamp(time.time() - 5)
     assert chain.mark_holders(resolver.state_dir(os.environ), SID, os.environ) == ["build nw6"]
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_mark_malformed_helper_stamp_cannot_promise_an_immediate_restart(monkeypatch):
+    monkeypatch.setenv(hooks.CHAIN_VAR, "c1")
+    _stamp("unreadable")
+    folder = resolver.session_dir(resolver.state_dir(os.environ), SID)
+    assert chain.helper_hold(folder, time.time(), time.monotonic(), {}, 0, chain.STALE_CALL)[1]
+    line = _mark()
+    assert "helper activity unknown" in line and LAUNCHER not in line
+    assert "unreadable" not in line
+    _stamp(time.time())
+    assert _mark() == LAUNCHER
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_mark_unknown_helper_activity_keeps_floor_and_jobs(monkeypatch):
+    from claude_session import gate
+
+    monkeypatch.setenv(hooks.CHAIN_VAR, "c1")
+    monkeypatch.setattr(chain, "floor_time", lambda *args: "13:12")
+    monkeypatch.setattr(gate, "open_jobs", lambda *args, **kwargs: [{"id": "job"}])
+    _stamp(None)
+    line = _mark()
+    assert "helper activity unknown" in line and "not before about 13:12" in line
+    assert "1 gate job is open" in line and "restarts this sitting at" not in line

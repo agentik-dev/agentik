@@ -30,7 +30,7 @@ KEY = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:[ \t]+(.*))?$")
 NUMBER = re.compile(r"^[1-9][0-9]*$")
 DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 HEADING = re.compile(r"^## (.*?)\s*$")
-CODE_FENCE = re.compile(r"^\s*(```|~~~)")
+CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 # a1 R1: a line in the form of an operation; a `## Decision` with none is prose
 OPERATION_FORM = re.compile(r"^- (?:[0-9]+\.[0-9]+ |retires )")
 # c3 R1: the refusal of a line in that form
@@ -191,14 +191,29 @@ def _next_text(lines, start):
     return None
 
 
-def _sections(lines, start):
-    """({name: text}, {name: (index of its first content line, end)}) of the three
-    sections and, d67a R1, a `## Coverage` after them."""
-    headings, fenced = [], False
+def outside_fences(lines, start=0):
+    """Yield the index and text of each line outside a fenced example."""
+    fence = None
     for index in range(start, len(lines)):
-        if CODE_FENCE.match(lines[index]):
-            fenced = not fenced
-        match = None if fenced else HEADING.match(lines[index])
+        line = _bare(lines[index])
+        marker = CODE_FENCE.match(line)
+        if fence is not None:
+            if marker and marker[1].startswith(fence) and marker.end() == len(line):
+                fence = None
+        elif marker and (marker[1][0] == "~" or "`" not in line[marker.end():]):
+            fence = marker[1]
+        else:
+            yield index, line
+
+
+def _sections(lines, start):
+    """Section text and spans for the three sections and optional Coverage."""
+    first = _next_text(lines, start)
+    if first is not None and not HEADING.match(lines[first]):
+        raise Malformed(first + 1, "text before `## Context`")
+    headings = []
+    for index, line in outside_fences(lines, start):
+        match = HEADING.match(line)
         if match:
             name = match.group(1)
             if name not in SECTIONS + (COVERAGE,):
@@ -207,8 +222,6 @@ def _sections(lines, start):
             if any(seen == name for seen, _ in headings):
                 raise Malformed(index + 1, "the section %r is given twice" % name)
             headings.append((name, index))
-        elif not headings and lines[index].strip():
-            raise Malformed(index + 1, "text before `## Context`")
     names = [name for name, _ in headings]
     for position, want in enumerate(SECTIONS):
         if position < len(names) and names[position] == want:

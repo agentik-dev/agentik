@@ -23,9 +23,10 @@ def git(repo, *argv):
     """git in `repo` as the bare user `t`; (exit code, output)."""
     run = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=", "-c",
                           "commit.gpgsign=false", "-C", repo] + list(argv),
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          universal_newlines=True)
-    return run.returncode, run.stdout
+    # A warning on stderr is neither a revision nor a conflicted path.
+    return run.returncode, run.stdout + (run.stderr if run.returncode else "")
 
 
 class Gate(Base):
@@ -153,7 +154,9 @@ class P1Union(Base):
         self.assertEqual(git(repo, "commit", "-q", "-m", "drafts")[0], 0)
         # `accept` runs on branch main alone: branch `b` is main's work, kept aside, and
         # main is reset to the base before its own work
-        base = git(repo, "rev-parse", "HEAD")[1].strip()
+        status, revision = git(repo, "rev-parse", "HEAD")
+        self.assertEqual(status, 0, revision)
+        base = revision.strip()
         for branch, numbers in (("b", theirs), ("main", ours)):
             for number in numbers:
                 self.ok("accept", str(number), "--source", "s")

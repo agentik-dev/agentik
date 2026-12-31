@@ -22,6 +22,30 @@ export CLAUDE_CONFIG_DIR="$work/no-user-config"; mkdir -p "$CLAUDE_CONFIG_DIR"
 export CLAUDE_PLUGIN_ROOT="$REPO_ROOT/plugin"
 unset CLAUDE_PROJECT_DIR RESPEAK_CONFIG CLAUDE_CODE_SESSION_ID XDG_STATE_HOME 2>/dev/null || true
 
+bare="$work/no-config"; mkdir -p "$bare"
+printf '# Bad\n\nThis design is load-bearing for the release.\n' > "$bare/bad.md"
+(cd "$bare" && git init -q && git add bad.md) || exit 1
+out="$(cd "$bare" && bash "$CHECK" bad.md 2>&1)"; rc=$?
+check "no project config directory uses the disabled default" 0 "$rc"
+check_out "the unconfigured project skips the file" "skipped  bad.md" "$out"
+mkdir -p "$bare/.claude/respeak"
+printf 'version: 3\ngate: {enabled: true, include: ["**/*.md"], fail_on: error}\n' > "$bare/.claude/respeak/config.yaml"
+(cd "$bare" && git add .claude/respeak/config.yaml && mv .claude elsewhere) || exit 1
+out="$(cd "$bare" && bash "$CHECK" bad.md 2>&1)"; rc=$?
+check "absent directory keeps the tracked project verdict" 1 "$rc"
+check_out "the index copy still governs" "BLOCKED  bad.md" "$out"
+
+# The nearest tracked config governs even when only the parent has a
+# working copy. The parent uses a different verdict.
+mkdir -p "$bare/docs/.claude/respeak" "$bare/.claude/respeak"
+cp "$bare/bad.md" "$bare/docs/bad.md"
+cp "$bare/elsewhere/respeak/config.yaml" "$bare/docs/.claude/respeak/config.yaml"
+printf 'version: 3\ngate: {enabled: false}\n' > "$bare/.claude/respeak/config.yaml"
+(cd "$bare" && git add .claude/respeak/config.yaml docs && mv docs/.claude docs/elsewhere) || exit 1
+out="$(cd "$bare" && bash "$CHECK" docs/bad.md 2>&1)"; rc=$?
+check "absent nested directory keeps the nearest tracked verdict" 1 "$rc"
+check_out "the nested index copy still governs" "BLOCKED  docs/bad.md" "$out"
+
 proj="$work/proj"; mkdir -p "$proj/.claude/respeak" "$proj/docs" "$proj/research"
 printf 'version: 3\ngate: {enabled: true, include: ["**/*.md"], exclude: ["research/**"], fail_on: error}\n' > "$proj/.claude/respeak/config.yaml"
 printf '# Guide\n\nThe release ships on Friday. See [the plan](plan.md) and run `make check`; 3 steps.\n' > "$proj/docs/guide.md"

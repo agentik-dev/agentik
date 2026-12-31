@@ -1467,15 +1467,10 @@ def _renumber(number, path, out, err):
 def _holds_coverage(text):
     """d67a r1 N3: whether `text` has a `## Coverage` heading outside a code fence, read
     as `adr.parse` reads headings, so a draft that does not parse is judged too."""
-    fenced = False
-    for line in adr._lines(text):
-        bare = adr._bare(line)
-        if adr.CODE_FENCE.match(bare):
-            fenced = not fenced
-        elif not fenced:
-            match = adr.HEADING.match(bare)
-            if match and match.group(1) == adr.COVERAGE:
-                return True
+    for _, line in adr.outside_fences(adr._lines(text)):
+        match = adr.HEADING.match(line)
+        if match and match[1] == adr.COVERAGE:
+            return True
     return False
 
 
@@ -1498,7 +1493,8 @@ def renumbered(text, old, new):
     heading = re.compile(r"^# ADR %d:" % old)
     fence, decision, titled = 0, False, False
     hint = PLACEHOLDER % old  # s4f2 R2: propose's placeholder names the new number too
-    for index, line in enumerate(lines):
+    for index, _ in adr.outside_fences(lines):
+        line = lines[index]
         bare = line.rstrip("\r\n")
         if fence < 2:
             fence += bare == adr.FENCE

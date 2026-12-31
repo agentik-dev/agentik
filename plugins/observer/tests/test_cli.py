@@ -30,14 +30,14 @@ class TestSurface(unittest.TestCase):
     def test_version(self):
         code, out, _err = call("--version")
         self.assertEqual(code, 0)
-        self.assertEqual(out.strip(), "agentik-observer 0.11.2")
+        self.assertEqual(out.strip(), "agentik-observer 0.11.3")
 
     def test_version_from_the_module(self):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         done = subprocess.run([sys.executable, "-m", "observer", "--version"], cwd=ROOT,
                               capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), "agentik-observer 0.11.2")
+        self.assertEqual(done.stdout.strip(), "agentik-observer 0.11.3")
 
     def test_each_verb_has_help(self):
         for verb in cli.VERBS:
@@ -162,12 +162,28 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("not readable", err)
         self.assertIn("unreadable", out)
 
+    def test_doctor_probes_the_agents_override_without_creating_it(self):
+        self.fixture()
+        target = os.path.join(self.tmp.name, "alternate")
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    os.mkdir(target)
+                code, out, err = call("doctor", "--agents-root", target, "--json")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["agents"]["root"], {
+                    "path": target, "found_by": "arg", "exists": present, "readable": present,
+                })
+                self.assertEqual(os.path.exists(target), present)
+        self.assertIn("alternate", call("doctor", "--agents-root", target)[1])
+
     def test_json_is_valid_with_the_keys_printed(self):
         self.fixture()
         code, out, _err = call("doctor", "--json")
         self.assertEqual(code, 0)
         facts = json.loads(out)
         self.assertEqual(set(facts), DOCTOR_KEYS)
+        self.assertEqual(facts["version"], __version__)
         self.assertTrue(facts["ok"])
         self.assertEqual(facts["session"]["sessions"], 1)
         self.assertEqual(facts["relay"]["nights"], 1)

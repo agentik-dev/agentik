@@ -25,6 +25,9 @@ import os
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from commons_output import replace_text  # noqa: E402
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CATALOGUE = "lib/agentik_term/messages.md"
 CONFIG = "design/voice/budgets.yaml"
@@ -89,6 +92,17 @@ def interpreter():
 
 
 def main(argv):
+    if argv in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    try:
+        return run(argv)
+    except (OSError, UnicodeError) as exc:
+        print("voice: %s" % exc, file=sys.stderr)
+        return 2
+
+
+def run(argv):
     opts = {"--catalogue": CATALOGUE, "--config": CONFIG, "--sidecar": SIDECAR}
     check, args = False, list(argv)
     while args:
@@ -101,13 +115,14 @@ def main(argv):
             print(USAGE, file=sys.stderr)
             return 2
     catalogue, sidecar = opts["--catalogue"], os.path.join(REPO, opts["--sidecar"])
+    line = line_for(catalogue)
     if check:
         try:
             with open(sidecar, encoding="utf-8") as fh:
                 held = fh.read()
         except OSError:
             held = None
-        if held != line_for(catalogue):
+        if held != line:
             print("voice: %s differs from the line in %s; run make voice" % (catalogue, opts["--sidecar"]),
                   file=sys.stderr)
             return 1
@@ -123,10 +138,10 @@ def main(argv):
     if rc != 0:
         print("voice: the scanner exited %d; nothing written" % rc, file=sys.stderr)
         return 1
-    tmp = sidecar + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(line_for(catalogue))
-    os.replace(tmp, sidecar)
+    if line_for(catalogue) != line:
+        print("voice: catalogue changed during scan, nothing written", file=sys.stderr)
+        return 1
+    replace_text(sidecar, line)
     print("voice: %s checked; %s written" % (catalogue, opts["--sidecar"]))
     return 0
 

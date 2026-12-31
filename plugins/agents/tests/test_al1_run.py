@@ -800,6 +800,66 @@ class SecretsTest(World):
                             self.assertNotIn(s.encode(), body, "%s: %s" % (mode, path))
 
 
+class PublicationTest(World):
+    def test_simultaneous_refusal_reports_both_publish_whole(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        run = mod("run")
+        path = os.path.join(self.root, "last-refusal.json")
+        pending = threading.Barrier(2, timeout=5)
+        replace = os.replace
+
+        def together(source, target):
+            pending.wait()
+            replace(source, target)
+
+        records = [{"id": n, "text": str(n) * 4096} for n in (1, 2)]
+        with mock.patch.object(os, "replace", together), ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(run._write_json, path, obj) for obj in records]
+            for job in jobs:
+                job.result()
+        with open(path) as fh:
+            self.assertIn(json.load(fh), records)
+
+    def test_short_record_and_event_writes_finish(self):
+        from unittest import mock
+
+        run, runs = mod("run"), mod("runs")
+        obj = {"text": "a few words"}
+        write = os.write
+        with mock.patch.object(os, "write", side_effect=lambda fd, data: write(fd, data[:3])):
+            run._write_json(self.rec, obj)
+            other = runs.write(self.roots, "f1", "job.json", obj)
+            with tempfile.TemporaryFile() as events:
+                run._append(events.fileno(), b"one event\n")
+                events.seek(0)
+                self.assertEqual(events.read(), b"one event\n")
+        for name in (self.rec, other):
+            with open(name) as fh:
+                self.assertEqual(json.load(fh), obj)
+            self.assertEqual(stat.S_IMODE(os.stat(name).st_mode), 0o600)
+
+    def test_publication_fault_leaves_original_and_no_staging_files(self):
+        from unittest import mock
+
+        run, runs = mod("run"), mod("runs")
+        original = {"id": "original"}
+        run._write_json(self.rec, original)
+        other = runs.write(self.roots, "f1", "job.json", original)
+        before = sorted(self.files_under(self.root))
+        with mock.patch.object(os, "replace", side_effect=OSError("full")):
+            with self.assertRaises(OSError) as error:
+                run._write_json(self.rec, {})
+            self.assertTrue(error.exception.record_write)
+            with self.assertRaises(runs.RunError):
+                runs.write(self.roots, "f1", "job.json", {})
+        self.assertEqual(sorted(self.files_under(self.root)), before)
+        for name in (self.rec, other):
+            with open(name) as fh:
+                self.assertEqual(json.load(fh), original)
+
+
 class RecordTest(World):
     START = {"schema", "id", "pid", "pid_started", "type", "model", "label", "session",
              "fanout", "cwd", "grant_usd", "started", "state"}

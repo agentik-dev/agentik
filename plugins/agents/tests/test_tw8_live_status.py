@@ -255,6 +255,21 @@ class RewriteLinkTest(unittest.TestCase):
 
 
 class RunningHelperTest(Base):
+    def test_default_liveness_requires_the_same_start_time(self):
+        from apilane import proc
+
+        self.start()
+        view = {"run": "c1-01", "label": "one", "phase": "work", "type": "explore"}
+        with mock.patch.object(RUNS, "_live", return_value={"shards": [view]}), \
+                mock.patch.object(proc, "started", return_value="later"):
+            self.assertEqual(RUNS.helpers_of(self.roots, "c1")[0]["state"], "lost")
+
+            def same(pid, started):
+                return pid == os.getpid() and started == "s"
+
+            self.assertEqual(RUNS.helpers_of(self.roots, "c1", alive=same)[0]["state"], "running")
+
+
     def test_n223_a_helper_done_in_a_running_job_reads_its_verify_and_commit(self):
         caps, res = self.captured(call=self.go, shards=2,
                                   commands=[al21b.sh("test -f ok.txt")])
@@ -267,7 +282,7 @@ class RunningHelperTest(Base):
         with open(os.path.join(self.roots.state, "live", "sess-1", "c1.json"), "w") as fh:
             json.dump(live, fh)
         self.start()
-        hs = RUNS.helpers_of(self.roots, "c1")
+        hs = RUNS.helpers_of(self.roots, "c1", alive=lambda pid, started: True)
         done = [h for h in hs if h["phase"] == "done"]
         self.assertEqual(len(done), 1)
         self.assertEqual(done[0]["verify"], ended[done[0]["label"]]["verify"])

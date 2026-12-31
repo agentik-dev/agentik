@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # The deterministic path, as the user would hit it: installed plugin (no --plugin-dir), claude-local, slash commands.
 cd "$(dirname "$0")"; LEDGER=~/.local/state/agentroute/requests.jsonl

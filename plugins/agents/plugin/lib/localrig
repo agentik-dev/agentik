@@ -31,6 +31,8 @@
 # The rig updates backends.json. The router reads providers and local_default from
 # ~/.config/agentik/agents/config.yaml at startup and ignores backends.json.
 set -euo pipefail
+PY=${AGENTIK_PYTHON:-/usr/bin/python3}
+[[ -f "$PY" && -x "$PY" ]] || PY=$(command -v python3) || { echo "localrig: no python3" >&2; exit 3; }
 PROG=$(basename -- "$0"); SELF=$0
 RIG="agentik agents rig"   # the form a printed next step names (agentik-r1 4.2)
 command -v readlink >/dev/null 2>&1 && SELF=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
@@ -50,7 +52,7 @@ OLLAMA_URL=${LOCALRIG_OLLAMA_URL:-http://127.0.0.1:11434}
 Q8_TAG=${LOCALRIG_Q8_TAG:-qwen3.8:27b-mtp-q8_0}
 resolve_q8_blob() {
     [[ -n "${LOCALRIG_Q8_BLOB:-}" ]] && { printf '%s' "$LOCALRIG_Q8_BLOB"; return; }
-    python3 - "$HOME/.ollama" "$Q8_TAG" <<'PY' 2>/dev/null || true
+    "$PY" -I - "$HOME/.ollama" "$Q8_TAG" <<'PY' 2>/dev/null || true
 import json, pathlib, sys
 root, tag = pathlib.Path(sys.argv[1]), sys.argv[2]
 name, _, ver = tag.partition(":")
@@ -95,7 +97,7 @@ sops_get() { # yaml-key -> value on stdout, empty if unavailable
 sops_set() { # yaml-key value   (value reaches sops on stdin, never argv, so it is not in `ps`)
   command -v sops >/dev/null 2>&1 || die "sops is not installed; \`brew install sops\` (and age)"
   [[ -r "$SECRETS" ]] || die "no secrets file at $SECRETS"
-  python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.argv[1]))' "$2" \
+  printf '%s' "$2" | "$PY" -I -c 'import json,sys; json.dump(sys.stdin.read(), sys.stdout)' \
     | sops set --value-stdin "$SECRETS" "[\"$1\"]" \
     || die "sops could not write $1 (is this machine an age recipient in .sops.yaml?)"
 }
@@ -105,7 +107,13 @@ resolve_key() { # yaml-key env-value
   sops_get "$1" || true
 }
 # LOCALRIG_<NAME>_KEY, e.g. LOCALRIG_VLLM_KEY for the backend named vllm
-env_key_for() { local up; up=$(printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_'); eval "printf '%s' \"\${LOCALRIG_${up}_KEY:-}\""; }
+env_key_for() {
+  local up var
+  [[ $1 =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+  up=$(printf '%s' "$1" | LC_ALL=C tr '[:lower:]-' '[:upper:]_')
+  var="LOCALRIG_${up}_KEY"
+  printf '%s' "${!var:-}"
+}
 yaml_key_for() { printf '%s_api_key' "$(printf '%s' "$1" | tr '[:upper:]-' '[:lower:]_')"; }
 key_source() { # yaml-key env-value -> where it came from, for `keys status`
   if [[ -n "${2:-}" ]]; then echo "environment"; elif [[ -n "$(sops_get "$1" || true)" ]]; then echo "sops"; else echo "unset"; fi
@@ -115,52 +123,52 @@ note() { printf '%s: %s\n' "$PROG" "$1" >&2; }
 usage() { awk 'NR>2 && /^#/ { sub(/^# ?/, ""); print; next } NR>2 { exit }' "$SELF"; }
 
 # ---------------------------------------------------------------- backends.json
-# Never interpolate into JSON: values (a model id from a backend's own /v1/models, an API key)
-# are untrusted and a quote or backslash could inject or corrupt a key. Python takes argv.
+# The key travels on a separate descriptor. Use the same private staging for every update.
 set_backend() { # name url model auth fold_system   (empty url = delete the entry)
-  python3 - "$BACKENDS" "$@" <<'PY'
+  "$PY" -I - "$BACKENDS" "$1" "${2:-}" "${3:-}" "${5:-}" 3< <(printf '%s' "${4:-}") <<'PY'
 import json, os, pathlib, sys, tempfile
-p = pathlib.Path(sys.argv[1]); name = sys.argv[2]
+p = pathlib.Path(sys.argv[1])
+name, url, model, fold = sys.argv[2:]
+with os.fdopen(3, encoding="utf-8") as source:
+    auth = source.read()
 try:
-    d = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
-    if not isinstance(d, dict): raise ValueError("not a JSON object")
+    raw = p.read_text(encoding="utf-8") if p.exists() else ""
+    d = json.loads(raw) if raw.strip() else {}
+    if not isinstance(d, dict):
+        raise ValueError("not a JSON object")
 except ValueError as exc:
     sys.exit(f"  {p} is not valid JSON ({exc}); fix or delete it")
-if len(sys.argv) > 3 and sys.argv[3]:
-    url, model, auth, fold = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6] == "true"
-    d[name] = {"url": url, "model": model, "auth": auth, "fold_system": fold}
-    if not auth: del d[name]["auth"]
+if url == "default":
+    if name not in d:
+        sys.exit(f"  {name} is not declared in {p}; run `agentik agents rig up {name}` first")
+    d["default"] = dict(d[name])
+elif url:
+    d[name] = {"url": url, "model": model, "fold_system": fold == "true"}
+    if auth:
+        d[name]["auth"] = auth
 else:
     gone = d.pop(name, None)
-    # a `default` copied from this backend now points at something that is going away
-    if gone and isinstance(d.get("default"), dict) and \
-       (d["default"].get("url"), d["default"].get("model")) == (gone.get("url"), gone.get("model")):
-        del d["default"]; print(f"  backends.json: default also removed (it pointed at {name})")
-# atomic + private: never leave a truncated file, never a readable window on the API key
-fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".backends-"); os.close(fd)
-os.chmod(tmp, 0o600)
-pathlib.Path(tmp).write_text(json.dumps(d, indent=2) + "\n")
-os.replace(tmp, p)
-print(f"  backends.json: {name} {'set' if (len(sys.argv) > 3 and sys.argv[3]) else 'removed'} ({', '.join(d) or 'empty'})")
-PY
-}
-set_default() { # name
-  python3 - "$BACKENDS" "$1" <<'PY'
-import json, os, pathlib, sys, tempfile
-p = pathlib.Path(sys.argv[1]); name = sys.argv[2]
+    if gone and isinstance(d.get("default"), dict) and (
+            d["default"].get("url"), d["default"].get("model")) == (gone.get("url"), gone.get("model")):
+        del d["default"]
+        print(f"  backends.json: default also removed (it pointed at {name})")
+fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".backends-")
 try:
-    d = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
-except ValueError as exc:
-    sys.exit(f"  {p} is not valid JSON ({exc}); fix or delete it")
-if name not in d: sys.exit(f"  {name} is not declared in {p}; run `localrig up {name}` first")
-d["default"] = dict(d[name])
-fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".backends-"); os.close(fd)
-os.chmod(tmp, 0o600)
-pathlib.Path(tmp).write_text(json.dumps(d, indent=2) + "\n")
-os.replace(tmp, p)
-print(f"  local/default -> {name} ({d[name].get('model')} at {d[name].get('url')})")
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        os.fchmod(fd, 0o600)
+        json.dump(d, out, indent=2)
+        out.write("\n")
+    os.replace(tmp, p)
+except BaseException:
+    os.unlink(tmp)
+    raise
+if url == "default":
+    print(f"  local/default -> {name} ({d[name].get('model')} at {d[name].get('url')})")
+else:
+    print(f"  backends.json: {name} {'set' if url else 'removed'} ({', '.join(d) or 'empty'})")
 PY
 }
+set_default() { set_backend "$1" default; }
 
 # ---------------------------------------------------------------- process control
 # pkill -f is not used to stop backends: its pattern matches any process whose argv contains
@@ -170,7 +178,7 @@ stop_pid() { # pidfile argv-marker human-name
   local pf=$1 marker=$2 name=$3 pid
   [[ -f "$pf" ]] || { note "$name was not started by $PROG (no pidfile)"; return 1; }
   pid=$(cat "$pf" 2>/dev/null || true); rm -f "$pf"
-  [[ -n "${pid:-}" ]] || { note "$name pidfile was empty"; return 1; }
+  [[ $pid =~ ^[1-9][0-9]+$ ]] || { note "$name pidfile was invalid"; return 1; }
   if ! ps -o command= -p "$pid" 2>/dev/null | grep -qF "$marker"; then
     note "$name pid $pid is gone or is not ours; leaving it alone"; return 1
   fi
@@ -192,7 +200,7 @@ up_llama() {
   if [[ -z "$LLAMA_KEY" ]]; then
     # No setup required: a per-run random key is stronger than a fixed literal, because
     # localrig hands the same value to the server and to backends.json in one call.
-    LLAMA_KEY="lk-$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets;print(secrets.token_hex(24))')"
+    LLAMA_KEY="lk-$(openssl rand -hex 24 2>/dev/null || "$PY" -I -c 'import secrets;print(secrets.token_hex(24))')"
     note "no llama key in the environment or sops; using a per-run random one"
     note "  to persist it across restarts:  $RIG keys init"
   fi
@@ -202,9 +210,9 @@ up_llama() {
     ( umask 077; printf '%s\n' "$LLAMA_KEY" > "$keyfile" )
     note "starting llama-server on :$LLAMA_PORT (log: $STATE/llama-server.log)"
     ( nohup llama-server -m "$Q8_BLOB" --alias qwen3.8-27b-q8 --host 127.0.0.1 --port "$LLAMA_PORT" \
-        -ngl all -c "${LOCALRIG_LLAMA_CTX:-65536}" -np "${LOCALRIG_LLAMA_SLOTS:-2}" --kv-unified \
-        --cache-ram "${LOCALRIG_LLAMA_CACHE_RAM:-16384}" --ctx-checkpoints 128 --checkpoint-min-step 128 \
-        --jinja --chat-template-file "$TEMPLATE" --reasoning-format auto --reasoning-budget "${LOCALRIG_LLAMA_THINK_BUDGET:-2048}" \
+        -ngl all -c "$LLAMA_CTX" -np "$LLAMA_SLOTS" --kv-unified \
+        --cache-ram "$LLAMA_CACHE_RAM" --ctx-checkpoints 128 --checkpoint-min-step 128 \
+        --jinja --chat-template-file "$TEMPLATE" --reasoning-format auto --reasoning-budget "$LLAMA_THINK_BUDGET" \
         --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
         --api-key-file "$keyfile" --metrics --no-warmup >> "$STATE/llama-server.log" 2>&1 &
       echo $! > "$STATE/llama-server.pid" )   # $! IS set inside the subshell
@@ -223,7 +231,7 @@ up_flash() {
     # Whose server holds the port? /props names the loaded file. Another model there means
     # `down llama` (or a hand-started server) first — we never kill what we did not start.
     local holder; holder=$(curl -fsS -m 3 "http://127.0.0.1:$LLAMA_PORT/props" 2>/dev/null \
-      | python3 -c 'import sys,json; print(json.load(sys.stdin).get("model_path",""))' 2>/dev/null || true)
+      | "$PY" -I -c 'import sys,json; print(json.load(sys.stdin).get("model_path",""))' 2>/dev/null || true)
     [[ "$holder" == "$FLASH_GGUF" ]] || die ":$LLAMA_PORT is held by ${holder:-an unknown server}; stop it first ($RIG down llama, or kill the hand-started one)"
     note "flash already answering on :$LLAMA_PORT"
     # reuse the key the running server was started with, else the caller's
@@ -231,7 +239,7 @@ up_flash() {
     [[ -n "$KEY" ]] || die "flash is up but its key is unknown (no $keyfile, no LOCALRIG_FLASH_KEY, nothing in sops); restart it: $RIG down flash && $RIG up flash"
   else
     if [[ -z "$KEY" ]]; then
-      KEY="lk-$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets;print(secrets.token_hex(24))')"
+      KEY="lk-$(openssl rand -hex 24 2>/dev/null || "$PY" -I -c 'import secrets;print(secrets.token_hex(24))')"
       note "no flash key in the environment or sops; using a per-run random one (persist: $RIG keys set flash)"
     fi
     ( umask 077; printf '%s\n' "$KEY" > "$keyfile" )
@@ -241,7 +249,7 @@ up_flash() {
     # on Metal. Added here: --alias (the model id agentroute sends), --api-key-file, and
     # --metrics — the llamacpp:* series example-mac's llm-exporter re-emits for Grafana.
     ( nohup llama-server -m "$FLASH_GGUF" --mmproj "$FLASH_MMPROJ" --alias qwen3.8-flash-next \
-        --host 127.0.0.1 --port "$LLAMA_PORT" -c "${LOCALRIG_FLASH_CTX:-262144}" -np "${LOCALRIG_FLASH_SLOTS:-1}" \
+        --host 127.0.0.1 --port "$LLAMA_PORT" -c "$FLASH_CTX" -np "$FLASH_SLOTS" \
         -fa on -lm mmap+mlock -ngl 999 \
         --api-key-file "$keyfile" --metrics >> "$STATE/flash.log" 2>&1 &
       echo $! > "$STATE/flash.pid" )
@@ -254,10 +262,9 @@ up_unsloth() {
   export PATH="$HOME/.local/bin:$PATH"; command -v unsloth >/dev/null || die "unsloth not installed (curl -fsSL https://unsloth.ai/install.sh | sh)"
   if answering "http://127.0.0.1:$UNSLOTH_PORT/v1/models"; then note "unsloth already answering on :$UNSLOTH_PORT"; else
     note "starting unsloth run on :$UNSLOTH_PORT (first run downloads ~29 GB; log: $STATE/unsloth.log)"
-    ( nohup unsloth run --model "${LOCALRIG_UNSLOTH_MODEL:-unsloth/Qwen3.8-27B-GGUF}" --gguf-variant "${LOCALRIG_UNSLOTH_VARIANT:-UD-Q8_K_XL}" \
+    "$PY" -I -B "$HERE/rig_process.py" start "$STATE" --model "${LOCALRIG_UNSLOTH_MODEL:-unsloth/Qwen3.8-27B-GGUF}" --gguf-variant "${LOCALRIG_UNSLOTH_VARIANT:-UD-Q8_K_XL}" \
         -H 127.0.0.1 -p "$UNSLOTH_PORT" --api-only -np 2 --max-seq-length 65536 --speculative-type off --disable-tools \
-        --api-key-name agentroute --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 >> "$STATE/unsloth.log" 2>&1 &
-      echo $! > "$STATE/unsloth.pid" )
+        --api-key-name agentroute --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
     wait_answering "http://127.0.0.1:$UNSLOTH_PORT/v1/models" 600 || die "unsloth did not come up; see $STATE/unsloth.log"
   fi
   # env, then sops, then the key Unsloth printed once into its own log
@@ -266,14 +273,15 @@ up_unsloth() {
   [[ -n "$key" ]] || die "no Unsloth key in the environment, in sops, or in $STATE/unsloth.log.
   Set one with:  $RIG keys set unsloth      (or capture a running server's:  $RIG keys sync-unsloth)"
   # the model id appears only once the download + load finish; the key goes over stdin, not argv
-  local want=${LOCALRIG_UNSLOTH_MODEL:-unsloth/Qwen3.8-27B-GGUF}
+  [[ "$key" != *[[:cntrl:]]* ]] || die "Unsloth key contains a control character"
+  local want="${LOCALRIG_UNSLOTH_MODEL:-unsloth/Qwen3.8-27B-GGUF}"
   local model="" end=$(( $(date +%s) + 3600 ))
   while [[ -z "$model" ]]; do
     # match the model we asked for: /v1/models also lists unrelated models left in the
     # HF cache, and taking data[0].id blindly mis-registered this backend once already
-    model=$(printf 'header = "Authorization: Bearer %s"\n' "$key" \
-            | curl -fsS -m 5 --config - "http://127.0.0.1:$UNSLOTH_PORT/v1/models" 2>/dev/null \
-            | python3 -c 'import sys,json; w=sys.argv[1]; d=json.load(sys.stdin)
+    model=$(printf 'Authorization: Bearer %s\n' "$key" \
+            | curl -q -fsS -m 5 --header @- "http://127.0.0.1:$UNSLOTH_PORT/v1/models" 2>/dev/null \
+            | "$PY" -I -c 'import sys,json; w=sys.argv[1]; d=json.load(sys.stdin)
 ids=[m.get("id","") for m in (d.get("data") or [])]
 print(next((i for i in ids if i == w), next((i for i in ids if w.split("/")[-1].lower() in i.lower()), "")))' "$want" 2>/dev/null || true)
     [[ -n "$model" ]] && break
@@ -295,9 +303,12 @@ down_one() {
   case "$1" in
     llama)   stop_pid "$STATE/llama-server.pid" "llama-server" "llama-server" || true; rm -f "$STATE/llama-server.key" ;;
     flash)   stop_pid "$STATE/flash.pid" "llama-server" "llama-server (flash)" || true; rm -f "$STATE/flash.key" ;;
-    unsloth) stop_pid "$STATE/unsloth.pid" "unsloth" "unsloth" || true
-             # Unsloth's llama-server child outlives its Python parent and holds the weights
-             stop_pid "$STATE/unsloth-child.pid" "llama-server" "unsloth's llama-server child" 2>/dev/null || true ;;
+    unsloth)
+      "$PY" -I -B "$HERE/rig_process.py" stop "$STATE"
+      if [[ -f "$STATE/unsloth.pid" ]]; then
+        # Old launches recorded only the parent and shared the caller's process group.
+        stop_pid "$STATE/unsloth.pid" "unsloth run" "unsloth" || true
+      fi ;;
     mlx)     note "mlx: nothing to stop (Ollama unloads after OLLAMA_KEEP_ALIVE)" ;;
     *) die "unknown backend $1 (llama|flash|mlx|unsloth)" ;;
   esac
@@ -311,17 +322,17 @@ keys_cmd() {
       command -v sops >/dev/null 2>&1 || { echo "  (sops not installed, so only environment variables are readable)"; return 0; }
       # every *_api_key present in the file, plus the two the rig ships with
       local k v src names
-      names=$( { sops decrypt "$SECRETS" 2>/dev/null | grep -oE '^[a-z0-9_-]+_api_key'; printf 'llama_api_key\nunsloth_api_key\n'; } | sort -u )
-      for k in $names; do
+      names=$( { sops decrypt "$SECRETS" 2>/dev/null | LC_ALL=C sed -nE 's/^([a-z0-9_-]+_api_key)[[:space:]]*:.*/\1/p'; printf 'llama_api_key\nunsloth_api_key\n'; } | sort -u )
+      while IFS= read -r k; do
         src=$(key_source "$k" "$(env_key_for "${k%_api_key}")")
         v=$(sops_get "$k" || true)
         printf '  %-22s %-12s %s\n' "$k" "$src" "$( [[ -n "$v" ]] && echo "stored, ${#v} chars" || echo "empty in sops" )"
-      done
+      done <<< "$names"
       echo "  (values are never printed; rotate with \`$RIG keys set <name>\`)" ;;
     init)
       local cur; cur=$(sops_get llama_api_key || true)
       if [[ -n "$cur" ]]; then note "llama_api_key is already set; use \`$RIG keys set llama\` to rotate"; return 0; fi
-      local gen; gen="lk-$(openssl rand -hex 24 2>/dev/null || python3 -c 'import secrets;print(secrets.token_hex(24))')"
+      local gen; gen="lk-$(openssl rand -hex 24 2>/dev/null || "$PY" -I -c 'import secrets;print(secrets.token_hex(24))')"
       sops_set llama_api_key "$gen"; note "generated and stored llama_api_key"
       note "restart the backend to pick it up:  $RIG down llama && $RIG up llama" ;;
     set)
@@ -348,11 +359,12 @@ keys_cmd() {
 # case, each shown as "…": a credential is never printed.
 show_backends() {
   local rc=0
-  python3 - "$1" <<'PY' || rc=$?
+  "$PY" -I - "$1" <<'PY' || rc=$?
 import json, re, sys
 from json.decoder import scanstring
 try:
-    t = open(sys.argv[1], "rb").read().decode("utf-8")     # the router reads it as UTF-8 text
+    with open(sys.argv[1], "rb") as source:
+        t = source.read().decode("utf-8")     # the router reads it as UTF-8 text
 except UnicodeDecodeError:
     t = None
 if t is not None and not t.strip():
@@ -424,7 +436,7 @@ status() {
     [[ "${n:-0}" -gt 1 ]] && echo "  ⚠ $n agentroute processes: only the one holding ${ROUTER_LISTEN##*:} serves; stop the rest"
   else echo "  (none)"; fi
   echo "ollama resident:"
-  curl -fsS -m 3 "$OLLAMA_URL/api/ps" 2>/dev/null | python3 -c 'import sys,json; m=json.load(sys.stdin)["models"]; print("  " + (", ".join("%s %.1f GB" % (x["name"], x["size_vram"]/1e9) for x in m) or "nothing"))' 2>/dev/null || echo "  (ollama unreachable)"
+  curl -fsS -m 3 "$OLLAMA_URL/api/ps" 2>/dev/null | "$PY" -I -c 'import sys,json; m=json.load(sys.stdin)["models"]; print("  " + (", ".join("%s %.1f GB" % (x["name"], x["size_vram"]/1e9) for x in m) or "nothing"))' 2>/dev/null || echo "  (ollama unreachable)"
   if [[ -x "$HERE/agentroute" ]]; then echo "router:"; "$HERE/agentroute" --check 2>&1 | sed 's/^/  /' || true; fi
 }
 restart_router() {

@@ -231,6 +231,16 @@ def test_4_no_id_is_no_wait():
     assert call("agentik session gate wait")[1] == {}
 
 
+def test_short_reads_preserve_wait_history(monkeypatch):
+    _session("refuse")
+    assert call("agentik session gate wait J1 --timeout 90")[1] == {}
+    read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: read(fd, min(n, 2)))
+    assert call("agentik session gate wait J2 --timeout 90")[1] == {}
+    assert json.loads((_sdir() / RECORD).read_text())["waits"] == [[HELPER, "J1"], [HELPER, "J2"]]
+    assert call("agentik session gate wait J1 --timeout 90")[1] == denied("a second wait on J1")
+
+
 def test_4_the_record_is_bounded():
     _session("refuse")
     for i in range(hooks.HELPER_WAITS_MAX + 20):

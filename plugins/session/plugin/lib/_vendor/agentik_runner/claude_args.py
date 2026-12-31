@@ -36,9 +36,11 @@ _COMPACT = re.compile(r"(?:^|\s)/compact(?:\s|$)")     # the command, never a pa
 def long_loop(args) -> float | None:
     """The minutes of a last positional `/loop` of 60 minutes or more, else None
     (packet S20 ruling 6: its question waits at every start)."""
-    if not args or str(args[-1]).startswith("-"):
+    last = None
+    for text, part, _ in _scan(args):
+        last = text if part == "word" else None
+    if last is None:
         return None
-    last = str(args[-1])
     m = _LOOP.match(last) or (_EVERY.search(last) if last.startswith("/loop") else None)
     if not m:
         return None
@@ -51,7 +53,14 @@ def _scan(args):
     the "value" it takes, one "more" value of a list option written apart, or a positional
     "word", which has no option. An option off the allowlist is read as taking a value."""
     flag, takes, lst = None, False, False
-    for a in map(str, args):
+    words = map(str, args)
+    for a in words:
+        if a == "--" and not (takes and flag in ALLOWED):
+            # Keep the delimiter on restart so a list cannot swallow the new prompt.
+            yield a, "option", a
+            for word in words:
+                yield word, "word", None
+            return
         if takes:
             takes = False
             yield a, "value", flag
@@ -95,6 +104,6 @@ def prints(args) -> bool:
         if part == "option" or (part == "value" and flag not in ALLOWED):
             if a == "--":
                 return False
-            if a == "--print" or _PRINT.match(a):
+            if a == "--print" or _PRINT.fullmatch(a):
                 return True
     return False

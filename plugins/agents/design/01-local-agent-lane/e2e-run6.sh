@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # T6 integration: main thread on the claude.ai seat (haiku, via the router), spawning a
 # custom subagent whose frontmatter pins a LOCAL model + effort low. Verifies: OAuth

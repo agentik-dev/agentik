@@ -23,6 +23,7 @@ from apilane import ledger
 from apilane import pool as pools
 from apilane import progress as _progress
 from apilane import runs as _runs
+from apilane.fs import atomic_write
 
 LIVE_SCHEMA = "agentik.api.live/1"
 BEAT_SEC = 10
@@ -761,7 +762,6 @@ class _Run(object):
         the turn has written it. A fault here leaves the record as it was."""
         if getattr(slot, "w", None) is None or not getattr(slot, "cmds", None):
             return      # R12: a writer with no check makes one round, and its record is main's
-        v = slot.view
         slot.checkpoint = self._checkpoint_of(slot)
         self._rewrite_run(slot.run, lambda rec: rec.update(checkpoint=slot.checkpoint))
 
@@ -775,57 +775,33 @@ class _Run(object):
 
     def _rewrite_run(self, run, change):
         """n209, n224: `run.json` read as `runs._read_own` reads it (no link followed, no wait on
-        a FIFO), `change(rec)` applied, then written by one rename through a name of the lane's
-        own, never the turn's `.tmp.<pid>`; where `change` gives False, or on a fault, untouched."""
+        a FIFO), `change(rec)` applied, then written by one rename through its own temporary
+        file. Where `change` gives False, or on a fault, the record is untouched."""
         if not isinstance(run, str) or "/" in run:
             return
         path = os.path.join(self.roots.state, "runs", run, "run.json")
         rec = _runs._read_own(path)
         if rec is None or change(rec) is False:
             return
-        tmp = "%s.lane.%d.%d" % (path, os.getpid(), threading.get_ident())
         try:
-            if os.path.lexists(tmp):    # review 1 note 1: a link there is never written through
-                os.unlink(tmp)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp, path)
+            atomic_write(path, (json.dumps(rec, sort_keys=True) + "\n").encode())
         except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            pass
 
     def unrun(self, slot, error):
         """al25 R10: a turn that raised (a full disk at one of its records, a fault of its events'
         write) leaves no `run.json` reading `running`: it reads `failed`, reason `error:<type>`,
-        written by one rename through a name of its own, so a folder at the turn's `.tmp.<pid>`
-        name does not stop it. Where nothing can be written the record stays as it was."""
+        written through a new temporary file even if the turn could not create its own.
+        Where nothing can be written the record stays as it was."""
         path = os.path.join(self.roots.state, "runs", slot.run, "run.json")
-        tmp = "%s.end.%d" % (path, os.getpid())
+        rec = _runs._read_own(path)
+        if rec is None or rec.get("state") != "running":
+            return
+        rec.update(state="failed", reason=_why(error), ended=ledger.stamp(ledger.utcnow()))
         try:
-            with open(path) as fh:
-                rec = json.load(fh)
-            if not isinstance(rec, dict) or rec.get("state") != "running":
-                return
-            rec.update(state="failed", reason=_why(error), ended=ledger.stamp(ledger.utcnow()))
-            if os.path.lexists(tmp):    # n249: a link there is never written through
-                os.unlink(tmp)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode())
-            finally:
-                os.close(fd)
-            os.replace(tmp, path)
-        except (OSError, ValueError):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            atomic_write(path, (json.dumps(rec, sort_keys=True) + "\n").encode(), sync=False)
+        except OSError:
+            pass
 
     def event(self, name, **fields):
         _progress.add(self.events, name, **fields)
@@ -875,25 +851,15 @@ class _Run(object):
         if self.closed:
             return
         folder = os.path.dirname(self.live)
-        tmp = os.path.join(folder, "." + self.job.id + ".json.tmp")
         try:
             for d in (os.path.dirname(folder), folder):
                 os.makedirs(d, mode=0o700, exist_ok=True)
                 os.chmod(d, 0o700)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-                os.write(fd, json.dumps(self._record(ended), sort_keys=True).encode())
-            finally:
-                os.close(fd)
-            os.replace(tmp, self.live)
+            atomic_write(self.live, json.dumps(self._record(ended), sort_keys=True).encode(),
+                         sync=False)
         except OSError:
             if threading.current_thread() is getattr(self, "lane_thread", threading.main_thread()):
                 raise
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
             return
         self.last_write = time.time()
 

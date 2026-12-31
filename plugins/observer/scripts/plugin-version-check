@@ -225,7 +225,7 @@ def run(repo):
 
 
 def main(argv):
-    args, as_json, repo = argv[1:], False, "."
+    args, as_json, repo = argv[1:], False, None
     if args in (["-h"], ["--help"]):
         print(USAGE)
         return 0
@@ -233,11 +233,13 @@ def main(argv):
         a = args.pop(0)
         if a == "--json" and not as_json:
             as_json = True
-        elif a == "--repo" and repo == "." and args and not args[0].startswith("-"):
+        elif a == "--repo" and repo is None and args and args[0] and not args[0].startswith("-"):
             repo = args.pop(0)
         else:
             sys.stderr.write(USAGE + "\n")
             return 2
+    if repo is None:
+        repo = "."
     if not os.path.isdir(repo):
         sys.stderr.write("plugin-version-check: %s is not a directory\n" % repo)
         return 2

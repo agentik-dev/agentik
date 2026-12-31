@@ -41,6 +41,10 @@ def connect(db, *a, **k):
                 fh.write(name + "\n")
     return real(db, *a, factory=Conn, **k)
 sqlite3.connect = connect
+if fake == "spy" and not os.environ.get("AGENTIK_STATE_DB"):
+    import agentik_harness
+    from agentik_core import state_db
+    state_db.__file__ = os.path.join(os.environ["HOME"], ".local/share/agentik-harness/tree/state_db.py")
 if fake.startswith("ver:"):
     sqlite3.sqlite_version = fake[4:]
     sqlite3.sqlite_version_info = tuple(int(n) for n in fake[4:].split("."))
@@ -119,14 +123,14 @@ def listing(top):
 
 @step(r"a store made at the state path")
 def store_made(ctx):
-    store_json(ctx, "c = state_db.open(sys.argv[1]); c.close(); print('{}')",
+    store_json(ctx, "c = state_db.open(sys.argv[1], create=True); c.close(); print('{}')",
                ctx.env["AGENTIK_STATE_DB"])
     ctx.store_before = listing(os.path.dirname(ctx.env["AGENTIK_STATE_DB"]))
 
 
 @step(r"a store opened by state_db\.open answers PRAGMA (busy_timeout|journal_mode)")
 def store_pragma(ctx, name):
-    ctx.answer = store_json(ctx, "c = state_db.open(sys.argv[1])\n"
+    ctx.answer = store_json(ctx, "c = state_db.open(sys.argv[1], create=True)\n"
                                  "print(json.dumps(c.execute('PRAGMA %s' % sys.argv[2]).fetchone()[0]))",
                             ctx.env["AGENTIK_STATE_DB"], name)
 
@@ -139,7 +143,7 @@ def the_answer(ctx, want):
 @step(r"state_db\.open makes a writable store where SQLite answers journal mode delete")
 def open_delete(ctx):
     code = ("import agentik_harness\nfrom agentik_core import state_db\n"
-            "try:\n    state_db.open(os.environ['AGENTIK_STATE_DB'])\n"
+            "try:\n    state_db.open(os.environ['AGENTIK_STATE_DB'], create=True)\n"
             "except state_db.Unavailable as exc:\n    print('Unavailable', exc)\n"
             "else:\n    print('opened')\n")
     os.makedirs(os.path.dirname(ctx.env["AGENTIK_STATE_DB"]), exist_ok=True)
@@ -181,7 +185,7 @@ def store_path(ctx, which, how):
         ctx.want_db = os.path.join(ctx.tmp, "elsewhere", "chosen.db")
         ctx.env["AGENTIK_STATE_DB"] = ctx.want_db
     os.makedirs(os.path.dirname(ctx.want_db), exist_ok=True)
-    fx.child_json(ctx, STORE + "state_db.open(sys.argv[1]).close(); print('{}')", ctx.want_db)
+    fx.child_json(ctx, STORE + "state_db.open(sys.argv[1], create=True).close(); print('{}')", ctx.want_db)
 
 
 @step(r"`agentik (.+)` runs in (\w+) with each SQLite open logged")
@@ -240,7 +244,7 @@ def no_file(ctx):
 @step(r"a review report is indexed by state_db\.add_review_artifact")
 def review_artifact(ctx):
     ctx.report = fx.write(os.path.join(ctx.tmp, "reports", "review-1.md"), "# Review 1\nproj holds.\n")
-    ctx.row = store_json(ctx, "c = state_db.open(sys.argv[1])\n"
+    ctx.row = store_json(ctx, "c = state_db.open(sys.argv[1], create=True)\n"
                               "i = state_db.add_review_artifact(c, sys.argv[2], None, time.time())\n"
                               "print(json.dumps(list(c.execute('SELECT sha256, bytes FROM review_artifacts "
                               "WHERE id = ?', (i,)).fetchone())))",
@@ -319,7 +323,7 @@ def gate_job(ctx, job):
     if not fx.git(ctx, top, "branch", "--list", "alpha").strip():
         fx.git(ctx, top, "branch", "alpha")
     head = fx.git(ctx, top, "rev-parse", "alpha").strip()
-    code = ("c = state_db.open(sys.argv[1])\n"
+    code = ("c = state_db.open(sys.argv[1], create=True)\n"
             "at = time.time() + 60 * int(sys.argv[3])\n"
             "state_db.upsert_gate_result(c, {'id': sys.argv[2], 'repo': sys.argv[4], 'head': sys.argv[5],\n"
             "    'label': 'alpha', 'exit': 1, 'started': at, 'ended': at}, sys.argv[2] + '.json')\n"
@@ -413,7 +417,7 @@ def snaps_findings(ctx):
 
 @step(r"(\w+)'s row alpha was closed (\d+(?:\.\d+)?) days ago")  # half a day either side of the bound
 def closed_ago(ctx, name, days):
-    store_json(ctx, "c = state_db.open(sys.argv[1])\n"
+    store_json(ctx, "c = state_db.open(sys.argv[1], create=True)\n"
                     "c.execute(\"UPDATE work_items SET status = 'closed', closed_at = ? WHERE key = 'alpha'\", "
                     "(state_db.iso(time.time() - float(sys.argv[2]) * 86400),))\nprint('{}')",
                ctx.env["AGENTIK_STATE_DB"], days)

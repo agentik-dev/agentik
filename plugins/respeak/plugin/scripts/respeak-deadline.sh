@@ -36,8 +36,12 @@ case "$secs" in ''|*[!0-9]*) usage ;; esac
 grace="${RESPEAK_DEADLINE_GRACE:-2}"
 case "$grace" in ''|*[!0-9]*) grace=2 ;; esac
 
-mark="$(mktemp 2>/dev/null)" || { echo "respeak-deadline: mktemp failed" >&2; exit 2; }
-rm -f "$mark"          # the watchdog recreates it when it fires
+script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)" || exit 2
+. "$script_dir/respeak-scratch.sh" || exit 2
+mark_dir="$(respeak_scratch deadline)" || {
+  echo "respeak-deadline: mktemp failed" >&2; exit 2; }
+mark="$mark_dir/fired"
+trap 'rm -f "$mark"; rmdir "${mark_dir:?}"' EXIT
 self=$$
 
 group_alive() { kill -0 -- "-$pid" 2>/dev/null; }
@@ -48,6 +52,13 @@ stop_group() {
   group_alive && kill -KILL -- "-$pid" 2>/dev/null
   return 0
 }
+
+# The command can report readiness before the watchdog has a pid. Remember
+# a signal in this interval and stop both groups once their ids are known.
+pending=
+trap 'pending=143' TERM
+trap 'pending=130' INT
+trap 'pending=129' HUP
 
 # Job control puts each background job in its own process group, with the
 # job's pid as the group id: CMD's group, then the watchdog's. It stays on
@@ -68,13 +79,21 @@ set +m
 
 stop_watcher() { kill -TERM -- "-$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; }
 
-trap 'stop_watcher; stop_group; rm -f "$mark"; exit 143' TERM INT HUP
+interrupted() {
+  trap '' TERM INT HUP
+  stop_watcher
+  stop_group
+  exit "$1"
+}
+trap 'interrupted 143' TERM
+trap 'interrupted 130' INT
+trap 'interrupted 129' HUP
+[ -z "$pending" ] || interrupted "$pending"
 
 wait "$pid" 2>/dev/null               # bash's own "Killed: 9" job notice, not CMD's stderr
 status=$?
 if [ -e "$mark" ]; then
   wait "$watcher" 2>/dev/null        # let TERM, then KILL, finish on the group
-  rm -f "$mark"
   echo "respeak-deadline: $1 killed after $secs s" >&2
   exit 124
 fi

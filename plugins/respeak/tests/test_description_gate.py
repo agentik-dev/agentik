@@ -8,6 +8,8 @@ import subprocess
 import sys
 import unittest
 
+import yaml
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN = os.path.join(ROOT, "plugin")
 SCRIPT = os.path.join(ROOT, "scripts", "plugin-description-bytes")
@@ -26,8 +28,16 @@ class DescriptionGate(unittest.TestCase):
     def test_g1_the_sum_is_under_the_ceiling(self):
         p = subprocess.run([sys.executable, "-B", SCRIPT, PLUGIN], capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stderr), (0, ""))
-        self.assertEqual(p.stdout.splitlines(), ["hidden  skill  include", "189  skill  respeak",
-                                                 "386  agent  respeak", "total 575 of 1024 B"])
+        sizes = []
+        for rel in ("skills/respeak/SKILL.md", "agents/respeak.md"):
+            meta = yaml.safe_load(frontmatter(read(os.path.join(PLUGIN, rel))))
+            sizes.append(sum(len(meta.get(k, "").strip().encode("utf-8"))
+                             for k in ("description", "when_to_use")))
+        self.assertLessEqual(sum(sizes), 1024)
+        self.assertEqual(p.stdout.splitlines(), ["hidden  skill  include",
+                                                 f"{sizes[0]}  skill  respeak",
+                                                 f"{sizes[1]}  agent  respeak",
+                                                 f"total {sum(sizes)} of 1024 B"])
 
     def test_g2_include_hidden_and_counted_descriptions_non_empty(self):
         head = frontmatter(read(os.path.join(PLUGIN, "skills", "include", "SKILL.md")))

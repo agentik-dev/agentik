@@ -45,15 +45,15 @@ class Notice:
             self.clear()
 
 
-def current(env, thread, cwd, now):
+def _notice(env, thread, cwd, now):
     """Ignore unknown, expired and foreign state, including a previous generation."""
     state = resolver.state_dir(env)
     path = _path(state, thread)
     if path is None or not cwd or not os.path.isabs(cwd):
         return None
-    doc = hooks._i3_read_bounded_json(path)
+    doc = hooks._i3_read_bounded_json(path, unique=True)
     folder = home(state, doc.get("chain"))
-    if not folder or doc.get("thread") != thread or doc.get("cwd") != os.path.realpath(cwd):
+    if not folder or doc.get("thread") != thread or doc.get("cwd") != cwd:
         return None
     gen, hold = doc.get("gen"), doc.get("hold")
     start, at, deadline = (doc.get(k) for k in ("started", "at", "deadline"))
@@ -62,14 +62,47 @@ def current(env, thread, cwd, now):
             or not (0 < start <= at <= now <= at + FRESH)
             or not start <= deadline <= at + resolver.RESPAWN_MAX):
         return None
-    launch = hooks._i3_read_bounded_json(folder / "launch.json")
+    launch = hooks._i3_read_bounded_json(folder / "launch.json", unique=True)
     if (type(launch.get("gen")) is not int or launch["gen"] != gen
-            or launch.get("cwd") != doc["cwd"] or launch.get("started") != start):
+            or launch.get("cwd") != doc["cwd"] or type(launch.get("started")) not in (int, float)
+            or launch["started"] != start):
         return None
+    if hold is not None and hold not in HOLDS:
+        return None
+    return doc
+
+
+def observation(env, thread, cwd, now):
+    """Expose only a current supervisor sample and its matching pre-tool stamp."""
+    from . import codex_hooks
+
+    # The listing reads many records. Compare the recorded cwd literally and
+    # never walk a path named by a transcript to resolve a possible alias.
+    doc = _notice(env, thread, cwd, now)
+    if doc is None or doc["gen"] >= 2**63:
+        return None
+    stamp = {}
+    if env.get("HOME"):
+        path = codex_hooks.stamp_path(dict(env, CODEX_THREAD_ID=thread))
+        stamp = hooks._i3_read_bounded_json(path, unique=True)
+    at = stamp.get("at")
+    matches = (stamp.get("thread_id") == thread and stamp.get("chain") == doc["chain"]
+               and stamp.get("generation") == str(doc["gen"]) and stamp.get("pre_tool") is True
+               and type(at) in (int, float) and doc["started"] <= at <= doc["at"])
+    return {"generation": doc["gen"], "guard_at": at if matches else None,
+            "at": doc["at"], "hold": doc.get("hold")}
+
+
+def current(env, thread, cwd, now):
+    """Format the current supervisor sample for this thread's footer."""
+    if not cwd or not os.path.isabs(cwd):
+        return None
+    doc = _notice(env, thread, os.path.realpath(cwd), now)
+    if doc is None:
+        return None
+    hold, deadline = doc.get("hold"), doc["deadline"]
     if hold in HOLDS:
         return f"respawn held: {hold}", "yellow"
-    if hold is not None:
-        return None
     if deadline < now:
         return "respawn pending", "yellow"
     n = math.ceil(deadline - now)

@@ -38,7 +38,8 @@ def strays(name):
     """The string constants `main` and `refs/heads/main` in a module, outside the two
     definitions and a step's name (the first argument of `at` or `Red`): (line, value) each."""
     import ast
-    tree = ast.parse(open(os.path.join(PACKAGE, name), encoding="utf-8").read())
+    with open(os.path.join(PACKAGE, name), encoding="utf-8") as source:
+        tree = ast.parse(source.read())
     kept = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and [getattr(t, "id", "") for t in node.targets] in (

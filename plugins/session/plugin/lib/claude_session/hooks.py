@@ -49,6 +49,7 @@ from pathlib import Path
 from . import (bashrules, budget, charter, gate, harness, install, instructionguard, instructions,
                ledger, lineguard, meter, policystore, records, resolver, rules, sessionconfig,
                shellreader, store, workflowguard)
+from .config import PRIVATE_MARK
 from .state import ADVICE as STATE_ADVICE
 from .budget import CLEAR, EXHAUSTED, RESERVE, UNKNOWN, WINDDOWN
 
@@ -424,7 +425,7 @@ def _small_json(path: Path) -> dict | None:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        raw = os.read(fd, SMALL + 1)
+        raw = store.read_up_to(fd, SMALL + 1)
     except OSError:
         return None
     finally:
@@ -601,6 +602,9 @@ def _meter_stamp(sdir: Path | None, now: float, shown: bool) -> None:
         pass
 
 
+PRIVATE_CHECKPOINT = "For a checkpoint, " + rules.PRIVATE_STEPS + "."
+
+
 def _wrap_up(zone: str) -> str:
     return (
         _budget_line(zone) + " The remainder is the wrap-up reserve.\n"
@@ -741,7 +745,15 @@ _UNREAD = re.compile(r"\b(?:sleep|while|until|for)\b")     # sw5 fix 1, F2: in a
 _UNIT = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
-def _regular_json(path: Path) -> dict:
+def _unique_fields(pairs):
+    """Conflicting fields cannot establish a supervisor generation or hook observation."""
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise ValueError("duplicate field in observation")
+    return doc
+
+
+def _regular_json(path: Path, *, unique=False) -> dict:
     """`_load_json` of a regular file only, read whole as the hook's other readers of the
     file read it: a FIFO, a folder or anything else is {}, and the read never blocks."""
     try:
@@ -757,7 +769,7 @@ def _regular_json(path: Path) -> dict:
             if not b:
                 break
             chunks.append(b)
-        d = json.loads(b"".join(chunks).decode("utf-8"))
+        d = json.loads(b"".join(chunks).decode("utf-8"), object_pairs_hook=_unique_fields if unique else None)
     except (OSError, ValueError, RecursionError):
         return {}
     finally:
@@ -2354,7 +2366,7 @@ def _i3_read_regular_text(path: str, max_bytes: int = 512 * 1024) -> str | None:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        data = os.read(fd, max_bytes + 1)
+        data = store.read_up_to(fd, max_bytes + 1)
     except OSError:
         return None
     finally:
@@ -2661,7 +2673,7 @@ def _i3_parse_utc_epoch(val) -> float | None:
     return None
 
 
-def _i3_read_bounded_json(path: Path) -> dict:
+def _i3_read_bounded_json(path: Path, *, unique=False) -> dict:
     from agentik_core import spools
 
     text = _i3_read_regular_text(os.fspath(path), max_bytes=65536)
@@ -2669,7 +2681,7 @@ def _i3_read_bounded_json(path: Path) -> dict:
         return {}
     try:
         spools._check_json_depth(text)
-        doc = json.loads(text)
+        doc = json.loads(text, object_pairs_hook=_unique_fields if unique else None)
     except spools.READ_ERRORS:
         return {}
     return doc if isinstance(doc, dict) else {}
@@ -2883,7 +2895,8 @@ def _pre_tool_use(payload: dict, env) -> dict:
         out = _launch_out(lambda told: _held(tool, told, cfg.posture)
                           or _told(_warned({}, warn), told), parts)
         return _apply_local_spillover(payload, out, env)
-    plain = (None if discipline(_session_section(payload.get("session_id"), env))
+    plain = (_budget_line(zone) + " " + PRIVATE_CHECKPOINT if _env.get(PRIVATE_MARK) else
+             None if discipline(_session_section(payload.get("session_id"), env))
              else _plain_budget(zone, used_pct(payload.get("session_id"), env)))   # st1 C2
 
     if cfg.posture == "deny" and zone in (RESERVE, EXHAUSTED):
@@ -3195,7 +3208,9 @@ def _gate_lines(payload: dict, env, event: str, out: dict, alone: bool,
         def fits(text: str) -> bool:
             return len(json.dumps(_with_gate(base, event, [text]))) <= room
         root = resolver.state_dir(env)
-        chain = gate.chain_taker(root, env, sid)
+        # Only the private supervisor can pin jobs that finished before
+        # checkpoint. Leave its chain notices in place, including old ones.
+        chain = None if env.get(PRIVATE_MARK) else gate.chain_taker(root, env, sid)
         return gate.inbox_take(root, sid, limit=1 if line else gate.TAKE, fits=fits,
                                chain=chain, closed=bool(chain) and gate.sitting_closed(root, sid)
                                ) + tail
@@ -3304,7 +3319,8 @@ def user_prompt_submit(payload: dict) -> dict:
                 _load_json(sdir / "resolved.json") if sdir else {}, os.environ)))
             _meter_stamp(sdir, now, True)
             shown = True
-    held = _held_clause(sid, os.environ)    # nw6 R2: on the meter's line, else alone
+    private = bool(os.environ.get(PRIVATE_MARK))
+    held = None if private else _held_clause(sid, os.environ)    # nw6 R2: on the meter's line, else alone
     if held and shown:
         bits[-1] += f"; {held}"
     elif held:
@@ -3314,7 +3330,13 @@ def user_prompt_submit(payload: dict) -> dict:
         bits.append(warned)
 
     plain = not discipline(_session_section(sid))          # st1 C2: plain words, no cadence
-    if plain:
+    due = cadence and count >= cadence and not plain
+    if private:
+        if zone not in (CLEAR, UNKNOWN):
+            bits.append(_budget_line(zone))
+        if due or zone in (WINDDOWN, RESERVE, EXHAUSTED):
+            bits.append(PRIVATE_CHECKPOINT)
+    elif plain:
         if zone not in (CLEAR, UNKNOWN):
             bits.append(_plain_budget(zone, used_pct(sid)))
     elif zone in (RESERVE, EXHAUSTED):
@@ -3326,7 +3348,7 @@ def user_prompt_submit(payload: dict) -> dict:
     if band:
         bits.append(band)
     word = (_fill_part(sid, None, os.environ)                    # FW1b R6: only while on
-            if isinstance(sid, str) and _SID.match(sid) else None)
+            if not private and isinstance(sid, str) and _SID.match(sid) else None)
     if word:
         bits.append(word.replace("fill ", "fill: ", 1))
     cache = _cache_line(payload)            # the prompt cache's lifetime (S30)
@@ -3336,7 +3358,7 @@ def user_prompt_submit(payload: dict) -> dict:
     if burst:
         bits.append(burst)
 
-    if cadence and count >= cadence and not plain:
+    if due and not private:
         bits.append(
             f"{count} prompts since the last checkpoint (cadence is {cadence} in "
             f"the '{zone}' zone). Commit or durably record what is done, then "
@@ -3750,13 +3772,15 @@ def _gate_open(payload: dict, env) -> str | None:
         return None
 
 
-def _gate_open_count(env) -> int:
-    """The open gate jobs of the environment's chain (item 13's words), 0 on any fault."""
+def _gate_open_count(env) -> int | None:
+    """The chain's open job count. An incomplete read cannot establish a count."""
     try:
         name = str(env.get(CHAIN_VAR) or "")
-        return len(gate.open_jobs(resolver.state_dir(env), name)) if CHAIN_RE.match(name) else 0
+        if not CHAIN_RE.match(name):
+            return 0
+        return len(gate.open_jobs(resolver.state_dir(env), name, strict=True))
     except Exception:                                   # noqa: BLE001
-        return 0
+        return None
 
 
 def _start(payload: dict, env=None) -> dict:
@@ -3800,16 +3824,20 @@ def _start(payload: dict, env=None) -> dict:
         print(r.warning, file=sys.stderr)
     # Packet b1 R3: no ceiling, window or turn cap reaches the model; the band above the
     # prompt, which only the owner sees, keeps every figure.
+    private = env.get(PRIVATE_MARK)
+    guidance = rules.PRIVATE_WORK + " " + PRIVATE_CHECKPOINT if private else (
+        START_METER if discipline(s) else START_METER_PLAIN) + ";"
     line = (f"{r.warning} " if r.warning else "") + (
             f"agentik-session: profile '{_token(s['profile'])}'"
             f"{'' if launched(env) else NOT_LAUNCHED}; "
-            f"{START_METER if discipline(s) else START_METER_PLAIN}; "
+            f"{guidance} "
             f"resolved config at {path}")
-    line += rules.clause(s, _lifetime(cwd, env, sid)[0],     # at most 320 bytes (S21, S30)
-                         fill=_fill_part(sid, s, env))     # its fill part (FW1b R6)
-    line += _tiers_part(sid, env)                          # mt1 R4: the session's words
-    line += _charter_reminder(s, cwd)
-    line += _state_reminder(env, time.time(), sid=sid)     # outside the clause's bound
+    if not private:
+        line += rules.clause(s, _lifetime(cwd, env, sid)[0], fill=_fill_part(sid, s, env))
+    line += _tiers_part(sid, env)
+    if not private:
+        line += _charter_reminder(s, cwd)
+        line += _state_reminder(env, time.time(), sid=sid)
     _first_meter(path.parent, payload.get("transcript_path"), env)   # ss1 R1, after the line
     return _follow_said({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                                 "additionalContext": line}}, env)
@@ -4031,7 +4059,8 @@ def _charter_file_out(sdir: Path, folder: str) -> list[str]:
 
 
 def _checkpoint_out(m: meter.Meter, charter: str | None,
-                    files: list[str] | None = None, room: str | None = None) -> dict:
+                    files: list[str] | None = None, room: str | None = None, *,
+                    private: bool = False) -> dict:
     """The pin's line off a launcher (`files` None); under one (S33), a line per spelling
     of the charter file in `files`, the first that fits MAX_OUT. `charter` None (a profile
     under the waiver, packet st1 R5 and C2): PLAIN_TAIL alone, on either road, with no
@@ -4040,6 +4069,12 @@ def _checkpoint_out(m: meter.Meter, charter: str | None,
     c = m.ceilings
     head = (f"CHECKPOINT: {m.pct_context}% context ({m.context}/{c['context']}), "
             f"{m.pct_turns}% turns ({m.turns}/{c['turns']}); ")
+    if private:
+        line = head + rules.PRIVATE_STEPS + "."
+        if m.used_pct >= 100.0:
+            line += "\nEXIT: stop now."
+        out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}}
+        return out if len(json.dumps(out)) <= MAX_OUT else {}
     tails = ([PLAIN_TAIL] if charter is None else
              [f"charter {f}; " + RESPAWN_TAIL.format(f=f) for f in files] if files is not None
              else [f"charter {path}; bring the charter current, commit, then exit"
@@ -4115,6 +4150,8 @@ def _unconfirmed_line(payload: dict, env) -> str | None:
     """rc1 R2: the main thread's line while `respawn.json` parses, names this session and a
     non-empty chain, and `respawn-main.json` is absent, does not parse or names other bytes;
     None otherwise, for a helper's payload, and on any fault reading either file. Never raises."""
+    if env.get(PRIVATE_MARK):
+        return None
     try:
         sid = payload.get("session_id")
         if payload.get("agent_id") or not isinstance(sid, str):
@@ -4498,7 +4535,8 @@ def _post_tool_use(payload: dict, env) -> dict:
         return {}
     sdir = _session_dir(payload.get("session_id"), env, fallback=False)
     if sdir is not None:
-        _confirm(payload, sdir)
+        if not env.get(PRIVATE_MARK):
+            _confirm(payload, sdir)
         _job_open(payload, sdir)                         # rc2 R2: never raises
         _wake_open(payload, sdir)                        # s2-stop-hook R10: never raises
         _monitor_open(payload, sdir)                     # s2-stop-hook R16: never raises
@@ -4579,7 +4617,7 @@ def _post_meter(payload: dict, env, sdir: Path | None, room: str | None = None,
                                        _meter_words(m.as_dict(), _burst_named(resolved, env))}}
     out = _speaking(payload, env, sdir, m, resolved, room, then)
     n = _gate_open_count(env) if out and CHAIN_RE.match(str(env.get(CHAIN_VAR) or "")) else 0
-    if n and len(json.dumps(_after(out, gate.gate_words(n)))) <= MAX_OUT:
+    if n != 0 and len(json.dumps(_after(out, gate.gate_words(n)))) <= MAX_OUT:
         out = _after(out, gate.gate_words(n))           # nw2 R6: the jobs cross, unwaited
     meter.save(sdir, m, st)                 # rr5a F1: the band is spent once its line is made
     return out
@@ -4602,6 +4640,8 @@ def _checkpoint_line(payload: dict, env, sdir: Path, m, resolved: dict,
                      room: str | None) -> dict:
     """The CHECKPOINT line of a PostToolUse that speaks (D13); rr5a R4, R5 and review 1's F1:
     a records read that got no answer costs the charter's path alone."""
+    if env.get(PRIVATE_MARK):
+        return _checkpoint_out(m, None, private=True)
     if not discipline(resolved.get("session")):                # st1 R5, C1
         return _checkpoint_out(m, None)
     chained = CHAIN_RE.match(str(env.get(CHAIN_VAR) or ""))       # F4: cli.py's check
@@ -4769,6 +4809,8 @@ def _respawn_due(sid, env) -> tuple | None:
     discipline, its posture is not `off`, its meter is read (not on a guessed window) and the
     used share is at or past `burst.line` (the row's `checkpoint_at`); the line names the
     recorded charter, else NO_CHARTER. None otherwise and on any fault."""
+    if env.get(PRIVATE_MARK):
+        return None
     try:
         sdir = _session_dir(sid, env, fallback=False)
         if sdir is None:
@@ -5276,6 +5318,8 @@ def pre_compact(payload: dict, env=None) -> dict:
         session = None
     if not discipline(session):
         return {}
+    if (os.environ if env is None else env).get(PRIVATE_MARK):
+        return {"decision": "block", "reason": PRIVATE_CHECKPOINT}
     return {"decision": "block", "reason": COMPACT_BLOCKED}
 
 

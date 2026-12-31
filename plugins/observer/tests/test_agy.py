@@ -685,6 +685,17 @@ class TestAgySuccessorPaste(AgyFixtureMixin, kit.FixtureCase):
         self.assertIn("handover requested, no successor", moves[0]["text"])
         self.assertIsNone(moves[0]["paste"])
 
+    def test_successor_parking_uses_the_configured_horizon(self):
+        self.pred()
+        self.succ()
+        for horizon, parked in ((2399, False), (2400, True)):
+            with self.subTest(horizon=horizon):
+                sessions, _ = sources.gather(
+                    self.session_root, self.relay_root, self.ps_text, NOW, horizon=horizon,
+                    harness_root=self.harness_root, agy_data_dir=self.agy_data)
+                successor = next(s for s in sessions if s["sid"] == CID_SUCC)
+                self.assertEqual(successor["parked_for_predecessor"], parked)
+
     def test_completed_handover_with_unattached_successor_points_you_at_the_successor(self):
         self.pred()
         self.succ()

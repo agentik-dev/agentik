@@ -2,12 +2,16 @@
 results, each looked at no more often than `look` seconds, held back after an error turn.
 Standard library only; Python 3.9."""
 
+from __future__ import annotations
+
 import json
 import os
 import re
 import signal
 import subprocess
+import tempfile
 import time
+from typing import Any, Iterator
 
 from agentik_runner import service as sv
 from agentik_runner import stream_host as sh
@@ -33,33 +37,85 @@ def private_dir(path):
     os.chmod(path, 0o700)
 
 
-def write_private(path, data):
-    """The file for the user alone, by a temporary file and a rename."""
-    tmp = os.path.join(os.path.dirname(path), ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, data)
+        while view:
+            try:
+                n = os.write(fd, view)
+            except InterruptedError:
+                continue
+            if n <= 0:
+                raise OSError("write made no progress")
+            view = view[n:]
     finally:
         os.close(fd)
-    os.replace(tmp, path)
 
 
-def append_private(path, data):
+def write_private(path: str, data: bytes) -> None:
+    """Publish a complete private file, with a distinct staging name per writer."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        _write_all(fd, data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def append_private(path: str, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, data)
-    finally:
-        os.close(fd)
+    _write_all(fd, data)
 
 
-def read_json(path):
+def read_json(path: str) -> dict[str, Any] | None:
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            obj = json.load(f)
+            return obj if isinstance(obj, dict) else None
     except (OSError, ValueError):
         return None
+
+
+class RecordTailer:
+    """Read completed record lines once per reader, including after rotation."""
+
+    def __init__(self, home: str, *, at_end: bool = False):
+        self.path = os.path.join(home, sv.RECORD)
+        self.identity: tuple[int, int] | None = None
+        self.offset = 0
+        if at_end:
+            try:
+                st = os.stat(self.path)
+            except OSError:
+                return
+            self.identity = st.st_dev, st.st_ino
+            self.offset = st.st_size
+
+    def records(self) -> Iterator[dict[str, Any]]:
+        try:
+            with open(self.path, "rb") as f:
+                st = os.fstat(f.fileno())
+                identity = st.st_dev, st.st_ino
+                if self.identity != identity or st.st_size < self.offset:
+                    self.identity, self.offset = identity, 0
+                f.seek(self.offset)
+                for raw in f:
+                    if not raw.endswith(b"\n"):
+                        break
+                    self.offset += len(raw)
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        yield obj
+        except OSError:
+            return
 
 
 def owner_text(text):
@@ -120,7 +176,7 @@ class Sources:
         self.looked = {}                      # source: the time it was last looked at
         self.errors = {}                      # source: its error now, None when it answered
         self.lines_open = 0
-        self.record_at = 0                    # bytes of record.jsonl read
+        self.tail = RecordTailer(home)
         self.error_turns = 0
         self.held_until = None
         self.ann = read_json(os.path.join(home, ANNOUNCED)) or {}
@@ -128,31 +184,19 @@ class Sources:
             self.ann["lines"] = {}
         if not isinstance(self.ann.get("jobs"), list):
             self.ann["jobs"] = []
-        self.first_gate = True
 
     # ---- the record's error turns (R5) ----------------------------------------------------
 
     def _turns(self):
-        path = os.path.join(self.home, sv.RECORD)
-        try:
-            with open(path, "rb") as f:
-                f.seek(self.record_at)
-                data = f.read()
-        except OSError:
-            return
-        end = data.rfind(b"\n") + 1
-        self.record_at += end
-        for raw in data[:end].splitlines():
-            try:
-                o = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(o, dict) or o.get("kind") != "turn_end":
+        for o in self.tail.records():
+            if o.get("kind") != "turn_end":
                 continue
             at = o.get("at") if isinstance(o.get("at"), (int, float)) else self.clock()
             if o.get("is_error") is True:
                 self.error_turns += 1
-                self.held_until = at + min(BACKOFF_FIRST * 2 ** (self.error_turns - 1), BACKOFF_MOST)
+                # The seventh consecutive failure already reaches the one-hour cap.
+                exponent = min(self.error_turns - 1, 6)
+                self.held_until = at + min(BACKOFF_FIRST * 2 ** exponent, BACKOFF_MOST)
             else:
                 self.error_turns, self.held_until = 0, None
 

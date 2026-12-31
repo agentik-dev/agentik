@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "node",
+    "jsx": "preserve",
+    "types": []
+  },
+  "files": ["hooks/band.tsx", "../tests/claude-code.d.ts"]
+}

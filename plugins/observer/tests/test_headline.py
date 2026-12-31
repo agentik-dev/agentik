@@ -8,7 +8,6 @@ import ast
 import collections
 import json
 import os
-import re
 import types
 import unittest
 from unittest import mock
@@ -120,9 +119,10 @@ class TestHeadlineFixture(kit.FixtureCase):
 
     def test_status_writes_no_file(self):
         for argv in (("status",), ("status", "--json")):
-            code, _out, err = self.cli(*(argv + tuple(self.hooks())))
-            self.assertEqual(code, 0, err)
-            self.assertFalse(os.path.exists(os.path.join(self.observer_state, "headline.json")), argv)
+            with self.subTest(argv=argv):
+                code, _out, err = self.cli(*(argv + tuple(self.hooks())))
+                self.assertEqual(code, 0, err)
+                self.assertFalse(os.path.exists(os.path.join(self.observer_state, "headline.json")), argv)
 
     def test_the_file_is_under_1024_bytes(self):
         code, _out, err = self.cli("report", *self.hooks())
@@ -130,27 +130,20 @@ class TestHeadlineFixture(kit.FixtureCase):
         self.assertLess(len(self.file().encode("utf-8")), 1024)
 
 
-def twins():
-    """HEADLINE and BAND_LINE, read from the band's test file as agentik-session's twins read theirs."""
-    with open(os.path.join(kit.ROOT, "plugin", "hooks", "band.test.tsx"), encoding="utf-8") as fh:
-        text = fh.read()
-    headline_ = re.search(r"^const HEADLINE = '(.*)'$", text, re.M).group(1)
-    band = re.search(r"^const BAND_LINE = '(.*)'$", text, re.M).group(1)
-    return headline_, band
-
-
 class TestTwins(kit.FixtureCase):
     """band-r1 §6 line 6: the fixture's headline.json is the band test's HEADLINE, which draws BAND_LINE."""
 
     def test_the_fixture_line_is_headlines_and_the_band_draws_band_line(self):
-        headline_, band = twins()
+        path = os.path.join(kit.ROOT, "plugin", "hooks", "fixtures", "headline.mjs")
+        with open(path, encoding="utf-8") as fh:
+            fixture = json.loads(fh.read().removeprefix("export default "))
         with mock.patch("observer.watch.sleep"):
             code, _out, err = self.cli("watch", "--ticks", "1", *self.hooks())
         self.assertEqual(code, 0, err)
         with open(os.path.join(self.observer_state, "headline.json"), encoding="utf-8") as fh:
             written = json.load(fh)
-        self.assertEqual(written, json.loads(headline_))
-        self.assertEqual(band, "Observer: " + written["line"])
+        self.assertEqual(written, fixture["headline"])
+        self.assertEqual(fixture["band"], "Observer: " + written["line"])
 
 
 class TestPath(unittest.TestCase):
@@ -195,7 +188,7 @@ class TestTheDocsSayTheRule(unittest.TestCase):
         rule = "`report`: 300, or the `fresh_s` on disk while that file is fresh, whoever wrote it"
         for parts in (("README.md",), ("design", "readme", "source.md")):
             with self.subTest(doc=parts[-1]):
-                self.assertIn(rule, self.read(*parts))
+                self.assertIn(rule, " ".join(self.read(*parts).split()))
 
     def test_the_skill_says_report_writes_it_and_a_session_never_by_hand(self):
         skill = " ".join(self.read("plugin", "skills", "observer", "SKILL.md").split())

@@ -47,6 +47,29 @@ class CurrentGuide(unittest.TestCase):
                                   env=launcher_env(home, PATH=str(tools)),
                                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
+    def test_recovery_exercise_uses_only_its_temporary_checkout(self):
+        command = "python3 plugins/session/scripts/demo-recovery"
+        self.assertIn(command, GUIDE)
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            handoff = home / "caller.json"
+            handoff.write_bytes(b"caller data")
+            for host in HOSTS:
+                exe = home / host
+                exe.write_text('#!/bin/sh\ntouch "$HOME/started"\nexit 1\n')
+                exe.chmod(0o755)
+            before = set(home.iterdir())
+            env = launcher_env(home, AGENTIK_HANDOFF=str(handoff), AGENTIK_CHAIN="caller",
+                               AGENTIK_CHAIN_GEN="7", XDG_STATE_HOME=str(home), TMPDIR=str(home))
+            result = subprocess.run([sys.executable, ROOT / command.split()[1]], cwd=home,
+                                    env=env, timeout=60, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for phrase in ("missing handoff", "differs from its committed blob",
+                           "do not repeat", "reported it stopped"):
+                self.assertIn(phrase, result.stdout)
+            self.assertEqual(handoff.read_bytes(), b"caller data")
+            self.assertEqual(set(home.iterdir()), before)
+
     def test_setup_can_plan_with_blocked_host(self):
         command = "./plugins/harness/setup --host claude --dry-run"
         self.assertIn(command, (ROOT / "README.md").read_text())
@@ -266,13 +289,61 @@ class CurrentGuide(unittest.TestCase):
                     code, report = inspect(host, repo, 3)
                     self.assertEqual((code, report["rotation"]), (0, "checkpoint"), report)
                     self.assertEqual(report["readiness"], "unknown")
+            self.assertIn("restart ledger", GUIDE)
+            ledger = home / ".local/state/agentik-session/ledger.jsonl"
+            ledger.parent.mkdir(parents=True, exist_ok=True)
+            ledger.write_bytes(b"\xff")
+            for host in ("claude", "codex"):
+                code, report = inspect(host, repo, 3)
+                self.assertEqual((code, report["rotation"]), (1, "disabled"), report)
+                self.assertIn("ledger", report["next"])
+            self.assertEqual(ledger.read_bytes(), b"\xff")
+            ledger.write_bytes(b"")
             code, report = inspect("codex", repo / "sub", 3)
             self.assertEqual(code, 1, report)
             self.assertIn("repository root", report["next"])
             self.assertFalse((home / "started").exists())
 
-    def test_preview_reports_refused_automatic_prompts_without_printing_them(self):
+    def test_claude_preview_only_selects_a_charter_when_run_sends_the_prompt(self):
         with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            env = launcher_env(home)
+            tool = home / "claude"
+            tool.write_text("#!/bin/sh\ntouch started\n")
+            tool.chmod(0o755)
+            command = [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
+                       "--profile", "frontier", "--harness", "claude"]
+            config = home / ".claude/agentik/config.local.yaml"
+            config.parent.mkdir(parents=True)
+            config.write_text("session:\n  run:\n    prompt: fixture-prompt\n")
+            note = home / "history/sittings/2026-12-01-1.md"
+            note.parent.mkdir(parents=True)
+            note.write_text("# Sitting 2026-12-01-1: demo, preview\n"
+                            "| goal | check |\n| budget | 1 |\n| pin | here |\n"
+                            "| window | 100 |\n| agents | one |\n"
+                            "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+            for repository in (False, True):
+                with self.subTest(repository=repository):
+                    if repository:
+                        subprocess.run(["git", "init", "-q"], cwd=home, env=env, check=True)
+                    dry = subprocess.run([*command, "--dry-run"], cwd=home, env=env,
+                                         timeout=20, capture_output=True, text=True)
+                    self.assertEqual(dry.returncode, 0, dry.stderr)
+                    self.assertEqual("fixture-prompt" in dry.stdout, repository)
+                    result = subprocess.run([*command, "--preview"], cwd=home, env=env,
+                                            timeout=20, capture_output=True, text=True)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(result.returncode, 0 if repository else 1, report)
+                    self.assertEqual(bool(report["charter"]), repository)
+                    self.assertNotIn("fixture-prompt", result.stdout + result.stderr)
+                    if not repository:
+                        self.assertEqual(report["readiness"], "blocked")
+                        self.assertIn("Git", report["next"])
+                        self.assertIn("prompt", report["next"])
+                    self.assertFalse((home / "started").exists())
+
+    def test_preview_reports_refused_automatic_prompts_without_printing_them(self):
+        with tempfile.TemporaryDirectory(prefix="private-") as folder:
             home = Path(folder)
             (home / "python3").symlink_to(sys.executable)
             env = launcher_env(home)
@@ -285,7 +356,9 @@ class CurrentGuide(unittest.TestCase):
                             "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
             config = home / ".claude/agentik/config.local.yaml"
             config.parent.mkdir(parents=True)
-            for host, prompt in (("codex", "private" * 2400), ("claude", "private /compact")):
+            # The charter path may itself contain "private", including on macOS.
+            marker = "omit-7Qx"
+            for host, prompt in (("codex", marker * 2400), ("claude", marker + " /compact")):
                 with self.subTest(host=host):
                     tool = home / host
                     tool.write_text("#!/bin/sh\ntouch started\n")
@@ -303,7 +376,7 @@ class CurrentGuide(unittest.TestCase):
                     report = json.loads(result.stdout)
                     self.assertIn("run.prompt", report["next"])
                     self.assertEqual(report["readiness"], "blocked")
-                    self.assertNotIn("private", result.stdout + result.stderr)
+                    self.assertNotIn(marker, result.stdout + result.stderr)
                     self.assertFalse((home / "started").exists())
 
     def test_codex_preview_rejects_linked_charter_directory_before_selection(self):
@@ -332,3 +405,87 @@ class CurrentGuide(unittest.TestCase):
             self.assertIn("charter directory", report["next"])
             self.assertNotIn("private-records", result.stdout + result.stderr)
             self.assertFalse((repo / "started").exists())
+
+    def test_preview_reports_invalid_charter_inputs_without_printing_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            env = launcher_env(home)
+            subprocess.run(["git", "init", "-q", str(home)], check=True, env=env)
+            config = home / ".claude/agentik/config.local.yaml"
+            config.parent.mkdir(parents=True)
+            note = home / "history/sittings/2026-12-01-1.md"
+            note.parent.mkdir(parents=True)
+            valid = (b"# Sitting 2026-12-01-1: demo, preview\n"
+                     b"| goal | private-value |\n| budget | 1 |\n| pin | here |\n"
+                     b"| window | 100 |\n| agents | one |\n"
+                     b"## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+            for host in ("codex", "claude"):
+                tool = home / host
+                tool.write_text("#!/bin/sh\ntouch started\n")
+                tool.chmod(0o755)
+                for directory, raw, reason in (("history/sittings", valid + b"\xff", "UTF-8"),
+                                               ("[private-value]", valid, "charter.dir"),
+                                               ("true", valid, "charter.dir")):
+                    with self.subTest(host=host, directory=directory):
+                        config.write_text("session:\n  profile: frontier\n  charter:\n    dir: "
+                                          + directory + "\n")
+                        note.write_bytes(raw)
+                        result = subprocess.run(
+                            [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
+                             "--preview", "--harness", host], cwd=home, env=env,
+                            timeout=20, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+                        report = json.loads(result.stdout)
+                        self.assertEqual(report["readiness"], "blocked")
+                        self.assertIsNone(report["charter"])
+                        self.assertIn(reason, report["next"])
+                        self.assertNotIn("private-value", result.stdout + result.stderr)
+                        self.assertFalse((home / "started").exists())
+
+    def test_malformed_charter_setting_never_selects_the_default_task(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            env = launcher_env(home)
+            subprocess.run(["git", "init", "-q", str(home)], check=True, env=env)
+            config = home / ".claude/agentik/config.local.yaml"
+            config.parent.mkdir(parents=True)
+            note = home / "history/sittings/2026-12-01-1.md"
+            note.parent.mkdir(parents=True)
+            note.write_text("# Sitting 2026-12-01-1: demo, preview\n"
+                            "| goal | check |\n| budget | 1 |\n| pin | here |\n"
+                            "| window | 100 |\n| agents | one |\n"
+                            "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+            for host in ("claude", "codex"):
+                tool = home / host
+                tool.write_text("#!/bin/sh\ntouch started\n")
+                tool.chmod(0o755)
+                command = [ROOT / "plugins/session/plugin/bin/agentik-session", "run",
+                           "--harness", host]
+                for setting in ("[private-value]", "true", "false", "\n    dir: false",
+                                "\n    dir: []", "null", "\n    dir: null"):
+                    with self.subTest(host=host, setting=setting):
+                        config.write_text("session:\n  profile: frontier\n  charter: " + setting + "\n")
+                        result = subprocess.run([*command, "--preview"], cwd=home, env=env,
+                                                timeout=20, capture_output=True, text=True)
+                        self.assertNotIn("private-value", result.stdout + result.stderr)
+                        report = json.loads(result.stdout)
+                        if setting.endswith("null"):
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(Path(report["charter"]), note.resolve())
+                        else:
+                            self.assertEqual(result.returncode, 1, result.stderr)
+                            self.assertIsNone(report["charter"])
+                            self.assertEqual(report["rotation"], "disabled")
+                            self.assertIn("session.charter", report["next"])
+                        self.assertFalse((home / "started").exists())
+                        dry = subprocess.run([*command, "--dry-run"], cwd=home, env=env,
+                                             timeout=20, capture_output=True, text=True)
+                        self.assertNotIn("Traceback", dry.stderr)
+                        self.assertNotIn("private-value", dry.stdout + dry.stderr)
+                        if host == "codex" and setting in ("[private-value]", "true"):
+                            self.assertEqual(dry.returncode, 2)
+                            self.assertIn("session.charter", dry.stderr)
+                        else:
+                            self.assertEqual(dry.returncode, 0, dry.stderr)
+                        self.assertFalse((home / "started").exists())

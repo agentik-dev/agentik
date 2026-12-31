@@ -5,6 +5,7 @@ Stores from before names are written by `tests/fixtures/state_db_schema1.py`, th
 library byte for byte, run in a child process. Every store, `HOME`, repository and `git`
 wrapper lives in a temporary folder; fixtures use made-up names. Python 3.9 floor.
 """
+import contextlib
 import io
 import json
 import os
@@ -80,6 +81,32 @@ for st in json.loads(sys.argv[3]):
 print(json.dumps(out))
 """
 
+def prepare_legacy(path):
+    """Run the historical schema 1 fixture upgrade explicitly, never via open."""
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        if state_db.schema_version(conn) != 1:
+            return
+        roots = state_db._distinct_roots(conn)
+        deadline = time.monotonic() + state_db.MIGRATE_BUDGET
+        if roots:
+            sys.stderr.write("agentik store: moving to schema 2; reading %d import roots with git "
+                             "(at most %d s, once)\n" % (len(roots), int(state_db.MIGRATE_BUDGET)))
+        resolved = state_db._resolve_roots(roots, deadline)
+        for lock in range(1, state_db.MIGRATE_LOCKS + 1):
+            with state_db._immediate(conn):
+                v = state_db.schema_version(conn)
+                if v != 1:
+                    state_db._current(v)
+                    return
+                missing = [r for r in state_db._distinct_roots(conn) if r not in resolved]
+                if not missing or lock == state_db.MIGRATE_LOCKS:
+                    resolved.update(dict.fromkeys(missing, "unreadable"))
+                    state_db._to_v2(conn, resolved)
+                    state_db._to_v3(conn, {})
+                    return
+            resolved.update(state_db._resolve_roots(missing, deadline))
+
+
 # The schema 2 library in a child: open the store (the migration), print the version.
 CHILD_V2 = r"""
 import os, sys, time
@@ -89,6 +116,9 @@ end = time.time() + 60
 while not os.path.exists(sys.argv[3]) and time.time() < end:
     time.sleep(0.001)
 try:
+    sys.path.insert(0, os.path.join(os.path.dirname(sys.argv[1]), "tests"))
+    from test_statedb_schema2_store import prepare_legacy
+    prepare_legacy(sys.argv[2])
     c = state_db.open(sys.argv[2])
     print(state_db.schema_version(c))
 except Exception as e:
@@ -108,11 +138,14 @@ def _folds_case(folder: Path) -> bool:
 class Base(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
+        # Some subtests call setUp again. Keep each directory and its connections paired.
+        self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.db = self.tmp / "state.db"
         self.conns = []
+        self.addCleanup(self._close_connections, self.conns)
         env = {"HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1",
                "XDG_CONFIG_HOME": str(self.home / ".config")}
         patcher = mock.patch.dict(os.environ, env)
@@ -121,16 +154,21 @@ class Base(unittest.TestCase):
         for k in LOCATION_VARS:
             os.environ.pop(k, None)
 
-    def tearDown(self):
-        for c in self.conns:
+    @staticmethod
+    def _close_connections(conns):
+        for c in conns:
             try:
                 c.close()
             except sqlite3.Error:
                 pass
-        self._tmp.cleanup()
 
     def open(self, **kw):
-        c = state_db.open(str(self.db), **kw)
+        if self.db.exists() and not kw.get("readonly"):
+            if state_db.version(self.db) == 1:
+                prepare_legacy(self.db)
+            elif state_db.version(self.db) == 2:
+                state_db.migrate(self.db, lambda value: None)
+        c = state_db.open(str(self.db), create=not kw.get("readonly"), **kw)
         self.conns.append(c)
         return c
 
@@ -696,13 +734,14 @@ class TestP3Verb(Base):
         one = self.records(self.tmp / "c" / "one")
         two = self.records(self.tmp / "d" / "two")
         self.schema1([["open"], ["import", str(one), NOW, None], ["import", str(two), NOW, None]])
+        prepare_legacy(self.db)
         rc, out, err = self.run_work(["import-rows", str(one), "--json"])
         self.assertEqual(rc, 2, out + err)
         self.assertIn('"records_repo_taken"', out)
         self.assertEqual(json.loads(out)["error"]["held"], "unknown")
-        # and the refused import moved nothing: the store is at version 1 still
+        # and the refused import moved nothing after fixture preparation
         self.assertEqual(self.raw().execute("SELECT max(version) FROM schema_version")
-                         .fetchone()[0], 1)
+                         .fetchone()[0], 3)
         rc, out, err = self.run_work(["import-rows", str(one), "--records-repo", "one", "--json"])
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.names()["one"], (ident(one), None, None))
@@ -717,9 +756,8 @@ class TestP2P4Open(Base):
     def test_p2_a_read_only_open_never_migrates(self):
         a = self.records(self.tmp / "a" / "proj")
         self.schema1([["open"], ["import", str(a), NOW, None]])
-        c = self.open(readonly=True)
-        self.assertEqual(state_db.schema_version(c), 1)
-        c.close()
+        with self.assertRaises(state_db.SchemaOld):
+            self.open(readonly=True)
         self.assertEqual(self.raw().execute("SELECT max(version) FROM schema_version")
                          .fetchone()[0], 1)
 

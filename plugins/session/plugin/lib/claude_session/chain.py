@@ -95,22 +95,31 @@ RECONCILE_POLL = 0.2
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")    # C0, DEL and C1: never to the owner's tty
 
 
+def nested_refusal(env) -> str | None:
+    """Check the session markers independently of arguments and executable lookup."""
+    if env.get(hooks.CHAIN_VAR):
+        return (f"already inside a chain ({hooks.CHAIN_VAR} is set); "
+                "run akt from a plain terminal")
+    if env.get("CLAUDECODE"):
+        return ("inside a Claude Code session (CLAUDECODE is set); "
+                "run akt at a terminal")
+    d = launch.depth(env)
+    if d is None or d >= 1:
+        return (f"inside a started session or relay child "
+                f"({launch.DEPTH_VAR}={str(env.get(launch.DEPTH_VAR))[:20]!r}); "
+                "run akt from a plain terminal")
+    return None
+
+
 def refusal(args, env, where=True) -> str | None:
     """The first of §3.1's refusals that `args` (claude's arguments) and `env` meet, as
     one line; None when the chain may start. The TTY, the chain's name and its lock are
     checked by the caller and by `Chain.run`. `where` off (packet akt-run R3, the dry run)
     skips what is checked of where it runs: a chain, Claude Code, a depth, `claude` on PATH."""
-    if where and env.get(hooks.CHAIN_VAR):
-        return (f"already inside a chain ({hooks.CHAIN_VAR} is set); "
-                "run akt from a plain terminal")
-    if where and env.get("CLAUDECODE"):
-        return ("inside a Claude Code session (CLAUDECODE is set); "
-                "run akt at a terminal")
-    d = launch.depth(env) if where else 0
-    if d is None or d >= 1:
-        return (f"inside a started session or relay child "
-                f"({launch.DEPTH_VAR}={str(env.get(launch.DEPTH_VAR))[:20]!r}); "
-                "run akt from a plain terminal")
+    if where:
+        nested = nested_refusal(env)
+        if nested:
+            return nested
     prev = None
     for a in args:
         a = str(a)
@@ -166,13 +175,16 @@ def default_name(cwd, env) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", raw)[:64] or "chain"
 
 
-def run_guards(cwd, env, flags) -> dict:
+def run_guards(cwd, env, flags, manual=False) -> dict:
     """The resolved `respawn` (§4: the profiles, the repo's config.yaml, then
     config.local.yaml) with `run`'s flags over it, `hold_max` included (nw6b H1; 0 where
     no layer names it, main's rule): what the launcher reads. Raises
     resolver.ResolveError."""
+    # The launcher resolves before it sets the child's chain marker. Use the
+    # same profile fallback as the launch prompt, even on the first guard read.
     r = resolver.resolve(cwd, _GUARD_SESSION, env,
-                         profile=env.get("CLAUDE_SESSION_PROFILE") or None, overlay={})
+                         profile=env.get("CLAUDE_SESSION_PROFILE") or None, overlay={},
+                         chain=True)
     out = {**DEFAULTS, HOLD_MAX: 0, DRAFT_QUIET: DRAFT_QUIET_S,
            **(r.sections["session"].get("respawn") or {})}
     for k, v in flags.items():
@@ -182,6 +194,11 @@ def run_guards(cwd, env, flags) -> dict:
             raise resolver.ResolveError(f"respawn.{k} must be a non-negative integer "
                                         f"at most {resolver.RESPAWN_MAX}")
         out[k] = v
+    if manual:
+        from . import styles
+        if styles.eligible(env, r.sections["session"]["profile"]):
+            out["manual_default"] = ("cap" not in flags and not r.explicit_restart_cap
+                                     and out["cap"] == DEFAULTS["cap"])
     return out
 
 
@@ -942,20 +959,24 @@ def launcher_guards(state, name: str, sid: str) -> dict | None:
         return None
 
 
-def mark_holders(state, sid: str, env, cwd=None) -> list:
+def mark_holders(state, sid: str, env, cwd=None) -> list | None:
     """nw6 Z2: at the respawn mark, the labels of what the launcher's rule would wait on now
     (helper_hold under STALE_CALL): the session's open helper calls by agent id, labelled
-    from the ledger; [] with none, a helper stamp alone included (nw6b H5: it lapses inside
-    the turn's own `settle`), or on a fault. No guard is read (nw6b Y5): `settle` decides
-    only the stamp's flag, which the mark does not use. A call with no `at` counts as just
-    seen."""
-    from . import admission
+    from the ledger. A valid stamp alone lapses inside the turn's own settle time.
+    With settle zero only a malformed stamp holds. Return [] for no hold and None
+    for unknown activity. A known hold survives failure to read its label."""
+    from . import admission, room
     try:
-        ids, _, _ = helper_hold(resolver.session_dir(state, sid), time.time(),
-                                time.monotonic(), {}, 0, STALE_CALL)
-        return labelled(admission.directory(env), ids) if ids else []
+        ids, stamp, _ = helper_hold(resolver.session_dir(state, sid), time.time(),
+                                    time.monotonic(), {}, 0, STALE_CALL)
     except Exception:                                   # noqa: BLE001 - the mark is written
-        return []
+        return None
+    if not ids:
+        return None if stamp else []
+    try:
+        return labelled(admission.directory(env), ids) or [room.ANY]
+    except Exception:                                   # noqa: BLE001 - the hold is known
+        return [room.ANY]
 
 
 def mark_until(state, sid: str, env, cwd=None):
@@ -983,7 +1004,7 @@ def floor_time(state, sid: str, env, now) -> str | None:
 def _json(path: Path):
     """The file's JSON object; None when it is absent; {} when it is not an object."""
     try:
-        d = json.loads(path.read_bytes())
+        d = json.loads(path.read_bytes(), object_pairs_hook=gate.unique_object)
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError):    # too deep to parse (round 1's F3)
@@ -1066,6 +1087,45 @@ class Effects(process.ProcessEffects):
         return rows if r.returncode == 0 and rows else None
 
 
+class RestartBudget:
+    """One launch, shared policy for both hosts. Never save the extension for replay."""
+
+    def __init__(self, fx, state, key):
+        self.fx, self.state, self.key = fx, state, key
+        self.tally: list[float] = []
+        self.prior = 0
+        self.limit = DEFAULTS["cap"]
+
+    def read(self, guards, now, *, initial=False):
+        """Count every restart. Only prior usage at launch can extend the default.
+        As prior rows expire, the extra allowance expires with them. Even a removed
+        ledger cannot let this launcher spend more than its own rolling allowance.
+        """
+        self.limit = guards["cap"]
+        try:
+            recorded = self.fx.restarts(self.state, self.key, now)
+        except ledger.LedgerError:
+            return None
+        local = sum(t >= now - 86400 for t in self.tally)
+        count = max(recorded, local)
+        if guards.get("manual_default"):
+            if initial:
+                self.prior = count
+            self.limit += min(self.prior, count - local)
+        return count
+
+    def announce(self, name, guards, now, *, initial):
+        """Called under the chain lock before each child. Capture the baseline once."""
+        if "manual_default" not in guards:
+            return
+        count = self.read(guards, now, initial=initial)
+        if count is None:
+            self.fx.say(f"{name}: restart ledger unreadable, restarts held")
+        else:
+            left = max(0, self.limit - count)
+            self.fx.say(f"{name}: {left} restarts remaining ({count} of {self.limit} in 24 h)")
+
+
 class Chain:
     """One chain: start, watch, end on a confirmed RESPAWN, restart (respawn-r1 §3.3 to
     §3.7). `guards` is a mapping, or a callable that resolves one, called at the start and
@@ -1104,7 +1164,7 @@ class Chain:
         self.home = self.state / "respawn" / name
         self.got: list[int] = []        # the signals the launcher took, in order
         self.restarts = 0               # the restarts this launcher made
-        self.tally: list[float] = []    # and when (§3.5: a deleted ledger never resets it)
+        self.budget = RestartBudget(self.fx, self.state, self.name)
         self.g = dict(DEFAULTS)
         self.started = 0.0
         self.config_error: str | None = None   # a resolve that failed while a child ran
@@ -1289,6 +1349,7 @@ class Chain:
             n += 1
             start = self.fx.now()
             self._began = start
+            self.budget.announce(self.name, self.g, start, initial=n == 1)
             if back is None:                     # rj2 A4: a resume is handed nothing
                 self._hand_state(prev, sid)
                 self._hand_fill(prev, sid)
@@ -1323,6 +1384,11 @@ class Chain:
             if marker is not None and reason in (None, "floor"):
                 reason, marker, count = self._before(n, sid, start, reason, marker, count, cut)
             if reason is None:
+                # The ledger may have changed during shutdown or the grace period.
+                count = self.budget.read(self.g, self.fx.now())
+                if count is None or count >= self.budget.limit:
+                    reason = "cap"
+            if reason is None:
                 nxt = self.fx.uuid()
                 again, word = self._restart_args()
                 succ, carried, start_model = self._carry(sid, again)
@@ -1332,7 +1398,7 @@ class Chain:
                          "repo": Path.cwd().name, "charter": marker.get("charter"),
                          "charter_sha256": marker.get("charter_sha256"),
                          "sitting_seconds": seconds, "ended_by": ended_by or "exit",
-                         "restarts_24h": count + 1, "cap": self.g["cap"],
+                         "restarts_24h": count + 1, "cap": self.budget.limit,
                          "model": carried, "start_model": start_model,      # S34 ruling 4
                          "stale_calls": list(self.went_past) or None}       # u1 R1
                 try:
@@ -1343,7 +1409,7 @@ class Chain:
                     reason = "cap"
                 else:
                     self.restarts += 1
-                    self.tally.append(self.fx.now())
+                    self.budget.tally.append(self.fx.now())
                     if carried is not None:                   # S34 ruling 4
                         self.fx.say(f"{self.name}: the successor runs on --model {carried}, "
                                     "the model the sitting ended on; the start line says "
@@ -1694,8 +1760,8 @@ class Chain:
         if "c" in which and self._stop_file():
             return "stop-file"
         if "d" in which:
-            count = self._count(now)
-            if count is None or count >= self.g["cap"]:
+            count = self.budget.read(self.g, now)
+            if count is None or count >= self.budget.limit:
                 return "cap"
         if "e" in which and now - start < self.g["floor"]:
             return "floor"
@@ -1704,15 +1770,6 @@ class Chain:
     def _stop_file(self) -> bool:
         """A stop file counts when its mtime is at or after the chain's start (§3.5)."""
         return stop_file(self.state, self.name, self.started)
-
-    def _count(self, now: float) -> int | None:
-        """The restarts in the past 24 h: the larger of the ledger's count and the
-        launcher's own tally (ruling 7); None when the ledger cannot be read."""
-        try:
-            n = self.fx.restarts(self.state, self.name, now)
-        except ledger.LedgerError:
-            return None
-        return max(n, sum(1 for t in self.tally if t > now - 86400))
 
     def _decide(self, sid, start, rc, ended_by, held):
         """(reason, exit code, marker, count) at the child's exit; reason None restarts, and so
@@ -1730,7 +1787,7 @@ class Chain:
             if held == "config" and self.config_error:
                 self.fx.say(f"{self.name}: {self.config_error}")
             return held, code, None, 0
-        # §3.4: after its own signal only (b) and (c); the cap held right before it.
+        # Recheck the restart count even after our own signal.
         reason, marker, count = self._judge(sid, start, "bc" if ended_by else "abcde")
         return reason, code, marker, count
 
@@ -1751,9 +1808,9 @@ class Chain:
         reason = self._checks(sdir, sid, start, now, which)
         if reason not in (None, "floor"):
             return reason, None, 0
-        count = self._count(now)
-        if count is None:
-            count = sum(1 for t in self.tally if t > now - 86400)
+        count = self.budget.read(self.g, now)
+        if count is None or count >= self.budget.limit:
+            return "cap", None, 0
         return reason, marker, count
 
     # ---- the grace, the stop, the signals (§3.4, §3.7) ---------------------------------
@@ -1784,7 +1841,7 @@ class Chain:
             when = (f"at {_hhmm(end)}, in {math.ceil(end - now)} s, since no sitting restarts "
                     f"before the floor, {self.g['floor']:g} s from its start")
         self.fx.say(f"{self.name}: sitting {n} ended on RESPAWN ({charter_path}); restart {k} "
-                    f"of {self.g['cap']} in 24 h {when}; touch "
+                    f"of {self.budget.limit} in 24 h {when}; touch "
                     f"{self.home / 'STOP'} or press Ctrl-C to end the chain")
         while True:
             took = self._halted()

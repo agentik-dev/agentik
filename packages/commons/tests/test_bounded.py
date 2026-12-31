@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests._timing import scaled
 
@@ -143,6 +144,39 @@ class BoundedCase(unittest.TestCase):
 
 
 class Exits(BoundedCase):
+    def test_bad_test_load_is_a_refusal(self):
+        for value in ("not-a-number", "inf", "nan", "-1"):
+            with self.subTest(value=value):
+                p = self.bounded("--wall", "1", "--load", "4", "--", "true", BOUNDED_LOADAVG=value)
+                self.assertEqual(p.returncode, 2)
+                self.assertIn("BOUNDED_LOADAVG", p.stderr)
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertTrue(p.stderr.endswith("bounded: stop: load\n"))
+
+    def test_guardian_start_failure_closes_both_pipes(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        pipes = [os.pipe(), os.pipe()]
+        with mock.patch.object(os, "pipe", side_effect=pipes), \
+                mock.patch.object(signal, "signal"), mock.patch.object(sys, "stderr") as err, \
+                mock.patch.object(subprocess, "Popen", side_effect=OSError("no process")):
+            self.assertEqual(main(["bounded", "--", "true"]), 127)
+            self.assertIn("cannot start guardian", err.write.call_args[0][0])
+        for pair in pipes:
+            for fd in pair:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+
+    def test_second_pipe_failure_closes_the_first_pair(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        pair = os.pipe()
+        with mock.patch.object(os, "pipe", side_effect=[pair, OSError("no descriptors")]), \
+                mock.patch.object(signal, "signal"), mock.patch.object(sys, "stderr") as err:
+            self.assertEqual(main(["bounded", "--", "true"]), 127)
+            self.assertIn("no descriptors", err.write.call_args[0][0])
+        for fd in pair:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
     def test_usage_is_1(self):
         for args in ([], ["--"], ["true"], ["--wall", "x", "--", "true"],
                      ["--bogus", "--", "true"], ["--lock", "--", "true"]):

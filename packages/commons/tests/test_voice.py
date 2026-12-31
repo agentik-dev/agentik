@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "voice"
 CATALOGUE = ROOT / "lib" / "agentik_term" / "messages.md"
 SIDECAR = ROOT / "design" / "voice" / "checked.sha256"
-FAKE = "import sys\nopen(sys.argv[0] + '.args', 'w').write(' '.join(sys.argv[1:]))\nsys.exit(%d)\n"
+FAKE = ("import sys\nfrom pathlib import Path\n"
+        "Path(sys.argv[0] + '.args').write_text(' '.join(sys.argv[1:]))\nsys.exit(%d)\n")
 
 
 class VoiceTest(unittest.TestCase):
@@ -61,6 +62,40 @@ class VoiceTest(unittest.TestCase):
         p = subprocess.run([sys.executable, str(SCRIPT), "--check"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(SIDECAR.read_text().endswith("  lib/agentik_term/messages.md\n"))
+
+    def test_help_is_success_on_stdout(self):
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                p = subprocess.run([sys.executable, str(SCRIPT), flag], capture_output=True, text=True)
+                self.assertEqual((p.returncode, p.stderr), (0, ""))
+                self.assertIn("usage: voice", p.stdout)
+
+    def test_missing_catalogue_refuses_cleanly(self):
+        code, out, err = self.voice("--catalogue", self.cat + ".missing", "--check")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn(".missing", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_drift_while_scanning_does_not_stamp_unchecked_bytes(self):
+        root, path = self.fake(0)
+        Path(path).write_text("import sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text('new')\n")
+        Path(self.side).write_text("previous")
+        code, _, err = self.voice(RESPEAK_ROOT=root)
+        self.assertEqual(code, 1, err)
+        self.assertEqual(Path(self.side).read_text(), "previous")
+
+    def test_failed_replace_leaves_no_staging_file(self):
+        root, _ = self.fake(0)
+        # Keep sidecar staging separate from caches created under the test HOME.
+        output = Path(self.tmp) / "output"
+        output.mkdir()
+        self.side = str(output / "checked.sha256")
+        Path(self.side).mkdir()
+        before = set(output.iterdir())
+        code, _, err = self.voice(RESPEAK_ROOT=root)
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(set(output.iterdir()), before)
 
     def test_a7_one_word_turns_the_check_red_until_voice_runs(self):
         root, path = self.fake(0)

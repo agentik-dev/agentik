@@ -125,6 +125,28 @@ class _Signals(unittest.TestCase):
 
 
 class HeldWriteTest(_Signals):
+    @unittest.skipIf(SIGTSTP is None or SIGCONT is None, "no job control here")
+    def test_two_stop_resume_cycles_and_close_restore_the_callers_handlers(self):
+        before = {s: signal.getsignal(s) for s in (SIGTSTP, SIGCONT, signal.SIGINT, signal.SIGTERM)}
+        raw, region = self.region(SIGTSTP, armed=False)
+        with region:
+            region.draw(["row"])
+            for cycle in range(2):
+                signal.raise_signal(SIGTSTP)
+                self.assertEqual(_last_cursor(self.stops[cycle]), "show")
+                signal.raise_signal(SIGCONT)
+                self.assertEqual(_last_cursor(self.conts[cycle]), "hide")
+                self.assertEqual(signal.getsignal(SIGTSTP), region._on_sigtstp)
+        self.assertEqual(_last_cursor(raw.text()), "show")
+        self.assertEqual({s: signal.getsignal(s) for s in before}, before)
+
+    def test_failed_draw_never_claims_new_rows_or_cursor(self):
+        _, region = self.region(signal.SIGINT, armed=False)
+        with region, mock.patch.object(region._stream, "put", side_effect=OSError):
+            with self.assertRaises(OSError):
+                region.draw(["not drawn"])
+            self.assertEqual((region._drawn, region._hidden, region.frame), (0, False, 0))
+
     def test_a_sigint_in_the_draws_write_ends_by_keyboardinterrupt_and_close_shows(self):
         raw, region = self.region(signal.SIGINT)
         with self.assertRaises(KeyboardInterrupt):
@@ -396,13 +418,18 @@ class DefaultEndTest(_Signals):
     def test_a_default_sigterm_with_a_slow_reader_ends_with_the_cursor_shown(self):
         """The reader is slow but keeps reading, 4 KB each 10 ms, so the pipe is full when the
         signal comes; the show waits for the next read, inside its bound, and lands."""
-        p = subprocess.Popen([PY, "-c", _PIPE_CHILD % {"lib": LIB}], stdout=subprocess.PIPE,
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        writer = os.fdopen(write_end, "wb")
+        self.addCleanup(writer.close)
+        p = subprocess.Popen([PY, "-c", _PIPE_CHILD % {"lib": LIB}], stdout=write_end,
                              stderr=subprocess.PIPE)
+        self.addCleanup(p.stderr.close)
         buf = bytearray()
 
         def reader():
             while True:
-                chunk = p.stdout.read1(4096)
+                chunk = os.read(read_end, 4096)
                 if not chunk:
                     return
                 buf.extend(chunk)
@@ -411,10 +438,13 @@ class DefaultEndTest(_Signals):
         t = threading.Thread(target=reader, daemon=True)
         try:
             line = p.stderr.readline()
+            self.assertEqual(line, b"READY\n")
+            deadline = time.monotonic() + scaled(10)
+            while select.select([], [write_end], [], 0)[1]:
+                self.assertLess(time.monotonic(), deadline, "the pipe never filled")
+                time.sleep(0.01)
+            p.send_signal(signal.SIGTERM)
             t.start()
-            time.sleep(0.3)     # the child is drawing into a full pipe
-            if line == b"READY\n":
-                p.send_signal(signal.SIGTERM)
             try:
                 rc = p.wait(timeout=scaled(1))
             except subprocess.TimeoutExpired:
@@ -423,7 +453,9 @@ class DefaultEndTest(_Signals):
             if p.poll() is None:
                 p.kill()
             p.wait()
+            writer.close()
         t.join(30)
+        self.assertFalse(t.is_alive())
         err = (line + p.stderr.read()).decode("utf-8", "replace")
         self.assertEqual(rc, -signal.SIGTERM, err)
         out = bytes(buf).decode("utf-8", "replace")
@@ -474,11 +506,69 @@ class DefaultEndTest(_Signals):
 
     def test_in_process_the_end_is_raised_inside_the_write_after_the_bytes_reach_the_descriptor(self):
         r, w = self._pipe()
-        self.assertEqual(self._end_in_write(w), [(signal.SIGTERM, True)])
+        with mock.patch.object(os, "set_blocking", wraps=os.set_blocking) as change:
+            self.assertEqual(self._end_in_write(w), [(signal.SIGTERM, True)])
+            change.assert_not_called()
         os.set_blocking(r, False)
         got = os.read(r, 64).decode("ascii")
         self.assertEqual(got, term.SYNC_END + term.SHOW_CURSOR)
         self.assertTrue(os.get_blocking(w))
+
+    def test_nonwaiting_write_leaves_a_full_shared_pipe_alone(self):
+        _, w = self._pipe()
+        with os.fdopen(os.dup(w), "wb", buffering=0) as sink:
+            stream = term._Stream(sink, False)
+            os.set_blocking(w, False)
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    os.write(w, b"x" * 512)
+            os.set_blocking(w, True)
+            with mock.patch.object(os, "set_blocking", wraps=os.set_blocking) as change:
+                self.assertEqual(stream.put(b"pending", wait=False), b"pending")
+                change.assert_not_called()
+            self.assertTrue(os.get_blocking(w))
+
+    def test_blocking_terminal_uses_an_independent_descriptor(self):
+        reader, tty = os.openpty()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, tty)
+        with mock.patch.object(os, "write", wraps=os.write) as write:
+            self.assertEqual(term._write_ready(tty, b"cursor"), b"")
+        private = write.call_args.args[0]
+        self.assertNotEqual(private, tty)
+        with self.assertRaises(OSError):
+            os.fstat(private)
+        self.assertTrue(os.get_blocking(tty))
+        self.assertTrue(select.select([reader], [], [], scaled(1))[0])
+        self.assertEqual(os.read(reader, 6), b"cursor")
+
+    def test_terminal_reopen_mismatch_keeps_the_entire_buffer(self):
+        reader, tty = os.openpty()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, tty)
+        with mock.patch.object(os, "ttyname", return_value=os.devnull), \
+                mock.patch.object(os, "write") as write:
+            self.assertEqual(term._write_ready(tty, b"cursor"), b"cursor")
+            write.assert_not_called()
+        self.assertTrue(os.get_blocking(tty))
+
+    def test_zero_write_returns_remainder_after_interrupt_and_partial_write(self):
+        _, w = self._pipe()
+        with mock.patch.object(os, "write", side_effect=[InterruptedError, 1, 0]) as write:
+            self.assertEqual(term._write_ready(w, b"show", 1), b"how")
+            self.assertEqual(write.call_count, 3)
+
+    @unittest.skipUnless(hasattr(select, "poll"), "no poll here")
+    def test_high_descriptor_uses_poll(self):
+        import fcntl
+        r, w = self._pipe()
+        try:
+            high = fcntl.fcntl(w, fcntl.F_DUPFD, 1024)
+        except OSError:
+            self.skipTest("descriptor limit too low")
+        self.addCleanup(os.close, high)
+        self.assertEqual(term._write_ready(high, b"show"), b"")
+        self.assertEqual(_drain(r), "show")
 
     def test_in_process_a_descriptor_that_would_block_is_skipped_and_left_blocking(self):
         r, w = self._pipe()

@@ -53,17 +53,6 @@ def _make_term(out=None, err=None, env=None, flags: Optional[Dict[str, Any]] = N
     )
 
 
-def _default_db_path(env: Optional[Dict[str, str]] = None) -> str:
-    env_map = os.environ if env is None else env
-    if env_map.get("AGENTIK_STATE_DB"):
-        return os.path.expanduser(env_map["AGENTIK_STATE_DB"])
-    state_home = env_map.get("XDG_STATE_HOME")
-    if not state_home:
-        home = env_map.get("HOME") or os.path.expanduser("~")
-        state_home = os.path.join(home, ".local", "state")
-    return os.path.join(state_home, "agentik", "state.db")
-
-
 def _emit_error(t: term.Term, code: str, message: str, *, fix: str = "",
                 json_mode: bool = False, exit_code: int = 2) -> int:
     if json_mode:
@@ -469,10 +458,6 @@ def _store_hits(conn: sqlite3.Connection, query: str, limit: int, scope_ident: D
     return hits
 
 
-class _NotAStore(sqlite3.DatabaseError):
-    """The file at `--db` holds no `schema_version` table: no agentik store."""
-
-
 def _is_busy(exc: BaseException) -> bool:
     """A held write lock, told from other errors by an `OperationalError` naming it."""
     if not isinstance(exc, sqlite3.OperationalError):
@@ -481,29 +466,12 @@ def _is_busy(exc: BaseException) -> bool:
     return "locked" in msg or "busy" in msg
 
 
-def _require_store(conn: sqlite3.Connection, db_path: str) -> None:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
-    ).fetchone()
-    if row is None:
-        raise _NotAStore("no schema_version table: %s is no agentik store" % db_path)
-
-
 def _search_store(db_path: str, reindex: bool, query: str, limit: int,
                   scope_ident: Dict[str, Any], records_repo: Optional[str],
                   env: Optional[Dict[str, str]]) -> Tuple[List[Dict[str, Any]], bool]:
-    """(the FTS5 hits, whether rows have no search document). A plain search opens the store
-    read-only and writes nothing; `--reindex` first checks, read-only, that an existing file is
-    a store, so a file that is none is never migrated into one."""
-    if reindex and os.path.exists(db_path):
-        probe_conn = state_db.open(db_path, readonly=True)
-        try:
-            _require_store(probe_conn, db_path)
-        finally:
-            probe_conn.close()
+    """Only reindex writes. Both opens require a current store and create nothing."""
     conn = state_db.open(db_path, readonly=not reindex)
     try:
-        _require_store(conn, db_path)
         unindexed = False
         if reindex:
             index_store(conn)
@@ -557,7 +525,10 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
             json_mode=json_mode, exit_code=2,
         )
     scope_ident = repo_cli.canonical_repo_identity(repo_dir, env=env_map)
-    db_path = ns.db or _default_db_path(env_map)
+    try:
+        db_path = ns.db or state_db.default_path(env_map)
+    except state_db.StateError as exc:
+        return _emit_error(t, exc.code, exc.reason, json_mode=json_mode, exit_code=2)
 
     hits: List[Dict[str, Any]] = []
     unindexed = False
@@ -575,7 +546,8 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
         except state_db.StateError as exc:
             return _emit_error(
                 t, "store_unavailable", exc.reason,
-                fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+                fix="scripts/activate-store" if isinstance(exc, state_db.SchemaOld) else "agentik work import-rows",
+                json_mode=json_mode, exit_code=2,
             )
         except (sqlite3.Error, OSError) as exc:
             if _is_busy(exc):

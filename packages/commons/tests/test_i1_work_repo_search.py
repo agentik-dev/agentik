@@ -227,7 +227,7 @@ class TestR1WorkCLI(BaseI1Test):
         self.assertEqual(imp["counts"]["findings_added"], 3)
 
         # Record a gate job in state_db for demo-one
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
             res_path = self.tmp / "gate-result.json"
@@ -280,7 +280,7 @@ class TestR1WorkCLI(BaseI1Test):
 
         # Mutate linked worktree after import-rows and insert newer repo_path-keyed gate_jobs row
         (wt / "dirty3.txt").write_text("dirty3\n", encoding="utf-8")
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             res_path2 = self.tmp / "gate-result-2.json"
             state_db.record_gate_result(conn, {
@@ -348,7 +348,7 @@ class TestR1WorkCLI(BaseI1Test):
 
 class TestR2FindingsCLI(BaseI1Test):
     def _seed(self, open_work_items: int = 2) -> None:
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             for i in range(open_work_items):
                 conn.execute(
@@ -483,7 +483,7 @@ class TestR2FindingsCLI(BaseI1Test):
             2,
         )
         # Add 7 more planned work_items (2 + 7 = 9 planned) plus 1 work_item admitted from finding n1
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             for extra_i in range(3, 10):
                 conn.execute(
@@ -523,7 +523,7 @@ class TestR3StateExportCLI(BaseI1Test):
     def test_state_export_deterministic_with_90_day_tombstones(self):
         product = self.tmp / "demo-product"
         product.mkdir()
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             with state_db._immediate(conn):     # the product whose records the rows are
                 state_db._bind_name(conn, "demo-hq", state_db.repo_identity(str(product)),
@@ -609,7 +609,7 @@ class TestR4RepoCLI(BaseI1Test):
         wt = managed / ".claude" / "worktrees" / "feat"
         _git(managed, "worktree", "add", str(wt), "-b", "feat", head)
 
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             state_db.take_lease(conn, str(managed), "sess-1", "build", 600, NOW)
         finally:
@@ -705,6 +705,7 @@ class TestR4RepoCLI(BaseI1Test):
         self.assertEqual(err_k.getvalue(), "")
 
     def test_draft_155_agents_md_symlink_4_condition_matrix(self):
+        self.env["AGENTIK_STATE_DB"] = str(self.tmp / "state.db")
         # 1. Allowed: role: content, no DECISIONS.md/decisions/, exact readlink CLAUDE.md, regular CLAUDE.md
         ok_repo = self.tmp / "d155-ok"
         _init_git_repo(ok_repo)
@@ -893,7 +894,7 @@ class TestR6SearchCLI(BaseI1Test):
         _init_git_repo(repo_b, {"notes.md": "# Beta Notes\nUnique quartz token in beta markdown.\n"})
 
         # Seed work_items & findings in both repos with shared search token "cobalt"
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             conn.execute(
                 "INSERT INTO work_items (records_repo, key, title, level, status, imported_at) "
@@ -991,7 +992,7 @@ class TestR6SearchCLI(BaseI1Test):
 
         # Direct state_db seed without prior index_store call: a plain search reads only and
         # says `unindexed`; `--reindex` is the one search that writes, and then finds it
-        conn = state_db.open(str(self.db_path))
+        conn = state_db.open(str(self.db_path), create=True)
         try:
             state_db.park_finding(
                 conn, records_repo=str(repo_b), identity=PARKED_BY, ext_id="n99", level="S3",

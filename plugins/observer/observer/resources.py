@@ -5,13 +5,15 @@ build/artifact caches use fast mounted-volume shortcuts and a background cache
 under `$XDG_STATE_HOME/agentik-observer/resources-cache.json` (TTL 300s), and
 writes always go through `guard.write`.
 """
+from collections import deque
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 
-from observer import guard, roots
+from observer import guard, roots, verdict
 
 DEFAULT_LANGUAGES = ("go", "python", "node", "rust")
 DEFAULT_DISK_WARN_FREE_GB = 100.0
@@ -27,7 +29,8 @@ UV_PRUNE_CMD = "uv cache prune"
 HEAVY_PROCS = frozenset({"go", "compile", "link", "make", "pytest", "cargo", "rustc", "tsc", "node"})
 
 _BG_LOCK = threading.Lock()
-_BG_STATE = {"thread": None, "last_at": None}
+_BG_STATE: dict[str, tuple[threading.Thread, float]] = {}
+RETRY_S = 10.0
 
 
 def _strip_quotes(val):
@@ -37,17 +40,33 @@ def _strip_quotes(val):
     return val
 
 
-def _strip_comment(line):
-    in_quote = None
-    for idx, ch in enumerate(line):
-        if ch in ("'", '"'):
-            if in_quote is None:
-                in_quote = ch
-            elif in_quote == ch:
-                in_quote = None
-        elif ch == "#" and in_quote is None:
-            return line[:idx]
-    return line
+def _parts(text: str, delimiter: str):
+    """Split the supported single-line YAML flow values outside quotes and maps."""
+    quote = None
+    start = depth = 0
+    escaped = False
+    for i, ch in enumerate(text):
+        if escaped:
+            escaped = False
+        elif quote:
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch in ("'", '"') and (not i or text[i - 1] in " :,[{"):
+            quote = ch
+        elif ch == "#" and (not i or text[i - 1].isspace()):
+            break
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        elif ch == delimiter and depth == 0:
+            yield text[start:i].strip()
+            start = i + 1
+    else:
+        i = len(text)
+    yield text[start:i].strip()
 
 
 def _parse_scalar(raw):
@@ -62,7 +81,7 @@ def _parse_inline_list(raw):
     inner = raw.strip()[1:-1].strip()
     if not inner:
         return []
-    return [_strip_quotes(p) for p in inner.split(",") if p.strip()]
+    return [_strip_quotes(p) for p in _parts(inner, ",") if p]
 
 
 def _parse_inline_dict(raw):
@@ -70,11 +89,11 @@ def _parse_inline_dict(raw):
     out = {}
     if not inner:
         return out
-    for part in inner.split(","):
+    for part in _parts(inner, ","):
         if ":" not in part:
             continue
         k, v = part.split(":", 1)
-        out[k.strip()] = _parse_scalar(v)
+        out[_strip_quotes(k)] = _parse_scalar(v)
     return out
 
 
@@ -89,11 +108,10 @@ def _parse_resources_yaml(text):
     cur_item = None
 
     for raw_line in lines:
-        cleaned = _strip_comment(raw_line)
-        if not cleaned.strip():
+        stripped = next(_parts(raw_line, ""))
+        if not stripped:
             continue
-        indent = len(cleaned) - len(cleaned.lstrip(" "))
-        stripped = cleaned.strip()
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
 
         if not in_res:
             if indent == 0 and stripped == "resources:":
@@ -142,14 +160,15 @@ def _parse_resources_yaml(text):
                 sub_indent = indent
         elif key == "caches":
             if val.startswith("[") and val.endswith("]"):
-                out["caches"] = []
+                out["caches"] = [_parse_inline_dict(item) for item in _parts(val[1:-1], ",")
+                                 if item.startswith("{") and item.endswith("}")]
             elif not val:
                 out["caches"] = []
                 sub_key = "caches"
                 sub_indent = indent
         elif key in ("disk_warn_free_gb", "disk_crit_free_gb", "cache_warn_gb"):
             parsed = _parse_scalar(val)
-            if isinstance(parsed, (int, float)) and not isinstance(parsed, bool):
+            if type(parsed) in (int, float) and 0 <= parsed <= sys.float_info.max:
                 out[key] = float(parsed)
     return out
 
@@ -187,7 +206,7 @@ def load_config(config_paths=None):
         for k in ("disk_warn_free_gb", "disk_crit_free_gb", "cache_warn_gb"):
             if k in parsed:
                 cfg[k] = float(parsed[k])
-        if parsed.get("caches"):
+        if "caches" in parsed:
             cfg["caches"] = parsed["caches"]
     return cfg
 
@@ -198,7 +217,7 @@ def cpu_snapshot():
     try:
         load_1m = float(os.getloadavg()[0])
     except (OSError, AttributeError):
-        load_1m = 0.0
+        return {"pct": None, "load_1m": None, "cores": cores, "band": "unavailable"}
     pct = min(100.0, 100.0 * load_1m / float(cores))
     band = "reserve" if pct >= 88.0 else ("conserve" if pct >= 70.0 else "steady")
     return {
@@ -220,7 +239,7 @@ def disk_snapshot(home=None, cfg=None):
         total = float(usage.total)
         free = float(usage.free)
     except OSError:
-        return {"total_gb": 0.0, "free_gb": 0.0, "used_pct": 0.0, "band": "steady"}
+        return {"total_gb": None, "free_gb": None, "used_pct": None, "band": "unavailable"}
     gib = float(1024 ** 3)
     total_gb = total / gib
     free_gb = free / gib
@@ -257,37 +276,34 @@ def _dir_size_bounded(paths, max_seconds=SCAN_MAX_SECONDS, max_entries=SCAN_MAX_
     seen_entries = 0
     top_count = 0
     deadline = time.monotonic() + max_seconds
-    stack = []
-    for p in paths:
-        if p and os.path.isdir(p):
-            try:
-                with os.scandir(p) as it:
-                    for entry in it:
-                        top_count += 1
-                        stack.append(entry)
-            except OSError:
-                continue
+    stack = [(path, True) for path in paths if path]
     while stack:
-        if seen_entries >= max_entries or time.monotonic() >= deadline:
-            break
-        entry = stack.pop()
-        seen_entries += 1
+        if time.monotonic() >= deadline:
+            return None, top_count
+        path, top = stack.pop()
         try:
-            if entry.is_dir(follow_symlinks=False):
-                with os.scandir(entry.path) as it:
-                    for sub in it:
-                        stack.append(sub)
-            elif entry.is_file(follow_symlinks=False):
-                st = entry.stat(follow_symlinks=False)
-                blocks = getattr(st, "st_blocks", 0)
-                total += blocks * 512 if blocks else st.st_size
-        except OSError:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if seen_entries >= max_entries or time.monotonic() >= deadline:
+                        return None, top_count
+                    seen_entries += 1
+                    if top:
+                        top_count += 1
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((entry.path, False))
+                    elif entry.is_file(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        blocks = getattr(st, "st_blocks", 0)
+                        total += blocks * 512 if blocks else st.st_size
+        except FileNotFoundError:
             continue
+        except OSError:
+            return None, top_count
     return total, top_count
 
 
 def _cache_specs(cfg, home, sessions=None, check_volumes=True):
-    langs = {str(x).lower() for x in (cfg.get("languages") or DEFAULT_LANGUAGES)}
+    langs = {str(x).lower() for x in (cfg.get("languages", DEFAULT_LANGUAGES))}
     default_warn = float(cfg.get("cache_warn_gb", DEFAULT_CACHE_WARN_GB))
     specs = []
 
@@ -364,12 +380,16 @@ def _cache_specs(cfg, home, sessions=None, check_volumes=True):
         cpath = _expand_home(custom.get("path") or "", home)
         if not cname or not cpath:
             continue
+        try:
+            threshold = float(custom.get("warn_gb", default_warn))
+        except (ValueError, TypeError, OverflowError):
+            threshold = default_warn
         specs.append({
             "name": cname,
             "label": "%s cache" % cname,
             "paths": [cpath],
             "clean_cmd": str(custom.get("clean_cmd") or RECLAIM_CMD),
-            "warn_gb": float(custom.get("warn_gb") or default_warn),
+            "warn_gb": threshold if 0 < threshold <= sys.float_info.max else default_warn,
         })
     return specs
 
@@ -402,18 +422,17 @@ def _measure_spec_bytes(spec, quick_only=False):
     return _dir_size_bounded(spec.get("paths") or [])
 
 
-def _measure_all_caches(specs):
-    gib = float(1024 ** 3)
+def _measure_all_caches(specs, *, quick_only=False):
     out = []
     for spec in specs:
-        size_bytes, count = _measure_spec_bytes(spec, quick_only=False)
+        size_bytes, count = _measure_spec_bytes(spec, quick_only=quick_only)
         if size_bytes is None:
-            size_bytes = 0
+            continue
         out.append({
             "name": spec["name"],
             "label": spec["label"],
             "bytes": int(size_bytes),
-            "gb": round(float(size_bytes) / gib, 2),
+            "gb": round(size_bytes / 1024 ** 3, 2),
             "count": int(count),
             "clean_cmd": spec["clean_cmd"],
             "warn_gb": float(spec["warn_gb"]),
@@ -426,48 +445,57 @@ def cache_path():
     return os.path.join(roots.observer_root(), CACHE_NAME)
 
 
-def read_cache(path, now, ttl=CACHE_TTL_S):
-    """Read `resources-cache.json` when present and fresh (`<= ttl`); else None."""
+def _cached(path, now, ttl):
+    """Return only fresh readings. Keep the reason for a cache miss for display."""
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    if data.get("schema") != CACHE_SCHEMA:
-        return None
+    except (OSError, ValueError, RecursionError):
+        return None, "unavailable"
+    if not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA:
+        return None, "unavailable"
     at = data.get("at")
-    caches = data.get("caches")
-    if not isinstance(at, (int, float)) or isinstance(at, bool) or not isinstance(caches, list):
-        return None
-    if now - float(at) > ttl or float(at) - now > 60.0:
-        return None
-    return caches
+    rows = data.get("caches")
+    if (type(at) not in (int, float) or not 0 <= at <= now + 60
+            or not isinstance(rows, list) or not all(_valid_cache(row) for row in rows)):
+        return None, "unavailable"
+    if now - at > ttl:
+        return None, "stale"
+    return rows, "fresh" if rows else "unavailable"
+
+
+def _valid_cache(row):
+    return (isinstance(row, dict) and isinstance(row.get("name"), str)
+            and all(type(row.get(k)) in (int, float) and 0 <= row[k] <= sys.float_info.max for k in ("gb", "warn_gb"))
+            and isinstance(row.get("clean_cmd", ""), str) and isinstance(row.get("label", ""), str))
+
+
+def read_cache(path, now, ttl=CACHE_TTL_S):
+    """Read fresh cache rows or return None."""
+    return _cached(path, now, ttl)[0]
 
 
 def refresh_caches_async(specs, now, path=None):
-    """Refresh `resources-cache.json` in a background daemon thread; non-blocking."""
-    target = path or cache_path()
+    """Start at most one scan per target and throttle retries after a failure."""
+    target = os.path.realpath(path or cache_path())
+
+    def _worker():
+        try:
+            caches = _measure_all_caches(specs)
+            data = {"schema": CACHE_SCHEMA, "at": int(now), "caches": caches}
+            guard.write(target, json.dumps(data, sort_keys=True) + "\n")
+        except (guard.GuardError, OSError) as exc:
+            print(f"watch: resource cache was not written: {exc}", file=sys.stderr)
+
     with _BG_LOCK:
-        prev = _BG_STATE.get("thread")
-        if prev is not None and prev.is_alive():
+        for key, (thread, last) in list(_BG_STATE.items()):
+            if not thread.is_alive() and abs(now - last) >= RETRY_S:
+                del _BG_STATE[key]
+        if target in _BG_STATE:
             return False
-        last = _BG_STATE.get("last_at")
-        if last is not None and abs(now - last) < 10.0:
-            return False
-        _BG_STATE["last_at"] = now
-
-        def _worker():
-            try:
-                caches = _measure_all_caches(specs)
-                guard.write(target, json.dumps({"schema": CACHE_SCHEMA, "at": int(now), "caches": caches}, sort_keys=True) + "\n")
-            except Exception:
-                pass
-
         thread = threading.Thread(target=_worker, daemon=True)
-        _BG_STATE["thread"] = thread
         thread.start()
+        _BG_STATE[target] = thread, now
         return True
 
 
@@ -484,23 +512,11 @@ def snapshot(now, sessions=None, cfg=None, home=None, allow_bg=False, sync_cache
 
     if sync_caches:
         caches = _measure_all_caches(specs)
+        cache_state = "fresh" if caches else "unavailable"
     else:
-        caches = read_cache(target_cache, now)
+        caches, cache_state = _cached(target_cache, now, CACHE_TTL_S)
         if caches is None:
-            caches = []
-            gib = float(1024 ** 3)
-            for spec in specs:
-                size_bytes, count = _measure_spec_bytes(spec, quick_only=True)
-                if size_bytes is not None:
-                    caches.append({
-                        "name": spec["name"],
-                        "label": spec["label"],
-                        "bytes": int(size_bytes),
-                        "gb": round(float(size_bytes) / gib, 2),
-                        "count": int(count),
-                        "clean_cmd": spec["clean_cmd"],
-                        "warn_gb": float(spec["warn_gb"]),
-                    })
+            caches = _measure_all_caches(specs, quick_only=True)
             if allow_bg:
                 refresh_caches_async(specs, now, path=target_cache)
 
@@ -508,6 +524,7 @@ def snapshot(now, sessions=None, cfg=None, home=None, allow_bg=False, sync_cache
         "cpu": cpu,
         "disk": disk,
         "caches": caches,
+        "cache_state": cache_state,
         "config": {
             "disk_warn_free_gb": float(cfg.get("disk_warn_free_gb", DEFAULT_DISK_WARN_FREE_GB)),
             "disk_crit_free_gb": float(cfg.get("disk_crit_free_gb", DEFAULT_DISK_CRIT_FREE_GB)),
@@ -516,10 +533,11 @@ def snapshot(now, sessions=None, cfg=None, home=None, allow_bg=False, sync_cache
     }
 
 
-def attach_session_cpu(sessions, proc_rows):
-    """Sum subtree `%cpu` for each live session PID and tag CPU-bound sessions."""
+def with_session_cpu(sessions, proc_rows):
+    """Tag copies of CPU-bound sessions with their process subtree totals."""
+    tagged = sessions.copy()
     if not sessions or not proc_rows:
-        return
+        return tagged
     by_pid = {}
     children = {}
     for row in proc_rows:
@@ -531,17 +549,17 @@ def attach_session_cpu(sessions, proc_rows):
         if isinstance(ppid, int) and ppid > 0 and ppid != pid:
             children.setdefault(ppid, []).append(row)
 
-    for s in sessions:
+    for index, s in enumerate(sessions):
         pid = (s.get("process") or {}).get("pid")
         if not isinstance(pid, int) or pid not in by_pid:
             continue
-        queue = [pid]
+        queue = deque([pid])
         visited = {pid}
         total_cpu = 0.0
         heavy_name = None
         heavy_cpu = 0.0
         while queue:
-            cur = queue.pop(0)
+            cur = queue.popleft()
             row = by_pid.get(cur)
             if not row:
                 continue
@@ -558,12 +576,14 @@ def attach_session_cpu(sessions, proc_rows):
                     queue.append(cpid)
 
         if total_cpu >= 80.0 or (heavy_name is not None and heavy_cpu >= 50.0):
+            s = tagged[index] = s.copy()
             s["cpu_pct"] = round(total_cpu, 1)
             if heavy_name:
                 s["cpu_heavy_child"] = heavy_name
                 s["cpu_tag"] = "CPU %.0f%% \u00b7 %s" % (total_cpu, heavy_name)
             else:
-                s["cpu_tag"] = "CPU %.0f%%" % total_cpu
+                s["cpu_tag"] = f"CPU {total_cpu:.0f}%"
+    return tagged
 
 
 def fmt_gb(gb):
@@ -584,8 +604,8 @@ def resource_moves(resources_data):
     cfg = resources_data.get("config") or {}
     warn_free = float(cfg.get("disk_warn_free_gb", DEFAULT_DISK_WARN_FREE_GB))
     default_cache_warn = float(cfg.get("cache_warn_gb", DEFAULT_CACHE_WARN_GB))
-    free_gb = float(disk.get("free_gb", 0.0))
-    free_str = fmt_gb(free_gb)
+    free_gb = disk.get("free_gb")
+    free_str = fmt_gb(free_gb) if free_gb is not None else "unknown"
 
     moves = []
     caches = sorted(resources_data.get("caches") or (), key=lambda c: c.get("gb", 0.0), reverse=True)
@@ -597,10 +617,10 @@ def resource_moves(resources_data):
             label = c.get("label") or ("%s cache" % c["name"])
             text = "%s  %s is %.1f GB (%s disk free) - preview or run cleanup" % (name, label, c_gb, free_str)
             paste = c.get("clean_cmd") or RECLAIM_CMD
-            moves.append({"rank": 3, "sid": None, "repo": name, "text": text, "paste": paste})
+            moves.append({"rank": verdict.RANK["question"], "sid": None, "repo": name, "text": text, "paste": paste})
 
-    if not moves and free_gb < warn_free:
+    if not moves and free_gb is not None and free_gb < warn_free:
         text = "disk  %s disk free (%.0f%% used) - preview or run cleanup" % (
             free_str, float(disk.get("used_pct") or 0.0))
-        moves.append({"rank": 3, "sid": None, "repo": "disk", "text": text, "paste": RECLAIM_CMD})
+        moves.append({"rank": verdict.RANK["question"], "sid": None, "repo": "disk", "text": text, "paste": RECLAIM_CMD})
     return moves

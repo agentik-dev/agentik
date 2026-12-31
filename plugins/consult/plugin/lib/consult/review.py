@@ -729,6 +729,22 @@ def shown_command(exe):
                                                          "<prompt>"))
 
 
+def destination(exe, under):
+    """Only the local command can be identified before Harness chooses a route."""
+    if not exe:
+        status = "missing"
+    elif check.inside(exe, under):
+        status = "inside_review"
+    else:
+        status = "found"
+    return {"executable": exe, "status": status, "host": "unknown", "model": "unknown"}
+
+
+def show_scope(t, count, target):
+    detail = t.text("review.route." + target["status"], exe=target["executable"] or HARNESS)
+    t.line("review.one" if count == 1 else "review.many", count=count, detail=detail)
+
+
 def dry_run(t, files, as_json, out, exe, env, tops, left=(), stale=()):
     """R4's dry run: per file the kind, the rubric, the prompt's size and the command, and for a
     ledger the audit's command and whether its audit answers for the ledger's format (c4 R8,
@@ -737,6 +753,9 @@ def dry_run(t, files, as_json, out, exe, env, tops, left=(), stale=()):
     from . import ledger
     plan = []
     exe = os.path.abspath(exe) if exe else None
+    target = destination(exe, tops)
+    if not as_json:
+        show_scope(t, len(files), target)
     for top, rel, kind in files:
         rubric_path, rubric_text = rubric(kind)
         if kind == LEDGER:
@@ -757,7 +776,7 @@ def dry_run(t, files, as_json, out, exe, env, tops, left=(), stale=()):
                      "tokens": gaps.tokens(size), "command": shown_command(exe)})
     if as_json:
         payload = {"schema": "agentik.consult.review-plan/1", "ok": True, "dry_run": True,
-                   "files": plan, "out": out}
+                   "files": plan, "file_count": len(plan), "destination": target, "out": out}
         if left:
             payload["left_out"] = list(left)
         if stale:
@@ -812,7 +831,7 @@ def run_review(t, paths, as_json=False, out=None, dry=False, yes=False, env=None
     stale = stale_copies(folder)
     for path in stale:
         t.line("review.stale_copy", err=True, path=path)
-    if not files:
+    if not files and not as_json:
         t.line("review.none")
         return 0
     # Only Git roots get snapshots. Tool lookup also excludes their records folders.
@@ -820,11 +839,17 @@ def run_review(t, paths, as_json=False, out=None, dry=False, yes=False, env=None
     if dry:
         return dry_run(t, files, as_json, folder, shutil.which(HARNESS, path=env.get("PATH")),
                        env, under, left, stale)
-    os.makedirs(folder, exist_ok=True)
     found = shutil.which(HARNESS, path=env.get("PATH"))
+    executable = os.path.abspath(found) if found else None
+    target = destination(executable, under)
+    if not files:
+        return report(t, [], as_json, folder, left, stale, file_count=0, target=target)
+    os.makedirs(folder, exist_ok=True)
     ctx = {"out": folder, "env": env, "tops": under, "wall": wall, "repo": repo,
            "names": names,
-           "harness": os.path.abspath(found) if found else None}
+           "harness": executable}
+    if not as_json:
+        show_scope(t, len(files), target)
     with activity(t, "live.review", "live.prepare", as_json) as phase:
         checked = check.context(env, under)
         every = []
@@ -849,16 +874,16 @@ def run_review(t, paths, as_json=False, out=None, dry=False, yes=False, env=None
                 every.append(got)
                 break
             every.append(got)
-    return report(t, every, as_json, folder, left, stale)
+    return report(t, every, as_json, folder, left, stale, file_count=len(files), target=target)
 
 
-def report(t, every, as_json, folder, left=(), stale=()):
+def report(t, every, as_json, folder, left=(), stale=(), *, file_count, target):
     statuses = [r["status"] for r in every]
     code = term.grade_exit(statuses)
     if as_json:
         payload = {"schema": "agentik.doctor/1", "ok": True, "tool": "consult",
                    "failed": statuses.count("fail"), "warned": statuses.count("warn"),
-                   "checks": every, "out": folder}
+                   "checks": every, "out": folder, "file_count": file_count, "destination": target}
         if "unknown" in statuses:
             payload["unknown"] = statuses.count("unknown")
         if left:

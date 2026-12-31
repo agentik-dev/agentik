@@ -29,12 +29,10 @@ def check(cwd, *args, env=None):
 class VersionCheckTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = os.path.join(self.tmp.name, "a plugin repo")
         os.mkdir(self.repo)
         self.git("init", "-q", "-b", "main")
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def git(self, *args):
         p = subprocess.run(["git", "-C", self.repo, *args], capture_output=True, text=True,
@@ -241,7 +239,7 @@ def branch_line(path, base, base_version, version):
 class BranchReadTest(unittest.TestCase):
     """The second read (packet c7): the paths under plugin/ that differ from HEAD's merge
     base with main, the manifest aside, need a version above the merge base's."""
-    setUp, tearDown = VersionCheckTest.setUp, VersionCheckTest.tearDown
+    setUp = VersionCheckTest.setUp
     git, write, manifest = VersionCheckTest.git, VersionCheckTest.write, VersionCheckTest.manifest
     commit, json = VersionCheckTest.commit, VersionCheckTest.json
 
@@ -415,7 +413,7 @@ class CrissCrossTest(unittest.TestCase):
     """Review 1 of packet c7: in a criss-cross HEAD has two merge bases with main, and
     `git merge-base` prints the one with the newer commit date. Every base is read, and
     the check is red when any fails, so the result never turns on commit dates."""
-    setUp, tearDown = VersionCheckTest.setUp, VersionCheckTest.tearDown
+    setUp = VersionCheckTest.setUp
     write, manifest = VersionCheckTest.write, VersionCheckTest.manifest
     commit, json = VersionCheckTest.commit, VersionCheckTest.json
     date = "1700000000 +0000"
@@ -466,26 +464,29 @@ class CrissCrossTest(unittest.TestCase):
         return b1, m1
 
     def test_f2_an_unbumped_path_fails_against_the_base_it_is_not_above(self):
-        for b_time, m_time in ((20, 10), (10, 20)):
+        for index, (b_time, m_time) in enumerate(((20, 10), (10, 20))):
             with self.subTest(b_time=b_time, m_time=m_time):
-                self.tearDown(), self.setUp()  # a fresh repo per date order
+                if index:
+                    self.setUp()  # a fresh repo for the second date order
                 b1, m1 = self.criss(b_time, m_time, unbumped=True)
                 self.assertEqual(check(self.repo), (1, "", (
                     branch_line("plugin/b.md", m1, "1.1.0", "1.1.0")
                     + branch_line("plugin/c.md", m1, "1.1.0", "1.1.0"))))
 
     def test_f1_a_criss_cross_without_a_bump_is_red_in_both_date_orders(self):
-        for b_time, m_time in ((10, 20), (20, 10)):
+        for index, (b_time, m_time) in enumerate(((10, 20), (20, 10))):
             with self.subTest(b_time=b_time, m_time=m_time):
-                self.tearDown(), self.setUp()  # a fresh repo per date order
+                if index:
+                    self.setUp()  # a fresh repo for the second date order
                 b1, m1 = self.criss(b_time, m_time)
                 self.assertEqual(check(self.repo), (
                     1, "", branch_line("plugin/b.md", m1, "1.1.0", "1.1.0")))
 
     def test_a_bump_above_both_bases_passes_naming_the_higher(self):
-        for b_time, m_time in ((10, 20), (20, 10)):
+        for index, (b_time, m_time) in enumerate(((10, 20), (20, 10))):
             with self.subTest(b_time=b_time, m_time=m_time):
-                self.tearDown(), self.setUp()  # a fresh repo per date order
+                if index:
+                    self.setUp()  # a fresh repo for the second date order
                 b1, m1 = self.criss(b_time, m_time)
                 self.manifest("1.3.0")
                 code, out, err = check(self.repo)
@@ -506,7 +507,7 @@ class CrissCrossTest(unittest.TestCase):
 
 class ReadOnlyTest(unittest.TestCase):
     """Review 1's L2: the check never rewrites `.git/index`, a bump in flight included."""
-    setUp, tearDown = VersionCheckTest.setUp, VersionCheckTest.tearDown
+    setUp = VersionCheckTest.setUp
     git, write, manifest = VersionCheckTest.git, VersionCheckTest.write, VersionCheckTest.manifest
     commit, json = VersionCheckTest.commit, VersionCheckTest.json
     fault = BranchReadTest.fault

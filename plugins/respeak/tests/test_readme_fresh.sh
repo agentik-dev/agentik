@@ -61,5 +61,8 @@ check "a source over 24,576 bytes is its own verdict (exit 2)" 2 "$?" "over the 
 out="$(bash "$FRESH" --repo "$work" --stamp 2>&1)"
 check "...and --stamp refuses it (exit 2)" 2 "$?" "over the 24576-byte ceiling" "$out"
 
+out="$(bash "$FRESH" --repo 2>&1)"
+check "missing --repo value" 2 "$?" "requires a value" "$out"
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

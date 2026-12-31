@@ -137,3 +137,480 @@ def test_unverified_delivery_cannot_pin_a_result(brief, change, explicit):
             assert binding.job_evidence(claim) == []
             assert notice.exists()
             exit_child(proc)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PostToolUse"])
+@pytest.mark.parametrize("old", [False, True])
+def test_private_hook_preserves_fast_job_for_checkpoint(brief, host, event, old):
+    from claude_session import hooks
+
+    repo, source = brief
+    root = resolver.state_dir(os.environ)
+    sid = "fixture-session"
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        first = binding.claim
+        child = binding.job_environment(first, os.environ)
+        with reserved(binding, first) as (proc, pipe):
+            binding.acknowledge(first, proc, pipe)
+            job = dict(id="20261218-101112-7", repo=str(repo), chain=binding.job_address,
+                       head="a" * 40, expected_sha="a" * 40, branch="topic", exit=0,
+                       ended=1 if old else None)
+            result = gate.result_path(root, job["id"])
+            result.parent.mkdir(parents=True, exist_ok=True)
+            result.write_text(json.dumps(job))
+            notice = gate.inbox_write(root, None, job)
+            original = notice.read_bytes()
+            own = gate.inbox_write(root, sid, dict(id="20261218-101113-8", exit=0, repo=str(repo)))
+            lines = hooks._gate_lines({"session_id": sid}, child, event, {}, event == "UserPromptSubmit")
+            binding.checkpoint(first, progress="verify")
+            exit_child(proc)
+        successor = binding.rotate(first)
+        assert binding.job_evidence(successor) == [
+            dict(job_id=job["id"], branch="topic", expected_sha=job["head"], state="finished", exit=0)]
+        assert notice.read_bytes() == original
+        assert not own.exists()
+        assert len(lines) == 1 and "20261218-101113-8" in lines[0]
+        binding.stop()
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("change", [
+    "session", "conflict", "other", "subdirectory", "root", "unborn", "rotated", "stopped", "unconfirmed",
+])
+def test_private_job_cannot_escape_the_active_binding(brief, host, change):
+    repo, source = brief
+    if change == "unborn":
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    else:
+        setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    target = repo
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        first = binding.claim
+        child = binding.job_environment(first, os.environ)
+
+        def refused():
+            with pytest.raises(gate.GateError, match="private assignment"):
+                gate.enqueue(root, target, ["fixture"], child, [], 60, "", "session",
+                             1800000000, named=change == "session")
+            assert gate.entries(root, strict=True) == []
+
+        with reserved(binding, first) as (proc, pipe):
+            if change == "unconfirmed":
+                refused()
+            binding.acknowledge(first, proc, pipe)
+            if change == "conflict":
+                gate.write_sitting(root, binding.job_address, "second", 1800000000)
+            elif change == "other":
+                target = repo.parent / "other"
+                target.mkdir()
+                setup_repo(target)
+            elif change == "subdirectory":
+                target = repo / "subdirectory"
+                target.mkdir()
+            elif change == "root":
+                root = repo.parent / "other-state"
+            if change not in ("rotated", "stopped", "unconfirmed"):
+                refused()
+            if change == "rotated":
+                binding.checkpoint(first, progress="continue")
+            exit_child(proc)
+        if change == "rotated":
+            second = binding.rotate(first)
+            with reserved(binding, second) as (proc, pipe):
+                binding.acknowledge(second, proc, pipe)
+                refused()
+                exit_child(proc)
+        binding.stop()
+    if change == "stopped":
+        refused()
+
+
+@pytest.mark.parametrize("change", ["stop", "conflict"])
+def test_private_route_is_rechecked_under_the_queue_lock(brief, change):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, "codex", source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+
+            def while_locked():
+                if change == "stop":
+                    assert binding.stop() is proc
+                else:
+                    gate.write_sitting(root, binding.job_address, "second", 1800000000)
+
+            with pytest.raises(gate.GateError, match="private assignment"):
+                gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session",
+                             1800000000, unless=while_locked)
+            assert not (gate.gate_dir(root) / "counter").exists()
+            assert not gate.entries(root, strict=True)
+            exit_child(proc)
+        binding.stop()
+
+
+@pytest.mark.parametrize("transition", ["rotate", "finish"])
+def test_old_generation_cannot_queue_during_final_capture(brief, monkeypatch, transition):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, "codex", source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            if transition == "rotate":
+                binding.checkpoint(claim, progress="verify")
+            exit_child(proc)
+        capture = binding._capture
+
+        def late_job():
+            jobs = capture()
+            with pytest.raises(gate.GateError, match="private assignment"):
+                gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session", 1800000000)
+            return jobs
+
+        with monkeypatch.context() as patch:
+            patch.setattr(binding, "_capture", late_job)
+            getattr(binding, transition)(claim)
+        assert not (gate.gate_dir(root) / "counter").exists()
+        assert gate.entries(root, strict=True) == []
+        binding.stop()
+
+
+@pytest.mark.parametrize("transition", ["rotate", "finish", "stop"])
+def test_final_capture_waits_for_admitted_job_publication(brief, monkeypatch, transition):
+    repo, source = brief
+    head = setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, "claude", source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            if transition == "rotate":
+                binding.checkpoint(claim, progress="verify")
+            write = gate._write_private
+
+            def finalize():
+                if transition == "stop":
+                    binding.stop()
+                else:
+                    getattr(binding, transition)(claim)
+
+            def after_admission(path, text):
+                if path.parent == gate._queue(root):
+                    exit_child(proc)
+                    with pytest.raises(assignment.Refused, match="job"):
+                        finalize()
+                write(path, text)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(gate, "_write_private", after_admission)
+                job = gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session", 1800000000)
+        finalize()
+        record = json.loads((root / "assignments" / claim.assignment / "binding.json").read_bytes())
+        assert record["jobs"] == [dict(job_id=job["id"], branch="topic", expected_sha=head)]
+        assert record["status"] == {"rotate": "bound", "finish": "complete", "stop": "stopped"}[transition]
+        binding.stop()
+
+
+def test_failed_queue_write_releases_private_admission(brief, monkeypatch):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, "codex", source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            write = gate._write_private
+
+            def fail_job(path, text):
+                if path.parent == gate._queue(root):
+                    raise OSError("write failed")
+                write(path, text)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(gate, "_write_private", fail_job)
+                with pytest.raises(OSError, match="write failed"):
+                    gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session", 1800000000)
+            exit_child(proc)
+        binding.finish(claim)
+        assert not gate.entries(root, strict=True)
+
+
+@pytest.mark.parametrize("phase", ["acknowledged", "checkpoint", "successor"])
+@pytest.mark.parametrize("change", ["brief", "revision", "progress", "generation", "missing"])
+def test_private_queue_requires_current_inputs(brief, phase, change):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, "codex", source) as binding:
+        claim = binding.claim
+        if phase == "successor":
+            with reserved(binding, claim) as (proc, pipe):
+                binding.acknowledge(claim, proc, pipe)
+                binding.checkpoint(claim, progress="verify")
+                exit_child(proc)
+            claim = binding.rotate(claim)
+        child = binding.job_environment(claim, os.environ)
+        folder = root / "assignments" / claim.assignment
+        path = folder / "binding.json"
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            if phase == "checkpoint":
+                binding.checkpoint(claim, progress="verify")
+
+            def change_inputs():
+                record = json.loads(path.read_bytes())
+                if change == "brief":
+                    (folder / "brief").write_text("different goal")
+                elif change == "progress" and phase != "acknowledged":
+                    (folder / "progress-1").write_text("different progress")
+                else:
+                    if change == "revision":
+                        record["revision"] = "0" * 64
+                    elif change == "missing":
+                        del record["progress"]
+                    elif change == "generation":
+                        record["progress"] = dict(record["progress"] or {}, generation=True)
+                    else:
+                        record["progress"] = []
+                    path.write_text(json.dumps(record))
+
+            with pytest.raises(gate.GateError, match="private assignment"):
+                gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session",
+                             1800000000, unless=change_inputs)
+            assert not (gate.gate_dir(root) / "counter").exists()
+            assert not gate.entries(root, strict=True)
+            assert binding.stop() is proc
+            exit_child(proc)
+        with pytest.raises(assignment.Refused):
+            binding.stop()
+
+
+def test_queue_rechecks_binding_after_reading_brief(brief, monkeypatch):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, "claude", source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        path = root / "assignments" / claim.assignment / "binding.json"
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            read = assignment._read
+
+            def changed_record(fd, name, *args):
+                data = read(fd, name, *args)
+                if name == "brief":
+                    path.write_text("{}")
+                return data
+
+            with monkeypatch.context() as patch:
+                with pytest.raises(gate.GateError, match="private assignment"):
+                    gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session", 1800000000,
+                                 unless=lambda: patch.setattr(assignment, "_read", changed_record))
+            assert path.read_text() == "{}"
+            assert not (gate.gate_dir(root) / "counter").exists()
+            assert not gate.entries(root, strict=True)
+            exit_child(proc)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_private_admission_ends_with_the_supervisor(brief, host, checkpoint):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            if checkpoint:
+                binding.checkpoint(claim, progress="verify")
+            assert assignment.accepts_job(root, repo, child, binding.job_address)
+            exit_child(proc)
+        # Leave the durable marker for reconciliation without a final transition.
+    marker, = (root / "assignments").glob("active-*")
+    assert marker.read_text() == claim.assignment
+    with pytest.raises(gate.GateError, match="private assignment"):
+        gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session", 1800000000)
+    assert not (gate.gate_dir(root) / "counter").exists()
+    assert not gate.entries(root, strict=True)
+    assert marker.read_text() == claim.assignment
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("transition", ["finish", "stop", "rotate", "automatic"])
+def test_load_timeout_cannot_queue_a_retry_outside_the_assignment(brief, host, transition):
+    repo, source = brief
+    head = setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+
+    def submit(env):
+        return gate.enqueue(root, repo, ["fixture"], env, [], 60, "", "session",
+                            1800000000, rerun=True)
+
+    if transition == "automatic":
+        job = submit({"AGENTIK_HOST": host, "AGENTIK_CHAIN": "regular"})
+    else:
+        parent = dict(PATH=os.environ["PATH"], HOME=str(repo.parent),
+                      XDG_STATE_HOME=os.environ["XDG_STATE_HOME"])
+        with assignment.bind(repo, parent, host, source) as binding:
+            claim = binding.claim
+            env = binding.job_environment(claim, parent)
+            with reserved(binding, claim) as (proc, pipe):
+                binding.acknowledge(claim, proc, pipe)
+                job = submit(env)
+                if transition == "rotate":
+                    binding.checkpoint(claim, progress="verify")
+                exit_child(proc)
+            if transition == "stop":
+                binding.stop()
+            elif transition == "finish":
+                binding.finish(claim)
+            else:
+                successor = binding.rotate(claim)
+                assert [j["job_id"] for j in binding.job_evidence(successor)] == [job["id"]]
+
+    # The gate finishes an admitted job after the submitting generation exited.
+    original, = gate.entries(root, strict=True)
+    original.update(head=head, load={"start": [4]}, ceiling=4)
+    flake = gate.is_flake(original, 124, gate.entry_dir(root, job["id"]) / "log")
+    fx = gate.Fx(env={"HOME": str(repo.parent)}, post=lambda *a: pytest.fail("notification"))
+    result = gate._finish(root, fx, {}, original, 124, 1800000001, 1800000002, False, flake=flake)
+    queued = gate.entries(root, strict=True)
+    if transition == "automatic":
+        retry, = queued
+        assert retry["rerun_of"] == job["id"] and result["rerun"] == retry["id"]
+    else:
+        assert len(queued) == 0 and "rerun" not in result
+        assert result["exit"] == 124
+        notice = gate.chain_inbox(root, job["chain"]) / (job["id"] + ".json")
+        assert json.loads(notice.read_text())["exit"] == 124
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("change", ["status", "generation", "progress", "finish"])
+def test_ambiguous_binding_cannot_publish_a_private_job(brief, host, change):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        path = root / "assignments" / claim.assignment / "binding.json"
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+            binding.checkpoint(claim, progress="verify")
+            before = path.read_text()
+
+            def change_binding():
+                if change == "status":
+                    text = '{"status":"stopped",' + before[1:]
+                elif change == "generation":
+                    text = '{"generation":2,' + before[1:]
+                elif change == "progress":
+                    text = before.replace('"progress": {', '"progress": {"generation":2,')
+                else:
+                    text = before.replace('"on_finish": "pause"', '"on_finish": "continue"')
+                assert text != before
+                path.write_text(text)
+
+            with pytest.raises(gate.GateError, match="private assignment"):
+                gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session",
+                             1800000000, unless=change_binding)
+            assert not (gate.gate_dir(root) / "counter").exists()
+            assert not gate.entries(root, strict=True)
+            exit_child(proc)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("fault", [
+    "acknowledged", "progress", "checkpoint", "checkpoint-saved", "stopping", "complete", "bound",
+])
+def test_failed_publication_revokes_private_jobs_before_reaping(brief, host, fault, monkeypatch):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        marker, = (root / "assignments").glob("active-*")
+        publish = assignment._publish
+
+        def interrupted(directory, name, data):
+            label = "progress" if name.startswith("progress-") else json.loads(data)["status"]
+            if label != fault.split("-")[0]:
+                return publish(directory, name, data)
+            if fault in ("acknowledged", "checkpoint-saved"):
+                publish(directory, name, data)
+            raise OSError("interrupted publication")
+
+        with reserved(binding, claim) as (proc, pipe):
+            if fault != "acknowledged":
+                binding.acknowledge(claim, proc, pipe)
+                assert assignment.accepts_job(root, repo, child, binding.job_address)
+            if fault == "bound":
+                binding.checkpoint(claim, progress="verify")
+            if fault in ("complete", "bound"):
+                exit_child(proc)
+            with monkeypatch.context() as patch:
+                patch.setattr(assignment, "_publish", interrupted)
+                if fault == "stopping":
+                    assert binding.stop() is proc
+                else:
+                    with pytest.raises(OSError, match="interrupted publication"):
+                        if fault == "acknowledged":
+                            binding.acknowledge(claim, proc, pipe)
+                        elif fault == "bound":
+                            binding.rotate(claim)
+                        elif fault == "complete":
+                            binding.finish(claim)
+                        else:
+                            binding.checkpoint(claim, progress="verify")
+            with pytest.raises(assignment.Refused):
+                binding.context(claim)
+            with pytest.raises(gate.GateError, match="private assignment"):
+                gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session", 1800000000)
+            assert not (gate.gate_dir(root) / "counter").exists()
+            assert not gate.entries(root, strict=True)
+            if proc.poll() is None:
+                assert binding.stop() is proc
+                exit_child(proc)
+    assert marker.read_text() == claim.assignment
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_restore_after_failed_stop_cannot_reopen_admission(brief, host):
+    repo, source = brief
+    setup_repo(repo)
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source) as binding:
+        claim = binding.claim
+        child = binding.job_environment(claim, os.environ)
+        path = root / "assignments" / claim.assignment / "brief"
+        original = path.read_bytes()
+        with reserved(binding, claim) as (proc, pipe):
+            binding.acknowledge(claim, proc, pipe)
+
+            def stop_during_submission():
+                path.write_bytes(b"changed")
+                assert binding.stop() is proc
+                path.write_bytes(original)
+
+            with pytest.raises(gate.GateError, match="private assignment"):
+                gate.enqueue(root, repo, ["fixture"], child, [], 60, "", "session",
+                             1800000000, unless=stop_during_submission)
+            with pytest.raises(assignment.Refused):
+                binding.context(claim)
+            assert not (gate.gate_dir(root) / "counter").exists()
+            assert not gate.entries(root, strict=True)
+            exit_child(proc)

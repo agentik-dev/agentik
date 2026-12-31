@@ -8,7 +8,7 @@ package: the child-process module, a write-mode open, `os.open` and
 `os.replace` appear in this file alone.
 
 `run` refuses any program but `ps`, `git`, `agentik-agents`, `lsof`,
-`agentik-harness`, `agy`, `df` and `agentik-spec`, named bare and found on PATH. Of git it allows the verbs `log`, `status` (with
+`agentik-harness`, `agy`, `df`, `agentik-spec` and `agentik-session`, named bare and found on PATH. Of git it allows the verbs `log`, `status` (with
 `--no-optional-locks` before it and `--porcelain` after it), `worktree list` and
 `rev-parse`, each with the options listed below; before the verb only `-C <dir>`,
 `--no-optional-locks` and `--no-pager`, so no `-c` sets a configured program; and
@@ -20,22 +20,26 @@ runs (`ALLOWED_ARGV`): an extra, missing or reordered argument is refused,
 absolute mount path and `DIR` for an absolute folder with no control character. Of
 `agentik-spec` it allows two reads that write nothing, `agentik-spec status --check
 --json --repo <dir>` and `agentik-spec status --json --repo <dir>`. A child gets no stdin and a timeout;
-on the timeout `subprocess` ends that child, the one signal this package ever
-causes, and only to a child it started.
+on timeout or overflow only the child this package started is terminated.
 
 `write`, `append` and `make_dir` refuse any path that does not resolve inside the
 observer's own state root, a symlink that leads out included: never a repo, a
 worktree, or another tool's state root.
 """
 import collections
+import errno
+import fcntl
 import os
 import re
+import selectors
+import time
 import subprocess
 import tempfile
+import threading
 
 from observer import roots
 
-PROGRAMS = ("ps", "git", "agentik-agents", "lsof", "agentik-harness", "agy", "df", "agentik-spec")
+PROGRAMS = ("ps", "git", "agentik-agents", "lsof", "agentik-harness", "agy", "df", "agentik-spec", "agentik-session")
 TIMEOUT = 20
 TAIL_CAP = 65536
 HEAD_CAP = 32768
@@ -69,6 +73,7 @@ ALLOWED_ARGV = {
     "agentik-harness": [["agentik-harness", "band", "--refresh", "--json"]],
     "agy": [["agy", "usage", "--json"]],
     "df": [["df", "-Pk", MOUNT]],
+    "agentik-session": [["agentik-session", "status", "--all", "--host", "codex", "--json"]],
     "agentik-spec": [["agentik-spec", "status", "--check", "--json", "--repo", DIR],
                      ["agentik-spec", "status", "--json", "--repo", DIR]],
 }
@@ -179,7 +184,8 @@ def _check_git(args):
         if not rest or rest[0] != "list":
             raise GuardError("refused: git worktree %s; only list" % (rest[0] if rest else "(none)"))
         _check_options("worktree list", rest[1:], WORKTREE_LIST_OPTIONS)
-    # rev-parse reads only; its options pass
+    elif list(rest) != ["--show-toplevel"]:
+        raise GuardError("refused: only git rev-parse --show-toplevel")
 
 
 def _check_options(verb, args, allowed):
@@ -199,6 +205,38 @@ def _check_options(verb, args, allowed):
         i += 1
 
 
+SESSION_CAP = 1 << 20
+
+
+def _session_read(argv, timeout, env):
+    """Limit the optional Session listing while reading. Never accept a prefix."""
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env) as child:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(child.stdout, selectors.EVENT_READ)
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0 or not ready.select(left):
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    chunk = os.read(child.stdout.fileno(), min(TAIL_CAP, SESSION_CAP + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > SESSION_CAP:
+                        return Result(125, "", "Session listing too large")
+            code = child.wait(timeout=max(0, deadline - time.monotonic()))
+            try:
+                return Result(code, data.decode("utf-8"), "")
+            except UnicodeError:
+                return Result(125, "", "invalid Session listing")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 def run(argv, timeout=TIMEOUT):
     """Run an allowed child: Result(code, out, err), text, decoded with replacement.
 
@@ -210,6 +248,8 @@ def run(argv, timeout=TIMEOUT):
     if argv[0] == "git":
         env.update(GIT_ENV)
     try:
+        if argv[0] == "agentik-session":
+            return _session_read(argv, timeout, env)
         done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, errors="replace", timeout=timeout, env=env)
     except FileNotFoundError:
@@ -278,13 +318,45 @@ def write(path, text):
 APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
 
 
+# Recovery is local to this process. Keep the write-only contract even after
+# a short write. A replacement or another writer's append retires the marker.
+_APPEND_LOCK = threading.Lock()
+_fragments: dict[str, tuple[int, int, int]] = {}
+
+
+def _append_lines(fd, target, data):
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        st = os.fstat(fd)
+        identity = (st.st_dev, st.st_ino, st.st_size)
+        if _fragments.get(target) == identity:
+            data = b"\n" + data
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            count = os.write(fd, view[offset:])
+            if count == 0:
+                raise OSError(errno.EIO, "record append made no progress")
+            offset += count
+            if offset == len(view) or data[offset - 1] == ord("\n"):
+                _fragments.pop(target, None)
+            else:
+                _fragments[target] = (st.st_dev, st.st_ino, st.st_size + offset)
+        os.fsync(fd)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def append(path, text):
     """Add text at the end of a file inside the observer's state root.
 
     The file opens with `O_APPEND` (created 0o644 when absent, its folder through
     `make_dir`), so every write lands after whatever another writer added; it is
     never read, truncated or replaced. The text goes in one write, looping on a
-    short one, then the file is fsynced. Returns the resolved path.
+    short one under a file lock, then the file is fsynced. If a short write
+    leaves a partial line, the next append by this process separates it
+    with a newline while the same file still ends there. Returns the
+    resolved path.
 
     It opens the path `_inside` resolved, with `O_NOFOLLOW`, which refuses a
     symlink at the last path component only: the folders above it were
@@ -295,12 +367,11 @@ def append(path, text):
         raise TypeError("append takes text")
     target = _inside(path, _root())
     make_dir(os.path.dirname(target))
-    data = memoryview(text.encode("utf-8"))
+    data = text.encode("utf-8")
     fd = os.open(target, APPEND_FLAGS, 0o644)
     try:
-        while data:
-            data = data[os.write(fd, data):]
-        os.fsync(fd)
+        with _APPEND_LOCK:
+            _append_lines(fd, target, data)
     finally:
         os.close(fd)
     return target

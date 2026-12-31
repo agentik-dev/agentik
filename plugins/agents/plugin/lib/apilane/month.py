@@ -10,6 +10,7 @@ import json
 import os
 
 from apilane import ledger
+from apilane.fs import atomic_write
 
 SAID = "month.json"
 LEVELS = (80, 100)
@@ -64,13 +65,10 @@ def mark(roots, levels, now=None):
     if not levels:
         return
     day = ledger.utcnow(now).strftime("%Y-%m-%d")
-    said = sorted(set(_said(roots, day)) | set(levels))
     path = os.path.join(roots.state, SAID)
-    tmp = path + ".tmp"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump({"day": day, "said": said}, fh)
-        os.replace(tmp, path)
+        with ledger.locked(roots):
+            said = sorted(set(_said(roots, day)) | set(levels))
+            atomic_write(path, json.dumps({"day": day, "said": said}).encode())
     except OSError:
-        pass
+        pass  # Notices are advisory. A failed mark can cause another notice.

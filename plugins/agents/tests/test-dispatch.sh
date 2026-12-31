@@ -5,10 +5,20 @@
 # nothing is spent.
 set -u
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
-D="$(mktemp -d)"
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 2
+scratch() {
+  local work
+  work="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || return 2
+  [[ $work == "$base"/agentik.?????????? && -d $work && ! -L $work && -O $work ]] || return 2
+  [[ "$(CDPATH= cd -- "$work" && pwd -P)" == "$work" ]] || return 2
+  printf '%s\n' "$work"
+}
+D="$(scratch)" || exit 2
+trap 'rm -rf "${D:?}"' EXIT
 # F holds the fanout cases' PATH folders, outside the dispatcher's own folder D (packet al0)
-F="$(mktemp -d)"
-trap 'rm -r "${D:?}" "${F:?}"' EXIT
+F="$(scratch)" || exit 2
+[[ $F != "$D" ]] || exit 2
+trap 'rm -rf "${D:?}" "${F:?}"' EXIT
 cp "$REPO/plugin/lib/agentik-agents" "$D/"
 # the version is plugin.json's, the one pin: a frozen tree holds a copy beside the dispatcher (a-s18)
 cp "$REPO/plugin/.claude-plugin/plugin.json" "$D/plugin.json"

@@ -16,6 +16,7 @@ import urllib.request
 
 from . import drivers
 from .band import (
+    extract_launch_id,
     handover_unattached_minutes,
     is_interactive_wrapper,
     modify_meter,
@@ -53,7 +54,32 @@ HANDOVER_HEADINGS = ("## Goal", "## Completed", "## Working tree and branches", 
 DONE_NEXT_ACT_PREFIXES = ("no pending work", "none", "nothing pending")
 
 
-def _next_act(path, include_subheadings=False, *, require_prose=False):
+def _unattended_prose(text):
+    """Remove indented examples before headings can break a checklist or section."""
+    from agentik_core import continuity
+    lines = []
+    task_column = None
+    for raw in text.splitlines():
+        line = raw.expandtabs(4)
+        # A code example can contain a heading or even a fence opener.
+        if line.startswith("    "):
+            lines.append("")
+            continue
+        if task_column is not None and line.startswith(" " * task_column):
+            # A nested heading must not reset the shared checklist parser.
+            if re.match(r"^ *#{1,6}(?:\s|$)", line):
+                lines.append("")
+                continue
+        elif line.strip():
+            # Measure the content column as continuity does, after RESPAWN.
+            item = re.sub(r"^RESPAWN\b[:.]?\s*", "", line)
+            task = re.match(r"^ *(?:[-*+]|\d+[.)])\s+(\[[ xX]\])\s+\S", item)
+            task_column = task.start(1) if task else None
+        lines.append(line)
+    return continuity.prose("\n".join(lines))
+
+
+def _next_act(path, include_subheadings=False, *, require_prose=False, unattended=False):
     """Read the body of the first Next act section."""
     if not path or not os.path.isfile(path):
         return ""
@@ -62,20 +88,40 @@ def _next_act(path, include_subheadings=False, *, require_prose=False):
             text = fh.read()
     except OSError:
         return ""
-    end = r"^#{1,2}\s+" if include_subheadings else r"^#{1,6}\s+"
+    from agentik_core import continuity
+    heading = re.compile(r"^##\s+Next act\s*$", re.IGNORECASE)
+    original = text
+    if unattended:
+        # Fenced examples may themselves contain Next act or section headings.
+        text = _unattended_prose(text)
+    end = r"^#{1,2}\s+" if include_subheadings or unattended else r"^#{1,6}\s+"
     in_next = False
     body_lines = []
     for line in text.splitlines():
         stripped = line.strip()
         if not in_next:
-            if re.match(r"^##\s+Next act\s*$", stripped, re.IGNORECASE):
+            if heading.match(stripped):
                 in_next = True
             continue
         if re.match(end, stripped):
             break
         body_lines.append(line)
-    from agentik_core import continuity
     body = "\n".join(body_lines)
+    if unattended:
+        if require_prose and not in_next:
+            # A bare title is a legacy handover. Once example data is
+            # present, require actual prose outside it.
+            hidden = original.split() != text.split()
+            has_prose = any(line.strip() and not re.match(r"^#{1,6}(?:\s|$)", line.strip())
+                            for line in text.splitlines())
+            hidden_heading = any(heading.match(line.strip()) for line in original.splitlines())
+            if hidden and (not has_prose or hidden_heading):
+                raise ValueError("Give an authorized next step outside checklists and examples")
+        # Headings alone cannot authorize a task or certify completion.
+        prose = "\n".join(line for line in body_lines if not re.match(r"^#{3,6}\s+", line.strip()))
+        if require_prose and in_next and (not prose.strip() or (waiting_act(prose) and not waiting_act(body))):
+            raise ValueError("Next act needs an authorized next step or a complete marker")
+        return body.strip().lower()
     action = continuity.prose(body).strip().lower()
     if require_prose and body.strip() and not action:
         raise ValueError("Next act contains only checklist or example data. Give an authorized next step")
@@ -705,6 +751,7 @@ def cmd_respawn(args, out, err):
                 "handed_over_at": rec_ep,
                 "fallback_command": None,
                 "handover_error": None,
+                "handover_error_launch_id": None,
             }, env=env)
     if prior_succ and not force:
         err.write(
@@ -731,11 +778,14 @@ def cmd_respawn(args, out, err):
     supervised = mode == "interactive" and live_sup
     try:
         act = "" if done_flag else _next_act(source_path, include_subheadings=supervised,
-                                              require_prose=True)
+                                              require_prose=True, unattended=mode == "unattended")
     except ValueError as exc:
         err.write("respawn: %s\n" % exc)
         return 2
-    auto_done = not force and not supervised and _done_prefix(act)
+    # Manual interactive sessions retain prefix completion. Unattended sessions
+    # also require a whole marker, without adding interactive waiting phrases.
+    auto_done = (not force and not supervised and _done_prefix(act)
+                 and (mode != "unattended" or waiting_act(act)))
     if done_flag or auto_done:
         now = round(time.time(), 3)
         if not args.dry_run and cid:
@@ -747,6 +797,7 @@ def cmd_respawn(args, out, err):
                 "successor_attached_at": None,
                 "fallback_command": None,
                 "handover_error": None,
+                "handover_error_launch_id": None,
             }
             if source_path is not None:
                 fields["handover_path"] = source_path
@@ -850,6 +901,8 @@ def cmd_respawn(args, out, err):
                 "handover_mode": mode,
                 "fallback_command": fallback,
                 "handover_error": str(why)[:300],
+                # A later launch may refresh the meter's ordinary launch_id.
+                "handover_error_launch_id": extract_launch_id(env),
             }, env=env)
         if args.json:
             doc = dict(plan)
@@ -898,6 +951,7 @@ def cmd_respawn(args, out, err):
             "handed_over_at": now,
             "fallback_command": None,
             "handover_error": None,
+            "handover_error_launch_id": None,
         }, env=env)
     if pred_update:
         _, upd_err = call_conversation_service("UpdateConversation", pred_update, env=env)
@@ -941,6 +995,7 @@ _HANDOVER_CLEAR_KEYS = (
     "handover_kind",
     "fallback_command",
     "handover_error",
+    "handover_error_launch_id",
     "stale_wakeup_steps",
 )
 

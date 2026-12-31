@@ -475,7 +475,7 @@ def charter_in(records, name):
         return None, None
     try:
         return SITTINGS + best[2], read_text(os.path.join(folder, best[2]))
-    except (OSError, UnicodeError):
+    except Refusal:
         return SITTINGS + best[2], ""
 
 

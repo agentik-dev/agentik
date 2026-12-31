@@ -6,10 +6,19 @@ import (
 	"path/filepath"
 	"sort"
 	"syscall"
+	"time"
 )
 
 // OSFS is the machine's file system.
 type OSFS struct{}
+
+func (OSFS) ModTime(p string) (time.Time, error) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
+}
 
 func (OSFS) ReadFile(p string) ([]byte, error) { return os.ReadFile(p) }
 func (OSFS) WriteFile(p string, data []byte, perm fs.FileMode) error {

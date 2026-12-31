@@ -2,6 +2,7 @@ package night_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -48,19 +49,29 @@ func TestReportNoHomePath(t *testing.T) {
 	wt := filepath.Join(w.root, ".claude", "worktrees", "r1")
 	os.MkdirAll(filepath.Join(wt, "history", "sittings"), 0o755)
 	charter := "# Sitting\n\n## Handover\n- decide: the tree at " + wt + " and " + home + "/.config\n\n## Next act\n- exit line: done\n"
-	os.WriteFile(filepath.Join(wt, "history", "sittings", "2026-09-22-1.md"), []byte(charter), 0o644)
+	name := "2026-09-22-1 notes\tα\npart.md"
+	if err := os.WriteFile(filepath.Join(wt, "history", "sittings", name), []byte(charter), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	gitIn(t, wt, "add", ".")
 	gitIn(t, wt, "commit", "-qm", "charter")
 
 	lines := w.ledger.Written()
+	t.Setenv("PATH", t.TempDir()) // only the pinned Git can fetch the charter
 	r := night.BuildReport(lines, n.ID)
 	if len(r.Handovers) != 1 || !strings.Contains(r.Handovers[0].Text, "decide: the tree") || strings.Contains(r.Handovers[0].Text, "exit line") {
 		t.Fatalf("handovers %+v", r.Handovers)
+	}
+	if got := r.Handovers[0].Path; got != "history/sittings/"+name {
+		t.Fatalf("charter path %q", got)
 	}
 	if len(r.Sittings) != 2 || !reflect.DeepEqual(r.Waiting, []string{"r1 (off main)"}) || r.Stopped.Reason != "queue-empty" {
 		t.Fatalf("report %+v", r)
 	}
 	md := string(night.Markdown(r, night.RootOf(lines, n.ID), home))
+	if !strings.Contains(md, fmt.Sprintf("\n### r1: %q\n", r.Handovers[0].Path)) {
+		t.Fatalf("charter path split the heading:\n%s", md)
+	}
 	if strings.Contains(md, home) || strings.Contains(md, w.root) {
 		t.Fatalf("a home path in the report:\n%s", md)
 	}

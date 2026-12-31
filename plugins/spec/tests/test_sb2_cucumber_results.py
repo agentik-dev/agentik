@@ -254,6 +254,28 @@ class Reader(Fixture):
                                         step("Then ", "it holds", 9, status({7: value}, 7))])]}])
                 self.assertEqual(found, [Result("features/notes.feature", 7, False)])
 
+    def test_step_hooks_and_element_status_contribute_to_the_verdict(self):
+        self.fixture()
+        ok = {"result": PASSED}
+        bad = {"result": {"status": "ambiguous"}}
+        for name, element, passed in (
+                ("before", self.element(steps=[dict(ok, before=[bad])]), False),
+                ("after", self.element(steps=[dict(ok, after=[bad])]), False),
+                ("unknown", self.element(steps=[dict(ok, after=[{}])]), False),
+                ("explicit failure", self.element(status="failed"), False),
+                ("hidden only", self.element(steps=[dict(ok, hidden=True)]), False),
+                ("hooks only", self.element(steps=[dict(ok, keyword="Before "),
+                                                   dict(ok, keyword="After ")]), False),
+                ("complete", self.element(status="passed", steps=[
+                    dict(ok, before=[ok], after=[ok])]), True)):
+            with self.subTest(name):
+                self.assertEqual(self.read([{"uri": "x.feature", "elements": [element]}]),
+                                 [Result("x.feature", 7, passed)])
+        background = self.element(type="background", line=4, steps=[dict(ok, after=[bad])])
+        self.assertEqual(self.read([{"uri": "x.feature", "elements": [
+            background, self.element(), self.element(line=12)]}]),
+            [Result("x.feature", 7, False), Result("x.feature", 12, True)])
+
     def test_r1_hooks_backgrounds_and_empty_tests(self):
         self.fixture()
         failed = {"result": {"status": "failed"}}
@@ -283,6 +305,14 @@ class Reader(Fixture):
              Result("y.feature", 7, True)])
 
     CASES = (("invalid JSON", b"[{]", "not JSON"),
+                 ("NaN", b'[{"uri":"x","duration":NaN}]', "not JSON"),
+                 ("positive infinity", b'[{"uri":"x","extra":[Infinity]}]', "not JSON"),
+                 ("negative infinity", b'[{"uri":"x","extra":-Infinity}]', "not JSON"),
+                 ("duplicate uri", b'[{"uri":"x","uri":"y"}]', "duplicate"),
+                 ("escaped duplicate line",
+                  br'[{"uri":"x","elements":[{"line":1,"l\u0069ne":2}]}]', "duplicate"),
+                 ("duplicate steps", b'[{"uri":"x","elements":[{"line":1,'
+                  b'"steps":[{"result":{"status":"failed"}}],"steps":[]}]}]', "duplicate"),
                  ("100,000 nested [", b"[" * 100000, "nested too deep"),
                  ("a non-UTF-8 byte", b'[{"uri": "\xff", "elements": []}]', "not UTF-8"),
                  ("a top-level object", {"uri": "x"}, "the top level is no array"),
@@ -302,6 +332,10 @@ class Reader(Fixture):
                  ("steps that is a string",
                   [{"uri": "x", "elements": [{"line": 3, "steps": "passed"}]}],
                   "holds steps that is no list"),
+                 ("invalid step hook list", [{"uri": "x", "elements": [
+                     {"line": 3, "steps": [{"after": {}}]}]}], "step 1 holds after that is no list"),
+                 ("invalid step hook", [{"uri": "x", "elements": [
+                     {"line": 3, "steps": [{"before": [None]}]}]}], "non-object in before"),
                  ("before that is an object",
                   [{"uri": "x", "elements": [{"line": 3, "before": {}}]}],
                   "holds before that is no list"))
@@ -680,6 +714,19 @@ class FixRound1(Fixture):
                 self.assertEqual(err.count("\n"), 2 if name == "no test" else 3, err)
                 os.chdir(self.tmp)
                 subprocess.run(["rm", "-rf", self.repo], check=True)
+
+    def test_invalid_file_uri_is_one_refusal(self):
+        self.fixture()
+        for uri in ("file://[bad/diag.feature", "file:features/di\nag.feature",
+                    "file:features/%ff.feature", "file://elsewhere/diag.feature",
+                    "file://localhost:7/diag.feature", "file://other@localhost/diag.feature"):
+            with self.subTest(uri=uri):
+                given = self.report("bad.json", [{"uri": uri, "elements": [{"line": 7}]}])
+                code, out, err = self.run_cli("trace", "--results", given)
+                self.assertEqual(code, 2, out + err)
+                self.assertNotIn("other@localhost", err)
+                self.assertIn("invalid file URI", err)
+                self.assertEqual(len(err.splitlines()), 1)
 
     def test_b2_a_uri_no_path_can_hold_is_one_note(self):
         self.fixture()

@@ -388,16 +388,23 @@ def problems(path, verb):
         return [str(exc)]
     name = display(target)
     found = []
-    if os.path.exists(target):
+    try:
         with open(target, "rb") as handle:
-            if b"\r\n" in handle.read():
-                # s4f2 R6: the render writes LF; `read_text` would hide a CRLF file
-                found.append("%s differs from its render from the log: its lines end in "
-                             "CRLF, and the render's in LF." % name)
-    # s4f2 R6: the file named by its path, which may be in a records folder elsewhere
+            raw = handle.read()
+        text = raw.decode("utf-8")
+    except FileNotFoundError:
+        text = ""
+    except UnicodeDecodeError as exc:
+        return ["%s: not UTF-8 at byte %d" % (name, exc.start + 1)]
+    except OSError as exc:
+        return ["%s: unreadable: %s" % (name, exc)]
+    if "\r\n" in text:
+        found.append("%s differs from its render from the log: its lines end in "
+                     "CRLF, and the render's in LF." % name)
+    # Keep the universal newlines that read_text supplied to the lint.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return found + [name + problem[len(NAME):] if problem.startswith(NAME + " differs")
-                    else problem for problem in preferences.lint(
-                        read_text(target) if os.path.exists(target) else "", events)]
+                    else problem for problem in preferences.lint(text, events)]
 
 
 def in_order(state):

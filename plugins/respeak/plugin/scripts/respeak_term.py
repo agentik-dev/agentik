@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Shared `agentik_term` helpers for `agentik-respeak` CLI scripts (Python 3.9+ stdlib)."""
+import io
 import json
 import os
 import sys
@@ -39,6 +40,19 @@ def make_term(flags=None, env=None, out=None, err=None):
         accessible=bool(f.get("accessible", False)),
         accessible_env="RESPEAK_ACCESSIBLE",
     )
+
+
+def capture(mode: term.Mode):
+    """Render to memory with a caller's screen, color and character choices."""
+    class Output(io.StringIO):
+        def isatty(self):
+            return mode.surface == term.SURFACE_SCREEN
+
+    out = Output()
+    renderer = term.Term(out=out, err=io.StringIO(), env={"LANG": "C.UTF-8"},
+                         accessible=not mode.redraw, ascii_mode=mode.ascii,
+                         force_color=mode.color, no_color=not mode.color, tier=mode.tier)
+    return renderer, out
 
 
 def refuse(t, label, why, fix="", rows=(), state="refused", exit_code=2):

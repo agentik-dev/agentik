@@ -29,6 +29,11 @@ This catalogue is the tool's own, not a vendored copy: scripts/sync wrote it onc
 - `usage.review_out`: agentik-consult: review: the output folder {path} is inside the repo under review {repo}; name one outside it with --out; nothing was run
 - `usage.review_out_file`: agentik-consult: review: the output folder {path} is a file; nothing was run
 - `usage.review_out_none`: agentik-consult: review: no output folder: give --out, or set HOME or XDG_STATE_HOME to an absolute path; nothing was run
+- `review.one`: Review of 1 file via {detail}
+- `review.many`: Review of {count} files via {detail}
+- `review.route.found`: {exe}. Harness selects the host and model at run time.
+- `review.route.missing`: {exe} is unavailable. The command is not on PATH.
+- `review.route.inside_review`: {exe} is blocked. The command is inside a folder under review.
 - `review.dry`: {file}: {kind}, rubric {rubric}, prompt {bytes} B (~{tokens} tokens): {command}
 - `review.dry_audit`: {file}: audit {command}: {state}
 - `review.out_dry`: output folder, not created in a dry run: {path}

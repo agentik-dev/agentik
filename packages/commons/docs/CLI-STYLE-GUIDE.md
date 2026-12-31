@@ -226,6 +226,8 @@ Multi-verb CLIs avoid dumping hundreds of lines of reference prose when invoked 
 
 ### 5.1 Screen prose rules (`templates/screen.yaml` and `scripts/screenlines`)
 
+Both `--corpus` and `--overlay` accept the two-space YAML subset in the template or UTF-8 JSON with the same fields. Use JSON for generated rules or strings that need escaping. A version 1 document has a `categories` object. Each category has an `entries` array. Give each rule a unique `id`, a `pattern` or literal `phrase`, and a `severity` of `error` or `warn`. Optional `exceptions` list regular expressions that exempt a whole line.
+
 Every line printed to a human terminal obeys seven conciseness rules:
 
 1. **One fact per row (`point1_two_facts`)**: no `; ` chains and no `, and` / `, but` / `, so` compound clauses; split two facts into two labeled rows.

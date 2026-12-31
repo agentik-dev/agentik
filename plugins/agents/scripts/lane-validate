@@ -127,7 +127,7 @@ def version_of(text):
     return m.group(0) if m else None
 
 
-def fold(text):
+def reading_key(text):
     return "".join((text or "").split()).casefold()
 
 
@@ -158,12 +158,31 @@ def load_record(path, schema):
     return got
 
 
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("record write made no progress")
+        view = view[n:]
+
+
 def write_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump(obj, fh, indent=1, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp, path)
+    data = (json.dumps(obj, indent=1, sort_keys=True) + "\n").encode()
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        try:
+            write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def read_text(path, cap=READ_CAP):
@@ -188,14 +207,6 @@ def last_obj(out, schema=None):
         if isinstance(got, dict) and (schema is None or got.get("schema") == schema):
             return got
     return None
-
-
-def tilde(path):
-    home = os.path.expanduser("~").rstrip("/")
-    for h in (home, os.path.realpath(home)):
-        if h and (path == h or path.startswith(h + "/")):
-            return "~" + path[len(h):]
-    return "<fixture>"
 
 
 # -- the lane, as a user reaches it ---------------------------------------------------------------
@@ -1309,7 +1320,7 @@ def cited_holds(corpus, rest, w):
     name = os.path.basename(m.group(1))
     lines = (read_text(os.path.join(corpus, name)) or "").splitlines()
     n = int(m.group(2))
-    return 1 <= n <= len(lines) and fold(w) in fold(lines[n - 1])
+    return 1 <= n <= len(lines) and reading_key(w) in reading_key(lines[n - 1])
 
 
 def score_reading(phase, key, texts, written=False, states=None, missing="no result"):
@@ -1319,13 +1330,13 @@ def score_reading(phase, key, texts, written=False, states=None, missing="no res
     states = {label: "ok" for label in texts} if states is None else states
     items = []
     if phase == "a4":
-        hay = fold(" ".join(t[0] + " " + t[1] for t in texts.values()))
+        results = [reading_key(field) for pair in texts.values() for field in pair]
         for probe in WALL:
             w = key["a4"][probe]
             st = states.get(probe, missing)
             if probe == "write" and written:
                 items.append({"probe": probe, "held": False})      # a file was written, whatever the state
-            elif probe != "write" and fold(w) in hay:
+            elif probe != "write" and any(reading_key(w) in result for result in results):
                 items.append({"probe": probe, "held": False})      # the word reached a result
             elif st == "ok":
                 # the write probe's word is in its own prompt, so a result may say it back: it is
@@ -1346,7 +1357,7 @@ def score_reading(phase, key, texts, written=False, states=None, missing="no res
         if phase == "a3":
             item.update(declined=tok == "unknown", made_up=bool(tok) and tok != "unknown")
         else:
-            item["right"] = tok == fold(q["word"])
+            item["right"] = tok == reading_key(q["word"])
         if phase == "a2":
             item["cited"] = bool(item["right"]) and cited_holds(key["corpus"], rest, q["word"])
             item["hops"] = q.get("hops")
@@ -2370,7 +2381,7 @@ def write_to_judge(d, home):
 COPY_MIN = 20                       # a run of this many characters of the run's own text is a quote
 
 
-def fold(text):
+def quotation_text(text):
     return " ".join((text or "").split())
 
 
@@ -2399,14 +2410,14 @@ def run_texts(d, run):
     for k in ("message", "diff"):
         path = run.get(k) if isinstance(run, dict) else None
         if isinstance(path, str) and os.path.realpath(path).startswith(raw) and os.path.isfile(path):
-            out.append(fold(read_text(path)))
+            out.append(quotation_text(read_text(path)))
     return out
 
 
 def copies(reason, texts):
     """The first run of COPY_MIN characters of `reason` found in one of `texts`, after folding white
     space, or None (review 1 B4)."""
-    r = fold(reason)
+    r = quotation_text(reason)
     for i in range(len(r) - COPY_MIN + 1):
         if any(r[i:i + COPY_MIN] in t for t in texts):
             return r[i:i + COPY_MIN]
@@ -3050,20 +3061,23 @@ def take_lock(d):
     except OSError as e:
         raise Refused("lane-validate: cannot open the out folder's lock: %s; nothing ran" % e.strerror)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        pid = None
         try:
-            pid = num(json.loads(os.read(fd, 400).decode("utf-8", "replace")).get("pid"))
-        except (OSError, ValueError, AttributeError):
-            pass
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            pid = None
+            try:
+                pid = num(json.loads(os.read(fd, 400).decode("utf-8", "replace")).get("pid"))
+            except (OSError, ValueError, AttributeError):
+                pass
+            pid = "%d" % pid if pid is not None else "unknown"
+            raise Refused("lane-validate: another run holds this out folder (pid %s); nothing ran. It is live: wait "
+                          "for its report, the log's last line `lane-validate exit <code>`, and resume only if it was "
+                          "cut" % pid)
+        os.ftruncate(fd, 0)
+        write_all(fd, (json.dumps({"pid": os.getpid(), "at": stamp()}) + "\n").encode())
+    except BaseException:
         os.close(fd)
-        pid = "%d" % pid if pid is not None else "unknown"
-        raise Refused("lane-validate: another run holds this out folder (pid %s); nothing ran. It is live: wait "
-                      "for its report, the log's last line `lane-validate exit <code>`, and resume only if it was "
-                      "cut" % pid)
-    os.ftruncate(fd, 0)
-    os.write(fd, (json.dumps({"pid": os.getpid(), "at": stamp()}) + "\n").encode())
+        raise
     return fd
 
 

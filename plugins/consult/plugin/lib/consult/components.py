@@ -12,15 +12,29 @@ class Incomplete(Exception):
     """An input did not identify an unambiguous scan."""
 
 
-def _index(top, env, name):
+def _policy_index(top, env):
+    """Pin ownership and root exemptions from the same Git index read."""
+    entries = {"components.tsv": [], ".hygiene-allow": []}
+    code, listing = discover.git(top, env, "ls-files", "--stage", "-z", "--", *entries)
+    if code or (listing and not listing.endswith("\0")):
+        return {}
+    for entry in listing.split("\0")[:-1]:
+        # A directory in place of either file is invalid for that input only.
+        name = entry.partition("\t")[2].partition("/")[0]
+        if name not in entries:
+            return {}
+        entries[name].append(entry)
+    return entries
+
+
+def _index(top, env, name, entries):
     """Read one ordinary stage-zero blob by object ID, without filters."""
-    code, listing = discover.git(top, env, "ls-files", "--stage", "-z", "--", name)
-    if code:
+    if name not in entries:
         raise Incomplete("cannot read the Git index")
-    if not listing:
+    if not entries[name]:
         return None
-    match = re.fullmatch(r"100(?:644|755) ([0-9a-f]{40,64}) 0\t" + re.escape(name) + "\0", listing)
-    if not match:
+    match = re.fullmatch(r"100(?:644|755) ([0-9a-f]{40,64}) 0\t" + re.escape(name), entries[name][0])
+    if len(entries[name]) != 1 or not match:
         raise Incomplete("expected one regular indexed " + name)
     oid = match.group(1)
     code, size = discover.git(top, env, "--no-replace-objects", "cat-file", "-s", oid)
@@ -40,8 +54,10 @@ def _fold(name):
     return unicodedata.normalize("NFD", name).casefold()
 
 
-def manifest(top, env):
-    text = _index(top, env, "components.tsv")
+def manifest(top, env, entries=None):
+    if entries is None:
+        entries = _policy_index(top, env)
+    text = _index(top, env, "components.tsv", entries)
     if not text:
         raise Incomplete("missing indexed components.tsv")
     names, paths = set(), {}
@@ -129,13 +145,14 @@ def _scan(mod, top, prefix, owner, names, root_allow):
         if not prefix and hit["group"] == "sibling" and _names_only(mod, top, path, compiled, names):
             continue
         rows.append(("fail", "%s: %s, %s line(s)" % (path, hit["group"], hit["lines"]), None))
-    return table.Found(bool(rows), rows, "clean in this scope"), listed
+    return table.Found(bool(rows), rows, "clean in this scope"), listed, bool(private)
 
 
 def checks(repo, env, execute, row):
     """Run the bundled scanner per scope. Unverified scopes earn no file coverage."""
+    index = _policy_index(repo.top, env)
     try:
-        names, prefixes = manifest(repo.top, env)
+        names, prefixes = manifest(repo.top, env, index)
     except Incomplete as exc:
         names, prefixes = set(), []
         missing = str(exc)
@@ -146,12 +163,15 @@ def checks(repo, env, execute, row):
         return next((p for p in prefixes if path.startswith(p + "/")), "")
 
     completed = {}
+    generic = []
 
     def call(mod, run):
         prefix = run.about if run.about != "." else ""
         try:
-            allow = "" if prefix else _index(repo.top, env, mod.ALLOW_FILE) or ""
-            result, completed[prefix] = _scan(mod, repo.top, prefix, owner, names, allow)
+            allow = "" if prefix else _index(repo.top, env, mod.ALLOW_FILE, index) or ""
+            result, completed[prefix], private = _scan(mod, repo.top, prefix, owner, names, allow)
+            if not private:
+                generic.append(prefix or "repository root")
             return result
         except Incomplete as exc:
             raise table.Usage(str(exc)) from None
@@ -163,9 +183,9 @@ def checks(repo, env, execute, row):
             f.read.remove("hygiene")
     checker = table.Checker("hygiene", "components", table.runs_hygiene, (0,), (1,), None, call)
     rows = []
+    command = ["consult", "check", "--components", repo.top]
     for prefix in [""] + prefixes:
         reads = [f for f in repo.files if not f.records and owner(f.rel) == prefix]
-        command = ["consult", "check", "--components", repo.top]
         run = table.Run("hygiene", command, prefix or ".", [], script="hygiene")
         if not prefix and missing:
             rows.append(row(repo, run, "unknown", missing + ". Scanning without component scopes."))
@@ -184,4 +204,23 @@ def checks(repo, env, execute, row):
                                    "%d discovered file(s) missing from the hygiene scan. "
                                    "Check the working tree and run again." % missing_count))
         rows.extend(results)
+    current = _policy_index(repo.top, env)
+    if current != index:
+        # Keep the findings. A new manifest can reassign any file, while
+        # a new root allowlist alone cannot change component coverage.
+        all_scopes = current.get("components.tsv") != index.get("components.tsv")
+        for f in repo.files:
+            if "hygiene" in f.read and (all_scopes or not owner(f.rel)):
+                f.read.remove("hygiene")
+        rows = [r for r in rows if r["status"] != "ok" or (not all_scopes and r["file"] != ".")]
+        scope = "all scopes" if all_scopes else "the repository root"
+        summary = table.Run("hygiene", command, ".", [], script="hygiene")
+        rows.append(row(repo, summary, "unknown",
+                        "Indexed hygiene policy changed or became unreadable. Check %s again." % scope))
+    if generic:
+        # The bundled checker writes a diagnostic to its captured stderr. Report
+        # coverage once without copying the private list's location or contents.
+        summary = table.Run("hygiene", command, ".", [], script="hygiene")
+        rows.append(row(repo, summary, "note", "No private rules loaded. "
+                        "Scanned with generic groups only in %s." % ", ".join(generic)))
     return rows

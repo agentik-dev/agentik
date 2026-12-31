@@ -375,12 +375,7 @@ def test_the_launcher_names_each_sitting_and_starts_the_runner(root, monkeypatch
     assert gate.sitting_of(root, NAME) == (True, B) and started == [root]
 
 
-def test_the_close_and_the_checkpoint_say_the_jobs_cross(root, repo, monkeypatch):
-    chained(monkeypatch, A)
-    put(root, repo, cenv(), A)
-    put(root, repo, cenv(), A)
-    line = cli._respawn_mark(A, "/nowhere/page.md", "0" * 64)
-    assert line.endswith("; 2 gate jobs are open and cross to the successor: do not wait for them")
+def _checkpoint_meter(root, monkeypatch):
     sdir = resolver.session_dir(root, A)
     monkeypatch.setattr(hooks.meter, "parse", lambda *a: SimpleNamespace(
         used_pct=60.0, checkpoint_at=0.5, as_dict=lambda: {}))
@@ -390,11 +385,20 @@ def test_the_close_and_the_checkpoint_say_the_jobs_cross(root, repo, monkeypatch
         "hookEventName": "PostToolUse", "additionalContext": "CHECKPOINT: 60% context"}})
     out = hooks._post_meter({"session_id": A, "transcript_path": "/nowhere/t.jsonl"},
                             os.environ, sdir)
+    return out
+
+
+def test_the_close_and_the_checkpoint_say_the_jobs_cross(root, repo, monkeypatch):
+    chained(monkeypatch, A)
+    put(root, repo, cenv(), A)
+    put(root, repo, cenv(), A)
+    line = cli._respawn_mark(A, "/nowhere/page.md", "0" * 64)
+    assert line.endswith("; 2 gate jobs are open and cross to the successor: do not wait for them")
+    out = _checkpoint_meter(root, monkeypatch)
     assert out["hookSpecificOutput"]["additionalContext"] == (
         "CHECKPOINT: 60% context\n\n" + gate.gate_words(2))
     monkeypatch.delenv("CLAUDE_SESSION_CHAIN")
-    out = hooks._post_meter({"session_id": A, "transcript_path": "/nowhere/t.jsonl"},
-                            os.environ, sdir)
+    out = _checkpoint_meter(root, monkeypatch)
     assert out["hookSpecificOutput"]["additionalContext"] == "CHECKPOINT: 60% context"
 
 
@@ -686,3 +690,25 @@ def test_codex_chain_resolution_and_read_only_observation(root, repo, monkeypatc
     path = gate.inbox_write(root, B, c)
     assert path.parent == root / "respawn-codex" / NAME / "inbox"
     assert not box(root)
+
+
+@pytest.mark.parametrize("body", ["{", "{}", '{"id":"private detail"}'])
+def test_incomplete_queue_cannot_give_a_partial_count(root, repo, monkeypatch, body):
+    chained(monkeypatch, A)
+    active = put(root, repo, cenv(), A)
+    other = put(root, repo, cenv(), A)
+    path = gate._queue(root) / (other["id"] + ".json")
+    original = path.read_bytes()
+    path.write_text(body)
+    assert [e["id"] for e in gate.entries(root)] == [active["id"]]
+    line = cli._respawn_mark(A, "/nowhere/page.md", "0" * 64)
+    assert "gate job count unknown" in line and "private detail" not in line
+    assert "1 gate job" not in line
+    out = _checkpoint_meter(root, monkeypatch)
+    context = out["hookSpecificOutput"]["additionalContext"]
+    assert "gate job count unknown" in context and "1 gate job" not in context
+    with pytest.raises(gate.GateError):
+        gate.entries(root, strict=True)
+    assert path.read_text() == body
+    path.write_bytes(original)
+    assert hooks._gate_open_count(os.environ) == 2

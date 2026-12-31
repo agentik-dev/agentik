@@ -1,8 +1,7 @@
 """The API lane's one reader of its switch (design/21 items 14 to 16).
 
 `lane(roots)` reads the user file by GUIDE section 3's strict subset, the suite's own rules, and
-alone says on, off or refused. The parser below (`Fault`, `_uncomment`, `_split`, `_scalar`,
-`_value`, `parse`) is ported whole from agentik-commons
+alone says on, off or refused. The parser is adapted from agentik-commons
 `plugins/suite/lib/agentik_suite/settings.py` at d795d4a; no other reader is written here.
 Keys outside `api` are not this reader's and are left alone. `api.write_repos` (design/32 A2) is
 the one key that turns the writing type on and names where: a list of absolute paths, read from
@@ -40,7 +39,7 @@ class ConfigFault(Exception):
         self.code, self.fields = "config.fault", {"path": path, "line": line, "why": why}
 
 
-# -- ported whole from agentik-commons plugins/suite/lib/agentik_suite/settings.py at d795d4a --
+# -- adapted from agentik-commons plugins/suite/lib/agentik_suite/settings.py at d795d4a --
 
 KEY = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_-]*):(?:[ ]+(.*))?\Z")
 NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
@@ -53,28 +52,38 @@ class Fault(Exception):
         self.line, self.why = line, why
 
 
-def _uncomment(raw):
-    """The line without its comment: a `#` at the start or after a space, outside quotes."""
+def _outside(raw):
+    """Punctuation outside quoted values. Leave escape validation to _scalar."""
     quote = None
+    skip = False
     for i, ch in enumerate(raw):
-        if quote:
-            if ch == quote:
+        if skip:
+            skip = False
+        elif quote:
+            if quote == '"' and ch == "\\":
+                skip = True
+            elif quote == "'" and raw.startswith("''", i):
+                skip = True
+            elif ch == quote:
                 quote = None
         elif ch in "'\"" and (i == 0 or raw[i - 1] in " [{,:"):
             quote = ch
-        elif ch == "#" and (i == 0 or raw[i - 1] == " "):
+        elif ch in "#,[]{}":
+            yield i, ch
+
+
+def _uncomment(raw):
+    """The line without its comment: a `#` at the start or after a space, outside quotes."""
+    for i, ch in _outside(raw):
+        if ch == "#" and (i == 0 or raw[i - 1] == " "):
             return raw[:i].rstrip(" ")
     return raw.rstrip(" ")
 
 
 def _split(inner, n):
-    parts, quote, start = [], None, 0
-    for i, ch in enumerate(inner):
-        if quote:
-            quote = None if ch == quote else quote
-        elif ch in "'\"":
-            quote = ch
-        elif ch in "[]{}":
+    parts, start = [], 0
+    for i, ch in _outside(inner):
+        if ch in "[]{}":
             raise Fault(n, "a nested list or mapping")
         elif ch == ",":
             parts.append(inner[start:i])
@@ -112,7 +121,10 @@ def _scalar(text, n):
     if text in ("null", "~"):
         return None
     if NUMBER.match(text):
-        return float(text) if "." in text else int(text)
+        try:
+            return float(text) if "." in text else int(text)
+        except ValueError as exc:
+            raise Fault(n, "a number too large to read") from exc
     if ": " in text or text.endswith(":") or text.startswith("- ") or text in ("-", "---"):
         raise Fault(n, "a value that reads as a key or an item")
     return text
@@ -191,7 +203,11 @@ def parse(text):
 # -- the lane's reading of the tree -------------------------------------------------------------
 
 def lane(roots):
-    """Lane(enabled, max_fanout_usd, max_day_usd, console_limit_usd, proxy, ca_file, write_repos).
+    return lane_with_lines(roots)[0]
+
+
+def lane_with_lines(roots):
+    """The lane and its source line numbers from the same read.
 
     No file is the defaults. Refused, as `config.fault`: a path that is not a regular file (never
     opened), a file that cannot be read, any line outside the subset, an `api` that is not a
@@ -203,7 +219,7 @@ def lane(roots):
     try:
         st = os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
-        return DEFAULTS
+        return DEFAULTS, {}
     except OSError:
         raise ConfigFault(path, 0, "a file that cannot be read")
     if not stat.S_ISREG(st.st_mode):
@@ -221,11 +237,14 @@ def lane(roots):
     except Fault as f:
         raise ConfigFault(path, f.line, f.why)
     if "api" not in tree:
-        return DEFAULTS
+        return DEFAULTS, lines
     api = tree["api"]
     if not isinstance(api, dict):
         raise ConfigFault(path, lines.get("api", 0), "api is not a mapping of keys")
-    line = lambda key: lines.get("api." + key, lines.get("api", 0))
+
+    def line(key):
+        return lines.get("api." + key, lines.get("api", 0))
+
     for key in api:
         if key not in KEYS:
             raise ConfigFault(path, line(key), "api.%s is not a key of the lane" % key)
@@ -269,4 +288,4 @@ def lane(roots):
             if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
                 raise ConfigFault(path, line(key), "api.%s is an integer above 0" % key)
             values[key] = v
-    return Lane(**values)
+    return Lane(**values), lines

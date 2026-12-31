@@ -21,6 +21,7 @@ from . import (admission, charter, doctor, gitinfo, guardproc, harness, hooks, i
                ledger, measure, meter, mod, plug, pretool, records, resolver,
                rules,
                sessionconfig, store, tiers)
+from . import headroom
 from . import state as statefile
 from . import SEMVER
 from .yamlsubset import dump
@@ -389,8 +390,9 @@ def _launch_start(args, cfg, l, own, turns, env, child) -> int:
         return _exec_start(args, cfg, l, child, why)
     os.environ["CLAUDE_SESSION_PROFILE"] = cfg.name     # as security-review: the chain reads it
     sessionconfig.set_active(cfg.name)
+    manual = _manual_launch(args)
     return chain.Chain(name, l.argv, resolver.state_dir(env), chain.Effects(),
-                       lambda: chain.run_guards(cwd, env, {}),
+                       lambda: chain.run_guards(cwd, env, {}, manual),
                        argv=["agentik", "session", *args.raw_argv],
                        names=l.env, again=again, unheld=unheld).run()
 
@@ -637,7 +639,7 @@ def cmd_status(args) -> int:
         now = time.time()
         rows = [] if host == "codex" else hooks.sittings(env, now)
         if host != "claude":
-            rows.extend(codex_chain.sittings(env, now))
+            rows.extend(codex_chain.sittings(env, now, observations=host == "codex" and args.json))
             rows.sort(key=lambda r: r["at"], reverse=True)
         if args.json:
             print(plug.dumps(plug.envelope("sittings", {"sittings": rows})))
@@ -688,7 +690,7 @@ def cmd_status(args) -> int:
         if not args.json:
             if d.get("profile_warning"):        # pf1 F3: first on the plain road
                 print(d["profile_warning"])
-            print(_role_line(d))
+            print(headroom.with_warning(_role_line(d), env))
             print(f"measure: {measure.line(sdir)}")   # the engine's figure beside it (mod-r1 S2)
             print(f"model: {mod.model_line(d, measure.load(sdir))}")   # S41: the band's facts
             print(f"mod: {mod.line(sdir)}")     # the band's module, seen or not (mod-r1 §4)
@@ -714,7 +716,8 @@ def cmd_status(args) -> int:
             return 0
     if d.get("profile_warning") and not args.json:     # pf1 F3: the transcript's road too
         print(d["profile_warning"])
-    print(json.dumps(plug.envelope("meter", d), indent=2) if args.json else _role_line(d))
+    print(json.dumps(plug.envelope("meter", d), indent=2) if args.json else
+          headroom.with_warning(_role_line(d), env))
     return 0
 
 
@@ -945,6 +948,20 @@ def _charter_dir(section: dict) -> str:
     return (c.get("dir") if isinstance(c, dict) else None) or charter.DEFAULT_DIR
 
 
+def _run_charter_dir(section: dict) -> str | None:
+    """Only omitted or null settings and the empty string use the default.
+    A malformed value must not select another task from that directory."""
+    settings = section.get("charter")
+    if settings is None:
+        return charter.DEFAULT_DIR
+    if not isinstance(settings, dict):
+        return None
+    directory = settings.get("dir")
+    if directory is None or directory == "":
+        return charter.DEFAULT_DIR
+    return directory if isinstance(directory, str) and "\0" not in directory else None
+
+
 def _records_dir(cwd, given, default: str, verb: str) -> str:
     """Packet rr5a R4, R5: the charter folder of `open` and a bare `close`. An absolute `given`
     (--dir) stands; in `out` the folder is `<records>/<given or default>`; in `unset` and
@@ -1021,7 +1038,8 @@ def cmd_rules(args) -> int:
     ov = sessionconfig.load_overlay()
     word = fill.line(ov, seat, os.environ, now)                  # packet FW1b R4
     words = tiers.parts(ov, now)                                 # mt1 R4: while in force
-    sys.stdout.write(rules.render(section, life, fill=word)
+    from .config import PRIVATE_MARK
+    sys.stdout.write(rules.render(section, life, fill=word, private=bool(os.environ.get(PRIVATE_MARK)))
                      + "".join(w + "\n" for w in words))
     return 0
 
@@ -1059,6 +1077,9 @@ def cmd_charter(args) -> int:
             red += _warn(f, section)
         # S40: 2 a refusal, 1 the red (a WAITING Next act beside a ready row), 0 otherwise.
         return 2 if bad else 1 if red else 0
+    from . import gate
+    if os.environ.get(gate.PRIVATE_MARK):
+        _die("Private assignment active. Leave queue charters unchanged and save progress through the supervisor.", 2)
     cwd = os.getcwd()
     if args.action == "open":
         if len(args.args) != 1:
@@ -1961,7 +1982,8 @@ def _respawn_check(args) -> tuple[str, str, str, str | None] | None:
     if line is None:
         found = any(l.rstrip() == charter.NEXT_ACT for l in text.splitlines())
         _die(f"checkpoint --respawn: {path}: "
-             + ("the '## Next act' section is empty" if found else "no '## Next act' section")
+             + ("the '## Next act' section is empty or its opening is ambiguous"
+                if found else "no '## Next act' section")
              + "; a RESPAWN close opens it on RESPAWN", 2)
     if not charter.RESPAWN.match(line):
         from agentik_core import continuity
@@ -2061,27 +2083,26 @@ def _respawn_mark(sid: str, path: str, sha: str) -> str:
         _die(f"checkpoint recorded, but the respawn marker was not written: {e}")
     if chain:
         from . import gate
-        try:
-            n = len(gate.open_jobs(resolver.state_dir(os.environ), chain))
-        except Exception:                               # noqa: BLE001 - the mark is written
-            n = 0
+        n = hooks._gate_open_count(os.environ)
         from . import chain as chain_mod, room
         out = chain_mod.mark_holders(resolver.state_dir(os.environ), sid,   # nw6 Z2: what the
                                      os.environ)                  # launcher's rule waits on
-        until = chain_mod.mark_until(resolver.state_dir(os.environ), sid, os.environ) if out else None
-        if until is not None and chain_mod.past_until(until, time.time()):     # nw6b Y2
-            words = room.waits_line(out, chain_mod.PAST_CEILING)
-        else:
-            words = room.waits_line(out) + (f", {chain_mod.when_words(until)}" if until else "")
         at = chain_mod.floor_time(resolver.state_dir(os.environ), sid, os.environ, time.time())
-        if at:                                                          # fl1 G3
-            words = (f"{words}; and not before about {at} (respawn.floor): do not exit before then"
-                     if out else             # row s2-run-restart-sends-prompt R6: an exit waits
-                     "respawn marked; the launcher restarts this sitting at about "
-                     f"{at}, when it is old enough (respawn.floor), and then too if it exits sooner")
-        return ((words if out or at else
-                 "respawn marked; the launcher restarts this sitting after this turn ends")
-                + (f"; {gate.gate_words(n)}" if n else ""))     # nw2 R6
+        if out is None:
+            words = "respawn marked; helper activity unknown, the launcher checks again"
+        elif not out:
+            words = ("respawn marked; the launcher restarts this sitting at about "
+                     f"{at}, when it is old enough (respawn.floor), and then too if it exits sooner"
+                     if at else "respawn marked; the launcher restarts this sitting after this turn ends")
+        else:
+            until = chain_mod.mark_until(resolver.state_dir(os.environ), sid, os.environ)
+            if until is not None and chain_mod.past_until(until, time.time()):
+                words = room.waits_line(out, chain_mod.PAST_CEILING)
+            else:
+                words = room.waits_line(out) + (f", {chain_mod.when_words(until)}" if until else "")
+        if at and out != []:
+            words += f"; and not before about {at} (respawn.floor): do not exit before then"
+        return words + (f"; {gate.gate_words(n)}" if n != 0 else "")
     return "respawn marked; no launcher runs this sitting: print your start line and stop"
 
 
@@ -2310,6 +2331,9 @@ def _codex_checkpoint() -> bool:
 
 
 def cmd_checkpoint(args) -> int:
+    from . import gate
+    if os.environ.get(gate.PRIVATE_MARK):
+        _die("Private assignment active. Save progress through its supervisor. Nothing was committed.", 2)
     paths = list(getattr(args, "paths", None) or [])
     if args.commit and not paths:
         _die(f"checkpoint --commit commits the paths its line names and nothing else: "
@@ -2498,9 +2522,10 @@ def agentik_setup(cwd) -> bool:
     a = records.answer(top.strip())              # rr5a R4: `out` reads <records>/<dir>
     s = records.state(a)
     if s == "out":
-        section = _rules_section(top.strip())
-        return os.path.isdir(records.folder(a, _charter_dir(section) if section else
-                                            charter.DEFAULT_DIR))
+        # The default folder may contain another task. Match preview before
+        # enabling the automatic prompt, including when a restart checks again.
+        directory = _run_charter_dir(_rules_section(top.strip()) or {})
+        return directory is not None and os.path.isdir(records.folder(a, directory))
     return s == "own" and os.path.isdir(os.path.join(top.strip(), "history", "sittings"))
 
 
@@ -2639,6 +2664,12 @@ def _rex_foreground() -> bool:
         return False
 
 
+def _manual_launch(args) -> bool:
+    """Only a new foreground invocation can authorize additional restarts."""
+    return (not getattr(args, "unattended", False) and not getattr(args, "nested", False)
+            and not args._ux_flags.get("no_input") and _rex_foreground())
+
+
 def _run_codex(args) -> int:
     """`agentik session run --harness codex` (row s2-codex-respawn K1, K5): start `codex` with
     the profile's start prompt, and restart it at each RESPAWN charter. Every refusal before
@@ -2703,7 +2734,11 @@ def _run_codex(args) -> int:
     if "\0" in text or length > codex_chain.PROMPT_MAX:
         _die(f"{RUN}: run.prompt is longer than {codex_chain.PROMPT_MAX} characters or holds "
              "a NUL", 2)
-    d = (sect.get("charter") or {}).get("dir") or "history/sittings"
+    d = _run_charter_dir(sect)
+    # A dry run formats the command without using the directory. Preserve
+    # that behavior, but report a malformed section instead of raising.
+    if d is None and (not dry or not isinstance(sect.get("charter") or {}, dict)):
+        _die(f"{RUN}: set session.charter to a mapping with a directory path in session.charter.dir", 2)
     if dry:
         if style:
             return _style_preview(args, env, sect["profile"], "interactive")
@@ -2730,9 +2765,10 @@ def _run_codex(args) -> int:
     restart = list(args.raw_argv)
     if getattr(args, "rex_driver", False):
         restart.remove("--rex-driver")
+    manual = _manual_launch(args)
     supervisor = codex_chain.Chain(
         name, given, text, resolver.state_dir(env), codex_chain.Effects(),
-        lambda: chain.run_guards(cwd, env, flags), cwd=cwd, charter_dir=d,
+        lambda: chain.run_guards(cwd, env, flags, manual), cwd=cwd, charter_dir=d,
         flags=flags, unattended=unattended, style=style, offer_style=offer,
         argv=["agentik", "session", *restart])
     code = supervisor.run()
@@ -2769,6 +2805,8 @@ def _status_codex(args) -> int:
         print(plug.dumps({**plug.envelope("meter", doc), "ok": code == 0}))
     else:
         from . import line_inbox
+        if doc.get("band"):
+            lines[0] = headroom.with_warning(lines[0], env)
         count = line_inbox.summary(env, cwd, env.get("CODEX_THREAD_ID"))
         if count:
             lines.append(count)
@@ -2865,8 +2903,12 @@ def cmd_run(args, extra_env=None) -> int:
             section = {} if host in ("agy", "auggie") else _codex_session(cwd, env)
         except resolver.ResolveError as exc:
             _die(f"{RUN}: {exc}", 2)
-        report = preview.inspect(host, cwd, env, section.get("profile"), _charter_dir(section),
-                                 starter, run=section.get("run"), brief=briefs[0] if briefs else None)
+        directory = _run_charter_dir(section)
+        automatic = host == "claude" and not starter and not briefs and directory is not None
+        report = preview.inspect(host, cwd, env, section.get("profile"), directory,
+                                 starter, run=section.get("run"), brief=briefs[0] if briefs else None,
+                                 prompt_withheld=automatic and not agentik_setup(cwd),
+                                 no_input=args._ux_flags.get("no_input", False))
         print(plug.dumps(report))
         return 1 if report["blockers"] else 0
     if getattr(args, "rex_driver", False):
@@ -2959,8 +3001,9 @@ def cmd_run(args, extra_env=None) -> int:
         os.environ["CLAUDE_SESSION_PROFILE"] = env["CLAUDE_SESSION_PROFILE"]
     for k, v in (extra_env or {}).items():      # sr1a A4: the chain's one copy carries them
         os.environ[k] = str(v)
+    manual = extra_env is None and _manual_launch(args)
     return chain.Chain(name, claude_args, resolver.state_dir(env),
-                       chain.Effects(), lambda: chain.run_guards(cwd, env, flags),
+                       chain.Effects(), lambda: chain.run_guards(cwd, env, flags, manual),
                        argv=["agentik", "session", *args.raw_argv], warnings=warnings,
                        flags=flags, added=extra_env, unsent=unsent,
                        look=lambda: _charter_folder_now(cwd),
@@ -4413,7 +4456,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the chain's profile, at every start (as CLAUDE_SESSION_PROFILE); "
                          "with none named, in a folder with no history/sittings/, `run` "
                          "is under starter, which never restarts")
-    rn.add_argument("--cap", metavar="N", help="restarts in any 24 h (respawn.cap)")
+    rn.add_argument("--cap", metavar="N",
+                    help="total restarts in 24 h, including earlier launches (respawn.cap)")
     rn.add_argument("--floor", metavar="S",
                     help="seconds a session runs before it may restart (respawn.floor)")
     rn.add_argument("--settle", metavar="S",

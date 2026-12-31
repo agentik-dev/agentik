@@ -114,7 +114,7 @@ class Base(unittest.TestCase):
         return sorted(h["id"] for h in doc["hits"])
 
     def new_store(self) -> sqlite3.Connection:
-        return state_db.open(str(self.db))
+        return state_db.open(str(self.db), create=True)
 
 
 class TestR1ScopeByCommonDir(Base):
@@ -143,6 +143,8 @@ class TestR1ScopeByCommonDir(Base):
             self.assertEqual(names, ["proj", "proj"])
         finally:
             conn.close()
+        from test_statedb_schema2_store import prepare_legacy
+        prepare_legacy(self.db)
         conn = self.new_store()
         try:
             held = conn.execute("SELECT repo_id, held FROM records_names WHERE name = ?",
@@ -161,7 +163,7 @@ class TestR1ScopeByCommonDir(Base):
         # A store holding a/proj alone: a linked worktree of a/proj reads `zeb`.
         lone = self.tmp / "lone" / "state.db"
         lone.parent.mkdir()
-        conn = state_db.open(str(lone))
+        conn = state_db.open(str(lone), create=True)
         try:
             state_db.import_hq(conn, str(a), NOW)
             search_cli.index_store(conn)
@@ -261,6 +263,7 @@ class TestR3SearchReadsOnly(Base):
         env = _clean_env(home)
         self.assertNotIn("AGENTIK_STATE_DB", env)
         self.assertNotIn("XDG_STATE_HOME", env)
+        env["AGENTIK_STATE_DB"] = str(home / ".local/state/agentik/state.db")
         return env
 
     def test_plain_search_writes_nothing_and_says_unindexed(self):
@@ -270,7 +273,7 @@ class TestR3SearchReadsOnly(Base):
         store = home / ".local" / "state" / "agentik" / "state.db"
         store.parent.mkdir(parents=True)
         env = self._home_env(home)
-        conn = state_db.open(str(store))
+        conn = state_db.open(str(store), create=True)
         try:
             search_cli.index_store(conn)
             state_db.park_finding(conn, records_repo=str(repo),
@@ -378,7 +381,7 @@ class TestR5BusyOrForeignStore(Base):
         conn.close()
         db = str(self.db)
 
-        holder = state_db.open(db)
+        holder = state_db.open(db, create=True)
         try:
             holder.execute("BEGIN IMMEDIATE")
             with mock.patch.object(state_db, "BUSY_TIMEOUT_MS", 50):

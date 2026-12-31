@@ -5,11 +5,12 @@ a newer door, and a launcher writer built from this repo's own scripts/. The pro
 shortened through DOOR_PROBE_WALL, and its temp folder goes under the test's own TMPDIR."""
 import json
 import os
-import shutil
+import runpy
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "scripts" / "door-probe"
@@ -40,6 +41,23 @@ CONF = "tool_name=agentik-demo\nremedy=/demo:install-cli\nrunner=demo\nold_name=
 
 
 class DoorProbeTest(unittest.TestCase):
+    def test_failed_writer_closes_its_log(self):
+        probe = runpy.run_path(str(PROBE))["Probe"]
+        with tempfile.TemporaryDirectory() as tmp:
+            current = probe(Path(tmp), 1)
+            with mock.patch.object(subprocess, "Popen", side_effect=OSError("no writer")) as start:
+                with self.assertRaises(OSError):
+                    current.start(["writer"], tmp, current.env())
+            self.assertTrue(start.call_args.kwargs["stdout"].closed)
+
+    def test_a_new_probe_does_not_inherit_failures(self):
+        probe = runpy.run_path(str(PROBE))["Probe"]
+        earlier = probe(None, 1)
+        with mock.patch("builtins.print"):
+            earlier.say("tool", "make", "absent", "FAIL", "missing")
+        self.assertEqual(len(earlier.failures), 1)
+        self.assertEqual(probe(None, 1).failures, [])
+
     def test_shape(self):
         self.assertTrue(PROBE.read_text().startswith("#!/usr/bin/env python3\n"))
         self.assertTrue(os.access(PROBE, os.X_OK))

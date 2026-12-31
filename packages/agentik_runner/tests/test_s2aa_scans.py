@@ -397,7 +397,7 @@ class TwoBranches(Case):
         s = self.s
         head = s.main_head()
         self.assertEqual((p.returncode, p.stdout.splitlines()[-1:]),
-                         (0, ["train repo: ok %s, 2 cars, check None" % head]), p.stderr)
+                         (0, ["train repo: ok %s, 2 cars" % head]), p.stderr)
         steps = self.in_one_checkout(self.STEPS, head, self.m0)
         self.assertEqual(steps[1][5], "%s..%s" % (self.m0, head))
         # The merges are made in the linked worktree, by the user.
@@ -458,7 +458,7 @@ class TwoBranches(Case):
         self.hook(1, EDIT[0] + "\n")
         p = self.train(self.one, self.other, KEY="off")
         self.assertEqual((p.returncode, p.stdout.splitlines()[-1:]),
-                         (0, ["train repo: ok %s, 2 cars, check None" % self.s.main_head()]),
+                         (0, ["train repo: ok %s, 2 cars" % self.s.main_head()]),
                          p.stderr)
 
     def test_a_main_that_moved_meanwhile(self):

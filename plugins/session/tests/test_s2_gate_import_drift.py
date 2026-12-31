@@ -26,6 +26,7 @@ from claude_session import cli, commit, deliver, doctor, gate, land, resolver
 
 from test_doctor import machine  # noqa: F401 - the fixture
 from test_gate import ENV, World
+from test_s2_gate_dualwrite import installed_store  # noqa: F401 - the fixture
 from test_s2_gate_dualwrite import COLUMNS, HIGH, STOP, make_store, rows, serve, store_path, tree
 
 DRIFT = re.compile(r"^gate: (\d+) finished jobs? (is|are) not in the store \(state\.db\); "
@@ -144,13 +145,13 @@ def test_doctor_counts_and_is_the_base_at_zero(machine, tmp_path, monkeypatch): 
     base = read()
     db = Path(gate.store_path(env))
     db.parent.mkdir(parents=True, exist_ok=True)
-    state_db.open(str(db)).close()
+    state_db.open(str(db), create=True).close()
     rc, text = read()
     assert rc == base[0]
     new = [ln for ln in text.splitlines() if ln not in base[1].splitlines()]
     assert len(new) == 2 and "gate-store" in new[0] and "2 finished jobs" in new[0], text
     assert new[1].split() == ["fix:", "agentik", "session", "gate", "import-results"], text
-    with contextlib.closing(state_db.open(str(db))) as c:
+    with contextlib.closing(state_db.open(str(db), create=True)) as c:
         state_db.import_results(c, str(gate.gate_dir(root)))
     assert read() == base
     os.unlink(db)
@@ -206,7 +207,7 @@ def test_check_counts_and_writes_nothing(m_):
     assert store_path(w).read_bytes() == b""
     os.unlink(store_path(w))
     db = store_path(w)
-    state_db.open(str(db)).close()
+    state_db.open(str(db), create=True).close()
     serve(w)
     forget(db)
     with contextlib.closing(sqlite3.connect(str(db), isolation_level=None)) as c:
@@ -1575,10 +1576,10 @@ def asked(monkeypatch, w):
     """Each ask for a job's repository: whether a result with no mark stood then."""
     real, seen = state_db.gate_target, []
 
-    def ask(path):
+    def ask(path, *, timeout=None):
         seen.append(any(not (d / gate.STORE_ENDED).exists() for d in
                         (p.parent for p in gate.gate_dir(w.root).glob("*/result.json"))))
-        return real(path)
+        return real(path, timeout=timeout)
     monkeypatch.setattr(state_db, "gate_target", ask)
     return seen
 

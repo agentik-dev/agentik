@@ -379,3 +379,20 @@ def test_the_module_never_denies_and_never_writes_a_file():
     # criterion 2 checks that each `const at =` reads `const at = dir`).
     assert len(writes) == 1 and writes[0].startswith("fs.write(`${at}/${DRAFT}`,"), writes
     assert not re.search(r"store\.set", text)
+
+
+def test_short_append_completes_spawn_and_sweep_under_lock(state, monkeypatch):
+    write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: write(fd, data[:3]))
+    assert run({"kind": "spawn", **SAMPLE["spawn"]})[0] == 0
+    assert run({"kind": "end", **SAMPLE["end"]})[0] == 0
+    assert [r["kind"] for r in ledger(state)] == ["spawn", "end", "done"]
+
+
+def test_stalled_append_is_reported_and_next_record_is_readable(state, monkeypatch):
+    write = os.write
+    with monkeypatch.context() as m:
+        m.setattr(os, "write", lambda fd, data: write(fd, data[:2]) if not os.fstat(fd).st_size else 0)
+        assert run({"kind": "start", "interactive": True})[0] == 3
+    assert run({"kind": "end", **SAMPLE["end"]})[0] == 0
+    assert [r["kind"] for r in admission._rows(adir(state) / admission.LEDGER)] == ["end"]

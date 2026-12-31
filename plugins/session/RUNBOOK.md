@@ -1205,7 +1205,14 @@ refuses, exit 2). Where the repo has no charter folder
 (`history/sittings/`) for that prompt to read, the first start has no first
 prompt and a line says so; each restart looks again, sends `run.prompt` once
 the folder is there, and says which it did. A prompt given on the line is
-never changed. A list flag
+never changed.
+
+If you set `session.charter.dir`, check `session.run.prompt` too. The shipped
+prompt names `history/sittings`. For Claude and Codex, `run --preview` reports
+a blocker when that prompt points to a different folder from the selected
+charter. It leaves custom prompts for you to check and never rewrites them.
+
+A list flag
 (`--add-dir`, `--tools`, `--allowedTools`, `--disallowedTools`,
 `--mcp-config`) reads every argument after it, the prompt too, so write it
 as `--flag=value`. A sitting restarts only when its charter's
@@ -1317,6 +1324,16 @@ Replace the ID, date, time, lists and path. Codex checkpoints omit `--state`.
   the config layers (defaults 40 restarts in any 24 h, 600 s, 60 s, and
   the ceiling 1800 s, 0 for none); `--cap`, `--floor` and `--settle`
   override the first three for one chain, and `hold_max` has no flag.
+- Starting a new Claude or Codex session manually in a foreground terminal
+  gives that launcher up to 40 automatic restarts in a rolling 24 hours
+  with the default cap. If the chain already used 40, the launcher shows
+  40 remaining out of 80. The ledger keeps every restart. As earlier
+  restarts age out, the extra allowance shrinks with them. You cannot
+  accumulate unused restarts by opening sessions.
+- A configured `respawn.cap` or `--cap N` counts earlier launches too.
+  Even an explicit 40 keeps that limit. Zero disables restarts. Automatic
+  successors, unattended launches, workers and `run --rejoin` get no new
+  allowance. An unreadable ledger holds restarts.
 - When the repo sets `session.reconcile` (section 3), each restart runs
   `agentik session reconcile` once, after the restart line and before the
   successor starts, and the terminal shows one line, `<chain>: reconcile exit
@@ -1631,6 +1648,17 @@ agentik session gate import-results               # every kept result.json into 
   `waits on settle <s> s`. In `--json`, `running` is a list of `{id, repo, label,
   since, seconds}`, empty with nothing running, and each queued entry adds `key`
   and `wait`.
+- For a job held for load, the saved hold and the completed result include
+  `load_held` in seconds and `load_most`, the highest adjusted load.
+  `load_alone` counts the subset of those seconds when load was the only
+  active blocker. `load_alone_no_jobs` counts the subset of that time when
+  the gate had no running jobs. Read the counters in the JSON output of
+  `gate status` and `schedule`. Missing fields mean unknown.
+  Each runner counts the time between observations using the earlier
+  observation. It cannot see transitions between samples or count time
+  before its first observation. A restart resets the counters, even if an
+  old hold is briefly visible. Waits for different jobs can overlap, so
+  adding them cannot predict elapsed time saved by changing a limit.
 - The estimate. A running or queued line ends `; est <m> min` when its key has
   one: the median of the key's last five greens (`exit` 0, no cut, a `key`),
   read from at most 200 results newest first, none under three greens; a

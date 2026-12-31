@@ -1,11 +1,12 @@
 """agentik-relay-serve: `serve <checkout> --profile service --foreground`, `ps [--json]`,
-`say <chain> TEXT`, `stop <chain> [--now] [--wait]`, `describe config --json`, `doctor [--json]`,
+`say <chain> TEXT`, `stop <chain> [--now] [--wait[=SECONDS]]`, `describe config --json [KEY]`, `doctor [--json]`,
 `install-cli`.
 The Go binary passes the four verbs here unchanged. Standard library only; Python 3.9."""
 
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import sys
@@ -30,7 +31,7 @@ POLL = 0.5                     # the core's poll interval, seconds
 OK, REFUSED = 0, 2
 CODES = {"ended": 10, "crash": 11, "stalled": 12, "input_closed": 13, "spawn": 14}
 USAGE = ("usage: agentik-relay-serve serve <checkout> --profile service --foreground [--chain NAME] "
-         "[--prompt TEXT] | ps [--json] | say <chain> TEXT | stop <chain> [--now] [--wait] | "
+         "[--prompt TEXT] | ps [--json] | say <chain> TEXT | stop <chain> [--now] [--wait[=SECONDS]] | "
          "describe config --json | doctor [--json] | install-cli [--prefix P] | --version")
 
 
@@ -133,7 +134,7 @@ class Stopper:
         self.home, self.keys, self.clock = home, keys, clock
         self.first = None                 # this Service's first session
         self.sids = set()                 # the sessions this Service started; a stale state is not stuck
-        self.record_at = 0                # bytes of the record read for the core's restarts
+        self.tail = sources.RecordTailer(home)
 
     @property
     def sid(self):
@@ -143,28 +144,14 @@ class Stopper:
     def sid(self, first):
         """A Service's first session: the core's own restarts after it follow from the record."""
         self.first, self.sids = first, {first}
-        try:
-            self.record_at = os.path.getsize(os.path.join(self.home, sv.RECORD))
-        except OSError:
-            self.record_at = 0
+        self.tail = sources.RecordTailer(self.home, at_end=True)
 
-    def _follow(self):
-        """F3 of review 1: a `start` line whose predecessor this Service started names a successor."""
-        try:
-            with open(os.path.join(self.home, sv.RECORD), "rb") as f:
-                f.seek(self.record_at)
-                data = f.read()
-        except OSError:
-            return
-        end = data.rfind(b"\n") + 1
-        self.record_at += end
-        for raw in data[:end].splitlines():
-            try:
-                o = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(o, dict) and o.get("kind") == "start" and o.get("predecessor") in self.sids \
-                    and isinstance(o.get("session_id"), str):
+    def _follow(self) -> None:
+        """Only a successor to one of our sessions belongs to this supervisor."""
+        for o in self.tail.records():
+            prev = o.get("predecessor")
+            if (o.get("kind") == "start" and isinstance(prev, str) and prev in self.sids
+                    and isinstance(o.get("session_id"), str)):
                 self.sids.add(o["session_id"])
 
     def __call__(self):
@@ -179,7 +166,8 @@ class Stopper:
                 return "asked"
         unanswered = st.get("unanswered")
         since = st.get("last_event") if isinstance(st.get("last_event"), (int, float)) else st.get("started")
-        if (st.get("session_id") in self.sids and st.get("state") != "stopped"
+        sid = st.get("session_id")
+        if (isinstance(sid, str) and sid in self.sids and st.get("state") != "stopped"
                 and isinstance(unanswered, int) and unanswered > 0 and isinstance(since, (int, float))
                 and now - since >= self.keys["stuck"]):
             return "stuck"
@@ -371,7 +359,12 @@ def say(args, env, clock):
     if "\x00" in text:
         print("say: the text holds a NUL", file=sys.stderr)
         return REFUSED
-    size = len(sources.owner_text(text).encode("utf-8", "surrogatepass"))
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        print("say: text must be valid UTF-8", file=sys.stderr)
+        return REFUSED
+    size = len(sources.owner_text("").encode("utf-8")) + len(data)
     if size > sh.MESSAGE_LIMIT:
         print("say: %d bytes with its first line, over the bound of %d" % (size, sh.MESSAGE_LIMIT), file=sys.stderr)
         return REFUSED
@@ -381,7 +374,7 @@ def say(args, env, clock):
     folder = os.path.join(home, sources.SAY)
     sources.private_dir(folder)
     name = "%020d-%d.txt" % (int(clock() * 1e9), os.getpid())
-    sources.write_private(os.path.join(folder, name), text.encode("utf-8", "surrogatepass"))
+    sources.write_private(os.path.join(folder, name), data)
     print(name)
     if not held_by_other(os.path.join(home, SUPERVISOR_LOCK)):
         print("say: no supervisor holds %s's lock; the text waits for the next start" % chain)
@@ -389,24 +382,39 @@ def say(args, env, clock):
 
 
 def stop(args, env, clock, sleep):
-    rest = [a for a in args if a not in ("--now", "--wait")]
-    if len(rest) != 1 or len(set(args)) != len(args):
+    waits = [a for a in args if a == "--wait" or a.startswith("--wait=")]
+    rest = [a for a in args if a != "--now" and a not in waits]
+    if len(rest) != 1 or len(waits) > 1 or args.count("--now") > 1:
         print(USAGE, file=sys.stderr)
         return REFUSED
+    deadline = None
+    if waits and waits[0] != "--wait":
+        try:
+            limit = float(waits[0].split("=", 1)[1])
+            if not math.isfinite(limit) or limit <= 0:
+                raise ValueError
+        except ValueError:
+            print("stop: --wait needs a positive number of seconds", file=sys.stderr)
+            return REFUSED
+        deadline = time.monotonic() + limit
     home = _home_or_refuse(env, rest[0], "stop")
     if home is None:
         return REFUSED
     req = {"at": clock(), "now": "--now" in args}
     sources.write_private(os.path.join(home, STOP), (json.dumps(req) + "\n").encode())
     print("stop: asked %s to stop%s" % (rest[0], " now" if req["now"] else ""))
-    if "--wait" not in args:
+    if not waits:
         return OK
     while True:
         st = read_json(os.path.join(home, sv.STATE)) or {}
         if st.get("state") == "stopped" or not held_by_other(os.path.join(home, SUPERVISOR_LOCK)):
             print("stop: %s stopped" % rest[0])
             return OK
-        sleep(0.5)
+        remaining = 0.5 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            print("stop: timed out waiting for %s, request sent" % rest[0], file=sys.stderr)
+            return 1
+        sleep(min(remaining, 0.5))
 
 
 # ---- the entry --------------------------------------------------------------------------
@@ -427,16 +435,18 @@ def main(argv=None, env=None, program="claude", effects=None, clock=None, sleep=
         return serve(args, env, program, effects, clock)
     if verb == "ps":
         return ps(args, env, clock)
-    if verb == "say":
-        return say(args, env, clock)
-    if verb == "stop":
-        return stop(args, env, clock, sleep)
-    if verb == "describe" and args == ["config", "--json"]:
+    if verb in ("say", "stop"):
         try:
-            print(json.dumps(config.describe(os.getcwd(), env.get("HOME", ""))))
+            return say(args, env, clock) if verb == "say" else stop(args, env, clock, sleep)
+        except OSError as e:
+            print("%s: could not write request: %s" % (verb, e), file=sys.stderr)
+            return REFUSED
+    if verb == "describe" and args[:2] == ["config", "--json"] and len(args) in (2, 3):
+        try:
+            print(json.dumps(config.describe(os.getcwd(), env.get("HOME", ""), args[2] if len(args) == 3 else None)))
         except config.ConfigError as e:
-            print(json.dumps({"schema": "agentik.config/1", "ok": False, "tool": "agentik-relay-serve",
-                              "error": str(e)}))
+            print(json.dumps({"schema": "agentik.config/1", "ok": False, "tool": "relay-serve",
+                              "error": {"code": "bad_file", "message": " ".join(str(e).split()), "remedy": None}}))
             return REFUSED
         return OK
     if verb == "doctor":

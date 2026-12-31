@@ -43,7 +43,6 @@ import pwd
 import re
 import subprocess
 import sys
-import tempfile
 import textwrap
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -410,18 +409,8 @@ def write(path, rel, data, root=None, sources=()):
         return 2
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".include-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        umask = os.umask(0)
-        os.umask(umask)
-        os.chmod(tmp, 0o666 & ~umask)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+    from respeak_io import replace_bytes
+    replace_bytes(path, data)
     print("include: wrote {} ({:,} bytes, cap {:,})".format(rel, len(data), CAP))
     for src in sources:
         if uncommitted(root, src):

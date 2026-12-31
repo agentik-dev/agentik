@@ -13,6 +13,16 @@ def scan(args):
 
 
 class Scan(unittest.TestCase):
+    def test_end_of_options_closes_list_and_preserves_literal_words(self):
+        args = ["--tools", "A", "--", "-p", "--model", "hello"]
+        self.assertEqual(ca.options(args), args[:3])
+        self.assertIsNone(ca.prompt_gap(args))
+        self.assertFalse(ca.prints(args))
+        self.assertEqual(scan(["--", "hello"])[-1], ("hello", "word", None))
+
+    def test_required_option_value_can_be_two_dashes(self):
+        self.assertTrue(ca.prints(["--append-system-prompt", "--", "-p"]))
+
     def test_a_bare_option_takes_nothing(self):
         self.assertEqual(scan(["--verbose", "hi"]),
                          [("--verbose", "option", "--verbose"), ("hi", "word", None)])
@@ -60,6 +70,11 @@ class Options(unittest.TestCase):
 
 
 class Prints(unittest.TestCase):
+    def test_prefix_is_not_a_print_switch(self):
+        for word in ("-profile", "-pfoo", "-cpfoo"):
+            with self.subTest(word=word):
+                self.assertFalse(ca.prints([word]))
+
     def test_print_mode_is_read(self):
         for args in (["--print"], ["-p"], ["-cp"], ["-ccp"], ["--verbose", "-p"]):
             with self.subTest(args=args):
@@ -81,6 +96,10 @@ class Prints(unittest.TestCase):
 
 
 class LongLoop(unittest.TestCase):
+    def test_last_word_must_be_positional(self):
+        self.assertIsNone(ca.long_loop(["--tools", "A", "/loop 2h"]))
+        self.assertEqual(ca.long_loop(["--tools", "A", "--", "/loop 2h"]), 120)
+
     def test_two_hours_reads_120(self):
         self.assertEqual(ca.long_loop(["--verbose", "/loop 2h check the queue"]), 120)
 

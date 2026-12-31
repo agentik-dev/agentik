@@ -132,6 +132,8 @@ class Base(unittest.TestCase):
         self.assertEqual([r for r in json.loads(proc.stdout)
                           if isinstance(r, dict) and "error" in r], [])
 
+        schema1_fixture.prepare_legacy(self.db)
+
     def counts(self):
         conn = sqlite3.connect(str(self.db))
         try:
@@ -412,7 +414,7 @@ class TestR5OneRefusal(Base):
 class TestR6CapInsideTheTransaction(Base):
     def setUp(self):
         super().setUp()
-        conn = state_db.open(str(self.db))
+        conn = state_db.open(str(self.db), create=True)
         try:
             for fid in ("n1", "n2", "n3"):
                 state_db.park_finding(conn, records_repo="proj", identity=PARKED_BY, ext_id=fid, level="S4",
@@ -615,7 +617,7 @@ class TestR11ANameReadsItsOwnRuns(LauncherBase):
     def test_a_run_made_outside_import_rows_is_named_by_its_column(self):
         # At version 2 a run made outside `work import-rows` carries its records name in its
         # column (R14 of the store's schema 2): its root is told.
-        conn = state_db.open(str(self.db))
+        conn = state_db.open(str(self.db), create=True)
         try:
             state_db.import_hq(conn, str(self.a), NOW)
         finally:
@@ -720,7 +722,7 @@ class RunNames(Base):
                               "NICE_TO_HAVE.md": _nice(("n1", "S4", "finding of " + key))})
         self.child_env = {"HOME": str(self.home), "PATH": BASE_PATH,
                           "PYTHONDONTWRITEBYTECODE": "1"}
-        state_db.open(str(self.db)).close()  # made once, before any process imports
+        state_db.open(str(self.db), create=True).close()  # made once, before any process imports
 
     def import_rows(self, root, *extra):
         rc, out, err = self.run_cli(work_cli.run_work,
@@ -732,13 +734,26 @@ class RunNames(Base):
         process goes on; each exit code and output."""
         barrier = self.tmp / ("barrier-%d" % len(list(self.tmp.glob("barrier-*"))))
         barrier.mkdir()
-        procs = [subprocess.Popen(
-            [sys.executable, "-c", CHILD_IMPORT, str(ROOT / "lib"), str(self.db), str(root),
-             str(barrier), "p%d" % i, str(len(imports)), repr(NOW)] + list(extra),
-            env=self.child_env, cwd=str(self.tmp), stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, universal_newlines=True)
-            for i, (root, *extra) in enumerate(imports)]
-        return [(p.wait(timeout=60), p.stdout.read() + p.stderr.read()) for p in procs]
+        procs = []
+        try:
+            for i, (root, *extra) in enumerate(imports):
+                procs.append(subprocess.Popen(
+                    [sys.executable, "-c", CHILD_IMPORT, str(ROOT / "lib"), str(self.db), str(root),
+                     str(barrier), "p%d" % i, str(len(imports)), repr(NOW)] + list(extra),
+                    env=self.child_env, cwd=str(self.tmp), stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, universal_newlines=True))
+            results = []
+            for proc in procs:
+                out, err = proc.communicate(timeout=60)
+                results.append((proc.returncode, out + err))
+            return results
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                proc.stdout.close()
+                proc.stderr.close()
 
     def run_names(self):
         conn = sqlite3.connect(str(self.db))
@@ -976,7 +991,7 @@ class TestR20APlaceholderForARunWithNoName(RunNames):
         # A store from before names whose one run, `b/proj`'s, named nothing: the move to
         # schema 2 binds `proj` to `b/proj`.
         self.schema1([["open"], ["import", str(self.b), NOW, None]])
-        state_db.open(str(self.db)).close()
+        state_db.open(str(self.db), create=True).close()
         before = self.counts()
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a), "--json"])
         self.assertEqual(rc, 2, out + err)
@@ -1048,7 +1063,7 @@ class TestR21TheCheckInsideTheWrite(RunNames):
     def test_two_plain_imports_at_one_instant_never_both_pass(self):
         for n in range(8):
             db = self.tmp / ("round-%d.db" % n)
-            state_db.open(str(db)).close()  # made and empty
+            state_db.open(str(db), create=True).close()  # made and empty
             barrier = self.tmp / ("start-%d" % n)
             barrier.mkdir()
             procs = [subprocess.Popen(
@@ -1083,7 +1098,7 @@ class TestR22ANameNoRunTells(RunNames):
         # `c/beta` is refused by the binding and `a/proj` imports plain.
         self.schema1([["open"], ["import", str(self.a), NOW, None],
                       ["import", str(self.b), NOW + 10, "beta"], ["sql", UNNAME, [2]]])
-        state_db.open(str(self.db)).close()
+        state_db.open(str(self.db), create=True).close()
         before = self.counts()
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.c), "--json"])
         self.assertEqual(rc, 2, out + err)
@@ -1163,7 +1178,7 @@ class TestR24UnnamedRunsOfTwoRepositories(RunNames):
         # move binds `beta` to `b/proj`, and `c/beta` is refused by it, each time.
         self.schema1([["open"], ["import", str(self.c), NOW, "gamma"], ["sql", UNNAME, [1]],
                       ["import", str(self.b), NOW + 10, "beta"], ["sql", UNNAME, [2]]])
-        state_db.open(str(self.db)).close()
+        state_db.open(str(self.db), create=True).close()
         error = self.assert_refused_and_unwritten(self.c)
         self.assertEqual(error["identity"], ident(self.c))
         self.assert_refused_and_unwritten(self.c)
@@ -1191,7 +1206,7 @@ class TestR24UnnamedRunsOfTwoRepositories(RunNames):
         self.schema1([["open"], ["import", str(self.c), NOW, "gamma"],
                       ["import", str(self.b), NOW + 10, "beta"],
                       ["sql", "UPDATE import_runs SET counts = ?", ["hex:ff7b"]]])
-        state_db.open(str(self.db)).close()
+        state_db.open(str(self.db), create=True).close()
         self.assert_refused_and_unwritten(self.c)
 
     def test_a_store_of_one_repository_imports_plain_as_before(self):

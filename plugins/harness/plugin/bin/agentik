@@ -6,7 +6,7 @@ LOWER=abcdefghijklmnopqrstuvwxyz
 UPPER=ABCDEFGHIJKLMNOPQRSTUVWXYZ
 USAGE_SPEC="agentik [<verb or tool> [args...]] | agentik help [<verb or tool>] | agentik --version"
 NEXT_CMD="git clone https://github.com/agentik-dev/agentik && agentik/plugins/harness/setup"
-# The door's own folder, `./` before one that opens with `-`, so exec never reads it as an option.
+# Prefix a leading dash so exec never reads the folder as an option.
 case $0 in -*/*) self=./${0%/*}/ ;; */*) self=${0%/*}/ ;; *) self= ;; esac
 usage() {
 	printf '%s\n' "x agentik     invalid arguments" "  usage       $USAGE_SPEC" \
@@ -15,7 +15,6 @@ usage() {
 }
 # valid NAME: NAME matches ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ (ASCII only, no newline).
 valid() { case $1 in '' | [!$LOWER]* | *[!${LOWER}0123456789-]* | *--* | *-) return 1 ;; esac; }
-# can FILE: FILE is an executable file, in $hit.
 can() { [ -f "$1" ] && [ -x "$1" ] && hit=$1; }
 # found NAME: the first agentik-NAME on PATH, else in the door's own folder, in $hit.
 # An empty PATH entry, the trailing one included, is the current directory; an unset PATH is none.
@@ -27,8 +26,7 @@ found() {
 		case ${dir:-.} in -*) dir=./$dir ;; esac
 		can "${dir:-.}/agentik-$1" && break
 	done
-	set +f
-	IFS=$oldifs
+	set +f && IFS=$oldifs
 	[ -n "$hit" ] || { [ -n "$self" ] && can "${self}agentik-$1"; }
 }
 plane() { found harness || found suite; }
@@ -42,9 +40,15 @@ back() {
 	BLOCKING=
 	for r in agentik/plugins/harness/setup ./plugins/harness/setup; do
 		[ "$r" = ./plugins/harness/setup ] && [ "${PWD##*/}" != agentik ] && continue
-		[ -f "$r" ] && o=-x x= && { [ -x "$r" ] || { o=-f x='sh ' && [ "$r" != ./plugins/harness/setup ]; }; } || continue
-		d=${PWD%/}/${r#./} NEXT_CMD="$x$r"
-		case $d in /*) plain "$d" / && [ $o "$d" ] && NEXT_CMD="$x$d" ;; esac; return
+		[ -f "$r" ] || continue
+		d=${PWD%/}/${r#./}
+		case $d in /*) plain "$d" / || d=$r ;; *) d=$r ;; esac
+		if [ -x "$r" ]; then
+			[ -x "$d" ] && NEXT_CMD=$d || NEXT_CMD=$r
+		elif [ "$r" != ./plugins/harness/setup ]; then
+			[ -f "$d" ] && NEXT_CMD="sh $d" || NEXT_CMD="sh $r"
+		else continue; fi
+		return
 	done
 	[ ! -d agentik ] || BLOCKING="./agentik exists without plugins/harness/setup and blocks cloning"
 }
@@ -60,10 +64,8 @@ missing() {
 	emit_next fix
 	exit 3
 }
-# plain WORD [/]: WORD holds no byte a terminal reads: ASCII letters, digits, `.`, `_`, `-`, and `/`
-# when it is given.
+# plain WORD [/]: safe to display, with slash allowed only when given.
 plain() { case $1 in '' | *[!${LOWER}${UPPER}0123456789._$2-]*) return 1 ;; esac; }
-# refuse WORD: not a name; the word is shown only when it is plain.
 refuse() {
 	plain "$1" || set -- 'that argument'
 	printf '%s\n' "x agentik     $1 is not a valid tool name" \
@@ -71,8 +73,7 @@ refuse() {
 		"  changed     nothing ran" "  fix" "    agentik help" >&2
 	exit 2
 }
-# listdir DIR: each agentik-NAME in DIR not yet seen, under set -f; a path that is not plain
-# is shown as `that folder`.
+# listdir DIR: each unseen agentik-NAME, with unsafe paths masked.
 listdir() {
 	set +f
 	for path in "$1"agentik-*; do

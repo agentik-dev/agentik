@@ -104,7 +104,7 @@ def remove(path):
         path.unlink()
 
 
-def prune(share, new, keep=3, ps="ps", ps_timeout=60):
+def prune(share, new, keep=3, ps="ps", ps_timeout=60, env=None):
     """(exit code, the lines to say). Never removes `new`; on doubt removes nothing."""
     share = Path(share)
     tree = share / new
@@ -117,7 +117,8 @@ def prune(share, new, keep=3, ps="ps", ps_timeout=60):
     live = named(text, share)
     entries = sorted((p for p in share.iterdir() if not p.name.startswith(".")),
                      key=lambda p: (p.lstat().st_mtime_ns, p.name), reverse=True)
-    newest = {p.name for p in entries[:keep]} | {new}
+    from agentik_core import activation
+    newest = {p.name for p in entries[:keep]} | {new} | activation.pins(share, env)
     seen = [p for p in entries if p.name in live]
     lines = []
     removed, failed = 0, 0

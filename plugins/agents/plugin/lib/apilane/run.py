@@ -27,6 +27,7 @@ from . import env as _env
 from . import proc as _proc
 from . import runs as _runs
 from . import types as _types
+from .fs import atomic_write, write_all
 
 # al25 R8: `session_id`, the turn's own where its session was kept; `resumed`, for a turn run
 # as `--resume`, whether it read a result line of a turn that started
@@ -100,17 +101,8 @@ def marked(error):
 
 def _write(path, data):
     """Write `data` to `path` by one rename, mode 0600; a fault is `marked`."""
-    tmp = "%s.tmp.%d" % (path, os.getpid())
     try:
-        if os.path.lexists(tmp):
-            os.unlink(tmp)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+        atomic_write(path, data)
     except OSError as e:
         raise marked(e)
 
@@ -120,7 +112,7 @@ def _append(fd, data, truncate=None):
     `marked`."""
     try:
         if truncate is None:
-            os.write(fd, data)
+            write_all(fd, data)
         else:
             os.ftruncate(fd, truncate)
     except OSError as e:

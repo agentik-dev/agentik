@@ -166,9 +166,18 @@ or the cut that comes before.
 
 import os
 import re
+import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+from . import process
+from .launch import find_checkout
 
 USAGE = "usage: agentik session gate land <repo> <branch> <sha> <merge-file>"
 DEVNULL = subprocess.DEVNULL
@@ -182,16 +191,10 @@ NO_FSMONITOR = ("-c", "core.fsmonitor=false")   # a dirt read trusts no hook (br
 # that a commit brought is no repository, and its config is not read (`own_git_dir`).
 GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
             "-c", "safe.bareRepository=explicit")
-REACHED = "usage"   # the step this run is at, for an error that is no Red
-STANDS = ""         # once main has moved, what any red says beside its line
-LEFT = ""           # what the land line adds when a cut leaves staged paths alone
-UNSCANNED = ""      # what the ok line adds when the repo's hygiene predates --commits
 STOPS = {b"bounded: stop: " + why.encode(): why for why in ("lock", "load", "wall")}  # gl1 R5
 CODES = {"lock": 2, "load": 2, "wall": 124}   # scripts/bounded's exit for each stop (gl1 R5)
 BOUNDED = b"bounded: "
 TAIL = 64 * 1024    # the most of the job's log a red check's stop line is looked for in
-READIED = ""        # the head ready gave, whole, once it differs from the sha given (land4 R10)
-PLUGIN = ""         # that head's plugin version, for the ok line
 TRAILER = "Gate-Land: "
 MANIFEST = "plugin/.claude-plugin/plugin.json"
 VERSION_CHECK = "scripts/plugin-version-check"
@@ -219,6 +222,69 @@ SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
                     r"(?:-(%s(?:\.%s)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?" % (_ID, _ID))
 
 
+@dataclass
+class LandState:
+    dispatching: bool = False
+    reached: str = "usage"
+    stands: str = ""
+    left: str = ""
+    unscanned: str = ""
+    readied: str = ""
+    plugin: str = ""
+    kept: str = ""
+
+
+_current: ContextVar = ContextVar("landing", default=None)
+
+
+def _state() -> LandState:
+    # Standalone helpers also work outside a CLI invocation.
+    state = _current.get()
+    if state is None:
+        state = LandState()
+        _current.set(state)
+    return state
+
+
+@contextmanager
+def job_state(state):
+    """A separate verdict for each entry, including nested calls from a check."""
+    token = _current.set(state)
+    try:
+        yield state
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
+def operation(factory):
+    """Share the CLI verdict with its one call. Direct and nested calls start fresh."""
+    state = _current.get()
+    if type(state) is factory and state.dispatching:
+        state.dispatching = False
+        yield state
+    else:
+        with job_state(factory()) as state:
+            yield state
+
+
+@contextmanager
+def cli_environment():
+    """Restore the caller's environment, streams and signal handler on every exit."""
+    with ExitStack() as stack:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stack.callback(stream.reconfigure, errors=stream.errors)
+                stream.reconfigure(errors="backslashreplace")
+        previous = signal.signal(signal.SIGTERM, on_cut)
+        stack.callback(signal.signal, signal.SIGTERM, previous)
+        for name in DROPPED:
+            value = os.environ.pop(name, None)
+            if value is not None:
+                stack.callback(os.environ.__setitem__, name, value)
+        yield
+
+
 class Red(Exception):
     def __init__(self, step, code=1, note="", unrun=""):
         super().__init__(step)
@@ -236,8 +302,7 @@ def note(text):
 
 
 def at(step):
-    global REACHED
-    REACHED = step
+    _state().reached = step
 
 
 def git_config_env(name):
@@ -395,8 +460,7 @@ def run(cwd, *argv, env=None):
     except Red:
         settle(child)
         raise
-    from . import process   # here, not at the top: the module's top imports the standard
-    return process.exit_status(code)   # library alone (session's test_land reads them)
+    return process.exit_status(code)
 
 
 def log_size(log):
@@ -426,7 +490,7 @@ def tail_lines(log, begin):
             edge = at > begin
             fh.seek(at - edge)
             data = fh.read(size - at + edge)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         return None
     if edge:
         cut = data[:1] != b"\n"
@@ -678,7 +742,6 @@ def take_back(repo, before, merged):
     back, and only where HEAD is still that commit with nothing staged beyond it: `git reset
     --merge`, which keeps a sitting's unstaged edit the merge did not touch. What the note
     says."""
-    global STANDS
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if read(repo, "rev-parse", "-q", "--verify", "HEAD")[1] != merged:
         return "HEAD is no longer this run's merge %s, so it is not taken back" % merged
@@ -691,7 +754,7 @@ def take_back(repo, before, merged):
     if code != 0 or read(repo, "rev-parse", "-q", "--verify", "HEAD")[1] != before:
         return "git reset --merge %s exit %d: the merge %s stands, by hand from here" \
             % (before, code, merged)
-    STANDS = ""
+    _state().stands = ""
     return "this run's merge %s is taken back: main at %s again" % (merged, before)
 
 
@@ -906,14 +969,12 @@ def abort_merge(repo, full, before, cut):
 
 def leave(paths):
     """No reset: these paths may be someone's. The land line carries it."""
-    global LEFT
-    LEFT = "staged paths left on main"
-    note("%s, not undone, by hand from here:\n%s" % (LEFT, "\n".join(paths)))
+    _state().left = "staged paths left on main"
+    note("%s, not undone, by hand from here:\n%s" % (_state().left, "\n".join(paths)))
 
 
 def merge(repo, full, message):
     """The merge, confirmed: its exit alone proves nothing. A merge that fails is aborted."""
-    global STANDS
     _, before = read(repo, "rev-parse", "HEAD")
     try:
         code = run(repo, "git", "merge", "--no-ff", "--commit", "-F", message, full)
@@ -930,7 +991,7 @@ def merge(repo, full, message):
     finally:
         _, head = read(repo, "rev-parse", "HEAD")
         if head != before:
-            STANDS = "merged %s as %s; the merge stands" % (full, head)
+            _state().stands = "merged %s as %s; the merge stands" % (full, head)
 
 
 def worktree_dirt(tree, env=None):
@@ -1180,21 +1241,21 @@ def merge_rows(o, b, t, renum):
     """R4 on one conflict hunk of NICE rows: the branch's, base's and main's lines. Main's rows
     stand, a change of the branch's to a row main left taken; a row only the branch added kept,
     renumbered where main has since used its id."""
-    O, B, T = rows(o), rows(b), rows(t)
+    branch, base, main = rows(o), rows(b), rows(t)
     out = []
-    for rid, line in T.items():
-        if rid in B and line == B[rid]:
-            if rid in O:
-                out.append(O[rid])
+    for rid, line in main.items():
+        if rid in base and line == base[rid]:
+            if rid in branch:
+                out.append(branch[rid])
             continue
-        if rid in B and (rid not in O or O[rid] not in (B[rid], line)):
+        if rid in base and (rid not in branch or branch[rid] not in (base[rid], line)):
             raise Behind("%s changed on both sides" % rid)
         out.append(line)
-    for rid, line in B.items():
-        if rid not in T and rid in O and O[rid] != line:
+    for rid, line in base.items():
+        if rid not in main and rid in branch and branch[rid] != line:
             raise Behind("%s removed on main and changed on the branch" % rid)
-    for rid, line in O.items():
-        if rid in B or T.get(rid) == line:
+    for rid, line in branch.items():
+        if rid in base or main.get(rid) == line:
             continue
         out.append(new_id(line, rid, renum) if rid in renum else line)
     return out
@@ -1241,24 +1302,26 @@ def renumbering(cwd, head, ours, base):
     above the highest id on either side, the overflow file included. (renum, branch's rows)."""
     def side(rev):
         found = {}
+        paths: dict[str, list[str]] = {}
         for path in NICE_FILES:
-            for rid, line in rows(lines_of(blob_at(cwd, rev, path))).items():
-                found.setdefault(rid, line)
-        return found
+            for line in lines_of(blob_at(cwd, rev, path)):
+                rid = row_id(line)
+                if rid:
+                    found.setdefault(rid, line)
+                    paths.setdefault(rid, []).append(path)
+        return found, paths
 
-    B, O, T = side(base), side(head), side(ours)
-    added = {rid: line for rid, line in O.items() if rid not in B}
-    used = {rid: line for rid, line in T.items() if rid not in B}
-    clash = sorted((rid for rid in added if rid in used and used[rid] != added[rid]), key=number)
-    ids = [(row_id(line), path) for path in NICE_FILES
-           for line in lines_of(blob_at(cwd, head, path))]
+    original, _ = side(base)
+    branch, paths = side(head)
+    main, _ = side(ours)
+    added = {rid: line for rid, line in branch.items() if rid not in original}
+    clash = sorted((rid for rid in added if rid in main and main[rid] != added[rid]), key=number)
     twice = ["%s: %s repeats on the branch, and main has since used it" % (
-        ", ".join(sorted({p for i, p in ids if i == rid})), rid)
-        for rid in clash if [i for i, _ in ids].count(rid) > 1]
+        ", ".join(sorted(set(paths[rid]))), rid) for rid in clash if len(paths[rid]) > 1]
     if twice:
         raise Red("behind", note="main's changes conflict with the branch's beyond the lines a "
                   "landing derives, nothing written:\n" + "\n".join(twice))
-    top = max([number(rid) for rid in list(B) + list(O) + list(T)] or [0])
+    top = max(map(number, original.keys() | branch.keys() | main.keys()), default=0)
     return {rid: "n%d" % (top + k + 1) for k, rid in enumerate(clash)}, added
 
 
@@ -1360,7 +1423,7 @@ def commit_job(tree, subject, given):
     """R6: one commit closing with the trailer; Red at the step reached when git refuses."""
     code = run(tree, "git", "commit", "-q", "-m", subject, "-m", TRAILER + given)
     if code != 0:
-        raise Red(REACHED, code, "git commit exit %d in %s" % (code, tree))
+        raise Red(_state().reached, code, "git commit exit %d in %s" % (code, tree))
     return read(tree, "rev-parse", "HEAD")[1]
 
 
@@ -1612,17 +1675,9 @@ def job_steps(repo, start, head, given, say=True):
 def rerun(repo, tree, branch, full, steps):
     """The job's steps from the sha given in a temp worktree, removed after: True when each
     gives its commit's tree."""
-    global REACHED
-    reached, place, root = REACHED, None, os.environ.get("TMPDIR") or "/tmp"
-    for k in range(100):
-        try:
-            place = os.path.join(root, "land-ready-%d-%d" % (os.getpid(), k))
-            os.mkdir(place)
-            break
-        except FileExistsError:
-            place = None
-    if place is None:
-        return False
+    reached = _state().reached
+    place = tempfile.mkdtemp(prefix="land-ready-")
+    owned = os.lstat(place)
     try:
         if read(repo, "worktree", "add", "-q", "--detach", place, full)[0] != 0:
             note("cannot add a temp worktree at " + place)
@@ -1655,18 +1710,65 @@ def rerun(repo, tree, branch, full, steps):
         note("run again from %s, the job's step reads red %s: %s" % (full, red.step, red.note))
         return False
     finally:
-        if os.path.islink(os.path.join(place, ".venv")):
-            os.unlink(os.path.join(place, ".venv"))
-        read(repo, "worktree", "remove", "--force", place)
-        if os.path.isdir(place):
-            subprocess.run(("rm", "-rf", "--", place), stdin=DEVNULL)
-        read(repo, "worktree", "prune")
-        REACHED = reached
+        try:
+            remove_scratch(repo, place, owned, [".venv"], note)
+        finally:
+            _state().reached = reached
+
+
+def safe_link_parent(base, name):
+    if not isinstance(name, str) or not name or os.path.isabs(name) or "\\" in name \
+            or "\0" in name:
+        return False
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    cur = base
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) or not os.path.isdir(cur):
+            return False
+    return True
+
+
+def remove_scratch(repo, path, owned, linked, report):
+    """Finish cleanup after a cut, then give the cut back to the caller.
+    Never apply recursive cleanup to a replacement directory."""
+    def ours():
+        try:
+            current = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(current.st_mode) or not os.path.samestat(current, owned):
+            raise OSError("scratch folder replaced: " + path)
+        return True
+
+    def links():
+        if ours():
+            for name in linked:
+                if not safe_link_parent(path, name):
+                    continue
+                link = os.path.join(path, name)
+                if os.path.islink(link):
+                    os.unlink(link)
+
+    cut = None
+    for action in (links,
+                   lambda: ours() and read(repo, "worktree", "remove", "--force", path),
+                   lambda: ours() and shutil.rmtree(path),
+                   lambda: read(repo, "worktree", "prune")):
+        try:
+            action()
+        except Red as red:
+            cut = cut or red
+        except OSError as err:
+            report("scratch: %s" % err)
+    if cut:
+        raise cut
 
 
 def ready(repo, tree, branch, full, head, dry=False):
     """R2 to R7 in the branch's worktree; the head the rest takes (R9)."""
-    global READIED, PLUGIN
     at("behind")
     code, ours = read(repo, "rev-parse", "--verify", "-q", MAIN + "^{commit}")
     if code != 0:
@@ -1689,18 +1791,18 @@ def ready(repo, tree, branch, full, head, dry=False):
                              + MANIFEST if script else "no " + VERSION_CHECK), flush=True)
         return head
     if head != full:
-        READIED = head
+        _state().readied = head
     try:
         if plan is not None:
             note("ready: merge main %s into %s in %s" % (ours, branch, tree))
-            READIED = do_merge(tree, branch, full, ours, plan)
+            _state().readied = do_merge(tree, branch, full, ours, plan)
         if do_stamp(tree, branch, full, ours, branch_floor(tree, head, ours, plan)):
-            READIED = read(tree, "rev-parse", "HEAD")[1]
+            _state().readied = read(tree, "rev-parse", "HEAD")[1]
     except BaseException:
         # R10: a red after the job wrote names the head read from the worktree, a cut just
         # after a commit of the job's included (review 1, F5).
         now = read(tree, "rev-parse", "-q", "--verify", "HEAD")[1]
-        READIED = now if now and now != full else READIED
+        _state().readied = now if now and now != full else _state().readied
         raise
     at("version")
     script = os.path.join(tree, "scripts", "plugin-version-check")
@@ -1711,8 +1813,8 @@ def ready(repo, tree, branch, full, head, dry=False):
         code = run(tree, script)
         if code != 0:
             raise Red("version", code)
-    if READIED:
-        PLUGIN = version_in(tree)
+    if _state().readied:
+        _state().plugin = version_in(tree)
     return read(tree, "rev-parse", "HEAD")[1]
 
 
@@ -1732,8 +1834,6 @@ def resolve_repo(arg):
     if arg in ("", ".", ".."):
         raise Red("repo", 1, "%r is no repo name" % arg)
     code = os.path.expanduser("~/code")
-    from .launch import find_checkout   # here, not at the top: the top imports the standard
-    # library alone (session's test_land reads it); a checkout directly in ~/code, by real path
     direct, _, found = find_checkout([code], [arg], lambda base, name: os.path.realpath(
         os.path.join(base, name)) if is_checkout(os.path.join(base, name)) else None)
     if direct is not None:
@@ -1748,7 +1848,6 @@ def resolve_repo(arg):
 
 DROPPED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE") + MAKE_VARS   # the eight main drops
 FRESH = "CLAUDE_SESSION_LAND_FRESH"     # `gate land --fresh`, in the queued entry's env (R6)
-KEPT = ""                               # the kept record's id, for the land line (R5)
 
 
 class PlainChecks:
@@ -1815,7 +1914,7 @@ def unchanged(made):
     found = made.changed() if made is not None else []
     if found:
         raise Red("checkout", 1, "a step of %s changed the checkout it ran in, so what it and the "
-                  "next ones judge is not %s:\n%s" % (REACHED, made.sha, "\n".join(found)))
+                  "next ones judge is not %s:\n%s" % (_state().reached, made.sha, "\n".join(found)))
 
 
 def unplace(made):
@@ -1841,8 +1940,35 @@ def check(checks, tree, root, gid, log, made):
 
 def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, fresh=False,
          checks=None):
+    with operation(LandState):
+        return _land(repo, branch, sha, message, log, dry, root, gid, fresh, checks)
+
+
+def hygiene_scans(tree, span, env, made, report):
+    """Run tree then range, checking the placed checkout after each scan."""
+    def scan(command):
+        shown, argv, its_env = command
+        report("hygiene: %s in %s" % (shown, tree))
+        code = run_scan(tree, "hygiene", argv, its_env)
+        if code:
+            raise Red("hygiene", code)
+
+    whole = tree_scan(tree, env)
+    if whole is not None:
+        scan(whole)
+        unchanged(made)
+    road = range_scan(tree, env)
+    if road is not None:
+        scan(road(span))
+    unchanged(made)
+    if road is None and whole is not None:
+        report(unscanned(tree, span))
+        return "range not scanned"
+    return ""
+
+
+def _land(repo, branch, sha, message, log, dry, root, gid, fresh, checks):
     """The steps; True when a dry run stopped after its reads (land4 R11)."""
-    global UNSCANNED, KEPT
     if checks is None:
         checks = PlainChecks()
     at("repo")
@@ -1896,7 +2022,7 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
         kept, why = (None, "--fresh") if fresh else (None, "") if root is None \
             else checks.kept(root, repo, tree, branch, given, full, ours)
         if kept:
-            KEPT = kept
+            _state().kept = kept
             note("check: kept %s, make check exit 0 on this tree in %s with main at %s"
                  % (kept, tree, ours))
         else:
@@ -1906,25 +2032,7 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
             unchanged(made)
         at("hygiene")
         span = "%s..%s" % (MAIN if made is None else made.main, full)
-        scan = tree_scan(where, env)
-        if scan is not None:
-            shown, argv, its_env = scan
-            note("hygiene: %s in %s" % (shown, where))
-            code = run_scan(where, "hygiene", argv, its_env)
-            if code != 0:
-                raise Red("hygiene", code)
-            unchanged(made)
-        road = range_scan(where, env)
-        if road is not None:
-            shown, argv, its_env = road(span)
-            note("hygiene: %s in %s" % (shown, where))
-            code = run_scan(where, "hygiene", argv, its_env)
-            if code != 0:
-                raise Red("hygiene", code)
-        elif scan is not None:
-            UNSCANNED = "range not scanned"
-            note(unscanned(where, span))
-        unchanged(made)
+        _state().unscanned = hygiene_scans(where, span, env, made, note)
 
         at("sha")
         require_sha(repo, branch, sha)
@@ -1951,15 +2059,20 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
     at("merge")
     note("merge: %s into main in %s" % (full, repo))
     before, landed = merge(repo, full, message)
-    note(STANDS)
+    note(_state().stands)
     at("settle-tree")
     require_settled_tree(repo, before, landed, screened)
-    at("remove")
+    cleanup_branch(repo, tree, branch, full)
+
+
+def cleanup_branch(repo, tree, branch, full, step=at):
+    """Remove only a merged branch still at the commit we checked."""
+    step("remove")
     drop_venv_link(tree)
     code = run(repo, "git", "worktree", "remove", tree)
     if code != 0:
         raise Red("remove", code, tree + " stays")
-    at("branch")
+    step("branch")
     # `branch -d` tests the branch's upstream, so these two reads are its test here.
     if read(repo, "merge-base", "--is-ancestor", full, MAIN)[0] != 0:
         raise Red("branch", note="%s is not on main; %s stays" % (full, branch))
@@ -1971,12 +2084,11 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
 
 
 def main(argv, log=None, dry=False, root=None, gid=None, fresh=None, checks=None):
-    sys.stdout.reconfigure(errors="backslashreplace")
-    sys.stderr.reconfigure(errors="backslashreplace")
-    signal.signal(signal.SIGTERM, on_cut)
-    # MAKEFILES too (land5 review 2, F1): make reads the files it names before the Makefile.
-    for name in DROPPED:
-        os.environ.pop(name, None)
+    with job_state(LandState()) as state, cli_environment():
+        return _main(state, argv, log, dry, root, gid, fresh, checks)
+
+
+def _main(state, argv, log, dry, root, gid, fresh, checks):
     name = "?"
     try:
         if len(argv) != 4:
@@ -1987,23 +2099,24 @@ def main(argv, log=None, dry=False, root=None, gid=None, fresh=None, checks=None
         name = os.path.basename(repo)
         if fresh is None:
             fresh = os.environ.get(FRESH) == "1"
+        state.dispatching = True
         if land(repo, argv[1], argv[2], os.path.abspath(argv[3]), log, dry, root, gid, fresh,
                 checks=checks):
             print("land %s: dry run, nothing queued" % name, flush=True)
             return 0
     except Exception as err:
-        red = err if isinstance(err, Red) else Red(REACHED, 1, "%s: %s" % (type(err).__name__, err))
-        for text in (red.note, STANDS):
+        red = err if isinstance(err, Red) else Red(state.reached, 1, "%s: %s" % (type(err).__name__, err))
+        for text in (red.note, state.stands):
             if text:
                 note(text)
         print("land %s: red %s exit %d%s%s%s" % (name, red.step, red.code,
                                                  red.unrun and ", unrun " + red.unrun,
-                                                 LEFT and ", " + LEFT,
-                                                 READIED and ", as " + READIED)
-              + (KEPT and ", check " + KEPT), flush=True)
+                                                 state.left and ", " + state.left,
+                                                 state.readied and ", as " + state.readied)
+              + (state.kept and ", check " + state.kept), flush=True)
         return red.code
     print("land %s: ok %s, main readied%s%s%s" % (
-        name, argv[2], UNSCANNED and ", " + UNSCANNED,
-        READIED and ", as %s%s" % (READIED, PLUGIN and ", plugin " + PLUGIN),
-        KEPT and ", check " + KEPT), flush=True)
+        name, argv[2], state.unscanned and ", " + state.unscanned,
+        state.readied and ", as %s%s" % (state.readied, state.plugin and ", plugin " + state.plugin),
+        state.kept and ", check " + state.kept), flush=True)
     return 0

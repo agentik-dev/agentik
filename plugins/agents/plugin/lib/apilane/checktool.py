@@ -31,6 +31,8 @@ import stat
 import threading
 import time
 
+from apilane.fs import atomic_write
+
 NAME = "check"
 TOOL_NAME = "mcp__lane__check"
 SERVER_NAME = "lane"
@@ -52,8 +54,15 @@ SCHEMA = {"type": "object", "additionalProperties": False, "properties": {"comma
     "type": "array", "items": {"type": "integer", "minimum": 0},
     "description": "indexes of the commands to run, from 0; omit it to run them all"}}}
 buf, held, n = [b""], [], [0]
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        count = os.write(fd, view)
+        if count <= 0:
+            raise OSError("no write progress")
+        view = view[count:]
 def send(o):
-    os.write(1, (json.dumps(o) + "\n").encode())
+    write_all(1, (json.dumps(o) + "\n").encode())
 def feed(block):
     r, _w, _x = select.select([0], [], [], block)
     if not r:
@@ -79,10 +88,17 @@ def put(name, body):
     tmp = os.path.join(d, ".%s-%s" % (name, body["nonce"]))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, json.dumps(body).encode())
-    finally:
-        os.close(fd)
-    os.rename(tmp, os.path.join(d, name))
+        try:
+            write_all(fd, json.dumps(body).encode())
+        finally:
+            os.close(fd)
+        os.rename(tmp, os.path.join(d, name))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 def text(t, err):
     return {"content": [{"type": "text", "text": t}], "isError": bool(err)}
 def answer(rid, nonce, k):
@@ -95,7 +111,15 @@ def answer(rid, nonce, k):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 1 << 20:
             return None
-        got = json.loads(os.read(fd, (1 << 20) + 1).decode("utf-8", "replace"))
+        data = bytearray()
+        while len(data) <= 1 << 20:
+            part = os.read(fd, min(65536, (1 << 20) + 1 - len(data)))
+            if not part:
+                break
+            data.extend(part)
+        if len(data) > 1 << 20:
+            return None
+        got = json.loads(data.decode("utf-8", "replace"))
     except (OSError, ValueError):
         return None
     finally:
@@ -229,7 +253,9 @@ def read_at(fd, name, cap=CAP):
         st = os.fstat(f)
         if not stat.S_ISREG(st.st_mode) or st.st_size > cap:
             return None
-        return os.read(f, cap + 1)[:cap]
+        with os.fdopen(f, "rb", closefd=False) as stream:
+            data = stream.read(cap + 1)
+        return data if len(data) <= cap else None
     except OSError:
         return None
     finally:
@@ -238,18 +264,7 @@ def read_at(fd, name, cap=CAP):
 
 def write_at(fd, name, data):
     """`data` to `name` in the folder `fd` by a new name and one rename."""
-    tmp = ".%s.lane-%d-%d" % (name, os.getpid(), threading.get_ident())
-    try:
-        os.unlink(tmp, dir_fd=fd)
-    except OSError:
-        pass
-    f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600,
-                dir_fd=fd)
-    try:
-        os.write(f, data)
-    finally:
-        os.close(f)
-    os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    atomic_write(name, data, dir_fd=fd, sync=False)
 
 
 class _Either(object):
@@ -293,19 +308,23 @@ class Serve(object):
             else:
                 os.unlink(self.dir)
         os.mkdir(self.dir, 0o700)
-        self.fd = os.open(self.dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                          | getattr(os, "O_NOFOLLOW", 0))
-        if not stat.S_ISDIR(os.fstat(self.fd).st_mode):
-            raise OSError("the tool's folder is no folder")
-        from apilane import run as _run
-        path = os.path.join(self.run_dir, CONFIG)
-        _run._write_json(path, config(python=self.python, tool_dir=os.path.realpath(self.dir),
-                                      shown=self.shown, cap_sec=self.cap_sec))
-        with self.lock:
-            self.calls, self.expected, self.seen = 0, 1, set()
-            self.ended, self.active, self.banked, self.last = threading.Event(), None, 0.0, \
-                self.clock()
-            self.prev = self.last
+        fd = os.open(self.dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("the tool's folder is no folder")
+            from apilane import run as _run
+            path = os.path.join(self.run_dir, CONFIG)
+            _run._write_json(path, config(python=self.python, tool_dir=os.path.realpath(self.dir),
+                                          shown=self.shown, cap_sec=self.cap_sec))
+            with self.lock:
+                self.calls, self.expected, self.seen = 0, 1, set()
+                self.ended, self.active, self.banked = threading.Event(), None, 0.0
+                self.prev = self.last = self.clock()
+                self.fd = fd
+        except BaseException:
+            os.close(fd)
+            raise
         return {"tick": self.tick, "mcp": path}
 
     def tick(self):

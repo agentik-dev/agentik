@@ -59,13 +59,11 @@ def run(repo, *args, env_extra=None):
 class CommitsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = self.tmp.name
         git(self.repo, "init", "-q", "-b", "main")
         self.commit({"README.md": "clean\n"}, "base")
         git(self.repo, "checkout", "-q", "-b", "work")
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def commit(self, files, message="work", delete=()):
         for rel, text in files.items():

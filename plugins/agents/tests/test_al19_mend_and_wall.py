@@ -338,6 +338,64 @@ sys.stdin.read()
 
 
 class DetachStartPathTest(unittest.TestCase):
+    def test_start_window_includes_writing_to_the_child(self):
+        from apilane import runs
+        import threading
+
+        with tempfile.TemporaryDirectory() as root:
+            roots = pytypes.SimpleNamespace(home=root, config=os.path.join(root, "c.yaml"),
+                                            state=os.path.join(root, "state"), store=None)
+            job = J.from_obj(job_obj([{"type": "explore", "prompt": "p"}], id="d1"))
+            read, write = os.pipe()
+            kid = mock.Mock(pid=123, stdin=os.fdopen(write, "wb"))
+            kid.poll.return_value = None
+            # Release a blocked writer on the old code, so a failure is bounded.
+            released = threading.Event()
+
+            def release():
+                released.set()
+                os.close(read)
+
+            timer = threading.Timer(3, release)
+            timer.start()
+            try:
+                with mock.patch.object(CLI.subprocess, "Popen", return_value=kid), \
+                        mock.patch.object(CLI, "job_obj", return_value={"data": "x" * (2 << 20)}), \
+                        mock.patch.object(runs, "START_SEC", 0.2):
+                    rc = CLI.detach_run(job, roots, io.StringIO(), lambda line: None, True,
+                                        started=lambda pid: "start")
+                self.assertEqual(rc, 124)
+                self.assertFalse(released.is_set())
+                self.assertTrue(kid.stdin.closed)
+            finally:
+                timer.cancel()
+                timer.join()
+                if not released.is_set():
+                    os.close(read)
+                if not kid.stdin.closed:
+                    try:
+                        kid.stdin.close()
+                    except BrokenPipeError:
+                        pass
+
+    def test_stalled_reader_does_not_hold_startup_open(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        pipe = os.fdopen(write, "wb")
+        with mock.patch.object(CLI.time, "monotonic", side_effect=[10, 11]):
+            CLI._feed_job(pipe, b"x" * (2 << 20), 11)
+        self.assertTrue(pipe.closed)
+        self.assertEqual(os.read(read, 1), b"x")
+
+    def test_short_job_writes_are_retried(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        send = os.write
+        with mock.patch.object(os, "write", side_effect=lambda fd, data: send(fd, data[:2])):
+            CLI._feed_job(os.fdopen(write, "wb"), b"abcdef", CLI.time.monotonic() + 5)
+        self.assertEqual(os.read(read, 10), b"abcdef")
+        self.assertEqual(os.read(read, 1), b"")
+
     def test_the_json_line_names_start_json(self):
         root = os.path.realpath(tempfile.mkdtemp(prefix="al19-det-"))
         self.addCleanup(shutil.rmtree, root, True)

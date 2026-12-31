@@ -4,8 +4,7 @@ their arguments through unchanged, `place` (row s2aa-gate-checkout) to the check
 `run` and `scan_env` to the check and the scans' environment in the checkout it gave; a recording `checks` sees, in a made-up
 repo in a temp folder (its own HOME, state root and git identity, a temp gate folder), the
 calls and arguments the functions saw at session main, in the same order, and no `kept` call
-where there is no gate folder. Run in process, so each module global a landing rebinds is
-put back after the test."""
+where there is no gate folder. Each job owns its verdict. Check the kept id on the CLI's result."""
 
 import os
 import signal
@@ -18,8 +17,6 @@ from test_land4_ready import BRANCH, Crate
 from test_sq2a_train import Train, plain_cars
 
 GID = "20261210-000000-9"
-LAND_GLOBALS = ("REACHED", "STANDS", "LEFT", "UNSCANNED", "READIED", "PLUGIN", "KEPT")
-TRAIN_GLOBALS = ("STEP", "CAR", "MOVED", "FIRST", "TRIED", "CLEANING", "REPO", "CARS")
 
 
 class Recording:
@@ -51,16 +48,6 @@ class Recording:
     def scan_env(self, *args):
         self.calls.append(("scan_env",) + args)
         return None
-
-
-@pytest.fixture
-def held(monkeypatch):
-    """The landing's and the train's module globals, put back after the test."""
-    for name in LAND_GLOBALS:
-        monkeypatch.setattr(runner_land, name, getattr(runner_land, name))
-    for name in TRAIN_GLOBALS:
-        monkeypatch.setattr(runner_train, name, getattr(runner_train, name))
-    return monkeypatch
 
 
 def take_env(monkeypatch, env):
@@ -109,7 +96,8 @@ def test_session_checks_pass_place_through(monkeypatch):
     monkeypatch.setattr(land, "commit_form", lambda *args: seen.append(args) or on[0])
     monkeypatch.setattr(land, "check_config", lambda tree=None: ("d", ["of " + tree], 7))
 
-    def make(*args, links, note):
+    def make(*args, links, note, registration):
+        assert registration is land._registered_checkout
         seen.append(args + (links("the checkout"), note))
         return "placed"
 
@@ -184,26 +172,26 @@ def test_the_default_is_session_checks(monkeypatch):
 
 # 2. land.land: the calls today's functions see.
 
-def landing(tmp_path, held, stamp=False):
+def landing(tmp_path, monkeypatch, stamp=False):
     t = Crate(tmp_path, stamp=stamp)
-    take_env(held, t.env)
+    take_env(monkeypatch, t.env)
     sha = t.work({"f1": "one\n"})
     return t, sha, os.path.realpath(str(t.tree)), str(tmp_path / "gates"), str(tmp_path / "log")
 
 
 @pytest.fixture(params=["seam", "functions"])
-def road(request, held):
+def road(request, monkeypatch):
     """`seam` passes the recording `checks`; `functions` passes none and puts the recording's
     methods in place of the four functions themselves, the road session main took, so one
     expected list holds for both: the seam's calls are today's."""
     def bind(rec):
         if request.param == "seam":
             return {"checks": rec}
-        held.setattr(land, "check_config", lambda tree=None: ("drop", rec.links(tree), 0))
-        held.setattr(land, "kept_check", rec.kept)
-        held.setattr(land, "run_check", rec.run)
-        held.setattr(land, "dry_check", rec.dry)
-        held.setattr(land.SessionChecks, "place", lambda self, *args: rec.place(*args))
+        monkeypatch.setattr(land, "check_config", lambda tree=None: ("drop", rec.links(tree), 0))
+        monkeypatch.setattr(land, "kept_check", rec.kept)
+        monkeypatch.setattr(land, "run_check", rec.run)
+        monkeypatch.setattr(land, "dry_check", rec.dry)
+        monkeypatch.setattr(land.SessionChecks, "place", lambda self, *args: rec.place(*args))
         return {}
     return bind
 
@@ -212,8 +200,8 @@ def check_notes(err):
     return [ln for ln in err.splitlines() if ln.startswith("land-step: check:")]
 
 
-def test_land_dry_run_no_stamp(tmp_path, held, road, capfd):
-    t, sha, tree, root, log = landing(tmp_path, held)
+def test_land_dry_run_no_stamp(tmp_path, monkeypatch, road, capfd):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch)
     rec = Recording()
     assert land.land(str(t.repo), BRANCH, sha, str(t.msg), log, True, root, GID, False,
                      **road(rec)) is True
@@ -221,8 +209,8 @@ def test_land_dry_run_no_stamp(tmp_path, held, road, capfd):
     assert capfd.readouterr().out.splitlines()[-1] == "check: recorded"
 
 
-def test_land_dry_run_stamp(tmp_path, held, road, capfd):
-    t, sha, tree, root, log = landing(tmp_path, held, stamp=True)
+def test_land_dry_run_stamp(tmp_path, monkeypatch, road, capfd):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch, stamp=True)
     rec = Recording()
     assert land.land(str(t.repo), BRANCH, sha, str(t.msg), log, True, root, GID, True,
                      **road(rec)) is True
@@ -230,22 +218,24 @@ def test_land_dry_run_stamp(tmp_path, held, road, capfd):
     assert capfd.readouterr().out.splitlines()[-1] == "check: recorded"
 
 
-def test_land_kept_check_runs_none(tmp_path, held, road, capfd):
-    t, sha, tree, root, log = landing(tmp_path, held)
+def test_land_kept_check_runs_none(tmp_path, monkeypatch, road, capfd):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch)
     ours = t.main()
     rec = Recording(kept=("20261210-000000-8", ""))
-    land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, root, GID, False, **road(rec))
+    assert land.main([str(t.repo), BRANCH, sha, str(t.msg)], log, False, root, GID, False,
+                     **road(rec)) == 0
     assert rec.calls == [("place", str(t.repo), sha, ours, root, GID, log),
                          ("kept", root, str(t.repo), tree, BRANCH, sha, sha, ours)]
-    assert runner_land.KEPT == "20261210-000000-8"
-    assert check_notes(capfd.readouterr().err) == [
+    out, err = capfd.readouterr()
+    assert out.splitlines()[-1].endswith(", check 20261210-000000-8")
+    assert check_notes(err) == [
         "land-step: check: kept 20261210-000000-8, make check exit 0 on this tree in %s with "
         "main at %s" % (tree, ours)]
     assert t.git(t.repo, "rev-parse", "main^2") == sha
 
 
-def test_land_own_check_after_no_kept(tmp_path, held, road, capfd):
-    t, sha, tree, root, log = landing(tmp_path, held)
+def test_land_own_check_after_no_kept(tmp_path, monkeypatch, road, capfd):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch)
     ours = t.main()
     rec = Recording()
     land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, root, GID, False, **road(rec))
@@ -255,8 +245,8 @@ def test_land_own_check_after_no_kept(tmp_path, held, road, capfd):
     assert check_notes(capfd.readouterr().err) == ["land-step: check: runs its own (no record)"]
 
 
-def test_land_no_gate_folder_takes_no_kept(tmp_path, held, road, capfd):
-    t, sha, tree, root, log = landing(tmp_path, held)
+def test_land_no_gate_folder_takes_no_kept(tmp_path, monkeypatch, road, capfd):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch)
     ours = t.main()
     rec = Recording(kept=("20261210-000000-8", ""))
     land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, None, GID, False, **road(rec))
@@ -265,8 +255,8 @@ def test_land_no_gate_folder_takes_no_kept(tmp_path, held, road, capfd):
     assert check_notes(capfd.readouterr().err) == []
 
 
-def test_land_fresh_takes_no_kept(tmp_path, held, road, capfd):
-    t, sha, tree, root, log = landing(tmp_path, held)
+def test_land_fresh_takes_no_kept(tmp_path, monkeypatch, road, capfd):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch)
     ours = t.main()
     rec = Recording(kept=("20261210-000000-8", ""))
     land.land(str(t.repo), BRANCH, sha, str(t.msg), log, False, root, GID, True, **road(rec))
@@ -275,8 +265,8 @@ def test_land_fresh_takes_no_kept(tmp_path, held, road, capfd):
     assert check_notes(capfd.readouterr().err) == ["land-step: check: runs its own (--fresh)"]
 
 
-def test_land_red_own_check_stops_before_the_merge(tmp_path, held, road):
-    t, sha, tree, root, log = landing(tmp_path, held)
+def test_land_red_own_check_stops_before_the_merge(tmp_path, monkeypatch, road):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch)
     m0 = t.main()
     rec = Recording(code=2)
     with pytest.raises(land.Red) as red:
@@ -286,11 +276,11 @@ def test_land_red_own_check_stops_before_the_merge(tmp_path, held, road):
     assert [c[0] for c in rec.calls] == ["place", "kept", "run"] and t.main() == m0
 
 
-def test_land_main_passes_its_checks_down(tmp_path, held):
-    t, sha, tree, root, log = landing(tmp_path, held)
+def test_land_main_passes_its_checks_down(tmp_path, monkeypatch):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch)
     seen = []
-    held.setattr(signal, "signal", lambda *a: None)
-    held.setattr(runner_land, "land", lambda *a, **k: seen.append((a, k)) or True)
+    monkeypatch.setattr(signal, "signal", lambda *a: None)
+    monkeypatch.setattr(runner_land, "land", lambda *a, **k: seen.append((a, k)) or True)
     rec = Recording()
     assert land.main([str(t.repo), BRANCH, sha, str(t.msg)], log, True, root, GID, False,
                      checks=rec) == 0
@@ -300,9 +290,9 @@ def test_land_main_passes_its_checks_down(tmp_path, held):
 
 # 3. train.scratch_add and train.train: the links, then one run.
 
-def test_train_links_then_one_run(tmp_path, held, road, capfd):
+def test_train_links_then_one_run(tmp_path, monkeypatch, road, capfd):
     t = Train(tmp_path, stamp=False)
-    take_env(held, t.env)
+    take_env(monkeypatch, t.env)
     plain_cars(t)
     (t.repo / "venv-like").mkdir()
     (t.repo / ".git" / "info" / "exclude").write_text("venv-like\n")
@@ -316,7 +306,7 @@ def test_train_links_then_one_run(tmp_path, held, road, capfd):
         real_add(repo, path, m0, linked, **({} if checks is None else {"checks": checks}))
         seen.append((sorted(os.listdir(path)), list(linked)))
 
-    held.setattr(runner_train, "scratch_add", add)
+    monkeypatch.setattr(runner_train, "scratch_add", add)
     assert train.train(str(t.repo), cars, "crate", log, root, t.gid, **road(rec)) == 0
     scratch = os.path.join(str(t.repo), ".claude", "worktrees", "train-" + t.gid)
     assert rec.calls == [("links", str(t.repo)),
@@ -328,9 +318,9 @@ def test_train_links_then_one_run(tmp_path, held, road, capfd):
     assert out.splitlines()[-1] == "train crate: ok %s, 2 cars, check %s" % (t.main(), t.gid)
 
 
-def test_train_red_check_moves_nothing(tmp_path, held, road, capfd):
+def test_train_red_check_moves_nothing(tmp_path, monkeypatch, road, capfd):
     t = Train(tmp_path, stamp=False)
-    take_env(held, t.env)
+    take_env(monkeypatch, t.env)
     plain_cars(t)
     m0 = t.main()
     cars = [train.Car(b, t.shas[b], str(t.msgs[b])) for b in ("b1", "b2")]
@@ -342,13 +332,13 @@ def test_train_red_check_moves_nothing(tmp_path, held, road, capfd):
     assert "train-step: check: runs its own (a train)" in capfd.readouterr().err
 
 
-def test_train_main_passes_its_checks_down(tmp_path, held):
+def test_train_main_passes_its_checks_down(tmp_path, monkeypatch):
     t = Train(tmp_path, stamp=False)
-    take_env(held, t.env)
+    take_env(monkeypatch, t.env)
     plain_cars(t)
     seen = []
-    held.setattr(signal, "signal", lambda *a: None)
-    held.setattr(runner_train, "train", lambda *a, **k: seen.append((a, k)) or 0)
+    monkeypatch.setattr(signal, "signal", lambda *a: None)
+    monkeypatch.setattr(runner_train, "train", lambda *a, **k: seen.append((a, k)) or 0)
     rec = Recording()
     assert train.main(t.words(), None, "root", t.gid, checks=rec) == 0
     assert len(seen) == 1 and seen[0][1] == {"checks": rec}
@@ -358,17 +348,17 @@ def test_train_main_passes_its_checks_down(tmp_path, held):
 
 # 4. M4-R2: land.main drops land.DROPPED, the eight names its inline tuple held.
 
-def test_land_main_drops_the_eight_names(tmp_path, held):
-    t, sha, tree, root, log = landing(tmp_path, held)
+def test_land_main_drops_the_eight_names(tmp_path, monkeypatch):
+    t, sha, tree, root, log = landing(tmp_path, monkeypatch)
     eight = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
              "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKELEVEL")
     assert land.DROPPED == eight
     left = []
-    held.setattr(signal, "signal", lambda *a: None)
-    held.setattr(runner_land, "resolve_repo", lambda arg: arg)
-    held.setattr(runner_land, "land", lambda *a, **k: left.extend(n for n in eight
+    monkeypatch.setattr(signal, "signal", lambda *a: None)
+    monkeypatch.setattr(runner_land, "resolve_repo", lambda arg: arg)
+    monkeypatch.setattr(runner_land, "land", lambda *a, **k: left.extend(n for n in eight
                                                             if n in os.environ) or True)
     for name in eight:
-        held.setenv(name, "x")
+        monkeypatch.setenv(name, "x")
     assert land.main([str(t.repo), BRANCH, sha, str(t.msg)], log, True, root, GID, False) == 0
     assert left == []

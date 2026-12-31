@@ -16,14 +16,14 @@ log has one writer. A close is the intake's: `write_closes` appends it, under th
 """
 
 import collections
-import fcntl
+import contextlib
 import json
 import os
 
 import reqlint
 
 from .intake import Refusal, error_object, shown_path, today
-from . import allocation, intake
+from . import allocation, intake, journal, options
 
 FORMAT = "agentik.spec-proposal/1"
 RAISE_SCHEMA = "agentik.spec.raise/1"
@@ -246,23 +246,8 @@ def proposals_at(place, key):
 
 # ---- raise -------------------------------------------------------------------------------
 
-VALUED = ("--kind", "--against", "--from", "--reason", "--proposed")
 TEXT_RULE = ("one line, not empty, with no control character, no byte that is not UTF-8 and no "
              "line or paragraph separator")
-
-
-def _value(argv, i, word, name):
-    """(value, next index) of an option that takes a value, in either form."""
-    if word.startswith(name + "="):
-        return word[len(name) + 1:], i + 1
-    if i + 1 >= len(argv):
-        raise Refusal("%s needs a value; agentik spec raise --help" % name)
-    value = argv[i + 1]
-    if value.startswith("--"):
-        raise Refusal("%s needs a value and the next word is `%s`; write %s=VALUE for a value "
-                      "that starts with `--`; agentik spec raise --help"
-                      % (name, reqlint.shown(value), name))
-    return value, i + 2
 
 
 def collapsed(text):
@@ -274,16 +259,14 @@ def collapsed(text):
 def parse_raise(argv):
     """(key, kind, ids, from, reason, proposed, dry, as_json); a Refusal for a usage error."""
     words, ids, values, dry, as_json = [], [], {}, False, False
-    i = 0
-    while i < len(argv):
-        word = argv[i]
-        name = word.split("=", 1)[0]
-        if word == "--dry-run" and not dry:
-            dry, i = True, i + 1
-        elif word == "--json" and not as_json:
-            as_json, i = True, i + 1
-        elif name in VALUED:
-            value, i = _value(argv, i, word, name)
+    for arg in options.parse("raise", argv).items:
+        word, name = arg.word, arg.name
+        if name == "--dry-run" and not dry:
+            dry = True
+        elif name == "--json" and not as_json:
+            as_json = True
+        elif name in options.RAISE:
+            value = arg.require("raise", Refusal)
             if name == "--against":
                 if not allocation.one_line(value):
                     raise Refusal("--against takes an id of %s" % TEXT_RULE)
@@ -293,11 +276,10 @@ def parse_raise(argv):
                 raise Refusal("%s is given twice; agentik spec raise --help" % name)
             else:
                 values[name] = value
-        elif word.startswith("-") and word != "-":
+        elif name is not None and word != "-":
             raise Refusal("no option `%s` here; agentik spec raise --help" % reqlint.shown(word))
         else:
             words.append(word)
-            i += 1
     if not words:
         raise Refusal("name a key; agentik spec raise --help")
     if len(words) > 1:
@@ -349,37 +331,13 @@ def _raise_answer(key, revision, written, log, record):
             "revision": revision, "written": written, "log": log, "record": record}
 
 
-def _held(path):
-    """(fd, made): the log at `path` open to append, made where absent (`made` true), under an
-    exclusive `flock` that the close of `fd` releases. A call waits for the lock as long as
-    another holds it; where the log it waited on was removed meanwhile by a maker that refused,
-    it opens the log anew. Each repeat follows a change of what is at the name: a name that is
-    there and cannot be opened, a link whose target does not exist among them, is an OSError."""
-    while True:
-        made = True
-        try:
-            fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o666)
-        except FileExistsError:
-            made = False
-            try:
-                fd = os.open(path, os.O_RDWR | os.O_APPEND)
-            except FileNotFoundError:
-                if os.path.islink(path):
-                    raise
-                continue
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            st = os.fstat(fd)
-            try:
-                now = os.stat(path)
-            except FileNotFoundError:
-                now = None
-        except BaseException:
-            os.close(fd)
-            raise
-        if now is not None and (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
-            return fd, made
-        os.close(fd)
+@contextlib.contextmanager
+def _writer(path):
+    try:
+        with journal.held(path) as fd:
+            yield fd
+    except OSError as exc:
+        raise _unwritten(path, exc) from exc
 
 
 def _read_fd(fd, path, key):
@@ -393,7 +351,7 @@ def _read_fd(fd, path, key):
             chunks.append(chunk)
             offset += len(chunk)
     except OSError as exc:
-        raise _unread(path, exc)
+        raise _unread(path, exc) from exc
     return _lines_at(path, b"".join(chunks), key)
 
 
@@ -412,28 +370,11 @@ def _write_record(path, key, revision, make):
     """Under the log's lock: the log read again, the id numbered, `make(id)`'s bytes appended
     and synced; the id and the bytes. A refusal or a failure writes nothing, and a log this call
     made is removed again while it is empty."""
-    try:
-        fd, made = _held(path)
-    except OSError as exc:
-        raise _unwritten(path, exc)
-    done = False
-    try:
+    with _writer(path) as fd:
         number = _numbered(key, revision, _read_fd(fd, path, key))
         data = make(number)
-        try:
-            allocation.append_to(fd, data)
-        except OSError as exc:
-            raise _unwritten(path, exc)
-        done = True
+        journal.append_to(fd, data)
         return number, data
-    finally:
-        if made and not done:
-            try:
-                if os.fstat(fd).st_size == 0:
-                    os.unlink(path)
-            except OSError:
-                pass
-        os.close(fd)
 
 
 def write_closes(path, key, owed, dates=None):
@@ -443,12 +384,7 @@ def write_closes(path, key, owed, dates=None):
     which only a log written before the intake wrote closes needs, and its date is then the one
     `dates` (revision: the intake line's date) holds for that revision. A refusal or a failure
     writes nothing, and a log this call made is removed again while it is empty."""
-    try:
-        fd, made = _held(path)
-    except OSError as exc:
-        raise _unwritten(path, exc)
-    done = False
-    try:
+    with _writer(path) as fd:
         lines = _read_fd(fd, path, key)
         floor = lines[-1]["revision"] if lines else 1
         closes = []
@@ -461,21 +397,9 @@ def write_closes(path, key, owed, dates=None):
         if closes:
             data = b"".join(close_bytes(key, c["id"], c["revision"], c["date"], c["closed"],
                                         c.get("as"), c.get("text")) for c in closes)
-            try:
-                allocation.append_to(fd, data)
-            except OSError as exc:
-                raise _unwritten(path, exc)
-        done = True
+            journal.append_to(fd, data)
         return [json.loads(close_bytes(key, c["id"], c["revision"], c["date"], c["closed"],
                                        c.get("as"), c.get("text"))) for c in closes]
-    finally:
-        if made and not done:
-            try:
-                if os.fstat(fd).st_size == 0:
-                    os.unlink(path)
-            except OSError:
-                pass
-        os.close(fd)
 
 
 def _unwritten(path, exc):
@@ -486,9 +410,19 @@ def _unwritten(path, exc):
 def run_raise(argv, env):
     """(exit, stdout text, stderr text); raises Refusal for exit 2. Every refusal that needs no
     proposals log comes first; the write then holds the log's lock from its read to its sync."""
-    key, kind, ids, from_, reason, proposed, dry, as_json = parse_raise(argv)
+    parsed = parse_raise(argv)
+    key, dry = parsed[0], parsed[-2]
     date = today(env)
     place = allocation.place_of(os.getcwd(), key)
+    try:
+        with journal.transaction(place.folder, dry=dry):
+            return _raise_at(place, date, parsed)
+    except OSError as exc:
+        raise _unwritten(place.proposals, exc) from exc
+
+
+def _raise_at(place, date, parsed):
+    key, kind, ids, from_, reason, proposed, dry, as_json = parsed
     history = intake.read_log(place.intake, key)
     revision = history[-1]["revision"] if history else None
     refused, warned = [], []
@@ -532,11 +466,11 @@ def run_raise(argv, env):
 
 def main(argv, out, err, env=None):
     env = os.environ if env is None else env
-    argv = list(argv)
+    argv = options.parse("raise", argv)
     try:
         code, text, warn = run_raise(argv, env)
     except Refusal as exc:
-        if "--json" in argv:
+        if argv.json:
             reqlint.write(out, error_object(RAISE_SCHEMA, exc))
         reqlint.write(err, "raise: %s\n" % exc.message)
         return 2

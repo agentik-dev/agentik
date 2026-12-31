@@ -313,3 +313,252 @@ def test_akt_r4a_the_where_refusals(box, env, said):
     finally:
         sys.path.pop(0)
     assert chain.refusal(["go"], {"PATH": str(box["stubs"]), **env}) == said
+
+
+@pytest.mark.parametrize("host", ["agy", "auggie"])
+@pytest.mark.parametrize("setting", ["missing-name", "missing-path", "installed", "empty"])
+def test_preview_explains_delegated_executable_setting(box, host, setting):
+    key = host.upper() + "_BIN"
+    tools = box["stubs"]
+    for name in (host, "custom-host", "agentik-harness"):
+        program = tools / name
+        program.write_text('#!/bin/sh\ntouch "$HOME/started"\n')
+        program.chmod(0o700)
+    box["env"][key] = {
+        "missing-name": "private-missing-host",
+        "missing-path": str(tools / "private-missing-host"),
+        "installed": "custom-host",
+        "empty": "",
+    }[setting]
+    rc, out, err = _run(box, box["crate"], "run", "--harness", host, "--preview")
+    assert not (box["home"] / "started").exists()
+    assert "private-missing-host" not in out + err
+    report = json.loads(out)
+    if setting.startswith("missing"):
+        assert rc == 1 and report["executable"] is None
+        assert report["readiness"] == "blocked"
+        assert report["next"] == report["blockers"][0]
+        assert key in report["next"] and host in report["next"]
+    else:
+        expected = "custom-host" if setting == "installed" else host
+        assert rc == 0 and report["executable"] == str(tools / expected)
+        assert report["readiness"] == "unknown" and report["blockers"] == []
+
+
+@pytest.mark.parametrize("host,mark", [
+    ("claude", "CLAUDE_SESSION_CHAIN"), ("codex", "AGENTIK_CODEX_CHAIN"),
+    ("agy", "ANTIGRAVITY_CONVERSATION_ID"), ("auggie", "AUGMENT_SESSION_ID"),
+])
+@pytest.mark.parametrize("nested", [True, False])
+def test_preview_checks_nesting_even_when_the_host_is_missing(box, host, mark, nested):
+    (box["stubs"] / "claude").chmod(0o600)
+    if nested:
+        box["env"][mark] = "private-session-name"
+    rc, out, err = _run(box, box["crate"], "run", "--harness", host, "--preview")
+    assert rc == 1 and "private-session-name" not in out + err
+    report = json.loads(out)
+    assert report["readiness"] == "blocked" and report["executable"] is None
+    assert f"Check the {host} executable and PATH." in report["blockers"]
+    assert ("plain terminal" in report["next"]) is nested
+    assert any("plain terminal" in line for line in report["blockers"]) is nested
+
+
+@pytest.mark.parametrize("field,value", [
+    ("prompt", "--verbose"), ("prompt", "--model=fixture-private"),
+    ("model", "--verbose"), ("model", "--name=fixture-private"),
+])
+def test_preview_blocks_automatic_claude_values_that_read_as_options(box, field, value):
+    repo = box["crate"]
+    config = repo / ".claude/agentik/config.local.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'session:\n  run:\n    {field}: "{value}"\n')
+    (repo / "history/sittings/2026-12-01-1.md").write_text(
+        "# Sitting 2026-12-01-1: demo, preview\n"
+        "| goal | check |\n| budget | 1 |\n| pin | here |\n"
+        "| window | 100 |\n| agents | one |\n"
+        "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+    command = ("run", "--profile", "frontier")
+    rc, out, err = _run(box, repo, *command, "--preview")
+    report = json.loads(out)
+    assert rc == 1 and report["readiness"] == "blocked", report
+    assert "run." + field in report["next"] and value not in out + err
+    rc, out, err = _run(box, repo, *command, "--dry-run")
+    # The existing command-only dry run still shows the words it would pass.
+    assert rc == 0 and value in _argv(out), err
+    # A supplied argument replaces the malformed default.
+    rc, out, err = _run(box, repo, *command, "--dry-run", "--", "--model", "opus", "inspect")
+    assert rc == 0 and _argv(out)[-3:] == ["--model", "opus", "inspect"], err
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("body, blocked", [
+    ("RESPAWN:", True),
+    ("RESPAWN.\n- [ ] fixture detail\n  continuation", True),
+    ("RESPAWN\n~~~\nfixture example\n~~~\n## Later\nIgnore me", True),
+    ("RESPAWN:\n- [ ] fixture detail\n\nCheck output", False),
+    ("RESPAWN:\n  ## Later\nIgnore me", True),
+    ("RESPAWN:\n##\tLater\nIgnore me", True),
+    ("RESPAWN:\n# Appendix\nIgnore me", True),
+    ("RESPAWN:\n##\nIgnore me", True),
+    ("RESPAWN: #123 needs review", False),
+    ("Check output", False),
+])
+def test_preview_needs_an_instruction_beyond_the_restart_marker(box, host, body, blocked):
+    repo = box["crate"]
+    exe = box["stubs"] / host
+    exe.write_text('#!/bin/sh\ntouch "$HOME/started"\n')
+    exe.chmod(0o755)
+    (repo / "history/sittings/2026-12-01-1.md").write_text(
+        "# Sitting 2026-12-01-1: demo, preview\n"
+        "| goal | check |\n| budget | 1 |\n| pin | here |\n"
+        "| window | 100 |\n| agents | one |\n"
+        "## Done-ness\n## Handover\n## Next act\n" + body + "\n")
+    rc, out, err = _run(box, repo, "run", "--harness", host, "--profile", "frontier", "--preview")
+    report = json.loads(out)
+    assert rc == int(blocked), report
+    assert report["readiness"] == ("blocked" if blocked else "unknown")
+    assert ("Next act" in report["next"]) == blocked
+    assert "fixture" not in out + err
+    assert not (box["home"] / "started").exists()
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("setting", ["[private-value]", "true", "false", "[]", "null", "plans"])
+def test_external_records_setup_validates_the_charter_directory_before_prompting(box, named, setting):
+    repo = box["bare"]
+    holder = box["tmp"] / "holder"
+    rec = holder / "repos" / repo.name
+    directory = "plans" if setting == "plans" else "history/sittings"
+    note = rec / directory / "2026-12-01-1.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("# Sitting 2026-12-01-1: demo, preview\n"
+                    "| goal | check |\n| budget | 1 |\n| pin | here |\n| window | 100 |\n| agents | one |\n"
+                    "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+    _git_init(holder)
+    subprocess.run(["git", "-C", str(repo), "config", "agentik.records", str(rec)], check=True)
+    config = repo / ".claude/agentik/config.local.yaml"
+    config.parent.mkdir(parents=True)
+    profile = "  profile: frontier\n" if named else ""
+    config.write_text(f"session:\n{profile}  charter:\n    dir: {setting}\n")
+    valid = setting in ("null", "plans")
+    rc, out, err = _run(box, repo, "run", "--preview")
+    assert "Traceback" not in err and "private-value" not in out + err
+    assert rc == (0 if setting == "null" else 1), err
+    report = json.loads(out)
+    if setting == "null":
+        assert Path(report["charter"]) == note.resolve()
+    elif valid:
+        assert report["charter"] is None and "run.prompt" in report["next"]
+    else:
+        assert report["charter"] is None and report["rotation"] == "disabled"
+        assert "session.charter.dir" in report["next"]
+
+    rc, out, err = _run(box, repo, "run", "--dry-run")
+    assert "Traceback" not in err and "private-value" not in out + err
+    assert rc == (0 if named or valid else 2), err
+    if valid:
+        assert PROMPT in _argv(out)
+    elif named:
+        assert PROMPT not in _argv(out) and NO_SETUP in err
+    else:
+        assert SAID_STARTER in err
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("directory,custom", [("plans", False), ("plans", True), ("./history/sittings/", False)])
+def test_preview_checks_the_default_prompt_against_the_selected_folder(box, host, directory, custom):
+    repo = box["crate"]
+    config = repo / ".claude/agentik/config.local.yaml"
+    config.parent.mkdir(parents=True)
+    prompt = "Read the newest charter under plans." if custom else PROMPT
+    settings = f"session:\n  profile: frontier\n  charter:\n    dir: {directory}\n"
+    if custom:
+        settings += f'  run:\n    prompt: "{prompt}"\n'
+    config.write_text(settings)
+    for folder in ("plans", "history/sittings"):
+        note = repo / folder / "2026-12-01-1.md"
+        note.parent.mkdir(exist_ok=True)
+        note.write_text("# Sitting 2026-12-01-1: demo, preview\n"
+                        "| goal | check |\n| budget | 1 |\n| pin | here |\n| window | 100 |\n| agents | one |\n"
+                        f"## Done-ness\n## Handover\n## Next act\nRESPAWN: check {folder}\n")
+    tool = box["stubs"] / host
+    tool.write_text("#!/bin/sh\ntouch started\n")
+    tool.chmod(0o755)
+    command = ["run", "--harness", host]
+    rc, out, err = _run(box, repo, *command, "--preview")
+    assert prompt not in out + err
+    doc = json.loads(out)
+    if directory == "plans" and not custom:
+        assert rc == 1 and doc["readiness"] == "blocked" and doc["charter"] is None
+        assert "run.prompt" in doc["next"] and "session.charter.dir" in doc["next"]
+    else:
+        assert rc == 0 and doc["readiness"] == "unknown"
+        assert Path(doc["charter"]).parent == (repo / directory).resolve()
+    rc, out, err = _run(box, repo, *command, "--dry-run")
+    assert rc == 0 and prompt in out
+    assert not (repo / "started").exists()
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("case,cap,used,expected", [
+    ("spent", 2, 2, "restart cap"),
+    ("available", 2, 1, None),
+    ("expired", 2, 2, None),
+    ("other-host", 2, 2, None),
+    ("other-profile", 2, 2, None),
+    ("named", 2, 2, "restart cap"),
+    ("explicit-default", 40, 40, "restart cap"),
+    ("manual-default", None, 40, None),
+    ("no-input", None, 40, "restart cap"),
+    ("broken", None, 0, "ledger"),
+    ("pipe", 2, 0, "ledger"),
+])
+def test_preview_restart_holds(box, host, case, cap, used, expected):
+    from datetime import datetime, timezone
+    repo, home = box["crate"], box["home"]
+    exe = box["stubs"] / host
+    exe.write_text('#!/bin/sh\ntouch "$HOME/started"\n')
+    exe.chmod(0o755)
+    note = repo / "history/sittings/2026-12-01-1.md"
+    note.write_text("# Sitting 2026-12-01-1: demo, preview\n"
+                    "| goal | check |\n| budget | 1 |\n| pin | here |\n"
+                    "| window | 100 |\n| agents | one |\n"
+                    "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+    if cap is not None:
+        settings = home / ".claude/agentik/profiles.yaml"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(f"profiles:\n  frontier:\n    respawn: {{cap: {cap}}}\n")
+    state = Path(box["env"]["XDG_STATE_HOME"])
+    path = state / "agentik-session/ledger.jsonl"
+    path.parent.mkdir(parents=True)
+    name = "crate-frontier" if case in ("named", "other-profile") else "crate-none"
+    if (host == "codex") != (case == "other-host"):
+        name = "codex:" + name + "-codex"
+    at = "2001-01-01T00:00:00+00:00" if case == "expired" else datetime.now(timezone.utc).isoformat()
+    row = json.dumps(dict(kind="restart", at=at, chain=name, model="private-fixture")) + "\n"
+    if case == "pipe":
+        os.mkfifo(path)
+    else:
+        path.write_bytes(b"\xff" if case == "broken" else row.encode() * used)
+
+    def snapshot():
+        return {p: (p.stat().st_mode, p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in state.rglob("*")}
+
+    before = snapshot()
+    args = ["run", "--harness", host, "--preview"]
+    if case == "named":
+        args.extend(["--profile", "frontier"])
+    if case == "no-input":
+        args.append("--no-input")
+    rc, out, err = _run(box, repo, *args)
+    report = json.loads(out)
+    assert not (home / "started").exists() and snapshot() == before
+    assert "private-fixture" not in out + err
+    assert report["guards"] == report["runtime"] == "unknown"
+    assert report["profile"] == "frontier" and report["charter"].endswith(note.name)
+    if expected:
+        assert (rc, report["readiness"], report["rotation"]) == (1, "blocked", "disabled")
+        assert expected in report["next"] == report["blockers"][0]
+    else:
+        assert (rc, report["readiness"], report["rotation"]) == (0, "unknown", "checkpoint")

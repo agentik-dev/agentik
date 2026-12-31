@@ -381,11 +381,17 @@ LEAD = 6  # a command that does not fit its row stands at this column on the lin
 TAIL = 5  # a failed command's own last lines shown under its row (row sc8 R6)
 
 
+def host_args(cmd):
+    """Keep explicit host selection in follow-up commands. Leave automatic detection implicit."""
+    host = cmd.opts.get("host")
+    return ["--host", host] if host else []
+
+
 def undo(cmd):
     """The `undo` row's command, one row in the plan's `Yours, after:` and one in the report
     (design/23 §5, D23-3; row sc16-setup-undo R1): `remove --all` as every printed command is
     formed, so it reads as typed before the door is placed and as placed after."""
-    return cmd.say("remove", "--all")
+    return cmd.say("remove", "--all", *host_args(cmd))
 
 
 def profile(env):
@@ -520,7 +526,7 @@ def plan_screen(cmd, steps, names, dry=False, hosts=None):
         if n == 4 and waiting:
             text = t.text("setup.waiting.one") if len(waiting) == 1 else t.text("setup.waiting", count=len(waiting))
             would.append((None, "" if 4 in shown else 4, "" if 4 in shown else label(4), text, False))
-    yours.append((None, 7, label(7), cmd.slots()["doctor"], True))
+    yours.append((None, 7, label(7), cmd.say("doctor", *host_args(cmd)), True))
     if not blocked:  # the way out, said before the yes; a blocked plan installs nothing (sc16 R1)
         yours.append((None, "", t.text("setup.tail.undo"), undo(cmd), True))
     _rows(t, top)
@@ -598,6 +604,12 @@ def run(cmd, names, hosts=None):
             signal.signal(sig, handler)
 
 
+def setup_command(cmd, names, *flags):
+    """Preserve an explicit selection without carrying approval into a retry."""
+    plugins = dict.fromkeys(names) if cmd.words[1:] or cmd.opts.get("pick") else ()
+    return cmd.say("setup", *host_args(cmd), *plugins, *flags)
+
+
 def _before(cmd, names, build, the_plan, home, config):
     """The reads and the asking before the first command: the steps, or the run's exit."""
     t, o = cmd.t, cmd.opts
@@ -614,10 +626,10 @@ def _before(cmd, names, build, the_plan, home, config):
         return 2
     if blocked:
         if o["json"]:
-            raise cmd.Refusal("blocked", "err.setup.blocked", cmd.say("setup", "--dry-run"),
+            raise cmd.Refusal("blocked", "err.setup.blocked", setup_command(cmd, names, "--dry-run"),
                             missing=", ".join(blocked), **cmd.slots())
         the_plan(steps)  # the close names the command typed, never a dry run (row ic1-close R3)
-        t.hint("hint.setup.next", command=cmd.say("setup", *dict.fromkeys(cmd.words[1:])))
+        t.hint("hint.setup.next", command=setup_command(cmd, names))
         return 2
     if not runnable(steps):
         return report(cmd, names, steps, [], [], None, None, home)
@@ -627,15 +639,15 @@ def _before(cmd, names, build, the_plan, home, config):
     if not terminal and any(s["n"] in (2, 3) and s["state"] == "todo" for s in steps):
         gate, why = gated(config, home, t)
         if why:
-            raise cmd.Refusal("gate_unread", "err.setup.gate_unread", cmd.say("setup"),
+            raise cmd.Refusal("gate_unread", "err.setup.gate_unread", setup_command(cmd, names),
                             path=plan.shown(gate, home), why=why, **cmd.slots())
         if gate:
-            raise cmd.Refusal("gated", "err.setup.gated", cmd.say("setup"),
+            raise cmd.Refusal("gated", "err.setup.gated", setup_command(cmd, names),
                             path=plan.shown(gate, home), **cmd.slots())
     the_plan(steps)  # under --yes too: the run's first screen (row sc8 R1; design/23 §5's sum)
     if not o["yes"]:
         if not (terminal and not o["json"]):
-            raise cmd.Refusal("needs_yes", "err.setup.yes", cmd.say("setup", "--yes"), **cmd.slots())
+            raise cmd.Refusal("needs_yes", "err.setup.yes", setup_command(cmd, names, "--yes"), **cmd.slots())
         count = planned(steps)
         one = count == 1
         t.flush()  # the plan whole above the question, where stdout is a pipe (row ic1-close R4)
@@ -644,17 +656,17 @@ def _before(cmd, names, build, the_plan, home, config):
                                "setup.confirm.yes.one" if one else "setup.confirm.yes",
                                "setup.confirm.no", "setup.ask.one" if one else "setup.ask", count=count)
         except pick.NoTerminal:
-            raise cmd.Refusal("needs_yes", "err.setup.yes", cmd.say("setup", "--yes"), **cmd.slots())
+            raise cmd.Refusal("needs_yes", "err.setup.yes", setup_command(cmd, names, "--yes"), **cmd.slots())
         except pick.Cancelled:
             yes = False
         except KeyboardInterrupt:  # a decline too, the terminal's ^C left on the line
-            return declined(cmd, interrupted=True)
+            return declined(cmd, names, interrupted=True)
         if not yes:
-            return declined(cmd)
+            return declined(cmd, names)
     return steps
 
 
-def declined(cmd, interrupted=False):
+def declined(cmd, names, interrupted=False):
     """After a no (row sc8 R5; design/23 §5): a note that nothing ran, with no failure mark; the
     selector of plugins after a bare run, on a terminal (sc15 R4); `next:` setup. Exit 2."""
     t = cmd.t
@@ -662,8 +674,8 @@ def declined(cmd, interrupted=False):
         t.blank(err=True)
     _note(t, "setup.declined.interrupted" if interrupted else "setup.declined")
     if not interrupted and not cmd.words[1:] and not cmd.opts.get("pick"):
-        t.line("setup.other", err=True, command=cmd.say("setup", "--pick"))
-    t.hint("hint.setup.next", command=cmd.say("setup"))
+        t.line("setup.other", err=True, command=setup_command(cmd, names, "--pick"))
+    t.hint("hint.setup.next", command=setup_command(cmd, names))
     return 2
 
 
@@ -712,7 +724,7 @@ def pick_names(cmd, nouns):
     flags = [f for f, key in (("--dry-run", "dry_run"), ("--yes", "yes")) if o[key]]
 
     def command(answers):  # the hint's words split, as an argv: a `~/` word is given whole
-        line = cmd.say("setup", *(flags + [str(a) for a in answers["plugins"]]))
+        line = setup_command(cmd, [str(a) for a in answers["plugins"]], *flags)
         return [os.path.join(home, w[2:]) if w.startswith("~/") and home else w for w in shlex.split(line)]
 
     question = {"id": "plugins", "prompt": "setup.pick", "kind": "many", "options": options,
@@ -726,7 +738,7 @@ def pick_names(cmd, nouns):
     except (pick.Cancelled, KeyboardInterrupt) as e:
         if isinstance(e, KeyboardInterrupt):
             t.blank(err=True)
-        raise cmd.Refusal("declined", "err.setup.declined", cmd.say("setup"), **cmd.slots())
+        raise cmd.Refusal("declined", "err.setup.declined", setup_command(cmd, given), **cmd.slots())
     return list(dict.fromkeys(str(a) for a in got["plugins"]))
 
 
@@ -752,7 +764,7 @@ def _run(cmd, names, hosts=None):
         steps = _before(cmd, names, build, the_plan, home, config)
     except KeyboardInterrupt:  # an interrupt before the first command declines, as at the question
         _ignore()
-        return declined(cmd, interrupted=True)
+        return declined(cmd, names, interrupted=True)
     if isinstance(steps, int):
         return steps
     ran, wrote, done, failure, current = [], [], set(), None, None
@@ -865,7 +877,7 @@ def report(cmd, names, steps, ran, wrote, failure, journal, home, seconds=0):
             message = t.text(mid, **values)
             if failure[1].get("last"):  # the command's own last line, which the screen prints under its row
                 message = t.text("err.setup.last", message=message, last=failure[1]["last"])
-            obj["error"] = {"code": failure[3], "message": message, "remedy": cmd.say("setup")}
+            obj["error"] = {"code": failure[3], "message": message, "remedy": setup_command(cmd, names)}
         t.json(obj)
         return code
     closing = failure and _closing(t, failure, ran)
@@ -888,7 +900,7 @@ def report(cmd, names, steps, ran, wrote, failure, journal, home, seconds=0):
     if ran and journal and not failure:
         rows.append(("setup.tail.log", plan.shown(journal, home), True))
     if not failure:
-        rows.append(("setup.tail.check", cmd.slots()["doctor"], True))
+        rows.append(("setup.tail.check", cmd.say("doctor", *host_args(cmd)), True))
         rows.append(("setup.tail.undo", undo(cmd), True))
         if add:  # only while ~/.local/bin is off PATH (row sc8 R2; D23-4)
             rows.extend(path_rows(cmd, add[0]["command"]))
@@ -910,7 +922,7 @@ def report(cmd, names, steps, ran, wrote, failure, journal, home, seconds=0):
             label="setup",
             state="failed",
             why=t.text(closing[0], **closing[1]),
-            fix=cmd.say("setup"),
+            fix=setup_command(cmd, names),
             next_command=True,
             err=True,
         )

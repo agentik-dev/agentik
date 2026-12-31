@@ -390,6 +390,23 @@ func (c *Config) apply(p string, n yaml.Node) error {
 			err = str(kv, &c.Queue)
 		case "merge":
 			err = str(kv, &c.Merge)
+		case "serve":
+			// The service owns its nested settings. Check the common
+			// opt-in shape without applying it to the night.
+			enabled := kv.Val
+			if enabled.Kind == yaml.Map {
+				var ok bool
+				enabled, ok = enabled.Get("enabled")
+				if !ok {
+					continue
+				}
+			}
+			switch strings.ToLower(enabled.Str) {
+			case "on", "true", "yes", "off", "false", "no":
+				continue
+			default:
+				return fmt.Errorf("line %d: serve: want on, off or a mapping with a boolean enabled", enabled.Line)
+			}
 		case "enabled": // the session tool's (RV1 R4): known, never read here
 			if v, ok := kv.Val.String(); !ok || !slices.Contains(EnabledChoices, v) {
 				unknown(kv.Key, kv)

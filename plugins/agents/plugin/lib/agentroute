@@ -609,6 +609,15 @@ def connect(to):
     return dial(u.scheme, u.hostname, port or (443 if u.scheme == "https" else 80)), u
 
 
+MAX_BODY_BYTES = 64 << 20
+
+
+class BodyError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "agentroute/" + VERSION
@@ -626,17 +635,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch()
 
-    def _read_body(self):
-        """Bytes, or None when the body cannot be read whole. A chunked body used to be
-        silently dropped: the prompt vanished and, with no `model` left to route on, a
-        local request was relayed upstream on the seat's credential."""
-        if self.headers.get("transfer-encoding") and not self.headers.get("content-length"):
-            return None
-        try:
-            n = int(self.headers.get("content-length") or 0)
-        except ValueError:
-            return None
-        return self.rfile.read(n) if n else b""
+    def _read_body(self) -> bytes:
+        """Only relay a whole, bounded body. The model in it decides where the request goes."""
+        if self.headers.get("transfer-encoding"):
+            raise BodyError(411, "agentroute needs a Content-Length; it does not decode chunked request bodies")
+        lengths = self.headers.get_all("content-length", [])
+        if not lengths:
+            return b""
+        length = lengths[0].strip()
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", length):
+            raise BodyError(400, "Invalid Content-Length")
+        digits = length.lstrip("0") or "0"
+        if len(digits) > len(str(MAX_BODY_BYTES)) or int(digits) > MAX_BODY_BYTES:
+            raise BodyError(413, "Request body exceeds 64 MiB")
+        size = int(digits)
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            raise BodyError(400, "Incomplete request body")
+        return raw
 
     def _send_json(self, status: int, obj: dict) -> None:
         out = json.dumps(obj).encode()
@@ -651,10 +667,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _dispatch(self):
         t0 = time.time()
         path = urllib.parse.urlsplit(self.path).path
-        raw = self._read_body() if self.command == "POST" else b""
-        if raw is None:
-            self._send_json(411, {"type": "error", "error": {"type": "invalid_request_error",
-                "message": "agentroute needs a Content-Length; it does not decode chunked request bodies"}})
+        try:
+            raw = self._read_body() if self.command == "POST" else b""
+        except BodyError as exc:
+            self._send_json(exc.status, {"type": "error", "error": {
+                "type": "invalid_request_error", "message": str(exc)}})
             return
         body = None
         if raw:
@@ -769,6 +786,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return put_headers(h, p.headers)                    # the entry's own headers win
 
     # ---- the relay proper
+    def _disconnected(self) -> bool:
+        """Check for EOF while queued without consuming a byte of a subsequent request."""
+        try:
+            return not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def _keep_alive(self, responded, gone, committed, conn):
+        try:
+            if responded.wait(PING_AFTER_S):
+                return
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream; charset=utf-8")
+            self.send_header("cache-control", "no-cache")
+            self.send_header("transfer-encoding", "chunked")
+            self.send_header("connection", "close")
+            self.end_headers()
+            committed["yes"] = True
+            while not responded.wait(PING_EVERY_S):
+                self._chunk(b'event: ping\ndata: {"type": "ping"}\n\n')
+                committed["pings"] += 1
+        except OSError:
+            gone.set()
+            # Wake getresponse even if the model is still silent.
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
     def _relay(self, to, path: str, raw, body, rec: dict, t0: float, hdr_fn, sem=None, secrets=()) -> None:
         """to: what connect takes, UPSTREAM or the entry's url.
         sem: the semaphore a local request waits on; None (upstream) waits on nothing.
@@ -776,116 +826,95 @@ class Handler(http.server.BaseHTTPRequestHandler):
         streaming = isinstance(body, dict) and body.get("stream") is True and self.command == "POST"
         local = rec.get("route") == "local"
 
-        # Pinger: after PING_AFTER_S of silence on a streaming request, commit a 200 +
-        # text/event-stream and emit `ping` events until the backend answers.
         responded = threading.Event()
+        gone = threading.Event()
         committed = {"yes": False, "pings": 0}
-        wlock = threading.Lock()
-
-        def pinger():
-            if not responded.wait(PING_AFTER_S):
-                with wlock:
-                    if not responded.is_set():
-                        self.send_response(200)
-                        self.send_header("content-type", "text/event-stream; charset=utf-8")
-                        self.send_header("cache-control", "no-cache")
-                        self.send_header("transfer-encoding", "chunked")
-                        self.send_header("connection", "close")
-                        self.end_headers()
-                        committed["yes"] = True
-                while not responded.wait(PING_EVERY_S):
-                    with wlock:
-                        if responded.is_set():
-                            break
-                        self._chunk(b'event: ping\ndata: {"type": "ping"}\n\n')
-                        committed["pings"] += 1
-
-        pt = None
-        if streaming and PING_AFTER_S > 0:
-            pt = threading.Thread(target=pinger, daemon=True)
-            pt.start()
-
-        if sem:
-            sem.acquire()
+        acquired = False
         conn = None
         try:
+            if sem is not None:
+                acquired = sem.acquire(blocking=False)
+                if not acquired:
+                    while not acquired:
+                        if self._disconnected():
+                            raise ConnectionAbortedError()
+                        acquired = sem.acquire(timeout=0.25)
+                    if self._disconnected():
+                        raise ConnectionAbortedError()
+
+            # A queued request has no response yet. Once admitted, the pinger owns all
+            # writes until joined, including if the backend fails before sending headers.
+            pt = None
             try:
                 conn, u = connect(to)
                 conn.request(self.command, path, body=raw, headers=hdr_fn(u.netloc, raw))
-                resp = conn.getresponse()
-            except Exception as exc:          # any error building or sending: the backend is unreachable
-                responded.set()
-                if pt:
-                    pt.join()
+                if streaming and PING_AFTER_S > 0:
+                    pt = threading.Thread(target=self._keep_alive,
+                                          args=(responded, gone, committed, conn), daemon=True)
+                    pt.start()
+                try:
+                    resp = conn.getresponse()
+                finally:
+                    responded.set()
+                    if pt:
+                        pt.join()
+            except Exception as exc:
+                if gone.is_set():
+                    raise ConnectionAbortedError() from exc
                 why = why_of(exc)
-                with wlock:
-                    if committed["yes"]:
-                        self._chunk(self._sse_error(f"agentroute: backend unreachable: {why}"))
-                        self._chunk(b"")
-                    else:
-                        self._send_json(502, {"type": "error", "error": {"type": "api_error",
-                                                                          "message": f"agentroute: backend unreachable: {why}"}})
+                if committed["yes"]:
+                    self._chunk(self._sse_error(f"agentroute: backend unreachable: {why}"))
+                    self._chunk(b"")
+                else:
+                    self._send_json(502, {"type": "error", "error": {"type": "api_error",
+                        "message": f"agentroute: backend unreachable: {why}"}})
                 rec.update({"status": 502, "error": why[:200], "wall_s": round(time.time() - t0, 3)})
                 write_ledger(rec)
                 return
 
-            responded.set()
-            if pt:
-                pt.join()
+            if gone.is_set():
+                raise ConnectionAbortedError()
             t_headers = time.time() - t0
             ttfb = None            # stamped at the first BODY byte: one server sends headers before
             head = b""             # prefill, others after it, so header time is not comparable
             tail = b""
             nbytes = 0
-            with wlock:
-                if committed["yes"]:
-                    # Already told the client 200/SSE; a non-200 backend answer becomes an SSE error.
-                    if resp.status != 200:
+            if committed["yes"]:
+                # Already told the client 200/SSE; a non-200 backend answer becomes an SSE error.
+                if resp.status != 200:
+                    try:
                         err = resp.read()
-                        self._chunk(self._sse_error(f"backend {resp.status}: {clean(err, secrets, slice(None, 500))}"))
-                        self._chunk(b"")
-                        rec.update({"status": resp.status, "error": clean(err, secrets, slice(None, 200)),
-                                    "pinged": committed["pings"], "ttfb_s": round(t_headers, 3),
-                                    "wall_s": round(time.time() - t0, 3)})
-                        write_ledger(rec)
-                        return
-                else:
-                    # RFC 9112: these carry no body, so they must not be framed as chunked.
-                    bodyless = (self.command == "HEAD" or resp.status in (204, 304)
-                                or 100 <= resp.status < 200)
-                    self.send_response(resp.status)
-                    for k, v in resp.getheaders():
-                        if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
-                            continue
-                        self.send_header(k, v)
-                    if not bodyless:
-                        self.send_header("transfer-encoding", "chunked")
-                    self.send_header("connection", "close")
-                    self.end_headers()
-                    if bodyless:
-                        rec.update({"status": resp.status, "wall_s": round(time.time() - t0, 3),
-                                    "headers_s": round(t_headers, 3)})
-                        write_ledger(rec)
-                        return
-                try:
-                    while True:
-                        chunk = resp.read1(65536)
-                        if not chunk:
-                            break
-                        if ttfb is None:
-                            ttfb = time.time() - t0
-                        nbytes += len(chunk)
-                        if len(head) < 65536:
-                            head += chunk[:65536 - len(head)]
-                        tail = (tail + chunk)[-65536:]
-                        self._chunk(chunk)
+                    except (OSError, http.client.HTTPException) as exc:
+                        err = why_of(exc).encode()
+                    self._chunk(self._sse_error(f"backend {resp.status}: {clean(err, secrets, slice(None, 500))}"))
                     self._chunk(b"")
-                except (BrokenPipeError, ConnectionResetError):
-                    raise                      # the CLIENT went away; handled below
-                except Exception as exc:
-                    # The BACKEND died mid-stream (OOM, model eviction). Without this the
-                    # client got a chunked stream with no terminator and hung forever,
-                    # and no ledger row was ever written.
+                    rec.update({"status": resp.status, "error": clean(err, secrets, slice(None, 200)),
+                                "pinged": committed["pings"], "ttfb_s": round(t_headers, 3),
+                                "wall_s": round(time.time() - t0, 3)})
+                    write_ledger(rec)
+                    return
+            else:
+                # RFC 9112: these carry no body, so they must not be framed as chunked.
+                bodyless = (self.command == "HEAD" or resp.status in (204, 304)
+                            or 100 <= resp.status < 200)
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
+                        continue
+                    self.send_header(k, v)
+                if not bodyless:
+                    self.send_header("transfer-encoding", "chunked")
+                self.send_header("connection", "close")
+                self.end_headers()
+                if bodyless:
+                    rec.update({"status": resp.status, "wall_s": round(time.time() - t0, 3),
+                                "headers_s": round(t_headers, 3)})
+                    write_ledger(rec)
+                    return
+            while True:
+                try:
+                    chunk = resp.read1(65536)
+                except (OSError, http.client.HTTPException) as exc:
                     why = why_of(exc)
                     self._chunk(self._sse_error(f"agentroute: backend stopped mid-response: {why}"))
                     self._chunk(b"")
@@ -895,6 +924,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 "pinged": committed["pings"], "truncated": True})
                     write_ledger(rec)
                     return
+                if not chunk:
+                    break
+                if ttfb is None:
+                    ttfb = time.time() - t0
+                nbytes += len(chunk)
+                if len(head) < 65536:
+                    head += chunk[:65536 - len(head)]
+                tail = (tail + chunk)[-65536:]
+                self._chunk(chunk)
+            self._chunk(b"")
             rec.update({"status": resp.status, "ttfb_s": round(ttfb if ttfb is not None else t_headers, 3),
                         "headers_s": round(t_headers, 3), "wall_s": round(time.time() - t0, 3),
                         "resp_bytes": nbytes, "pinged": committed["pings"]})
@@ -907,12 +946,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif resp.status != 200:
                 rec["error"] = clean(tail, secrets, slice(-300, None))
             write_ledger(rec)
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:
             rec.update({"status": rec.get("status") or 499, "error": "client disconnected",
                         "wall_s": round(time.time() - t0, 3)})
             write_ledger(rec)
         finally:
-            if sem:
+            if acquired:
                 sem.release()
             if conn:
                 conn.close()

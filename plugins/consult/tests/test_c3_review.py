@@ -156,6 +156,63 @@ class Scope(ReviewBase):
 
 
 class Prompt(ReviewBase):
+    def test_json_preview_with_no_eligible_files_still_returns_a_plan(self):
+        top = self.repo(files={"plain.txt": "unselected"})
+        result, plan = self.review_json("--dry-run", top)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((plan["file_count"], plan["files"]), (0, []))
+        self.assertEqual(self.calls(), [])
+
+    def test_json_report_with_no_eligible_files_needs_no_output_directory(self):
+        top = self.repo(files={"plain.txt": "unselected"})
+        result, report = self.review_json("--yes", "--out", self.out, top)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((report["file_count"], report["checks"]), (0, []))
+        self.assertEqual(report["destination"]["status"], "found")
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual(self.calls(), [])
+
+    def test_preview_counts_selected_files_and_identifies_the_destination(self):
+        top = self.repo(files=FOUR)
+        path = os.path.join(top, "CLAUDE.md")
+        exe = os.path.join(self.stubs, review.HARNESS)
+        for targets, count in [([top], 4), ([path, path], 1)]:
+            with self.subTest(count=count):
+                args = ["--dry-run", "--out", self.out] + targets
+                plain = self.run_tool("review", *args)
+                self.assertEqual(plain.returncode, 0, plain.stderr)
+                first = plain.stdout.splitlines()[0]
+                self.assertIn("%d file%s " % (count, "" if count == 1 else "s"), first)
+                self.assertIn(exe, first)
+                self.assertIn("host and model", first)
+                result, plan = self.review_json(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(plan["file_count"], len(plan["files"]))
+                self.assertEqual(plan["file_count"], count)
+                self.assertEqual(plan["destination"], {"executable": exe, "status": "found",
+                                                       "host": "unknown", "model": "unknown"})
+                self.assertNotIn("Paint each widget", result.stdout + plain.stdout)
+        self.assertFalse(os.path.exists(self.out))
+        self.assertEqual(self.calls(), [])
+
+    def test_preview_reports_missing_and_in_tree_harness_without_starting_it(self):
+        top = self.repo(files=FOUR)
+        exe = os.path.join(self.stubs, review.HARNESS)
+        local = os.path.join(top, review.HARNESS)
+        os.rename(exe, local)
+        for status in ("missing", "inside_review"):
+            with self.subTest(status=status):
+                if status == "inside_review":
+                    os.symlink(local, exe)
+                result, plan = self.review_json("--dry-run", top)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(plan["destination"]["status"], status)
+                self.assertEqual(plan["destination"]["executable"], exe if status != "missing" else None)
+                plain = self.run_tool("review", "--dry-run", top)
+                self.assertIn("4 files", plain.stdout.splitlines()[0])
+                self.assertIn("not on PATH" if status == "missing" else "inside", plain.stdout.splitlines()[0])
+        self.assertEqual(self.calls(), [])
+
     def test_prompt_dry_run_prints_the_four_facts_and_starts_nothing(self):
         mark = os.path.join(self.tmp, "tool-mark")
         for name in table.TOOLS:
@@ -335,6 +392,10 @@ class Readonly(ReviewBase):
         self.assertEqual(p.returncode, 1, got)
         [r] = got["checks"]
         self.assertEqual(r["status"], "fail")
+        self.assertEqual(got["file_count"], 4)
+        self.assertEqual(got["destination"], {
+            "executable": os.path.join(self.stubs, review.HARNESS), "status": "found",
+            "host": "unknown", "model": "unknown"})
         self.assertEqual(r["changed"], ["widgets.py"])
         self.assertIn("widgets.py", r["detail"])
         self.assertEqual(len(self.calls()), 1)
@@ -395,6 +456,7 @@ class Report(ReviewBase):
         top = self.repo(files=FOUR)
         p = self.run_tool("review", "--yes", "--out", self.out, os.path.join(top, "CLAUDE.md"))
         self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("1 file via", p.stdout.splitlines()[0])
         self.assertIn("review CLAUDE.md", p.stdout)
         self.assertIn("1 finding;", p.stdout)
         self.assertEqual(p.stdout.count(self.out + "\n"), 1)

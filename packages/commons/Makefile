@@ -44,7 +44,8 @@ test:
 lint:
 	sh -n bin/agentik
 	sh -n scripts/sync
-	$(PYTHON) -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1])' scripts/gherkin-run
+	sh -n scripts/plugin-launcher
+	$(PYTHON) -I scripts/lint-python
 	scripts/readme-top
 	@n=$$(wc -l < bin/agentik); [ "$$n" -lt $(FRONT_DOOR_MAX_LINES) ] || \
 		{ echo "bin/agentik: $$n lines, the bound is under $(FRONT_DOOR_MAX_LINES)" >&2; exit 1; }
@@ -95,21 +96,23 @@ local-marketplace:
 # `sh` compatibility shim at `agentik-suite` forwarding to `agentik-harness`
 # (ends 2026-12-31) under $(PREFIX)/bin.
 install:
+	@if [ -d "$(PREFIX)/bin/agentik-suite" ]; then echo "install: expected a file at $(PREFIX)/bin/agentik-suite" >&2; exit 2; fi
 	@mkdir -p "$(PREFIX)/bin"
 	@$(PYTHON) -c 'import os, sys; sys.path.insert(0, "scripts"); import agentik_install as a; dst = os.path.join(sys.argv[1], "bin", "agentik"); note = a._door(dst, "bin/agentik"); note and print(note)' "$(PREFIX)"
-	@tmp="$(PREFIX)/bin/.agentik-suite.$$$$.tmp"; \
+	@set -e; tmp=$$(mktemp "$(PREFIX)/bin/.agentik-suite.XXXXXXXX"); \
+		trap 'rm -f "$$tmp"' EXIT; trap 'exit 1' HUP INT TERM; \
 		printf '%s\n' \
 			'#!/bin/sh' \
 			'# agentik-suite compatibility shim (ends 2026-12-31): forwards to agentik-harness.' \
 			'case $$0 in -*/*) h=./$${0%/*}/agentik-harness ;; */*) h=$${0%/*}/agentik-harness ;; *) h= ;; esac' \
 			'[ -n "$$h" ] && [ -f "$$h" ] && [ -x "$$h" ] && exec "$$h" "$$@"' \
 			'exec agentik-harness "$$@"' \
-			> "$$tmp" && chmod 755 "$$tmp" && mv -f "$$tmp" "$(PREFIX)/bin/agentik-suite"
+			> "$$tmp"; chmod 755 "$$tmp"; mv -f "$$tmp" "$(PREFIX)/bin/agentik-suite"
 
 help:
 	@echo 'make check              test, lint, hygiene, recordlint, marketplace-check and voice-check'
 	@echo 'make test               the stdlib unittest suite, each file in a process of its own'
-	@echo 'make lint               sh -n on the front door and sync, the feature runner parsed, the front door line bound, the README top'
+	@echo 'make lint               shell syntax, Python 3.9 syntax, the front door line bound, the README top'
 	@echo 'make hygiene            the hygiene scan of this repo'
 	@echo 'make recordlint         HANDOFF.md and NICE_TO_HAVE.md against their tables'
 	@echo 'make marketplace-check  the shape of the root'"'"'s .claude-plugin/marketplace.json, the nine plugins'

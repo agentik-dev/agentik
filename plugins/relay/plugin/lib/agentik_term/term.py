@@ -4,7 +4,7 @@ Each stream is judged alone, by isatty: on a terminal a status is a glyph, colou
 four tiers (ColorTrue, Color256, Color16, ColorNone), and a table, reading or refusal card is laid
 out to the width (`COLUMNS`, else the terminal's own, else 80): a long cell wraps inside its column
 and a path or a command that does not fit goes whole under its row, so neither is cut; off one a
-status is a word (ok, warn, FAIL, note, unknown, step), with no escape byte and no redraw.
+status uses the same marks with no redraw. Plain output has no colour unless forced.
 NO_COLOR set to a value, TERM=dumb or --no-color turns colour off; the glyphs stay. CI or
 --accessible / *_ACCESSIBLE stops live redraws while keeping static layout. Columns are
 left-aligned, two spaces apart; a name is bold, a path or a hint dim; nothing is told by colour
@@ -157,30 +157,6 @@ GLYPH = {
     "note": "\u00b7",
     "unknown": "?",
     "transition": "\u2192",
-}
-ASCII_GLYPH = {
-    "ok": "+",
-    "warn": "!",
-    "fail": "x",
-    "note": ".",
-    "unknown": "?",
-    "transition": ">",
-}
-WORD = {
-    "ok": "ok",
-    "warn": "warn",
-    "fail": "FAIL",
-    "note": "note",
-    "unknown": "unknown",
-    "transition": "step",
-}
-MARK_SGR = {
-    "ok": "32",
-    "warn": "33",
-    "fail": "31",
-    "note": "36",
-    "unknown": "35",
-    "transition": "36",
 }
 STYLE_SGR = {"name": "1", "path": "2", "hint": "2"}
 
@@ -350,6 +326,9 @@ def _is_accessible_env(env, accessible_env=None):
     return False
 
 
+accessible_env_set = _is_accessible_env
+
+
 def choose_mode(plain=False, json_mode=False, no_color=False, force_color=False,
                 ascii_mode=False, accessible=False, no_input=False,
                 stdout_tty=False, stdin_tty=False, env=None, accessible_env=None):
@@ -485,11 +464,11 @@ _GLOBAL_BOOL_FLAGS = {
 }
 
 
-def _parse_bool_flag(name, raw):
+def _parse_bool_flag(name: str, raw: str) -> bool:
     val = str(raw).strip().lower()
-    if val in ("1", "true", "t", "yes", "y"):
+    if val in ("1", "true", "t", "yes", "y", "on"):
         return True
-    if val in ("0", "false", "f", "no", "n"):
+    if val in ("0", "false", "f", "no", "n", "off"):
         return False
     raise ValueError("refused: %s expects a boolean value, got %r" % (name, raw))
 
@@ -550,7 +529,8 @@ def parse_global_flags(argv, env=None):
 GAP = "  "
 LEAD = 6  # a value not ours to break stands whole at this column under its line (design/23 V11)
 FALLBACK_WIDTH = 80
-LEAST_WIDTH = 40  # a terminal's width under this is taken as this (row sc3-table R1)
+LEAST_WIDTH = 40
+MAX_WIDTH = 65535
 LAST_ROOM = 24  # a last column with less room puts a long last cell under its row (R5)
 ROW_LABEL = 11
 ROW_COL = 2 + ROW_LABEL + 1
@@ -585,7 +565,7 @@ def visible(text):
     return ESCAPE.sub("", str(text))
 
 
-def clean(value):
+def clean(value: object) -> str:
     """The value as text, with its control characters removed: a whole escape sequence first, so
     a command's colour or title leaves none of its letters behind (row sc17-narrow-screens R9),
     then each control byte left; a tab or a line break becomes one space, so no value splits a
@@ -596,31 +576,31 @@ def clean(value):
     return ZERO_CONTROL.sub("", LINE_CONTROL.sub("", CONTROL.sub("", BREAK.sub(" ", text))))
 
 
-def columns(text):
+def columns(text: str) -> int:
     """The screen columns a text takes: a wide or fullwidth character two, a combining mark or a
     zero-width character none (row sc3-table R2), any other one."""
     return sum(0 if unicodedata.combining(c) or unicodedata.category(c) in ZERO_WIDTH and c != "\xad"
                else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
 
 
-def measure(text):
+def measure(text: str) -> int:
     """Visible screen columns of text, ignoring ANSI escape sequences."""
     return columns(visible(text))
 
 
-def resolve_width(columns_env="", tty_columns=None):
-    """Width ladder: COLUMNS (>= 40) overrides, else tty_columns (>= 40), else 80."""
-    given = str(columns_env or "").strip()
-    if re.fullmatch(r"[0-9]+", given):
+def resolve_width(columns_env="", tty_columns=None) -> int:
+    """Width ladder: Use COLUMNS then tty_columns within 40..65535, else 80."""
+    given = str(columns_env or "").strip().lstrip("0")
+    if re.fullmatch(r"[0-9]{1,5}", given):
         n = int(given)
-        if n >= LEAST_WIDTH:
+        if LEAST_WIDTH <= n <= MAX_WIDTH:
             return n
     if tty_columns is not None:
         try:
             n = int(tty_columns)
-            if n >= LEAST_WIDTH:
+            if LEAST_WIDTH <= n <= MAX_WIDTH:
                 return n
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     return FALLBACK_WIDTH
 
@@ -709,6 +689,9 @@ def _cleaned(obj):
     return obj
 
 
+clean_json = _cleaned
+
+
 def name(text):
     return (text, "name")
 
@@ -729,7 +712,7 @@ def colour_off(env, no_color):
 
 def format_rule(mode, width=FALLBACK_WIDTH, label=""):
     """Width-aware horizontal rule on Screen; bare or unornamented title on Plain."""
-    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    w = resolve_width(tty_columns=width)
     if mode.surface != SURFACE_SCREEN:
         if not label:
             return ""
@@ -766,7 +749,7 @@ def format_empty_section(title, start_cmd="", guide_url="", count_note="", mode=
     return out
 
 
-def _reading_counts_words(need=None, unknown=None, passed=None):
+def _reading_counts_words(separator: str, need=None, unknown=None, passed=None) -> str:
     parts = []
     has_need = need is not None and need > 0
     if has_need:
@@ -780,7 +763,7 @@ def _reading_counts_words(need=None, unknown=None, passed=None):
         parts.append("%d pass" % passed)
     if not parts:
         return "nothing needs you"
-    return " \u00b7 ".join(parts)
+    return (" " + separator + " ").join(parts)
 
 
 def _normalize_reading_row(row):
@@ -807,7 +790,7 @@ def format_reading(header="", grade="healthy", rows=(), need=None, unknown=None,
                    bare=False, mode=None, width=FALLBACK_WIDTH, command_openings=None):
     """Format a quiet-by-default Reading screen as a list of lines."""
     m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_PLAIN, color=False)
-    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    w = resolve_width(tty_columns=width)
     g = glyphs_for(m)
     out = []
 
@@ -820,7 +803,7 @@ def format_reading(header="", grade="healthy", rows=(), need=None, unknown=None,
 
     light_glyph, light_sgr = g.light(grade, m)
     painted_light = (light_sgr + light_glyph + RESET) if (m.color and light_sgr) else light_glyph
-    words = clean(say) if say else _reading_counts_words(need=need, unknown=unknown, passed=passed)
+    words = clean(say) if say else _reading_counts_words(g.progress, need, unknown, passed)
     if bare:
         left = "%s %s" % (painted_light, clean(grade))
     else:
@@ -836,7 +819,7 @@ def format_reading(header="", grade="healthy", rows=(), need=None, unknown=None,
         out.append(left.rstrip(" "))
 
     for line in under:
-        out.append(str(line).rstrip(" "))
+        out.append(clean(line).rstrip(" "))
 
     norm_rows = [_normalize_reading_row(r) for r in rows]
     shown_rows = [
@@ -882,7 +865,7 @@ def format_reading(header="", grade="healthy", rows=(), need=None, unknown=None,
                 out.append((at_pad + "at   " + clean(at)).rstrip(" "))
 
     for line in tail:
-        out.append(str(line).rstrip(" "))
+        out.append(clean(line).rstrip(" "))
     if more:
         out.append("")
         out.append(("  " + paint_token("more: " + clean(more), TokenMuted, m)).rstrip(" "))
@@ -993,7 +976,7 @@ def format_refusal_card(label="server", state="", thing="", chosen=False, state_
                 out.extend(["  log", "    " + lclean])
         return out
 
-    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    w = resolve_width(tty_columns=width)
     rail = paint_token(g.accent, TokenBroken, m) + " "
     cont_pad = rail + (" " * (ROW_LABEL + 1))
     bmark_sgr = bold_fg_escape(m, TokenBroken)
@@ -1074,7 +1057,7 @@ def format_progress_bar(done, total, width=20, mode=None, nums=""):
         return nums_str
     m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_SCREEN, color=False)
     g = glyphs_for(m)
-    w = max(int(width), 0)
+    w = min(MAX_WIDTH, max(int(width), 0))
     if nums_str:
         room = w - measure(nums_str) - 1
         if room < 3:
@@ -1099,6 +1082,51 @@ def format_progress_bar(done, total, width=20, mode=None, nums=""):
 END_WAIT = 0.05     # cw5: the most a default end inside a write waits for its terminal bytes
 
 
+def _write_ready(fd: int, data: bytes, timeout: float = 0) -> bytes:
+    """Return the unwritten suffix. Never change flags on a shared file description.
+
+    A tty can stop even after polling writable. Open it separately with O_NONBLOCK.
+    For a pipe, poll for each single-writer chunk no larger than POSIX PIPE_BUF.
+    """
+    deadline = time.monotonic() + timeout
+    private = None
+    try:
+        if os.isatty(fd) and os.get_blocking(fd):
+            try:
+                private = os.open(os.ttyname(fd), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+                if not os.path.samestat(os.fstat(private), os.fstat(fd)):
+                    return data
+            except OSError:
+                return data
+            fd = private
+        poll = select.poll() if hasattr(select, "poll") else None
+        if poll is not None:
+            poll.register(fd, select.POLLOUT)
+        pending = memoryview(data)
+        while pending:
+            left = deadline - time.monotonic() if timeout else 0
+            if left < 0:
+                break
+            try:
+                if poll is not None:
+                    if not poll.poll(left * 1000):
+                        break
+                elif not select.select([], [fd], [], left)[1]:
+                    break
+                written = os.write(fd, pending[:512])
+            except (InterruptedError, BlockingIOError):
+                if not timeout:
+                    break
+                continue
+            if not written:
+                break
+            pending = pending[written:]
+        return data[len(data) - len(pending):]
+    finally:
+        if private is not None:
+            os.close(private)
+
+
 class LiveRegion:
     """Atomic DEC Mode 2026 live terminal region with cursor hide/restore and static fallback."""
 
@@ -1116,6 +1144,7 @@ class LiveRegion:
         self.cursor = bool(cursor)
         self._install_signals = bool(install_signals)
         self._hidden = False
+        self._show_owed = False
         self._drawn = 0
         self._closed = False
         self._last_static = None
@@ -1141,16 +1170,30 @@ class LiveRegion:
             w = self._width_src
         elif self._stream is not None:
             w = self._stream.width()
-        return w if (w and w >= LEAST_WIDTH) else FALLBACK_WIDTH
+        return resolve_width(tty_columns=w)
 
-    def _write_raw(self, data):
+    def _write_raw(self, data, *, rows=None, hidden=None):
         if not data or self._stream is None or self._stream.gone:
-            return
+            return False
         self._writing = True    # cw5: no signal handler writes inside this write
         self._in_flight = data
         try:
             self._stream.put(data, wait=True)
             self._stream.flush()
+            if self._stream.gone:
+                return False
+            # Commit before servicing any deferred stop. A failed draw owns no new rows.
+            if rows is not None:
+                self._drawn = rows
+            if hidden is not None:
+                self._hidden = hidden
+                self._show_owed = False
+            return True
+        except BaseException:
+            # A partial write may already have sent the hide before an interrupt.
+            if hidden:
+                self._show_owed = True
+            raise
         finally:
             self._writing = False
             self._in_flight = ""
@@ -1193,9 +1236,8 @@ class LiveRegion:
         self._saved_handlers.clear()
 
     def _restore_cursor_now(self):
-        if self._hidden:
-            self._hidden = False
-            self._write_raw(SHOW_CURSOR)
+        if self._hidden or self._show_owed:
+            self._write_raw(SHOW_CURSOR, hidden=False)
 
     def _end_on_descriptor(self):
         """cw5: what a default end inside the region's write owes the terminal, the end of the
@@ -1204,29 +1246,14 @@ class LiveRegion:
         at most END_WAIT seconds in all for the descriptor to take them, so a slow reader still
         gets the show; a descriptor still full at the bound, a closed pipe or a stream with no
         descriptor is skipped, so the process ends soon even when nobody reads its output.
-        The show is owed when the cursor is hidden and also when the write in flight carries
-        the show itself (`close`, the show before a ^Z stop), whose `_hidden` is already false."""
-        owe_show = self._hidden or SHOW_CURSOR in self._in_flight
+        The show is owed even if only part of a cursor change reached the screen."""
+        owe_show = self._hidden or self._show_owed or HIDE_CURSOR in self._in_flight
         data = ((SYNC_END if SYNC_BEGIN in self._in_flight else "") + (
             SHOW_CURSOR if owe_show else "")).encode("ascii")
         if not data:
             return
         try:
-            fd = self._stream.raw.fileno()
-            deadline = time.monotonic() + END_WAIT
-            blocking = os.get_blocking(fd)
-            os.set_blocking(fd, False)
-            try:
-                while data:
-                    left = deadline - time.monotonic()
-                    if left <= 0 or not select.select([], [fd], [], left)[1]:
-                        break
-                    try:
-                        data = data[os.write(fd, data):]
-                    except BlockingIOError:     # writable, yet not room for all: wait again
-                        pass
-            finally:
-                os.set_blocking(fd, blocking)
+            _write_ready(self._stream.raw.fileno(), data, END_WAIT)
         except Exception:   # every failure is skipped: the process is ending
             pass
 
@@ -1290,11 +1317,18 @@ class LiveRegion:
 
     def _on_sigcont(self, signum, _frame):
         prev = self._saved_handlers.get(signum)
+        stop = getattr(signal, "SIGTSTP", None)
+        if (stop is not None and stop in self._saved_handlers
+                and not self._closed and not self._stopping
+                and threading.current_thread() is threading.main_thread()):
+            try:
+                signal.signal(stop, self._on_sigtstp)
+            except (ValueError, OSError):
+                pass
         # cw5: in a write the hide stays owed; `_hidden` stays false, so the next draw hides
         if (not self._writing and self._is_redrawing() and self.cursor and not self._closed
                 and self._drawn > 0 and not self._hidden):
-            self._write_raw(HIDE_CURSOR)
-            self._hidden = True
+            self._write_raw(HIDE_CURSOR, hidden=True)
         if callable(prev):
             prev(signum, _frame)
 
@@ -1326,8 +1360,7 @@ class LiveRegion:
             else:
                 parts.append((ERASE_LINE + "\n") * extra)
                 parts.append(_cursor_up(extra))
-        self._drawn = keep_rows
-        return "".join(parts)
+        return "".join(parts), keep_rows
 
     def draw(self, lines, log=None):
         """Render lines into the live region (DEC 2026 atomic redraw, or static lines off-TTY)."""
@@ -1340,28 +1373,26 @@ class LiveRegion:
                 out.append(ln)
             if region_lines and region_lines != self._last_static:
                 out.extend(region_lines)
+            if out and self._write_raw("\n".join(out) + "\n") and region_lines:
                 self._last_static = list(region_lines)
-            if out:
-                self._write_raw("\n".join(out) + "\n")
             self.frame += 1
             return
         self._ensure_signals()
         width = self._current_width()
         combined = log_lines + region_lines
         hide = self.cursor and not self._hidden and bool(region_lines)
-        body = self._build_replace(combined, len(region_lines), width)
+        body, rows = self._build_replace(combined, len(region_lines), width)
         if not hide and not body:
             return
         buf = []
         if hide:
             buf.append(HIDE_CURSOR)
-            self._hidden = True
         if body:
             buf.append(SYNC_BEGIN)
             buf.append(body)
             buf.append(SYNC_END)
-        self._write_raw("".join(buf))
-        self.frame += 1
+        if self._write_raw("".join(buf), rows=rows, hidden=True if hide else None):
+            self.frame += 1
 
     def update(self, label, state="active", done=None, total=None, elapsed="", detail="", log=None):
         """Draw one status/progress line using spinner or static transition fallback."""
@@ -1410,46 +1441,26 @@ class LiveRegion:
 
     def clear(self):
         """Erase the live region and restore cursor visibility."""
-        if self._is_redrawing() and (self._drawn > 0 or self._hidden):
-            width = self._current_width()
-            body = self._build_replace([], 0, width)
-            buf = []
-            if body:
-                buf.append(SYNC_BEGIN)
-                buf.append(body)
-                buf.append(SYNC_END)
-            if self._hidden:
-                buf.append(SHOW_CURSOR)
-                self._hidden = False
-            if buf:
-                self._write_raw("".join(buf))
-        self._uninstall_signals()
+        self.close([])
 
     def close(self, final_lines=None):
         """Finalize the region with optional replacement lines and restore cursor visibility."""
         lines = self._norm_lines(final_lines) if final_lines is not None else None
         self._closed = True     # cw5: a continue that lands during close's own writes hides nothing
-        if lines is not None:
-            if self._is_redrawing():
-                width = self._current_width()
-                body = self._build_replace(lines, 0, width)
-                buf = []
-                if body:
-                    buf.append(SYNC_BEGIN)
-                    buf.append(body)
-                    buf.append(SYNC_END)
-                if self._hidden:
-                    buf.append(SHOW_CURSOR)
-                    self._hidden = False
-                if buf:
-                    self._write_raw("".join(buf))
+        try:
+            if lines is None:
+                self._restore_cursor_now()
+                self._drawn = 0
+            elif self._is_redrawing():
+                body, rows = self._build_replace(lines, 0, self._current_width())
+                frame = SYNC_BEGIN + body + SYNC_END if body else ""
+                if self._hidden or self._show_owed:
+                    frame += SHOW_CURSOR
+                self._write_raw(frame, rows=rows, hidden=False)
             elif lines:
                 self._write_raw("\n".join(lines) + "\n")
-        else:
-            self._restore_cursor_now()
-            self._drawn = 0
-        self._uninstall_signals()
-        self._closed = True
+        finally:
+            self._uninstall_signals()
 
     def __enter__(self):
         return self
@@ -1720,7 +1731,7 @@ def format_welcome(name="", version="", state="waiting", summary="", targets=(),
                    width=FALLBACK_WIDTH):
     """Format a compact (<=12 line) local-state-aware front-door welcome screen."""
     m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_PLAIN, color=False)
-    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    w = resolve_width(tty_columns=width)
     g = glyphs_for(m)
     nm = clean(name)
     ver = clean(version)
@@ -1853,7 +1864,7 @@ def format_help_index(name="", tagline="", version="", start_title="start here:"
                       width=FALLBACK_WIDTH):
     """Format a scannable Level-1 help index (`<tool> help`)."""
     m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_PLAIN, color=False)
-    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    w = resolve_width(tty_columns=width)
     nm = clean(name)
     tag = clean(tagline)
     ver = clean(version)
@@ -1886,16 +1897,16 @@ def format_help_index(name="", tagline="", version="", start_title="start here:"
 
     prefix = ("  %s help " % nm) if nm else "  help "
     max_g = max([len("flags")] + [columns(gname) for gname, _ in norm_groups])
-    topic_col = len(prefix) + max_g + 4
+    topic_col = columns(prefix) + max_g + 4
 
     if norm_groups:
         gt = clean(groups_title) or "more, by group:"
         if not gt.endswith(":"):
             gt += ":"
         lines.append(gt)
-        name_w = max(topic_col - len(prefix), 1)
+        name_w = max_g + 4
         for gname, gsum in norm_groups:
-            lead = "%s%-*s" % (prefix, name_w, gname)
+            lead = prefix + gname + " " * (name_w - columns(gname))
             lines.extend(_wrap_at_col(lead, gsum, topic_col, w))
 
     ptr_rows = []
@@ -1977,6 +1988,18 @@ def _style_topic_summary(summary, mode):
     return paint_token(summary, TokenMuted, mode)
 
 
+def _stanza_parts(line: str) -> tuple[str, str]:
+    """A description starts after a space at display column 20 in unstyled help."""
+    width = 0
+    for index, char in enumerate(line):
+        if width == 20 and line[index - 1] == " " and char not in " [<-(":
+            return line[:index], line[index:]
+        width += columns(char)
+        if width > 20:
+            break
+    return line, ""
+
+
 def _style_stanza_head(line, mode, has_verb=True):
     if not mode.color:
         return line
@@ -2037,7 +2060,7 @@ def format_help_page(text, version="", tool_name="", mode=None, width=FALLBACK_W
     styled lines on Screen obeying `Visible(Screen) == NO_COLOR` byte-for-byte.
     """
     m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_PLAIN, color=False)
-    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    w = resolve_width(tty_columns=width)
     if isinstance(text, str):
         raw_lines = [ln.rstrip("\r") for ln in text.splitlines()]
     else:
@@ -2139,7 +2162,7 @@ def format_help_page(text, version="", tool_name="", mode=None, width=FALLBACK_W
             if topic and spaces_n >= 1:
                 spaces = " " + (" " * spaces_n)
                 rhs = after_topic.lstrip(" ")
-                col = len(topic_prefix) + len(topic) + len(spaces)
+                col = measure(topic_prefix + topic + spaces)
                 topic_col = col
                 styled_lead = "  " + paint_token(nm + " help ", TokenAccent, m) + _bold_fg_paint(topic, TokenAccent, m) + spaces
                 if measure(line) > w and col + 8 <= w:
@@ -2168,7 +2191,7 @@ def format_help_page(text, version="", tool_name="", mode=None, width=FALLBACK_W
             trimmed = line[indent_n:]
             left, gap, right, ok = _split_col_gap(trimmed)
             if ok:
-                col = indent_n + len(left) + len(gap)
+                col = indent_n + measure(left + gap)
                 styled_left = (" " * indent_n) + _paint_walk_tokens(left, m)
                 if measure(line) <= w:
                     out.append(styled_left + gap + paint_token(right, TokenMuted, m))
@@ -2212,11 +2235,8 @@ def format_help_page(text, version="", tool_name="", mode=None, width=FALLBACK_W
 
         if len(line) > 2 and line.startswith("  ") and line[2].isalpha() and line[2].islower():
             in_stanza = True
-            if len(line) > 20 and line[19] == " " and line[20] not in (" ", "[", "<", "-", "("):
-                head, desc = line[:20], line[20:]
-                out.append(_style_stanza_head(head, m, True) + _style_prose_tokens(desc, m))
-            else:
-                out.append(_style_stanza_head(line, m, True))
+            head, desc = _stanza_parts(line)
+            out.append(_style_stanza_head(head, m, True) + _style_prose_tokens(desc, m))
             prev_trimmed = line.strip()
             continue
 
@@ -2289,7 +2309,7 @@ class _Stream:
         self.glyphs = self.tty and enc_utf8 and not self.ascii
 
     def width(self):
-        """Width ladder: explicit integer `COLUMNS >= 40` overrides even when not a TTY,
+        """Width ladder: explicit integer `40 <= COLUMNS <= 65535` overrides even when not a TTY,
         else terminal size on TTY, else 80."""
         tty_cols = None
         if self.tty:
@@ -2341,21 +2361,11 @@ class _Stream:
             return b""
         data = self.encode(data) if isinstance(data, str) else data
         try:
-            self.raw.flush()
-            fd = self.raw.fileno()
-            blocking = os.get_blocking(fd)
-            os.set_blocking(fd, False)  # a write takes what the screen takes, never more
-            try:
-                while data and select.select([], [fd], [], 0)[1]:
-                    data = data[os.write(fd, data[:512]):]
-            except (BlockingIOError, InterruptedError):
-                pass
-            finally:
-                os.set_blocking(fd, blocking)
+            # Flushing a buffered stream can itself wait on an unread pipe.
+            return _write_ready(self.raw.fileno(), data)
         except (AttributeError, ValueError, OSError):
             self.drop()
             return b""
-        return data
 
     def flush(self):
         try:
@@ -2468,6 +2478,12 @@ class Term:
         is one line (row sc3-table R9); on one the table is laid out to its width (`_laid`).
         Nothing is cut but a `cut` cell on a terminal (row sc7 R2)."""
         stream = self._stream(err)
+        for line in self.table_lines(rows, err=err, indent=indent, mark_at=mark_at):
+            stream.write(line)
+
+    def table_lines(self, rows, err=False, indent=2, mark_at=0):
+        """Yield the lines table would print, with the same styles and width, without writing."""
+        stream = self._stream(err)
         if not rows:
             return
         marked = any(r[0] for r in rows)
@@ -2482,7 +2498,8 @@ class Term:
         widths = [max((columns(cells[i][0]) for cells, _ in grid if i < len(cells)), default=0)
                   for i in range(ncols)]
         if stream.tty and stream.mode.surface == SURFACE_SCREEN:
-            return self._laid(stream, grid, widths, indent, marked, mark_at)
+            yield from self._laid(stream, grid, widths, indent, marked, mark_at)
+            return
         for cells, after in grid:  # off a terminal one row is one line (R9)
             shown = " " * indent
             for i, (text, style) in enumerate(cells):
@@ -2490,10 +2507,10 @@ class Term:
                 painted = style if is_mark else stream.paint(text, STYLE_SGR.get(style))
                 pad = "" if i == len(cells) - 1 else " " * (widths[i] - columns(text)) + GAP
                 shown += painted + pad
-            stream.write(shown.rstrip(" "))
+            yield shown.rstrip(" ")
             if after:
                 start = indent + sum(w + len(GAP) for w in widths[:len(cells) - 1])
-                stream.write(" " * start + stream.paint(after, STYLE_SGR["hint"]))
+                yield " " * start + stream.paint(after, STYLE_SGR["hint"])
 
     def _laid(self, stream, grid, widths, indent, marked, mark_at):
         """A table on a terminal of width W (row sc3-table R3 to R8): each column but a row's last
@@ -2559,9 +2576,9 @@ class Term:
                         painted = stream.paint(piece, STYLE_SGR.get(style))
                     pad = "" if i == len(cells) - 1 else " " * (widths[i] - columns(piece)) + GAP
                     shown += painted + pad
-                stream.write(shown.rstrip(" "))
+                yield shown.rstrip(" ")
             for line in under:
-                stream.write(fixed + stream.paint(line, dim))
+                yield fixed + stream.paint(line, dim)
             if after:
                 start = starts[len(cells) - 1]
                 lead = " " * start if start + columns(after) <= width else fixed
@@ -2569,10 +2586,10 @@ class Term:
                 if len(lead) + columns(after) > width and colon and label.strip() and rest.strip():
                     # a label and its command that fit at neither: the label keeps its line, the
                     # command, whole, goes under it at the lead (row sc17-narrow-screens R5)
-                    stream.write(lead + stream.paint(label + ":", dim))
-                    stream.write(fixed + stream.paint(rest.strip(), dim))
+                    yield lead + stream.paint(label + ":", dim)
+                    yield fixed + stream.paint(rest.strip(), dim)
                 else:
-                    stream.write(lead + stream.paint(after, dim))
+                    yield lead + stream.paint(after, dim)
 
     def grid(self, status, label, rows, err=False):
         """One part of a status screen (packet su2-screen R4): the mark, or its blank when the

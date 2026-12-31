@@ -119,7 +119,7 @@ class _Base(unittest.TestCase):
         self.db_path = self.tmp / "state.db"
         self.product_repo = self.tmp / "product-repo"
         self.product_repo.mkdir()
-        self.conn = state_db.open(str(self.db_path))
+        self.conn = state_db.open(str(self.db_path), create=True)
         # the product's repository holds the records the tests write
         self.records = state_db.repo_identity(str(self.product_repo))
         with state_db._immediate(self.conn):
@@ -171,7 +171,7 @@ class TestDistillMilestone(unittest.TestCase):
         self.db_path = self.tmp / "state.db"
         self.product_repo = self.tmp / "product-repo"
         self.product_repo.mkdir()
-        self.conn = state_db.open(str(self.db_path))
+        self.conn = state_db.open(str(self.db_path), create=True)
         # the product's repository holds the records the tests write
         self.records = state_db.repo_identity(str(self.product_repo))
         with state_db._immediate(self.conn):

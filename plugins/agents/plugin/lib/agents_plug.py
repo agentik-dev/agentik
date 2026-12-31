@@ -512,29 +512,17 @@ def api_roots(roots=None):
 
 def api_lane(roots):
     """The lane's values; the defaults where there are no places or the file is refused."""
-    from apilane import config as lane_config
-    if roots is None:
-        return lane_config.DEFAULTS
-    try:
-        return lane_config.lane(roots)
-    except Exception:  # noqa: BLE001  a refused file is off
-        return lane_config.DEFAULTS
+    return lane_snapshot(roots)[0]
 
 
-def api_lines(roots):
-    """Each `api.` key the user's file sets, by its line; none where there is no file or the
-    lane refuses it."""
+def lane_snapshot(roots):
     from apilane import config as lane_config
     if roots is None:
-        return {}
+        return lane_config.DEFAULTS, {}
     try:
-        lane_config.lane(roots)
-        if not os.path.isfile(roots.config):
-            return {}
-        with open(roots.config, encoding="utf-8") as fh:
-            return lane_config.parse(fh.read())[1]
-    except Exception:  # noqa: BLE001  a refused file sets nothing
-        return {}
+        return lane_config.lane_with_lines(roots)
+    except lane_config.ConfigFault:
+        return lane_config.DEFAULTS, {}
 
 
 def api_settings(roots):
@@ -542,8 +530,8 @@ def api_settings(roots):
         from apilane import config as lane_config
     except ImportError:
         return []
-    lane, path = api_lane(roots), (roots.config if roots is not None else None)
-    lines = api_lines(roots)
+    lane, lines = lane_snapshot(roots)
+    path = roots.config if roots is not None else None
     change = {"kind": "file", "command": None, "path": path, "block": "api", "note": API_NOTE}
     out = []
     for k in lane_config.KEYS:
