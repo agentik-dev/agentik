@@ -22,7 +22,8 @@ class RelayTest(unittest.TestCase):
         self.route = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         with mock.patch.dict(os.environ, {"AGENTROUTE_BACKENDS": "{}", "HOME": "/nonexistent"}, clear=True):
             loader.exec_module(self.route)
-            self.route.PING_AFTER_S = self.route.PING_EVERY_S = 0.001
+            self.route.configure({"AGENTROUTE_BACKENDS": "{}", "HOME": "/nonexistent",
+                                  "AGENTROUTE_PING_AFTER_S": "0.001", "AGENTROUTE_PING_EVERY_S": "0.001"})
         self.rows = []
         self.route.write_ledger = self.rows.append
         self.handler = self.route.Handler.__new__(self.route.Handler)
@@ -38,13 +39,24 @@ class RelayTest(unittest.TestCase):
         self.response.getheaders.return_value = []
         self.route.connect = mock.Mock(return_value=(self.conn, mock.Mock(netloc="stub")))
 
+    def test_import_does_not_read_provider_files_or_print(self):
+        loader = importlib.machinery.SourceFileLoader("cold_router", str(ROUTER))
+        cold = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        with mock.patch.object(self.route.agents_providers, "load") as load, \
+                mock.patch.dict(os.environ, {"AGENTROUTE_TIMEOUT_S": "bad"}, clear=True), \
+                mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            loader.exec_module(cold)
+        load.assert_not_called()
+        self.assertEqual(err.getvalue(), "")
+        self.assertFalse(hasattr(cold, "runtime"))
+
     def relay(self, sem=None, stream=True):
         self.handler._relay("stub", "/", b"{}", {"stream": stream}, {"route": "local"},
                             time.time(), lambda *args: {}, sem=sem)
 
     def test_bad_lengths_never_reach_body_reader(self):
         for value, status in [("-1", 400), ("+1", 400), ("X", 400),
-                              (str((64 << 20) + 1), 413)]:
+                              (str(self.route.MAX_BODY_BYTES + 1), 413)]:
             with self.subTest(value=value):
                 self.handler.headers = Message()
                 self.handler.headers["Content-Length"] = value

@@ -536,14 +536,14 @@ class HaltTest(Several):
 
     def test_a_halt_during_the_check_keeps_the_merges(self):
         from apilane import verify as V
-        real = V._check_once
+        real = V.check_once
 
         def once(ctx, slot, *a, **k):
             if slot is None:
                 ctx.stop.set()
             return real(ctx, slot, *a, **k)
         job = self.wjob(check={"commands": [["true"]]})
-        with mock.patch.object(V, "_check_once", once):
+        with mock.patch.object(V, "check_once", once):
             _r, obj = self.run_job({n: (lambda n: lambda t: al9b.put(
                 os.path.join(t, "h%d.txt" % n), "x\n"))(n) for n in (1, 2)}, job=job)
         t = obj["trial"]

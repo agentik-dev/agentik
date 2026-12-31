@@ -101,7 +101,7 @@ class CaseFoldTest(Timed):
 
     def setUp(self):
         super().setUp()
-        if not W._folds(self.tree):
+        if not W.folds_case(self.tree):
             self.skipTest("a case-sensitive volume: nothing changes there")
 
     def test_a_new_fifo_is_named_once(self):

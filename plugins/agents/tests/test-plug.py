@@ -333,7 +333,7 @@ class Plug(unittest.TestCase):
         by = self.by_key(doc)
         # R22: the harness's limit variables are no row; a route variable's default is still
         # the script's own, read from it
-        held = float(re.search(r'env_num\("TIMEOUT_S", "(\d+)", float\)', read("agentroute")).group(1))
+        held = float(re.search(r'env_num\("TIMEOUT_S", "(\d+)", float\)', read("route_config.py")).group(1))
         self.assertEqual(by["route.timeout_s"]["value"], held)
         self.assertEqual(by["route.timeout_s"]["default"], held)
         for key in HARNESS_LIMIT_KEYS:
@@ -380,17 +380,44 @@ class Plug(unittest.TestCase):
         self.assertNotIn(WORD.encode(), run.stdout + run.stderr)
         self.unchanged(before)
 
+    def test_upstream_config_never_echoes_refused_login_or_query(self):
+        for url in ("http://user:" + WORD + "@localhost", "https://localhost/?q=" + WORD):
+            with self.subTest(url=url):
+                doc = self.config_read("route.upstream", AGENTROUTE_UPSTREAM=url)
+                self.assertNotIn(WORD, json.dumps(doc))
+                self.assertIsNone(self.by_key(doc)["route.upstream"]["value"])
+
+    def test_upstream_config_shows_a_valid_address(self):
+        url = "https://upstream.example:8443"
+        doc = self.config_read("route.upstream", AGENTROUTE_UPSTREAM=url)
+        self.assertEqual(self.by_key(doc)["route.upstream"]["value"], url)
+
+    def test_closed_stdout_closes_substitute(self):
+        plug = load_plug()
+        sink = io.StringIO()
+        with mock.patch.object(plug.sys, "stdout", None), \
+                mock.patch.object(plug, "open", return_value=sink, create=True), \
+                mock.patch.object(plug, "lane_set_up", return_value=True):
+            self.assertEqual(plug.main(["0.0.0-test", "lane"], err=io.StringIO()), 0)
+        self.assertTrue(sink.closed)
+
     # 5
     def test_5_every_variable_both_ways(self):
         before = self.snapshot()
         by = self.by_key(self.config_read())
         keys = set(by)
         self.assertEqual(by["route.local_default"]["change"]["kind"], "file")
-        route = (set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("agentroute"))) - {"BACKENDS"}
+        route = (set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("route_config.py"))) - {"BACKENDS"}
                  - {n[len("AGENTROUTE_"):] for n in HARNESS_LIMITS})        # R22
-        local = set(re.findall(r'(?m)^[A-Za-z_]+="?\$\{(CLAUDE_LOCAL_[A-Z0-9_]+):-',
-                               read("claude-local")))
-        rig = set(re.findall(r"\$\{(LOCALRIG_[A-Z0-9_]+):-", read("localrig")))
+        variables = [line.split("\t")[0] for line in read("local-settings.tsv").splitlines()]
+        self.assertEqual(len(variables), len(set(variables)))
+        local = {v for v in variables if v.startswith("CLAUDE_LOCAL_")}
+        rig = {v for v in variables if v.startswith("LOCALRIG_")}
+        self.assertEqual(rig, {"LOCALRIG_" + k for k in (
+            "OLLAMA_URL", "Q8_TAG", "Q8_BLOB", "LLAMA_PORT", "FLASH_GGUF", "FLASH_MMPROJ",
+            "SECRETS_FILE", "UNSLOTH_PORT", "MLX_TAG", "LLAMA_CTX", "LLAMA_SLOTS",
+            "LLAMA_CACHE_RAM", "LLAMA_THINK_BUDGET", "FLASH_CTX", "FLASH_SLOTS",
+            "UNSLOTH_MODEL", "UNSLOTH_VARIANT")})
         self.assertEqual(local, {"CLAUDE_LOCAL_SUBAGENT", "CLAUDE_LOCAL_EXPLORE"})
         for group, names, cut in (("route", route, ""), ("local", local, "CLAUDE_LOCAL_"),
                                   ("rig", rig, "LOCALRIG_")):
@@ -400,6 +427,27 @@ class Plug(unittest.TestCase):
             self.assertTrue(want, group)
             self.assertEqual(have, want, group)
         self.unchanged(before)
+
+    def test_shell_and_report_agree_on_every_setting(self):
+        script = r"""
+set -eu
+source "$1/local-settings.sh"
+local_settings CLAUDE_LOCAL_ "$1"
+local_settings LOCALRIG_ "$1"
+while IFS=$'\t' read -r name target base value; do
+    printf '%s\0%s\0' "$name" "${!target}"
+done < "$1/local-settings.tsv"
+"""
+        for extra in ({}, {"LOCALRIG_LLAMA_PORT": "1234", "CLAUDE_LOCAL_EXPLORE": "inherit",
+                           "AGENTIK_AGENTS_SECRETS": "/tmp/a b", "LOCALRIG_Q8_BLOB": "$HOME/a*"}):
+            rows = self.by_key(self.config_read(**extra))
+            output = subprocess.check_output(["/bin/bash", "-c", script, "sh", LIB], env=self.env(**extra))
+            pairs = output.decode().split("\0")[:-1]
+            self.assertEqual(len(pairs), 2 * len(read("local-settings.tsv").splitlines()))
+            for name, value in zip(pairs[::2], pairs[1::2]):
+                key = name.replace("LOCALRIG_", "rig.").replace("CLAUDE_LOCAL_", "local.").lower()
+                got = rows[key]["value"]
+                self.assertEqual(value, "" if got is None else str(got), key)
 
     # 6
     def test_6_keyed_and_unreadable(self):
@@ -679,9 +727,10 @@ class Plug(unittest.TestCase):
     def test_13_derived(self):
         before = self.snapshot()
         base = self.by_key(self.config_read())
-        names = set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("agentroute"))) - {"BACKENDS"}
+        names = set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("route_config.py"))) - {"BACKENDS"}
         names = {"AGENTROUTE_" + n for n in names}
-        for script in ("claude-local", "localrig"):
+        names.update(line.split("\t")[0] for line in read("local-settings.tsv").splitlines())
+        for script in ("claude-local", "localrig", "local-settings.sh"):
             names |= set(re.findall(r"\$\{((?:CLAUDE_LOCAL|LOCALRIG|AGENTIK)_[A-Z0-9_]+)",
                                     read(script)))
         self.assertIn("AGENTIK_AGENTS_SECRETS", names)

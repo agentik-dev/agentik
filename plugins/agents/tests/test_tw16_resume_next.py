@@ -149,9 +149,9 @@ class ResumeChainTest(Base):
         path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
         rec = self.run_json("c1-02")
         rec.update(fanout="c1", pid=4242, pid_started="z", state="running")
-        al25.al21b.RUN._write_json(path, rec)
+        al25.al21b.RUN.write_json(path, rec)
         # R41: the lane's own record of the turn's process, which a resume reads, never run.json
-        al25.al21b.RUN._write_json(RUNS.turn_at(os.path.dirname(path)),
+        al25.al21b.RUN.write_json(RUNS.turn_at(os.path.dirname(path)),
                                    {"pid": 4242, "pid_started": "z"})
 
         def alive(pid, at=None):
@@ -232,7 +232,7 @@ class BookedTest(Base):
         rec = self.run_json("c1-02")
         rec.update(state="ok", cost_usd=1.0,
                    checkpoint=dict(rec.get("checkpoint") or {}, cost_usd=2.0))
-        al25.al21b.RUN._write_json(path, rec)
+        al25.al21b.RUN.write_json(path, rec)
         self.events_edit(lambda e: None if (e["event"], e.get("run")) == ("shard.end", "c1-02")
                          else e)
         _new, info = self.plan(budget_usd=5.0)

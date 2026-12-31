@@ -381,6 +381,26 @@ class RefusalSightN46Test(unittest.TestCase):
         self.assertEqual(got3, {"reason": "provider_refused", "at": newer_at,
                                 "run": "f2-01"})
 
+    def test_redraw_reads_only_summary_and_changed_runs(self):
+        summary = os.path.join(self.roots.state, "last-refusal.json")
+        path = os.path.join(self.roots.state, "runs", "a-01", "run.json")
+        os.makedirs(os.path.dirname(path))
+        old = {"reason": "old", "run": "b-01", "at": "2026-01-01T00:00:00Z"}
+        with open(summary, "w") as fh:
+            json.dump(old, fh)
+        with open(path, "w") as fh:
+            json.dump({"state": "running"}, fh)
+        self.assertEqual(report.last_refusal(self.roots), old)
+        with mock.patch.object(report, "_read", wraps=report._read) as read:
+            self.assertEqual(report.last_refusal(self.roots), old)
+            read.assert_called_once_with(summary)
+        with open(path + ".new", "w") as fh:
+            json.dump({"state": "failed", "ended": "2026-01-02T00:00:00Z", "reason": "new"}, fh)
+        os.replace(path + ".new", path)
+        self.assertEqual(report.last_refusal(self.roots)["reason"], "new")
+        os.unlink(path)
+        self.assertEqual(report.last_refusal(self.roots), old)
+
     def test_api_status_and_claude_agents_surface_refusal_and_month(self):
         ledger.reserve(self.roots, fanout="f1", budget_usd=12.5, max_day_usd=50.0,
                        session="s1", pid=1, pid_started="t1")

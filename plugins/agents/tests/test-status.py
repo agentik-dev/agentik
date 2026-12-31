@@ -28,12 +28,11 @@ import time
 from _timing import scaled  # noqa: E402
 REPO = pathlib.Path(__file__).resolve().parent.parent
 TOOL = REPO / "plugin" / "lib" / "claude-agents"
-# The tool runs on `env python3`: a temp dir whose python3 is this suite's interpreter goes
-# first on its PATH (a-s9), so it runs under the pin under make, under the caller's python3
-# outside it, and under Apple's when the suite does.
-PYBIN = tempfile.mkdtemp(prefix="test-status-py.")
-os.symlink(sys.executable, os.path.join(PYBIN, "python3"))
-atexit.register(shutil.rmtree, PYBIN, True)
+# Use the actual suite interpreter in both slots. Keep platform launcher caches
+# outside the synthetic HOME without filtering any output from the command.
+COMMAND = [sys.executable, str(TOOL)]
+SCRATCH = tempfile.mkdtemp(prefix="test-status-py.")
+atexit.register(shutil.rmtree, SCRATCH, True)
 
 passed = failed = 0
 
@@ -352,19 +351,20 @@ def build_cap(root: pathlib.Path) -> dict:
 
 
 def env_for(root: pathlib.Path, **kw) -> dict:
-    e = {"PATH": f"{PYBIN}:/usr/bin:/bin", "HOME": str(root), "XDG_STATE_HOME": str(root / "state")}
+    e = {"PATH": "/usr/bin:/bin", "HOME": str(root), "XDG_STATE_HOME": str(root / "state"),
+         "TMPDIR": SCRATCH}
     e.update({k: str(v) for k, v in kw.items()})
     return e
 
 
 def run(args, env, timeout: float = 60) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run([str(TOOL), *args], capture_output=True, text=True, env=env,
+        return subprocess.run([*COMMAND, *args], capture_output=True, text=True, env=env,
                               timeout=timeout)
     except (FileNotFoundError, PermissionError) as e:
-        return subprocess.CompletedProcess([str(TOOL), *args], 127, "", str(e))
+        return subprocess.CompletedProcess([*COMMAND, *args], 127, "", str(e))
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess([str(TOOL), *args], 124, "", "timed out")
+        return subprocess.CompletedProcess([*COMMAND, *args], 124, "", "timed out")
 
 
 def load(p) -> dict | None:
@@ -509,12 +509,15 @@ def guard_checks(root: pathlib.Path, w: dict) -> None:
     os.environ["AGENTROUTE_LOG"] = str(w["ledger"])
     try:
         mod = load_tool()
+        mod.api_rows = lambda: []
         mod.api_lane = lambda rows: None            # al15ab: no read of the account's lane
 
-        def boom(*a, **k):
-            raise RuntimeError("synthetic")
         args = mod.parse(["status", "--json"])
-        for name in ("seat_row", "helper_row"):
+        # a programming fault in one row (KeyError, AttributeError, IndexError) is one '-' row too
+        for name, fault in [(n, f) for n in ("seat_row", "helper_row")
+                            for f in (RuntimeError, KeyError, AttributeError, IndexError)]:
+            def boom(*a, _fault=fault, **k):
+                raise _fault("synthetic")
             real = getattr(mod, name)
             setattr(mod, name, boom)
             try:
@@ -527,11 +530,19 @@ def guard_checks(root: pathlib.Path, w: dict) -> None:
                 else:
                     r = rows.get(H1, {})
                     ok = r.get("parent") == BUSY and r.get("model") is None and rows.get(BUSY, {}).get("model")
-                check(bool(ok) and "Traceback" not in text, f"{name} raising degrades its row only", str(r))
+                check(bool(ok) and "Traceback" not in text,
+                      f"{name} raising {fault.__name__} degrades its row only", str(r))
             except Exception as e:                       # noqa: BLE001
-                check(False, f"{name} raising degrades its row only", f"{type(e).__name__}: {e}")
+                check(False, f"{name} raising {fault.__name__} degrades its row only",
+                      f"{type(e).__name__}: {e}")
             finally:
                 setattr(mod, name, real)
+        deep = b"[" * 200000 + b"]" * 200000
+        try:
+            got = mod.parse_lines([deep, b'{"a": 1}'])
+        except RecursionError as e:
+            got = e
+        check(got == [{"a": 1}], "a deeply nested JSON line is skipped, the next line read", repr(got)[:120])
     except Exception as e:                               # noqa: BLE001
         check(False, "the tool loads as a module", f"{type(e).__name__}: {e}")
     finally:
@@ -592,7 +603,7 @@ def watch_rescan_checks() -> None:
         env = env_for(root, CLAUDE_AGENTS_SESSIONS_DIR=w["sessions"], AGENTROUTE_LOG=w["ledger"])
         h1 = next(w["sessions"].parent.parent.parent.glob(f"projects/*/{BUSY}/subagents/agent-{H1}.jsonl"))
         try:
-            proc = subprocess.Popen([str(TOOL), "status", "--json", "--watch", "1"], stdout=subprocess.PIPE,
+            proc = subprocess.Popen([*COMMAND, "status", "--json", "--watch", "1"], stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, env=env)
         except OSError as e:
             check(False, "--watch --json runs", str(e))
@@ -979,7 +990,7 @@ def main() -> int:
 
         print("== --watch ==")
         try:
-            proc = subprocess.Popen([str(TOOL), "status", "--watch", "1"], stdout=subprocess.PIPE,
+            proc = subprocess.Popen([*COMMAND, "status", "--watch", "1"], stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, env=env)
         except OSError as e:
             check(False, "--watch redraws until SIGINT, which exits 0", str(e))
@@ -1003,6 +1014,8 @@ def main() -> int:
                 proc.wait()
             reader.join()
             err, heads = proc.stderr.read(), len(heads)
+            proc.stdout.close()
+            proc.stderr.close()
             check(proc.returncode == 0 and heads >= 2, "--watch redraws until SIGINT, which exits 0",
                   f"rc={proc.returncode} headers={heads} err={err[-200:]}")
 

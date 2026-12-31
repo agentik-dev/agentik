@@ -1,9 +1,9 @@
 #!/usr/bin/python3
-"""Packet n114-exclude-info-test: the lane's `_exclude` where the clone has no `info/` folder.
+"""Packet n114-exclude-info-test: the lane's `exclude_worktree` where the clone has no `info/` folder.
 
 Run as `python3 tests/test_n114_exclude_info.py`. The repo is a throwaway this file makes under
 its temp root, with a git identity of its own in a temp global config; `.git/info` is removed
-before `_exclude` runs, so the call must make the folder (al9e, NICE n114).
+before `exclude_worktree` runs, so the call must make the folder (al9e, NICE n114).
 """
 import os
 import shutil
@@ -62,11 +62,11 @@ class ExcludeInfoTest(unittest.TestCase):
         put(os.path.join(self.repo, ".claude", "worktrees", "w1", "a.txt"))
         self.assertNotEqual(self.git("status", "--porcelain"), "")
         rel = os.path.join(".claude", "worktrees", "w1")
-        self.assertEqual(W._exclude(self.repo, rel), "added")
+        self.assertEqual(W.exclude_worktree(self.repo, rel), "added")
         with open(os.path.join(info, "exclude"), "rb") as fh:
             self.assertEqual(fh.read(), b".claude/worktrees/\n")
         self.assertEqual(self.git("status", "--porcelain"), "")
-        self.assertIsNone(W._exclude(self.repo, rel))
+        self.assertIsNone(W.exclude_worktree(self.repo, rel))
         with open(os.path.join(info, "exclude"), "rb") as fh:
             self.assertEqual(fh.read(), b".claude/worktrees/\n")
 

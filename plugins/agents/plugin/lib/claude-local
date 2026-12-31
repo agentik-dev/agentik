@@ -105,14 +105,10 @@ ROUTER_BIN="${BIN_DIR}/agentroute"
 
 LISTEN="${AGENTROUTE_LISTEN:-127.0.0.1:8787}"
 ROUTER_URL="http://${LISTEN}"
-# migrated NEW OLD: agentik-r1 6.3, the new folder when it exists, else the old one when it
-# exists, else the new; writers use it too, so old and new code share the old folder until
-# the cold window moves it.
-migrated() { if [ -e "$1" ]; then printf '%s' "$1"; elif [ -e "$2" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+source "$BIN_DIR/local-settings.sh"
+local_settings CLAUDE_LOCAL_ "$BIN_DIR"
 _state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 STATE_DIR="${AGENTROUTE_STATE_DIR:-$(migrated "${_state_home}/agentik-agents/route" "${_state_home}/agentroute")}"
-SUBAGENT_MODEL="${CLAUDE_LOCAL_SUBAGENT:-sonnet}"
-EXPLORE_MODE="${CLAUDE_LOCAL_EXPLORE:-local}"
 
 die()  { printf '%s: %s\n' "$PROG" "$1" >&2; exit "${2:-1}"; }
 warn() { printf '%s: %s\n' "$PROG" "$1" >&2; }

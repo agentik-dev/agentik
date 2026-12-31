@@ -11,6 +11,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from agentik_term import term  # noqa: E402
+from agents_common import closed_pipe as closed_pipe, plugin_version as plugin_version  # noqa: E402
 
 GLOBAL_FLAG_NAMES = (
     "--plain",
@@ -155,38 +156,6 @@ def write_help_index(t, out=None, **kwargs):
         **kwargs,
     )
     _write_help_lines(lines, out=out)
-
-
-def plugin_version(here=None):
-    """Read plugin version from plugin.json with zero network I/O."""
-    base = here or _HERE
-    candidates = (
-        os.path.join(base, "plugin.json"),
-        os.path.join(os.path.dirname(base), ".claude-plugin", "plugin.json"),
-    )
-    for path in candidates:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                doc = json.load(fh)
-            ver = doc.get("version")
-            if isinstance(ver, str) and ver:
-                return ver
-        except (OSError, ValueError):
-            continue
-    return "0.0.0-unknown"
-
-
-def closed_pipe(run):
-    """Run entry point, returning 141 on broken stdout pipe and handling closed fd 1."""
-    try:
-        try:
-            return run()
-        finally:
-            if sys.stdout is not None:
-                sys.stdout.flush()
-    except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 141
 
 
 class RefusalParser(argparse.ArgumentParser):

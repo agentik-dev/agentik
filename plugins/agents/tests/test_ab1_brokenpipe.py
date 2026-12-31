@@ -30,6 +30,19 @@ VERBS = (["fanout", "status"], ["fanout", "status", "--all"], ["fanout", "status
          ["fanout", "status", "--all", "--json"])
 
 
+class SharedEntryTest(unittest.TestCase):
+    def test_broken_pipe_closes_the_extra_descriptor(self):
+        import agents_common
+        stdout = mock.Mock()
+        stdout.fileno.return_value = 1
+        stdout.flush.side_effect = BrokenPipeError()
+        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(os, "open", return_value=77), \
+                mock.patch.object(os, "dup2") as dup, mock.patch.object(os, "close") as close:
+            self.assertEqual(agents_common.closed_pipe(lambda: 0), 141)
+        dup.assert_called_once_with(77, 1)
+        close.assert_called_once_with(77)
+
+
 class Lane(U.Home):
     """The lane's CLI through ux12's harness: the dispatcher's way in, the account's home a temp."""
 

@@ -97,7 +97,7 @@ class RaisedTest(al21.Case):
 
     def test_a_raise_before_the_second_start_keeps_the_first_commands_exit(self):
         ctx = _Ctx(self)
-        started, _told = V.teller(ctx, self.run_dir, 1, lambda argv: None)
+        started, _told, raised = V.teller(ctx, self.run_dir, 1, lambda argv: None)
         real = check._folders_hold
 
         def hold(given, worktree, check_dir, log_dir, n):
@@ -106,8 +106,8 @@ class RaisedTest(al21.Case):
             return real(given, worktree, check_dir, log_dir, n)
         with mock.patch.object(check, "_folders_hold", hold):
             with self.assertRaises(KeyboardInterrupt):
-                V._check_once(ctx, None, [writes("one.txt"), writes("two.txt")], self.wt,
-                              self.run_dir, 1, started=started)
+                V.check_once(ctx, None, [writes("one.txt"), writes("two.txt")], self.wt,
+                              self.run_dir, 1, started=started, raised=raised)
         names = [(n, f["command"]) for n, f in ctx.events]
         self.assertEqual(names, [("check.start", 1), ("check.end", 1)], ctx.events)
         end = ctx.events[1][1]
@@ -116,14 +116,14 @@ class RaisedTest(al21.Case):
 
     def test_a_raise_in_a_command_still_ends_it_with_no_exit(self):
         ctx = _Ctx(self)
-        started, _told = V.teller(ctx, self.run_dir, 1, lambda argv: None)
+        started, _told, raised = V.teller(ctx, self.run_dir, 1, lambda argv: None)
 
         def one(*a, **kw):
             raise KeyboardInterrupt
         with mock.patch.object(check, "_one", one):
             with self.assertRaises(KeyboardInterrupt):
-                V._check_once(ctx, None, [writes("one.txt")], self.wt, self.run_dir, 1,
-                              started=started)
+                V.check_once(ctx, None, [writes("one.txt")], self.wt, self.run_dir, 1,
+                              started=started, raised=raised)
         self.assertEqual([n for n, _f in ctx.events], ["check.start", "check.end"], ctx.events)
         self.assertEqual(ctx.events[1][1]["exit"], None)
 

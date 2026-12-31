@@ -788,6 +788,25 @@ class StreamScanTest(Case):
 class ProbeCheckTest(al2.ProbeCase):
     """R10, R12, the refuter's N2."""
 
+    def test_check_error_restores_the_canary_and_leaves_unowned_folders_alone(self):
+        sentinel = os.path.join(self.roots.state, "probe-check")
+        os.makedirs(sentinel)
+        key = "AGENTIK_PROBE_PLANT"
+
+        def fail(*args, **kwargs):
+            seen.append(os.environ.get(key))
+            raise OSError("synthetic failure")
+
+        seen = []
+        with mock.patch.dict(os.environ, {key: "before"}), mock.patch.object(check, "run", fail):
+            obj = probe.check_pass(self.roots, backend="test", wrap=al2.open_wrap)
+            self.assertEqual(os.environ.get(key), "before")
+        self.assertFalse(obj["ok"])
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].startswith("al21-own-"))
+        self.assertTrue(os.path.isdir(sentinel))
+        self.assertFalse(any(n.startswith("probe-check-") for n in os.listdir(self.roots.state)))
+
     def test_the_pass_on_this_platform(self):
         if BACKEND != "sandbox-exec":
             self.skipTest("the measured result is this Mac's; Linux is LinuxCheckTest's")
@@ -797,7 +816,7 @@ class ProbeCheckTest(al2.ProbeCase):
                          (sys.platform, "sandbox-exec", probe.plugin_version(), True), obj)
         self.assertTrue(probe.check_verdict({"check": obj}))
         self.assertEqual(probe.check_failed({"check": obj}), [])
-        self.assertFalse(os.path.exists(os.path.join(self.roots.state, "probe-check")))
+        self.assertFalse(any(n.startswith("probe-check-") for n in os.listdir(self.roots.state)))
 
     def passing(self):
         return {"ok": True, "platform": sys.platform, "backend": wall.backend(),
@@ -857,7 +876,7 @@ class ProbeCheckTest(al2.ProbeCase):
 
     def test_the_planted_process_is_the_lanes_interpreter(self):
         argv = probe.planted_argv()
-        self.assertEqual(argv[0], probe._launch_python())
+        self.assertEqual(argv[0], al2.load("fs").launch_python())
         self.assertNotIn(argv[0], ("/bin/sleep", "/usr/bin/sleep", "/bin/cat", "/usr/bin/yes"))
         self.assertFalse(argv[0].startswith(("/bin/", "/sbin/")))
 

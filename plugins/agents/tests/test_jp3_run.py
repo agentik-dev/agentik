@@ -277,6 +277,23 @@ class K1Today(Run):
             with self.subTest(name):
                 self.assertEqual(got[name], TODAY[name])
 
+    def test_reader_end_is_recorded_before_the_callback(self):
+        obj = self.jobs()["reading"]
+        folder, _ = mod("runs").make(self.roots, obj["id"])
+        seen = []
+
+        def observe(event, **fields):
+            if event == "shard.end":
+                with open(os.path.join(folder, "events.jsonl"), encoding="utf-8") as fh:
+                    seen.extend(row["run"] for row in map(json.loads, fh) if row["event"] == event)
+
+        mod("fanout").run(self.parse(obj), lane=mod("config").lane(self.roots),
+                          roots=self.roots, session=SESSION, claude=self.claude,
+                          wrap=lambda argv, **kw: list(argv), key=lambda: LANE_KEY,
+                          ensure_probe=lambda c: {"restricted": None}, emit=observe)
+        self.settled()
+        self.assertEqual(seen, ["k1-read-01"])
+
 
 TODAY = \
     {'reading': [0,
@@ -1264,7 +1281,7 @@ class RecordFailure(Box):
         obj = self.scripted(self.reading("explore", id="records"))
         self.put("bin/claude", "#!/bin/sh\nexec sleep 2\n")
         children, descriptors, faults = [], [], []
-        start, fresh, write = subprocess.Popen, run._fresh, run._write_json
+        start, fresh, write = subprocess.Popen, run._fresh, run.write_json
 
         def started(argv, **kw):
             child = start(argv, **kw)
@@ -1290,7 +1307,7 @@ class RecordFailure(Box):
         try:
             with mock.patch.object(run.subprocess, "Popen", started), \
                     mock.patch.object(run, "_fresh", opened), \
-                    mock.patch.object(run, "_write_json", fail), \
+                    mock.patch.object(run, "write_json", fail), \
                     mock.patch.object(fanout, "unrun", autospec=True, side_effect=unrun) as failed:
                 got = self.run_job(obj, key=lambda *a: LANE_KEY)
             self.assertEqual(len(faults), 1)
@@ -1473,7 +1490,7 @@ if how.get("die") == "told":        # killed as soon as the keeper knows the gro
 if "last" in how:                   # a turn's last write of its run.json: late, or it fails
     import time
     from apilane import run
-    real = run._write_json
+    real = run.write_json
     def last(path, rec):
         if os.path.basename(path) == "run.json" and rec.get("ended") and (
                 len(rec.get("tokens_by_turn") or []) == how.get("turn", 1)):
@@ -1483,7 +1500,7 @@ if "last" in how:                   # a turn's last write of its run.json: late,
                 raise run.marked(OSError(28, "made up"))
             time.sleep(how["last"])
         real(path, rec)
-    run._write_json = last
+    run.write_json = last
 sys.exit(cli.main(argv, roots=roots, parts=parts))
 """
 
@@ -2345,7 +2362,7 @@ class V1Left(Waits):
     def test_the_keeper_is_told_before_the_record_names_a_process(self):
         """A lane killed at any later step leaves a keeper that knows the group."""
         run, places, seen = mod("run"), mod("places"), []
-        write, began = run._write_json, places.Place.began
+        write, began = run.write_json, places.Place.began
 
         def written(path, obj):
             if os.path.basename(path) == "run.json" and "pid" in obj:
@@ -2355,7 +2372,7 @@ class V1Left(Waits):
         def told(place, child):
             began(place, child)
             seen.append("keeper")
-        with mock.patch.object(run, "_write_json", written), \
+        with mock.patch.object(run, "write_json", written), \
                 mock.patch.object(places.Place, "began", told):
             self.run_job(self.box())
         self.assertEqual(seen[:2], ["keeper", "record"])
@@ -3060,7 +3077,7 @@ class S1Final(Waits):
         """(run.json, fanout.json, what the lane printed): a mend turn that resumes its session is
         500/50, its last write of run.json fails once where `fails`, and the lane runs the same
         round again, fresh."""
-        run, real, failed = mod("run"), mod("run")._write_json, []
+        run, real, failed = mod("run"), mod("run").write_json, []
         stub, mark = self.put("stub.py", STUB.replace("@PYTHON@", PYTHON)), os.path.join(self.tmp, "resumed")
         self.put("bin/claude", "#!%s\n" % PYTHON + (
             "import json, os, sys\n"
@@ -3080,7 +3097,7 @@ class S1Final(Waits):
         obj = self.box("implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
             [[["write", ["one.txt", "1\n"]], said(), result()],
              [["write", ["two.txt", "2\n"]], said("m3", 30, 5), result()]]])
-        with mock.patch.object(run, "_write_json", write), \
+        with mock.patch.object(run, "write_json", write), \
                 mock.patch.object(mod("probe"), "resume_verdict", lambda rec: True):
             _rc, out, err = self.go(obj)
         self.settled()
@@ -3108,7 +3125,7 @@ class S1Final(Waits):
         written to the first one's run.json once its last write failed, as on a full disk, so that
         record keeps the sum of its first turn alone; the second helper's counts are whole."""
         run, runs, failed = mod("run"), mod("fanout")._Run, []
-        real, rewrite = run._write_json, runs._rewrite_run
+        real, rewrite = run.write_json, runs._rewrite_run
 
         def write(path, rec):
             if path.endswith("f-01/run.json") and rec.get("ended") and len(rec["tokens_by_turn"]) == 2:
@@ -3121,7 +3138,7 @@ class S1Final(Waits):
         obj = self.box("implement", "implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
             [[["write", ["one.txt", "1\n"]], said(), result()], [said("m2", 30, 5), result()]],
             [[["write", ["two.txt", "2\n"]], said("m1", 7, 1), result()]]])
-        with mock.patch.object(run, "_write_json", write), \
+        with mock.patch.object(run, "write_json", write), \
                 mock.patch.object(runs, "_rewrite_run", full):
             _rc, out, err = self.go(obj)
         self.settled()

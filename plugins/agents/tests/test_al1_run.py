@@ -25,6 +25,8 @@ import threading
 import time
 import types as pytypes
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 sys.dont_write_bytecode = True
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -122,10 +124,10 @@ class World(unittest.TestCase):
         return list(argv)
 
     def run_mode(self, mode, *, type="explore", extra="", wrap=None, timeout=30,
-                 grant=0.5, number=1, restricted=True, label=None):
+                 grant=0.5, number=1, restricted=True, label=None, record=None):
         run = mod("run")
         claude = mod("argv").find_claude(self.bin)
-        prompt = "fake-mode: %s\nfake-record: %s\n%s" % (mode, self.rec, extra)
+        prompt = "fake-mode: %s\nfake-record: %s\n%s" % (mode, record or self.rec, extra)
         shard = pytypes.SimpleNamespace(label=label or ("shard " + mode), type=type,
                                         prompt=prompt)
         return run.run_shard(
@@ -194,6 +196,14 @@ class World(unittest.TestCase):
 
 
 class TypesTest(unittest.TestCase):
+    def test_turn_and_provider_fields_stay_separate(self):
+        from apilane import results
+        base = results.ShardResult("a", "review", "ok", 0.01, False, None, None, "m")
+        turn = results.TurnResult(*base, "session", True)
+        named = results.with_provider(turn, "endpoint", {"input": 12})
+        self.assertEqual(named._asdict(), dict(base._asdict(), provider="endpoint", tokens={"input": 12}))
+        self.assertIsNone(results.TurnResult(*base).resumed)
+
     def test_three_types(self):
         # al9b: the read types, the three; `implement` writes (tests/test_al9b_implement.py)
         t = {n: ty for n, ty in mod("types").TYPES.items() if not ty.writes}
@@ -816,7 +826,7 @@ class PublicationTest(World):
 
         records = [{"id": n, "text": str(n) * 4096} for n in (1, 2)]
         with mock.patch.object(os, "replace", together), ThreadPoolExecutor(2) as pool:
-            jobs = [pool.submit(run._write_json, path, obj) for obj in records]
+            jobs = [pool.submit(run.write_json, path, obj) for obj in records]
             for job in jobs:
                 job.result()
         with open(path) as fh:
@@ -829,7 +839,7 @@ class PublicationTest(World):
         obj = {"text": "a few words"}
         write = os.write
         with mock.patch.object(os, "write", side_effect=lambda fd, data: write(fd, data[:3])):
-            run._write_json(self.rec, obj)
+            run.write_json(self.rec, obj)
             other = runs.write(self.roots, "f1", "job.json", obj)
             with tempfile.TemporaryFile() as events:
                 run._append(events.fileno(), b"one event\n")
@@ -845,12 +855,12 @@ class PublicationTest(World):
 
         run, runs = mod("run"), mod("runs")
         original = {"id": "original"}
-        run._write_json(self.rec, original)
+        run.write_json(self.rec, original)
         other = runs.write(self.roots, "f1", "job.json", original)
         before = sorted(self.files_under(self.root))
         with mock.patch.object(os, "replace", side_effect=OSError("full")):
             with self.assertRaises(OSError) as error:
-                run._write_json(self.rec, {})
+                run.write_json(self.rec, {})
             self.assertTrue(error.exception.record_write)
             with self.assertRaises(runs.RunError):
                 runs.write(self.roots, "f1", "job.json", {})
@@ -864,6 +874,38 @@ class RecordTest(World):
     START = {"schema", "id", "pid", "pid_started", "type", "model", "label", "session",
              "fanout", "cwd", "grant_usd", "started", "state"}
     END = START | {"rc", "ended", "cost_usd", "reason", "stream"}     # al24: the stream's counts
+
+    def test_simultaneous_failed_turns_publish_whole_refusals(self):
+        target = os.path.join(self.roots.state, "last-refusal.json")
+        replace = os.replace
+        staged = {}
+        both = threading.Barrier(2, timeout=30)
+
+        def overlap(src, dst):
+            if dst == target:
+                with open(src) as fh:
+                    staged[src] = json.load(fh)
+                both.wait()
+            return replace(src, dst)
+
+        with mock.patch("os.replace", overlap), ThreadPoolExecutor(2) as workers:
+            jobs = [workers.submit(self.run_mode, mode, number=n, record=self.rec + str(n))
+                    for n, mode in enumerate(("crash", "garbage"), 1)]
+            self.assertEqual([j.result().state for j in jobs], ["failed", "failed"])
+        self.assertEqual({row["run"]: row["reason"] for row in staged.values()},
+                         {"f1-01": "exit:3", "f1-02": "exit:7"})
+        with open(target) as fh:
+            self.assertIn(json.load(fh), staged.values())
+        self.assertEqual(sorted(os.listdir(self.roots.state)), ["last-refusal.json", "runs"])
+
+    def test_failed_publication_cleans_staging_file(self):
+        path = os.path.join(self.root, "record")
+        os.mkdir(path)
+        before = set(os.listdir(self.root))
+        with self.assertRaises(OSError) as failure:
+            mod("run")._write(path, b"new")
+        self.assertTrue(failure.exception.record_write)
+        self.assertEqual(set(os.listdir(self.root)), before)
 
     def test_run_json_at_the_start_and_at_the_end(self):
         box = {}

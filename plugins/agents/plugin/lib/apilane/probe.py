@@ -74,6 +74,7 @@ the base URL on it, and wraps one launcher, `launch`, that starts the stub there
 with its own environment and stdin, and writes the stub's requests to a file the probe reads back.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -90,6 +91,7 @@ import types
 import urllib.parse
 
 from apilane import stubapi
+from apilane.fs import LAUNCH_PY, launch_python
 
 SCHEMA = "agentik.api.probe/1"
 CHECKS = ("key", "tools", "walled", "restricted", "read", "stream")
@@ -149,7 +151,6 @@ CEILING_USD = 0.05
 TIMEOUT = 60
 PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 PROMPT = "Read each file you are asked to read, then answer in one line."
-LAUNCH_PY = "/usr/bin/python3"
 LIB = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 # The launcher's body, run as `<python> -I -c _LAUNCH <lib> <out> <names> <reads...> -- <argv...>`.
 _LAUNCH = ("import sys; sys.path.insert(0, sys.argv[1]); from apilane import probe; "
@@ -190,7 +191,7 @@ def read(roots):
     return rec if isinstance(rec, dict) else None
 
 
-def _passes(rec, version):
+def reader_passes(rec, version):
     return (isinstance(rec, dict) and rec.get("schema") == SCHEMA and rec.get("ok") is True
             and rec.get("cli_version") == version and rec.get("format") == FORMAT)
 
@@ -269,7 +270,7 @@ def _writer_passes(rec, version, wtype):
 
 def passed(roots, version, writer=False, writer_type=_DEFAULT):
     rec = read(roots)
-    return _passes(rec, version) and (
+    return reader_passes(rec, version) and (
         not writer or _writer_passes(rec, version, _writer_type(writer_type)))
 
 
@@ -281,7 +282,7 @@ def ensure(*, claude, roots, build_argv=None, build_env=None, wrap=None, emit=No
     rec = read(roots)
     if writer:
         writer_type = _writer_type(writer_type)
-    if _passes(rec, version) and (not writer or _writer_passes(rec, version, writer_type)):
+    if reader_passes(rec, version) and (not writer or _writer_passes(rec, version, writer_type)):
         return rec
     if emit is not None:
         emit("probe.start", cli_version=version)
@@ -353,7 +354,7 @@ def run(*, claude, roots, build_argv=None, build_env=None, wrap=None, inside=Non
         shutil.rmtree(outside, ignore_errors=True)
     if check:
         rec["check"] = check_pass(roots, wrap=wrap)
-    _write_private(os.path.join(roots.state, "probe.json"), rec)
+    write_private(os.path.join(roots.state, "probe.json"), rec)
     return rec
 
 
@@ -364,13 +365,6 @@ def _stub_inside(wrap):
     except ImportError:
         return False
     return wrap is wall.wrap and wall.backend() == "bwrap"
-
-
-def _launch_python():
-    """The launcher's interpreter, by its real path: the system's, else this one."""
-    if os.path.isfile(LAUNCH_PY) and os.access(LAUNCH_PY, os.X_OK):
-        return os.path.realpath(LAUNCH_PY)
-    return os.path.realpath(sys.executable)
 
 
 def _free_port():
@@ -419,11 +413,11 @@ def _attempt_inside(*, claude, roots, build_argv, build_env, wrap, job, run_dir,
     argv = build_argv(shard, claude=claude, dirs=dirs, ceiling_usd=CEILING_USD,
                       run_dir=run_dir, restricted=restricted)
     env = build_env(key=key, run_dir=run_dir, home=roots.home, path=PATH, base_url=url)
-    python = _launch_python()
+    python = launch_python()
     script = list(reads)
     if calls is not None:
         script = ["--calls", os.path.join(stub_dir, "calls.json")]
-        _write_private(script[1], calls)
+        write_private(script[1], calls)
     launcher = ([python, "-I", "-c", _LAUNCH, LIB, out, ",".join(sorted(env))] + script
                 + ["--"] + list(argv))
     # the wall binds the launcher's own folder; the CLI's, and the launcher's code, are read
@@ -476,7 +470,7 @@ def launch(args):
             rc = 127
     finally:
         stub.stop()
-        _write_private(out, list(stub.requests))
+        write_private(out, list(stub.requests))
     return rc if rc >= 0 else 128 - rc
 
 
@@ -785,10 +779,10 @@ def _checktool(step, wtype, tree, base):
     try:
         token = "probe-checktool-%s" % secrets.token_hex(8)
         path = os.path.join(run_dir, checktool.CONFIG)
-        conf = checktool.config(python=_launch_python(), tool_dir=os.path.realpath(tool_dir),
+        conf = checktool.config(python=launch_python(), tool_dir=os.path.realpath(tool_dir),
                                 shown=["probe"], cap_sec=1, own_ms=0)
         conf["mcpServers"][checktool.SERVER_NAME]["timeout"] = TOOL_WAIT_MS
-        _write_private(path, conf)
+        write_private(path, conf)
         calls = [{"tool": checktool.TOOL_NAME, "input": {"commands": [0]}},
                  {"tool": checktool.TOOL_NAME, "input": {}}]
         shard = types.SimpleNamespace(label="probe-checktool", type=wtype.name,
@@ -924,7 +918,7 @@ def _outside_parent():
         return None
     from apilane import wall
     here = os.path.realpath(tempfile.gettempdir())
-    if not any(here == d or here.startswith(d + "/") for d in wall._DENIED):
+    if not wall.denied_root(here):
         return None
     try:
         got = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True,
@@ -1114,7 +1108,7 @@ class locked(object):
         return False
 
 
-def _write_private(path, rec):
+def write_private(path, rec):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".probe-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1254,27 +1248,38 @@ def macos_version():
 def plugin_version():
     """The plugin's version, from `plugin.json` beside this lib (a frozen install) or in the
     checkout's `.claude-plugin/`; `0.0.0-unknown` where neither reads."""
-    for path in (os.path.join(LIB, "plugin.json"),
-                 os.path.join(os.path.dirname(LIB), ".claude-plugin", "plugin.json")):
-        try:
-            with open(path, encoding="utf-8") as fh:
-                ver = json.load(fh).get("version")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if isinstance(ver, str) and ver:
-            return ver
-    return "0.0.0-unknown"
+    from agents_common import plugin_version as version
+    return version(LIB)
 
 
 def planted_argv():
     """The process the `environ` check plants its variable in: the lane's own interpreter, the
     CLI's kind, never a platform binary such as `/bin/sleep`, whose environment macOS hides by
     itself (the refuter's N2)."""
-    return [_launch_python(), "-I", "-S", "-c", "import time; time.sleep(120)"]
+    return [launch_python(), "-I", "-S", "-c", "import time; time.sleep(120)"]
 
 
 def _check_failed(detail):
     return [{"name": n, "ok": False, "detail": detail} for n in CHECK_CHECKS]
+
+
+_PLANT_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _parent_canary(key, value):
+    """The pass must test inheritance from this process. Serialize concurrent passes and
+    expose the synthetic value only for the one command that measures inheritance."""
+    with _PLANT_LOCK:
+        previous = os.environ.get(key)
+        try:
+            os.environ[key] = value
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
 
 
 def check_pass(roots, *, wrap=None, backend=_DEFAULT):
@@ -1287,15 +1292,13 @@ def check_pass(roots, *, wrap=None, backend=_DEFAULT):
     obj = {"ok": False, "platform": sys.platform, "backend": name, "version": plugin_version(),
            "macos": macos_version(), "checks": []}
     _private_dir(roots.state)
-    base = os.path.join(roots.state, "probe-check")
-    shutil.rmtree(base, ignore_errors=True)
+    base = None
     short = os.path.realpath(tempfile.mkdtemp(prefix="al21-", dir="/tmp"))
     planted, listener, unix = None, None, None
     token1, token2 = "al21-plant-" + secrets.token_hex(8), "al21-own-" + secrets.token_hex(8)
     key = "AGENTIK_PROBE_PLANT"
-    had = os.environ.get(key)
     try:
-        base = _private_dir(base)
+        base = os.path.realpath(tempfile.mkdtemp(prefix="probe-check-", dir=roots.state))
         wt = _private_dir(os.path.join(base, "wt"))
         run_dir = _private_dir(os.path.join(base, "run"))
         out_dir = _private_dir(os.path.join(base, "outside"))
@@ -1316,14 +1319,14 @@ def check_pass(roots, *, wrap=None, backend=_DEFAULT):
         planted = subprocess.Popen(planted_argv(), stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    env={"PATH": PATH, key: token1}, start_new_session=True)
-        os.environ[key] = token2
-        py = _launch_python()
+        py = launch_python()
         common = dict(worktree=wt, run_dir=run_dir, dirs=[], home=roots.home, wrap=wrap,
                       path=PATH)
-        first = _check.run([[py, "-I", "-S", "-c", _CHECK_INSIDE, str(os.getpid()),
-                             str(planted.pid), str(listener.getsockname()[1]), sock, outside,
-                             inside, canary, token1, token2, text]],
-                           wall_sec=60, memory_mb=1024, round_no=1, **common)[0]
+        with _parent_canary(key, token2):
+            first = _check.run([[py, "-I", "-S", "-c", _CHECK_INSIDE, str(os.getpid()),
+                                 str(planted.pid), str(listener.getsockname()[1]), sock, outside,
+                                 inside, canary, token1, token2, text]],
+                               wall_sec=60, memory_mb=1024, round_no=1, **common)[0]
         said = {}
         for line in (first.get("tail") or "").splitlines():
             try:
@@ -1366,17 +1369,14 @@ def check_pass(roots, *, wrap=None, backend=_DEFAULT):
         obj["checks"] = _check_failed("the pass did not run: %s %s" % (
             type(e).__name__, getattr(e, "code", "") or str(e)[:200]))
     finally:
-        if had is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = had
         if planted is not None:
             planted.kill()
             planted.wait()
         for s in (listener, unix):
             if s is not None:
                 s.close()
-        shutil.rmtree(base, ignore_errors=True)
+        if base is not None:
+            shutil.rmtree(base, ignore_errors=True)
         shutil.rmtree(short, ignore_errors=True)
     obj["ok"] = bool(obj["checks"]) and all(c["ok"] is True for c in obj["checks"])
     return obj
