@@ -203,8 +203,8 @@ class TestR12StoredRoot(ReadsBase):
                 with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
                     text = self.answered(work_cli.run_work, ["show", "r1", "--json"], self.tmp)
                 asked = [arg for call in run.call_args_list for arg in call[0][0]]
-                self.assertEqual([a for a in asked if "r1" in str(a) or "x" in Path(str(a)).parts],
-                                 [])
+                # by whole parts: the scratch folder's random name may hold "r1"
+                self.assertEqual([a for a in asked if {"r1", "x"} & set(Path(str(a)).parts)], [])
                 self.assertNotIn("\\ufffd", text)
                 self.assertNotIn("\ufffd", text)
 
