@@ -13,6 +13,7 @@ import subprocess
 from tests.surface import surface_files
 from tests.test_sb1_store import LAUNCHER, ROOT, Temp
 from tests.test_sb3_adopt import NINE
+from tests._timing import scaled
 
 PROPOSE = ("propose", "--title", "Dumps name their size", "--area", "Transport",
            "--statement", "`spoold` MUST name a dump's size in its first line.")
@@ -123,7 +124,7 @@ class TheSurface(Temp):
     def test_the_help_of_propose_says_where_it_makes_a_store(self):
         p = subprocess.run([LAUNCHER, "propose", "--help"], cwd=self.repo, env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         self.assertEqual(p.returncode, 0, p.stderr)
         text = " ".join(p.stdout.decode("utf-8").split())
         self.assertIn("Where the checkout holds no spec store it makes one", text)

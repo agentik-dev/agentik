@@ -33,6 +33,7 @@ if LIB not in sys.path:
 from spec import record as rec  # noqa: E402
 from spec import speclog, store  # noqa: E402
 from tests.test_s2_intake import children_cpu  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 R1 = ("- 1.1 `spoold` MUST serve `Diag.Dump` only on the Unix socket `admin.sock`.\n"
       "- 1.2 `spoold` MUST refuse a peer whose UID is not in `admin_uids` with `not_admin`.\n")
@@ -71,12 +72,12 @@ class Temp(unittest.TestCase):
 
     def git(self, path, *args):
         subprocess.run(["git", "-C", path] + list(args), env=self.env, check=True,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=30)
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=scaled(30))
 
     def run_tool(self, *argv, cwd=None, **more):
         return subprocess.run([LAUNCHER] + list(argv), cwd=cwd or self.repo,
                               env=dict(self.env, **more), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
 
     def ok(self, *argv, **more):
         p = self.run_tool(*argv, **more)
@@ -599,7 +600,7 @@ class TheLock(Temp):
                                   cwd=self.repo, env=self.env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) for i in range(2)]
         for proc in procs:
-            proc.communicate(timeout=60)
+            proc.communicate(timeout=scaled(60))
             self.assertEqual(proc.returncode, 0)
         self.assertEqual(sorted(os.listdir(self.path("spec", "proposed"))),
                          ["0002-t0.md", "0003-t1.md"] if os.path.exists(

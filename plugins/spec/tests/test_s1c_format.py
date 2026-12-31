@@ -46,7 +46,7 @@ class Lint(unittest.TestCase):
 
     def run_argv(self, argv, cwd=FIXTURES, env=None):
         return subprocess.run(argv, cwd=cwd, env=env or self.env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
 
     def program(self, *words, **more):
         return self.run_argv([sys.executable, REQLINT] + list(words), **more)
@@ -388,7 +388,7 @@ class TheOneFile(Lint):
         def make(target):
             return subprocess.run(["make", "-s", target, "PY=" + sys.executable], cwd=repo,
                                   env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+                                  stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(60))
         self.assertEqual(make("reqlint-sum").returncode, 0)
         with open(os.path.join(repo, "plugin", "lib", "reqlint.py"), "a") as fh:
             fh.write("\n")

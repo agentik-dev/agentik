@@ -11,6 +11,7 @@ import subprocess
 import unittest
 
 from tests.test_s2_intake import LAUNCHER, ROOT, Temp
+from tests._timing import scaled
 
 PAGE = os.path.join(ROOT, "docs", "spec-author.md")
 EXAMPLES = os.path.join(ROOT, "docs", "examples")
@@ -128,12 +129,12 @@ class Holder(Temp):
         self.repo = os.path.join(self.tmp, "tool-library")
         os.makedirs(self.repo)
         subprocess.run(["git", "-C", self.repo, "init", "-q"], env=self.env, check=True,
-                       stdin=subprocess.DEVNULL, timeout=30)
+                       stdin=subprocess.DEVNULL, timeout=scaled(30))
 
     def tool(self, *argv):
         return subprocess.run([LAUNCHER] + list(argv), cwd=self.repo, env=self.env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=60)
+                              stderr=subprocess.PIPE, timeout=scaled(60))
 
     def place(self, text, name="requirements/tool-loans.md"):
         return self.write(os.path.join(self.repo, name), text)

@@ -26,6 +26,7 @@ from tests import test_s4c_page as s4c
 from tests import test_s5b_author_page as s5b
 from tests import test_s5c_merge_page as s5c
 from tests.test_s2_intake import FIXTURES, REQLINT, ROOT, Checkout
+from tests._timing import scaled
 
 DOCS = os.path.join(ROOT, "docs")
 EXAMPLES = os.path.join(DOCS, "examples")
@@ -230,7 +231,7 @@ class OtherPages(Checkout):
         # the section is reqlint.py's own output: the program run on the file alone
         p = subprocess.run([sys.executable, REQLINT, "refused/clause-order.md"], cwd=here,
                            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         self.assertEqual((p.returncode, p.stdout.decode("utf-8"), p.stderr),
                          (1, printed(block(FORMAT, first)), b""))
 

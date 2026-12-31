@@ -23,6 +23,7 @@ import subprocess
 import unittest
 
 from tests.test_s2_intake import LAUNCHER, ROOT, Temp
+from tests._timing import scaled
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "convert", "SKILL.md")
 
@@ -160,7 +161,7 @@ class Area(Temp):
     def git(self, cwd, *argv):
         p = subprocess.run(["git", "-C", cwd] + list(argv), env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=30)
+                           stderr=subprocess.PIPE, timeout=scaled(30))
         self.assertEqual(p.returncode, 0, (argv, p.stderr))
         return p.stdout.decode("utf-8")
 
@@ -177,7 +178,7 @@ class Area(Temp):
             words = words[:words.index(">")]
         p = subprocess.run([LAUNCHER] + words[2:] + list(extra), cwd=self.work, env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         out, err = p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
         if target is not None:
             with open(target, "w", encoding="utf-8") as fh:
@@ -212,7 +213,7 @@ class Area(Temp):
         self.assertEqual(run[:3], ["agentik", "spec", "intake"])
         p = subprocess.run([LAUNCHER] + run[2:], cwd=self.work, env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         self.assertEqual(p.returncode, 0, p.stderr)
         code, out, _err = self.tool(STATUS, {"<key>": "area"}, given)
         self.assertEqual(code, 0)
@@ -304,7 +305,7 @@ class TheSkillFollowed(Area):
             p = subprocess.run([LAUNCHER, "statements", "--json", "--all", "--repo",
                                 self.repos[name]], cwd=self.work, env=self.env,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, timeout=60)
+                               stderr=subprocess.PIPE, timeout=scaled(60))
             self.assertEqual(p.returncode, 0, p.stderr)
             with open(path, "wb") as fh:
                 fh.write(p.stdout)

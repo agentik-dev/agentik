@@ -8,6 +8,7 @@ import sys
 from unittest import mock
 
 from tests.test_s2_intake import Checkout, DESK_2, REQLINT, desk, module
+from tests._timing import scaled
 
 
 # Pause the first writer after the copy or allocation decision but before append.
@@ -52,19 +53,19 @@ class Writers(Checkout):
             if child.poll() is None:
                 child.kill()
             if not child.stdout.closed:
-                child.communicate(timeout=10)
+                child.communicate(timeout=scaled(10))
         self.addCleanup(close)
-        self.assertTrue(select.select([child.stdout], [], [], 20)[0], order)
+        self.assertTrue(select.select([child.stdout], [], [], scaled(20))[0], order)
         signal = child.stdout.readline()
         if not signal:
-            self.fail(child.communicate(timeout=10)[1])
+            self.fail(child.communicate(timeout=scaled(10))[1])
         self.assertEqual(signal, b"ready\n" if order == "first" else b"waiting\n")
         return child
 
     def finish(self, first, other, expected):
-        out, err = first.communicate(b"commit\n", timeout=20)
+        out, err = first.communicate(b"commit\n", timeout=scaled(20))
         self.assertEqual((first.returncode, err), (0, b""), out)
-        out, err = other.communicate(timeout=20)
+        out, err = other.communicate(timeout=scaled(20))
         self.assertEqual((other.returncode, err), (expected, b""), out)
 
     def revisions(self, second, expected):
@@ -174,14 +175,14 @@ print("committed", flush=True)
             def short(fd, data):
                 child.stdin.write(other)
                 child.stdin.flush()
-                self.assertTrue(select.select([child.stdout], [], [], 20)[0])
+                self.assertTrue(select.select([child.stdout], [], [], scaled(20))[0])
                 self.assertIn(child.stdout.readline(), (b"waiting\n", b"committed\n"))
                 return real_write(fd, data[:7])
 
             try:
                 with mock.patch("os.write", short), self.assertRaisesRegex(OSError, "short"):
                     self.allocation.append(path, line)
-                _, err = child.communicate(timeout=20)
+                _, err = child.communicate(timeout=scaled(20))
                 self.assertEqual(child.returncode, 0, err)
             finally:
                 if child.poll() is None:

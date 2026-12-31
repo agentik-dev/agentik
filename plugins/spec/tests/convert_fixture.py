@@ -19,6 +19,10 @@ folder exists and is not empty, 1 when a step of the tool fails.
 import os
 import subprocess
 import sys
+try:
+    from tests._timing import scaled
+except ImportError:  # run as a script: tests/ is the path's first entry
+    from _timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-spec")
@@ -61,7 +65,7 @@ STATEMENT_1 = "`kettle-app` MUST print a receipt that names the order's number w
 
 def run(argv, cwd, env):
     p = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
     if p.returncode != 0:
         raise RuntimeError("%s: exit %d: %s%s" % (" ".join(argv[:3]), p.returncode,
                                                   p.stdout.decode("utf-8", "replace"),

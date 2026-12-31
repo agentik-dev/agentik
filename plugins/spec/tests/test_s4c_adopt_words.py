@@ -15,6 +15,7 @@ import subprocess
 from tests.surface import surface_files
 from tests.test_s2_intake import ROOT, Temp
 from tests.test_s4c_lint_proposals import BEFORE
+from tests._timing import scaled
 
 ADOPT = os.path.join("plugin", "lib", "spec", "adopt.py")
 RUN_THE_EXPORT = "statements --export"
@@ -82,7 +83,7 @@ class TheExportsWords(Temp):
     def git(self, *argv):
         return subprocess.run(["git", "-C", ROOT] + list(argv), env=self.env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=30)
+                              stderr=subprocess.PIPE, timeout=scaled(30))
 
     def test_no_tracked_file_under_plugin_or_docs_says_to_run_the_export(self):
         if self.git("rev-parse", "--show-toplevel").returncode != 0:
