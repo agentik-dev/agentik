@@ -289,7 +289,7 @@ def _regular_rows(p) -> list:
         os.close(fd)
     raw = b"".join(chunks)
     rows = []
-    for ln in raw.decode("utf-8").splitlines():
+    for ln in raw.decode("utf-8").replace("\r", "\n").split("\n"):
         try:
             r = json.loads(ln)
         except ValueError:

@@ -55,7 +55,7 @@ Exit codes: 0 ok; 1 validate found errors; 2 usage error or missing PyYAML.
 """
 import argparse
 import copy
-import io
+from functools import lru_cache
 import json
 import os
 import re
@@ -72,6 +72,7 @@ import respeak_term  # noqa: E402
 
 try:
     import yaml
+    from respeak_yaml import MAX_DEPTH, LOADER, nests_past, read_yaml
 except ImportError:  # pragma: no cover
     t = respeak_term.make_term()
     respeak_term.refuse(
@@ -153,11 +154,6 @@ SESSION_PROVIDER_OLD = "claude-code-session"
 SESSION_PROVIDER_MAJOR = 2
 SESSION_ID_ENV = ("CLAUDE_CODE_SESSION_ID",)
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-
-# PyYAML's C loader parses the 230-line plugin config in a few milliseconds;
-# the pure-Python one takes ~100 ms, which respeak-check.sh would pay per file.
-_Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-
 
 def real(path):
     """Absolute path with symlinks resolved, so /tmp and /private/tmp (or a
@@ -275,16 +271,12 @@ def common_ancestor(path, other):
     return os.sep + os.sep.join(own[:n]) if n else os.sep
 
 
-_glob_cache = {}
-
-
-def glob_to_regex(pat):
+@lru_cache(maxsize=512)
+def glob_to_regex(pat: str) -> re.Pattern:
     """gitignore-flavoured glob: ** = any depth (including none), * = within
     one segment, ? = one char, a trailing / = the directory and everything in
     it, and a pattern with no / matches a file or directory of that name at
     any depth (a directory match includes its contents)."""
-    if pat in _glob_cache:
-        return _glob_cache[pat]
     p = pat
     if p.endswith("/"):
         p += "**"
@@ -311,7 +303,6 @@ def glob_to_regex(pat):
             out += re.escape(p[i])
             i += 1
     rx = re.compile("^" + out + "$")
-    _glob_cache[pat] = rx
     return rx
 
 
@@ -432,58 +423,20 @@ class Resolution:
         return path
 
 
-# The deepest nesting a configuration file may hold. The C loader's composer
-# recurses without Python's recursion check, and some tens of thousands of
-# flow levels end the process on SIGSEGV (wish-list n12); a file past this
-# bound is refused before it is composed. Python's own walk of a value fails
-# at about 1,000 levels, so no file that reads today is refused.
-MAX_DEPTH = 2000
-
-
-def nests_past(text, bound=MAX_DEPTH):
-    """True when the YAML text holds a collection nested more than `bound`
-    levels deep. The parser's events come from libyaml's own stack, never
-    the composer's recursion; a text shorter than the bound cannot nest past
-    it, and a syntax error is left for the load to report."""
-    if len(text) <= bound:
-        return False
-    depth = 0
-    try:
-        for ev in yaml.parse(text, Loader=_Loader):
-            if isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
-                depth += 1
-                if depth > bound:
-                    return True
-            elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
-                depth -= 1
-    except yaml.YAMLError:
-        return False
-    return False
-
-
-def too_deep(path):
-    return RecursionError("%s: nests more than %d levels deep" % (path, MAX_DEPTH))
-
-
 def load_yaml_file(path, warnings, text=None):
     """A mapping, {} for an empty file, or None (absent / unreadable / not a
     mapping, the last two with a warning). `text`, when given, is parsed in
     place of the file's contents (the index copy under --committed). A text
     nested past MAX_DEPTH raises RecursionError, as a deep value's walk does."""
-    deep = False
     try:
-        if text is None:
-            with open(path) as f:
-                text = f.read()
-        deep = nests_past(text)
-        data = None if deep else yaml.load(text, Loader=_Loader)
+        data = read_yaml(path, text)
+    except RecursionError:
+        raise
     except FileNotFoundError:
         return None
     except Exception as e:  # noqa: BLE001 - any parse/IO failure means "skip this layer"
         warnings.append("%s: unreadable (%s); ignored" % (path, str(e).splitlines()[0]))
         return None
-    if deep:
-        raise too_deep(path)
     if data is None:
         return {}
     if not isinstance(data, dict):
@@ -589,6 +542,18 @@ def index_file_layer(kind, path, base, warnings, toplevel):
     """file_layer for the index copy: absent unless the target's own work
     tree tracks the file."""
     d, rel = os.path.dirname(path), os.path.basename(path)
+    # A project may have no config folder, or its tracked config may have
+    # disappeared only from disk. Query the index from the nearest parent
+    # that exists, retaining committed_name's nested-repository check.
+    while d != base:
+        try:
+            os.lstat(d)
+            break
+        except FileNotFoundError:
+            parent, leaf = os.path.split(d)
+            if parent == d:
+                break
+            d, rel = parent, os.path.join(leaf, rel)
     name = committed_name(d, rel, toplevel)
     text = git_ask(d, "show", ":" + name) if name else None
     data = load_yaml_file(path, warnings, text=text) if text is not None else None
@@ -627,11 +592,19 @@ def find_project(explicit, env, target, launch_dir=None, untracked=None, topleve
     d = target if os.path.isdir(target) else os.path.dirname(target)
     chain = list(reversed(ancestors(d)))          # nearest first
     for a in chain:
-        if not is_user_root(a, cfgdir) and os.path.isfile(os.path.join(a, PROJECT_REL)):
-            if untracked is not None and committed_name(a, PROJECT_REL, toplevel) is None:
-                untracked.append(a)
+        if is_user_root(a, cfgdir):
+            continue
+        present = os.path.isfile(os.path.join(a, PROJECT_REL))
+        if untracked is None:
+            if not present:
                 continue
-            return real(a), "nearest " + PROJECT_REL
+        # A tracked project can be absent from disk. Check the index before
+        # falling back to a parent, even when the config directory is gone.
+        elif not os.path.isdir(a) or committed_name(a, PROJECT_REL, toplevel) is None:
+            if present:
+                untracked.append(a)
+            continue
+        return real(a), "nearest " + PROJECT_REL
     launch = launch_dir or env.get("CLAUDE_PROJECT_DIR")
     if launch:
         return real(launch), "launch directory (CLAUDE_PROJECT_DIR)"
@@ -1091,21 +1064,7 @@ def fmt_brief(res, gate=None):
 def fmt_explain(res, gate=None, mode=None):
     """Render layered configuration explanation using `agentik_term` table and glyphs."""
     m = mode if isinstance(mode, term.Mode) else term.Mode(surface=term.SURFACE_PLAIN, color=False)
-    buf_out = io.StringIO()
-    buf_err = io.StringIO()
-    t = term.Term(
-        no_color=(not m.color),
-        plain=(m.surface == term.SURFACE_PLAIN),
-        force_color=m.color,
-        ascii_mode=m.ascii,
-        env=os.environ,
-        out=buf_out,
-        err=buf_err,
-    )
-    t.out.mode = m
-    t.out.colour = m.color
-    t.out.ascii = m.ascii
-    t.out.tty = (m.surface == term.SURFACE_SCREEN)
+    t, buf_out = respeak_term.capture(m)
     g = term.glyphs_for(m)
 
     t.verbatim("respeak config for %s" % res.short(res.target))
@@ -1288,7 +1247,7 @@ def parse_set_value(raw):
     if nests_past(s):
         raise ValueError("--set value nests more than %d levels deep" % MAX_DEPTH)
     try:
-        return yaml.load(s, Loader=_Loader)
+        return yaml.load(s, Loader=LOADER)
     except yaml.YAMLError:
         return s  # a bare glob such as **/*.md is not YAML; take it literally
 
@@ -1468,8 +1427,8 @@ def main(argv=None):
             file_records.append({"path": f, "kind": kind, "errors": errors, "warnings": warnings})
             lbl = "%s [%s]" % (f, kind)
             if errors:
-                for e in errors:
-                    reading_rows.append({"state": "fail", "label": lbl, "finding": e})
+                for issue in errors:
+                    reading_rows.append({"state": "fail", "label": lbl, "finding": issue})
             for w in warnings:
                 reading_rows.append({"state": "warn", "label": lbl, "finding": w})
             if not errors and not warnings:
@@ -1521,7 +1480,7 @@ def main(argv=None):
             text = fmt_line(res) + "\n"
         if text is not None:
             if args.out:
-                with open(args.out, "w") as f:
+                with open(args.out, "w", encoding="utf-8") as f:
                     f.write(text)
             else:
                 sys.stdout.write(text)
@@ -1554,7 +1513,7 @@ def main(argv=None):
             )
         decision = gate_decision(res)
         if args.write_config:
-            with open(args.write_config, "w") as f:
+            with open(args.write_config, "w", encoding="utf-8") as f:
                 yaml.safe_dump(res.config, f, sort_keys=False, default_flow_style=False)
         decision["warnings"] = res.warnings
         if args.committed:

@@ -250,16 +250,43 @@ def stalled(line: str | None) -> bool | None:
     return bool(STALLED_LINE.match(line.rstrip()))
 
 
+def _next_act_lines(text: str):
+    """Stop at the next level-one or level-two heading, including an empty one."""
+    lines = iter(text.splitlines())
+    for line in lines:
+        if line.rstrip() == NEXT_ACT:
+            break
+    for line in lines:
+        if re.match(r"^ {0,3}#{1,2}(?:[ \t]|$)", line):
+            break
+        yield line
+
+
+def instructions(prose: str):
+    """Yield Next act instructions from continuity.prose without resolving jobs."""
+    for line in _next_act_lines(prose):
+        action = re.sub(r"^RESPAWN\b[:.]?\s*", "", line.strip())
+        if not action or action.lower().startswith("- [x]"):
+            continue
+        yield action
+
+
 def next_act_line(text: str) -> str | None:
+    """Require the opening instruction to agree with what inspection can see.
+
+    Filtering alone could promote a later RESPAWN past a checklist or example.
+    Reading raw text alone could take the instruction from inside a fence.
+    """
+    from agentik_core import continuity
+
+    line = _opening(text)
+    return line if line and line == _opening(continuity.prose(text)) else None
+
+
+def _opening(text: str) -> str | None:
     """The `## Next act` section's first non-blank line, its trailing blanks cut; None
     without the section or with an empty one. Only this section is read, never `check`."""
-    lines = text.splitlines()
-    start = next((i for i, l in enumerate(lines) if l.rstrip() == NEXT_ACT), None)
-    if start is None:
-        return None
-    for line in lines[start + 1:]:
-        if line.startswith("## "):
-            return None
+    for line in _next_act_lines(text):
         if line.strip():
             return line.rstrip()
     return None
@@ -532,6 +559,19 @@ NO_DIR, NO_CHARTER, UNREADABLE = "not a directory", "no charter", "unreadable"
 SHOW_BOUND = 16 * CEILING
 
 
+def codex_directory(cwd, directory) -> bool:
+    """The checkpoint reader requires a repository-relative path without links."""
+    if not isinstance(directory, str) or not directory:
+        return False
+    try:
+        root = Path(cwd).resolve()
+        folder = root / directory
+        return (not Path(directory).is_absolute() and folder.resolve() == folder
+                and folder.is_relative_to(root))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def newest(dir) -> Path | None:
     """R5: the entry of `dir` named `<date>-<n>.md` or `<date>-<n>-<suffix>.md` with the
     greatest date, then the greatest n, then the last name; None with none or no folder."""
@@ -570,11 +610,11 @@ def _read_regular(path) -> tuple[bytes, int]:
         os.close(fd)
 
 
-def read(repo, path) -> dict:
+def read(repo, path, *, strict_utf8=False, action_only=False) -> dict:
     """R7: one repo's object for the charter at `path`. Raises OSError when unreadable."""
     path = Path(path)
     raw, mtime = _read_regular(path)
-    text = raw.decode("utf-8", "replace")
+    text = raw.decode("utf-8", "strict" if strict_utf8 else "replace")
     lines = text.splitlines()
     heads = {line.rstrip() for line in lines}
     title = next((m.group(3) for m in (TITLE_RE.match(l.rstrip()) for l in lines) if m), None)
@@ -583,12 +623,15 @@ def read(repo, path) -> dict:
     m = NAME.match(path.name)
     part = waits(raw)
     from agentik_core import continuity
+    prose = continuity.prose(text)
+    # Display keeps the opening marker. Preview needs an instruction to follow.
+    action = next(instructions(prose), None) if action_only else _opening(prose)
     return {
         "repo": os.path.realpath(repo), "file": os.path.realpath(path),
         "name": path.name[:-len(".md")], "date": m.group(1), "n": int(m.group(2)),
         "mtime": mtime, "closed": any(l.startswith(EXIT_MARK) for l in lines),
         "title": title, "parts": [p for p in SHOW_PARTS if present[p]],
-        "refusals": check_text(raw), "next_act": next_act_line(continuity.prose(text)),
+        "refusals": check_text(raw), "next_act": action,
         "waits": None if part is None else [
             {"line": n, "what": hand[0] if hand else line, "command": hand[1] if hand else None}
             for n, line in part if line != NONE for hand in (hand_line(line),)],

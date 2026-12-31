@@ -52,6 +52,28 @@ class Fixture(Base):
         self.assertEqual(self.read(self.target), preferences.render(self.events()))
 
 
+class UnreadableView(Fixture):
+    def test_invalid_utf8_is_a_lint_problem(self):
+        self.made()
+        self.ok(*add_argv())
+        with open(self.target, "wb") as handle:
+            handle.write(b"bad\xff")
+        for argv in (("prefs", "--lint"), ("render", "--check"), ("render", "--lint")):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_cli(*argv)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("PREFERENCES.md: not UTF-8 at byte 4", out + err)
+
+    def test_view_read_denied(self):
+        self.made()
+        self.ok(*add_argv())
+        with mock.patch("decisions.format2_prefs.open", create=True,
+                        side_effect=PermissionError("denied")):
+            code, out, err = self.run_cli("prefs", "--lint")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("PREFERENCES.md: unreadable", out + err)
+
+
 class Add(Fixture):
 
     def test_r2_add_the_designs_line(self):

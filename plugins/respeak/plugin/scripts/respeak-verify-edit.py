@@ -60,12 +60,16 @@ Known limit: the `code` comment walker tracks ' " ` strings and //, /* */
 comments; JS regex literals containing quote characters can confuse it — a
 false FAIL, never a false PASS, since remainders are compared byte-for-byte.
 """
+from __future__ import annotations
+
 import argparse
 import ast
+import io
 import json
 import os
 import re
 import sys
+import tokenize
 from collections import Counter
 
 CODE_EXTS = {".ts", ".tsx", ".js", ".jsx", ".c", ".h", ".cpp", ".cc", ".go", ".java", ".rs"}
@@ -81,6 +85,10 @@ PROSE_TOKENS = {
 }
 STRING_TOKEN_KINDS = tuple(PROSE_TOKENS)
 SCALAR_TOKEN_KINDS = ("numbers", "URLs", "link targets", "inline code")
+
+
+class ParseFailure(str):
+    """A diagnostic for unreadable syntax, distinct from a changed invariant."""
 
 
 class Options:
@@ -120,7 +128,33 @@ def token_diff(where, before, after, kinds, problems):
 
 # --- markdown -----------------------------------------------------------
 
-FENCE_RE = re.compile(r"^(?:```|~~~).*?^(?:```|~~~)\s*$", re.S | re.M)
+FENCE_RE = re.compile(r"^ {0,3}(```+|~~~+)(.*)$")
+
+
+def split_fences(text: str) -> tuple[list[str], str]:
+    """Keep each fence intact, including an unclosed one through end of file."""
+    fences, prose, block = [], [], []
+    marker = ""
+    for line in io.StringIO(text):
+        match = FENCE_RE.match(line)
+        if marker:
+            block.append(line)
+            if (match and match[1].startswith(marker)
+                    and not match[2].strip(" \t\r")):
+                fences.append("".join(block))
+                marker = ""
+                block = []
+        elif match and (match[1][0] != "`" or "`" not in match[2]):
+            marker = match[1]
+            block.append(line)
+            prose.append("\n\n")
+        else:
+            prose.append(line)
+    if block:
+        fences.append("".join(block))
+    return fences, "".join(prose)
+
+
 # A construct that is a heading in EITHER flavour is a heading here.
 # Python-Markdown (what MkDocs runs) makes any line opening with a hash run a
 # heading, space or no space; CommonMark wants the space but allows three
@@ -198,16 +232,34 @@ def fm_body(fm):
     return re.sub(r"---\n?$", "", re.sub(r"^---\n", "", fm))
 
 
+def inline_spans(text: str) -> Counter[str]:
+    """Match runs of equal length so an inner backtick stays in the span."""
+    runs = list(re.finditer(r"`+", text))
+    next_end: dict[int, int] = {}
+    ends = {}
+    for index in reversed(range(len(runs))):
+        size = len(runs[index][0])
+        if size in next_end:
+            ends[index] = next_end[size]
+        next_end[size] = index
+    spans: Counter[str] = Counter()
+    index = 0
+    while index < len(runs):
+        if index in ends:
+            last = ends[index]
+            spans[text[runs[index].start():runs[last].end()]] += 1
+            index = last
+        index += 1
+    return spans
+
+
 def md_facts(text):
     fm = ""
     m = re.match(r"^---\n.*?\n---\n", text, re.S)
     if m:
         fm = m.group(0)
         text = text[m.end():]
-    fences = FENCE_RE.findall(text)
-    # A blank line in place of each fence keeps neighbouring lines apart, so
-    # a stripped fence cannot manufacture a setext pair or a block start.
-    nofence = FENCE_RE.sub("\n\n", text)
+    fences, nofence = split_fences(text)
     return {
         "front_matter": fm,
         "headings": md_headings(nofence),
@@ -215,7 +267,7 @@ def md_facts(text):
         "link_targets": Counter(re.findall(r"\]\(([^)\s]+)(?:\s[^)]*)?\)", nofence)),
         "ref_defs": Counter(re.findall(r"^\[[^\]]+\]:\s*(\S+)", nofence, re.M)),
         "fences": fences,
-        "inline_code": Counter(re.findall(r"`[^`\n]+`", nofence)),
+        "inline_code": inline_spans(nofence),
         "admonition_types": re.findall(r'^(!!!|\?\?\?)\+? *(\w+)', nofence, re.M),
         "wikilinks": Counter(re.findall(r"\[\[([^\]|#]+)", nofence)),
         "numbers": numeric_tokens(nofence),
@@ -233,9 +285,8 @@ def check_md(before, after, opts=None):
             # Its own class, not "front matter changed": --prose-keys names
             # what may move, so a violation stays hard under
             # --allow-restructure, which relaxes only the unnamed case.
-            problems.extend(
-                "front matter prose: " + p for p in
-                check_prose_yaml(fm_body(b["front_matter"]), fm_body(a["front_matter"]), keys))
+            for issue in check_prose_yaml(fm_body(b["front_matter"]), fm_body(a["front_matter"]), keys):
+                problems.append(issue if isinstance(issue, ParseFailure) else "front matter prose: " + issue)
     if b["headings"] != a["headings"]:
         problems.append(f"headings changed: {[h for h in b['headings'] if h not in a['headings']] + [h for h in a['headings'] if h not in b['headings']]}")
     moved = [f"{kind} {b['blocks'][kind]} -> {a['blocks'][kind]}"
@@ -267,30 +318,48 @@ def split_code_comments(text):
         nxt = text[i + 1] if i + 1 < n else ""
         if state is None:
             if c == "/" and nxt == "/":
-                state = "line"; comments.append("//"); i += 2; continue
+                state = "line"
+                comments.append("//")
+                i += 2
+                continue
             if c == "/" and nxt == "*":
-                state = "block"; comments.append("/*"); i += 2; continue
+                state = "block"
+                comments.append("/*")
+                i += 2
+                continue
             if c in ("'", '"', "`"):
                 state = c
-            code.append(c); i += 1; continue
+            code.append(c)
+            i += 1
+            continue
         if state in ("'", '"', "`"):
             code.append(c)
             if c == "\\":
                 if i + 1 < n:
-                    code.append(text[i + 1]); i += 2; continue
+                    code.append(text[i + 1])
+                    i += 2
+                    continue
             elif c == state:
                 state = None
-            i += 1; continue
+            i += 1
+            continue
         if state == "line":
             if c == "\n":
-                state = None; code.append(c)
+                state = None
+                code.append(c)
             else:
                 comments.append(c)
-            i += 1; continue
+            i += 1
+            continue
         if state == "block":
             if c == "*" and nxt == "/":
-                state = None; comments.append("*/"); i += 2; continue
-            comments.append(c); i += 1; continue
+                state = None
+                comments.append("*/")
+                i += 2
+                continue
+            comments.append(c)
+            i += 1
+            continue
     return "".join(code), "".join(comments)
 
 
@@ -311,29 +380,16 @@ def check_code(before, after, opts=None):
 
 # --- python -------------------------------------------------------------
 
-def strip_py_comments(text):
-    out = []
-    state = None  # None | quote char(s)
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if state is None:
-            if c == "#":
-                while i < n and text[i] != "\n":
-                    i += 1
-                continue
-            for q in ('"""', "'''", '"', "'"):
-                if text.startswith(q, i):
-                    state = q; out.append(q); i += len(q); break
-            else:
-                out.append(c); i += 1
-            continue
-        if c == "\\" and len(state) == 1:
-            out.append(text[i:i+2]); i += 2; continue
-        if text.startswith(state, i):
-            out.append(state); i += len(state); state = None; continue
-        out.append(c); i += 1
-    return "".join(out)
+def strip_py_comments(text: str) -> str:
+    """Remove only comment spans. Preserve spacing, escapes and line endings."""
+    ast.parse(text)
+    lines = io.StringIO(text).readlines()
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type == tokenize.COMMENT:
+            row, start = token.start
+            line = lines[row - 1]
+            lines[row - 1] = line[:start] + line[token.end[1]:]
+    return "".join(lines)
 
 
 def py_strings(tree):
@@ -358,7 +414,7 @@ def check_py_strings(before, after):
     try:
         btree, atree = ast.parse(before), ast.parse(after)
     except SyntaxError as e:
-        return [f"python parse error: {e}"]
+        return [ParseFailure(f"python parse error: {e}")]
     bnodes, bdocs = py_strings(btree)
     anodes, adocs = py_strings(atree)
     bvalues = [n.value for n in bnodes]
@@ -385,7 +441,11 @@ def check_py(before, after, opts=None):
     if _opts(opts).allow_strings:
         return check_py_strings(before, after)
     problems = []
-    if strip_py_comments(before) != strip_py_comments(after):
+    try:
+        changed = strip_py_comments(before) != strip_py_comments(after)
+    except (SyntaxError, tokenize.TokenError) as exc:
+        return [ParseFailure(f"python parse error: {exc}")]
+    if changed:
         problems.append("non-comment python changed (code or docstrings)")
     return problems
 
@@ -517,7 +577,7 @@ def check_prose_yaml(before, after, keys):
     try:
         bdata, adata = yaml.safe_load(before), yaml.safe_load(after)
     except yaml.YAMLError as e:
-        return [f"YAML parse error: {e}"]
+        return [ParseFailure(f"YAML parse error: {e}")]
     problems = []
     prose_walk(bdata, adata, "", "", keys, problems)
     names = yaml_key_names(bdata) | yaml_key_names(adata)
@@ -541,7 +601,7 @@ def check_yaml(before, after, opts=None):
         if yaml.safe_load(before) != yaml.safe_load(after):
             return ["parsed YAML data changed (only comments/formatting may change)"]
     except yaml.YAMLError as e:
-        return [f"YAML parse error: {e}"]
+        return [ParseFailure(f"YAML parse error: {e}")]
     return []
 
 
@@ -550,7 +610,7 @@ def check_json(before, after, opts=None):
         if json.loads(before) != json.loads(after):
             return ["parsed JSON data changed"]
     except json.JSONDecodeError as e:
-        return [f"JSON parse error: {e}"]
+        return [ParseFailure(f"JSON parse error: {e}")]
     return []
 
 
@@ -573,7 +633,7 @@ def partition_restructure(problems):
 
 def detect(path):
     ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
-    if ext in (".md", ".markdown"):
+    if ext in (".md", ".markdown", ".mdx"):
         return "md"
     if ext in CODE_EXTS:
         return "code"
@@ -598,8 +658,11 @@ def verify_pair(before, after, ftype, opts):
 
 def tree_files(root):
     """Every file under root, as paths relative to it (.git left out)."""
+    def failed(exc):
+        raise exc
+
     paths = set()
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=failed):
         dirnames[:] = [d for d in dirnames if d != ".git"]
         for name in filenames:
             paths.add(os.path.relpath(os.path.join(dirpath, name), root))
@@ -698,7 +761,11 @@ def main():
             if not os.path.isdir(root):
                 print(f"respeak-verify-edit: not a directory: {root}", file=sys.stderr)
                 sys.exit(2)
-        sys.exit(report_dirs(verify_dirs(args.dirs[0], args.dirs[1], opts), args.as_json))
+        try:
+            results = verify_dirs(args.dirs[0], args.dirs[1], opts)
+        except OSError as exc:
+            ap.error(f"cannot read input tree: {exc}")
+        sys.exit(report_dirs(results, args.as_json))
     if not args.before or not args.after:
         ap.error("need a before and an after file, or --dirs BEFORE AFTER")
 
@@ -707,9 +774,17 @@ def main():
         print(f"respeak-verify-edit: unknown file type for {args.after}; pass --type", file=sys.stderr)
         sys.exit(2)
 
-    before = open(args.before, encoding="utf-8").read()
-    after = open(args.after, encoding="utf-8").read()
+    try:
+        with open(args.before, encoding="utf-8", newline="") as source:
+            before = source.read()
+        with open(args.after, encoding="utf-8", newline="") as edited:
+            after = edited.read()
+    except (OSError, UnicodeError) as exc:
+        ap.error(f"cannot read UTF-8 input: {exc}")
     problems, warnings = verify_pair(before, after, ftype, opts)
+    for problem in problems:
+        if isinstance(problem, ParseFailure):
+            ap.error(problem)
 
     if args.as_json:
         print(json.dumps({"type": ftype, "safe": not problems,

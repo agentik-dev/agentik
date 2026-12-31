@@ -6,7 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from test_codex_chain import NOTE, _chain, _run, _starts, box, codex_chain  # noqa: F401
+from test_codex_chain import NOTE, _chain, _run, _starts, codex_chain  # noqa: F401
+from test_codex_chain import box as _box
+
+box = _box
 
 OPEN = "Check retained worktrees and reconcile branches"
 ACT = "\n## Next act\nRESPAWN: verify results\n"
@@ -390,3 +393,39 @@ def test_selected_rollover_has_priority_over_unselected_sibling(box):
     rc, _, err = _run(box, "checkpoint", "--respawn", "--charter", new,
                       env={"CLAUDE_CODE_SESSION_ID": "test-session"})
     assert rc == 0, err
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("fence", ["```", "~~~~"])
+def test_checkpoint_ignores_respawn_inside_an_example(box, host, fence):
+    from claude_session import charter
+
+    head = save("")
+    if host == "codex":
+        folder, env = launch(box)
+    else:
+        env = {"CLAUDE_CODE_SESSION_ID": "test-session"}
+    write("## Handover\n" + fence + "markdown\n## Next act\nRESPAWN: sample only\n"
+          + fence + "\n## Next act\nStop here\n")
+    assert charter.read(box["crate"], NOTE)["next_act"] == "Stop here"
+    rc, out, err = _run(box, *CHECK, env=env)
+    assert rc == 2 and "sample only" not in out + err
+    assert git("rev-parse", "HEAD") == head
+    assert git("diff", "--cached", "--name-only") == ""
+    if host == "codex":
+        assert not (folder / "handoff-gen-1.json").exists()
+
+
+@pytest.mark.parametrize("prefix", ["- [ ] draft\n\n", "```\nexample\n```\n"])
+def test_filtering_a_block_cannot_promote_a_later_restart(prefix):
+    from claude_session import charter
+
+    text = "## Next act\n" + prefix + "RESPAWN: later\n"
+    assert not charter.RESPAWN.match(charter.next_act_line(text) or "")
+
+
+def test_example_before_a_real_restart_does_not_hide_it():
+    from claude_session import charter
+
+    text = "## Handover\n~~~\nRESPAWN: example\n~~~\n" + ACT
+    assert charter.next_act_line(text) == "RESPAWN: verify results"

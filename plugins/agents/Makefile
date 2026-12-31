@@ -142,7 +142,7 @@ TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py t
   tests/test_tw28_check_start_notes.py tests/test_tw30_run_followups.py \
   tests/test_tw29_screen_trial.py tests/test_tw34_run_texts.py \
   tests/test_tw32_check_run.py \
-  tests/test_tw31_checktool_calls.py \
+  tests/test_tw31_checktool_calls.py tests/test_route_stream.py tests/test_rig_process.py \
   tests/test_tw33_write_routes.py \
   tests/test_tw35_fanout_cli.py \
   tests/test_tw39_term_signal.py \
@@ -190,7 +190,7 @@ FLOOR_TESTS := tests/test-route.py tests/test_tw2_checktool.py tests/test_tw3_ru
   tests/test_tw30_run_followups.py \
   tests/test_tw29_screen_trial.py tests/test_tw34_run_texts.py \
   tests/test_tw32_check_run.py \
-  tests/test_tw31_checktool_calls.py \
+  tests/test_tw31_checktool_calls.py tests/test_route_stream.py tests/test_rig_process.py \
   tests/test_tw33_write_routes.py \
   tests/test_tw35_fanout_cli.py \
   tests/test_tw39_term_signal.py \
@@ -280,13 +280,13 @@ check-unlocked: test lint doclint hygiene plugin-version-check descriptions vali
 
 lint: ## Syntax-check every tool (sh, bash, python), then the README's top (GUIDE §10)
 	@sh -n plugin/lib/agentik-agents && echo "  plugin/lib/agentik-agents: sh syntax OK"
-	@for f in plugin/hooks/api-lane plugin/lib/apilane/prefilter.sh plugin/lib/claude-fanout; do \
+	@for f in plugin/hooks/api-lane plugin/hooks/local-guard plugin/hooks/local-read plugin/lib/apilane/walled.sh plugin/lib/apilane/prefilter.sh plugin/lib/claude-fanout; do \
 	  sh -n "$$f" && echo "  $$f: sh syntax OK" || exit 1; done
 	@bash -n plugin/lib/claude-local && echo "  plugin/lib/claude-local: bash syntax OK"
 	@bash -n plugin/lib/localrig && echo "  plugin/lib/localrig: bash syntax OK"
 	@$(PY) -c "import ast,sys; [ast.parse(open(f).read()) for f in sys.argv[1:]]" \
 	  plugin/lib/agentroute plugin/lib/claude-agents plugin/lib/agentik-agents.py plugin/lib/agents_cli.py plugin/lib/agents_install.py \
-	  plugin/lib/agents_plug.py plugin/lib/apilane/*.py scripts/measure scripts/measure-lane \
+	  plugin/lib/agents_plug.py plugin/lib/rig_process.py plugin/lib/apilane/*.py scripts/measure scripts/measure-lane scripts/lane-validate \
 	  && echo "  python tools: syntax OK"
 	@bash -n scripts/readme-render && echo "  scripts/readme-render: bash syntax OK"
 	@$(PY) scripts/readme-top

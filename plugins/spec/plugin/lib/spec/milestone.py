@@ -26,7 +26,7 @@ import argparse
 import hashlib
 import os
 
-from . import cucumber, gherkin, speclog, store, trace
+from . import cucumber, environment, speclog, store, trace
 from .store import (GIT_TIMEOUT, Refusal, commit_texts, display, front_value, ident_key,
                     one_line, read_text)
 
@@ -209,20 +209,13 @@ def _ours(call, *args):
     return _as(VERB, call, *args)
 
 
-def _tests(verb, folders, base):
+def _tests(verb, folders, base, onfile=None):
     """(tests, problems, links) of `trace.read_tests` over `folders` by its `os.lstat`
     examination: `links` the symbolic links below a folder, and a folder that is one or lies
     through one below the store's top `base`, each refused, not read."""
     links = []
-    tests, problems = _as(verb, trace.read_tests, folders, None, links.append, base)
+    tests, problems = _as(verb, trace.read_tests, folders, None, links.append, base, onfile)
     return tests, problems, links
-
-
-def _unlinked(folder, base):
-    """`gherkin.feature_paths` of `folder` by the `os.lstat` examination, which leaves each
-    symbolic link out, and names nothing through a link below `base`; `_tests` has named
-    them."""
-    return gherkin.feature_paths(folder, None, lambda link: None, base)
 
 
 def read(path):
@@ -312,7 +305,7 @@ NO_REPO = "not a git repository (or any "
 def _git(argv, cwd):
     """(code, stdout, stderr) of `git argv` in `cwd`, run without POINTERS and under
     LC_ALL=C, or None where git cannot start; a Refusal past GIT_TIMEOUT."""
-    env = {name: value for name, value in os.environ.items()
+    env = {name: value for name, value in environment.current().items()
            if name not in POINTERS and name != "LANGUAGE"}
     env["LC_ALL"] = "C"
     try:
@@ -562,7 +555,7 @@ class Acceptance:
     `event` the line to append."""
 
     def __init__(self, path, state, number, given, options):
-        base, found, reports, digests = given
+        base, found, names, reports, digests = given
         self.base, self.names, self.number = base, found.tags, number
         self.reasons, self.notes, self.event = [], [], None
         title, line, accepted = state.milestones.get(number, (None, None, None))
@@ -577,25 +570,21 @@ class Acceptance:
         self.title = title
         source, manual, no_results = options
         self.manual, self.no_results = manual is not None, no_results
-        tests, problems, links = _tests(ACCEPT, found.folders, base)
+        files, hashes = {}, {}
+
+        def remember(folder, file, raw):
+            files.setdefault(folder, []).append(file)
+            hashes[file] = hashlib.sha256(raw).hexdigest()
+
+        tests, problems, links = _tests(ACCEPT, found.folders, base, remember)
         problems = ["%s:1: %s" % (link, LINKED) for link in links] + problems
         folders = [(folder, name) for (folder, _), name in
-                   zip(found.folders, _names(read_text(path), found)) if os.path.isdir(folder)]
-        paths = [file for folder, _ in folders for file in _unlinked(folder, base)]
-        hashes = {}
-        for file in paths:
-            try:
-                with open(file, "rb") as handle:
-                    hashes[file] = hashlib.sha256(handle.read()).hexdigest()
-            except OSError as exc:
-                if not any(problem.startswith(file + ":") for problem in problems):
-                    problems.append("%s:1: The file cannot be read: %s."
-                                    % (file, exc.strerror or exc))
+                   zip(found.folders, names) if os.path.isdir(folder)]
         numbers = trace.accepted(state)
         self.links = [trace.link(test, found.tags, state, numbers) for test in tests]
         self.states = {}
         if not no_results:
-            self.states, self.notes = _as(ACCEPT, cucumber.outcomes, tests, reports, paths)
+            self.states, self.notes = _as(ACCEPT, cucumber.outcomes, tests, reports, hashes)
         # Reason 2: a file the reader refuses, or another problem of a folder read.
         self.reasons += [trace.relative(problem, base) for problem in problems]
         if folders and not tests:
@@ -641,7 +630,7 @@ class Acceptance:
             # Each repo at a gitlink below the folder is asked, files read or none.
             for link, recorded in _links(folder, base) if top is not None else ():
                 owners.ask(link, recorded)
-            for file in _unlinked(folder, base):
+            for file in files.get(folder, ()):
                 word = owners.word(file, top, changed)
                 if word:
                     self.reasons.append("%s is %s" % (display(file, base), word))
@@ -687,7 +676,7 @@ class Acceptance:
 
     def word(self, ident):
         """The state `trace --results` prints for the statement in force `ident`."""
-        return trace.statement_line(ident, self.links, self.base, self.states).split("   ")[1]
+        return trace.proof_of(ident, self.links, self.states)[0]
 
 
 def _read_accept(args, path):
@@ -709,7 +698,8 @@ def _read_accept(args, path):
             raise Refusal("%s: %s holds a control character; nothing written" % (ACCEPT, flag))
     store.main_tree_only(store.of_view(path), ACCEPT)
     base = os.path.dirname(os.path.abspath(path))
-    found = _as(ACCEPT, trace.settings, read_text(path), base)
+    text = read_text(path)
+    found = _as(ACCEPT, trace.settings, text, base)
     reports, digests, seen = [], [], set()
     for given in args.results or ():
         # A file named twice is read once; two files with the same bytes stay two.
@@ -717,14 +707,11 @@ def _read_accept(args, path):
         if identity in seen:
             continue
         seen.add(identity)
-        reports.append((given, _as(ACCEPT, cucumber.read, given)))
-        try:
-            with open(given, "rb") as handle:
-                digests.append(_digest(handle.read()))
-        except OSError as exc:
-            raise Refusal("%s: %s cannot be read: %s; nothing written"
-                          % (ACCEPT, given, exc.strerror or exc)) from None
-    return (base, found, reports, digests), (source, manual, bool(args.no_results))
+        results, digest = _as(ACCEPT, cucumber.read_with_digest, given)
+        reports.append((given, results))
+        digests.append(digest)
+    given = base, found, _names(text, found), reports, digests
+    return given, (source, manual, bool(args.no_results))
 
 
 def accept(args, path, out, err):

@@ -65,12 +65,11 @@ class Unreadable(ValueError):
                          else "%s: %s" % (path, message))
 
 
-def read(path, blanks=None, raw=None):
+def read(path, blanks=None, raw=None, line_numbers=None):
     """The events of the log at `path`, in file order; a missing file is none. A line that
-    is not a JSON object, or one whose `event` is unknown, is `Unreadable`, so an event's
-    index plus one is its line number. e2 R2: a blank line is skipped, and its number is
-    added to the list `blanks` when one is given; below it, an event's index plus one is
-    its line number less the blank lines above it."""
+    is not a JSON object, or one whose event is unknown, raises Unreadable.
+    Blank lines go to blanks. For each event append its original bytes to raw
+    and its physical line to line_numbers when supplied."""
     if not os.path.exists(path):
         return []
     with open(path, "rb") as handle:
@@ -82,7 +81,7 @@ def read(path, blanks=None, raw=None):
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise Unreadable(path, number, "not UTF-8 (%s)" % exc)
+            raise Unreadable(path, number, "not UTF-8 (%s)" % exc) from exc
         if not text.strip():
             if blanks is not None:
                 blanks.append(number)
@@ -90,6 +89,8 @@ def read(path, blanks=None, raw=None):
         events.append(_event(path, number, text))
         if raw is not None:
             raw.append(data)
+        if line_numbers is not None:
+            line_numbers.append(number)
     return events
 
 
@@ -472,9 +473,11 @@ def lint(folder):
     read past, and I4 leaves with them; c1 R4: a milestone line is read and never checked against another. b2 R3: an ADR's digest in force may be that of its
     one release line, from which its earlier lines are read no more. A `status:` line is checked against the fold once the log and the files agree, and
     `proposed` outside `proposed/` is a problem."""
-    blanks, raw = [], []
+    # The fold and raw bytes use dense, one-based event positions. Translate
+    # only diagnostics, including the first line cited in a duplicate.
+    blanks, raw, physical = [], [], [0]
     try:
-        events = read(os.path.join(folder, LOG), blanks, raw)
+        events = read(os.path.join(folder, LOG), blanks, raw, physical)
     except Unreadable as exc:
         return ["%s:%d: %s" % (LOG, exc.line, exc.message)]
     problems, adrs, texts, numbered = [], {}, {}, {}
@@ -494,12 +497,12 @@ def lint(folder):
         if not name.startswith("%04d-" % number):
             problems.append("ADR %d: the file %s must be named %04d-<slug>.md"
                             % (number, name, number))
-    problems += _against_the_log(adrs, texts, events, broken, raw)
+    problems += _against_the_log(adrs, texts, events, broken, raw, physical)
     agree = not problems
     problems += _numbers(folder, numbered)
     state = _fold(adrs, events)
-    problems += _supersedes_lines(events)
-    problems += _archive(folder, events)
+    problems += _supersedes_lines(events, physical)
+    problems += _archive(folder, events, physical)
     for number, parsed in sorted(adrs.items()):
         if parsed.status == "proposed":
             problems.append("ADR %d: status: proposed, outside proposed/" % number)
@@ -512,17 +515,17 @@ def lint(folder):
     return sorted(problems, key=_order)
 
 
-def _supersedes_lines(events):
+def _supersedes_lines(events, physical):
     """Stage A fix 1 (N3): `log.jsonl:L: ...` for each line of `events` that is not an accept
     line and carries `supersedes`, which an accept line alone carries."""
     return ["%s:%d: %s %s line carries %s, which an accept line alone carries"
-            % (LOG, at, "an" if str(event.get("event"))[:1] in "aeiou" else "a",
+            % (LOG, physical[at], "an" if str(event.get("event"))[:1] in "aeiou" else "a",
                event.get("event"), SUPERSEDES)
             for at, event in enumerate(events, 1)
             if event.get("event") != "accept" and SUPERSEDES in event]
 
 
-def _against_the_log(adrs, texts, events, broken, raw=None):
+def _against_the_log(adrs, texts, events, broken, raw, physical):
     """I1 and I2: one digest line per ADR, its file's digest, a file for each line and a
     line for each file."""
     problems, lines, named = [], {}, set()
@@ -534,15 +537,16 @@ def _against_the_log(adrs, texts, events, broken, raw=None):
         # the release line's from it on
         freed = [line for line in at if events[line - 1]["event"] == RELEASE]
         rest = [line for line in at if line not in freed]
-        found, in_force = _convert_lines(number, rest, events, raw) if rest \
+        found, in_force = _convert_lines(number, rest, events, raw, physical) if rest \
             else ([], None)
         if freed:
-            more = _release_lines(number, rest, freed)
+            more = _release_lines(number, [physical[i] for i in rest],
+                                  [physical[i] for i in freed])
             carried, was = events[freed[0] - 1].get("status"), status_before(events, freed[0])
             if was is not None and carried != was:
                 # stage B fix 1 (N3): the line carries the status the fold read before it
                 more.append("%s:%d: the release line of ADR %d carries the status %s, and "
-                            "the fold reads %s just before it" % (LOG, freed[0], number,
+                            "the fold reads %s just before it" % (LOG, physical[freed[0]], number,
                                                                   carried, was))
             found, in_force = found + more, None if more else freed[0]
         problems += found
@@ -551,10 +555,11 @@ def _against_the_log(adrs, texts, events, broken, raw=None):
         if number in broken:
             continue
         if number not in adrs:
-            problems.append("ADR %d: logged at %s:%d, and no file holds it" % (number, LOG, at[0]))
+            problems.append("ADR %d: logged at %s:%d, and no file holds it"
+                            % (number, LOG, physical[at[0]]))
         elif in_force and adr.digest(texts[number]) != events[in_force - 1]["digest"]:
             problems.append("ADR %d: its file differs from the digest logged at %s:%d"
-                            % (number, LOG, in_force))
+                            % (number, LOG, physical[in_force]))
     for number in sorted(set(adrs) - set(lines)):
         problems.append("ADR %d: its file has no line in %s" % (number, LOG))
     last = {event["adr"]: at for at, event in adr_events(events) if event["event"] == CONVERT}
@@ -563,7 +568,7 @@ def _against_the_log(adrs, texts, events, broken, raw=None):
             # d67b R6: the file is the convert line's now, no longer the import line's; r1
             # B3b: `_convert_lines` names an import line that does not add N.0 alone
             continue
-        if at in named:
+        if physical[at] in named:
             # s4a R9: a line `_convert_lines` names gets that one problem
             continue
         if event["event"] == RELEASE or at < gone.get(event["adr"], (0,))[0]:
@@ -574,7 +579,7 @@ def _against_the_log(adrs, texts, events, broken, raw=None):
                 set(event.get(SUPERSEDES, ())) != set(parsed.supersedes):
             # a1 R4: an accept line supersedes what its file's `supersedes` names
             problems.append("ADR %d: %s:%d lists supersedes %s, where its file supersedes %s"
-                            % (parsed.number, LOG, at, _numbered(event.get(SUPERSEDES, ())),
+                            % (parsed.number, LOG, physical[at], _numbered(event.get(SUPERSEDES, ())),
                                _numbered(parsed.supersedes)))
     return problems
 
@@ -636,7 +641,7 @@ def _release_lines(number, rest, freed):
     return problems
 
 
-def _convert_lines(number, at, events, raw=None):
+def _convert_lines(number, at, events, raw, physical):
     """I1 for ADR `number`'s digest lines at `at`: (problems, the line whose digest is in
     force, or None where a second digest line leaves none). d67b R6: one convert line,
     after an import line of the ADR, takes the digest over. c3 R3: either line's `adds`
@@ -648,25 +653,25 @@ def _convert_lines(number, at, events, raw=None):
         if event["event"] != CONVERT:
             if extra != at[0]:
                 msg = "%s:%d: a second digest line for ADR %d, whose first is line %d" % (
-                    LOG, extra, number, at[0])
+                    LOG, physical[extra], number, physical[at[0]])
                 if raw is not None:
                     same = next((prev for prev in at
                                  if prev < extra and raw[prev - 1] == raw[extra - 1]), None)
                     if same is not None:
                         msg += ("; the same bytes as line %d, which agentik decisions "
-                                "render --repair removes" % same)
+                                "render --repair removes" % physical[same])
                 problems.append(msg)
                 in_force = None
             continue
         if first is not None:
             problems.append("%s:%d: a second convert line for ADR %d, whose first is line %d"
-                            % (LOG, extra, number, first))
+                            % (LOG, physical[extra], number, physical[first]))
             in_force = None
             continue
         first = extra
         if not any(line < extra and events[line - 1]["event"] == "import" for line in at):
             problems.append("%s:%d: a convert line for ADR %d, and no import line of ADR %d "
-                            "comes before it" % (LOG, extra, number, number))
+                            "comes before it" % (LOG, physical[extra], number, number))
             in_force = None
         elif in_force is not None:
             in_force = extra
@@ -699,7 +704,7 @@ def _numbers(folder, numbered):
     return problems
 
 
-def _archive(folder, events):
+def _archive(folder, events, physical):
     """d65 R5: one `migrate` line, the log's first; each file it names in `archive/` with
     that digest, and no other file there. A log with no `migrate` line has no check, unless
     it holds an `import` line (r1 N6) or `archive/` holds a file `show N` reads (s4a R10)."""
@@ -708,15 +713,15 @@ def _archive(folder, events):
     for number in at:
         if number != at[0]:
             problems.append("%s:%d: a second migrate line; the first is line %d"
-                            % (LOG, number, at[0]))
+                            % (LOG, physical[number], physical[at[0]]))
         elif number != 1:
-            problems.append("%s:%d: the migrate line is not the log's first" % (LOG, number))
+            problems.append("%s:%d: the migrate line is not the log's first" % (LOG, physical[number]))
     if not at:
         # r1 N6: an import line is the migrate line's; s4a R10: so is `archive/`
         imported = [n for n, event in enumerate(events, 1) if event["event"] == "import"]
         if imported:
             problems.append("%s:%d: an import line in a log with no migrate line"
-                            % (LOG, imported[0]))
+                            % (LOG, physical[imported[0]]))
         else:
             # the import line's problem names the one missing line already; else a file
             # `show N` reads from `archive/`, where no other file there is the import's
@@ -728,19 +733,19 @@ def _archive(folder, events):
                                 "line" % (ARCHIVE, " and ".join(read), LOG))
         return problems
     named, place = events[at[0] - 1][ARCHIVE], os.path.join(folder, ARCHIVE)
-    problems += _next(folder, events, at[0])
+    problems += _next(folder, events, at[0], physical[at[0]])
     try:
         listed = sorted(os.listdir(place)) if os.path.isdir(place) else []
     except OSError as exc:
         # s4a r1 N6: one problem, no traceback; no file in it can be checked
         problems.append("%s:%d: %s/ cannot be listed: %s"
-                        % (LOG, at[0], ARCHIVE, exc.strerror or exc))
+                        % (LOG, physical[at[0]], ARCHIVE, exc.strerror or exc))
         return problems
     for name, digest in sorted(named.items()):
         path = os.path.join(place, name)
         if not os.path.isfile(path):
             problems.append("%s:%d: %s/%s is named by the migrate line and missing"
-                            % (LOG, at[0], ARCHIVE, name))
+                            % (LOG, physical[at[0]], ARCHIVE, name))
             continue
         try:
             with open(path, "rb") as handle:
@@ -748,20 +753,20 @@ def _archive(folder, events):
         except OSError as exc:
             # d66 r1 N8: one problem, no traceback
             problems.append("%s:%d: %s/%s cannot be read: %s"
-                            % (LOG, at[0], ARCHIVE, name, exc.strerror or exc))
+                            % (LOG, physical[at[0]], ARCHIVE, name, exc.strerror or exc))
             continue
         if found != digest:
             problems.append("%s:%d: %s/%s differs from the digest the migrate line holds"
-                            % (LOG, at[0], ARCHIVE, name))
+                            % (LOG, physical[at[0]], ARCHIVE, name))
     for name in listed:
         # r1 N7: a name that starts with `.` is a file manager's, no archive file
         if name not in named and not name.startswith("."):
             problems.append("%s:%d: %s/%s is a file the migrate line does not name"
-                            % (LOG, at[0], ARCHIVE, name))
+                            % (LOG, physical[at[0]], ARCHIVE, name))
     return problems
 
 
-def _next(folder, events, at):
+def _next(folder, events, at, line):
     """s4a R6: the problem of a `migrate` line at `at` whose `next` is not above every
     number the archive holds, as `migrate --import` counts them, and every number an import
     line names; else none."""
@@ -784,7 +789,7 @@ def _next(folder, events, at):
         # s4a r1 B1: a number's length is read before `int`, as R7 reads a range's
         if len(digits) > LONG:
             problems.append("%s:%d: %s/%s:%d holds a number of %d digits, more than the %d "
-                            "the lint compares" % (LOG, at, ARCHIVE, name, index + 1,
+                            "the lint compares" % (LOG, line, ARCHIVE, name, index + 1,
                                                    len(digits), LONG))
         else:
             numbers.append(int(digits))
@@ -793,7 +798,7 @@ def _next(folder, events, at):
     if events[at - 1]["next"] > high:
         return problems
     return problems + ["%s:%d: the migrate line's next %d is not above %d, a number %s"
-                       % (LOG, at, events[at - 1]["next"], high,
+                       % (LOG, line, events[at - 1]["next"], high,
                           "the archive holds" if high in numbers else "an import line names")]
 
 

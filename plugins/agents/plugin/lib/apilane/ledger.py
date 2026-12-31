@@ -14,6 +14,8 @@ import math
 import os
 from datetime import datetime, timedelta, timezone
 
+from apilane.fs import atomic_write, write_all
+
 SCHEMA = "agentik.api.usage/1"
 LOG = "usage.jsonl"
 LOCK = "usage.lock"
@@ -59,7 +61,9 @@ def _path(roots, name):
 def _good(obj):
     if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:
         return False
-    keys = KINDS.get(obj.get("kind"))
+    if not isinstance(obj.get("kind"), str):
+        return False
+    keys = KINDS.get(obj["kind"])
     if keys is None or any(k not in obj for k in keys):
         return False
     for k in MONEY:
@@ -80,7 +84,8 @@ def _good(obj):
     return True
 
 
-def _read(roots):
+def _read(roots, *, faults=None):
+    """Only settlement may skip damaged complete rows. Never append to a torn tail."""
     path = _path(roots, LOG)
     try:
         with open(path, "rb") as f:
@@ -95,10 +100,13 @@ def _read(roots):
             continue
         try:
             obj = json.loads(text.decode("utf-8"))
-        except ValueError:
+        except (ValueError, RecursionError):
             obj = None
         if not _good(obj):
-            raise LedgerError("log.fault", path=path, line=n)
+            if faults is None:
+                raise LedgerError("log.fault", path=path, line=n)
+            faults.append(n)
+            continue
         lines.append(obj)
     if raw and not raw.endswith(b"\n"):
         raise LedgerError("log.fault", path=path, line=raw.count(b"\n") + 1)
@@ -136,14 +144,13 @@ def _mkdir(roots):
 
 
 @contextlib.contextmanager
-def _locked(roots, create=True):
+def locked(roots, create=True):
     """The log's lock, exclusive. With create false it is shared, and taken
     only where the lock file already exists, so a reader makes nothing."""
     path = _path(roots, LOCK)
     if create:
         _mkdir(roots)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        os.fchmod(fd, 0o600)
         mode = fcntl.LOCK_EX
     else:
         try:
@@ -153,6 +160,8 @@ def _locked(roots, create=True):
             return
         mode = fcntl.LOCK_SH
     try:
+        if create:
+            os.fchmod(fd, 0o600)
         fcntl.flock(fd, mode)
         yield
     finally:
@@ -160,12 +169,26 @@ def _locked(roots, create=True):
 
 
 def _append(roots, obj):
+    if not _good(obj):
+        raise ValueError("Invalid usage record")
     data = (json.dumps(obj, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(_path(roots, LOG), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    fd = os.open(_path(roots, LOG), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, data)
-        os.fsync(fd)
+        before = os.fstat(fd).st_size
+        # Shards do not total the log before appending. Avoid joining a new
+        # record to a partial one, without scanning all history for each shard.
+        if before and os.pread(fd, 1, before - 1) != b"\n":
+            _read(roots)  # report the damaged line
+            raise LedgerError("log.fault", path=_path(roots, LOG), line=0)
+        try:
+            write_all(fd, data)
+            os.fsync(fd)
+        except BaseException:
+            # The caller still holds usage.lock, so only our bytes can follow before.
+            os.ftruncate(fd, before)
+            os.fsync(fd)
+            raise
     finally:
         os.close(fd)
 
@@ -177,16 +200,8 @@ def _prune(roots, lines, dt):
     kept = [x for x in lines if x["at"][:10] >= cutoff]
     if len(kept) == len(lines):
         return lines
-    tmp = _path(roots, LOG + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, "".join(json.dumps(x, sort_keys=True) + "\n"
-                             for x in kept).encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, _path(roots, LOG))
+    data = "".join(json.dumps(x, sort_keys=True) + "\n" for x in kept)
+    atomic_write(_path(roots, LOG), data.encode("utf-8"))
     return kept
 
 
@@ -199,7 +214,7 @@ def reserve(roots, *, fanout, budget_usd, max_day_usd, session, pid, pid_started
     "day_sum_usd": the locked total before it, "hard_usd": the day's hard bound}."""
     dt = utcnow(now)
     day = dt.strftime("%Y-%m-%d")
-    with _locked(roots):
+    with locked(roots):
         lines = _read(roots)
         for x in lines:
             if x["kind"] == "reserve" and x["fanout"] == fanout:
@@ -234,7 +249,7 @@ def reserve(roots, *, fanout, budget_usd, max_day_usd, session, pid, pid_started
 def book(roots, *, fanout, run, type, model, state, cost_usd, estimated, now=None):
     """One shard's cost, appended under the lock."""
     dt = utcnow(now)
-    with _locked(roots):
+    with locked(roots):
         _append(roots, {"schema": SCHEMA, "kind": "shard", "fanout": fanout,
                         "run": run, "type": type, "model": model, "state": state,
                         "cost_usd": round(float(cost_usd), 6),
@@ -245,24 +260,28 @@ def settle(roots, *, fanout, spent_usd, now=None, max_month_usd=None):
     """A fan-out's end: what it spent, on its reservation's day."""
     dt = utcnow(now)
     day = dt.strftime("%Y-%m-%d")
-    with _locked(roots):
-        try:
-            with open(_path(roots, LOG)) as f:
-                raw = f.read().splitlines()
-        except OSError:
-            raw = []
-        for text in raw:
-            try:
-                x = json.loads(text)
-            except ValueError:
+    with locked(roots):
+        faults = []
+        lines = _read(roots, faults=faults)
+        spent = round(float(spent_usd), 6)
+        settled = False
+        for row in lines:
+            if row["fanout"] != fanout:
                 continue
-            if (isinstance(x, dict) and x.get("kind") == "reserve"
-                    and x.get("fanout") == fanout and isinstance(x.get("day"), str)):
-                day = x["day"]
-        _append(roots, {"schema": SCHEMA, "kind": "settle", "fanout": fanout,
-                        "day": day, "at": stamp(dt),
-                        "spent_usd": round(float(spent_usd), 6)})
-        _spend(roots, _read(roots), dt, max_month_usd)    # al17 B4
+            if row["kind"] == "reserve":
+                day = row["day"]
+            elif row["kind"] == "settle":
+                if row["spent_usd"] != spent:
+                    raise LedgerError("id.used", id=fanout, day=row["day"])
+                settled = True
+        if not settled:
+            entry = {"schema": SCHEMA, "kind": "settle", "fanout": fanout,
+                     "day": day, "at": stamp(dt), "spent_usd": spent}
+            _append(roots, entry)
+            lines.append(entry)
+        # A damaged history cannot yield a reliable total. Strict readers still report it.
+        if not faults:
+            _spend(roots, lines, dt, max_month_usd)
 
 
 SPEND = "spend.json"
@@ -275,12 +294,8 @@ def _spend(roots, lines, dt, max_month_usd):
     day, name = dt.strftime("%Y-%m-%d"), dt.strftime("%Y-%m")
     obj = {"schema": SPEND_SCHEMA, "day": day, "day_usd": _sum(lines, day)[0], "month": name,
            "month_usd": _month_sum(lines, name), "max_month_usd": max_month_usd, "at": stamp(dt)}
-    tmp = _path(roots, SPEND + ".tmp")
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(obj, fh, sort_keys=True)
-        os.replace(tmp, _path(roots, SPEND))
+        atomic_write(_path(roots, SPEND), json.dumps(obj, sort_keys=True).encode())
     except OSError:
         pass
 
@@ -288,14 +303,14 @@ def _spend(roots, lines, dt, max_month_usd):
 def month(roots, *, now=None):
     """The UTC month's sum, each of its days by the day's rule (al17 B3). Writes nothing."""
     name = utcnow(now).strftime("%Y-%m")
-    with _locked(roots, create=False):
+    with locked(roots, create=False):
         lines = _read(roots)
     return {"month": name, "sum_usd": _month_sum(lines, name)}
 
 
 def ids(roots):
     """Every job id the log holds a reservation of. Writes nothing (al20 review 1 B4)."""
-    with _locked(roots, create=False):
+    with locked(roots, create=False):
         lines = _read(roots)
     return {x["fanout"] for x in lines if x["kind"] == "reserve"}
 
@@ -303,7 +318,7 @@ def ids(roots):
 def day(roots, *, now=None):
     """The day's sum and its unsettled reservations. Writes nothing."""
     today = utcnow(now).strftime("%Y-%m-%d")
-    with _locked(roots, create=False):
+    with locked(roots, create=False):
         lines = _read(roots)
     total, settled, held, unsettled = _sum(lines, today)
     return {"day": today, "sum_usd": total, "settled_usd": settled,

@@ -18,21 +18,20 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 PACKAGE_DIR = os.path.join(ROOT, "agentik_runner")
-GUARDED = "AGENTIK_RUNNER_GUARDED"
 INSTALL = "import sys; sys.path.insert(0, %r); import guard; guard.install()\n" % HERE
 
 
-def interpreter(code, guarded=True, env=None):
-    full = dict(os.environ, **(env or {}))
+def interpreter(code, guarded=True):
+    full = dict(os.environ)
     full.pop("PYTHONPATH", None)
     return subprocess.run([sys.executable, "-c", (INSTALL if guarded else "") + code], env=full, cwd=ROOT,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
 
 
-EVERY_MODULE_THEN_THE_SUITE = """
-import importlib, os, sys, unittest
+EVERY_MODULE = """
+import importlib, os, sys
 assert any(isinstance(f, guard.Guard) for f in sys.meta_path)
-root, tests = %r, %r
+root = %r
 sys.path.insert(0, os.path.dirname(root))
 names = []
 for dirpath, dirnames, filenames in os.walk(root):
@@ -43,22 +42,24 @@ for name in names:
     importlib.import_module(name)
     assert sys.modules[name].__file__.startswith(root), name
 print("imported %%d modules" %% len(names))
-result = unittest.TextTestRunner(stream=sys.stderr, verbosity=0).run(unittest.defaultTestLoader.discover(tests))
-print("suite: %%d tests" %% result.testsRun)
-sys.exit(0 if result.wasSuccessful() else 1)
 """
 
 
 class RuntimeBoundaryTest(unittest.TestCase):
-    @unittest.skipIf(os.environ.get(GUARDED), "this is the guarded run itself")
-    def test_every_module_and_the_suite_under_the_guard(self):
-        r = interpreter(EVERY_MODULE_THEN_THE_SUITE % (PACKAGE_DIR, HERE), env={GUARDED: "1"})
+    def test_lazy_checkout_import_is_guarded(self):
+        r = interpreter("""
+from agentik_runner import land
+assert land.place(land.PlainChecks(), ".", "tip", "base", None, None, None) is None
+assert "agentik_runner.checkout" in sys.modules
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_every_module_under_the_guard(self):
+        r = interpreter(EVERY_MODULE % PACKAGE_DIR)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-3000:])
         self.assertRegex(r.stdout, r"imported [1-9][0-9]* modules")
-        self.assertRegex(r.stdout, r"suite: [1-9][0-9]* tests")
 
 
-@unittest.skipIf(os.environ.get(GUARDED), "it makes a package of the refused name; the guarded run refuses that")
 class GuardProbeTest(unittest.TestCase):
     """Review 2's forms that the static scan missed, with the name built at run time."""
 
@@ -98,10 +99,24 @@ class GuardProbeTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         # the name is built from parts, as test_boundary builds it
         self.name = "claude" + "_session"
-        os.mkdir(os.path.join(self.tmp, self.name))
-        for f, text in (("__init__.py", "VALUE = 1\n"), ("mod.py", "VALUE = 2\n")):
-            with open(os.path.join(self.tmp, self.name, f), "w") as out:
-                out.write(text)
+        # rmtree opens each directory. Give the probe folder an ordinary name
+        # before the guarded parent walks it.
+        self.addCleanup(self.retire_probe)
+        # The suite itself runs under the guard. Only the fixture writer needs
+        # permission to open these paths, in a separate unguarded interpreter.
+        made = interpreter("""
+from pathlib import Path
+folder = Path(%r) / %r
+folder.mkdir()
+(folder / "__init__.py").write_text("VALUE = 1")
+(folder / "mod.py").write_text("VALUE = 2")
+""" % (self.tmp, self.name), guarded=False)
+        self.assertEqual(made.returncode, 0, made.stderr)
+
+    def retire_probe(self):
+        folder = os.path.join(self.tmp, self.name)
+        if os.path.isdir(folder):
+            os.rename(folder, os.path.join(self.tmp, "retired"))
 
     def test_the_guard_stops_each_probe(self):
         prelude = "import os, sys\nNAME = 'claude' + '_session'\nTMP = %r\nsys.path.insert(0, TMP)\n" % self.tmp

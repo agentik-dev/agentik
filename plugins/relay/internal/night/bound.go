@@ -648,7 +648,7 @@ func (b *boundShell) watch(fs effects.FS, control string, since time.Time, poll 
 				return
 			case <-tick:
 			}
-			if stop, kills, _ := controlSince(fs, control, since); stop || len(kills) > 0 {
+			if stop, kills, _, _ := controlSince(fs, control, since); stop || len(kills) > 0 {
 				b.stop(string(relay.OwnerStop), controlLines(stop, kills))
 				reg.Kill(KillGrace)
 				return

@@ -195,24 +195,6 @@ def _load_agentik_core():
     return distill, holdouts, state_db
 
 
-def _default_state_db_path(repo, explicit_db, env_map):
-    if explicit_db:
-        return os.path.expanduser(explicit_db)
-    if env_map.get("AGENTIK_STATE_DB"):
-        return os.path.expanduser(env_map["AGENTIK_STATE_DB"])
-    repo_db = os.path.join(repo, "state", "state.db")
-    if os.path.isfile(repo_db):
-        return repo_db
-    state_home = env_map.get("XDG_STATE_HOME")
-    if not state_home:
-        home = env_map.get("HOME") or os.path.expanduser("~")
-        state_home = os.path.join(home, ".local", "state")
-    xdg_db = os.path.join(state_home, "agentik", "state.db")
-    if os.path.isfile(xdg_db) or os.path.isdir(os.path.dirname(xdg_db)):
-        return xdg_db
-    return repo_db
-
-
 def cmd_milestone(args, out, err):
     """Handle `agentik milestone distill <M>`."""
     t = term_from_args(args, out=out, err=err)
@@ -229,7 +211,6 @@ def cmd_milestone(args, out, err):
 
     env_map = os.environ if getattr(args, "_env", None) is None else args._env
     repo = args.repo or os.getcwd()
-    db_path = _default_state_db_path(repo, args.db, env_map)
 
     distill, _holdouts, state_db = _load_agentik_core()
 
@@ -256,6 +237,7 @@ def cmd_milestone(args, out, err):
 
     conn = None
     try:
+        db_path = os.path.expanduser(args.db) if args.db else state_db.default_path(env_map)
         conn = state_db.open(db_path)
         result = distill.distill_milestone(
             conn, repo, args.milestone, items=items, out_dir=args.out_dir
@@ -322,18 +304,12 @@ def cmd_holdouts(args, out, err):
 
     env_map = os.environ if getattr(args, "_env", None) is None else args._env
     repo = args.repo or os.getcwd()
-    explicit_db = args.db or env_map.get("AGENTIK_STATE_DB")
-    if explicit_db:
-        db_path = os.path.expanduser(explicit_db)
-    else:
-        cand = _default_state_db_path(repo, None, env_map)
-        db_path = cand if os.path.isfile(cand) else None
-
     _distill, holdouts, state_db = _load_agentik_core()
 
     conn = None
     try:
-        if db_path is not None:
+        db_path = os.path.expanduser(args.db) if args.db else state_db.default_path(env_map)
+        if args.db or env_map.get("AGENTIK_STATE_DB") or os.path.isfile(db_path):
             conn = state_db.open(db_path, readonly=True)
         result = holdouts.run_holdouts(
             repo,
@@ -839,6 +815,10 @@ def build_parser():
                         help="the product repository's records name (default: its folder's name)")
     p_simp.add_argument("--db", default=None)
     p_simp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_move = ssubs.add_parser("migrate", help="move the store during scripts/activate-store")
+    p_move.add_argument("--db", default=None)
+    p_move.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_sbak = ssubs.add_parser("backup", help="write the whole store, every product's records, to a new file outside git")
     p_sbak.add_argument("dest")

@@ -304,6 +304,25 @@ class SpellingTest(Home):
 
 
 class LaneKeysTest(Home):
+    def test_escaped_quotes_in_scalar_and_list(self):
+        from apilane import config
+        self.config('api:\n  proxy: "a \\" # b" # end\n'
+                    '  write_repos: ["/a \\" # b, [c]", "/d\\\\", \'/e\'\' # f\'] # end\n')
+        lane = config.lane(self.roots)
+        self.assertEqual(lane.proxy, 'a " # b')
+        self.assertEqual(lane.write_repos, ('/a " # b, [c]', '/d\\', "/e' # f"))
+
+    def test_settings_values_and_lines_share_one_parse(self):
+        import agents_plug
+        from apilane import config
+        self.config("api:\n  enabled: true\n")
+        with mock.patch.object(config, "parse", wraps=config.parse) as parse:
+            rows = agents_plug.api_settings(self.roots)
+        parse.assert_called_once()
+        row = next(r for r in rows if r["key"] == "api.enabled")
+        self.assertIs(row["value"], True)
+        self.assertEqual(row["source"]["line"], 2)
+
     def test_keys(self):
         from apilane import config
         self.assertEqual(tuple(config.lane(self.roots)),

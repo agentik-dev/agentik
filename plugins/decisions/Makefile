@@ -12,14 +12,19 @@ export PY
 # as agentik-session has it), held off above load 4 x cores; r6 edge 1: every
 # `claude` start is bounded too, and a machine without claude reads unrun.
 
-.PHONY: check check-unlocked gates test acceptance trace lint doclint hygiene plugin-version-check validate decisions doctor install venv readme
+.PHONY: wheel-smoke check check-unlocked gates test acceptance trace lint doclint hygiene plugin-version-check validate decisions doctor install venv readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 3400 --load 4 -- $(MAKE) check-unlocked
 
-check-unlocked: gates test acceptance lint doclint hygiene plugin-version-check validate decisions
+check-unlocked: gates test acceptance lint doclint hygiene plugin-version-check validate decisions readme-check
+
+# A truncated sidecar with one valid line can pass shasum -c on its own.
+.PHONY: readme-check
+readme-check:
 	@if [ ! -f design/readme/source.md ]; then echo "readme: refused, absent design/readme/source.md"; exit 2; \
-	elif shasum -c --status design/readme/rendered.sha256 2>/dev/null; then echo "readme: fresh"; \
+	elif hashes=$$(shasum -a 256 design/readme/source.md README.md) && \
+	printf '%s\n' "$$hashes" | cmp -s - design/readme/rendered.sha256; then echo "readme: fresh"; \
 	else echo "readme: stale, run make readme"; exit 2; fi
 
 gates:
@@ -98,8 +103,13 @@ trace:
 	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
 	exit $$rc
 
+# Run explicitly with pip, setuptools and wheel available to the build interpreter.
+# The installed wheel and the plugin are exercised in temporary directories.
+wheel-smoke:
+	$(PY) -I -B tests/wheel_smoke.py
+
 lint:
-	$(PY) -m compileall -q src plugin/lib tests features
+	$(PY) -m compileall -q src plugin/lib tests features scripts/readme-render plugin/lib/agentik-decisions
 
 doclint:
 	$(PY) scripts/doclint

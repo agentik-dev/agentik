@@ -30,12 +30,15 @@
 # exits or the verifier.
 #
 # bash 3.2 compatible (macOS default).
-set -u
+set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --repo) REPO="$(cd "$2" && pwd)" || exit 2; shift 2 ;;
+    --repo)
+      [ -n "${2:-}" ] || { echo "readme-render: --repo needs a directory" >&2; exit 2; }
+      REPO="$(CDPATH= cd -- "$2" && pwd)" || exit 2
+      shift 2 ;;
     -h|--help) sed -n '2,/^# bash 3\.2/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "readme-render: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -70,7 +73,13 @@ VERIFY="$(dirname "$RENDER")/respeak-verify-edit.py"
 # 1. The render, into a temp file inside the repo (the renderer resolves config by --out's folders).
 OUT="$(mktemp "$REPO/.readme-render.XXXXXX")" || exit 2
 RUNNER_DIR="$(mktemp -d)" || { rm -f "$OUT"; exit 2; }
-trap 'rm -f "$OUT"; rm -rf "$RUNNER_DIR"' EXIT
+STAMP=
+cleanup() {
+  rm -f "$OUT"
+  rm -rf "${RUNNER_DIR:?}"
+  if [ -n "$STAMP" ]; then rm -f "$STAMP"; fi
+}
+trap cleanup EXIT
 # The helper rule, relay-r1 §10 at agentik-relay b8d789b (row s16-resync, overhaul-r1 §2.5):
 # a helper a sitting spawns keeps `RELAY_ROW` and `CLAUDE_SESSION_MAX_TURNS`, runs in the foreground as `CLAUDE_SESSION_DEPTH=$((d+1)) CLAUDE_SESSION_HELPER=1 claude -p … --max-turns N`, and is refused past depth 2; Stop and `start.json` skip it; `DropSitting` is the relay's own helpers' alone
 # respeak-render.sh has no turn cap of its own: its runner (RESPEAK_RENDER_CMD, default
@@ -79,10 +88,10 @@ printf '#!/bin/sh\nexec "$README_RUNNER" --max-turns %s "$@"\n' "$MAX_TURNS" > "
   chmod 755 "$RUNNER_DIR/runner" || exit 2
 echo "readme: rendering, up to $ROUNDS rounds of at most $ROUND_WALL s each"
 started=$SECONDS
+rc=0
 README_RUNNER="${RESPEAK_RENDER_CMD:-claude}" RESPEAK_RENDER_CMD="$RUNNER_DIR/runner" RESPEAK_PYTHON="$PY" \
   RESPEAK_RENDER_WALL="$ROUND_WALL" CLAUDE_SESSION_DEPTH=$((d + 1)) CLAUDE_SESSION_HELPER=1 \
-  "$RENDER" --mode technical --source "$SOURCE" --out "$OUT" --contract "$CONTRACT" --max-rounds "$ROUNDS"
-rc=$?
+  "$RENDER" --mode technical --source "$SOURCE" --out "$OUT" --contract "$CONTRACT" --max-rounds "$ROUNDS" || rc=$?
 echo "readme: the renderer took $((SECONDS - started)) s"
 if [ $rc -ne 0 ]; then
   echo "readme: the renderer exited $rc; README.md untouched" >&2
@@ -94,7 +103,14 @@ fi
 "$PY" "$VERIFY" --type md "$SOURCE" "$OUT" || {
   echo "readme: respeak-verify-edit.py refused the render; README.md untouched" >&2; exit 2; }
 
-# 3. Move over README.md and stamp the sidecar.
+# 3. Compute both sums before publishing either file. Publish the stamp last.
+SIDE=design/readme/rendered.sha256
+[[ ! -d README.md && ! -d "$SIDE" ]] || exit 2
+STAMP=$(mktemp "$REPO/design/readme/.rendered.sha256.XXXXXX") || exit 2
+shasum -a 256 "$SOURCE" > "$STAMP" || exit 2
+digest=$(shasum -a 256 < "$OUT") || exit 2
+printf '%s  README.md\n' "${digest%% *}" >> "$STAMP" || exit 2
+chmod 644 "$STAMP" || exit 2
 chmod 644 "$OUT" && mv -f "$OUT" README.md || exit 2
-shasum -a 256 design/readme/source.md README.md > design/readme/rendered.sha256
+mv -f "$STAMP" "$SIDE" || exit 2
 echo "readme: rendered, sidecar written"

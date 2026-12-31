@@ -9,7 +9,7 @@ import time
 from unittest import mock
 
 import decisions
-from decisions import common
+from decisions import common, rows
 from tests import test_rr4_records as rr4
 from tests._timing import scaled
 from tests.test_new import PARTS
@@ -119,6 +119,27 @@ class OutCharter(rw2b.Depot):
                   rw2b.CHARTER.format(name=name, unchecked="- [ ] the tests\n", next_act=""))
         self.crate(row)
         return self.view()[row]["cut"]["charter"]
+
+    def test_bad_utf8_keeps_the_newest_name_and_no_actions(self):
+        self.tree_of("p5-crate")
+        rec = self.records()
+        name = "history/sittings/2026-11-14-14-p5.md"
+        older = "history/sittings/2026-11-14-12-p5.md"
+        write(os.path.join(rec, older),
+              rw2b.CHARTER.format(name=older, unchecked="- [ ] Old task\n", next_act="Old act"))
+        with open(os.path.join(rec, name), "wb") as handle:
+            handle.write(bytes([255]))
+        self.crate("p5-crate")
+        cut = self.view()["p5-crate"]["cut"]
+        self.assertEqual((cut["charter"], cut["unchecked"], cut["next_act"]), (name, [], None))
+
+    def test_denied_charter_read_keeps_the_name(self):
+        rec = self.records()
+        name = "history/sittings/2026-11-14-14-p5.md"
+        path = os.path.join(rec, name)
+        write(path, "text")
+        with mock.patch("decisions.common.open", create=True, side_effect=PermissionError()):
+            self.assertEqual(rows.charter_in(rec, "p5-crate"), (name, ""))
 
     def test_a_chain_named_charter(self):
         self.assertEqual(self.charter_for("p5-crate", "2026-11-14-14-p5.md"),

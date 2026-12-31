@@ -37,6 +37,7 @@ WAITED = 60.0                               # a line wakes once it has waited th
 MOST = 4                                    # wakes of a session in an HOUR (item 18)
 HOUR = 3600.0
 LOCK = "waiter.lock"
+_LOCK_MAX = 4096
 WAKES = "wakes"
 SHIM = "AGENTIK_SESSION_WAITER"             # the shim's process id, as the shim exports it
 _READ = 1 << 20                             # the read bound of a record of wakes
@@ -169,8 +170,16 @@ def _hold(root, t: str, sid: str, sleep, env) -> int | None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             os.ftruncate(fd, 0)
             profile, chain = _launch(env)
-            os.pwrite(fd, json.dumps({"session": sid, "pid": os.getpid(), "profile": profile,
-                                      "chain": chain}).encode(), 0)
+            data = json.dumps({"session": sid, "pid": os.getpid(), "profile": profile,
+                               "chain": chain}).encode()
+            if len(data) > _LOCK_MAX:
+                break
+            offset = 0
+            while offset < len(data):
+                written = os.pwrite(fd, data[offset:], offset)
+                if not written:
+                    raise OSError("waiter record write made no progress")
+                offset += written
             return fd
         except OSError:
             if left:
@@ -196,7 +205,10 @@ def _held(root, t: str) -> dict | None:
             return None                     # nobody's; the close lets it go
         except BlockingIOError:
             pass
-        d = json.loads(os.read(fd, 4096))
+        data = store.read_up_to(fd, _LOCK_MAX + 1)
+        if len(data) > _LOCK_MAX:
+            return None
+        d = json.loads(data)
         sid = d.get("session") if isinstance(d, dict) else None
         return d if isinstance(sid, str) and standing._SID.match(sid) else None
     except (OSError, ValueError, RecursionError):

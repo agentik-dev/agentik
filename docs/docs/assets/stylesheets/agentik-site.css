@@ -143,7 +143,7 @@
   font-size: 2rem;
   letter-spacing: -0.025em;
   line-height: 1.15;
-  margin-bottom: 1rem;
+  margin-bottom: 0.8rem;
 }
 .md-typeset h2 {
   font-weight: 680;
@@ -156,7 +156,6 @@
 }
 .md-typeset h3 { font-weight: 650; font-size: 1.02rem; letter-spacing: -0.01em; margin-top: 1.8rem; }
 .md-typeset h4 { font-weight: 650; font-size: 0.85rem; }
-.md-typeset h1 { margin-bottom: 0.8rem; }
 .md-typeset h1 + p, .md-typeset h1 + .ak-entry-meta + p, .md-typeset .ak-lede { font-size: 0.95rem; color: var(--glass-text-2); line-height: 1.6; }
 .md-typeset h1 + p.ak-entry-meta, .md-typeset h1 + p.ak-view-lede { font-size: inherit; line-height: inherit; }
 

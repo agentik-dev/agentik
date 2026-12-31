@@ -115,6 +115,32 @@ class TestLedgerAndStops(kit.FixtureCase):
         kinds = sorted((c["kind"], c["chain"]) for c in led["chains"])
         self.assertEqual(kinds, [("restart", "alpha-orchestrator")] * 2 + [("stop", "gamma")])
 
+    def test_unicode_separators_in_strings_preserve_ledger_rows_and_line_numbers(self):
+        for sep in ("\u0085", "\u2028", "\u2029"):
+            with self.subTest(sep=sep):
+                label = "first" + sep + "last"
+                rows = [{"session": "s1", "ended": "2026-01-01T00:00:00Z", "project": label},
+                        {"kind": "stop", "chain": "sample", "repo": label}]
+                text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+                with mock.patch.object(sources, "_read_text", return_value=text + "torn\n"):
+                    led = sources.ledger(self.session_root)
+                self.assertIn("s1", led["sessions"])
+                self.assertEqual([(c["repo"], c["line"]) for c in led["chains"]], [(label, 2)])
+                self.assertEqual([e["what"] for e in led["errors"]], ["misshapen: line 3 not JSON"])
+
+    def test_unreadable_ledger_entries_leave_later_chain_evidence_intact(self):
+        for broken in ('{"kind":"restart","kind":"stop","chain":"one"}',
+                       '{"kind":"stop","chain":"one","chain":"two"}',
+                       '{"session":"a","session":"b","ended":"2026-01-01T00:00:00Z"}',
+                       '[' * 10000 + '0' + ']' * 10000):
+            with self.subTest(prefix=broken[:40]):
+                text = broken + '\n{"kind":"restart","chain":"kept"}\n'
+                with mock.patch.object(sources, "_read_text", return_value=text):
+                    led = sources.ledger(self.session_root)
+                self.assertEqual(led["sessions"], {})
+                self.assertEqual([(c["chain"], c["line"]) for c in led["chains"]], [("kept", 2)])
+                self.assertEqual([e["what"] for e in led["errors"]], ["misshapen: line 1 not JSON"])
+
     def test_a_chain_line_keeps_the_launchers_counts(self):
         led = sources.ledger(self.session_root)
         cap = [c for c in led["chains"] if c["kind"] == "restart" and c["to_session"] == kit.sid("stuck-respawn-stall")]
@@ -238,6 +264,15 @@ class TestWakeStoppedPastTheTail(kit.FixtureCase):
         with patch:
             self.assertEqual(sources.wake_stopped(path, self.since()), self.CALL)
         self.assertEqual(counted, [])
+
+    def test_explicit_cache_clear_forces_a_new_read(self):
+        path = self.put_stop_shape({"stop": True})
+        self.assertEqual(sources.wake_stopped(path, self.since()), self.CALL)
+        sources.clear_wake_cache()
+        counted, patch = TestWakePending.counting(self)
+        with patch:
+            self.assertEqual(sources.wake_stopped(path, self.since()), self.CALL)
+        self.assertTrue(counted)
 
     def test_gather_passes_the_wake_stamps_time(self):
         path = self.put_stop_shape({"stop": True})

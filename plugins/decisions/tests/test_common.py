@@ -3,6 +3,8 @@
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import time
 from unittest import mock
@@ -63,3 +65,27 @@ class Write(Hermetic):
     def test_an_unreadable_file_is_a_refusal(self):
         with self.assertRaises(Refusal):
             common.read_text(os.path.join(self.tmp, "absent.md"))
+
+    def test_create_obeys_umask_without_changing_it(self):
+        reference = os.path.join(self.tmp, "reference")
+        with open(reference, "xb"):
+            pass
+        path = os.path.join(self.tmp, "new")
+        with mock.patch.object(os, "umask", side_effect=AssertionError):
+            common.write_text(path, "hello")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), stat.S_IMODE(os.stat(reference).st_mode))
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["new", "reference"])
+
+    def test_unreadable_mode_does_not_default_to_creation_permissions(self):
+        with mock.patch.object(os, "stat", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                common.file_mode(os.path.join(self.tmp, "private"))
+
+    def test_mask_denies_directory_search_but_allows_regular_files(self):
+        path = os.path.join(self.tmp, "new")
+        lib = os.path.dirname(os.path.dirname(common.__file__))
+        subprocess.run([sys.executable, "-B", "-c",
+                        "import sys; from decisions import common; common.write_text(sys.argv[1], 'x')",
+                        path], env={**os.environ, "PYTHONPATH": lib}, umask=0o111, check=True, timeout=10)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o666)
+        self.assertEqual(os.listdir(self.tmp), ["new"])

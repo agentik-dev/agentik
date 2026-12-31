@@ -399,9 +399,9 @@ def _queue(root, at: datetime, tz) -> dict:
                       "what": h["what"],
                       "since": _stamp(datetime.fromtimestamp(since, timezone.utc), tz)
                       if since is not None else None,
-                      **{k: h[k] for k in gate.HOLD_KEYS if _num(h.get(k)) is not None}})
+                      **{k: h[k] for k in gate.LOAD_KEYS if _num(h.get(k)) is not None}})
     res = [{"id": x.get("id"), "repo": Path(x["repo"]).name if isinstance(x.get("repo"), str)
-            else None, **{k: x[k] for k in gate.HOLD_KEYS}}
+            else None, **{k: x[k] for k in gate.LOAD_KEYS if _num(x.get(k)) is not None}}
            for x in st.get("done") or [] if all(_num(x.get(k)) is not None for k in gate.HOLD_KEYS)]
     return {"unread": None, "repos": sorted(out, key=lambda r: r["repo"]), "holds": holds,
             "held": res}

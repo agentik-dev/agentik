@@ -25,33 +25,36 @@ import (
 // nothing it started alive. night.Run keeps its own trap for the night's
 // stop line; both hear the signal and both kill the same registry.
 func Trap(ctx context.Context, reg *effects.Groups) (context.Context, func()) {
-	ctx, cancel := context.WithCancelCause(ctx)
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	done, fired := make(chan struct{}), make(chan struct{})
+	return trapSignals(ctx, reg, ch, func() { signal.Stop(ch) })
+}
+
+// Stop delivery before closing ch. A signal already buffered or being
+// handled wins over normal cancellation, even if teardown starts mid-Kill.
+func trapSignals(ctx context.Context, reg *effects.Groups, ch chan os.Signal, unsubscribe func()) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	unsubscribe = sync.OnceFunc(unsubscribe)
+	exited := make(chan struct{})
+	var fired bool
 	go func() {
-		select {
-		case sig := <-ch:
-			signal.Stop(ch) // once: a second signal is the default's
+		defer close(exited)
+		if sig, ok := <-ch; ok {
+			unsubscribe()
 			reg.Kill(KillGrace)
 			cancel(errors.New("signal:" + signalName(sig)))
-			close(fired)
-		case <-done:
+			fired = true
 		}
 	}()
-	var once sync.Once
-	return ctx, func() {
-		once.Do(func() {
-			signal.Stop(ch)
-			close(done)
-			select {
-			case <-fired:
-				Drain(reg, KillGrace+time.Second)
-			default:
-			}
-			cancel(nil)
-		})
-	}
+	return ctx, sync.OnceFunc(func() {
+		unsubscribe()
+		close(ch)
+		<-exited
+		if fired {
+			Drain(reg, KillGrace+time.Second)
+		}
+		cancel(nil)
+	})
 }
 
 // Signalled is the trapped signal's `signal:<name>`, "" when none came.

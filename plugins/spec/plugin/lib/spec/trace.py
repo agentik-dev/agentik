@@ -204,7 +204,7 @@ def link(test, names, state, numbers):
                 tuple(unknown))
 
 
-def read_tests(folders, cwd=None, onlink=None, top=None):
+def read_tests(folders, cwd=None, onlink=None, top=None, onfile=None):
     """([gherkin.Test], [problem line]) of `folders`, each a (path, named) pair: a default
     folder that does not exist gives nothing, and a named one a Refusal naming the key, its
     folder shown from `cwd` (the working folder where None). `onlink` and `top` are passed
@@ -218,7 +218,7 @@ def read_tests(folders, cwd=None, onlink=None, top=None):
                 raise Refusal("trace: the key features names %s, which is not a folder"
                               % display(folder, cwd))
             continue
-        tests, faults = gherkin.read_folder(folder, onlink, top)
+        tests, faults = gherkin.read_folder(folder, onlink, top, onfile)
         found += tests
         problems += faults
     return found, problems
@@ -423,13 +423,10 @@ def fold(path):
         raise Refusal("trace: %s; `agentik spec render --check` lints the store" % exc)
 
 
-def outcomes_of(found, tests, results):
-    """(states, notes) of the result files `results` read against `tests` and the folders
-    of the `Settings` `found`, as `cucumber.outcomes` gives them; (None, None) with none."""
+def outcomes_of(read, tests, results):
+    """Read reports against the same paths used to parse the tests."""
     if not results:
         return None, None
-    read = [path for folder, _ in found.folders if os.path.isdir(folder)
-            for path in gherkin.feature_paths(folder)]
     return cucumber.outcomes(tests, [(given, cucumber.read(given)) for given in results], read)
 
 
@@ -441,9 +438,10 @@ def proof_view(path, results, cwd=None):
     found = settings(read_text(path), base)
     state = fold(path)
     numbers = accepted(state)
-    tests, problems = read_tests(found.folders, cwd)
+    paths = []
+    tests, problems = read_tests(found.folders, cwd, onfile=lambda _, p, raw: paths.append(p))
     links = [link(test, found.tags, state, numbers) for test in tests]
-    states, notes = outcomes_of(found, tests, results)
+    states, notes = outcomes_of(paths, tests, results)
     return state, links, states, notes, problems
 
 
@@ -469,7 +467,9 @@ def cmd_trace(args, path, out, err):
         tests, problems = gherkin.read_folder(folder, refuse, base)
         read = [folder] if os.path.isdir(folder) else []
     else:
-        tests, problems = read_tests(found.folders, onlink=refuse, top=base)
+        paths = []
+        tests, problems = read_tests(found.folders, onlink=refuse, top=base,
+                                     onfile=lambda _, p, raw: paths.append(p))
         read = [folder for folder, _ in found.folders if os.path.isdir(folder)]
     problems = refused + problems
     links = [link(test, found.tags, state, numbers) for test in tests]
@@ -481,7 +481,7 @@ def cmd_trace(args, path, out, err):
             err.write(relative(problem, base) + "\n")
         no_scenario(read, tests, base, err)
         return 1
-    states, notes = outcomes_of(found, tests, results)
+    states, notes = outcomes_of(paths, tests, results)
     for problem in problems:
         err.write(relative(problem, base) + "\n")
     for note in notes or ():

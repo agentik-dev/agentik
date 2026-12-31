@@ -12,9 +12,9 @@ import json
 import os
 import shutil
 import subprocess
-import time
 from unittest import mock
 
+from tests.lock_wait import waiting_writer
 from tests.test_s2_intake import LAUNCHER, desk, module
 from tests.test_s4a_allocation_fixture import PROPOSALS
 from tests.test_s4a_allocation_write import Desk
@@ -333,9 +333,7 @@ class AtOnce(Raise):
         fd = os.open(self.plog, os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            p = self.started(self.repo)
-            time.sleep(0.5)
-            self.assertIsNone(p.poll())
+            p = waiting_writer(self, DATE, *self.ARGV)
             self.assertEqual(self.read(self.plog), before)
         finally:
             os.close(fd)
@@ -372,9 +370,7 @@ class AtOnce(Raise):
         fd = os.open(self.plog, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            p = bounded(self, self.started(self.repo))
-            time.sleep(0.5)
-            self.assertIsNone(p.poll())
+            p = bounded(self, waiting_writer(self, DATE, *self.ARGV))
             os.unlink(self.plog)
         finally:
             os.close(fd)

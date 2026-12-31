@@ -6,7 +6,7 @@
 {% extends "main.html" %}
 {% block content %}
   <div class="ak-home">
-    {% set parts = page.content.split("<!-- journal: newest -->") %}
+    {% set parts = page.content.split("<!-- journal: newest -->", 1) %}
     {{ parts[0] }}
     {% if parts | length > 1 %}
       {% include "partials/ak-newest.html" %}

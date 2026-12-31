@@ -82,13 +82,15 @@ class Shape(unittest.TestCase):
 
     def test_headings_equal(self):
         def heads(path):
-            return [l for l in read(path).split("\n") if l.startswith("## ")]
+            return [line for line in read(path).split("\n") if line.startswith("## ")]
         self.assertEqual(heads(SOURCE), heads(README))
 
     def test_references_linked(self):
+        target = "https://github.com/agentik-dev/agentik/blob/main/plugins/respeak/docs/references.md"
+        self.assertTrue(os.path.isfile(os.path.join(ROOT, "docs", "references.md")))
         for path in (SOURCE, README):
             with self.subTest(path=os.path.relpath(path, ROOT)):
-                self.assertTrue("(/docs/references.md)" in read(path), "no link to docs/references.md")
+                self.assertIn(f"]({target})", read(path))
 
     def test_no_sibling_path_or_other_sibling(self):
         for path in (SOURCE, README):

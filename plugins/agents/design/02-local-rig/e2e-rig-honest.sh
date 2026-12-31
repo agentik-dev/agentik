@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # Honest cross-agent test: a SEAT main (haiku) really delegates to two local subagents whose system
 # prompts differ from the first token (same 3 tools), A -> B -> A, on each backend in turn.

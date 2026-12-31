@@ -20,22 +20,91 @@ never replaces the pinned brief. Each private assignment has a separate gate add
 Checkpoint and exit capture jobs for that address and checkout. The supervisor
 reads the queue first, then checks notices against completed results without
 consuming them. This includes jobs that finish before the first checkpoint.
+In a marked child the prompt and tool hooks read the session's own inbox
+and leave the private chain notices in place for the supervisor, even
+when a notice is more than a day old.
 Reports keep the original job ID, branch and commit. New jobs appear only
 after the supervisor saves the updated binding. Reports recheck the binding
 and each pinned job. A changed result is unavailable until the next read.
-A changed binding invalidates the report. A finished job says
+A changed binding invalidates the report. A dropped job, retry metadata
+or an interruption inconsistent with the exit code produces a mismatch.
+The report withholds the exit code in those cases. A finished job says
 nothing about a newer commit. The routing fixture starts two generations
 of disposable children with inherited queue variables. Each child queues a
 synthetic job under its own environment. No runner executes these commands.
 The supervisor refuses a different state directory or a conflicting session.
+For a marked child, gate submission checks the current assignment and
+generation before entering the queue and again under the queue lock.
+Each check verifies the brief and any saved progress against the binding,
+then reads the binding again. Before a checkpoint, progress belongs to the
+previous generation. After a checkpoint it belongs to the current one.
+It requires the same checkout, working directory and private chain, and a
+branch with a known commit. The assignment records a digest of the working
+directory path for this comparison. An explicit session destination is
+incompatible with private routing.
+
+The supervisor holds an exclusive lock on the active marker while the binding
+can admit jobs. A failed transition that invalidates the claim releases that
+lock even if the saved binding still says jobs are allowed. The marker stays
+in place for reconciliation. The child inherits only the checkout lock. Each job admission
+checks the marker lock after reading the binding. Losing the supervisor before
+this check blocks new jobs and leaves the marker for reconciliation. A crash
+after admission can still leave a published job outside the saved record.
+
+A private submission holds a shared lock on its assignment directory
+from the final routing check through publication. Rotation, completion and
+the final stop take an exclusive lock before the last job read and keep it
+until the binding is saved. If publication is in progress, retry the final
+transition when the submission returns. Before requesting a retry of
+rotation or completion, the supervisor checks the child and terminal.
+It also checks them when a changed snapshot or an unexpected phase
+blocks a transition for the current claim. Restoring the snapshot
+cannot reopen job admission after a detected loss.
+A failed exit, a lost terminal or a stop blocks new submissions even
+while the earlier job is being published. These checks cover cooperating
+callers. They cannot recall an accepted job or detect every supervisor crash.
+
+Private submissions keep the original result even on a timeout under load.
+The gate cannot automatically retry on behalf of a generation that may
+already have ended. A new attempt requires a new submission from an active
+assignment. Ordinary queue submissions keep their existing retry policy.
+
+The cooperating child environment also marks the private assignment.
+In that environment, Session refuses queue checkpoints and direct Session
+commits before reading a message, staging files or scheduling a check.
+Session also refuses `charter open` and `charter close`, including adoption,
+replacement and a named close. This keeps private goals and exit text out
+of queue records. A private child cannot
+start the unattended queue. Charter checks, listings, unattended status
+and reports remain available. The parent can commit after stopping.
+These restrictions cover cooperating Session commands only. They cannot
+prevent independent Git commands.
+
+The marked child's `session rules` directs it to pause at completion.
+In the hook fixtures, start, budget and automatic compaction messages
+use the private supervisor for checkpoints. A parked charter cannot
+trigger a queue restart at Stop. A private tool call cannot confirm one.
+Codex meter instructions also direct private checkpoints to the supervisor.
+Implicit resume inspection and successor reports cannot select the newest
+charter or use an inherited queue handoff. An explicit
+`resume --inspect --handoff FILE` remains available for read-only inspection.
+The marker only restricts commands. It grants no access and cannot establish
+that a host retained the environment.
 
 In the interactive fixture the adapter supplies a terminal descriptor.
 The supervisor checks the device, terminal attributes and hangup status
 before saving the start record, again immediately before launching the
-child and after a successful child exit. It checks again after saving the
-successor or completion record, before releasing a claim or allowing
-cleanup. A change during either write requires an explicit stop. A failed
-stop write leaves the private marker for reconciliation.
+child and after a successful child exit. Before sending the brief and
+after receiving confirmation, it checks that the same terminal remains
+connected. It checks the connection again after saving the acknowledgement
+and before and after saving private progress. After saving the acknowledgement
+or checkpoint it also checks the child. An unsuccessful exit during either
+write closes job admission and requires an explicit stop. A lost or replaced
+terminal requires a stop. The child can change settings while it runs.
+After saving a successor or completion record, the supervisor checks all
+settings before releasing a claim or allowing cleanup. A change during
+either write requires an explicit stop. A failed stop write leaves the
+private marker for reconciliation.
 The adapter can still stop the assignment. The supervisor never resets
 terminal settings. Tests use a disposable terminal and a cooperating
 interpreter. They leave the parent terminal and keyboard modes alone.

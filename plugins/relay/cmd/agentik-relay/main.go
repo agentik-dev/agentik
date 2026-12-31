@@ -942,6 +942,14 @@ type readOnlyLedger struct{ effects.Ledger }
 
 func (readOnlyLedger) Append(string, map[string]any) error { return nil }
 
+// Use the signal context for remote reads without changing injected Git implementations.
+func withRemoteContext(ctx context.Context, fx effects.Effects) effects.Effects {
+	if g, ok := fx.Git.(effects.OSGit); ok {
+		fx.Git = g.WithRemoteContext(ctx)
+	}
+	return fx
+}
+
 // withGroups is fx with reg as its group registry, the one the verb's trap
 // kills (AR17C, ADV10-5): its Groups and, when it is the machine's shell,
 // the shell's, so every measured line registers before it starts.
@@ -988,7 +996,7 @@ func usage(w io.Writer) {
   serve   <checkout> --profile service --foreground  run a checkout's service session
   ps      [--json]                    the service sessions, one row per chain
   say     <chain> <text>              leave the owner's message for a chain's service session
-  stop    <chain> [--now] [--wait]    ask a chain's service session to stop
+  stop    <chain> [--now] [--wait[=SECONDS]]  ask a chain's service session to stop
   kill    [<row>]                     stop a row now
   gate    <row>                       the gate by hand
   clean   --merged                    remove the worktrees of merged rows
@@ -1015,13 +1023,20 @@ func servePass(args []string) bool {
 	case "serve", "ps", "say":
 		return true
 	case "stop":
-		n := 0
+		var chain, now, wait bool
 		for _, a := range args[1:] {
-			if !strings.HasPrefix(a, "-") {
-				n++
+			switch {
+			case a == "--now" && !now:
+				now = true
+			case (a == "--wait" || strings.HasPrefix(a, "--wait=")) && !wait:
+				wait = true
+			case !strings.HasPrefix(a, "-") && !chain:
+				chain = true
+			default:
+				return false
 			}
 		}
-		return n == 1
+		return chain
 	}
 	return false
 }
@@ -1136,7 +1151,7 @@ func gateVerb(args []string, stdout, stderr io.Writer) int {
 	reg := &effects.Groups{}
 	ctx, stop := night.Trap(context.Background(), reg)
 	defer stop()
-	fx := withGroups(effectsFor(state, "hand"), reg)
+	fx := withRemoteContext(ctx, withGroups(effectsFor(state, "hand"), reg))
 	defer night.WatchGroups(fx, reg, state, "hand", "")()
 	root, err := fx.Git.Root(repo)
 	if err != nil {
@@ -1586,6 +1601,7 @@ func runVerb(args []string, stdout, stderr io.Writer) int {
 		return finish(exitUsage, fmt.Errorf("the plan is not valid: %s", strings.Join(problems, "; ")))
 	}
 	// Packets are files in this working tree, else the root: read from disk.
+	fx = withRemoteContext(ctx, fx)
 	disk := fx
 	disk.FS = effects.OSFS{}
 	for i := range p.Rows {

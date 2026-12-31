@@ -239,6 +239,37 @@ class TestHeadlessSwarmAndSubagentHierarchy(AgyFixtureMixin, kit.FixtureCase):
             fh.write(" 9200     1       15:00 agy -r %s\n" % CID_COORD)
         return ["--ps", ps_file, "--now", NOW_ISO]
 
+    def test_parallel_subagent_results_match_call_ids_in_reverse_order(self):
+        path = self.write_transcript(CID_COORD, [
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "invoke_subagent", "id": "one", "args": {"Role": "first", "Model": "a"}},
+                {"name": "invoke_subagent", "id": "two", "args": {"Role": "second", "Model": "b"}},
+            ]},
+            {"type": "GENERIC", "tool_call_id": "two", "content": json.dumps({"conversationId": CID_SUB_DONE})},
+            {"type": "GENERIC", "content": json.dumps({"conversationId": CID_W_WAIT, "toolCallId": "other"})},
+            {"type": "GENERIC", "content": json.dumps({"conversationId": CID_SUB_RUN, "toolCallId": "one"})},
+        ])
+        children = sources.agy_transcript(path)["spawned_children"]
+        self.assertEqual({c["cid"]: (c["name"], c["model"]) for c in children},
+                         {CID_SUB_DONE: ("second", "b"), CID_SUB_RUN: ("first", "a"),
+                          CID_W_WAIT: ("subagent", None)})
+
+    def test_keyed_results_span_planners_without_taking_legacy_roles(self):
+        path = self.write_transcript(CID_COORD, [
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "invoke_subagent", "callId": "one", "args": {"Role": "first"}},
+            ]},
+            {"type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "invoke_subagent", "args": {"Role": "legacy"}},
+            ]},
+            {"type": "GENERIC", "call_id": "other", "content": json.dumps({"conversationId": CID_W_WAIT})},
+            {"type": "GENERIC", "call_id": "one", "content": json.dumps({"conversationId": CID_SUB_DONE})},
+            {"type": "GENERIC", "content": json.dumps({"conversationId": CID_SUB_RUN})},
+        ])
+        children = sources.agy_transcript(path)["spawned_children"]
+        self.assertEqual({c["cid"]: c["name"] for c in children},
+                         {CID_SUB_DONE: "first", CID_SUB_RUN: "legacy", CID_W_WAIT: "subagent"})
+
     def test_nested_workers_hide_killed_by_default_and_show_under_all(self):
         hooks = self.agy_only_hooks()
         with mock.patch.dict(os.environ, {"AGENTIK_SESSION_STATE": os.path.join(self.tmp, "no-session"),
@@ -580,6 +611,13 @@ class TestMultiBucketQuotasAndAsyncRefresh(AgyFixtureMixin, kit.FixtureCase):
         super().setUp()
         self.setup_agy_roots()
 
+    def test_quota_thresholds_preserve_distinct_weekly_and_short_bands(self):
+        for short, week, band in ((0.92, 0, "reserve"), (0.82, 0, "conserve"), (0.65, 0, "paced"),
+                                  (0, 0.65, "steady"), (0, 0.85, "conserve"), (0, 0.95, "reserve")):
+            with self.subTest(short=short, week=week):
+                bucket = sources.classify_quota_bucket("k", "K", short, None, week, None, NOW)
+                self.assertEqual(bucket["band"], band)
+
     def test_merges_gemini_3p_and_claude_code_across_session_roots_and_bands(self):
         # Set up `agentik-session` + legacy sibling folder (`roots.SESSION_OLD`) with fresher measure.json
         parent_state = os.path.join(self.tmp, "dual-state")
@@ -668,6 +706,24 @@ class TestMultiBucketQuotasAndAsyncRefresh(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual(got[0]["band"], "reserve")
         self.assertIsNone(got[0]["used_5h"])
         self.assertIn("5h: n/a", cli.report.fmt_quota_metrics(got[0]))
+
+    def test_background_refresh_guard_failure_is_visible(self):
+        path = self.write_usage()
+        os.utime(path, (NOW - 600, NOW - 600))
+        args = cli.build_parser().parse_args(["watch"])
+        state = {}
+        with mock.patch.object(sources, "refresh_agy_usage", side_effect=guard.GuardError("refused")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(watch.maybe_refresh_usage(args, self.harness_root, NOW, state))
+            state["refresh_thread"].join(timeout=scaled(2.0))
+        self.assertIn("usage refresh failed: refused", err.getvalue())
+
+    def test_saved_ps_excludes_refresh_even_with_usage_opt_in(self):
+        args = cli.build_parser().parse_args(["watch", "--ps", self.ps_path])
+        with mock.patch.dict(os.environ, AGENTIK_OBSERVER_REFRESH_USAGE="1"), \
+                mock.patch.object(sources, "agy_usage") as read:
+            self.assertFalse(watch.maybe_refresh_usage(args, self.harness_root, NOW, {}))
+        read.assert_not_called()
 
     def test_watch_background_refresh_is_non_blocking_and_throttled(self):
         upath = self.write_usage(rem_5h=0.80, rem_7d=0.90)

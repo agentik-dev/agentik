@@ -83,6 +83,19 @@ class GatesWalkThePlugin(unittest.TestCase):
         before = os.getcwd()
         self.addCleanup(os.chdir, before)
         os.chdir(self.tmp)
+        os.makedirs("scripts", exist_ok=True)
+        self.put("scripts/readme-render", "")
+        self.put("plugin/lib/agentik-decisions", "")
+
+    def test_syntax_checks_scripts_without_extensions(self):
+        for name in ("scripts/readme-render", "plugin/lib/agentik-decisions"):
+            with self.subTest(name=name):
+                self.put(name, "def broken(:\n")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(gates.syntax_gate(), 1)
+                self.assertIn(name, err.getvalue())
+                self.put(name, "")
 
     def put(self, name, text):
         with open(os.path.join(self.tmp, name), "w", encoding="utf-8") as handle:
@@ -113,6 +126,8 @@ class GatesWalkThePlugin(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gates.pyflakes_gate(), 0)
         self.assertIn(os.path.join("plugin", "lib"), walked)
+        self.assertIn("scripts/readme-render", walked)
+        self.assertIn("plugin/lib/agentik-decisions", walked)
 
     def test_no_shebang_gate_remains(self):
         self.put("skips.allow", "1 pyflakes absent\n")

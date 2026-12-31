@@ -1010,6 +1010,32 @@ def environment_now(tree, env, barrier, drop=()):
     return environment(env, barrier, checkouts, tree, drop, note=lambda text: None)
 
 
+def _proof_identity(repo, tree, registration):
+    """Observe the gate's own linked checkout, without opening its working pointer.
+    The caller supplies the registration lookup. The private paths must be stable
+    during each observation.
+    """
+    def directory(path):
+        info = os.lstat(path)
+        if not stat.S_ISDIR(info.st_mode):
+            raise CheckoutError(1, "missing checkout directory: " + path)
+        return info.st_dev, info.st_ino, info.st_uid
+
+    try:
+        common, working = directory(repo), directory(tree)
+        pointer = os.lstat(os.path.join(tree, ".git"))
+        if not stat.S_ISREG(pointer.st_mode):
+            raise CheckoutError(1, "expected a regular checkout pointer")
+        metadata, top = registration(repo, tree)
+        if top != tree:
+            raise CheckoutError(1, "unexpected registered working directory")
+        return (metadata, top, common, working, directory(metadata),
+                pointer.st_dev, pointer.st_ino, pointer.st_uid, pointer.st_size,
+                pointer.st_mtime_ns, pointer.st_ctime_ns)
+    except (OSError, ValueError) as err:
+        raise CheckoutError(1, "cannot verify checkout registration: %s" % err) from err
+
+
 class Checkout:
     """A checkout that was made: `root`, `name`, `path` (its folder), `repo`, `tree`, `sha`,
     `main` (the pinned commit), `common` (the source's common directory), `checkouts` (the
@@ -1023,32 +1049,55 @@ class Checkout:
         self.common, self.checkouts = source["common"], source["checkouts"]
         self.empty_tree, self.venvs, self._note = None, {}, note
         self.shallow = ("false", None)      # as `make` leaves it: `_fill` reads it again
+        self._registration = self._identity = None
+
+    def proof_args(self):
+        """Check the original registration afresh before a proof observation."""
+        if self._registration is None:
+            return ()
+        current = _proof_identity(self.repo, self.tree, self._registration)
+        if current != self._identity:
+            raise CheckoutError(1, "checkout registration or working pointer changed")
+        return NAMED + current[0], "--work-tree=" + self.tree
+
+    def revision(self, rev, env):
+        """A revision for the check record. An unreadable revision proves nothing."""
+        code, out, _ = _git(self.tree, *self.proof_args(), "rev-parse", "-q", "--verify", rev,
+                            env=land.git_env(env))
+        return out if not code and out else None
 
     def environment(self, env, barrier, drop=(), scan=False):
         """`environment` of a check here, or of a scan with `scan`."""
         return environment(env, barrier, self.checkouts, self.tree, drop,
                            self.empty_tree if scan else None, self._note)
 
-    def changed(self):
+    def changed(self, *, starting=False):
         """What is no longer as `make` left it, a line each, [] where nothing is: HEAD at `sha`,
         main at `main`, each tracked file and the index as HEAD has them, no untracked file but one
         that a `.gitignore` here names (never `.git/info/exclude`, nor a file of the user's), and no
         index entry marked so that git hides its change, and the repository shallow as `make` left
         it: a shallow file narrows what a range reads, and no `status` says it. No folder here is
         the user's, so an untracked `.venv` counts too. What cannot be read is a line as well,
-        never nothing."""
+        never nothing. A registration failure before the check starts (`starting`)
+        stops the check instead of recording an unclean result."""
+        try:
+            selected = self.proof_args()
+        except CheckoutError as err:
+            if starting:
+                raise
+            return ["cannot be read: %s" % err]
         env, out = environment(os.environ, None, ()), []
 
         def ask(*args, ok=(0,)):
-            code, said, err = _git(self.tree, *args, env=env)
+            code, said, err = _git(self.tree, *selected, *args, env=env)
             if code not in ok:
                 raise CheckoutError(1, "git %s exit %d: %s" % (args[0], code, err))
             return code, said.splitlines()
 
         try:
             for name, want in (("HEAD", self.sha), ("refs/heads/main", self.main)):
-                code, now, _ = _git(self.tree, "rev-parse", "-q", "--verify", name + "^{commit}",
-                                    env=env)
+                code, now, _ = _git(self.tree, *selected, "rev-parse", "-q", "--verify",
+                                    name + "^{commit}", env=env)
                 if code != 0 or now != want:
                     out.append("%s is %s, not %s" % (name, now if code == 0 else "unreadable",
                                                      want))
@@ -1061,7 +1110,7 @@ class Checkout:
                     ask("ls-files", "--others", "--exclude-per-directory=.gitignore")[1]]
             out += ["marked in the index: " + ln for ln in ask("ls-files", "-v")[1]
                     if ln[:1] == "S" or ln[:1].islower()]
-            now = self.shallow_now(env)
+            now = self.shallow_now(env, selected)
             if now != self.shallow:
                 out.append("shallow is %s, not %s as made" % (_shallow_said(now),
                                                              _shallow_said(self.shallow)))
@@ -1069,11 +1118,13 @@ class Checkout:
             out.append("cannot be read: %s" % err)
         return out
 
-    def shallow_now(self, env):
+    def shallow_now(self, env, selected=None):
         """(git's answer, in the checkout, to whether the repository is shallow; the bytes of
         the repository's `shallow` file, None where there is none). Raises `CheckoutError` or
         `OSError` where either cannot be read."""
-        code, said, err = _git(self.tree, "rev-parse", "--is-shallow-repository", env=env)
+        if selected is None:
+            selected = self.proof_args()
+        code, said, err = _git(self.tree, *selected, "rev-parse", "--is-shallow-repository", env=env)
         if code != 0:
             raise CheckoutError(1, "git rev-parse exit %d: %s" % (code, err))
         try:
@@ -1136,11 +1187,12 @@ def _read_source(source, sha, main, env):
             "main_checkout": main_checkout, "checkouts": checkouts}
 
 
-def make(source, sha, main, state, gid=None, links=None, note=None, env=None):
+def make(source, sha, main, state, gid=None, links=None, note=None, env=None, *, registration=None):
     """The `Checkout` of `sha`, with main pinned at `main`, made from the repository that the
     folder `source` is in, under the gate whose state root is `state`. `links(tree)` gives the
     names of the virtualenvs to copy, read from the checkout's own files. The caller removes it.
-    Raises `CheckoutError`; a cut raised while it is made removes the folder and goes on."""
+    Optional registration(repo, tree) returns the registered Git directory and working
+    top for proof reads or raises CheckoutError. A cut during creation removes the folder."""
     held = os.environ if env is None else env
     genv = environment(held, None, ())
     read = _read_source(source, sha, main, genv)
@@ -1165,6 +1217,9 @@ def make(source, sha, main, state, gid=None, links=None, note=None, env=None):
     try:
         at("folder")
         _fill(made, read, links, genv, note)
+        if registration is not None:
+            made._identity = _proof_identity(made.repo, made.tree, registration)
+            made._registration = registration
     except BaseException as err:
         made.remove()
         if isinstance(err, OSError):

@@ -105,7 +105,9 @@ from typing import Callable
 from agentik_term import term
 from . import install
 from . import machine
+from .config import PRIVATE_MARK as PRIVATE_MARK
 from . import state as statefile
+from . import store
 
 ID = re.compile(r"^\d{8}-\d{6}-[1-9]\d{0,11}\Z")
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")     # hooks._SID's pattern (a test pins it)
@@ -192,9 +194,9 @@ STOP_LINES = (b"bounded: stop: lock", b"bounded: stop: load", b"bounded: stop: w
 PYTEST_TIMEOUT = re.compile(rb"^(?:\++ Timeout \++|E? *Failed: Timeout >.*)$", re.M)
 NOT_FLAKE = (b"--- FAIL", b"AssertionError", b"WARNING: DATA RACE")
 RED_KEYS = ("ceiling", "alongside")     # a red that ran, after MEASURE_KEYS (hw5 F3)
-MARK_KEYS = ("flake", "rerun", "rerun_of", "dropped", "over", "guard_unread", "would_hold",
-             "load_held", "load_most")
-HOLD_KEYS = MARK_KEYS[-2:]  # sq1 I2: the seconds held for load and the highest judged load
+HOLD_KEYS = ("load_held", "load_most")  # Required pair, including results from older runners.
+LOAD_KEYS = ("load_alone", "load_alone_no_jobs") + HOLD_KEYS
+MARK_KEYS = ("flake", "rerun", "rerun_of", "dropped", "over", "guard_unread", "would_hold") + LOAD_KEYS
 CLASS_KEYS = ("cpu", "mem_mb")          # an entry's class, after the pin's keys (hw6 B1, R1)
 HISTORY = 5                             # the results of one folder and command a class reads
 MEM_PLUS = 1.25                         # a peak's, or a JVM heap's, grant: it plus a quarter
@@ -355,19 +357,27 @@ def _write_private(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def unique_object(pairs):
+    """Reject ambiguous evidence before a later JSON field can replace an earlier one."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate field in JSON record")
+    return obj
+
+
 def _load(path: Path, strict: bool = False) -> dict | None:
     """The file's mapping, or None. hw6 B6: with `strict`, a file that is there and cannot be
     read, or that is no JSON mapping (fix 1, F3), raises GateError, so an unreadable gate is
     told from an empty one."""
     try:
-        d = json.loads(Path(path).read_text())
+        d = json.loads(Path(path).read_text(), object_pairs_hook=unique_object)
     except FileNotFoundError:
         return None
     except OSError as err:
         if strict:
             raise GateError(f"{path}: {err.strerror or err}") from err
         return None
-    except ValueError as err:
+    except (ValueError, RecursionError) as err:
         if strict:
             raise GateError(f"{path}: it does not parse ({err})") from err
         return None
@@ -542,19 +552,25 @@ def clean_tree(repo: str) -> str | None:
     return _tree(repo) if _dirty(repo) == 0 else None
 
 
+def _branch_name(ref: str) -> str | None:
+    """Strip only Git's branch namespace. Abbreviations depend on unrelated tags."""
+    if ref.startswith("refs/heads/"):
+        return ref.removeprefix("refs/heads/") or None
+    return None
+
+
 def _branch(repo: str) -> str | None:
-    """`git -C <repo> symbolic-ref --short -q HEAD`, run as `_head` runs git: the checked-out
+    """`git -C <repo> symbolic-ref -q HEAD`, run as `_head` runs git: the checked-out
     branch, else None (a detached head, no work tree, git failing; packet rw3, R3). Never
     raises."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        p = subprocess.run(["git", "-C", repo, "symbolic-ref", "--short", "-q", "HEAD"],
+        p = subprocess.run(["git", "-C", repo, "symbolic-ref", "-q", "HEAD"],
                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=GIT_WAIT)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    out = p.stdout.strip() if p.returncode == 0 else ""
-    return out or None
+    return _branch_name(p.stdout.removesuffix("\n")) if p.returncode == 0 else None
 
 
 def top_level(repo: str) -> str:
@@ -887,9 +903,9 @@ def sitting_closed(root, sid) -> bool:
     return isinstance(conf, dict) and conf.get("marker_sha256") == hashlib.sha256(raw).hexdigest()
 
 
-def open_jobs(root, name: str) -> list[dict]:
+def open_jobs(root, name: str, *, strict: bool = False) -> list[dict]:
     """The queued and running entries addressed to the chain, oldest first."""
-    return [e for e in entries(root) if e.get("chain") == name]
+    return [e for e in entries(root, strict=strict) if e.get("chain") == name]
 
 
 def chain_count(root, name: str) -> int:
@@ -937,8 +953,10 @@ def _open_text(root, es: list[dict], now, alive=_alive) -> str | None:
             f"{'is' if n == 1 else 'are'} open: " + "; ".join(parts) + more)
 
 
-def gate_words(n: int) -> str:
+def gate_words(n: int | None) -> str:
     """design/31 item 13's words for the CHECKPOINT line and the close."""
+    if n is None:
+        return "gate job count unknown. Check the queue before relying on the handoff"
     return (f"{n} gate {'job is' if n == 1 else 'jobs are'} open and cross to the successor: "
             "do not wait for them")
 
@@ -1156,6 +1174,10 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
     address = chain_for(root, env, caller, named)
     branch = _branch(real) if address else None
     expected = _head(real) if branch else None
+    private = bool(env.get(PRIVATE_MARK))
+    # The gate can finish after the private generation has closed. Its
+    # automatic retry has no assignment claim and would miss final capture.
+    may_rerun = rerun and not private
 
     def build(gid):
         entry = {"id": gid, "repo": real, "command": list(command), "env": kept,
@@ -1173,11 +1195,32 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
             entry["top"] = top
         entry.update(cls)
         entry.update({k: True for k, on in (("priority", priority), ("light", light),
-                                            ("may_rerun", rerun), ("reclaim", reclaim)) if on})
+                                            ("may_rerun", may_rerun), ("reclaim", reclaim)) if on})
         if names:
             entry["withheld"] = names
         return entry
-    return _write_entry(root, now, build, unless)
+
+    if not private:
+        return _write_entry(root, now, build, unless)
+
+    from contextlib import ExitStack
+    from . import assignment
+
+    def check_route(publication=None):
+        if (not address or not expected or chain_for(root, env, caller, named) != address
+                or not assignment.accepts_job(Path(root), real, env, address, publication=publication)):
+            raise GateError("Cannot verify the private assignment and job destination.")
+
+    check_route()
+    with ExitStack() as publication:
+        def private_probe():
+            # Recheck after waiting for queue.lock and probing the slot. Keep
+            # admission open until the entry is published or the write fails.
+            held = unless() if unless is not None else None
+            check_route(publication)
+            return held
+
+        return _write_entry(root, now, build, private_probe)
 
 
 def _withheld_names(e: dict) -> list[str]:
@@ -1472,7 +1515,7 @@ def open_entry(root, repo, command, tree, alive=_alive, to=None,
 def entries(root, strict: bool = False) -> list[dict]:
     """The queue, oldest (lowest counter) first; a file that does not parse is skipped. With
     `strict` (hw6 B6) a queue, a gate folder or an entry file (fix 1, F3) that cannot be read
-    or parsed raises GateError."""
+    or parsed, or a record with an ID different from its filename, raises GateError."""
     out = []
     if strict:
         _listdir(gate_dir(root), strict)
@@ -1482,8 +1525,14 @@ def entries(root, strict: bool = False) -> list[dict]:
         if not ID.match(stem):
             continue
         e = _load(_queue(root) / name, strict)
-        if e is not None and e.get("id") == stem:
-            out.append(e)
+        if e is None:                 # completion can remove the file after the listing
+            continue
+        if e.get("id") != stem:
+            if strict:
+                raise GateError(f"gate job {stem}: entry ID does not match its filename. "
+                                "Reconcile the queue before retrying")
+            continue
+        out.append(e)
     return sorted(out, key=lambda e: _counter(e["id"]))
 
 
@@ -1945,7 +1994,8 @@ def _target_read(fx: Fx, e: dict) -> None:
         return
     e["target"] = None
     try:
-        if os.path.isfile(store_path(fx.env)):
+        path = _optional_store(fx.env)
+        if path and os.path.isfile(path):
             from agentik_core import state_db
             e["target"] = state_db.gate_target(e.get("repo"))
     except Exception as err:                            # noqa: BLE001 (a null, never a job's)
@@ -1999,7 +2049,7 @@ def _marks(e: dict) -> dict:
     if isinstance(w, dict) and w:
         out["would_hold"] = dict(w)
     if all(_number(e.get(k)) for k in HOLD_KEYS):       # sq1 I2: only an entry held for load
-        out.update({k: e[k] for k in HOLD_KEYS})
+        out.update({k: e[k] for k in LOAD_KEYS if _number(e.get(k))})
     return out
 
 
@@ -2144,8 +2194,17 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
 
 def store_path(env) -> str:
     """The machine's store (hq ADR 138), where the `work` verbs resolve it."""
-    from agentik_core import work_cli           # here, never at import: a hook imports this module
-    return work_cli._default_db_path(env)
+    from agentik_core import state_db          # here, never at import: a hook imports this module
+    return state_db.default_path(env)
+
+
+def _optional_store(env):
+    """An unconfigured checkout has no store for a job, status or doctor to consult."""
+    from agentik_core import state_db
+    try:
+        return store_path(env)
+    except state_db.Unavailable:
+        return None
 
 
 def store_version(path: str) -> int | None:
@@ -2157,11 +2216,7 @@ def store_version(path: str) -> int | None:
             return None
     except (FileNotFoundError, NotADirectoryError):
         return None
-    conn = state_db.open(path, readonly=True)
-    try:
-        return state_db.schema_version(conn)
-    finally:
-        conn.close()
+    return state_db.version(path)
 
 
 def _store_row(root, fx: Fx, result: dict, target=None) -> None:
@@ -2169,9 +2224,8 @@ def _store_row(root, fx: Fx, result: dict, target=None) -> None:
     was written from, where the store stands already at this module's schema; with no store
     nothing is made or said. `target` is the job's repository as `_target_read` left it: no git
     runs here, and a row whose repository is None has it from the next import. The store never
-    changes a job: whatever it raises is one line of the job's log, and `gate import-results`
-    mends the row. An older store is not moved here, since the move may hold the runner for 30 s
-    of git (`state_db.MIGRATE_BUDGET`). Its end, failed or not, is the job's `STORE_ENDED` file,
+    changes a job: whatever it raises is one line of the job's log. After activation,
+    `gate import-results` mends the row. Its end, failed or not, is the job's `STORE_ENDED` file,
     which `_store_ended` waits for; a runner that dies here leaves none, and the next one tells
     the job (`_tell_untold`)."""
     gid = result["id"]
@@ -2192,14 +2246,16 @@ def _store_row(root, fx: Fx, result: dict, target=None) -> None:
 
 
 def _upsert_row(root, fx: Fx, result: dict, target) -> None:
-    path = store_path(fx.env)
+    path = _optional_store(fx.env)
+    if path is None:
+        return
     version = store_version(path)
     if version is None:
         return
     from agentik_core import state_db
-    if version != state_db.SCHEMA_VERSION:
-        raise state_db.Unavailable(f"schema version {version}, not {state_db.SCHEMA_VERSION}"
-                                   if version else "the file holds no schema")
+    if not version:
+        raise state_db.Unavailable("the file holds no schema")
+    state_db._current(version)
     conn = state_db.open(path)
     try:
         state_db.upsert_gate_result(conn, result, result_path(root, result["id"]),
@@ -2214,14 +2270,15 @@ def import_results(root, env) -> int:
     made, where there is none."""
     from agentik_core import state_db
     import sqlite3
-    path = store_path(env)
+    path = "store"
     try:
+        path = store_path(env)
         if not store_version(path):
             raise GateError(f"no store at {path}; `agentik work import-rows` makes it")
-        if not gate_dir(root).is_dir():
-            return 0
         conn = state_db.open(path)
         try:
+            if not gate_dir(root).is_dir():
+                return 0
             return state_db.import_results(conn, gate_dir(root))
         finally:
             conn.close()
@@ -2319,8 +2376,8 @@ def _read_store(env, limit: float, read, opening: float | None = None) -> tuple 
     import threading
     until = time.monotonic() + limit
     try:
-        path = store_path(env)
-        if not stat.S_ISREG(os.stat(path).st_mode):
+        path = _optional_store(env) if opening is None else store_path(env)
+        if path is None or not stat.S_ISREG(os.stat(path).st_mode):
             return None
         if os.path.islink(path):
             return None, f"{path} is a link"
@@ -2892,7 +2949,7 @@ def _forget(s: _Set, ids: set) -> None:
         del s.load_holds[k]
 
 
-def _load_pass(s: _Set, gid, now, judged=None) -> None:
+def _load_pass(s: _Set, gid, now, judged=None, *, alone=False) -> None:
     """sq1 I2: one pass's word on entry `gid`'s hold for load. The seconds from a pass that held
     it for load to the next pass are its seconds held; `judged`, the judged load of a pass that
     holds it, else None, which ends the run of holds; the highest judged load is kept."""
@@ -2900,17 +2957,28 @@ def _load_pass(s: _Set, gid, now, judged=None) -> None:
     if m is None:
         if judged is None:
             return
-        m = s.load_holds[gid] = {"held": 0.0, "most": judged, "last": None}
+        m = s.load_holds[gid] = {"held": 0.0, "most": judged, "last": None,
+                                 "alone": 0.0, "no_jobs": 0.0}
+    # Attribute the interval to the previous pass, even when this pass
+    # admits the job or finds an earlier reason to wait (a key or lock).
     if _number(m["last"]) and _number(now) and now >= m["last"]:
-        m["held"] += now - m["last"]
+        elapsed = now - m["last"]
+        m["held"] += elapsed
+        if m["was_alone"]:
+            m["alone"] += elapsed
+            if m["was_empty"]:
+                m["no_jobs"] += elapsed
     m["last"] = now if judged is not None else None
     if judged is not None:
         m["most"] = max(m["most"], judged)
+        m["was_alone"] = alone
+        m["was_empty"] = not s.running
 
 
 def _load_record(m: dict) -> dict:
-    """The two keys of a hold for load, as holds.json and the result keep them (sq1 I2)."""
-    return {"load_held": round(m["held"], 1), "load_most": round(m["most"], 2)}
+    """Sampled seconds for this runner only. Never reconstruct gaps from queue age."""
+    return {"load_alone": round(m["alone"], 1), "load_alone_no_jobs": round(m["no_jobs"], 1),
+            "load_held": round(m["held"], 1), "load_most": round(m["most"], 2)}
 
 
 def _write_holds(root, s: _Set, holds: dict) -> None:
@@ -3022,7 +3090,7 @@ def _admit(root, fx: Fx, cfg: dict, e: dict, s: _Set, now, memo):
         held.append((word, part["why"], q))
         if name == "load" and _number(part.get("reading")):
             judged = part["reading"]
-    _load_pass(s, gid, now, judged)                   # sq1 I2
+    _load_pass(s, gid, now, judged, alone=len(held) == 1)
     if held:
         return held
     hold = s.load_holds.pop(gid, None)
@@ -3129,7 +3197,7 @@ def log_lines(path) -> list[str]:
             return []
         start = max(0, st.st_size - 65536)
         os.lseek(fd, start, os.SEEK_SET)
-        data = os.read(fd, 65536)
+        data = store.read_up_to(fd, 65536)
     except OSError:
         return []
     finally:
@@ -3616,6 +3684,7 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
                 cfg = _config(fx.env)
             why = _bar(cfg, fx, e, them, last, now, memo)
         wait = _wait_text(why)
+        counters = {}
         h = held.get(e["id"]) if why is None else None
         if isinstance(h, dict) and isinstance(h.get("what"), str):        # hw6 B4
             wait = h["what"]
@@ -3629,10 +3698,11 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
                 wait += f"; {big[folder]}" if big[folder] else ""
             wait += f" since {_hm(h['since'])}" if _number(h.get("since")) else ""
             wait += _held_text(h, "; ")                          # sq1 I2
+            counters = {k: h[k] for k in LOAD_KEYS if _number(h.get(k))}
         queued.append({"id": e["id"], "repo": e.get("repo"), "position": i, "lock": _locked(e),
                        "label": e.get("label") or "", "key": entry_key(e),
                        "wait": wait, "caller": e.get("caller"),
-                       "queued": e.get("queued")})
+                       "queued": e.get("queued"), **counters})
     done, tree = [], {}
 
     def landed(res: dict, branch) -> bool:
@@ -3649,7 +3719,7 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
             continue
         item = {**{k: res.get(k) for k in DONE_KEYS}, "head": _clean_head(res.get("head")),
                 "land": land_branch(res.get("command"))}
-        item.update({k: res[k] for k in HOLD_KEYS if _number(res.get(k))})     # sq1 I2
+        item.update({k: res[k] for k in LOAD_KEYS if _number(res.get(k))})     # sq1 I2
         if want is None:
             done.append(item)
             if len(done) == DONE_SHOWN:

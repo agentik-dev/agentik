@@ -263,6 +263,144 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn("wait for the next user request", read_meter(SUCC)["initial_prompt"])
         self.assertEqual(sum(name == "CreateConversation" for name, _ in fake.calls), 1)
 
+    def test_unattended_mixed_markers_send_one_handover(self):
+        for source in ("--charter", "--ephemeral"):
+            for i, act in enumerate(("None. Then verify item a.", "Nothing pending.\nReview changes.",
+                                     "No pending work remains.\n### Follow-up\nRun tests.",
+                                     "None.\n```\n## Example\n```\nRun tests.")):
+                with self.subTest(source=source, act=act):
+                    cid = "%s-%d" % (source[2:], i)
+                    self.live_env(cid)
+                    text = HANDOVER_TEXT.replace("Review.", act)
+                    if source == "--charter":
+                        path = self.charter
+                        self.write(path, text)
+                        flags = [source, path]
+                    else:
+                        path = self.write_handover(cid, text)
+                        flags = [source]
+                    fake = FakeLS(new_cid=cid + "-next")
+                    with mock.patch.object(cc, "call_conversation_service", fake):
+                        rc, out, err = self.run_cli("respawn", *flags, "--mode", "unattended")
+                        self.assertEqual(rc, 0, err)
+                        self.assertEqual(self.run_cli("respawn", *flags, "--mode", "unattended")[0], 2)
+                    create, = fake.by_method("CreateConversation")
+                    prompt, = create["prompt"]
+                    self.assertEqual(prompt["text"].count(path), 1)
+                    self.assertEqual(prompt["text"].count("execute `Next act`"), 1)
+                    self.assertEqual(read_meter(cid)["successor_cid"], cid + "-next")
+
+    def test_unattended_completion_and_data_are_separate_from_manual_completion(self):
+        self.live_env()
+        for source in (["--charter", self.charter], ["--ephemeral"]):
+            def plan(act, *flags, mode="unattended"):
+                text = HANDOVER_TEXT.replace("Review.", act)
+                self.write(self.charter, text)
+                self.write_handover(text=text)
+                return self.run_cli("respawn", *source, "--mode", mode, "--dry-run", *flags)
+
+            for marker in ("None", "NOTHING PENDING!", "No pending work.", "No pending work remains.",
+                           "None.\n## Notes\nBackground.", "None.\n# Other\nMore.",
+                           "None.\n- [ ] sample", "None.\n~~~\nRun sample.\n~~~"):
+                with self.subTest(source=source, marker=marker):
+                    rc, out, err = plan(marker)
+                    self.assertEqual(rc, 0, err)
+                    self.assertTrue(json.loads(out)["auto_done"])
+            for data in ("- [ ] sample", "~~~\nRun sample.\n~~~", "### Examples\n- [ ] sample",
+                         "None.\n### Check sample"):
+                with self.subTest(source=source, data=data):
+                    rc, out, err = plan(data)
+                    self.assertEqual(rc, 2)
+                    self.assertNotIn("sample", out + err)
+            self.assertTrue(json.loads(plan("None. Check.", "--done")[1])["done"])
+            self.assertIn("prompt", json.loads(plan("None.", "--force")[1])["request"])
+            self.assertTrue(json.loads(plan("None. Check.", mode="interactive")[1])["auto_done"])
+
+    def test_unattended_missing_section_does_not_promote_example_data(self):
+        self.live_env()
+        for source in (["--charter", self.charter], ["--ephemeral"]):
+            for text, expected in (("# Sitting\n", 0), ("Review changes.\n", 0),
+                                   ("- [ ] sample\n", 2), ("~~~\n## Next act\nNone.\n~~~\n", 2),
+                                   ("## Goal\nReview.\n~~~\n## Next act\nRun sample.\n~~~\n", 2),
+                                   ("~~~\n## Next act\nNone.\n~~~\n## Next act\nReview.\n", 0)):
+                with self.subTest(source=source, text=text):
+                    self.write(self.charter, text)
+                    self.write_handover(text=text)
+                    rc, out, err = self.run_cli("respawn", *source, "--mode", "unattended", "--dry-run")
+                    self.assertEqual(rc, expected, err)
+                    if not rc:
+                        self.assertIn("prompt", json.loads(out)["request"])
+                    self.assertNotIn("sample", err)
+
+    def test_unattended_prose_boundaries(self):
+        # Empty, marker, action, marker plus action. Put examples between
+        # the marker and the action so a false boundary loses real work.
+        next_act = "## Next act\n"
+        ordinary = ("refuse", "done", "submit", "submit")
+        optional = ("submit",) * 4
+        data = ("refuse", "submit", "submit", "submit")
+        contexts = (
+            (next_act, "", ordinary),
+            (next_act, "- [ ] Sample.\n  ### Example\n  Review reports.", ordinary),
+            (next_act, "~~~\n## Example\nRead reports.\n~~~", ordinary),
+            (next_act, "\n    ## Example\n    Read reports.", ordinary),
+            (next_act, "### Follow-up", ("refuse", "refuse", "submit", "submit")),
+            ("# Sitting\n", "", optional),
+            ("# Sitting\n", "- [ ] Example.", data),
+            ("# Sitting\n", "\n    Review reports.", data),
+            ("## Examples\n", "~~~\nReview reports.\n~~~", data),
+        )
+        for source in ("--charter", "--ephemeral"):
+            for i, (header, example, outcomes) in enumerate(contexts):
+                for j, expected in enumerate(outcomes):
+                    text = header + ("None.\n" if j % 2 else "") + example
+                    if j >= 2:
+                        text += "\n\nReview the changes."
+                    with self.subTest(source=source, text=text):
+                        self._check_unattended(source, "%s-%d-%d" % (source[2:], i, j), text, expected)
+
+    def test_unattended_example_and_section_edges(self):
+        for source in ("--charter", "--ephemeral"):
+            for i, (body, result) in enumerate((
+                    ("    Read reports.", "refuse"),
+                    ("None.\n\n\tRead reports.\n\n# Notes\nReview.", "done"),
+                    ("None.\n\n    ~~~\n\nReview the changes.", "submit"),
+                    ("None.\n\n    ## Example\n    Review.\n\n## Notes\nReview.", "done"),
+                    ("1. [x] Sample.\n   ### Example\n   Review reports.", "refuse"),
+                    ("RESPAWN: - [ ] Sample.\n  ### Example\n  Review.", "refuse"),
+                    ("None.\n* [ ] Sample.\n  ## Example\n  Review.\n\n### Check\nReview.", "submit"),
+                    ("None.\n- [ ] Sample.\n  ### Example\n  Review.\n\n## Notes\nReview.", "done"),
+            )):
+                with self.subTest(source=source, body=body):
+                    self._check_unattended(source, "edge-%s-%d" % (source[2:], i),
+                                           "## Next act\n" + body, result)
+
+    def _check_unattended(self, source, cid, text, expected):
+        self.live_env(cid)
+        if source == "--charter":
+            self.write(self.charter, text)
+            flags = [source, self.charter]
+        else:
+            self.write_handover(cid, text)
+            flags = [source]
+        service = FakeLS(new_cid=cid + "-next")
+        with mock.patch.object(cc, "call_conversation_service", service):
+            rc, out, err = self.run_cli("respawn", *flags, "--mode", "unattended", "--json")
+        creates = service.by_method("CreateConversation")
+        meter = read_meter(cid) or {}
+        self.assertEqual(len(creates), 1 if expected == "submit" else 0)
+        self.assertEqual(rc, 2 if expected == "refuse" else 0, err)
+        self.assertEqual(meter.get("handover_kind") == "done", expected == "done")
+        self.assertEqual(meter.get("successor_cid"), service.new_cid if creates else None)
+        if expected == "refuse":
+            self.assertNotEqual(meter.get("handover_state"), "completed")
+        else:
+            self.assertEqual(meter["handover_state"], "completed")
+            self.assertEqual(bool(json.loads(out).get("done")), expected == "done")
+        if creates:
+            prompt, = creates[0]["prompt"]
+            self.assertEqual(prompt["text"].count("execute `Next act`"), 1)
+
     # dry-run paths
 
     def test_charter_omission_holds_before_a_successor_is_created(self):

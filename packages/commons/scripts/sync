@@ -137,7 +137,16 @@ if [ -d "$target/plugin/lib" ]; then
 		fi
 		tool=$(sed -n 's/^tool_name=//p' "$conf" | head -n 1)
 	else
-		word=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["name"])' \
+		if ! command -v python3 >/dev/null 2>&1; then
+			printf '%s\n' "x sync        reading plugin.json requires python3 on PATH" \
+				"  changed     nothing written" >&2
+			exit 2
+		fi
+		word=$(python3 -I -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    name = json.load(stream)["name"]
+    if isinstance(name, str) and name.isascii() and not any(c.isspace() for c in name):
+        print(name)' \
 			"$target/plugin/.claude-plugin/plugin.json" 2>/dev/null) || word=
 		tool=agentik-$word
 	fi
@@ -245,7 +254,7 @@ if [ -n "$check" ]; then
 	exe_bit() { [ -z "$(find "$1" -prune -perm -0100)" ] || echo x; }
 	mode_bit() { case $1 in [1357]*) echo x ;; esac; }
 	behind=
-	while read -r src dst mode mark; do
+	while IFS=' ' read -r src dst mode mark; do
 		[ "$mark" = y ] || continue
 		f=$target/$dst
 		if [ -L "$f" ] || ! [ -f "$f" ]; then
@@ -279,35 +288,59 @@ EOF
 	exit 1
 fi
 
-place() { # source under this repo (or :init), destination under the target, mode
-	case $2 in */*) dir=$target/${2%/*} ;; *) dir=$target ;; esac
-	temp=$dir/.${2##*/}.sync.$$
+temp=
+cleanup_stage() {
+	if [ -n "$temp" ]; then rm -f "$temp"; fi
+}
+trap cleanup_stage EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+stage() {
+	dir=${1%/*}
 	mkdir -p "$dir"
+	temp=$(mktemp "$dir/.${1##*/}.sync.XXXXXXXX")
+}
+
+publish() {
+	if [ -d "$1" ]; then
+		printf 'x sync        expected a file at %s\n' "$1" >&2
+		exit 2
+	fi
+	chmod "$2" "$temp"
+	mv -f "$temp" "$1"
+	temp=
+}
+
+place() { # source under this repo (or :init), destination under the target, mode
+	stage "$target/$2"
 	if [ "$1" = :init ]; then
 		printf '%s\n' "$init_text" >"$temp"
 	else
 		cp "$here/$1" "$temp"
 	fi
-	chmod "$3" "$temp"
-	mv -f "$temp" "$target/$2"
+	publish "$target/$2" "$3"
 }
 
-while read -r src dst mode mark; do
+while IFS=' ' read -r src dst mode mark; do
 	case $src in
 	:messages)
 		pkg=$target/${dst%/*}
 		if ! [ -e "$pkg/messages.md" ] && ! [ -L "$pkg/messages.md" ]; then
+			stage "$pkg/messages.md"
 			{
 				printf '# Messages\n\n'
 				printf '%s\n\n' "This catalogue is the tool's own, not a vendored copy: scripts/sync wrote it once and never writes it again. Each message the tool prints through term is one item here, by its id (GUIDE section 10)."
 				printf '%s' "$seed"
-			} >"$pkg/messages.md.sync.$$"
-			mv -f "$pkg/messages.md.sync.$$" "$pkg/messages.md"
+			} >"$temp"
+			publish "$pkg/messages.md" 644
 		fi
 		;;
 	:conf)
 		if ! [ -f "$conf" ]; then
-			cat >"$conf.sync.$$" <<CONF
+			stage "$conf"
+			cat >"$temp" <<CONF
 # This tool's names, for the canonical install-cli and launchers (GUIDE §10); not a vendored copy.
 tool_name=$tool
 remedy=/$word:install-cli
@@ -315,7 +348,7 @@ runner=$tool
 old_name=
 old_state=
 CONF
-			mv -f "$conf.sync.$$" "$conf"
+			publish "$conf" 644
 		fi
 		;;
 	*) place "$src" "$dst" "$mode" ;;
@@ -324,9 +357,16 @@ done <<EOF
 $rows
 EOF
 said="agentik, hygiene, recordlint, readme-top, bounded, plugin-version-check, plugin-description-bytes, vendored.sha256"
-# shellcheck disable=SC2086 # the paths are this script's own, with no space
-(CDPATH= cd -P -- "$target" >/dev/null && sum $listed) >"$target/scripts/.vendored.sync.$$"
-mv -f "$target/scripts/.vendored.sync.$$" "$target/scripts/vendored.sha256"
+stage "$target/scripts/vendored.sha256"
+(
+	CDPATH= cd -P -- "$target" >/dev/null
+	set --
+	while IFS= read -r path; do set -- "$@" "$path"; done <<EOF
+$listed
+EOF
+	sum "$@"
+) >"$temp"
+publish "$target/scripts/vendored.sha256" 644
 echo "sync: $target/scripts: $said"
 if [ -n "$tool" ]; then
 	echo "sync: $target/plugin: lib/agentik_install.py, lib/agentik_records.py, lib/agentik_term/__init__.py, lib/agentik_term/term.py, lib/agentik_term/catalogue.py, bin/$tool, bin/agentik"

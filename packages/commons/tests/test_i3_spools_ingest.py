@@ -51,6 +51,38 @@ class TestIngestSpools(unittest.TestCase):
         self.tmp_root.mkdir()
         self.target_dir = self.tmp / "heartbeats"
 
+    def test_ingest_keeps_utf8_that_would_exceed_the_limit_when_escaped(self):
+        run = self.spool_root / "run"
+        run.mkdir()
+        hb = spools.heartbeat(dict(_hb(), cwd="é" * 12000, tool="\udcff"))
+        self.assertGreater(len(json.dumps(hb)), spools.MAX_BYTES)
+        source = json.dumps(hb, ensure_ascii=False).replace("\udcff", "\\udcff")
+        (run / "heartbeat.json").write_text(source, encoding="utf-8")
+        ingested = spools.ingest_spools(self.spool_root, self.target_dir, tmp_root=self.tmp_root)
+        self.assertEqual(ingested, [hb])
+        self.assertEqual(spools.read_heartbeat(self.target_dir / "run.json"), hb)
+
+    def test_ingest_skips_a_record_that_grows_past_the_limit_when_fields_are_added(self):
+        run = self.spool_root / "run"
+        run.mkdir()
+        self.target_dir.mkdir()
+        previous = self.target_dir / "run.json"
+        spools.write_heartbeat(previous, _hb(at=1))
+        before = previous.read_bytes()
+        source = run / "heartbeat.json"
+        sparse = {"schema": spools.SCHEMA, "at": 2, "cwd": ""}
+        sparse["cwd"] = "x" * (spools.MAX_BYTES - len(json.dumps(sparse)))
+        source.write_bytes(json.dumps(sparse).encode())
+        self.assertEqual(spools.read_heartbeat(source), sparse)
+        peer = self.spool_root / "second"
+        peer.mkdir()
+        valid = spools.heartbeat(_hb(at=3))
+        spools.write_heartbeat(peer / "heartbeat.json", valid)
+        ingested = spools.ingest_spools(self.spool_root, self.target_dir, tmp_root=self.tmp_root)
+        self.assertEqual(ingested, [valid])
+        self.assertEqual(previous.read_bytes(), before)
+        self.assertEqual(spools.read_heartbeat(self.target_dir / "second.json"), valid)
+
     def test_ingests_tmp_0700_and_spool_root_run_id(self):
         tmp_spool = Path(spools.make_spool(str(self.tmp_root)))
         spools.write_heartbeat(tmp_spool / "heartbeat.json", _hb(session_id="s-tmp", at=100.0))

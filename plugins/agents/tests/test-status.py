@@ -542,6 +542,48 @@ def guard_checks(root: pathlib.Path, w: dict) -> None:
                 os.environ[k] = v
 
 
+def watch_cache_checks() -> None:
+    mod = load_tool()
+    mod.api_rows = lambda: []
+    mod.api_lane = lambda rows: None
+    args = mod.parse(["status", "--json"])
+    scan = mod.CostScan()
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        mod.sessions_dir = lambda: root / "sessions"
+        mod.ledger_path = lambda: root / "none"
+        seat = root / "seat.jsonl"
+        wjson(mod.sessions_dir() / BUSY / "meter.json", {"transcript": {"path": str(seat)}}, 0)
+        sub = mod.subagents_dir(seat)
+        msg = asst(1, "one", "claude-sonnet-5", u(1000, 0, 0, 0), [])
+        for i in range(8):
+            path = sub / f"agent-{i}.jsonl"
+            jl(path, [msg], 0)
+            mod.collect(args, scan)
+            check(list(scan.files) == [path], "only the current transcript remains", str(scan.files.keys()))
+            if i % 2:
+                touch(path, 3600)
+            else:
+                path.unlink()
+        mod.collect(args, scan)
+        check(not scan.files and not scan.used, "aged helpers leave the cache even under a live seat")
+        scan.MAX_FILES = 1
+        scan.scan(path)
+        other = sub / "second.jsonl"
+        jl(other, [msg], 0)
+        check(scan.scan(other)["turns"] == 1 and list(scan.files) == [path],
+              "a full file cache still computes new usage")
+        scan.MAX_INPUT = path.stat().st_size
+        scan.scan(path)
+        replacement = sub / "replacement"
+        second = asst(1, "rotated", "claude-sonnet-5", u(2000, 0, 0, 0), [])
+        jl(replacement, [second, second], 0)
+        replacement.replace(path)
+        check(scan.scan(path) == {"turns": 1, "cost": 0.004}, "a new inode restarts the scan")
+        check(not scan.files and not scan.used, "a growing transcript cannot outgrow the cache")
+        check(scan.scan(path)["cost"] == 0.004, "a rescan preserves the full price")
+
+
 def watch_rescan_checks() -> None:
     print("== --watch rescans: an appended message is priced once, never re-added ==")
     with tempfile.TemporaryDirectory() as d:
@@ -969,6 +1011,7 @@ def main() -> int:
         changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
         check(not changed, "the tool writes nothing anywhere under HOME or in plugin/lib/", str(changed[:5]))
 
+    watch_cache_checks()
     watch_rescan_checks()
     folder_checks()
     price_checks()

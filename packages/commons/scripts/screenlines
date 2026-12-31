@@ -148,14 +148,40 @@ def _parse_flow_list(raw, path, line_no):
     return items
 
 
-def load_corpus_yaml(path):
-    """Parse a screen.yaml corpus file using Python's standard library alone."""
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field %r" % key)
+        result[key] = value
+    return result
+
+
+def _invalid_number(value):
+    raise ValueError("invalid JSON number %s" % value)
+
+
+def load_corpus(path):
+    """Read the bundled YAML subset or a JSON corpus with the same fields."""
     try:
         with open(path, encoding="utf-8", newline="") as fh:
-            raw_lines = fh.read().splitlines()
+            text = fh.read()
     except (OSError, UnicodeDecodeError) as exc:
         raise Refusal("%s: unreadable (%s)" % (path, exc))
+    if str(path).lower().endswith(".json") or text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
+        except (ValueError, RecursionError) as exc:
+            raise Refusal("%s: invalid JSON (%s)" % (path, exc))
+    else:
+        doc = _parse_yaml(path, text.splitlines())
+    if (not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1
+            or not isinstance(doc.get("categories"), dict) or not doc["categories"]):
+        raise Refusal("%s: corpus must declare version: 1 and non-empty categories" % path)
+    return doc
 
+
+def _parse_yaml(path, raw_lines):
     doc = {"version": None, "categories": {}}
     in_categories = False
     current_cat = None
@@ -278,8 +304,6 @@ def load_corpus_yaml(path):
 
         raise Refusal("%s:%d: unsupported YAML structure" % (path, line_no))
 
-    if doc.get("version") != 1 or not isinstance(doc.get("categories"), dict) or not doc["categories"]:
-        raise Refusal("%s: corpus must declare version: 1 and non-empty categories" % path)
     return doc
 
 
@@ -302,8 +326,10 @@ class Corpus:
         seen_patterns = set()
 
         for path in paths:
-            data = load_corpus_yaml(path)
+            data = load_corpus(path)
             for cat, cdef in data["categories"].items():
+                if not cat.strip() or not isinstance(cdef, dict):
+                    raise Refusal("%s: expected a named category mapping" % path)
                 entries = cdef.get("entries")
                 if not isinstance(entries, list):
                     raise Refusal("%s: category %s has no entries list" % (path, cat))
@@ -321,11 +347,15 @@ class Corpus:
                     raw_phrase = entry.get("phrase")
                     if raw_pat is None and raw_phrase is None:
                         raise Refusal("%s: rule %s lacks pattern or phrase" % (path, rid))
-                    pat_text = str(raw_pat) if raw_pat is not None else re.escape(str(raw_phrase))
+                    if not isinstance(raw_pat if raw_pat is not None else raw_phrase, str):
+                        raise Refusal("%s: rule %s needs a string pattern or phrase" % (path, rid))
+                    pat_text = raw_pat if raw_pat is not None else re.escape(raw_phrase)
                     if (cat, pat_text) in seen_patterns:
                         raise Refusal("%s: duplicate pattern in %s for rule %s" % (path, cat, rid))
                     seen_patterns.add((cat, pat_text))
 
+                    if not isinstance(entry.get("case_sensitive", False), bool):
+                        raise Refusal("%s: rule %s needs a boolean case_sensitive" % (path, rid))
                     flags = 0 if entry.get("case_sensitive") else re.IGNORECASE
                     try:
                         compiled = re.compile(pat_text, flags)
@@ -333,7 +363,10 @@ class Corpus:
                         raise Refusal("%s: invalid regex in rule %s (%s)" % (path, rid, exc))
 
                     exc_list = []
-                    for ex_raw in entry.get("exceptions") or []:
+                    exceptions = entry.get("exceptions", [])
+                    if not isinstance(exceptions, list) or not all(isinstance(x, str) for x in exceptions):
+                        raise Refusal("%s: rule %s needs a list of exception patterns" % (path, rid))
+                    for ex_raw in exceptions:
                         try:
                             exc_list.append(re.compile(str(ex_raw), flags))
                         except re.error as exc:
@@ -508,14 +541,14 @@ def build_parser():
     sub = ap.add_subparsers(dest="verb", metavar="{check,ratchet}")
 
     chk = sub.add_parser("check", help="print each error hit; exit 1 on any")
-    chk.add_argument("--corpus", default=None, help="path to screen.yaml (defaults to bundled template)")
-    chk.add_argument("--overlay", action="append", default=[], help="additional domain screen.yaml overlay")
+    chk.add_argument("--corpus", default=None, help="YAML or JSON corpus (defaults to bundled template)")
+    chk.add_argument("--overlay", action="append", default=[], help="additional YAML or JSON rules")
     chk.add_argument("--json", action="store_true", help="emit JSON report on stdout")
     chk.add_argument("files", nargs="+", metavar="FILE")
 
     rat = sub.add_parser("ratchet", help="refuse added lines with error hits or rising error totals")
-    rat.add_argument("--corpus", default=None, help="path to screen.yaml (defaults to bundled template)")
-    rat.add_argument("--overlay", action="append", default=[], help="additional domain screen.yaml overlay")
+    rat.add_argument("--corpus", default=None, help="YAML or JSON corpus (defaults to bundled template)")
+    rat.add_argument("--overlay", action="append", default=[], help="additional YAML or JSON rules")
     rat.add_argument("--json", action="store_true", help="emit JSON report on stdout")
     rat.add_argument("--parent", required=True, metavar="OLD")
     rat.add_argument("new", metavar="NEW")

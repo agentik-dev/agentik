@@ -27,11 +27,13 @@ last, is `Unread`, which ends the chain with words, never a restart.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -95,9 +97,22 @@ def meta(path) -> dict:
             first = f.readline(1 << 20)
     except OSError as e:
         raise Unread(f"the record cannot be read ({e.strerror or e})") from None
+    return _parse_meta(first)
+
+
+def _record_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise Unread("duplicate field in Codex record")
+    return obj
+
+
+def _parse_meta(first: bytes) -> dict:
     try:
-        d = json.loads(first)
-    except ValueError:
+        d = json.loads(first, object_pairs_hook=_record_object)
+    except Unread:
+        raise
+    except (ValueError, RecursionError):
         raise Unread("the record's first line is not JSON") from None
     p = d.get("payload") if isinstance(d, dict) else None
     if not (isinstance(d, dict) and d.get("type") == "session_meta" and isinstance(p, dict)
@@ -122,20 +137,28 @@ def files(root: Path, since: float, now: float | None = None) -> list:
     """The record files under `root`'s day folders from the day before `since` on, whose
     mtime is at or after `since` less SLACK, oldest first."""
     now = time.time() if now is None else now
-    out = []
-    for day in _days(since, now):
+    return _records((root / day for day in _days(since, now)), since)
+
+
+def _records(days, since):
+    """Sort by the observed mtime. A concurrent removal must not abort the scan."""
+    found = []
+    for day in days:
         try:
-            names = os.listdir(root / day)
+            names = os.listdir(day)
         except OSError:
             continue
-        for n in names:
-            p = root / day / n
+        for name in names:
+            if not NAME.match(name):
+                continue
+            path = day / name
             try:
-                if NAME.match(n) and p.stat().st_mtime >= since - SLACK:
-                    out.append(p)
+                modified = path.stat().st_mtime
             except OSError:
-                pass
-    return sorted(out, key=lambda p: p.stat().st_mtime if p.exists() else 0)
+                continue
+            if modified >= since - SLACK:
+                found.append((modified, path))
+    return [path for _, path in sorted(found, key=lambda item: item[0])]
 
 
 def started_here(root: Path, cwd, since: float) -> list:
@@ -157,22 +180,9 @@ def recent(root: Path, since: float) -> list:
     """The record files under every day folder of `root` whose mtime is at or after `since`
     less SLACK, oldest first: a thread Codex resumes is appended to in the day folder it
     began in, however old (build 4, C1)."""
-    out = []
-    for y in _subdirs(root, 4):
-        for m in _subdirs(y, 2):
-            for d in _subdirs(m, 2):
-                try:
-                    names = os.listdir(d)
-                except OSError:
-                    continue
-                for n in names:
-                    p = d / n
-                    try:
-                        if NAME.match(n) and p.stat().st_mtime >= since - SLACK:
-                            out.append(p)
-                    except OSError:
-                        pass
-    return sorted(out, key=lambda p: p.stat().st_mtime if p.exists() else 0)
+    days = (day for year in _subdirs(root, 4) for month in _subdirs(year, 2)
+            for day in _subdirs(month, 2))
+    return _records(days, since)
 
 
 def _subdirs(d: Path, width: int) -> list:
@@ -268,8 +278,10 @@ def other_open(root: Path, cwd, since: float, own, now: float | None = None,
                 return ("a Codex record of this folder written to since this start cannot "
                         f"be read ({p}: {e})")
             continue
-        if not (r.turn_open and (after or _written_since(p, r, since))):
+        if not (r.turn_open or r.partial) or not (after or _written_since(p, r, since)):
             continue
+        if r.partial and not r.turn_open:
+            return f"a Codex record of this folder has an unfinished line ({p})"
         if after:
             return ("another Codex record of this folder begun at or after this start "
                     f"has its turn open ({p})")
@@ -300,7 +312,9 @@ def tagged(path, tag: str, limit: int = 8 << 20) -> bool | None:
     end = data.rfind(b"\n")
     for raw in (data[:end].split(b"\n") if end >= 0 else ()):
         try:
-            d = json.loads(raw)
+            d = json.loads(raw, object_pairs_hook=_record_object)
+        except Unread:
+            return None
         except (ValueError, RecursionError):
             continue
         p = d.get("payload") if isinstance(d, dict) else None
@@ -348,7 +362,11 @@ class Reader:
     def __init__(self, path):
         self.path = Path(path)
         self.offset = 0
+        self._identity = None
+        self._revision = None
+        self._prefix = hashlib.sha256()
         self.meta: dict | None = None
+        self.partial = False            # the next event has no terminating newline yet
         self.turn_open = False          # a turn has begun and not ended
         self.turns_ended = 0
         self.ended_at: float | None = None   # the last turn end's record time
@@ -361,29 +379,53 @@ class Reader:
 
     def read(self) -> "Reader":
         """Read the lines added since the last call. Raises Unread."""
-        if self.meta is None:
-            self.meta = meta(self.path)
         try:
             with open(self.path, "rb") as f:
+                st = os.fstat(f.fileno())
+                identity = (st.st_dev, st.st_ino)
+                revision = (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                if self._identity is None:
+                    self.meta = _parse_meta(f.readline(1 << 20))
+                    self._identity = identity
+                elif identity != self._identity or st.st_size < self.offset:
+                    raise Unread("the record was replaced or truncated")
+                elif revision != self._revision:
+                    # Growth alone cannot distinguish append from rewrite and regrowth.
+                    # Only completed lines contribute to the saved turn state.
+                    prefix = hashlib.sha256()
+                    left = self.offset
+                    while left:
+                        chunk = f.read(min(left, 1 << 20))
+                        if not chunk:
+                            raise Unread("the record was truncated")
+                        prefix.update(chunk)
+                        left -= len(chunk)
+                    if prefix.digest() != self._prefix.digest():
+                        raise Unread("previous lines of the record changed")
                 f.seek(self.offset)
                 data = f.read()
+                self._revision = revision
         except OSError as e:
             raise Unread(f"the record cannot be read ({e.strerror or e})") from None
         end = data.rfind(b"\n")
+        self.partial = end + 1 < len(data)
         if end < 0:
             return self
         for i, raw in enumerate(data[:end].split(b"\n")):
             if not raw.strip():
                 continue
             try:
-                d = json.loads(raw)
-            except ValueError:
+                d = json.loads(raw, object_pairs_hook=_record_object)
+            except Unread:
+                raise
+            except (ValueError, RecursionError):
                 raise Unread("a line of the record is not JSON") from None
             if isinstance(d, dict):
                 at = _epoch(d.get("timestamp"))
                 if at is not None:
                     self.last_at, self.last_digits = at, _digits(d["timestamp"])
                 self._line(d)
+        self._prefix.update(memoryview(data)[:end + 1])
         self.offset += end + 1
         return self
 
@@ -422,7 +464,7 @@ class Reader:
 
 
 def _int(v) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+    return type(v) is int and 0 < v <= sys.maxsize
 
 
 def last_limits(path) -> dict | None:
@@ -466,7 +508,7 @@ def _use(w, now: float, day: bool) -> str:
     if not isinstance(w, dict):
         return "unknown"
     u = w.get("used_percent")
-    if not isinstance(u, (int, float)) or isinstance(u, bool):
+    if type(u) not in (int, float) or not 0 <= u <= sys.maxsize:
         return "unknown"
     s = f"{u:.0f}%"
     r = w.get("resets_at")

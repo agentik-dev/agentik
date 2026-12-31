@@ -45,6 +45,7 @@ NEEDS_WHY = {
     "agentik-harness": "refreshes the Antigravity band",
     "agy": "reads Antigravity's usage",
     "df": "reads the free space of the disks it watches",
+    "agentik-session": "reads recent Codex activity for status --attention",
     "agentik-spec": "reads each checkout's waiting requirements as moves",
 }
 AGENTS = "agentik-agents"
@@ -183,6 +184,8 @@ def build_parser():
                             description="One read: a table with one row per live session, its "
                                         "verdict and evidence, helpers under their seat. Writes nothing.")
     status.add_argument("--json", action="store_true", help="the same facts as JSON")
+    status.add_argument("--attention", action="store_true",
+                        help="show where you need to respond, evidence ages and recent Codex activity")
     status.add_argument("--all", action="store_true", help="every session in the state root, the gone ones too")
     status.add_argument("--collapsed", action="store_true",
                         help="collapse child subagent and worker trees unless a child needs attention")
@@ -308,7 +311,8 @@ def _read_root(resolved, child):
             child: _count_dirs(os.path.join(path, child)) if readable else 0}
 
 
-def doctor_facts():
+def doctor_facts(agents_root=None):
+    agent_path, agent_how = roots.resolve_agents(agents_root)
     session = _read_root(roots.resolve_session(), "sessions")
     relay = _read_root(roots.resolve_relay(), "nights")
     harness = _read_root(roots.resolve_harness(), "sessions")
@@ -325,7 +329,9 @@ def doctor_facts():
         "observer": {"path": observer_path, "found_by": observer_how,
                      "exists": os.path.isdir(observer_path),
                      "writable": _creatable(observer_path)},
-        "agents": {"name": AGENTS, "on_path": agents is not None, "path": agents},
+        "agents": {"name": AGENTS, "on_path": agents is not None, "path": agents,
+                   "root": {"path": agent_path, "found_by": agent_how, "exists": os.path.exists(agent_path),
+                            "readable": _readable(agent_path)}},
         "spec": {"name": SPEC, "on_path": spec is not None, "path": spec},
         "config": {"path": config, "exists": os.path.isfile(config)},
     }
@@ -361,6 +367,8 @@ def doctor_checks(facts):
     relay = facts["relay"]
     obs = facts["observer"]
     agents = facts["agents"]
+    state = agents["root"]
+    state_text = "readable" if state["readable"] else ("unreadable" if state["exists"] else "absent")
     spec = facts.get("spec") or {"name": SPEC, "on_path": False, "path": None}
     config = facts["config"]
 
@@ -388,6 +396,8 @@ def doctor_checks(facts):
         (relay_outcome, "relay", _root_state(relay, "nights"), relay["path"]),
         (harn_outcome, "harness", _root_state(harness, "sessions"), harness["path"]),
         (obs_outcome, "observer", observer_state + _how(obs["found_by"]), obs["path"]),
+        ("ok" if state["readable"] else "note", "agents state",
+         state_text + _how(state["found_by"]), state["path"]),
         (agents_outcome, "agents",
          "on PATH" if agents["on_path"] else "not on PATH: helpers as a count",
          agents["path"] or agents["name"]),
@@ -433,7 +443,7 @@ def doctor_table(facts, mode=None):
 
 
 def doctor(args):
-    facts = doctor_facts()
+    facts = doctor_facts(getattr(args, "agents_root", None))
     checks = doctor_checks(facts)
     code = term.grade_exit([c[0] for c in checks])
     t = getattr(args, "term", None) or make_term(args=args)
@@ -483,7 +493,13 @@ def parse_since(value, now):
     """`--since`: `3h`, `90m`, `2d` before now; `14:00`, the last such local time; or an ISO time."""
     match = RELATIVE.match(value.strip())
     if match:
-        return now - int(match.group(1)) * {"m": 60, "h": 3600, "d": 86400}[match.group(2)]
+        # Bound the conversion even on interpreters without a digit limit.
+        amount = match.group(1).lstrip("0") or "0"
+        if len(amount) <= len(str(sources.EPOCH_MAX)):
+            at = now - int(amount) * {"m": 60, "h": 3600, "d": 86400}[match.group(2)]
+            if sources.epoch(at) is not None:
+                return at
+        raise UsageError("--since: duration is outside the supported time range")
     clock = re.match(r"^(\d{1,2}):(\d{2})$", value.strip())
     if clock:
         hour, minute = int(clock.group(1)), int(clock.group(2))
@@ -514,7 +530,8 @@ def look(args, now, spec=True):
     session_root = roots.session_root()
     harness_root = roots.harness_root()
     agents_root = roots.agents_root(getattr(args, "agents_root", None))
-    if not _readable(session_root) and not _readable(harness_root):
+    have_roots = _readable(session_root) or _readable(harness_root)
+    if not have_roots and not getattr(args, "attention", False):
         refusal(
             label="observer",
             state="the session state root is not readable",
@@ -532,6 +549,11 @@ def look(args, now, spec=True):
         harness_root=harness_root, agy_data_dir=roots.agy_data_dir(),
         agents_root=agents_root, allow_lsof=(args.ps is None),
     )
+    if getattr(args, "attention", False):
+        meta["roots"] = "ok" if have_roots else "unavailable"
+        meta["processes"] = "ok" if meta["process_count"] else "unavailable"
+        if args.ps is not None and meta["process_count"]:
+            meta["processes"] = "saved"
     dirty = {}
     for s in sessions:
         if s.get("repo"):
@@ -574,7 +596,8 @@ def look(args, now, spec=True):
     meta["quotas"] = sources.quotas(harness_root, roots.session_roots(), now,
                                     observer_root=roots.observer_root(),
                                     agents_root=agents_root, agents_data=agents)
-    meta["resources"] = resources.snapshot(now, sessions=sessions, allow_bg=False) if args.ps is None else None
+    continuous = getattr(args, "verb", None) == "watch" and getattr(args, "ticks", None) is None
+    meta["resources"] = resources.snapshot(now, sessions=sessions, allow_bg=continuous) if args.ps is None else None
     meta["spec"] = sources.spec_reads(_checkouts(sessions, verdicts)) if args.ps is None and spec else None
     return sessions, verdicts, meta
 
@@ -629,6 +652,22 @@ def status(args):
         return term.EXIT_UNKNOWN
     sessions, verdicts, meta = seen
     live = [s for s in sessions if verdicts[s["sid"]].name != "gone"]
+    if getattr(args, "attention", False):
+        from observer import attention
+        # Without ps, a missing process is not evidence of a stalled session.
+        native = [s for s in live if (s.get("activity") or {}).get("host") != "codex"]
+        if meta["processes"] == "unavailable":
+            moves = verdict.question_moves(sessions) + verdict.spec_moves(meta.get("spec"))
+        else:
+            moves = _moves(native, verdicts, now, spec=meta.get("spec"))
+        moves.extend(resources.resource_moves(meta.get("resources")))
+        data = attention.snapshot(now, sessions, moves, meta, args.ps is not None, fixed=args.now is not None)
+        if args.json:
+            t.json(data)
+        else:
+            for line in attention.lines(data):
+                t.verbatim(line)
+        return term.EXIT_OK
     top_all, _all_kids, _all_counts = report.hierarchy(sessions, verdicts, all_sessions=sessions, show_all=True)
     top_live, _live_kids, _live_counts = report.hierarchy(live, verdicts, all_sessions=sessions)
     shown = sessions if args.all else live

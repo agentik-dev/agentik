@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # rig v0 / backend "llama": llama-server on the GGUF Ollama already has on disk (no download),
 # tuned for Claude Code subagents on a hybrid (Gated-DeltaNet) model on Metal:

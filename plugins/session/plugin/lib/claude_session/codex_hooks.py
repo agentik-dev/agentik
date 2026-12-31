@@ -112,7 +112,7 @@ def stamp_path(env):
 
 def observed(env):
     try:
-        stamp = hooks._regular_json(stamp_path(env))
+        stamp = hooks._regular_json(stamp_path(env), unique=True)
         if (stamp.get("thread_id") == env["CODEX_THREAD_ID"]
                 and type(stamp.get("at")) in (int, float) and math.isfinite(stamp["at"])
                 and 0 < stamp["at"] <= time.time()):
@@ -145,11 +145,16 @@ def handle(event, payload, env):
     work = env.get("AGENTIK_CODEX_WORK")
     probe = work and event == "PreToolUse" and not codex_ready.observed(env, 0)
     if event == "PreToolUse" and work:
-        if code:
-            return hooks._deny("Unattended Codex needs a readable thread meter", None)
         if probe and (payload.get("tool_name") != "Bash" or
                       payload.get("tool_input", {}).get("command") != codex_ready.PROBE):
             return hooks._deny("Run the guarded Codex readiness check first", None)
+        if code:
+            # Codex can publish the first count after the first tool result.
+            # Deny without stamping or releasing work. Only the exact probe
+            # on a readable thread with a known window gets the retry hint.
+            if probe and doc.get("window") and doc.get("context") is None:
+                return hooks._deny(codex_ready.PENDING, None)
+            return hooks._deny("Unattended Codex needs a readable thread meter", None)
     raw = {}
     if event == "Stop":
         hooks._backs(payload, env)

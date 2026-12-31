@@ -668,11 +668,18 @@ def _direct_check(top: str, argv: list, wall: float) -> int:
     return p.returncode if p.returncode >= 0 else 128 - p.returncode
 
 
+def _require_commit_allowed(env):
+    from .config import PRIVATE_MARK
+    if env.get(PRIVATE_MARK):
+        raise Refused("Private assignment active. Save progress through its supervisor. Nothing was committed.")
+
+
 def commit(cwd: str, paths: list, check: str, message: str, env, args=None,
            in_job: bool = False) -> int:
     """The verb; Refused for a refusal, else the line printed and its code. A `make` check
     queues the whole call as one gate job (`_queued`); `in_job` is that job, its check run
     here, directly, since the job holds the repo's key."""
+    _require_commit_allowed(env)
     try:
         argv = shlex.split(check or "")
     except ValueError as err:
@@ -703,6 +710,7 @@ def commit_paths(cwd: str, paths: list, message: str, env, got=None) -> int:
     """`checkpoint --commit <paths...>` (fw5 R3): the named paths through the core with no
     check, `message` the commit's. Refused (Nothing for nothing to commit) as `commit`'s.
     Packet rr5b R4: on `ok`, the commit's sha, read under the lock, is appended to `got`."""
+    _require_commit_allowed(env)
     from . import gate
     return _core(cwd, paths, (), ("-m", message), env, False, None, gate._config(env)["wall"],
                  got)

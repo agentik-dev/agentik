@@ -43,6 +43,41 @@ class Base(unittest.TestCase):
 
 
 class TestHeartbeat(Base):
+    def test_writer_size_limit_applies_before_replacement(self):
+        path = self.tmp / "hb.json"
+        empty = spools.heartbeat({"cwd": ""})
+        overhead = len(json.dumps(empty, separators=(",", ":")).encode())
+        exact = dict(empty, cwd="x" * (spools.MAX_BYTES - overhead))
+        spools.write_heartbeat(path, exact)
+        self.assertEqual(path.stat().st_size, spools.MAX_BYTES)
+        with self.assertRaises(OSError):
+            spools.write_heartbeat(path, dict(exact, cwd=exact["cwd"] + "x"))
+        self.assertEqual(spools.read_heartbeat(path), exact)
+        self.assertEqual(list(self.tmp.iterdir()), [path])
+
+    def test_short_writes_publish_one_complete_heartbeat(self):
+        path = self.tmp / "hb.json"
+        write = os.write
+        with mock.patch.object(spools.os, "write", side_effect=lambda fd, data: write(fd, data[:7])):
+            spools.write_heartbeat(path, PAYLOAD)
+        self.assertEqual(spools.read_heartbeat(path), {"schema": spools.SCHEMA, **PAYLOAD})
+
+    def test_stalled_write_keeps_previous_heartbeat_and_removes_staging_file(self):
+        path = self.tmp / "hb.json"
+        spools.write_heartbeat(path, PAYLOAD)
+        before = path.read_bytes()
+        write = os.write
+        sizes = iter((7, 0))
+
+        def stall(fd, data):
+            return write(fd, data[:next(sizes)])
+
+        with mock.patch.object(spools.os, "write", side_effect=stall):
+            with self.assertRaisesRegex(OSError, "no progress"):
+                spools.write_heartbeat(path, dict(PAYLOAD, event="Stop"))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(self.tmp.iterdir()), [path])
+
     def test_r7_the_heartbeat_object(self):
         p = self.tmp / "hb.json"
         spools.write_heartbeat(str(p), PAYLOAD)
@@ -169,6 +204,23 @@ class TestHeartbeat(Base):
 class TestHeartbeatHardening(Base):
     """R4 (s2-hardening-post-8091): 65,536-byte cap before decode, typed error tuple,
     explicit isinstance checks on every heartbeat field, and propagation of unexpected errors."""
+
+    def test_short_read_is_not_end_of_file(self):
+        path = self.tmp / "hb.json"
+        spools.write_heartbeat(path, PAYLOAD)
+        read = os.read
+        with mock.patch.object(os, "read", side_effect=lambda fd, n: read(fd, min(7, n))):
+            self.assertEqual(spools.read_heartbeat(path), spools.heartbeat(PAYLOAD))
+
+    def test_short_read_checks_the_entire_file_before_parsing(self):
+        path = self.tmp / "hb.json"
+        prefix = json.dumps(spools.heartbeat(PAYLOAD)).encode()
+        read = os.read
+        for suffix in (b" trailing", b" " * spools.MAX_BYTES):
+            with self.subTest(length=len(suffix)):
+                path.write_bytes(prefix + suffix)
+                with mock.patch.object(os, "read", side_effect=lambda fd, n: read(fd, min(len(prefix), n))):
+                    self.assertIsNone(spools.read_heartbeat(path))
 
     def test_r4_cap_at_65536_bytes_never_calls_json_loads(self):
         p = self.tmp / "hb.json"

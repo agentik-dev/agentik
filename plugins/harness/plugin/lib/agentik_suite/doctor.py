@@ -80,9 +80,15 @@ def _check(name, state, detail, remedy=None):
 first_door = prog.first_door  # moved to prog, where the command's form reads it (row sc2)
 
 
-def door(cmd, on_path):
+def _setup_command(cmd, checks):
+    """Use the same selection for the launcher remedy and the final hint as for the plan."""
+    plugins = next((c["setup"] for c in checks if "setup" in c), ())
+    return cmd.say("setup", *apply.host_args(cmd), *plugins)
+
+
+def door(cmd, on_path, checks):
     t, home = cmd.t, cmd.env.get("HOME")
-    setup = cmd.say("setup")
+    setup = _setup_command(cmd, checks)
     path = first_door(cmd.env)
     if path is None:
         off = plan.door_off(cmd.env)
@@ -308,11 +314,10 @@ def plan_rows(cmd, at=None, hosts=None):
                 remedy = cmd.say("config", "suite.sources." + tool)
             elif s["id"] == "host" and s.get("command"):
                 remedy = cmd.say("sync", "--host", s["values"].get("host", "agy"))
-            elif not has_claude:
-                h_arg = active_hosts[0] if len(active_hosts) == 1 else "all"
-                remedy = s["command"] if s["n"] == 6 and s["command"] else cmd.say("setup", "--host", h_arg)
+            elif s["n"] == 6 and s["command"]:
+                remedy = s["command"]
             else:
-                remedy = s["command"] if s["n"] == 6 and s["command"] else cmd.say("setup", *setup)
+                remedy = cmd.say("setup", *apply.host_args(cmd), *setup)
         if s["mid"] in NOTE:
             state, mid = "note", NOTE[s["mid"]]
         elif state == "ok":
@@ -674,7 +679,7 @@ def close_command(cmd, groups):
         if c["status"] == "fail" and c["remedy"] and c["remedy"].strip():
             return c["remedy"]
     if _left(suite, 1, 5):  # the plan's own setup line (review 1 F1)
-        return cmd.say("setup", *next((c["setup"] for c in suite if "setup" in c), ()))
+        return _setup_command(cmd, suite)
     for g in groups[1:]:
         fails = [c for c in g["checks"] if c["status"] == "fail"]
         if fails:
@@ -844,7 +849,7 @@ def screen(cmd, groups, failed, warned, total, entries=(), unknown=None):
         passed=ok_n,
     )
     if hint == PLAIN:
-        t.hint("hint.doctor.fail.plain", doctor=cmd.say("doctor"))
+        t.hint("hint.doctor.fail.plain", doctor=cmd.say("doctor", *apply.host_args(cmd)))
     elif hint == PATH:
         apply.path_close(t, plan.PROFILE_LINE)
     elif hint:
@@ -869,7 +874,7 @@ def read(cmd, at=None, hosts=None, flow=False, phase=None):
     from agentik_harness.doctor import harness_checks
     hchecks = harness_checks(cwd=getattr(cmd, "cwd", None) or at, env=cmd.env,
                              include_python=not any(r["name"] == "prereqs python3" for r in prows))
-    own = [door(cmd, on_path)] + shadow(cmd, on_path) + twice(cmd, claims(cmd, entries[1:], described)) \
+    own = [door(cmd, on_path, prows)] + shadow(cmd, on_path) + twice(cmd, claims(cmd, entries[1:], described)) \
         + user_settings(cmd) + source_settings(cmd, at) + prows + hchecks + process_list(cmd) \
         + (flow_config(cmd) if flow else [])
     groups = [{"name": entries[0]["name"], "checks": own, "one": False, "nocmd": False, "exe": None,

@@ -21,7 +21,6 @@ current conversation; every hop counts toward `max_rotations_24h` (12) per launc
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -29,8 +28,15 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX hosts
+    fcntl = None
 
 from .band import patch_meter, read_meter, state_dir, valid_conversation_id
+from .io_util import atomic_write_json
 from .term_io import make_term, refuse, term_from_args
 from .yaml_lite import (
     HOST_CONFIG_CHOICES,
@@ -112,6 +118,32 @@ def _mark_attached(predecessor, successor, env):
                             env, create=False))
 
 
+@contextmanager
+def _launch_lock(folder):
+    """Use a stable lock across replacements and expiry of launch records."""
+    with open(os.path.join(folder, ".bindings.lock"), "a") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
+def _launch_record(path):
+    """Merge the hook and supervisor updates under the same lock."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    with _launch_lock(folder):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                old = json.load(fh)
+        except (FileNotFoundError, ValueError):
+            old = None
+        doc = old.copy() if isinstance(old, dict) else {}
+        yield doc
+        if doc != old:
+            atomic_write_json(path, doc, indent=2)
+
+
 def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
     """Record `launches/<AGENTIK_LAUNCH_ID>.json` for a hook or statusline running under `session`.
 
@@ -121,20 +153,21 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
     path = launch_path(env.get("AGENTIK_LAUNCH_ID"), env)
     if not path or not valid_conversation_id(conversation_id) or conversation_id == "local":
         return None
-    doc = {}
     try:
-        with open(path, encoding="utf-8") as fh:
-            loaded = json.load(fh)
-        if isinstance(loaded, dict):
-            doc = loaded
-    except (OSError, ValueError):
-        doc = {}
+        with _launch_record(path) as doc:
+            _bind(doc, conversation_id, workspace, env, agy_pid)
+    except OSError:
+        return None
+    return path
+
+
+def _bind(doc, conversation_id, workspace, env, agy_pid):
     if doc.get("exec_successor") == conversation_id:
         # --exec has no supervisor left to acknowledge the transfer.
         if _mark_attached(doc.get("predecessor_cid"), conversation_id, env):
             doc.pop("exec_successor")
     if doc.get("conversation_id") == conversation_id and doc.get("agy_pid") == (agy_pid or os.getppid()):
-        return path
+        return
     clean_ws = workspace if (workspace and not is_ignored_workspace_path(workspace, env)) else ""
     prev_ws = doc.get("workspace") or ""
     if prev_ws and is_ignored_workspace_path(prev_ws, env):
@@ -144,22 +177,17 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
     except OSError:
         cwd_now = ""
     fallback_ws = "" if (not cwd_now or is_ignored_workspace_path(cwd_now, env)) else cwd_now
+    try:
+        supervisor = int(env.get("AGENTIK_SUPERVISOR_PID") or 0)
+    except (TypeError, ValueError, OverflowError):
+        supervisor = 0
     doc.update({
         "conversation_id": conversation_id,
         "workspace": clean_ws or prev_ws or fallback_ws,
         "agy_pid": agy_pid or os.getppid(),
-        "supervisor_pid": int(env.get("AGENTIK_SUPERVISOR_PID") or 0) or None,
+        "supervisor_pid": supervisor if supervisor > 0 else None,
         "bound_at": round(time.time(), 3),
     })
-    try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        tmp = path + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, indent=2)
-        os.replace(tmp, path)
-    except OSError:
-        return None
-    return path
 
 
 def _style_read(style):
@@ -513,16 +541,8 @@ class SessionSupervisor(object):
     def _record_launch(self, extra):
         path = launch_path(self.launch_id, self.env)
         try:
-            with open(path, encoding="utf-8") as fh:
-                doc = json.load(fh)
-        except (OSError, ValueError, TypeError):
-            doc = {}
-        doc.update(extra)
-        try:
-            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            with open(path + ".tmp", "w", encoding="utf-8") as fh:
-                json.dump(doc, fh, indent=2)
-            os.replace(path + ".tmp", path)
+            with _launch_record(path) as doc:
+                doc.update(extra)
         except OSError:
             pass
 
@@ -649,7 +669,10 @@ class SessionSupervisor(object):
             path = os.path.join(ldir, name)
             try:
                 if name.endswith(".json") and os.path.getmtime(path) < cutoff:
-                    os.unlink(path)
+                    # A hook may have replaced the expired record during the scan.
+                    with _launch_lock(ldir):
+                        if os.stat(path).st_mtime < cutoff:
+                            os.unlink(path)
             except OSError:
                 continue
 
@@ -757,6 +780,15 @@ class SessionSupervisor(object):
                         self._recovery()
                         return rc if rc >= 0 else 128 - rc
                     return refuse(self._term, "session", self.adapter.failure())
+            elif (self.headless and rc == 0 and meter
+                  and meter.get("handover_state") == "written_unspawned"
+                  and meter.get("handover_error_launch_id") == self.launch_id):
+                # A missing reply cannot establish whether the service started work.
+                self._term.err.write(
+                    "Could not confirm successor creation for %s. Handover kept at %s. "
+                    "Check for an existing successor before retrying."
+                    % (cid, meter.get("handover_path") or "the saved handover path"))
+                return 2
             if not succ or not (rc == 0 or by_signal):
                 return rc if rc >= 0 else 128 - rc
             ok, why = self.may_rotate(automatic=self.headless or bool(self.adapter), meter=meter)

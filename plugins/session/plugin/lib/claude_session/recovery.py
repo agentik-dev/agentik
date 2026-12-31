@@ -14,6 +14,7 @@ from pathlib import Path
 from . import store
 
 EVENTS = ("acknowledged", "first_action", "stopped")
+REPORT_LIMIT = 4096
 
 
 def _digest(value):
@@ -62,14 +63,14 @@ def _read(path, identity):
         # A short read can end at a valid JSON prefix. Require EOF before
         # accepting a report, including one we are about to extend.
         raw = bytearray()
-        while len(raw) <= 4096:
-            chunk = os.read(fd, 4097 - len(raw))
+        while len(raw) <= REPORT_LIMIT:
+            chunk = os.read(fd, REPORT_LIMIT + 1 - len(raw))
             if not chunk:
                 break
             raw.extend(chunk)
     finally:
         os.close(fd)
-    if len(raw) > 4096:
+    if len(raw) > REPORT_LIMIT:
         raise ValueError("oversized recovery record")
     data = json.loads(raw, object_pairs_hook=_unique)
     if not isinstance(data, dict) or data.get("handoff") != identity:
@@ -79,6 +80,18 @@ def _read(path, identity):
         raise ValueError("invalid recovery action")
     _validate(data.get("events"))
     return data
+
+
+def verify_successor(folder, data, cwd):
+    """Check that the launch still identifies the successor of this handoff."""
+    from . import codex_chain
+    launch = codex_chain._launch(folder, data["gen"] + 1, cwd)
+    # Match checkpoint's path comparison. Keep ".." components and never follow links.
+    directory = launch.get("charter_dir")
+    if (launch.get("incoming") is not True or launch.get("base") != data["commit_sha"]
+            or not isinstance(directory, str) or not directory
+            or Path(directory) != Path(data["charter_path"]).parent):
+        raise ValueError("verify the current launch and incoming handoff")
 
 
 def observe(folder, data, action, event, env, cwd, *, recheck):
@@ -93,11 +106,18 @@ def observe(folder, data, action, event, env, cwd, *, recheck):
             return {"record": "unverified"}
         finally:
             recheck()
+        # Checking Git and queue evidence can outlast a successor update.
+        # Inspect without creating a lock file or holding up the reporter.
+        try:
+            latest = _read(path, identity)
+        except (OSError, ValueError, RecursionError):
+            return {"record": "unverified"}
+        if latest != record:
+            raise ValueError("successor progress changed during inspection. Inspect the handoff again")
         if record and record.get("action") != _digest(action):
             return {"record": "changed action"}
         return record.get("events", {})
 
-    from . import codex_chain
     if (event not in EVENTS or env.get("AGENTIK_HOST") != "codex"
             or env.get("AGENTIK_CHAIN_GEN") != str(generation)):
         raise ValueError("record from the current Codex successor only")
@@ -109,10 +129,9 @@ def observe(folder, data, action, event, env, cwd, *, recheck):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         record = _read(path, identity)
         recheck()
-        launch = codex_chain._launch(folder, generation, cwd)
-        if (launch.get("incoming") is not True or launch.get("base") != data["commit_sha"]
-                or launch.get("charter_dir") != str(Path(data["charter_path"]).parent)):
-            raise ValueError("verify the current launch and incoming handoff")
+        verify_successor(folder, data, cwd)
+        if _read(path, identity) != record:
+            raise ValueError("successor progress changed during verification. Inspect the handoff again")
         if not record:
             record = {"handoff": identity, "action": _digest(action), "events": {}}
         if record["action"] != _digest(action):
@@ -125,7 +144,10 @@ def observe(folder, data, action, event, env, cwd, *, recheck):
                 raise ValueError("acknowledge the selected action before reporting work")
             events[event] = time.time()
             _validate(events)
-            store._write_private(path, json.dumps(record) + "\n")
+            text = json.dumps(record) + "\n"
+            if len(text.encode("utf-8")) > REPORT_LIMIT:
+                raise ValueError("oversized recovery record")
+            store._write_private(path, text)
         return events
     finally:
         os.close(fd)

@@ -39,6 +39,62 @@
 # code.claude.com/docs/en/llm-gateway-connect, as of 2026-10-14). Use plain `claude` for
 # sessions that need Remote Control.
 
+# Session-scoped override of the built-in Explore agent (same tools, same read-only role),
+# pinned to the local model. Passed with --agents, which outranks user/project scope.
+# The built-in Explore agent is overridden with the plugin's agents/local-explore.md, built at
+# launch rather than copied here; a frozen tree (install-cli) has no agents/, so it reads
+# share/local-explore.md, a copy tests/test-rig.sh holds byte-equal to the agent file. An inlined copy drifted: the copy was live through the
+# symlink while the agent file needed `claude plugin update`, so the two diverged silently.
+explore_md() {   # the plugin's own agent file, else the copy in share/ beside this file (a frozen tree)
+    local md="${BIN_DIR%/*}/agents/local-explore.md"
+    [[ -r "$md" ]] || md="${BIN_DIR}/share/local-explore.md"
+    printf '%s' "$md"
+}
+explore_agent_json() {
+    local py=${AGENTIK_PYTHON:-/usr/bin/python3}
+    [[ -f "$py" && -x "$py" ]] || py=$(command -v python3) || return 3
+    "$py" -I - "$(explore_md)" <<'PY'
+import json, pathlib, re, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+lines = raw.splitlines()
+if not lines or lines[0] != "---" or "---" not in lines[1:]:
+    sys.exit("expected Markdown front matter")
+end = lines.index("---", 1)
+body = "\n".join(lines[end + 1:])
+meta = {}
+i = 1
+while i < end:
+    line = lines[i]
+    i += 1
+    if not line.strip() or line.startswith("#"):
+        continue
+    key, sep, value = line.partition(":")
+    if not sep or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", key) or key in meta:
+        sys.exit("expected distinct front matter fields")
+    value = value.strip()
+    if value in ("|", "|-", "|+", ">", ">-", ">+"):
+        parts = []
+        while i < end and (not lines[i].strip() or lines[i].startswith(" ")):
+            parts.append(lines[i].strip())
+            i += 1
+        value = (" " if value.startswith(">") else "\n").join(parts).strip()
+    meta[key] = value
+tools = [t.strip() for t in meta.get("tools", "Read, Glob, Grep").split(",") if t.strip()]
+print(json.dumps({"Explore": {
+    "description": ("Read-only search agent for broad fan-out searches. Runs on the LOCAL "
+                    "model (free) in this session. " + meta.get("description", "")),
+    "prompt": body.strip(),
+    "tools": tools,
+    "model": meta.get("model", "local/default"),
+    "effort": meta.get("effort", "low"),
+    "maxTurns": int(meta.get("maxTurns", 12)),
+}}))
+PY
+}
+
+# Sourcing exposes only the two readers for offline checks of a plugin or a frozen tree.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+
 set -euo pipefail
 
 PROG="$(basename -- "$0")"
@@ -57,40 +113,6 @@ _state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 STATE_DIR="${AGENTROUTE_STATE_DIR:-$(migrated "${_state_home}/agentik-agents/route" "${_state_home}/agentroute")}"
 SUBAGENT_MODEL="${CLAUDE_LOCAL_SUBAGENT:-sonnet}"
 EXPLORE_MODE="${CLAUDE_LOCAL_EXPLORE:-local}"
-
-# Session-scoped override of the built-in Explore agent (same tools, same read-only role),
-# pinned to the local model. Passed with --agents, which outranks user/project scope.
-# The built-in Explore agent is overridden with the plugin's agents/local-explore.md, built at
-# launch rather than copied here; a frozen tree (install-cli) has no agents/, so it reads
-# share/local-explore.md, a copy tests/test-rig.sh holds byte-equal to the agent file. An inlined copy drifted: the copy was live through the
-# symlink while the agent file needed `claude plugin update`, so the two diverged silently.
-explore_md() {   # the plugin's own agent file, else the copy in share/ beside this file (a frozen tree)
-    local md="${BIN_DIR%/*}/agents/local-explore.md"
-    [[ -r "$md" ]] || md="${BIN_DIR}/share/local-explore.md"
-    printf '%s' "$md"
-}
-explore_agent_json() {
-    python3 - "$(explore_md)" <<'PY'
-import json, pathlib, sys
-raw = pathlib.Path(sys.argv[1]).read_text()
-_, fm, body = raw.split("---", 2)
-meta = {}
-for line in fm.splitlines():
-    if ":" in line and not line.startswith(" "):
-        k, v = line.split(":", 1)
-        meta[k.strip()] = v.strip()
-tools = [t.strip() for t in meta.get("tools", "Read, Glob, Grep").split(",") if t.strip()]
-print(json.dumps({"Explore": {
-    "description": ("Read-only search agent for broad fan-out searches. Runs on the LOCAL "
-                    "model (free) in this session. " + meta.get("description", "")),
-    "prompt": body.strip(),
-    "tools": tools,
-    "model": meta.get("model", "local/default"),
-    "effort": meta.get("effort", "low"),
-    "maxTurns": int(meta.get("maxTurns", 12)),
-}}))
-PY
-}
 
 die()  { printf '%s: %s\n' "$PROG" "$1" >&2; exit "${2:-1}"; }
 warn() { printf '%s: %s\n' "$PROG" "$1" >&2; }

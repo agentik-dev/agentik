@@ -229,17 +229,15 @@ class TtyRestoreWithoutTermios(unittest.TestCase):
             self.assertIsNone(process.ProcessEffects().tty_restore(["attrs"]))
 
 
-class ArgsAsToday(unittest.TestCase):
-    """M6-R8 (M3-N4): two readings that predate R1, pinned as they are; a fix is a row of its
-    own (session's wish list)."""
+class ArgumentRoles(unittest.TestCase):
+    """Match the launcher's n520 rule for the bare print switch."""
 
     def test_print_with_a_value_is_no_print_mode(self):
-        # records today's reading: `--print=1` is not `--print`, so it asks for no print mode
-        self.assertIs(claude_args.prints(["--print=1"]), False)
+        for value in ("1", "true", "x"):
+            self.assertFalse(claude_args.prints(["--print=" + value]))
 
-    def test_an_option_s_value_last_reads_as_the_loop(self):
-        # records today's reading: the last argument is read as the loop, an option's value too
-        self.assertEqual(claude_args.long_loop(["--append-system-prompt", "/loop 2h"]), 120)
+    def test_an_option_value_is_never_a_loop(self):
+        self.assertIsNone(claude_args.long_loop(["--append-system-prompt", "/loop 2h"]))
 
 
 if __name__ == "__main__":

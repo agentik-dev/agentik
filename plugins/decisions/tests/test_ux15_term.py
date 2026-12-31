@@ -9,7 +9,7 @@ from unittest import mock
 
 import decisions
 from agentik_term import term
-from decisions import doctor
+from decisions import cli, doctor
 from tests.hermetic import SAMPLE, Hermetic
 
 
@@ -35,6 +35,57 @@ class Ux15TermTest(Hermetic):
         with mock.patch.dict(os.environ, patch_env, clear=True):
             code = decisions.main(list(argv), out=out, err=err)
         return code, out.getvalue(), err.getvalue()
+
+    def test_global_spelling_as_a_value_reaches_the_verb(self):
+        for verb, other, option, value in [
+                ("propose", [], "--title", "--plain"),
+                ("reply", ["1"], "--say", "--no-color"),
+                ("reject", ["1"], "--reason", "--ascii"),
+                ("accept", ["1"], "--source", "--no-input"),
+                ("rows", [], "--withdrawn", "--json"),
+                ("prefer", ["add", "--source", "s"], "--text", "--color=bad")]:
+            with self.subTest(option=option):
+                flags, rest = cli._split_global_flags([verb, *other, option, value], {})
+                self.assertEqual(flags, term.parse_global_flags([], env={})[0])
+                parsed = cli.build_parser().parse_args(rest)
+                self.assertEqual(getattr(parsed, option[2:]), value)
+
+    def test_optional_plan_number_does_not_consume_a_global_switch(self):
+        for value, expected in (([], None), (["7"], 7)):
+            with self.subTest(value=value):
+                flags, rest = cli._split_global_flags(["migrate", "--plan", *value, "--ascii"], {})
+                self.assertTrue(flags["ascii_mode"])
+                self.assertEqual(rest, ["migrate", "--plan", *value])
+                self.assertEqual(cli.build_parser().parse_args(rest).plan, expected)
+
+    def test_global_flags_around_a_literal_and_after_terminator(self):
+        flags, rest = cli._split_global_flags(
+            ["--plain", "new", "--title", "--json", "--stands", "x", "--", "--ascii"], {})
+        self.assertTrue(flags["plain"])
+        self.assertFalse(flags["ascii_mode"])
+        self.assertEqual(rest, ["new", "--title=--json", "--stands", "x", "--", "--ascii"])
+
+    def test_title_does_not_shift_or_write_the_next_word(self):
+        ledger = os.path.join(self.tmp, "sample.md")
+        shutil.copy(SAMPLE, ledger)
+        for option in ("--title", "--tit"):
+            with self.subTest(option=option):
+                code, _, err = self.run_cli("new", option, "--plain", "Unintended",
+                                            "--stands", "Red or blue.", "--choice", "Which?",
+                                            "--option", "Red: warm.", "--option", "Blue: cool.",
+                                            "--recommend", "Red.", "--ledger", ledger)
+                self.assertEqual(code, 2, err)
+                self.assertIn("Unintended", err)
+                self.assertEqual(os.listdir(self.tmp), ["sample.md"])
+                with open(ledger, "rb") as after, open(SAMPLE, "rb") as before:
+                    self.assertEqual(after.read(), before.read())
+
+    def test_abbreviated_ledger_and_title_keep_literals(self):
+        flags, rest = cli._split_global_flags(
+            ["--led", "--color", "new", "--tit", "--plain", "--ascii"], {})
+        self.assertTrue(flags["ascii_mode"])
+        self.assertFalse(flags["plain"])
+        self.assertEqual(rest, ["--led=--color", "new", "--tit=--plain"])
 
     def test_plain_and_json_refused_with_card(self):
         code, out, err = self.run_cli("doctor", "--plain", "--json", tty_err=True)

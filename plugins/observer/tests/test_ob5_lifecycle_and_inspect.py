@@ -1,12 +1,10 @@
 """Tests for Antigravity session lifecycle fixes, TTY tab vs detached moves, plain stuck labels, and inspect."""
-import contextlib
-import io
 import json
 import os
 import unittest
 from unittest import mock
 
-from observer import cli, guard, sources, verdict, watch
+from observer import guard, sources, verdict, watch
 from tests import kit
 from tests.test_agy import AgyFixtureMixin, _iso_offset
 

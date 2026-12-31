@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -322,6 +323,163 @@ class InstallCliTest(SuitePlaneBase):
 
 class HostDetectionAndSetupTest(SuitePlaneBase):
 
+    def test_doctor_setup_remedies_keep_host_and_installed_selection(self):
+        for name in ("claude", "agy", "auggie"):
+            self.make_stub(name, '#!/bin/sh\ntouch "$HOME/started"\nexit 98\n')
+        with mock.patch.dict(os.environ, self.make_env(), clear=True), \
+                mock.patch("agentik_suite.doctor.tools.installed", return_value=["session"]):
+            for host in ("claude", "agy", "auggie", "all", None):
+                with self.subTest(host=host):
+                    args = ["--host", host] if host else []
+                    plugins = [] if host in ("agy", "auggie") else ["session"]
+                    expected = " ".join(["setup", *args, *plugins])
+                    _, out, _ = self.run_inproc("doctor", *args, "--json")
+                    checks = json.loads(out)["checks"]
+                    fixes = [c["remedy"] for c in checks if " setup" in (c["remedy"] or "")]
+                    self.assertTrue(fixes)
+                    for fix in fixes:
+                        self.assertTrue(fix.endswith(" " + expected), fix)
+                    _, _, err = self.run_inproc("doctor", *args, "--plain")
+                    self.assertTrue(any(line.startswith("next: ") and line.endswith(" " + expected)
+                                        for line in err.splitlines()), err)
+        self.assertFalse(Path(self.home, "started").exists())
+
+    def test_doctor_for_two_detected_hosts_does_not_add_claude(self):
+        self.make_stub("agy")
+        self.make_stub("auggie")
+        with mock.patch.dict(os.environ, self.make_env(), clear=True):
+            _, out, _ = self.run_inproc("doctor", "--json")
+        report = json.loads(out)
+        self.assertEqual(report["hosts"], ["agy", "auggie"])
+        fixes = [c["remedy"] for c in report["checks"] if " setup" in (c["remedy"] or "")]
+        self.assertTrue(fixes)
+        for fix in fixes:
+            self.assertTrue(fix.endswith(" setup"), fix)
+
+    def test_update_confirmation_keeps_host_and_tool_selection(self):
+        self.make_stub("agy")
+        self.make_stub("auggie")
+        self.make_stub("claude", CLAUDE_STUB)
+        rc, out, err = self.run_exec(SETUP_SH, "--host", "claude", "--yes", "--json")
+        self.assertEqual(rc, 0, out + err)
+        with mock.patch.dict(os.environ, self.make_env(), clear=True), \
+                mock.patch("agentik_suite.update.holding", return_value=(None, False)):
+            for selection in (["--host", "claude", "session"], ["--host", "agy"],
+                              ["--host", "auggie"], ["--host", "all", "session"], ["session"]):
+                with self.subTest(selection=selection):
+                    rc, out, err = self.run_inproc("update", *selection, "--json")
+                    self.assertEqual(rc, 2, out + err)
+                    error = json.loads(out)["error"]
+                    self.assertEqual(error["code"], "needs_yes")
+                    expected = " ".join(["agentik", "update", *selection, "--yes"])
+                    self.assertEqual(error["remedy"], expected)
+                    self.assertIn(expected, error["message"])
+
+    def test_update_retries_keep_host_without_carrying_approval(self):
+        with mock.patch.dict(os.environ, self.make_env(), clear=True), \
+                mock.patch("agentik_suite.update.holding", return_value=(None, False)) as holding:
+            args = ("update", "--host", "claude", "session", "session")
+            rc, out, err = self.run_inproc(*args, "--yes", "--json")
+            self.assertEqual(rc, 2, out + err)
+            error = json.loads(out)["error"]
+            self.assertEqual(error["code"], "blocked")
+            self.assertTrue(error["remedy"].endswith(" update --host claude session --dry-run"), error)
+            self.assertIn("update --host claude session", error["message"])
+            for mode in ("--yes", "--dry-run"):
+                if mode == "--dry-run":
+                    holding.return_value = ("busy", False)
+                rc, out, err = self.run_inproc(*args, mode, "--plain")
+                self.assertEqual(rc, 2, out + err)
+                expected = "update --host claude session" + (" --dry-run" if mode == "--dry-run" else "")
+                self.assertIn(expected, err)
+                self.assertNotIn("--yes", err)
+
+    def test_setup_undo_does_not_target_an_unselected_host(self):
+        self.make_stub("auggie")
+        self.make_stub("agy")
+        self.make_stub("claude")
+        plugin = Path(self.home, ".gemini/config/plugins/agentik-agy")
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.json").write_text('{"name":"agentik-agy"}', encoding="utf-8")
+        for host in ("claude", "agy", "all", None):
+            with self.subTest(host=host):
+                selection = ["--host", host] if host else []
+                rc, out, err = self.run_exec(SETUP_SH, "--check", "--plain", *selection)
+                self.assertEqual(rc, 0, out + err)
+                undo = next(line for line in out.splitlines() if line.strip().startswith("undo "))
+                words = shlex.split(undo)[2:]
+                self.assertEqual(words[:2], ["remove", "--all"])
+                self.assertNotIn("--yes", words)
+                with mock.patch.dict(os.environ, self.make_env(), clear=True), \
+                        mock.patch("agentik_suite.update.holding", return_value=(None, False)):
+                    rc, plan, err = self.run_inproc(*words, "--dry-run", "--json")
+                self.assertEqual(rc, 0, plan + err)
+                targets = [s["subject"] for s in json.loads(plan)["steps"] if s["state"] == "todo"]
+                self.assertEqual(any(p.endswith("/agentik-agy") for p in targets), host != "claude")
+                self.assertEqual(words[2:], selection)
+                self.assertIn(" " + " ".join(["doctor", *selection]) + "\n", out)
+        self.assertTrue(plugin.is_dir())
+
+    def test_remove_confirmation_and_hold_keep_the_selection(self):
+        plugin = Path(self.home, ".gemini/config/plugins/agentik-agy")
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.json").write_text('{"name":"agentik-agy"}', encoding="utf-8")
+        with mock.patch.dict(os.environ, self.make_env(), clear=True), \
+                mock.patch("agentik_suite.update.holding", return_value=(None, False)) as holding:
+            rc, out, err = self.run_inproc("remove", "--all", "--host", "agy", "--json")
+            self.assertEqual(rc, 2, out + err)
+            error = json.loads(out)["error"]
+            self.assertEqual(error["code"], "needs_yes")
+            self.assertTrue(error["remedy"].endswith(" remove --host agy --all --yes"), error)
+            self.assertIn(error["remedy"], error["message"])
+            holding.return_value = ("busy", False)
+            for mode in ("--dry-run", "--yes"):
+                rc, out, err = self.run_inproc("remove", "session", "--host", "claude", mode, "--plain")
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn("remove --host claude session" + (" --dry-run" if mode == "--dry-run" else ""), err)
+                self.assertNotIn("--yes", err)
+        self.assertTrue(plugin.is_dir())
+
+    def test_setup_next_command_keeps_the_previewed_host_and_plugins(self):
+        for name in ("claude", "agy", "auggie"):
+            self.make_stub(name, '#!/bin/sh\ntouch "$HOME/started"\nexit 98\n')
+        for host in ("claude", "agy", "auggie", "all", None):
+            selection = ["--host", host] if host else []
+            names = ["session"] if host in ("claude", "all") else []
+            for mode in ("--check", "--dry-run"):
+                with self.subTest(host=host, mode=mode):
+                    rc, out, err = self.run_exec("./setup", mode, "--plain", *selection, *names,
+                                                 cwd=str(REPO_ROOT), AGENTIK_PYTHON=sys.executable)
+                    self.assertEqual(rc, 0, out + err)
+                    expected = " ".join(["./setup", *selection, *names])
+                    self.assertIn("next: " + expected, err.splitlines())
+        self.assertFalse(Path(self.home, "started").exists())
+
+    def test_setup_confirmation_remedy_does_not_expand_the_plan(self):
+        for name in ("claude", "agy", "auggie"):
+            self.make_stub(name, '#!/bin/sh\ntouch "$HOME/started"\nexit 98\n')
+        for host, names in (("claude", ["session"]), ("agy", []), ("auggie", [])):
+            with self.subTest(host=host):
+                rc, out, err = self.run_exec("./setup", "--host", host, "--json", *names,
+                                             cwd=str(REPO_ROOT), AGENTIK_PYTHON=sys.executable)
+                self.assertEqual(rc, 2, out + err)
+                error = json.loads(out)["error"]
+                self.assertEqual(error["code"], "needs_yes")
+                self.assertEqual(error["remedy"], " ".join(["./setup", "--host", host, *names, "--yes"]))
+        self.assertFalse(Path(self.home, "started").exists())
+
+    def test_blocked_setup_retry_keeps_selection_without_approval(self):
+        for mode in ("--json", "--plain"):
+            with self.subTest(mode=mode):
+                rc, out, err = self.run_exec("./setup", "--host", "claude", "session", "--yes", mode,
+                                             cwd=str(REPO_ROOT), AGENTIK_PYTHON=sys.executable)
+                self.assertEqual(rc, 2, out + err)
+                if mode == "--json":
+                    self.assertEqual(json.loads(out)["error"]["remedy"],
+                                     "./setup --host claude session --dry-run")
+                else:
+                    self.assertIn("next: ./setup --host claude session", err.splitlines())
+
     def test_resolve_hosts_auto_detection_and_explicit_flags(self):
         # Empty PATH defaults to ('claude',) for setup, () for doctor
         bare = self.make_env(include_bindir=False)
@@ -413,6 +571,7 @@ class HostDetectionAndSetupTest(SuitePlaneBase):
         self.assertFalse(report["ok"])
         self.assertNotIn(str(plugin), report["removed"])
         self.assertIn("read only", report["error"]["message"])
+        self.assertTrue(report["error"]["remedy"].endswith(" remove --host agy --all"))
         self.assertTrue(plugin.is_dir())
 
     def test_unrecognized_override_is_kept(self):
@@ -533,6 +692,9 @@ class HostDetectionAndSetupTest(SuitePlaneBase):
 class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
     def test_unified_status_joins_sibling_reads_and_antigravity_sessions(self):
+        # Backlog reads require a checkout, even when the tool itself is a stub.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.work)
         # Seed a metered Antigravity session
         sdir = os.path.join(self.state, "agentik-harness", "sessions", "conv-agy-42")
         os.makedirs(sdir, exist_ok=True)
@@ -753,6 +915,8 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         )
         rc_s, out_s, err_s = self.run_exec(SETUP_SH, "--host", "agy", "--yes")
         self.assertEqual(rc_s, 0, out_s + err_s)
+        for followup in ("agentik doctor --host agy", "agentik remove --all --host agy"):
+            self.assertEqual(out_s.count(followup), 1, out_s)
         for expected in (
             "    agentik harness session",
             "    agentik harness session --host claude --profile orchestrator-opus --park",

@@ -73,7 +73,7 @@ def test_red_after_with_a_note(capsys):
 def test_red_after_without_a_note_and_no_gid(capsys):
     train.red_after("crate", land.Red("branch"), "b1", "s2", None)
     out, err = capsys.readouterr()
-    assert out == "train crate: red branch exit 1, at b1, main at s2, check None\n"
+    assert out == "train crate: red branch exit 1, at b1, main at s2\n"
     assert err == ""
 
 

@@ -75,11 +75,9 @@ def resolver_state(repo):
 class Repo(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = os.path.realpath(self.tmp.name)
         git(self.repo, "init", "-q", "-b", "main")
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def write(self, files):
         for rel, text in files.items():

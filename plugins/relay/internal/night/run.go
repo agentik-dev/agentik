@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/agentik-dev/agentik-relay/internal/effects"
@@ -55,7 +54,7 @@ type Tune struct {
 }
 
 // RunOptions shape one sitting. Context is the row's context ceiling in
-// tokens and Wall its wall clock (zero: none). Log takes the live line
+// tokens and Wall its wall clock (zero: DefaultWall). Log takes the live line
 // (D16: <state>/nights/<night>/<row>.log without tmux); Notify the ceiling's
 // warning. Gate is A6's gate over the staged tree with the stream's exit
 // facts (injected: the gate package imports this one); nil leaves the
@@ -69,6 +68,9 @@ type Tune struct {
 // row (nil: none): cancelled with ErrOwnerStop or ErrOwnerKill, it ends a
 // breaker wait or the spawn's spacing within one poll (R6 §4).
 type RunOptions struct {
+	// ProcessClock bounds live children independently of a frozen or
+	// accelerated scheduling clock. Defaults to the system clock.
+	ProcessClock effects.Clock
 	Ctx          context.Context
 	Context      int
 	Deps         map[string]bool
@@ -688,31 +690,7 @@ func RunRow(fx effects.Effects, sp effects.Spawner, st *Staged, rp *RowPlan, pro
 	}
 	gone := liveChild(st.Path)
 
-	var (
-		mu     sync.Mutex
-		reason relay.StopReason
-		done   = make(chan struct{})
-	)
-	kill := func(r relay.StopReason) {
-		mu.Lock()
-		defer mu.Unlock()
-		if reason != "" {
-			return
-		}
-		reason = r
-		proc.Signal(syscall.SIGTERM)
-		grace := KillGrace
-		go func() {
-			select {
-			case <-done:
-			case <-time.After(grace):
-				proc.Signal(syscall.SIGKILL)
-			}
-		}()
-	}
-	t := time.AfterFunc(wallOf(opts), // a row's wall is never zero (§15)
-		func() { kill(relay.WallClock) })
-	defer t.Stop()
+	guard := guardRow(proc, opts.ProcessClock, wallOf(opts), KillGrace)
 
 	// The watchdog (§15): no commit, no file and no CPU for StallSeconds,
 	// the group killed at once, the row red, stop: stalled. More than
@@ -722,9 +700,10 @@ func RunRow(fx effects.Effects, sp effects.Spawner, st *Staged, rp *RowPlan, pro
 	// times (seen, the watchdog goroutine's until stalled closes): the sweep
 	// kills those that left the group (ADV6-8).
 	var (
-		stall   StallSample
-		stalled = make(chan struct{})
-		seen    = map[int]string{}
+		stall    StallSample
+		observed relay.StopReason
+		stalled  = make(chan struct{})
+		seen     = map[int]string{}
 	)
 	if fx.Procs != nil {
 		stallFor := time.Duration(opts.StallSeconds) * time.Second
@@ -740,20 +719,12 @@ func RunRow(fx effects.Effects, sp effects.Spawner, st *Staged, rp *RowPlan, pro
 			}}
 		go func() {
 			defer close(stalled)
-			smp, why := wd.Run(done)
+			smp, why := wd.Run(guard.done)
 			if why == "" {
 				return
 			}
-			mu.Lock()
-			first := reason == ""
-			if first {
-				reason = why
-				if why == relay.Stalled {
-					stall = smp
-				}
-				fx.Procs.KillGroup(wd.Pgid)
-			}
-			mu.Unlock()
+			stall, observed = smp, why
+			first := guard.claim(why, func() { fx.Procs.KillGroup(wd.Pgid) })
 			if first && why == relay.HelperStorm {
 				// The storm's seen descendants killed now by their own
 				// groups (a helper leads its shell's), not left to spawn
@@ -787,7 +758,7 @@ func RunRow(fx effects.Effects, sp effects.Spawner, st *Staged, rp *RowPlan, pro
 				hit = fx.Clock.Now()
 			}
 			if ev.Type == "rate_limit_event" && t.Account != "" { // a refused limit: the child waits on nothing
-				kill(t.Account)
+				guard.terminate(t.Account)
 			}
 			if ev.Type != "assistant" && ev.Type != "result" {
 				return
@@ -831,20 +802,22 @@ func RunRow(fx effects.Effects, sp effects.Spawner, st *Staged, rp *RowPlan, pro
 				}
 			}
 			if opts.Context > 0 && float64(t.Context) >= HardCap*float64(opts.Context) {
-				kill(relay.CeilingKill)
+				guard.terminate(relay.CeilingKill)
 			}
 		})
 	}()
 	// The Wait returns at the child's exit (a kill's too: SIGKILL after
 	// KillGrace), whoever still holds its stream.
 	exit, werr := proc.Wait()
+	killed := guard.finish()
 	opts.band.shown(rp.ID) // the child's exit ends its settle (AR87 ruling 2)
 	gone()
-	close(done)
 	<-stalled
-	mu.Lock()
-	killed := reason
-	mu.Unlock()
+	// A sample can complete as the child exits. Keep its verdict even
+	// when the group is no longer ours to signal.
+	if killed == "" {
+		killed = observed
+	}
 	// The orphan sweep (§15, D6): the group's survivors of the Wait killed
 	// and read again, three rounds, then the descendants the watchdog saw
 	// that left the group (ADV6-8); any is red, one left is stop: orphans.
@@ -861,7 +834,7 @@ func RunRow(fx effects.Effects, sp effects.Spawner, st *Staged, rp *RowPlan, pro
 	select {
 	case <-parsed:
 		out.Close()
-	case <-time.After(effects.PipeGrace):
+	case <-guard.clock.After(effects.PipeGrace):
 		cut = true
 		out.Close()
 		<-parsed

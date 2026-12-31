@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # Rig trial, backend "llama" (llama-server on the Ollama q8 blob, -np 2, cache-ram 16G, dense checkpoints).
 # Measures the two things Ollama's llama runner could not do: cross-agent prefix restore, and two agents at once.

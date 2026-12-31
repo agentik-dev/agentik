@@ -463,7 +463,7 @@ class Wrapper(unittest.TestCase):
 
     def test_respeak_py_sh_is_one_exec_of_py(self):
         with open(OLD_WRAPPER) as f:
-            code = [l for l in f.read().splitlines() if l.strip() and not l.lstrip().startswith("#")]
+            code = [line for line in f.read().splitlines() if line.strip() and not line.lstrip().startswith("#")]
         self.assertEqual(len(code), 1, code)
         self.assertIn("exec ", code[0])
         self.assertIn("/py", code[0])

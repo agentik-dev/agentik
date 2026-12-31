@@ -1,8 +1,8 @@
 """agentik_runner.land: one landing, driven through `land.main` with its default seam object,
 `PlainChecks`, in a made-up repo in a temp folder (its own HOME and git identity).
 
-Each landing runs in a child interpreter, as a gate job runs it: `main` sets SIGTERM's
-handler and rebinds the module's globals, and the cut test signals the child's group.
+The process cases run in a child interpreter, as a gate job runs. The cut test signals
+the child's group. Sequential calls also exercise the in-process interface.
 """
 
 import io
@@ -85,10 +85,146 @@ class Scratch:
                               capture_output=True, text=True, timeout=60, **kw)
 
 
+class DerivedRows(unittest.TestCase):
+    def test_id_must_be_in_first_cell(self):
+        self.assertEqual(land.row_id("| n17 | n23 |"), "n17")
+        self.assertIsNone(land.row_id("| change | n17 |"))
+
+    def test_references_rewritten_once_on_word_boundaries(self):
+        self.assertEqual(land.swap_ids("n1, n2; in1 n1_x n12", {"n1": "n2", "n2": "n3"}),
+                         "n2, n3; in1 n1_x n12")
+
+    def test_clash_above_overflow_file(self):
+        first, overflow = land.NICE_FILES
+        files = {("head", first): "| n2 | branch |\n", ("main", first): "| n2 | main |\n",
+                 ("main", overflow): "| n40 | old |\n"}
+        with mock.patch.object(land, "blob_at", lambda cwd, rev, path: files.get((rev, path), "")):
+            renum, added = land.renumbering("tree", "head", "main", "base")
+        self.assertEqual(renum, {"n2": "n41"})
+        self.assertEqual(land.merge_rows(list(added.values()), [], [files["main", first]], renum),
+                         ["| n2 | main |\n", "| n41 | branch |\n"])
+
+    def test_conflicting_changes_to_existing_row_are_refused(self):
+        with self.assertRaisesRegex(land.Behind, "n2 changed on both sides"):
+            land.merge_rows(["| n2 | left |"], ["| n2 | old |"], ["| n2 | right |"], {})
+
+    def test_plan_refuses_conflict_outside_derived_files(self):
+        fields = ["tree"] + ["100644 blob %d\tcode.py" % i for i in (1, 2, 3)]
+        with mock.patch.object(land, "read", return_value=(1, "")), \
+                mock.patch.object(land, "read_z", return_value=(1, fields)), \
+                self.assertRaises(land.Red) as refused:
+            land.plan_merge("repo", "head", "main")
+        self.assertIn("code.py: a conflict outside", refused.exception.note)
+
+
+class LandingRules(unittest.TestCase):
+    def test_semver_release_follows_numeric_prereleases_and_ignores_build(self):
+        keys = [land.precedence(v) for v in ("1.0.0-rc.2", "1.0.0-rc.10", "1.0.0")]
+        self.assertLess(keys[0], keys[1])
+        self.assertLess(keys[1], keys[2])
+        self.assertEqual(keys[2], land.precedence("1.0.0+local"))
+        self.assertIsNone(land.precedence("1.0.0-01"))
+        self.assertEqual(land.next_version("1.0.0-rc"), "")
+
+    def test_floor_keeps_higher_version_only_when_plan_replaces_manifest(self):
+        def blob(cwd, rev, path):
+            return '"version": "%s"\n' % rev
+        with mock.patch.object(land, "blob_at", blob):
+            self.assertEqual(land.branch_floor(".", "2.0.0", "1.2.3", None), "")
+            plan = {"files": {land.MANIFEST: ""}}
+            self.assertEqual(land.branch_floor(".", "2.0.0", "1.2.3", plan), "2.0.0")
+            self.assertEqual(land.branch_floor(".", "1.0.0", "1.2.3", None), "1.2.4")
+
+    def test_only_matching_make_error_proves_refusal(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "job")
+            for code, want in ((2, ""), (124, "wall")):
+                with open(path, "w") as log:
+                    log.write("bounded: stop: wall\nmake[1]: *** [check] Error %d\n" % code)
+                self.assertEqual(land.refused(path, 0), want)
+
+    def test_job_steps_require_the_reviewed_trailer(self):
+        for trailer, expected in (("base", [("commit", None)]), ("other", None)):
+            replies = [(0, ""), (0, "commit"), (0, "commit base"), (0, "Gate-Land: " + trailer)]
+            with mock.patch.object(land, "read", side_effect=replies):
+                self.assertEqual(land.job_steps(".", "base", "commit", "base", say=False), expected)
+
+    def test_cut_preserves_staged_paths_outside_the_merge(self):
+        with land.job_state(land.LandState()) as state, mock.patch.object(signal, "signal"), \
+                mock.patch.object(land, "merge_head", return_value=""), \
+                mock.patch.object(land, "staged", return_value=(0, ["mine"])), \
+                mock.patch.object(land, "read", return_value=(0, "before")), \
+                mock.patch.object(land, "only_the_merge_staged", return_value=False), \
+                mock.patch.object(land, "note"), mock.patch.object(land, "run") as run:
+            land.abort_merge(".", "full", "before", True)
+            run.assert_not_called()
+            self.assertEqual(state.left, "staged paths left on main")
+
+
+class Replay(unittest.TestCase):
+    def test_failed_add_cleans_private_replay(self):
+        folders = []
+
+        def read(repo, *args):
+            if args[:2] == ("worktree", "add"):
+                folders.append(args[-2])
+                self.assertEqual(os.stat(args[-2]).st_mode & 0o777, 0o700)
+            return 1, ""
+
+        with mock.patch.object(land, "read", read), mock.patch.object(land, "note"):
+            self.assertFalse(land.rerun("repo", "tree", "branch", "sha", []))
+        self.assertEqual(len(folders), 1)
+        self.assertFalse(os.path.lexists(folders[0]))
+
+
 class Landing(unittest.TestCase):
     def setUp(self):
         self.s = Scratch()
         self.addCleanup(self.s.close)
+
+    def test_nested_dry_run_cannot_change_the_outer_failure_step(self):
+        s = self.s
+        sha = s.work()
+        args = [s.repo, s.branch, sha, s.message]
+        before = s.main_head()
+        checks = land.PlainChecks()
+
+        def nested(*unused):
+            land.land(*args, dry=True)
+            raise OSError("check interrupted")
+
+        with mock.patch.dict(os.environ, s.env, clear=True), \
+                mock.patch.object(checks, "run", nested), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as out, \
+                tempfile.TemporaryFile(mode="w+") as err, mock.patch.object(sys, "stderr", err):
+            self.assertEqual(land.main(args, checks=checks), 1)
+            self.assertEqual(out.getvalue().splitlines()[-1], "land repo: red check exit 1")
+            err.seek(0)
+            self.assertIn("check interrupted", err.read())
+        self.assertEqual(s.main_head(), before)
+
+    def test_second_landing_inherits_no_kept_check_or_merge(self):
+        s = self.s
+        sha = s.work()
+        args = [s.repo, s.branch, sha, s.message]
+        checks = mock.Mock(spec=land.PlainChecks)
+        checks.place.return_value = None
+        checks.kept.return_value = ("proof-one", "")
+        previous = signal.getsignal(signal.SIGTERM)
+        with mock.patch.dict(os.environ, dict(s.env, MAKEFLAGS="sentinel"), clear=True), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as out, \
+                tempfile.TemporaryFile(mode="w+") as err, mock.patch.object(sys, "stderr", err):
+            self.assertEqual(land.main(args, root=s.top, checks=checks), 0)
+            self.assertIn(", check proof-one", out.getvalue())
+            checks.run.assert_not_called()
+            self.assertEqual(os.environ["MAKEFLAGS"], "sentinel")
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+            err.seek(0)
+            err.truncate()
+            self.assertEqual(land.main([], checks=land.PlainChecks()), 2)
+            self.assertEqual(out.getvalue().splitlines()[-1], "land ?: red usage exit 2")
+            err.seek(0)
+            self.assertNotIn("merge stands", err.read())
 
     def test_a_green_landing(self):
         sha = self.s.work()

@@ -70,6 +70,8 @@ class VerbBase(s2.Base):
 
     def work(self, *argv, env=None, json_mode=True):
         """`agentik work <argv>` on this store: (exit, the JSON or None, all output)."""
+        if self.db.exists():
+            s2.prepare_legacy(self.db)
         out, err = io.StringIO(), io.StringIO()
         args = list(argv) + (["--json"] if json_mode else []) + ["--db", str(self.db)]
         rc = work_cli.run_work(args, out=out, err=err, env=self.env if env is None else env,
@@ -84,10 +86,10 @@ class VerbBase(s2.Base):
 
     def refused(self, *argv, code="records_repo_taken"):
         """The import refused with `code`, exit 2, nothing written; its error object. A store
-        from before names is moved to schema 2 first, as the verb's own open would."""
+        from before names is explicitly upgraded before exercising the verb."""
         if self.db.exists():
             try:
-                state_db.open(str(self.db)).close()
+                s2.prepare_legacy(self.db)
             except state_db.StateError:
                 pass
         before = self.tables()
@@ -162,7 +164,7 @@ class TestR1Binding(VerbBase):
         env = {"HOME": str(self.home), "PATH": s2.BASE_PATH, "PYTHONDONTWRITEBYTECODE": "1"}
         for n in range(32):
             db = self.tmp / ("round-%d.db" % n)
-            state_db.open(str(db)).close()   # made and empty
+            state_db.open(str(db), create=True).close()   # made and empty
             barrier = self.tmp / ("start-%d" % n)
             barrier.mkdir()
             procs = [subprocess.Popen([sys.executable, "-c", CHILD_AT_ONCE, str(s2.LIB), str(db),

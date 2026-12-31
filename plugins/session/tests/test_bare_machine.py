@@ -533,11 +533,11 @@ SETTINGS = {"model": "opus", "env": {"ANTHROPIC_MODEL": "m"}}
 
 def _modules():
     return {n: importlib.import_module("claude_session." + n) for n in (
-        "admission", "chain", "cli", "doctor", "gate", "harness", "hooks", "instructionguard",
+        "admission", "assignment", "chain", "cli", "doctor", "gate", "harness", "hooks", "instructionguard",
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
-        "fill", "lines", "line_inbox", "waiter")}
+        "fill", "lines", "line_inbox", "waiter", "codex_record", "headroom", "recovery")}
 
 
 def _state_env(d):
@@ -567,7 +567,56 @@ def _holder(m, d):
         return m["waiter"]._held(d, t)
 
 
+def _alerts(m, d):
+    path = d / "alerts.json"
+    path.chmod(0o600)                       # the reader takes an owner-only file alone
+    return m["headroom"]._read(path)["alerts"]
+
+
+def _accepted(m, d):
+    """What a supervisor leaves for its child: the checkout, the brief, the binding and the
+    marker whose lock it holds. `d`'s document is the binding, less what names the checkout."""
+    import fcntl
+    import hashlib
+    a, env, name = m["assignment"], _state_env(d), "a" * 32
+    repo, brief = d / "repo", b"Check the fixture.\n"
+    _written(repo / ".git" / "HEAD", "ref: refs/heads/main\n")
+    root = m["resolver"].state_dir(env)
+    own = root / "assignments" / name
+    own.mkdir(parents=True)
+    for folder in (own.parent, own):
+        folder.chmod(0o700)
+    checkout = a._identity(repo)
+    binding = dict(json.loads((d / "binding.json").read_text()), id=name, checkout=list(checkout),
+                   job_path=a._job_path(repo), revision=hashlib.sha256(brief).hexdigest())
+    marker = own.parent / ("active-%d-%d" % checkout)
+    for path, data in ((own / "brief", brief), (own / "binding.json", json.dumps(binding).encode()),
+                       (marker, name.encode())):
+        path.write_bytes(data)
+        path.chmod(0o600)
+    env.update(AGENTIK_HOST="claude", AGENTIK_CHAIN_GEN="1")
+    with open(marker) as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        accepted = a.accepts_job(root, repo, env, "private-" + name)
+    assert accepted is True                 # two refusals would be equal too
+    return accepted
+
+
 READERS = {
+    ("codex_record", "_parse_meta"): (
+        "meta.json", {"type": "session_meta",
+                      "payload": {"id": S, "cwd": "/w", "timestamp": NOW_TS}},
+        lambda m, d: m["codex_record"]._parse_meta((d / "meta.json").read_bytes())),
+    ("assignment", "accepts_job"): (
+        "binding.json", {"schema": "agentik.assignment/1", "host": "claude", "generation": 1,
+                         "on_finish": "pause", "status": "acknowledged", "progress": None},
+        _accepted),
+    ("headroom", "_read"): ("alerts.json", {"schema": 1, "at": 1, "alerts": ["disk_low"]}, _alerts),
+    ("ledger", "_row"): ("row.json", {"session": S, "ended": NOW_TS},
+                         lambda m, d: m["ledger"]._row((d / "row.json").read_text())["session"]),
+    ("recovery", "_read"): (
+        "report.json", {"handoff": "h", "action": "a" * 64, "events": {"acknowledged": 1.0}},
+        lambda m, d: m["recovery"]._read(d / "report.json", "h")),
     ("line_inbox", "_read"): ("message.json", {"id": "0123456789ab"},
                              lambda m, d: m["line_inbox"]._read(d / "message.json")),
     ("admission", "_rows"): ("l.jsonl", {"ts": NOW_TS, "kind": "spawn"},
@@ -740,21 +789,24 @@ def test_each_reader_ignores_a_key_it_does_not_know(key, tmp_path):
     assert repr(results[0]).replace("/old", "/D") == repr(results[1]).replace("/future", "/D")
 
 
-@pytest.mark.parametrize("name,rel,doc,call", [
-    ("POLICY_FILE", "policy", {"reserve_pct": 7.0}, lambda m: m["policystore"].load_policy().reserve_pct),
-    ("CONFIGS_FILE", "configs", {"mine": {"description": "d"}},
-     lambda m: repr(m["sessionconfig"].stored()["mine"])),
+@pytest.mark.parametrize("rel,doc,call", [
+    ("policy.json", {"reserve_pct": 7.0}, lambda m, env: m["policystore"].load_policy(env).reserve_pct),
+    ("configs.json", {"mine": {"description": "d"}},
+     lambda m, env: repr(m["sessionconfig"].stored(env)["mine"])),
 ])
-def test_the_stores_ignore_a_key_they_do_not_know(name, rel, doc, call, tmp_path, monkeypatch):
+def test_the_stores_ignore_a_key_they_do_not_know(rel, doc, call, tmp_path):
+    from claude_session import config
+
     m = _modules()
-    mod = m["policystore"] if name == "POLICY_FILE" else m["sessionconfig"]
     results = []
     # A config file's top level is names, so its unknown key goes a level down.
     more = {"mine": dict(doc["mine"], **{FUTURE: 1})} if "mine" in doc else dict(doc, **{FUTURE: 1})
     for tag, d in (("old", doc), ("future", more)):
-        p = _written(tmp_path / tag, json.dumps(d))
-        monkeypatch.setattr(mod, "_path", lambda _f, p=p: p)
-        results.append(call(m))
+        env = _state_env(tmp_path / tag)
+        _written(config.state_dir(env) / rel, json.dumps(d))
+        results.append(call(m, env))
+    if rel == "policy.json":
+        assert results[0] == 7.0
     assert results[0] == results[1]
 
 

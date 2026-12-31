@@ -26,7 +26,9 @@ REPO="."
 STAMP_MODE=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --repo) REPO="$2"; shift 2 ;;
+    --repo)
+      [ $# -ge 2 ] || { echo "readme-fresh: --repo requires a value" >&2; exit 2; }
+      REPO="$2"; shift 2 ;;
     --stamp) STAMP_MODE=1; shift ;;
     *) echo "readme-fresh: unknown argument $1" >&2; exit 2 ;;
   esac

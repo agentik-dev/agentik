@@ -4,11 +4,8 @@ One SQLite file holds work items, findings, check-queue jobs, checkout leases, t
 question batches and the review reports' index. No hook opens it (hq ADR 138); a hook writes a
 heartbeat through `agentik_core.spools`, which never imports this module.
 
-- `open(path)` sets WAL, foreign keys and a 1500 ms busy timeout on every connection and makes
-  schema version 2 in one `BEGIN IMMEDIATE`; a version 1 store moves to 2 in two phases (the
-  roots' repositories read with git and no lock, then one transaction; `_migrate`). It refuses, as `Unavailable(<reason>)`, an SQLite
-  below 3.54.0 or one without FTS5, and makes no folder. A file whose version is above this
-  module's raises `TooNew`.
+- `open` accepts the current schema only. Creation is explicit. `version` reads any schema.
+  `migrate` and `restore` are the activation's only transitions between schema 2 and 3.
 - Times are UTC ISO-8601 text to the second (`2025-12-13T10:00:00Z`); every accessor that
   reads the clock takes `now`, epoch seconds, from its caller.
 - A connection is in autocommit mode; each accessor holds its own `BEGIN IMMEDIATE`.
@@ -46,7 +43,6 @@ import secrets
 import sqlite3
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.parse
@@ -56,8 +52,8 @@ from .gitguard import GIT_LOCATION_VARS, IdentityRefused, identity_read
 
 SCHEMA_VERSION = 3
 IDENTITY_TIMEOUT = 10                   # seconds one `git rev-parse` may take
-MIGRATE_BUDGET = 30.0                   # seconds of git the move to schema 2 may spend, in all
-MIGRATE_LOCKS = 3                       # phase B's locks at most (`_migrate`)
+MIGRATE_BUDGET = 30.0                   # total seconds for gate target resolution
+MIGRATE_LOCKS = 3                       # historical schema 1 fixture's limit
 RUN_NAME_KEY = "records_repo"           # a schema 1 run's name, in its `counts`
 GATE_ISSUE = "gate: unreadable result.json"
 COVERAGE_ISSUE = "gate: what the check covered is not kept"
@@ -162,7 +158,7 @@ class ProductMismatch(StateError):
 
 
 class SchemaOld(StateError):
-    """The store's schema has no products: a read-only open does not move it."""
+    """The store needs activation before any client may read or write it."""
 
     code = "schema_old"
 
@@ -462,35 +458,85 @@ def _one_moment(conn):
     conn.execute("COMMIT")
 
 
-def open(path, *, readonly: bool = False, probe=probe) -> sqlite3.Connection:  # noqa: A001
-    """A connection to the store at `path`, schema version 2 made where it is absent and a
-    version 1 store moved to it (`_migrate`).
+def _state_home(env):
+    return env.get("XDG_STATE_HOME") or os.path.join(env["HOME"], ".local", "state")
 
-    `readonly` writes nothing to the store and never migrates (`_open_readonly`). `probe`
-    returns (version tuple, has FTS5); tests inject it. Nothing creates a folder: an absent one
-    is `Unavailable`, and so is a path where something other than a regular file stands."""
+
+def default_path(env) -> str:
+    """Only a frozen installation or plugin cache may infer the machine's store."""
+    home = env.get("HOME")
+    explicit = env.get("AGENTIK_STATE_DB")
+    if explicit:
+        if home and explicit.startswith("~/"):
+            return os.path.join(home, explicit[2:])
+        return explicit
+    if home:
+        cache = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
+        roots = [os.path.join(cache, "plugins", "cache")]
+        roots.extend(os.path.join(home, ".local", "share", "agentik-" + tool)
+                     for tool in ("agents", "harness", "session"))
+        here = os.path.realpath(__file__)
+        if any(here.startswith(os.path.realpath(root) + os.sep) for root in roots):
+            return os.path.join(_state_home(env), "agentik", "state.db")
+    raise Unavailable("store unavailable outside an installation; give AGENTIK_STATE_DB or --db")
+
+
+def _current(v):
+    if not v:
+        raise Unavailable("file holds no store (no schema_version table or version)")
+    if v > SCHEMA_VERSION:
+        raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
+    if v < SCHEMA_VERSION:
+        raise SchemaOld("store unavailable at schema version %d, below %d; run "
+                        "scripts/activate-store" % (v, SCHEMA_VERSION))
+
+
+def _writable(path, create=False, timeout=BUSY_TIMEOUT_MS):
+    mode = "rwc" if create else "rw"
+    uri = "file:%s?mode=%s" % (urllib.parse.quote(os.path.abspath(path)), mode)
+    try:
+        return sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout / 1000)
+    except sqlite3.Error as err:
+        raise Unavailable("cannot open %s: %s" % (path, err)) from None
+
+
+def open(path, *, readonly: bool = False, create: bool = False,
+         probe=probe) -> sqlite3.Connection:  # noqa: A001
+    """Open the current schema. Only an explicit writable creation can initialize a store."""
     why = _refusal(probe())
     if why:
         raise Unavailable(why)
-    path = os.path.abspath(os.fspath(path))
+    path = os.path.abspath(path)
     stands = _regular(path)
-    if readonly:
-        return _open_readonly(path, stands)
+    conn = _open_readonly(path, stands) if readonly else _writable(path, create, BUSY_TIMEOUT_MS)
     try:
-        conn = sqlite3.connect(path, isolation_level=None)
-        conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
-    except sqlite3.Error as err:
-        raise Unavailable("cannot open %s: %s" % (path, err)) from None
-    try:
+        v = _version(conn)
+        if v or readonly or not create:
+            _current(v)
+        if readonly:
+            return conn
         conn.execute("PRAGMA foreign_keys = ON")
         mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
         if str(mode).lower() != "wal":
             raise Unavailable("journal mode is %s, not wal" % mode)
-        _migrate(conn)
-    except BaseException:
+        if not v:
+            with _immediate(conn):
+                current = _version(conn)
+                if current:
+                    _current(current)
+                else:
+                    for stmt in _V1 + _V2 + _V2_TRIGGERS:
+                        conn.execute(stmt)
+                    for n in (1, 2):
+                        conn.execute("INSERT INTO schema_version VALUES (?, ?, ?)",
+                                     (n, iso(time.time()), _NOTES[n]))
+                    _to_v3(conn, {})
+        return conn
+    except BaseException as err:
         conn.close()
+        if readonly and isinstance(err, sqlite3.Error):
+            raise Unavailable("cannot read %s: %s" % (path, err)) from None
         raise
-    return conn
 
 
 def _regular(path: str) -> bool:
@@ -513,9 +559,7 @@ def _open_readonly(path: str, stands: bool) -> sqlite3.Connection:
     Apple's SQLite opens a WAL store `mode=ro` only beside its `-wal` and `-shm` files, and
     Homebrew's removes them at its last close; a copied or restored store has none either.
     `mode=rw` makes those two files and no store. It is tried only where this user may write the
-    file: SQLite gives the two the store's own mode, and at 0400 they would refuse every later
-    write. An error past both opens is `Unavailable`; a held lock alone is raised as SQLite's,
-    which the verbs tell apart (exit 3)."""
+    file: SQLite gives the two the store's own mode. Both opens can fail as Unavailable."""
     for mode in ("ro", "rw") if stands else ("ro",):
         conn = None
         try:
@@ -524,9 +568,7 @@ def _open_readonly(path: str, stands: bool) -> sqlite3.Connection:
             conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA query_only = ON")
-            v = _version(conn)
-            if v > SCHEMA_VERSION:
-                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
+            _version(conn)      # force the first read before accepting this mode
             return conn
         except BaseException as err:
             if conn is not None:
@@ -534,8 +576,8 @@ def _open_readonly(path: str, stands: bool) -> sqlite3.Connection:
             if not isinstance(err, sqlite3.Error):
                 raise
             refused = isinstance(err, sqlite3.OperationalError)     # else no database: no retry
-            if refused and "locked" in str(err):
-                raise
+            if "locked" in str(err):
+                raise Unavailable("cannot open %s: %s" % (path, err)) from None
             why = err
         if not refused:
             break
@@ -546,69 +588,18 @@ def _open_readonly(path: str, stands: bool) -> sqlite3.Connection:
 
 
 def schema_version(conn) -> int:
-    """The store's schema version: 0 for an empty file, 1 for a store no schema 2 library has
-    written, 2 at this module's (a read-only open never migrates)."""
+    """Read the version from an existing connection, zero where none is recorded."""
     return _version(conn)
 
 
-def _migrate(conn) -> None:
-    """Make the schema where it is absent; move a version 1 store to 2, and one of 1 or 2 to 3,
-    in two phases.
-
-    Phase A, with no lock, resolves with git each distinct import root of a version 1 store
-    (`_resolve_roots`), then the repository of each gate job (`resolve_targets`); a job whose
-    path the lock shows first has none, and an issue line. Phase B, one `BEGIN IMMEDIATE`, reads the version again (2: nothing to
-    do), reads every run and row from the tables, and where a root the lock shows is not in
-    phase A's map rolls back, resolves it, and locks again, `MIGRATE_LOCKS` locks at most, the
-    last lock's missing roots `unreadable`. The DDL, the back-fill and the version rows are one
-    transaction: a failure leaves the old version whole."""
-    with _immediate(conn):
-        v = _version(conn)
-        if v > SCHEMA_VERSION:
-            raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
-        if v == 0:
-            for stmt in _V1 + _V2 + _V2_TRIGGERS:
-                conn.execute(stmt)
-            for n in (1, 2):
-                conn.execute("INSERT INTO schema_version (version, applied_at, note) "
-                             "VALUES (?, ?, ?)", (n, iso(time.time()), _NOTES[n]))
-            _to_v3(conn, {})
-            return
-        if v >= SCHEMA_VERSION:
-            return
-        roots = _distinct_roots(conn) if v == 1 else []
-        jobs = _job_paths(conn)
-    deadline = time.monotonic() + MIGRATE_BUDGET
-    resolved = {}
-    if roots:
-        sys.stderr.write("agentik store: moving to schema 2; reading %d import roots with git "
-                         "(at most %d s, once)\n" % (len(roots), int(MIGRATE_BUDGET)))
-        sys.stderr.flush()
-        resolved.update(_resolve_roots(roots, deadline))
-    targets = resolve_targets(jobs, deadline)
-    for lock in range(1, MIGRATE_LOCKS + 1):
-        conn.execute("BEGIN IMMEDIATE")
+def version(path) -> int:
+    """Inspect any schema without creating a store or applying a client version check."""
+    path = os.path.abspath(path)
+    with contextlib.closing(_open_readonly(path, _regular(path))) as conn:
         try:
-            v = _version(conn)
-            if v > SCHEMA_VERSION:
-                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
-            missing = [] if v != 1 else [
-                r for r in _distinct_roots(conn) if r not in resolved]
-            done = v != 1 or not missing or lock == MIGRATE_LOCKS
-            if v == 1 and done:
-                for r in missing:
-                    resolved[r] = "unreadable"
-                _to_v2(conn, resolved)
-            if done and v < SCHEMA_VERSION:
-                _to_v3(conn, targets)
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        if done:
-            conn.execute("COMMIT")
-            return
-        conn.execute("ROLLBACK")
-        resolved.update(_resolve_roots(missing, deadline))
+            return _version(conn)
+        except sqlite3.Error as err:
+            raise Unavailable("cannot read %s: %s" % (path, err)) from None
 
 
 def _distinct_roots(conn) -> list:
@@ -1019,10 +1010,7 @@ def product_of(conn, identity: Identity) -> str:
     """The product whose records the repository `identity` holds, read from the store inside the
     caller's transaction. `ProductUnresolved` where the store knows none for it, and
     `SchemaOld` where the store has no products: neither is ever read as every product."""
-    version = _version(conn)
-    if version < 3:
-        raise SchemaOld("the store is at schema version %d, which tells no row's product; "
-                        "`agentik work import-rows` moves it to %d" % (version, SCHEMA_VERSION))
+    _current(_version(conn))
     got = _known_product(conn, identity)
     if got is None:
         raise ProductUnresolved("no product of the store has its records in the repository at "
@@ -1041,7 +1029,7 @@ def default_name(conn, root: str, identity: Identity) -> str:
     return _known_product(conn, identity) or folder
 
 
-def gate_target(path) -> Identity | None:
+def gate_target(path, *, timeout=None) -> Identity | None:
     """The repository a gate job's `repo_path` lies in, or None where this machine cannot tell:
     the path's own, asked of git, or for a worktree that is gone from `<top>/.claude/worktrees/`
     the one at `<top>`. One git call at most; never under a lock."""
@@ -1055,7 +1043,7 @@ def gate_target(path) -> Identity | None:
             return None
         path = top
     try:
-        return repo_identity(path)
+        return repo_identity(path, timeout=timeout)
     except (RepoUnreadable, InvalidEncoding):
         return None
 
@@ -1072,9 +1060,10 @@ def resolve_targets(paths, deadline: float) -> dict:
     left out."""
     out = {}
     for path in paths:
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
-        out[path] = gate_target(path)
+        out[path] = gate_target(path, timeout=min(IDENTITY_TIMEOUT, remaining))
     return out
 
 
@@ -1599,11 +1588,55 @@ def export_snapshot(conn, product_repo, *, product_id: str | None = None) -> str
     return path
 
 
-def backup(conn, dest) -> int:
-    """Write the whole store, every product's records, to the new file `dest` (0600) by
-    SQLite's own backup, checked before it takes its name; its bytes. `BackupRefused`, nothing
-    written, where `dest` stands, has no folder, or lies in a git repository: a dump of every
-    product is never one commit from being published."""
+def digest(conn) -> dict:
+    """Per-table hashes of one snapshot, excluding the rebuildable search index.
+
+    SQLite's quote() truncates text at a NUL. Read text as bytes, with the storage class
+    alongside each value to distinguish a blob from text, including malformed legacy text.
+    """
+    result = {}
+    with _one_moment(conn):
+        names = conn.execute("SELECT name FROM pragma_table_list WHERE schema='main' AND "
+                             "type='table' AND name NOT GLOB 'sqlite_*' AND name != 'search_docs' "
+                             "ORDER BY name").fetchall()
+        for (name,) in names:
+            table = '"' + name.replace('"', '""') + '"'
+            columns = list(conn.execute("PRAGMA table_info(" + table + ")"))
+            keys = [str(i + 1) for i, col in sorted(enumerate(columns), key=lambda p: p[1][5])
+                    if col[5]]
+            order = ", ".join(keys) or ", ".join(str(i + 1) for i in range(len(columns)))
+            values = ['"' + col[1].replace('"', '""') + '"' for col in columns]
+            kinds = ", ".join("typeof(%s)" % col for col in values)
+            sql = "SELECT *, %s FROM %s ORDER BY %s" % (kinds, table, order)
+            h = hashlib.sha256()
+            factory = conn.text_factory
+            try:
+                conn.text_factory = bytes
+                for row in conn.execute(sql):
+                    h.update(repr(tuple(row)).encode("ascii") + b"\n")
+            finally:
+                conn.text_factory = factory
+            result[name] = h.hexdigest()
+    return result
+
+
+def _sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _check_backup(copy):
+    found = copy.execute("PRAGMA integrity_check").fetchone()[0]
+    if found != "ok":
+        raise BackupRefused("backup_damaged", "the copy does not pass SQLite's check: %s"
+                            % str(found).splitlines()[0])
+
+
+def _backup_folder(dest):
+    """Check the publication directory before taking a migration lock. This asks git."""
     dest = os.path.abspath(os.fspath(dest))
     if os.path.lexists(dest):
         raise BackupRefused("backup_target_invalid", "%s stands already: a backup replaces "
@@ -1619,30 +1652,122 @@ def backup(conn, dest) -> int:
     if kind == "git":
         raise BackupRefused("backup_in_git", "%s is in a git repository, and a backup holds "
                                              "every product's records" % folder)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".state-backup-", suffix=".tmp")   # 0600
+    return folder
+
+
+def backup(conn, dest, *, _checked_folder=None) -> int:
+    """Publish a verified, durable, private backup without replacing any existing file."""
+    dest = os.path.abspath(dest)
+    folder = _checked_folder or _backup_folder(dest)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".state-backup-", suffix=".tmp")
     os.close(fd)
     try:
-        copy = sqlite3.connect(tmp, isolation_level=None)
-        try:
-            conn.backup(copy)
-            copy.execute("PRAGMA journal_mode = DELETE")     # one file, with no `-wal` beside it
-            found = copy.execute("PRAGMA integrity_check").fetchone()[0]
-        finally:
-            copy.close()
-        if found != "ok":
-            raise BackupRefused("backup_damaged", "the copy does not pass SQLite's check: %s"
-                                % str(found).splitlines()[0])
+        with contextlib.closing(sqlite3.connect(tmp, isolation_level=None)) as copy:
+            with _one_moment(conn):
+                original = digest(conn)
+                conn.backup(copy)
+            if copy.execute("PRAGMA journal_mode = DELETE").fetchone()[0] != "delete":
+                raise BackupRefused("backup_damaged", "backup is not self-contained")
+            _check_backup(copy)
+            if digest(copy) != original:
+                raise BackupRefused("backup_damaged", "copy differs from the store")
+        _sync(tmp)
         size = os.stat(tmp).st_size
         try:
             os.link(tmp, dest)          # never over a file made meanwhile
         except FileExistsError:
             raise BackupRefused("backup_target_invalid", "%s stands already: a backup replaces "
                                                          "nothing" % dest) from None
+        _sync(folder)
         return size
     finally:
         for left in (tmp, tmp + "-journal", tmp + "-wal", tmp + "-shm"):
             with contextlib.suppress(OSError):
                 os.unlink(left)
+
+
+def migrate(path, save_digest):
+    """The activation's schema 2 to 3 move. Resolve git before reserving the writer."""
+    path = os.path.abspath(path)
+    why = _refusal(probe())
+    if why:
+        raise Unavailable(why)
+    _regular(path)
+    with contextlib.closing(_writable(path)) as conn:
+        v = _version(conn)
+        if v == 1:
+            raise SchemaOld("schema version 1 needs the schema 2 release (harness 0.5.39) first")
+        if v != 2:
+            _current(v)
+            return
+        dest = path + ".pre-schema3.bak"
+        folder = _backup_folder(dest)
+        targets = resolve_targets(_job_paths(conn), time.monotonic() + MIGRATE_BUDGET)
+        conn.execute("PRAGMA foreign_keys = ON")
+        with _immediate(conn):
+            if _version(conn) != 2:
+                raise Unavailable("schema changed during activation")
+            with contextlib.closing(_open_readonly(path, True)) as source:
+                backup(source, dest, _checked_folder=folder)
+            if _version(conn) != 2:
+                raise Unavailable("schema changed during backup")
+            _to_v3(conn, targets)
+            save_digest(digest(conn))
+
+
+RESTORE_SECONDS = 10.0
+
+
+def restore(path, backup, expected, *, backup_digest=None, begin=None):
+    """Keep the exclusive connection lock through comparison, copy and verification.
+
+    SQLite needs the destination out of transaction for backup. Exclusive locking mode
+    retains its lock after COMMIT, until close. SQLITE_DONE may arrive after commit.
+    """
+    deadline = time.monotonic() + RESTORE_SECONDS
+
+    def progress(status, remaining, total):
+        if status != getattr(sqlite3, "SQLITE_DONE", 101) and time.monotonic() >= deadline:
+            raise Unavailable("restore timed out")
+
+    _regular(path)
+    backup = os.path.abspath(backup)
+    try:
+        with contextlib.closing(_open_readonly(backup, _regular(backup))) as src, _one_moment(src):
+            if _version(src) != 2:
+                raise Unavailable("restore needs a schema 2 backup")
+            _check_backup(src)
+            before = digest(src)
+            if backup_digest is not None and before != backup_digest:
+                raise Unavailable("backup differs from activation journal")
+            timeout = max(0, int((deadline - time.monotonic()) * 1000))
+            with contextlib.closing(_writable(path, timeout=timeout)) as dst:
+                if dst.execute("PRAGMA locking_mode = EXCLUSIVE").fetchone()[0] != "exclusive":
+                    raise Unavailable("cannot obtain exclusive restore lock")
+                dst.execute("BEGIN EXCLUSIVE")
+                actual = digest(dst)
+                version_now = _version(dst)
+                restored = version_now == 2 and actual == before
+                # A crash after publishing the backup may leave no migrated digest.
+                # Only an already restored store can be accepted in that window.
+                if not restored and (version_now != 3 or actual != expected or backup_digest is None):
+                    known = expected if isinstance(expected, dict) and expected else before
+                    changed = sorted(k for k in actual.keys() | known.keys()
+                                     if actual.get(k) != known.get(k))
+                    if not changed:
+                        raise Unavailable("missing or inconsistent activation evidence")
+                    raise Unavailable("store changed: " + ", ".join(changed))
+                if begin:
+                    begin()
+                if restored:
+                    return
+                dst.execute("COMMIT")
+                progress(0, 1, 1)
+                src.backup(dst, pages=64, progress=progress, sleep=0.025)
+                if _version(dst) != 2 or digest(dst) != before:
+                    raise Unavailable("restored store differs from backup")
+    except sqlite3.Error as err:
+        raise Unavailable("restore failed: %s" % err) from None
 
 
 # What `_read_snapshot` takes in each column of an exported row: (its kind, whether it may be

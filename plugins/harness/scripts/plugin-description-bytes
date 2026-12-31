@@ -78,8 +78,8 @@ def frontmatter(text):
 def scalar(value, more):
     block = BLOCK.match(value)
     if block:
-        indent = min((len(l) - len(l.lstrip()) for l in more if l.strip()), default=0)
-        rows = [l[indent:] if l.strip() else "" for l in more]
+        indent = min((len(line) - len(line.lstrip()) for line in more if line.strip()), default=0)
+        rows = [line[indent:] if line.strip() else "" for line in more]
         if block.group(1) == "|":
             return "\n".join(rows)
         out, blank, last = [], 0, None
@@ -93,7 +93,7 @@ def scalar(value, more):
             out.append(row)
             blank, last = 0, row
         return "".join(out)
-    text = " ".join([value] + [l.strip() for l in more if l.strip()]).strip()
+    text = " ".join([value] + [line.strip() for line in more if line.strip()]).strip()
     quoted = DQ.match(text)
     if quoted:
         try:

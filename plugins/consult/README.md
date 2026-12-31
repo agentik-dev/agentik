@@ -15,7 +15,7 @@ One of the agentik tools: [github.com/agentik-dev](https://github.com/agentik-de
 
 ## Status
 
-Status: version `0.7.17`. It has:
+Status: version `0.7.19`. It has:
 
 - `agentik consult check [PATH...] [--json]`: the suite's own checkers over each repository, one report (below);
 - `agentik consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes]`: a model's review of each instruction file and a proposed rewrite, and of a format-2 decision ledger with its proposals proved by the ledger tool, written outside the repository, on a person's command (below);
@@ -32,6 +32,8 @@ Hygiene uses the indexed root allowlist and each component's local allowlist.
 The deepest declared directory owns a file. A missing or malformed manifest
 adds an unknown result and a repository-wide scan. A component without a
 verdict stays unchecked. Other tools retain their normal scope.
+If the private list is missing, unreadable or empty, a note names the
+scopes checked with generic rules only. The note leaves the exit code unchanged.
 This is a working-tree content check. The repository gate still owns
 Git metadata, edit guards and history. No review is submitted.
 
@@ -55,6 +57,16 @@ Each kind is read by the checker that owns its rules, and `check` holds none of 
 A clean repository prints its counting line alone, and the text form cuts a row's detail at 300 characters. A child of a folder of checkouts that cannot be read is one `unknown` row. The exit is 1 on a fail, else 3 on an unknown, else 0; 2 is a PATH in no repository. `--json` prints one `agentik.doctor/1` object with every row and every file, whole, and keeps the exit.
 
 ## What review does
+
+Start with one file, for example `agentik consult review --dry-run CLAUDE.md`.
+The plan shows the number of selected files and the Harness executable.
+It flags a missing executable or one inside a folder under review.
+Harness selects the host and model when it runs. The JSON plan reports
+`file_count` and `destination`, with both host and model marked `unknown`.
+A dry run sends no file to a model. The JSON review report includes the
+same fields. Compare `file_count` with the length of `checks` to see whether
+review stopped before processing every selected file. An empty selection
+returns zero and an empty list of checks without creating an output folder.
 
 `review` reads the files of four kinds, `claude-md`, `agents-md`, `skill` and `agent`, found as `check` finds them: a PATH that is a repository or a folder of checkouts gives each of its files of those kinds, and a file PATH gives that file. A repository's format-2 ledger file is one of its files, of the kind `ledger` (below); a ledger of another format is left out with one line naming the ledger tool's `migrate --plan`. A file PATH naming the top's `SPEC.md` gives it as the kind `spec`: the rubric `rubrics/spec-md.md` reads it statement by statement, by statement id, for statements to process, merge, shorten, retire or clarify; its rewrite is always null, each finding names the proposal to make with the spec tool's `agentik spec propose`, and review starts no spec tool. A file of another kind is refused, and so is a run of more than 10 files.
 

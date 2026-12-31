@@ -498,3 +498,11 @@ docs/exec --profile exec`) would remove the last bit of typing, and
 resolved block, it approximates the stack from the files it can read and
 says so in its last line. A caller that wants the exact stack passes the
 resolver's output, as the skill and the headless renderer do.
+
+## Check an edit
+
+Run `respeak-check.sh --verify HEAD` before you keep an edit. The verifier treats
+`.md`, `.markdown` and `.mdx` as Markdown. Keep headings, links, code and numbers
+intact. In Python, edit comments and leave strings alone. A change to protected
+content exits 1. If the verifier cannot read or parse the input, it exits 2.
+Fix the input and run the check again.

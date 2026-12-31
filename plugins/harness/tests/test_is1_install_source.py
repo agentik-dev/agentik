@@ -102,6 +102,28 @@ class InstallSourceTest(unittest.TestCase):
                 self.write_known({plan.MARKETPLACE: {"source": src}})
                 self.assertTrue(sources.mirror(self.env))
 
+    def test_remove_journals_writes_in_the_selected_plugin_directory(self):
+        selected = Path(self.tmp, "custom plugins")
+        selected.mkdir()
+        (selected / "unchanged").write_text("before", encoding="utf-8")
+        changed = selected / "changed"
+        changed.write_text("before", encoding="utf-8")
+        env = dict(self.env, AGENTIK_AGY_PLUGIN_DIR=str(selected))
+        Path(self.stubs, "claude").write_text(
+            '#!/bin/sh\nprintf "replacement" > "$AGENTIK_AGY_PLUGIN_DIR/changed"\n',
+            encoding="utf-8",
+        )
+        cmd = cli.Command(["remove", "--all", "--host", "claude", "--yes", "--json"],
+                          env, io.StringIO(), io.StringIO())
+        rem = remove.Remove(cmd, [])
+        ran, wrote = [], []
+        self.assertIsNone(rem.execute("claude plugin marketplace remove agentik", 4, ran, wrote))
+        self.assertEqual(changed.read_text(encoding="utf-8"), "replacement")
+        journal = Path(self.tmp, "journal")
+        rem.journal(str(journal), ran, wrote, 0)
+        entry = json.loads(journal.read_text(encoding="utf-8"))
+        self.assertEqual(entry["wrote"], [str(changed), str(journal)])
+
     def test_remove_plans_remove_market_for_canonical_source(self):
         found, step = self.remove_market_step({"source": "github", "repo": CANONICAL})
         self.assertEqual(found, (True, CANONICAL))

@@ -27,6 +27,7 @@ import stat
 import time
 
 from apilane import job as _job
+from apilane.fs import atomic_write
 
 FOLDER = "fanouts"
 START_SCHEMA = "agentik.fanout.start/1"
@@ -272,15 +273,7 @@ def write(roots, fid, name, obj):
         if not os.path.isdir(path):
             _dirs(roots)
             os.makedirs(path, mode=0o700, exist_ok=True)
-        tmp = os.path.join(path, "." + name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, json.dumps(obj, sort_keys=True).encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, target)
+        atomic_write(target, json.dumps(obj, sort_keys=True).encode())
     except OSError as e:
         raise RunError("run.record", id=fid, path=target, why=e.strerror or type(e).__name__)
     return target
@@ -1299,20 +1292,15 @@ def helpers_of(roots, fid, alive=None):
     """Each helper of a job: `helper`'s objects once it ended, else the live record's views. In
     a job neither running nor starting (lost), a helper with a `shard.end` reads as `helper`
     gives it, one with none reads the job's state and `next` names `fanout resume ID` for a
-    writer, a queued one too (adv-cli B5, n287 N5). With no `alive` given, the lane is gone only where no process holds
-    its pid, so a caller that judged the job by a stand-in reads it as before."""
+    writer, a queued one too (adv-cli B5, n287 N5). Use the same pid and start time as job status unless
+    the caller supplies its own liveness check."""
     run = read(roots, fid)
     if run is None:
         return []
     if run["end"]:
         return helpers(roots, run["end"])
     views = [v for v in _live(roots, run).get("shards") or [] if isinstance(v, dict)]
-    if alive is None:
-        from apilane import proc
-
-        def alive(pid, _at):
-            return proc.started(pid) is not None
-    st = state(run, alive)
+    st = state(run, _alive(alive))
     if st in ("running", "starting"):
         return [running_helper(roots, fid, v) for v in views]
     from apilane import resume as _resume

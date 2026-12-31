@@ -1,7 +1,6 @@
 """Unit tests for agentik_term primitives, LiveRegion DEC 2026, three-level help,
 surface-vectors parity, and observer/plugin-scripts scripts/sync shapes (Python 3.9+ floor).
 """
-import hashlib
 import io
 import json
 import os
@@ -46,6 +45,24 @@ class FakeStream(io.StringIO):
 
 
 class ExitAndFlagsTest(unittest.TestCase):
+    def test_table_lines_match_output_without_writing(self):
+        for tty in (True, False):
+            with self.subTest(tty=tty):
+                out = FakeStream(tty)
+                t = term.Term(out=out, env={"COLUMNS": "40", "TERM": "xterm"})
+                rows = [("ok", [term.name("two words"), term.cut("long " * 20)], "after")]
+                lines = list(t.table_lines(rows, indent=0))
+                self.assertTrue(lines)
+                self.assertEqual(out.getvalue(), "")
+                t.table(rows, indent=0)
+                self.assertEqual(out.getvalue().splitlines(), lines)
+
+    def test_public_json_and_accessibility_helpers(self):
+        self.assertEqual(term.clean_json({"a": ["x\x1b[0m"]}), {"a": ["x"]})
+        env = {"TOOL_ACCESSIBLE": "1"}
+        self.assertTrue(term.accessible_env_set(env, "TOOL_ACCESSIBLE"))
+        self.assertFalse(term.accessible_env_set(env, "OTHER_ACCESSIBLE"))
+
     def test_exit_constants_and_grade_exit(self):
         self.assertEqual(term.EXIT_OK, 0)
         self.assertEqual(term.EXIT_FAIL, 1)

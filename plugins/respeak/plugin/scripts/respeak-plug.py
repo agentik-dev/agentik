@@ -175,15 +175,10 @@ PLAIN = re.compile(r"[A-Za-z][A-Za-z0-9_./-]*")
 YAML_WORDS = {"true", "false", "null", "yes", "no", "on", "off", "y", "n"}
 
 
-_ACTIVE_TERM = None
-
-
 def emit(obj, t=None):
-    target = t or _ACTIVE_TERM
-    if target is not None:
-        target.json(obj)
-    else:
-        sys.stdout.write(json.dumps(term._cleaned(obj), ensure_ascii=False) + "\n")
+    if t is None:
+        t = respeak_term.make_term({"json_mode": True})
+    t.json(obj)
 
 
 def error(schema, code, message, remedy=None, t=None):
@@ -646,20 +641,20 @@ def config_read(key=None):
             "settings": settings, "warnings": reader.warnings()}
 
 
-def config_main(key):
+def config_main(key, t=None):
     try:
         import yaml  # noqa: F401
     except ImportError:
-        return error("agentik.config/1", "missing_need", NEED_MESSAGE, "agentik respeak doctor")
+        return error("agentik.config/1", "missing_need", NEED_MESSAGE, "agentik respeak doctor", t=t)
     try:
         obj = config_read(key)
     except RecursionError:
         return error("agentik.config/1", "bad_file", "a configuration file nests too deep to read",
-                     "agentik respeak config validate")
+                     "agentik respeak config validate", t=t)
     except Exception as e:  # noqa: BLE001 - the read still answers one object
         return error("agentik.config/1", "read_failed", "%s: %s" % (type(e).__name__, str(e).splitlines()[0] if str(e) else ""),
-                     "agentik respeak config explain")
-    emit(obj)
+                     "agentik respeak config explain", t=t)
+    emit(obj, t=t)
     return 0
 
 
@@ -736,7 +731,8 @@ DOCTOR_TIMEOUT = 20
 
 def _probe_doctor(env):
     """(the script's stdout, True when it ended in time). On a timeout the script's process group
-    is killed, so no child it started is left running, and the lines it printed are kept."""
+    is killed. Keep complete lines even if a detached child retains the output pipe."""
+    env = dict(env)
     prefix = getattr(sys, "pycache_prefix", None)
     if prefix and not env.get("PYTHONPYCACHEPREFIX"):
         env["PYTHONPYCACHEPREFIX"] = prefix   # the script's own pythons write no bytecode beside it
@@ -749,14 +745,23 @@ def _probe_doctor(env):
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
-        return p.communicate()[0], False
+        try:
+            return p.communicate(timeout=1)[0], False
+        except subprocess.TimeoutExpired as exc:
+            # A descendant in a different session can keep the pipe open.
+            p.stdout.close()
+            try:
+                p.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            return exc.output or b"", False
 
 
 def doctor_main(t=None):
     env = dict(os.environ)
     out, ended = _probe_doctor(env)
     folder = env.get("CLAUDE_PLUGIN_ROOT") or ROOT   # the script's own `root`
-    checks = [check(l, folder) for l in out.decode("utf-8", "replace").splitlines() if l.strip()]
+    checks = [check(line, folder) for line in out.decode("utf-8", "replace").splitlines() if line.strip()]
     if not ended:
         if checks and not out.endswith(b"\n"):
             checks.pop()   # a line cut off mid-write
@@ -781,7 +786,7 @@ def doctor_reading_main(rest, flags):
                                    fix="agentik-respeak doctor --help")
     folder = os.environ.get("CLAUDE_PLUGIN_ROOT") or ROOT
     raw = sys.stdin.read().splitlines()
-    checks = [check(l, folder, raw_detail=True) for l in raw if l.strip()]
+    checks = [check(line, folder, raw_detail=True) for line in raw if line.strip()]
     return respeak_term.render_doctor_reading(checks, all_rows=all_rows, flags=flags)
 
 
@@ -790,7 +795,7 @@ def doctor_reading_main(rest, flags):
 # --------------------------------------------------------------------------
 
 def usage(line, t=None):
-    target = t or _ACTIVE_TERM
+    target = t
     if target is not None:
         return respeak_term.refuse(target, "agentik-respeak", line, fix="agentik-respeak --help", exit_code=2)
     sys.stderr.write("agentik-respeak: %s\n" % line)
@@ -822,13 +827,11 @@ def help_text():
 
 
 def main(argv):
-    global _ACTIVE_TERM
     flags, rest, err_rc = respeak_term.parse_flags(argv, tool_label="agentik-respeak",
                                                    help_cmd="agentik-respeak --help")
     if err_rc is not None:
         return err_rc
     t = respeak_term.make_term(flags)
-    _ACTIVE_TERM = t
 
     if rest in (["--version"], ["version"]):
         t.verbatim("agentik-respeak %s" % manifest_version())
@@ -846,7 +849,7 @@ def main(argv):
         if sub == ["config"]:
             if not flags["json_mode"]:
                 return usage("the config read is describe config --json [KEY]", t=t)
-            return config_main(None)
+            return config_main(None, t=t)
         if sub[:1] == ["config"]:
             words = sub[1:]
             if not flags["json_mode"] and "--json" not in words:
@@ -854,7 +857,7 @@ def main(argv):
             words = [w for w in words if w != "--json"]
             if len(words) > 1 or any(w.startswith("-") for w in words):
                 return usage("the config read is describe config --json [KEY]", t=t)
-            return config_main(words[0] if words else None)
+            return config_main(words[0] if words else None, t=t)
         return usage("describe takes one form: describe --json, or describe config --json [KEY]", t=t)
     if rest == ["doctor"]:
         if flags["json_mode"]:

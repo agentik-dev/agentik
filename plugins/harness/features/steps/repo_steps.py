@@ -81,7 +81,7 @@ def modified(ctx, how, name):
 @step(r"a lease on (\w+) is held by the session (\S+)")
 def lease(ctx, name, sid):
     code = ("import sys, time, agentik_harness\nfrom agentik_core import state_db\n"
-            "c = state_db.open(sys.argv[1])\n"
+            "c = state_db.open(sys.argv[1], create=True)\n"
             "print('{}' if state_db.take_lease(c, sys.argv[2], sys.argv[3], 'build', 3600, time.time()) else 'no')\n")
     got = fx.child_json(ctx, code, ctx.env["AGENTIK_STATE_DB"], checkouts(ctx)[name], sid)
     assert got == {}, got

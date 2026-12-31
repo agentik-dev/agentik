@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 from tests._timing import scaled
+from tests.lock_wait import waiting_writer
 from tests.test_s2_intake import LAUNCHER, Checkout, desk, module, revised, unanswered
 from tests.test_s4a_allocation_fixture import PROPOSALS
 
@@ -329,16 +330,7 @@ class TheLock(Closes):
         fd = os.open(self.plog, os.O_RDWR | os.O_APPEND)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        p = subprocess.Popen([LAUNCHER, "intake", "requirements/loans.md"], cwd=self.repo,
-                             env=dict(self.env, AGENTIK_SPEC_DATE="2026-12-02"),
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE)
-        self.addCleanup(p.kill)
-        deadline = time.monotonic() + 20
-        while len(self.read(self.log).splitlines()) < 2 and time.monotonic() < deadline:
-            time.sleep(0.05)
-        time.sleep(0.3)
-        self.assertIsNone(p.poll())
+        p = waiting_writer(self, "2026-12-02", "intake", "requirements/loans.md")
         self.assertEqual(len(self.read(self.log).splitlines()), 2)
         # a close another writer appends under the lock is not written twice
         os.write(fd, close(1, 2, "2026-12-02", "taken", "R3.5"))
@@ -353,6 +345,17 @@ class TheLock(Closes):
 
 
 class OneWrite(unittest.TestCase):
+    def test_no_closes_leave_no_new_log_and_keep_an_existing_empty_one(self):
+        p = props()
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "proposals.jsonl")
+            self.assertEqual(p.write_closes(path, "loans", lambda lines: []), [])
+            self.assertFalse(os.path.lexists(path))
+            with open(path, "wb"):
+                pass
+            self.assertEqual(p.write_closes(path, "loans", lambda lines: []), [])
+            self.assertTrue(os.path.isfile(path))
+
     def test_two_closes_are_one_append_and_none_is_owed_without_an_intake_line(self):
         p = props()
         from spec import intake
@@ -367,8 +370,8 @@ class OneWrite(unittest.TestCase):
                     "removed": []}]
         self.assertEqual(intake.owed_closes(history[:1], p.read_log(path, "loans")), [])
         calls = []
-        real = p.allocation.append_to
-        with mock.patch.object(p.allocation, "append_to",
+        real = p.journal.append_to
+        with mock.patch.object(p.journal, "append_to",
                                side_effect=lambda fd, data: (calls.append(data),
                                                              real(fd, data))[1]):
             got = p.write_closes(path, "loans", lambda now: intake.owed_closes(history, now))

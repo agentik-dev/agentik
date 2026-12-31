@@ -338,3 +338,37 @@ def test_su4_5_status_without_all_is_the_pins(root, monkeypatch):
     assert rc == 0 and out == STATUS_TEXT
     rc, out, _ = run_cli("status", "--json")
     assert rc == 0 and out == STATUS_JSON
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (b'{"count":12}', {"count": 12}),
+    (b"{}broken", None),
+    (b"{}".ljust(hooks.SMALL), {}),
+    (b"{}".ljust(hooks.SMALL + 1), None),
+])
+def test_small_json_short_reads(tmp_path, monkeypatch, raw, expected):
+    path = tmp_path / "activity.json"
+    path.write_bytes(raw)
+    read = os.read
+    total = 0
+
+    def short_read(fd, n):
+        nonlocal total
+        assert 0 < n <= hooks.SMALL + 1 - total
+        chunk = read(fd, min(n, 2 if total == 0 else 1024))
+        total += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(os, "read", short_read)
+    assert hooks._small_json(path) == expected
+    assert total == len(raw)
+
+
+def test_session_start_reads_full_record_before_parsing(tmp_path, monkeypatch):
+    path = tmp_path / "record.json"
+    read = os.read
+    monkeypatch.setattr(os, "read", lambda fd, n: read(fd, min(n, 2)))
+    path.write_text('{"count":12}')
+    assert hooks._i3_read_bounded_json(path) == {"count": 12}
+    path.write_text('{"count":12}broken')
+    assert hooks._i3_read_bounded_json(path) == {}

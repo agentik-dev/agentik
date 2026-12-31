@@ -266,6 +266,17 @@ class DoorTest(unittest.TestCase):
         self.assertEqual(self.run_door("doctor", door=door), (5, "agentik-suite[doctor]\n", ""))
         self.assertEqual(self.run_door(door=door), (5, "agentik-suite\n", ""))
 
+    def test_make_install_refuses_directory_in_place_of_shim(self):
+        prefix = Path(self.home, "test prefix")
+        shim = prefix / "bin" / "agentik-suite"
+        shim.mkdir(parents=True)
+        result = subprocess.run(["make", "-C", str(ROOT), "install", "PREFIX=" + str(prefix)],
+                                capture_output=True, text=True, timeout=60,
+                                env={"HOME": self.home, "PATH": SYSTEM})
+        self.assertEqual(list(shim.iterdir()), [])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((shim.parent / "agentik").exists())
+
     def test_make_install_places_door_forward_only_and_suite_shim(self):
         prefix = os.path.join(self.home, "prefix")
         env = {"HOME": self.home, "PATH": SYSTEM}

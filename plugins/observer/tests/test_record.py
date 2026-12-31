@@ -85,9 +85,6 @@ class TestAppend(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"AGENTIK_OBSERVER_STATE": self.state})
         env.start()
         self.addCleanup(env.stop)
-        torn = mock.patch.object(record, "_torn", False)
-        torn.start()
-        self.addCleanup(torn.stop)
 
     def rows(self):
         with open(record.path(), encoding="utf-8") as fh:
@@ -108,6 +105,28 @@ class TestAppend(unittest.TestCase):
         self.assertEqual(os.stat(record.path()).st_ino, inode)
         self.assertEqual([row["n"] for row in self.rows()], [1, 2, 3])
 
+    def test_refused_path_does_not_mark_the_next_stream(self):
+        with mock.patch.object(record, "path", return_value=self.state + "-outside"):
+            with self.assertRaises(guard.GuardError):
+                record.append([{"n": 1}])
+        record.append([{"n": 2}])
+        self.assertEqual(self.rows(), [{"n": 2}])
+
+    def test_zero_progress_stops_without_a_separator(self):
+        with mock.patch.object(guard.os, "write", side_effect=[0]) as write:
+            with self.assertRaises(OSError):
+                record.append([{"n": 1}])
+        write.assert_called_once()
+        record.append([{"n": 2}])
+        self.assertEqual(self.rows(), [{"n": 2}])
+
+    def test_fsync_failure_after_a_whole_line_needs_no_separator(self):
+        with mock.patch.object(guard.os, "fsync", side_effect=OSError):
+            with self.assertRaises(OSError):
+                record.append([{"n": 1}])
+        record.append([{"n": 2}])
+        self.assertEqual(self.rows(), [{"n": 1}, {"n": 2}])
+
     def test_append_after_a_torn_write_loses_only_the_fragment(self):
         record.append([{"n": 1}])
         real_write = os.write
@@ -122,10 +141,50 @@ class TestAppend(unittest.TestCase):
         with mock.patch.object(guard.os, "write", side_effect=torn):
             with self.assertRaises(OSError):
                 record.append([{"n": 2}])
+        with mock.patch.dict(os.environ, {"AGENTIK_OBSERVER_STATE": self.state + "-other"}):
+            record.append([{"n": 10}])
+            other = record.path()
         record.append([{"n": 3}])
         record.append([{"n": 4}])
         self.assertEqual([row.get("n") for row in record.read()], [1, 3, 4])
         self.assertEqual(len(calls), 2)
+        with open(other, encoding="utf-8") as fh:
+            self.assertEqual([json.loads(line) for line in fh], [{"n": 10}])
+
+    def test_replacement_of_equal_size_does_not_inherit_fragment(self):
+        real_write = os.write
+
+        def torn(fd, data):
+            if len(data) > 8:
+                return real_write(fd, data[:8])
+            raise OSError(errno.ENOSPC, "disk full")
+
+        with mock.patch.object(guard.os, "write", side_effect=torn):
+            with self.assertRaises(OSError):
+                record.append([{"n": 1234}])
+        os.rename(record.path(), record.path() + ".old")
+        record.append([{"n": 1}])
+        self.assertEqual(self.rows(), [{"n": 1}])
+
+    def test_failed_batch_at_line_boundary_keeps_whole_lines(self):
+        real_write = os.write
+
+        def one_row(fd, data):
+            if len(data) > 9:
+                return real_write(fd, data[:9])
+            raise OSError(errno.ENOSPC, "disk full")
+
+        with mock.patch.object(guard.os, "write", side_effect=one_row):
+            with self.assertRaises(OSError):
+                record.append([{"n": 1}, {"n": 2}])
+        record.append([{"n": 3}])
+        self.assertEqual(self.rows(), [{"n": 1}, {"n": 3}])
+
+    def test_successful_raw_appends_preserve_exact_text(self):
+        guard.append(record.path(), "first")
+        guard.append(record.path(), "second")
+        with open(record.path(), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "firstsecond")
 
     def test_append_two_threads_of_200_lose_no_line(self):
         def writer(name):

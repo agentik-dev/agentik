@@ -1,6 +1,14 @@
 {
   "schema": "agentik.surface-vectors/1",
+  "boolean_flags": {
+    "on": true, "true": true, "yes": true, "1": true,
+    "off": false, "false": false, "no": false, "0": false
+  },
   "width_ladder": [
+    {"columns_env": "65535", "tty_columns": 90, "want": 65535},
+    {"columns_env": "65536", "tty_columns": 90, "want": 90},
+    {"columns_env": "999999999", "tty_columns": 80, "want": 80},
+    {"columns_env": "", "tty_columns": 65536, "want": 80},
     {"columns_env": "120", "tty_columns": 80, "want": 120},
     {"columns_env": "40", "tty_columns": 80, "want": 40},
     {"columns_env": "39", "tty_columns": 100, "want": 100},

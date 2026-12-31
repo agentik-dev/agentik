@@ -47,9 +47,9 @@ class Base(unittest.TestCase):
                     "AGENTIK_SPEC_DATE": DATE, "AGENTIK_SPEC_LOCK_WAIT": "0",
                     "GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester",
                     "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester"}
-        patcher = mock.patch.object(store, "_ENV", self.env)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        scope = store.environment.using(self.env)
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
         self.repo = os.path.join(self.tmp, "R")
         os.makedirs(self.repo)
         self.git(self.repo, "init", "-q", "-b", "main")

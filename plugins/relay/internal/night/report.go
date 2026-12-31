@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -109,20 +108,37 @@ type Handover struct {
 	Text string `json:"text"`
 }
 
-// GitShow is `git show <ref>:<path>` in the root; a variable so a test can
-// fake it.
-var GitShow = func(root, ref, path string) ([]byte, error) {
-	return exec.Command("git", "-C", root, "show", ref+":"+path).Output()
-}
+type reportStage struct{ branch, base string }
 
-// GitChanged is the paths under dir that branch changed since base; a
-// variable so a test can fake it.
-var GitChanged = func(root, base, branch, dir string) ([]string, error) {
-	out, err := exec.Command("git", "-C", root, "diff", "--name-only", "--no-renames", base+"..."+branch, "--", dir).Output()
-	if err != nil {
-		return nil, err
+// handovers reads blobs only from the staged branch. Git's -z keeps all
+// path bytes, including whitespace and names Git would otherwise quote.
+func handovers(g effects.Git, root, date, row string, st reportStage) []Handover {
+	if st.branch == "" {
+		return nil
 	}
-	return strings.Fields(string(out)), nil
+	ref := "refs/heads/" + st.branch
+	base := "refs/heads/" + or(st.base, "main")
+	out, err := g.Hermetic(root, "diff", "--name-only", "--no-renames", "-z",
+		base+"..."+ref, "--", "history/sittings")
+	if err != nil || out == "" || !strings.HasSuffix(out, "\x00") {
+		return nil
+	}
+	paths := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+	sort.Strings(paths)
+	var result []Handover
+	for _, p := range paths {
+		if !strings.HasPrefix(filepath.Base(p), date+"-") || filepath.Ext(p) != ".md" {
+			continue
+		}
+		src, err := g.Hermetic(root, "cat-file", "blob", ref+":"+p)
+		if err != nil {
+			continue
+		}
+		if text := section(src, "## Handover"); text != "" {
+			result = append(result, Handover{row, p, text})
+		}
+	}
+	return result
 }
 
 // BuildReport is night's report from the ledger's lines (every night's; the
@@ -130,7 +146,8 @@ var GitChanged = func(root, base, branch, dir string) ([]string, error) {
 // row merged by hand after the night (HandMerges) is in Merged at git's
 // sha: a green one no longer waits, a red or failed one loses its resume
 // line and keeps its Stopped entry, the night's verdict. Without one, the
-// ledger alone. A row's verdict is its last `sitting` line's, as `status`
+// ledger alone decides merges. Charter reads default to pinned Git.
+// A row's verdict is its last `sitting` line's, as `status`
 // reads it (AR74 ruling 2): each one first takes back what an earlier one
 // of its row put in Stopped.Rows, Resume and the green rows, and so does a
 // `spawn` line, the row's next part in flight, which `status` reads
@@ -151,8 +168,7 @@ func BuildReport(lines []map[string]any, night string, g ...effects.Git) Report 
 	}
 	var root string
 	opened := false // a night-open line: only an opened night is NotStopped (AR60, AR55's F3)
-	type staged struct{ branch, base string }
-	stages := map[string]staged{}
+	stages := map[string]reportStage{}
 	merged := map[string]bool{}
 	green := []string{}
 	var sat []string // the rows with a sitting line, first seen first
@@ -216,7 +232,7 @@ func BuildReport(lines []map[string]any, night string, g ...effects.Git) Report 
 				waited(k, l["wait_s"], str("ts"))
 			}
 		case "stage":
-			stages[row] = staged{str("branch"), str("base")}
+			stages[row] = reportStage{str("branch"), str("base")}
 		case "spawn": // a row's next part in flight; a row with no sitting has nothing to take back
 			takeBack(row)
 		case "merge":
@@ -291,8 +307,10 @@ func BuildReport(lines []map[string]any, night string, g ...effects.Git) Report 
 	if r.State == "" && opened { // AR55 ruling 1: no `stop` line, so no stop state; no night-open, none (AR60)
 		r.State = NotStopped
 	}
+	var git effects.Git = effects.OSGit{}
 	if len(g) > 0 && g[0] != nil {
-		hand := HandMerges(g[0], lines, night)
+		git = g[0]
+		hand := HandMerges(git, lines, night)
 		for _, id := range sat {
 			sha, ok := hand[id]
 			if !ok {
@@ -334,23 +352,7 @@ func BuildReport(lines []map[string]any, night string, g ...effects.Git) Report 
 		if !ok || root == "" || last[id] == inFlight { // a handover is a finished sitting's, read once per row
 			continue
 		}
-		paths, err := GitChanged(root, or(st.base, "main"), st.branch, "history/sittings")
-		if err != nil {
-			continue
-		}
-		sort.Strings(paths)
-		for _, p := range paths {
-			if !strings.HasPrefix(filepath.Base(p), date+"-") || filepath.Ext(p) != ".md" {
-				continue
-			}
-			src, err := GitShow(root, st.branch, p)
-			if err != nil {
-				continue
-			}
-			if text := section(string(src), "## Handover"); text != "" {
-				r.Handovers = append(r.Handovers, Handover{id, p, text})
-			}
-		}
+		r.Handovers = append(r.Handovers, handovers(git, root, date, id, st)...)
 	}
 	return r
 }
@@ -629,7 +631,11 @@ func Markdown(r Report, root, home string) []byte {
 	}
 	b.WriteString("\n## Handovers\n")
 	for _, h := range r.Handovers {
-		fmt.Fprintf(&b, "\n### %s: %s\n\n%s\n", h.Row, h.Path, h.Text)
+		path := h.Path
+		if strings.ContainsAny(path, "\r\n\t") {
+			path = fmt.Sprintf("%q", path)
+		}
+		fmt.Fprintf(&b, "\n### %s: %s\n\n%s\n", h.Row, path, h.Text)
 	}
 	if len(r.Handovers) == 0 {
 		b.WriteString("\nNone.\n")

@@ -55,6 +55,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 
 USAGE = "usage: bounded [--lock FILE] [--wall S] [--load N] -- cmd..."
 TICK = 0.05
@@ -333,9 +334,16 @@ def wait_for_load(ceiling, deadline):
     t0 = time.monotonic()
     waiting = False
     quiet = 0  # the polls in a row that read the idle share above the floor
+    fake = os.environ.get("BOUNDED_LOADAVG")
+    if fake:
+        try:
+            reading = float(fake)
+        except ValueError:
+            reading = math.nan
+        if not math.isfinite(reading) or reading < 0:
+            raise Refused("bounded: BOUNDED_LOADAVG must be a finite nonnegative number", "load")
     while True:
-        fake = os.environ.get("BOUNDED_LOADAVG")
-        load = float(fake) if fake else os.getloadavg()[0]
+        load = reading if fake else os.getloadavg()[0]
         if load <= limit_load:
             return
         now = time.monotonic()
@@ -454,6 +462,25 @@ def guard(fd, report, cmd):
             return exit_code(code)
 
 
+def start_guardian(cmd, lockfd, depth, state):
+    """The caller owns the lifeline writer. Transfer the report reader only on success."""
+    with ExitStack() as ends:
+        r, state["pipe"] = os.pipe()
+        ends.callback(os.close, r)
+        rr, rw = os.pipe()
+        ends.callback(os.close, rw)
+        keep = (r, rw) if lockfd is None else (r, rw, lockfd)
+        try:
+            guardian = subprocess.Popen(
+                [sys.executable, "-B", os.path.abspath(__file__), "--guard", str(r), str(rw),
+                 "--", *cmd], pass_fds=keep, start_new_session=True,
+                env=dict(os.environ, BOUNDED_DEPTH=str(depth + 1)))
+        except BaseException:
+            os.close(rr)
+            raise
+        return guardian, rr
+
+
 def main(argv):
     t0 = time.monotonic()
     if argv[1:2] == ["--guard"] and len(argv) > 5 and argv[4] == "--":
@@ -500,6 +527,8 @@ def main(argv):
                     time.sleep(TICK)
 
     def on_signal(signum, _frame):
+        # Deliberately synchronous. Returning to the interrupted wait can strand the
+        # group or release the lock before cleanup. cut polls waitpid without Popen's lock.
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)  # one cut; a second signal never re-enters
         kill_reader()  # no `top` of an idle read in flight outlives bounded
@@ -521,18 +550,11 @@ def main(argv):
         if deadline is not None and time.monotonic() >= deadline:
             raise Refused("bounded: wall of %g s spent before the command ran" % opts["wall"],
                           "wall")
-        r, w = os.pipe()
-        state["pipe"] = w
-        rr, rw = os.pipe()
-        keep = (r, rw) if lockfd is None else (r, rw, lockfd)
         try:
-            guardian = subprocess.Popen(
-                [sys.executable, "-B", os.path.abspath(__file__), "--guard", str(r), str(rw),
-                 "--", *cmd], pass_fds=keep, start_new_session=True,
-                env=dict(os.environ, BOUNDED_DEPTH=str(depth + 1)))
-        finally:
-            os.close(r)
-            os.close(rw)
+            guardian, rr = start_guardian(cmd, lockfd, depth, state)
+        except OSError as exc:
+            sys.stderr.write("bounded: cannot start guardian: %s\n" % exc)
+            return 127
         state["guardian"] = guardian
         state["pgid"] = read_pgid(rr, deadline)
         if lockfd is not None:
@@ -547,7 +569,6 @@ def main(argv):
                              % opts["wall"])
             cut(guardian)
             raise Refused(None, "wall")
-        cut(None)
         return exit_code(code)
     except Refused as exc:
         if exc.args[0]:
@@ -555,6 +576,7 @@ def main(argv):
         sys.stderr.write("bounded: %sstop: %s\n" % ("nested " if depth else "", exc.reason))
         return 124 if exc.reason == "wall" else 2
     finally:
+        cut(None)
         if lockfd is not None:
             os.close(lockfd)
 

@@ -335,6 +335,102 @@ class SessionLoopTest(HarnessBase):
                 self.assertNotIn("initial_prompt", read_meter(succ))
                 self.assertEqual(parent, original)
 
+    def test_headless_failed_create_reports_only_this_launch_without_replaying(self):
+        from tests.test_respawn_handover import FakeLS, HANDOVER_TEXT
+        for case, child_rc, expected in (("failed", 0, 2), ("missing-id", 0, 2), ("exit", 7, 7),
+                                         ("signal", -signal.SIGTERM, 143), ("interactive", 0, 0)):
+            with self.subTest(case=case):
+                path = conversations_client.ephemeral_handover_path(case)
+                self.write(path, HANDOVER_TEXT)
+                service = FakeLS(new_cid="") if case == "missing-id" else FakeLS(fail_create="private reply")
+
+                def launch(argv, env):
+                    bind_launch(case, workspace=self.repo, env=env)
+                    child = dict(env, ANTIGRAVITY_CONVERSATION_ID=case)
+                    self.assertEqual(cli.main(["respawn", "--ephemeral"], env=child,
+                                              out=Collect(), err=Collect()), 2)
+                    return mock.Mock(**{"wait.return_value": child_rc})
+
+                supervisor = self.sup([], headless=case != "interactive")
+                with mock.patch.object(session_loop, "subprocess") as host, \
+                        mock.patch.object(conversations_client, "call_conversation_service", service):
+                    host.Popen.side_effect = launch
+                    self.assertEqual(supervisor.run(), expected)
+                self.assertEqual(host.Popen.call_count, 1)
+                self.assertEqual(len(service.by_method("CreateConversation")), 1)
+                meter = read_meter(case)
+                self.assertEqual(meter["handover_state"], "written_unspawned")
+                self.assertEqual(meter["handover_path"], path)
+                with open(path) as fh:
+                    self.assertEqual(fh.read(), HANDOVER_TEXT)
+                error = self.err.getvalue()
+                if expected == 2:
+                    self.assertIn(path, error)
+                    self.assertIn("before retrying", error)
+                    self.assertNotIn("private reply", error + self.out.getvalue())
+                    self.assertNotIn(meter["fallback_command"], error)
+                else:
+                    self.assertEqual(error, "")
+
+    def test_headless_old_failure_survives_rebinding_without_failing_new_launch(self):
+        for case in ("rebound", "pin-only", "legacy", "plain"):
+            with self.subTest(case=case):
+                supervisor = self.sup(["-r", case], headless=True)
+                if case != "plain":
+                    patch_meter(case, {"handover_state": "written_unspawned",
+                                       "handover_error_launch_id": None if case == "legacy" else "old-launch"})
+                # A new hook refreshes launch_id even if no new handover was attempted.
+                refresh = {} if case == "pin-only" else {"launch_id": supervisor.launch_id}
+                self.set_plan([{"cid": case, "bind": case != "pin-only", "meter": refresh}])
+                self.assertEqual(supervisor.run(), 0)
+                self.assertEqual(self.err.getvalue(), "")
+                os.remove(self.log)
+
+    def test_headless_failed_creation_resolved_before_clean_exit(self):
+        from tests.test_respawn_handover import FakeLS, HANDOVER_TEXT
+        for case in ("success", "done", "clear"):
+            with self.subTest(case=case):
+                supervisor = self.sup([], headless=True)
+                child = dict(supervisor.child_env(), ANTIGRAVITY_CONVERSATION_ID=case)
+                self.write(conversations_client.ephemeral_handover_path(case), HANDOVER_TEXT)
+                service = FakeLS(fail_create="private reply")
+
+                def command(*args):
+                    return cli.main(list(args), env=child, out=Collect(), err=Collect())
+
+                with mock.patch.object(conversations_client, "call_conversation_service", service):
+                    self.assertEqual(command("respawn", "--ephemeral"), 2)
+                    self.assertEqual(read_meter(case)["handover_error_launch_id"], supervisor.launch_id)
+                    if case == "success":
+                        service.fail_create = None
+                        self.assertEqual(command("respawn", "--ephemeral"), 0)
+                    elif case == "done":
+                        self.assertEqual(command("respawn", "--done"), 0)
+                    else:
+                        self.assertEqual(command("handover", "clear", case), 0)
+                self.assertNotIn("handover_error_launch_id", read_meter(case))
+                self.set_plan([{"cid": case}, {"cid": service.new_cid}])
+                self.assertEqual(supervisor.run(), 0)
+                self.assertEqual(len(self.calls()), 2 if case == "success" else 1)
+                self.assertEqual(self.err.getvalue(), "")
+                os.remove(self.log)
+
+    def test_headless_submitted_handoff_requires_new_binding_and_respects_cap(self):
+        for case, binding, expected in (("absent", {}, 2), ("wrong", {"cid": "other"}, 2),
+                                        ("cap", {"cid": "next-cap", "successor": "last"}, 0)):
+            with self.subTest(case=case):
+                succ = "next-" + case
+                self.set_plan([{"cid": case, "successor": succ}, binding])
+                supervisor = self.sup([], headless=True, max_rotations=1)
+                self.assertEqual(supervisor.run(), expected)
+                self.assertEqual(len(self.calls()), 2)
+                self.assertEqual(bool(read_meter(case).get("successor_attached_at")), case == "cap")
+                if case == "cap":
+                    self.assertFalse(read_meter(succ).get("successor_attached_at"))
+                    self.assertIn("1 rotations in 24 h", self.err.getvalue())
+                self.assertIn("agy -r " + ("last" if case == "cap" else succ), self.err.getvalue())
+                os.remove(self.log)
+
     def test_old_launch_bindings_are_pruned(self):
         ldir = os.path.join(self.state, "agentik-harness", "launches")
         old = os.path.join(ldir, "old-launch-0001.json")
@@ -346,6 +442,98 @@ class SessionLoopTest(HarnessBase):
         self.sup([]).run()
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(fresh))
+
+    def test_prune_rechecks_an_expired_binding_after_a_refresh(self):
+        supervisor = self.sup([])
+        env = supervisor.child_env()
+        path = bind_launch("conv-a", env=env)
+        os.utime(path, (time.time() - 8 * 86400,) * 2)
+        getmtime = os.path.getmtime
+
+        def refresh(candidate):
+            observed = getmtime(candidate)
+            if candidate == path and observed < time.time() - 7 * 86400:
+                self.assertEqual(bind_launch("conv-b", env=env), path)
+            return observed
+
+        with mock.patch.object(os.path, "getmtime", refresh):
+            supervisor.prune_launches()
+        self.assertEqual(supervisor.bound_conversation(), "conv-b")
+
+    def test_binding_ignores_invalid_supervisor_pid(self):
+        env = dict(self.sup([]).child_env(), AGENTIK_SUPERVISOR_PID="unknown")
+        with open(bind_launch("conv-a", env=env), encoding="utf-8") as fh:
+            self.assertIsNone(json.load(fh)["supervisor_pid"])
+
+    def test_interrupted_launch_write_preserves_previous_binding_and_cleans_up(self):
+        env = self.sup([]).child_env()
+        path = bind_launch("conv-a", env=env)
+        folder = os.path.dirname(path)
+        before = set(os.listdir(folder))
+        with mock.patch.object(session_loop.os, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                bind_launch("conv-b", env=env)
+        self.assertEqual(set(os.listdir(folder)), before)
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["conversation_id"], "conv-a")
+
+    def test_launch_record_merges_hook_and_supervisor_updates(self):
+        import fcntl
+        from concurrent.futures import ThreadPoolExecutor
+
+        supervisor = self.sup([])
+        env = supervisor.child_env()
+        path = bind_launch("conv-a", env=env)
+        replacing = threading.Event()
+        attempted = threading.Event()
+        replace, flock = os.replace, fcntl.flock
+
+        def pause_first(src, dst):
+            if dst == path and not replacing.is_set():
+                replacing.set()
+                self.assertTrue(attempted.wait(5))
+            return replace(src, dst)
+
+        def observe_lock(fd, operation):
+            # Release the first writer only after the other contends or finishes.
+            if replacing.is_set() and operation == fcntl.LOCK_EX:
+                try:
+                    return flock(fd, operation | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    attempted.set()
+            return flock(fd, operation)
+
+        def hook():
+            try:
+                return bind_launch("conv-b", env=env)
+            finally:
+                attempted.set()
+
+        with mock.patch.object(os, "replace", pause_first), mock.patch.object(fcntl, "flock", observe_lock):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                record = pool.submit(supervisor._record_launch, {"rotations": [42]})
+                self.assertTrue(replacing.wait(5))
+                bound = pool.submit(hook)
+                record.result(timeout=10)
+                self.assertEqual(bound.result(timeout=10), path)
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        self.assertEqual(doc["rotations"], [42])
+        self.assertEqual(doc["conversation_id"], "conv-b")
+
+    def test_launch_record_handles_non_object_and_failed_supervisor_write(self):
+        supervisor = self.sup([])
+        path = bind_launch("conv-a", env=supervisor.child_env())
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("[]")
+        supervisor._record_launch({"rotations": [42]})
+        folder = os.path.dirname(path)
+        before = set(os.listdir(folder))
+        with mock.patch.object(os, "replace", side_effect=OSError):
+            supervisor._record_launch({"rotations": []})
+        self.assertEqual(set(os.listdir(folder)), before)
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), {"rotations": [42]})
 
     def test_worker_thread_leaves_signal_handlers_to_main(self):
         self.set_plan([{"cid": "conv-worker"}])

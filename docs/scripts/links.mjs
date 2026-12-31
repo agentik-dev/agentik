@@ -4,25 +4,26 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { LinkChecker } from 'linkinator';
-import { CACHE, SITE_URL, serve } from './lib/site.mjs';
+import { CACHE, SITE_URL, withSite } from './lib/site.mjs';
 
 mkdirSync(CACHE, { recursive: true });
-const site = await serve();
-const internal = (u) => u.startsWith(site.url) || u.startsWith(SITE_URL);
-const external = process.env.LINKS_EXTERNAL !== '0';
-const checker = new LinkChecker();
-const res = await checker.check({
-  path: [site.url, site.url + '404.html'],
-  recurse: true,
-  concurrency: 25,
-  timeout: 20000,
-  retry: true,
-  checkFragments: true,
-  // The deploy address resolves to the local server, so canonical and feed links check too.
-  urlRewriteExpressions: [{ pattern: new RegExp('^' + SITE_URL.replace(/[.]/g, '\\.')), replacement: site.url }],
-  linksToSkip: async (u) => !internal(u) && (!external || !/^https?:/.test(u)),
+const { res, internal, external } = await withSite(async (site) => {
+  const internal = (u) => u.startsWith(site.url) || u.startsWith(SITE_URL);
+  const external = process.env.LINKS_EXTERNAL !== '0';
+  const checker = new LinkChecker();
+  const res = await checker.check({
+    path: [site.url, site.url + '404.html'],
+    recurse: true,
+    concurrency: 25,
+    timeout: 20000,
+    retry: true,
+    checkFragments: true,
+    // The deploy address resolves to the local server, so canonical and feed links check too.
+    urlRewriteExpressions: [{ pattern: new RegExp('^' + SITE_URL.replace(/[.]/g, '\\.')), replacement: site.url }],
+    linksToSkip: async (u) => !internal(u) && (!external || !/^https?:/.test(u)),
+  });
+  return { res, internal, external };
 });
-await site.close();
 const broken = res.links.filter((l) => l.state === 'BROKEN');
 const inner = broken.filter((l) => internal(l.url));
 const outer = broken.filter((l) => !internal(l.url));

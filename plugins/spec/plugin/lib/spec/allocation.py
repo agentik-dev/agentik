@@ -27,7 +27,8 @@ import unicodedata
 import reqlint
 
 from .intake import Refusal, error_object, holder_of, shown_path, today, within
-from . import intake
+from . import intake, journal, options
+from .journal import append
 
 FORMAT = "agentik.spec-allocation/1"
 WRITE_SCHEMA = "agentik.spec.allocation-write/1"
@@ -284,39 +285,23 @@ def place_of(start, key, holder=None):
 
 # ---- the writer --------------------------------------------------------------------------
 
-def _value(argv, i, word, name):
-    """(value, next index) of an option that takes a value, in either form."""
-    if word.startswith(name + "="):
-        return word[len(name) + 1:], i + 1
-    if i + 1 >= len(argv):
-        raise Refusal("%s needs a value; agentik spec allocation --help" % name)
-    value = argv[i + 1]
-    if value.startswith("--"):
-        raise Refusal("%s needs a value and the next word is `%s`; write %s=VALUE for a value "
-                      "that starts with `--`; agentik spec allocation --help"
-                      % (name, reqlint.shown(value), name))
-    return value, i + 2
-
-
 def parse_write(argv):
     """(key, ids, target, dry, as_json); a Refusal for a usage error."""
     words, to, choices, defer, dry, as_json = [], [], [], None, False, False
     proposal = None
-    i = 0
-    while i < len(argv):
-        word = argv[i]
-        name = word.split("=", 1)[0]
-        if word == "--dry-run" and not dry:
-            dry, i = True, i + 1
-        elif word == "--json" and not as_json:
-            as_json, i = True, i + 1
+    for arg in options.parse("allocation", argv).items:
+        word, name = arg.word, arg.name
+        if name == "--dry-run" and not dry:
+            dry = True
+        elif name == "--json" and not as_json:
+            as_json = True
         elif name == "--proposal" and proposal is None:
-            proposal, i = _value(argv, i, word, name)
+            proposal = arg.require("allocation", Refusal)
             if not PROPOSAL.match(proposal):
                 raise Refusal("--proposal `%s` is not of the form P<n>; agentik spec allocation "
                               "--help" % reqlint.shown(proposal))
         elif name in ("--to", "--choice"):
-            value, i = _value(argv, i, word, name)
+            value = arg.require("allocation", Refusal)
             listed, (form, shape) = ((to, FORMS["statements"]) if name == "--to"
                                      else (choices, FORMS["choices"]))
             if not form.match(value):
@@ -326,17 +311,16 @@ def parse_write(argv):
                 raise Refusal("%s `%s` is given twice" % (name, reqlint.shown(value)))
             listed.append(value)
         elif name == "--defer" and defer is None:
-            defer, i = _value(argv, i, word, name)
+            defer = arg.require("allocation", Refusal)
             if not one_line(defer):
                 raise Refusal("--defer takes a reason of one line, not empty, with no control "
                               "character, no byte that is not UTF-8 and no line or paragraph "
                               "separator")
-        elif word.startswith("-") and word != "-":
+        elif name is not None and word != "-":
             raise Refusal("no option `%s` here; agentik spec allocation --help"
                           % reqlint.shown(word))
         else:
             words.append(word)
-            i += 1
     if not words:
         raise Refusal("name a key and one or more ids; agentik spec allocation --help")
     if len(words) < 2:
@@ -420,31 +404,6 @@ def proposal_refusal(id_, number, known):
     return None
 
 
-def append(path, data):
-    """`data` appended to the log in one write, or the log left as it was. A log whose last
-    line has no newline is never appended to."""
-    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o666)
-    try:
-        append_to(fd, data)
-    finally:
-        os.close(fd)
-
-
-def append_to(fd, data):
-    """`data` appended to the log open at `fd` (read and write, append) in one write and
-    synced, or the log cut back to its size before; the caller closes `fd`."""
-    size = os.fstat(fd).st_size
-    if size and os.pread(fd, 1, size - 1) != b"\n":
-        raise OSError("the log's last line has no newline at its end")
-    try:
-        if os.write(fd, data) != len(data):
-            raise OSError("the lines were written short")
-        os.fsync(fd)
-    except BaseException:
-        os.ftruncate(fd, size)
-        raise
-
-
 def _answer(key, revision, written, log, lines, same):
     return {"schema": WRITE_SCHEMA, "ok": True, "tool": "spec", "key": key,
             "revision": revision, "written": written, "log": log, "lines": lines,
@@ -456,6 +415,16 @@ def run_write(argv, env):
     key, ids, target, dry, as_json = parse_write(argv)
     date = today(env)
     place = place_of(os.getcwd(), key)
+    try:
+        with journal.transaction(place.folder, dry=dry):
+            return _allocate(place, key, ids, target, date, dry, as_json)
+    except OSError as exc:
+        raise Refusal("%s: cannot append to the allocation log (%s)"
+                      % (reqlint.shown(place.log, None), exc.strerror or str(exc)),
+                      "write_failed") from exc
+
+
+def _allocate(place, key, ids, target, date, dry, as_json):
     history, lines = read_key(place, key, writing=True)
     revision = history[-1]["revision"] if history else None
     gone = removed_at(history)
@@ -486,12 +455,7 @@ def run_write(argv, env):
         chunks.append(data)
         objs.append(json.loads(data.decode("utf-8")))
     if chunks and not dry:
-        try:
-            append(place.log, b"".join(chunks))
-        except OSError as exc:
-            raise Refusal("%s: cannot append to the allocation log (%s)"
-                          % (reqlint.shown(place.log, None), exc.strerror or str(exc)),
-                          "write_failed")
+        append(place.log, b"".join(chunks))
     if as_json:
         return 0, json.dumps(_answer(key, revision, bool(chunks) and not dry, place.log, objs,
                                      same), ensure_ascii=True) + "\n"
@@ -604,16 +568,14 @@ def parse_check(argv):
     """(key or None, the --statements values, the --rows value or None, as_json); a Refusal
     for a usage error."""
     words, files, rows, as_json, check = [], [], None, False, False
-    i = 0
-    while i < len(argv):
-        word = argv[i]
-        name = word.split("=", 1)[0]
-        if word == "--check" and not check:
-            check, i = True, i + 1
-        elif word == "--json" and not as_json:
-            as_json, i = True, i + 1
+    for arg in options.parse("allocation", argv).items:
+        word, name = arg.word, arg.name
+        if name == "--check" and not check:
+            check = True
+        elif name == "--json" and not as_json:
+            as_json = True
         elif name == "--statements":
-            value, i = _value(argv, i, word, name)
+            value = arg.require("allocation", Refusal)
             if value == "-" and "-" in files:
                 raise Refusal("--statements - reads standard input once, and it is given twice")
             if value == "-" and rows == "-":
@@ -622,15 +584,14 @@ def parse_check(argv):
         elif name == "--rows":
             if rows is not None:
                 raise Refusal("--rows is given twice; agentik spec allocation --help")
-            rows, i = _value(argv, i, word, name)
+            rows = arg.require("allocation", Refusal)
             if rows == "-" and "-" in files:
                 raise Refusal(STDIN_TWICE)
-        elif word.startswith("-"):
+        elif name is not None:
             raise Refusal("no option `%s` with --check; agentik spec allocation --help"
                           % reqlint.shown(word))
         else:
             words.append(word)
-            i += 1
     if len(words) > 1:
         raise Refusal("--check takes one key or none; agentik spec allocation --help")
     return (words[0] if words else None), files, rows, as_json
@@ -917,15 +878,15 @@ def run_check(argv, env, stdin):
 
 def main(argv, out, err, env=None, stdin=None):
     env = os.environ if env is None else env
-    argv = list(argv)
-    check = "--check" in argv
+    argv = options.parse("allocation", argv)
+    check = argv.check
     try:
         if check:
             code, text = run_check(argv, env, stdin if stdin is not None else sys.stdin.buffer)
         else:
             code, text = run_write(argv, env)
     except Refusal as exc:
-        if "--json" in argv:
+        if argv.json:
             reqlint.write(out, error_object(CHECK_SCHEMA if check else WRITE_SCHEMA, exc))
         reqlint.write(err, "allocation: %s\n" % exc.message)
         return 2

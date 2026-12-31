@@ -9,6 +9,17 @@ import tempfile
 from pathlib import Path
 
 
+def read_up_to(fd: int, limit: int) -> bytearray:
+    """Read up to limit bytes or EOF. A short read can precede more data."""
+    data = bytearray()
+    while len(data) < limit:
+        chunk = os.read(fd, limit - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return data
+
+
 def read_regular(path: Path) -> str:
     """`path.read_text()` of a regular file alone, opened without a wait; else OSError (lp3)."""
     with open(path, opener=lambda p, n: os.open(p, n | os.O_NONBLOCK)) as f:

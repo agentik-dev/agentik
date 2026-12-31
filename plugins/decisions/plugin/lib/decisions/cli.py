@@ -538,7 +538,7 @@ def group_help(group_name):
 
 def all_help(parser):
     """Level-3 help: complete reference manual for all groups, verbs, flags, and exit codes."""
-    sub_map = next(a for a in parser._actions if a.__class__.__name__ == "_SubParsersAction").choices
+    sub_map = parser.verb_parsers
     lines = [
         "agentik-decisions: complete reference",
         "",
@@ -680,6 +680,8 @@ def build_parser(term_obj=None):
     # ux13 R2: each verb's help holds its forms and paragraph, then its exit codes
     subs = parser.add_subparsers(dest="verb", metavar="<verb>",
                                  parser_class=_Parser)
+
+    parser.verb_parsers = subs.choices
 
     def add_verb(name, **kwargs):
         sub = subs.add_parser(name, description=DETAIL[name], epilog=exits_text(name),
@@ -1080,8 +1082,7 @@ def _handle_builtin_help(rest, t):
         if topic in _group_map():
             t.help_page(group_help(topic), version=VERSION, tool_name="agentik decisions")
             return 0
-        subs = next(a for a in parser._actions
-                    if a.__class__.__name__ == "_SubParsersAction").choices
+        subs = parser.verb_parsers
         if topic in subs:  # e7 R2: every verb the parser adds, format 2's among them
             t.help_page(subs[topic].format_help(), version=VERSION, tool_name="agentik decisions")
             return 0
@@ -1127,23 +1128,47 @@ def _refusal_fix(msg, verb):
     return ""
 
 
+GLOBAL_OPTIONS = frozenset(("--plain", "--color", "--no-color", "--ascii", "--accessible",
+                            "--no-input", "--json"))
+
+
+def _requires_value(active, option):
+    """Use the selected verb's grammar, including unique long-option prefixes."""
+    actions = active._option_string_actions
+    if option not in actions and active.allow_abbrev and option.startswith("--"):
+        candidates = [name for name in actions if name.startswith(option)]
+        if len(candidates) != 1:
+            return False
+        option = candidates[0]
+    return option in actions and actions[option].nargs is None
+
+
 def _split_global_flags(argv, env):
-    """Parse global CLI flags and return (flags, rest) preserving --json position for argparse."""
-    flags, _ = term.parse_global_flags(argv, env=env)
-    rest = []
-    args = list(argv or ())
-    for i, arg in enumerate(args):
+    """Keep a required option's literal value and leave JSON validation to the verb."""
+    switches, rest = [], []
+    parser = active = json_at = None
+    for i, arg in enumerate(argv):
         if arg == "--":
-            rest.extend(args[i:])
+            rest.extend(argv[i:])
             break
-        head = arg.split("=", 1)[0] if "=" in arg and arg.startswith("--") else arg
-        if head in ("--plain", "--color", "--no-color", "--ascii", "--accessible", "--no-input"):
+        head = arg.partition("=")[0]
+        if head not in GLOBAL_OPTIONS:
+            rest.append(arg)
             continue
-        if head == "--json" and "=" in arg:
-            if flags["json_mode"]:
-                rest.append("--json")
-            continue
-        rest.append(arg)
+        if rest and rest[-1].startswith("-") and "=" not in rest[-1]:
+            if parser is None:
+                parser = build_parser()
+            if active is None:
+                active = parser.verb_parsers.get(first_word(rest[:-1]))
+            if _requires_value(active or parser, rest[-1]):
+                rest[-1] += "=" + arg
+                continue
+        switches.append(arg)
+        if head == "--json":
+            json_at = len(rest)
+    flags, _ = term.parse_global_flags(switches, env=env)
+    if flags["json_mode"] and json_at is not None:
+        rest.insert(json_at, "--json")
     return flags, rest
 
 

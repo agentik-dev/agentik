@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "plugin", "lib")
@@ -124,6 +125,41 @@ class TheFold(Folder):
 
 
 class TheLibrary(Folder):
+    def test_stage_under_masks_that_restrict_the_probe_directory(self):
+        path = os.path.join(self.spec, "new")
+        for mask in (0o111, 0o222, 0o777):
+            with self.subTest(mask=mask):
+                subprocess.run([sys.executable, "-B", "-c",
+                                "from spec import store; store.commit_texts([('new', 'content')])"],
+                               cwd=self.spec, env={**os.environ, "PYTHONPATH": LIB},
+                               umask=mask, check=True, timeout=10)
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o666 & ~mask)
+                self.assertEqual(os.listdir(self.spec), ["new"])
+                os.remove(path)
+
+    def test_staging_preserves_modes_without_changing_the_process_mask(self):
+        new, old = (os.path.join(self.tmp, name) for name in ("new", "old"))
+        with open(old, "xb") as handle:
+            default = os.fstat(handle.fileno()).st_mode & 0o777
+        os.chmod(old, 0o640)
+        with mock.patch.object(os, "umask", side_effect=AssertionError):
+            store.commit_texts([(new, "new"), (old, "updated")])
+        self.assertEqual(os.stat(new).st_mode & 0o777, default)
+        self.assertEqual(os.stat(old).st_mode & 0o777, 0o640)
+
+    def test_git_timeout_closes_both_pipes_without_another_read(self):
+        timeout = subprocess.TimeoutExpired("git", 2)
+        with mock.patch.object(subprocess, "Popen") as start, mock.patch.object(os, "killpg"):
+            child = start.return_value
+            child.communicate.side_effect = timeout
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                store.bounded_err(["git"], 2)
+        self.assertIs(caught.exception, timeout)
+        child.communicate.assert_called_once_with(timeout=2)
+        child.stdout.close.assert_called_once_with()
+        child.stderr.close.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=mock.ANY)
+
     def test_display_is_relative_below_the_folder_else_absolute(self):
         inside = os.path.join(self.tmp, "features", "a.feature")
         self.assertEqual(store.display(inside, self.tmp), os.path.join("features", "a.feature"))

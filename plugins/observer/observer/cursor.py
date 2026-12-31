@@ -9,7 +9,7 @@ commit. Written through `guard.write` alone.
 import json
 import os
 
-from observer import guard, roots
+from observer import guard, roots, sources
 
 NAME = "last-look.json"
 
@@ -26,13 +26,15 @@ def read():
     try:
         with open(path(), encoding="utf-8") as fh:
             value = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {"at": None, "sessions": {}}
     if not isinstance(value, dict):
         return {"at": None, "sessions": {}}
-    at = value.get("at")
+    at = sources.epoch(value.get("at"))
+    if at is None:
+        return {"at": None, "sessions": {}}
     sessions = value.get("sessions")
-    return {"at": at if isinstance(at, (int, float)) else None,
+    return {"at": at,
             "sessions": sessions if isinstance(sessions, dict) else {}}
 
 
@@ -46,5 +48,8 @@ def since(cursor, session):
     """`(at, entry)` for a session the cursor has seen; `(None, None)` on its first look."""
     entry = (cursor.get("sessions") or {}).get(session["sid"])
     if cursor.get("at") is None or not isinstance(entry, dict):
+        return None, None
+    done = entry.get("done")
+    if done is not None and (type(done) is not int or done < 0):
         return None, None
     return cursor["at"], entry

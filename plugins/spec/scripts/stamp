@@ -20,8 +20,10 @@ base that is no commit, an unreadable manifest, or a --version not above the bas
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 
 MANIFEST = "plugin/.claude-plugin/plugin.json"
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
@@ -30,7 +32,7 @@ LINE = re.compile(r'^(\s*"version"\s*:\s*")([^"]*)(".*)$')
 
 def precedence(version):
     """A sort key by semver precedence: numbers by number, a release above its pre-releases."""
-    m = SEMVER.match(version)
+    m = SEMVER.fullmatch(version)
     if not m:
         raise ValueError("not a version: %s" % version)
     core = tuple(int(m.group(i)) for i in (1, 2, 3))
@@ -44,7 +46,10 @@ def next_of(version):
     """The version with its last number raised by one."""
     precedence(version)
     m = list(re.finditer(r"\d+", version.split("+", 1)[0]))[-1]
-    return version[:m.start()] + str(int(m.group()) + 1) + version.split("+", 1)[0][m.end():]
+    original = version.split("+", 1)[0]
+    bumped = original[:m.start()] + str(int(m.group()) + 1) + original[m.end():]
+    # Alphanumeric prerelease identifiers compare lexically, so rc10 < rc9.
+    return bumped if precedence(bumped) > precedence(original) else original + ".1"
 
 
 def manifest_at(base, path):
@@ -70,7 +75,25 @@ def base_version(base, name):
         if found is not None and found.get("name") != name:
             found = None
     version = found.get("version") if found is not None else None
-    return version if isinstance(version, str) and SEMVER.match(version) else None
+    return version if isinstance(version, str) and SEMVER.fullmatch(version) else None
+
+
+def write_manifest(path, text):
+    """Stage beside the manifest, preserving the mode and original line endings."""
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".stamp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def main(argv):
@@ -106,7 +129,8 @@ def main(argv):
     was = base_version(base, working.get("name"))
     if given is not None:
         try:
-            above = was is None or precedence(given) > precedence(was)
+            requested = precedence(given)
+            above = was is None or requested > precedence(was)
         except ValueError as exc:
             print("stamp: %s" % exc, file=sys.stderr)
             return 2
@@ -129,10 +153,11 @@ def main(argv):
         return 2
     m = LINE.match(lines[hits[0]])
     lines[hits[0]] = m.group(1) + target + m.group(3) + lines[hits[0]][len(m.group(0)):]
-    tmp = MANIFEST + ".stamp"
-    with open(tmp, "w", encoding="utf-8", newline="") as fh:
-        fh.write("".join(lines))
-    os.replace(tmp, MANIFEST)
+    try:
+        write_manifest(MANIFEST, "".join(lines))
+    except OSError as exc:
+        print("stamp: %s: %s" % (MANIFEST, exc), file=sys.stderr)
+        return 2
     print("stamp: plugin %s" % target)
     return 0
 

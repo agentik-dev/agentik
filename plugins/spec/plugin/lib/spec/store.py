@@ -20,7 +20,6 @@ import fcntl
 import json
 import os
 import re
-import signal
 import stat
 import subprocess
 import tempfile
@@ -29,7 +28,7 @@ import time
 import reqlint
 
 from . import record as rec
-from . import speclog, vocab
+from . import child as child_process, environment, options, speclog, vocab
 from .record import ident_key
 
 SCHEMA = "agentik.spec.statements/1"
@@ -81,10 +80,6 @@ class Refusal(Exception):
         self.message, self.code, self.exit = message, code, exit
 
 
-# The environment the verbs read, set by `main`
-_ENV = os.environ
-
-
 def shown(text):
     return reqlint.shown(text, None)
 
@@ -97,14 +92,14 @@ def display(path, cwd=None):
     rel = os.path.relpath(path, cwd)
     if not rel.startswith(os.pardir):
         return rel
-    home = os.path.expanduser("~")
+    home = environment.current().get("HOME") or os.path.expanduser("~")
     if path.startswith(home.rstrip(os.sep) + os.sep):
         return "~" + os.sep + os.path.relpath(path, home)
     return path
 
 
 def today():
-    value = _ENV.get(DATE_VARIABLE)
+    value = environment.current().get(DATE_VARIABLE)
     if value is None:
         return datetime.date.today().isoformat()
     if not rec._is_date(value) or not DATE.match(value):
@@ -116,7 +111,7 @@ def today():
 
 
 def _git_env():
-    return {k: v for k, v in _ENV.items()
+    return {k: v for k, v in environment.current().items()
             if k not in LOCAL_ENV and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
 
 
@@ -203,15 +198,7 @@ def bounded_err(argv, timeout, **kwargs):
     child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding="utf-8",
                              errors="replace", start_new_session=True, **kwargs)
-    try:
-        out, err = child.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        child.communicate()
-        raise
+    out, err = child_process.communicate(child, timeout)
     return child.returncode, out, err
 
 
@@ -432,7 +419,7 @@ def main_tree_only(store, verb):
 
 
 def _wait():
-    value = _ENV.get(LOCK_WAIT_VARIABLE)
+    value = environment.current().get(LOCK_WAIT_VARIABLE)
     try:
         return max(0.0, float(value)) if value is not None else LOCK_WAIT
     except ValueError:
@@ -514,10 +501,14 @@ def held(store, verb, err):
 def _mode(path):
     try:
         return os.stat(path).st_mode & 0o7777
-    except OSError:
-        umask = os.umask(0)
-        os.umask(umask)
-        return 0o666 & ~umask
+    except FileNotFoundError:
+        # Probe inside a private directory beside the staged file. The kernel
+        # applies the mask without changing it for other threads.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as folder:
+            # Keep the probe usable when the mask also restricts directories.
+            os.chmod(folder, 0o700)
+            with open(os.path.join(folder, "mode"), "xb") as probe:
+                return stat.S_IMODE(os.fstat(probe.fileno()).st_mode)
 
 
 def _keep(real, original):
@@ -723,7 +714,7 @@ def vocabulary(store, verb):
     """(rules that refuse, rules that only warn) of the vocabulary file found from the
     store's top, as `vocab.vocabulary` gives them; a Refusal for a file it cannot read."""
     try:
-        return vocab.vocabulary(store.top, _ENV)
+        return vocab.vocabulary(store.top, environment.current())
     except vocab.Unreadable as exc:
         raise Refusal("%s: the vocabulary file %s; nothing written" % (verb, exc),
                       "bad_vocabulary")
@@ -1697,21 +1688,6 @@ def cmd_statements(store, opts, out, err):
 # The command line
 
 
-# The options a verb takes any number of times, each value kept in order in a list.
-REPEATED = {"propose": {"--statement": "statements", "--retires": "retires"},
-            "accept": {"--except": "excepted"}, "statements": {"--results": "results"}}
-OPTIONS = {
-    "propose": ({"--title": "title", "--area": "area", "--adr": "adr",
-                 "--renumber": "renumber", "--repo": "repo"}, {}, False),
-    "accept": ({"--source": "source", "--repo": "repo"}, {"--preview": "preview"}, True),
-    "reject": ({"--reason": "reason", "--repo": "repo"}, {}, True),
-    "render": ({"--repo": "repo"}, {"--check": "check"}, False),
-    "statements": ({"--repo": "repo"}, {"--json": "json", "--all": "all", "--proof": "proof"},
-                   False),
-    "adopt": ({"--repo": "repo"}, {"--preview": "preview"}, "file"),
-}
-
-
 def cmd_adopt(store, opts, out, err):
     from . import adopt
     return adopt.cmd_adopt(store, opts, out, err)
@@ -1721,48 +1697,27 @@ VERBS = {"propose": cmd_propose, "accept": cmd_accept, "reject": cmd_reject,
          "render": cmd_render, "statements": cmd_statements, "adopt": cmd_adopt}
 
 
-def _next_value(verb, name, words):
-    """The value of option `name` given without `=`: the next word, taken from `words`. A
-    next word that starts with `--` is another option, not a value; `--name=VALUE` holds such
-    a value."""
-    if not words:
-        raise Refusal("%s: %s needs a value; agentik spec %s --help" % (verb, name, verb))
-    if words[0].startswith("--"):
-        raise Refusal("%s: %s needs a value and the next word is `%s`; write %s=VALUE for a "
-                      "value that starts with `--`; agentik spec %s --help"
-                      % (verb, name, reqlint.shown(words[0]), name, verb))
-    return words.pop(0)
-
-
 def parse_args(verb, argv):
-    valued, flags, takes_numbers = OPTIONS[verb]
-    repeated = REPEATED.get(verb, {})
+    valued, flags, takes_numbers = options.OPTIONS[verb]
+    repeated = options.REPEATED.get(verb, {})
     opts = {name: None for name in valued.values()}
     opts.update({name: [] for name in repeated.values()})
     opts.update({name: False for name in flags.values()})
     opts["numbers"], opts["file"] = [], None
-    words = list(argv)
-    while words:
-        word = words.pop(0)
-        name, value = word, None
-        if word.startswith("--") and "=" in word:
-            name, value = word.split("=", 1)
+    for arg in options.parse(verb, argv).items:
+        word, name = arg.word, arg.name
         if name in repeated:
-            if value is None:
-                value = _next_value(verb, name, words)
-            opts[repeated[name]].append(value)
+            opts[repeated[name]].append(arg.require(verb, Refusal, verb + ": "))
         elif name in valued:
             key = valued[name]
             if opts[key] is not None:
                 raise Refusal("%s: %s is given twice; agentik spec %s --help" % (verb, name, verb))
-            if value is None:
-                value = _next_value(verb, name, words)
-            opts[key] = value
-        elif name in flags and value is None:
+            opts[key] = arg.require(verb, Refusal, verb + ": ")
+        elif name in flags:
             if opts[flags[name]]:
                 raise Refusal("%s: %s is given twice; agentik spec %s --help" % (verb, name, verb))
             opts[flags[name]] = True
-        elif word.startswith("-"):
+        elif name is not None:
             raise Refusal("%s: no option `%s`; agentik spec %s --help"
                           % (verb, reqlint.shown(word), verb))
         elif takes_numbers is True and rec.NUMBER.match(word):
@@ -1784,8 +1739,11 @@ def parse_args(verb, argv):
 
 def main(verb, argv, out, err, env=None):
     """Run `verb` with `argv`; the exit code."""
-    global _ENV
-    _ENV = os.environ if env is None else env
+    with environment.using(env):
+        return _dispatch(verb, argv, out, err)
+
+
+def _dispatch(verb, argv, out, err):
     opts = None
     try:
         opts = parse_args(verb, argv)

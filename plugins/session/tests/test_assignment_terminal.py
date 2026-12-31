@@ -140,29 +140,48 @@ def test_completion_checks_the_borrowed_terminal_after_exit(brief, terminal, hos
 
 
 @pytest.mark.parametrize("transition", ["finish", "rotate"])
-def test_terminal_hangup_during_job_capture(brief, terminal, monkeypatch, transition):
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("when", ["before", "during", "failed-read"])
+def test_terminal_hangup_at_final_capture(brief, terminal, monkeypatch, transition, host, when):
+    from claude_session import resolver
+    from test_assignment_child import status
+
     repo, source = brief
     send, tty = terminal
     fd = tty.fileno()
-    with assignment.bind(repo, os.environ, "claude", source, terminal_fd=fd) as bound, ExitStack() as stack:
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=fd) as bound, ExitStack() as stack:
         claim = bound.claim
+        env = bound.job_environment(claim, os.environ)
         proc, channel = bound.reserve(claim, lambda writer: stack.enter_context(child(writer, fd)))
         bound.acknowledge(claim, proc, channel)
         if transition == "rotate":
             bound.checkpoint(claim, progress="verify")
+        assert assignment.accepts_job(root, repo, env, bound.job_address)
         send.write(b"0\n")
         assert proc.wait(timeout=5) == 0
         capture = bound._capture
 
         def hangup():
-            capture()
+            jobs = capture()
             send.close()
+            if when == "failed-read":
+                raise assignment.Refused("queue read failed")
+            return jobs
 
         with monkeypatch.context() as patch:
-            patch.setattr(bound, "_capture", hangup)
+            if when == "before":
+                send.close()
+            else:
+                patch.setattr(bound, "_capture", hangup)
             with pytest.raises(assignment.Refused, match="terminal"):
                 getattr(bound, transition)(claim)
+        assert not assignment.accepts_job(root, repo, env, bound.job_address)
+        assert status(claim)["status"] == "stopping"
+        with pytest.raises(assignment.Refused):
+            _ = bound.claim
         assert bound.stop() is None
+        assert status(claim)["status"] == "stopped"
     assert not list(repo.iterdir())
 
 
@@ -287,3 +306,297 @@ def test_exit_hangup_with_failed_stop_preserves_marker(brief, terminal, monkeypa
     with pytest.raises(assignment.Refused, match="reconcile"), assignment.bind(repo, os.environ, host, source):
         pytest.fail("restarted with an unresolved stop")
     assert not list(repo.iterdir())
+
+
+def _interrupt_terminal(stack, fault, send, fd, changed):
+    if fault == "hangup":
+        send.close()
+    elif fault == "replaced":
+        master, other = os.openpty()
+        stack.callback(os.close, master)
+        stack.callback(os.close, other)
+        os.dup2(other, fd)
+    else:
+        termios.tcsetattr(fd, termios.TCSANOW, changed)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("when", ["before", "receipt"])
+@pytest.mark.parametrize("fault", ["hangup", "replaced", "active-mode"])
+def test_terminal_during_assignment_receipt(brief, terminal, monkeypatch, host, when, fault):
+    import socket
+
+    from _assignment_child import reserved
+    from test_assignment_child import status
+
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=fd) as bound, ExitStack() as stack:
+        claim = bound.claim
+        # Keep the child's control pipe independent of the PTY under test.
+        proc, channel = stack.enter_context(reserved(bound, claim))
+        changed = termios.tcgetattr(fd)
+        changed[3] ^= termios.ECHO
+
+        sent = []
+        sendall = socket.socket.sendall
+        recv = socket.socket.recv
+
+        def observe(sock, *args):
+            if sock is channel:
+                sent.append(True)
+            return sendall(sock, *args)
+
+        def receive(sock, *args):
+            data = recv(sock, *args)
+            if sock is channel and when == "receipt":
+                monkeypatch.setattr(socket.socket, "recv", recv)
+                _interrupt_terminal(stack, fault, send, fd, changed)
+            return data
+
+        monkeypatch.setattr(socket.socket, "sendall", observe)
+        monkeypatch.setattr(socket.socket, "recv", receive)
+        if when == "before":
+            _interrupt_terminal(stack, fault, send, fd, changed)
+        if fault == "active-mode":
+            bound.acknowledge(claim, proc, channel)
+            assert termios.tcgetattr(fd) == changed
+        else:
+            with pytest.raises(assignment.Refused, match="terminal"):
+                bound.acknowledge(claim, proc, channel)
+            assert sent == ([] if when == "before" else [True])
+            assert status(claim)["status"] == "stopping"
+            with pytest.raises(assignment.Refused):
+                bound.checkpoint(claim, progress="verify")
+        assert bound.stop() is proc
+        proc.terminate()
+        proc.wait(timeout=5)
+        assert bound.stop() is None
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("phase", ["acknowledged", "before-checkpoint", "checkpoint"])
+@pytest.mark.parametrize("fault", ["hangup", "replaced", "active-mode"])
+def test_active_terminal_across_private_writes(brief, terminal, monkeypatch, host, phase, fault):
+    import json
+
+    from _assignment_child import reserved
+    from test_assignment_child import status
+
+    repo, source = brief
+    send, tty = terminal
+    fd = tty.fileno()
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=fd) as bound, ExitStack() as stack:
+        claim = bound.claim
+        proc, channel = stack.enter_context(reserved(bound, claim))
+        changed = termios.tcgetattr(fd)
+        changed[3] ^= termios.ECHO
+
+        publish = assignment._publish
+
+        def interrupt_write(directory, name, data):
+            publish(directory, name, data)
+            if name == "binding.json" and json.loads(data)["status"] == phase:
+                _interrupt_terminal(stack, fault, send, fd, changed)
+
+        monkeypatch.setattr(assignment, "_publish", interrupt_write)
+        if phase != "acknowledged":
+            bound.acknowledge(claim, proc, channel)
+        if phase == "before-checkpoint":
+            _interrupt_terminal(stack, fault, send, fd, changed)
+
+        def advance():
+            if phase == "acknowledged":
+                bound.acknowledge(claim, proc, channel)
+            else:
+                bound.checkpoint(claim, progress="verify")
+
+        if fault == "active-mode":
+            advance()
+            assert termios.tcgetattr(fd) == changed
+            assert status(claim)["status"] == ("acknowledged" if phase == "acknowledged" else "checkpoint")
+        else:
+            with pytest.raises(assignment.Refused, match="terminal"):
+                advance()
+            assert status(claim)["status"] == "stopping"
+            if phase == "before-checkpoint":
+                assert status(claim)["progress"] is None
+            with pytest.raises(assignment.Refused):
+                bound.context(claim)
+        assert bound.stop() is proc
+        proc.terminate()
+        proc.wait(timeout=5)
+        assert bound.stop() is None
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("loss", ["hangup", "exit", "none"])
+def test_failed_checkpoint_read_rechecks_child_and_terminal(brief, terminal, monkeypatch, host, loss):
+    from _assignment_child import exit_child, reserved
+    from claude_session import resolver
+    from test_assignment_child import status
+
+    repo, source = brief
+    send, tty = terminal
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=tty.fileno()) as bound:
+        claim = bound.claim
+        env = bound.job_environment(claim, os.environ)
+        with reserved(bound, claim) as (proc, channel):
+            bound.acknowledge(claim, proc, channel)
+            assert assignment.accepts_job(root, repo, env, bound.job_address)
+
+            def unreadable(jobs):
+                if loss == "hangup":
+                    send.close()
+                elif loss == "exit":
+                    exit_child(proc, 9)
+                raise assignment.Refused("queue read failed")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(bound, "_capture", unreadable)
+                with pytest.raises(assignment.Refused):
+                    bound.checkpoint(claim, progress="verify")
+
+            assert status(claim)["progress"] is None
+            assert assignment.accepts_job(root, repo, env, bound.job_address) == (loss == "none")
+            if loss == "none":
+                bound.checkpoint(claim, progress="retry")
+                assert status(claim)["status"] == "checkpoint"
+            else:
+                assert status(claim)["status"] == "stopping"
+                with pytest.raises(assignment.Refused):
+                    _ = bound.claim
+            if loss != "exit":
+                assert bound.stop() is proc
+                exit_child(proc)
+            assert bound.stop() is None
+            assert status(claim)["status"] == "stopped"
+    assert not list(repo.iterdir())
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("transition", ["rotate", "finish"])
+@pytest.mark.parametrize("loss", ["hangup", "exit", "none"])
+def test_busy_publication_cannot_mask_child_or_terminal_loss(brief, terminal, host, transition, loss):
+    from _assignment_child import exit_child, reserved
+    from claude_session import resolver
+    from test_assignment_child import status
+
+    repo, source = brief
+    send, tty = terminal
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=tty.fileno()) as bound:
+        claim = bound.claim
+        env = bound.job_environment(claim, os.environ)
+        with reserved(bound, claim) as (proc, channel):
+            bound.acknowledge(claim, proc, channel)
+            if transition == "rotate":
+                bound.checkpoint(claim, progress="verify")
+            advance = getattr(bound, transition)
+            with ExitStack() as publication:
+                assert assignment.accepts_job(root, repo, env, bound.job_address, publication=publication)
+                exit_child(proc, 9 if loss == "exit" else 0)
+                if loss == "hangup":
+                    send.close()
+                with pytest.raises(assignment.Refused):
+                    advance(claim)
+                assert assignment.accepts_job(root, repo, env, bound.job_address) == (loss == "none")
+            if loss == "none":
+                advance(claim)
+                if transition == "rotate":
+                    bound.stop()
+            else:
+                assert status(claim)["status"] == "stopping"
+                assert bound.stop() is None
+                assert status(claim)["status"] == "stopped"
+    assert not list(repo.iterdir())
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("transition", ["rotate", "finish", "checkpoint", "duplicate"])
+@pytest.mark.parametrize("hangup", [True, False])
+def test_early_refusal_checks_live_terminal(brief, terminal, host, transition, hangup):
+    from _assignment_child import exit_child, reserved
+    from claude_session import resolver
+    from test_assignment_child import status
+
+    repo, source = brief
+    send, tty = terminal
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=tty.fileno()) as bound:
+        claim = bound.claim
+        env = bound.job_environment(claim, os.environ)
+        with reserved(bound, claim) as (proc, channel):
+            bound.acknowledge(claim, proc, channel)
+            if transition in ("rotate", "duplicate"):
+                bound.checkpoint(claim, progress="verify")
+            if hangup:
+                send.close()
+            with pytest.raises(assignment.Refused):
+                if transition == "duplicate":
+                    bound.checkpoint(claim, progress="again")
+                elif transition == "checkpoint":
+                    bound.checkpoint(claim, progress="")
+                else:
+                    getattr(bound, transition)(claim)
+            assert assignment.accepts_job(root, repo, env, bound.job_address) == (not hangup)
+            if hangup:
+                assert status(claim)["status"] == "stopping"
+            else:
+                assert bound.claim == claim
+            assert bound.stop() is proc
+            exit_child(proc)
+            assert bound.stop() is None
+            assert status(claim)["status"] == "stopped"
+    assert not list(repo.iterdir())
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("transition", ["checkpoint", "rotate", "finish"])
+@pytest.mark.parametrize("loss", ["exit", "hangup", "none"])
+def test_failed_entry_check_cannot_mask_child_or_terminal_loss(brief, terminal, host, transition, loss):
+    from _assignment_child import exit_child, reserved
+    from claude_session import gate, resolver
+    from test_assignment_route import setup_repo
+
+    repo, source = brief
+    setup_repo(repo)
+    send, tty = terminal
+    root = resolver.state_dir(os.environ)
+    with assignment.bind(repo, os.environ, host, source, terminal_fd=tty.fileno()) as bound:
+        claim = bound.claim
+        env = bound.job_environment(claim, os.environ)
+        path = root / "assignments" / claim.assignment / "brief"
+        original = path.read_bytes()
+        with reserved(bound, claim) as (proc, channel):
+            bound.acknowledge(claim, proc, channel)
+            if transition == "rotate":
+                bound.checkpoint(claim, progress="verify")
+            if loss == "exit":
+                exit_child(proc, 9)
+            elif loss == "hangup":
+                send.close()
+            path.write_bytes(b"changed")
+            with pytest.raises(assignment.Refused):
+                if transition == "checkpoint":
+                    bound.checkpoint(claim, progress="next")
+                else:
+                    getattr(bound, transition)(claim)
+            path.write_bytes(original)
+            if loss == "none":
+                assert bound.claim == claim
+                assert assignment.accepts_job(root, repo, env, bound.job_address)
+            else:
+                with pytest.raises(gate.GateError, match="private assignment"):
+                    gate.enqueue(root, repo, ["fixture"], env, [], 60, "", "session", 1800000000)
+                assert not gate.entries(root, strict=True)
+                with pytest.raises(assignment.Refused):
+                    _ = bound.claim
+            if loss != "exit":
+                assert bound.stop() is proc
+                exit_child(proc)
+            if loss == "none":
+                assert bound.stop() is None
+    assert bool(list((root / "assignments").glob("active-*"))) == (loss != "none")

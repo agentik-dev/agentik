@@ -840,8 +840,9 @@ class TestX8Unavailable(Fixture):
             with self.subTest(argv):
                 self.unavailable(*argv)
         self.assertEqual(self.store_bytes(), before)
-        self.assertEqual(self.work("list")[0], 0)           # the list reads one as before
-        self.checked()                                      # the control: the import moves it
+        self.unavailable("list")
+        state_db.migrate(self.db, lambda value: None)
+        self.checked()
         self.assertEqual(self.work("order", "--markdown")[0], 0)
         self.assertEqual(self.work("status")[0], 0)
 

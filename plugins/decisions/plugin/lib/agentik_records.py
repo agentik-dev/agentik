@@ -61,37 +61,39 @@ class NoRepo(Exception):
     """`start` is no folder, git is absent, or `start` stands in no git working tree."""
 
 
-def _env():
-    return {k: v for k, v in os.environ.items()
+def _env(environ=None):
+    if environ is None:
+        environ = os.environ
+    return {k: v for k, v in environ.items()
             if k not in LOCAL_ENV and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
 
 
-def _git(folder, *args):
+def _git(folder, *args, env):
     """(exit, stdout less its last newline) of git run in `folder`; (None, "") with no git."""
     try:
         p = subprocess.run(["git", "--no-replace-objects", "-C", folder] + list(args), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_env())
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_env(env))
     except OSError:
         return None, ""
     out = os.fsdecode(p.stdout)
     return p.returncode, out[:-1] if out.endswith("\n") else out
 
 
-def _values(start):
+def _values(start, env):
     """(exit, values) of the key in the clone's own config, as written there: exit 1 is no key."""
-    code, text = _git(start, "config", "--local", "-z", "--get-all", KEY)
+    code, text = _git(start, "config", "--local", "-z", "--get-all", KEY, env=env)
     return code, text.split("\0")[:-1] if code == 0 else []
 
 
 def values(start):
     """The key's values as the clone's own config holds them, unexpanded; [] with none or no repo."""
-    return _values(os.path.realpath(start))[1] if os.path.isdir(start) else []
+    return _values(os.path.realpath(start), os.environ)[1] if os.path.isdir(start) else []
 
 
-def _declares(top):
+def _declares(top, env=None):
     """True where the tree at `top` declares `out` in a tracked file at HEAD."""
     for path, line in DECLARED:
-        code, text = _git(top, "cat-file", "-p", "HEAD:./" + path)
+        code, text = _git(top, "cat-file", "-p", "HEAD:./" + path, env=env)
         if code == 0 and any(row.rstrip() == line for row in text.splitlines()):
             return True
     return False
@@ -157,11 +159,11 @@ def _base(start, top):
     return os.path.join(top, *reversed(names))
 
 
-def _source(top, base):
+def _source(top, base, env):
     """The `source` the top's components.tsv at HEAD lists for the folder `base`, the row's
     folder matched by identity; "" where the file is there and lists no such folder (the top
     itself among them); None with no file."""
-    code, text = _git(top, "cat-file", "-p", "HEAD:" + COMPONENTS)
+    code, text = _git(top, "cat-file", "-p", "HEAD:" + COMPONENTS, env=env)
     if code != 0:
         return None
     for row in text.splitlines():
@@ -177,16 +179,18 @@ def _answer(repo, state, why=None, records=None, holder=None, prefix=None):
             "state": state, "why": why}
 
 
-def resolve(start):
+def resolve(start, *, env=None):
+    """Resolve using the caller's Git environment, with checkout overrides removed."""
+    env = os.environ if env is None else env
     if not os.path.isdir(start):
         raise NoRepo(start)
     start = os.path.realpath(start)
-    code, top = _git(start, "rev-parse", "--show-toplevel")
+    code, top = _git(start, "rev-parse", "--show-toplevel", env=env)
     if code != 0 or not top:
         raise NoRepo(start)
     top = os.path.realpath(top)
-    code, common = _git(start, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    code_list, listing = _git(start, "worktree", "list", "--porcelain", "-z")
+    code, common = _git(start, "rev-parse", "--path-format=absolute", "--git-common-dir", env=env)
+    code_list, listing = _git(start, "worktree", "list", "--porcelain", "-z", env=env)
     trees = [os.path.realpath(item[len("worktree "):]) for item in listing.split("\0")
              if item.startswith("worktree ")]
     if code != 0 or not common or code_list != 0 or not trees:
@@ -194,18 +198,18 @@ def resolve(start):
     common = os.path.realpath(common)
     repo = trees[0]  # the main checkout, or the bare folder, as git names it
     base = _base(start, top)
-    source = _source(top, base)
-    code, held = _values(start)
-    if code == 1 or source == "" or (source and not _declares(base)):
+    source = _source(top, base, env)
+    code, held = _values(start, env)
+    if code == 1 or source == "" or (source and not _declares(base, env)):
         if code == 1 or source == "":
-            if _declares(base):
+            if _declares(base, env):
                 return _answer(repo, "unset", "no-key")
         return _answer(repo, "own", records=base, holder=top, prefix=os.path.relpath(base, top))
     if code != 0:
         return _answer(repo, "broken", "unread")
     if len(held) > 1:
         return _answer(repo, "broken", "many")
-    code, value = _git(start, "config", "--local", "--path", "--get", KEY)
+    code, value = _git(start, "config", "--local", "--path", "--get", KEY, env=env)
     if code != 0:
         return _answer(repo, "broken", "unread")
     if not os.path.isabs(value):
@@ -217,13 +221,13 @@ def resolve(start):
         return _answer(repo, "broken", "inside")
     if _name(records) != (source or _name(repo)):
         return _answer(repo, "broken", "name")
-    code, holder = _git(records, "rev-parse", "--show-toplevel")
+    code, holder = _git(records, "rev-parse", "--show-toplevel", env=env)
     if code != 0 or not holder:
         return _answer(repo, "out", records=records)
-    code, theirs = _git(records, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    code, theirs = _git(records, "rev-parse", "--path-format=absolute", "--git-common-dir", env=env)
     if code == 0 and theirs and _same(theirs, common):
         return _answer(repo, "broken", "inside")
     holder = os.path.realpath(holder)
-    if _declares(holder):
+    if _declares(holder, env):
         return _answer(repo, "broken", "holder")
     return _answer(repo, "out", records=records, holder=holder, prefix=os.path.relpath(records, holder))

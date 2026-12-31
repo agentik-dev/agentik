@@ -100,6 +100,89 @@ class Base(unittest.TestCase):
         return sorted(p.name for p in self.share(name).iterdir() if not p.name.startswith("."))
 
 
+class SourceComparison(Base):
+    def test_public_process_paths_and_old_link(self):
+        mod = load_module()
+        self.assertEqual(mod.process_paths("cmd --file=/a '/b' /a"), {"/a", "/b"})
+        self.assertIsNone(mod.old_link(self.home, "old"))
+        (self.home / "old").symlink_to("gone")
+        self.assertEqual(mod.old_link(self.home, "old"), str(self.home / "old"))
+
+    def test_frozen_file_set_includes_the_door_but_skips_bytecode(self):
+        plugin = self.plugin()
+        tree = self.home / "tree"
+        shutil.copytree(plugin / "lib", tree)
+        shutil.copyfile(plugin / ".claude-plugin/plugin.json", tree / "plugin.json")
+        shutil.copyfile(plugin / "bin/agentik", tree / "agentik")
+        (tree / "stale.pyc").write_bytes(b"cached")
+        mod = load_module()
+        with mock.patch.object(mod, "__file__", str(plugin / "lib/agentik_install.py")):
+            self.assertTrue(mod.matches_source(tree))
+            (tree / "agentik").write_bytes(b"different")
+            self.assertFalse(mod.matches_source(tree))
+
+    def test_missing_tree_cannot_be_compared(self):
+        with self.assertRaises(FileNotFoundError):
+            load_module().matches_source(self.home / "missing")
+
+
+class RunnerNames(Base):
+    def test_shell_path_lookup_finds_sibling_lib_and_reports_a_missing_runner(self):
+        plugin = self.plugin()
+        env = {"PATH": str(plugin / "bin") + ":" + self.env["PATH"]}
+        args = ("/bin/sh", "-c", "agentik-x --version")
+        self.assertEqual(self.run_tool(*args, env=env), (0, "1.0.0\n", ""))
+        (plugin / "lib" / "agentik-x").unlink()
+        code, out, err = self.run_tool(*args, env=env)
+        self.assertEqual((code, out), (3, ""))
+        self.assertIn("cannot read runner lib/agentik-x", err)
+
+    def test_no_home_disables_the_cache(self):
+        plugin = self.plugin()
+        lib = plugin / "lib"
+        (lib / "agentik-x").write_text("import sys\nprint(sys.dont_write_bytecode)\n")
+        mod = load_module()
+        installed = self.home / "frozen"
+        installed.write_text(mod.launcher_text(lib, "1.0.0", mod.names(lib)))
+        for path in (installed, plugin / "bin/agentik-x"):
+            with self.subTest(path=path):
+                result = subprocess.run(["/bin/sh", path, "test"], env={"PATH": "/usr/bin:/bin",
+                                        "AGENTIK_PYTHON": sys.executable}, text=True,
+                                        capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "True\n")
+
+    def test_only_a_file_name_can_select_a_runner(self):
+        plugin = self.plugin()
+        lib = plugin / "lib"
+        launcher = plugin / "bin/agentik-x"
+        (lib / "sub").mkdir()
+        for path in (plugin / "other", lib / "sub/tool"):
+            path.write_text("raise SystemExit(41)\n")
+        for name in ("../other", "sub/tool", ".", ".."):
+            with self.subTest(name=name):
+                (lib / "agentik-tool.conf").write_text(
+                    conf("agentik-x").replace("runner=agentik-x", "runner=" + name))
+                with self.assertRaisesRegex(ValueError, "runner"):
+                    load_module().names(lib)
+                code, out, err = self.run_tool(launcher, "--version")
+                self.assertEqual((code, out), (3, ""))
+                self.assertIn("nothing ran", err)
+                self.assertEqual(self.run_tool(launcher, "hook", "PreToolUse"), (0, "", ""))
+                code, out, err = self.run_tool(launcher, "hook", "SessionStart")
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("its hooks do nothing", json.loads(out)["systemMessage"])
+
+    def test_both_launchers_record_the_same_parent_variables(self):
+        mod = load_module()
+        names = mod.names(self.plugin() / "lib")
+        frozen = mod.launcher_text("/tree", "1.0.0", names)
+        def parent(text):
+            return text[text.index("unset AGENTIK_PARENT_"):text.index("export AGENTIK_PARENT_ENV=1")]
+        self.assertEqual(parent(LAUNCHER.read_text()), parent(frozen))
+        self.assertNotIn("eval ", parent(frozen))
+
+
 @unittest.skipUnless(os.access(APPLE_PY, os.X_OK), "no /usr/bin/python3 on this machine")
 class Generic(Base):
     def test_freezes_and_the_launcher_runs_version(self):

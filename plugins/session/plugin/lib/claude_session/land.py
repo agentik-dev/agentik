@@ -353,15 +353,26 @@ def run_check(tree, root=None, gid=None, log=None):
         rec["subdirectory"] = local
     chosen = Selection(tree, None if local else _rev(tree, "HEAD^{commit}"),
                        _rev(tree, MAIN + "^{commit}"))
-    return _recorded(tree, env, path, rec, _dirt, root, gid, log, chosen)
+    return _recorded(tree, env, path, rec, root, gid, log, chosen)
 
 
-def _recorded(tree, env, path, rec, dirt, root, gid, log, chosen):
+def _recorded(tree, env, path, rec, root, gid, log, chosen, made=None):
     """`make check` in `tree` with `env`, then what `chosen`, a `Selection`, still needs; and
     `rec`, its record at the start, written to `path` there and at the end (R2) with what `chosen`
-    covers; `dirt(tree)` is what `clean` is read by."""
+    covers. Where `made` is given, all proof reads use the checkout it registered."""
     import time
     from . import gate
+
+    def final_head():
+        if made is None:
+            return _rev(tree, "HEAD")
+        from agentik_runner.checkout import CheckoutError
+        try:
+            return made.revision("HEAD", bare_env())
+        except (CheckoutError, OSError, ValueError) as err:
+            note("check: cannot verify final HEAD: %s" % err)
+            return None
+
     start_dirt = None
     if rec is not None:
         rec.update(chosen.fields())
@@ -372,7 +383,7 @@ def _recorded(tree, env, path, rec, dirt, root, gid, log, chosen):
     code, cut = None, None
     try:
         if rec is not None:
-            start_dirt = dirt(tree)
+            start_dirt = _dirt(tree) if made is None else made.changed(starting=True)
         code = chosen.rest(tree, env, run(tree, "make", "check", env=env))
     except Red as red:
         if red.step == "cut":
@@ -383,11 +394,11 @@ def _recorded(tree, env, path, rec, dirt, root, gid, log, chosen):
         raise
     finally:
         if rec is not None and code is not None:
-            end_dirt = dirt(tree)
+            end_dirt = _dirt(tree) if made is None else made.changed()
             rec.update(chosen.fields())
             rec.update(ended=time.time(), exit=code, cut=cut,
                        clean=start_dirt == [] and end_dirt == [] and rec["head"] is not None
-                       and _rev(tree, "HEAD") == rec["head"])
+                       and final_head() == rec["head"])
             write_check(path, rec)
     return code, begin
 
@@ -682,11 +693,21 @@ def queued_form(tree):
     return [head, common]
 
 
+def _registered_checkout(repo, tree):
+    """Only the pair created by the gate, independent of the submitted worktree."""
+    from agentik_core import gitguard
+    from agentik_runner.checkout import CheckoutError
+    try:
+        return gitguard.registered_checkout(repo, tree)
+    except gitguard.RegistrationRefused as err:
+        raise CheckoutError(1, str(err)) from err
+
+
 def _make_checkout(repo, sha, main, root, gid):
     """`checkout.make`, the virtualenvs' names read from the checkout's own files."""
     from agentik_runner import checkout
     return checkout.make(repo, sha, main, root, gid, links=lambda tree: check_config(tree)[1],
-                         note=note)
+                         note=note, registration=_registered_checkout)
 
 
 def commit_env(make, drop=()):
@@ -707,19 +728,28 @@ def check_in(made, worktree, root, gid, log=None, since=None):
     `FORM`. `worktree` is the folder it is for: the record names it and nothing reads it. `since`
     is `over`'s answer, where the caller pinned main by it. (code, the log's size at the start),
     as `run_check`."""
+    from agentik_runner.checkout import CheckoutError
+    try:
+        return _check_registered(made, worktree, root, gid, log, since)
+    except CheckoutError as err:
+        raise Red("checkout", err.code, err.note) from err
+
+
+def _check_registered(made, worktree, root, gid, log, since):
     import time
     from . import gate
     note("check: %s in a checkout of its own, main at %s" % (made.sha, made.main))
+    made.proof_args()
     env = commit_env(made.environment, check_config(made.tree)[0])
     path, rec = check_path(root, gid), None
     if path is not None:
         rec = {"id": gid, "key": gate.repo_key(made.common), "started": time.time(), "ended": None,
-               "tree": _rev(made.tree, "HEAD^{tree}"), "head": made.sha, "main": made.main,
+               "tree": made.revision("HEAD^{tree}", bare_env()), "head": made.sha, "main": made.main,
                "worktree": worktree, "checkout": {"form": FORM, "venvs": made.venvs},
                "exit": None, "cut": None, "clean": None, "uid": os.getuid(),
                "tools": tools_of(env), "env": commit_digest(env)}
-    return _recorded(made.tree, env, path, rec, lambda tree: made.changed(), root, gid, log,
-                     Selection(made.common, made.sha, made.main, since))
+    return _recorded(made.tree, env, path, rec, root, gid, log,
+                     Selection(made.common, made.sha, made.main, since), made=made)
 
 
 def _behind(repo, a, b):

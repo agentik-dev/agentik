@@ -359,9 +359,10 @@ func (c FakeClock) After(d time.Duration) <-chan time.Time {
 
 // FakeFS is a file system of Files (path to bytes) and Dirs.
 type FakeFS struct {
-	Files map[string][]byte
-	Dirs  map[string]bool
-	Err   map[string]error // by path: that path's reads and writes fail
+	Modified map[string]time.Time // fixtures without a timestamp have no age
+	Files    map[string][]byte
+	Dirs     map[string]bool
+	Err      map[string]error // by path: that path's reads and writes fail
 
 	mu    sync.Mutex
 	temps int
@@ -375,6 +376,18 @@ func (f *FakeFS) init() {
 	if f.Dirs == nil {
 		f.Dirs = map[string]bool{}
 	}
+}
+
+func (f *FakeFS) ModTime(p string) (time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.Err[p]; err != nil {
+		return time.Time{}, err
+	}
+	if _, ok := f.Files[p]; !ok {
+		return time.Time{}, &fs.PathError{Op: "stat", Path: p, Err: os.ErrNotExist}
+	}
+	return f.Modified[p], nil
 }
 
 func (f *FakeFS) ReadFile(p string) ([]byte, error) {
@@ -429,6 +442,7 @@ func (f *FakeFS) Remove(path string) error {
 	if _, ok := f.Files[path]; !ok {
 		return &fs.PathError{Op: "remove", Path: path, Err: os.ErrNotExist}
 	}
+	delete(f.Modified, path)
 	delete(f.Files, path)
 	return nil
 }
@@ -443,6 +457,10 @@ func (f *FakeFS) Rename(from, to string) error {
 	b, ok := f.Files[from]
 	if !ok {
 		return &fs.PathError{Op: "rename", Path: from, Err: os.ErrNotExist}
+	}
+	if f.Modified != nil {
+		f.Modified[to] = f.Modified[from]
+		delete(f.Modified, from)
 	}
 	delete(f.Files, from)
 	f.Files[to] = b

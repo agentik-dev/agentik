@@ -795,6 +795,37 @@ class R6Union(Fixture):
     def log_bytes(self):
         return read_bytes(os.path.join(self.decisions, adrlog.LOG))
 
+    def test_duplicate_names_physical_lines_after_blanks(self):
+        self.ledger("duplicate")
+        first = self.line(1)
+        self.put_log(["\n", first, " \n", first])
+        self.assertIn("log.jsonl:4: a second digest line for ADR 3, whose first is line 2; "
+                      "the same bytes as line 2, which %s removes" % REPAIR,
+                      adrlog.lint(self.decisions))
+
+    def test_malformed_event_has_its_own_physical_line(self):
+        self.ledger("malformed")
+        self.put_log([self.line(1), "\n", "[]\n"])
+        problems = adrlog.lint(self.decisions)
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("log.jsonl:3:"), problems)
+        self.assertIn("object", problems[0])
+
+    def test_release_and_migration_cite_original_lines(self):
+        self.ledger("positions")
+        first = self.line(1)
+        release = dict(json.loads(first), event="release", status="accepted")
+        release.pop("supersedes", None)
+        released = json.dumps(release) + "\n"
+        migrate = json.dumps(dict(event="migrate", date=TODAY, archive={}, next=4)) + "\n"
+        self.put_log(["\n", migrate, first, "\n", released, "\n", released, migrate])
+        before = self.log_bytes()
+        problems = adrlog.lint(self.decisions)
+        self.assertIn("log.jsonl:7: a second release line for ADR 3, whose first is line 5",
+                      problems)
+        self.assertIn("log.jsonl:8: a second migrate line; the first is line 2", problems)
+        self.assertEqual(self.log_bytes(), before)
+
     def test_r6_a_differing_second_line_stays(self):
         self.ledger("differing")
         first = self.line(1)

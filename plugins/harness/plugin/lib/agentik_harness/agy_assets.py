@@ -252,6 +252,8 @@ Use this skill when running a multi-hour or multi-day unattended session:
     orchestrate_py = '''"""Antigravity `run_workflow` helper for paced serial Agentik packet execution.
 
 Invoke via `run_workflow(ScriptPath=..., Args={"packets": [...], "repo": "..."})`.
+Each packet must be an object with a nonblank string brief. An invalid packet
+leaves the entire list pending before any usage read or agent call.
 Queries `agentik-harness band --json --refresh` before each packet so the loop
 automatically steps down models in `paced`/`conserve`, halts cleanly before
 quota exhaustion in `reserve`, and halts before a packet where usage is unread
@@ -289,7 +291,16 @@ def read_band(repo):
     return b if isinstance(b, dict) and b.get("band") in BANDS else None
 
 
-packets = list(args.get("packets") or [])
+packets = args.get("packets", [])
+if not isinstance(packets, list):
+    return json.dumps({"completed": [], "halted": {"reason": "invalid_packets", "remaining_packets": []}})
+for idx, pkt in enumerate(packets):
+    brief = pkt.get("brief") if isinstance(pkt, dict) else None
+    if not isinstance(brief, str) or not brief.strip():
+        return json.dumps({"completed": [], "halted": {
+            "reason": "invalid_packet", "index": idx, "remaining_packets": packets,
+        }})
+
 repo = str(args.get("repo") or ".")
 completed = []
 halted = None

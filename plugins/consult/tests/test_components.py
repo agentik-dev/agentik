@@ -32,12 +32,43 @@ class Components(Base):
         code, rows, coverage = self.scoped(top)
         self.assertEqual(code, 1)
         self.assertEqual([(r["file"], r["status"]) for r in rows],
-                         [(".", "ok"), ("lib/sub", "fail"), ("lib", "ok")])
+                         [(".", "ok"), ("lib/sub", "fail"), ("lib", "ok"), (".", "note")])
         self.assertIn("lib/sub/bad.txt: lan", rows[1]["detail"])
         self.assertTrue({"root.txt", "lib/ok.txt", "lib/sub/bad.txt"} <= coverage)
         write(top, {"lib/sub/bad.txt": "clean"})
         self.assertEqual(self.scoped(top)[0], 0)
         self.assertEqual(self.check_json(top)[0].returncode, 1)
+
+    def test_generic_scans_report_their_limit_without_disclosing_the_list(self):
+        top = self.sample()
+        marker = "sample-term"
+        write(top, {"lib/sub/bad.txt": marker})
+        policy = self.env["AGENTIK_HYGIENE_PRIVATE"]
+        for state in ("empty", "missing", "unreadable", "loaded"):
+            with self.subTest(state=state):
+                if state == "missing":
+                    os.unlink(policy)
+                elif state == "unreadable":
+                    with open(policy, "wb") as handle:
+                        handle.write(b"\xff")
+                elif state == "loaded":
+                    write(self.tmp, {"private-list": "sample\t" + marker + "\n"})
+                result, payload = self.check_json("--components", top)
+                plain = self.run_tool("check", "--components", top)
+                for run in (result, plain):
+                    self.assertNotIn(policy, run.stdout + run.stderr)
+                    self.assertNotIn(marker, run.stdout + run.stderr)
+                    self.assertEqual(run.returncode, int(state == "loaded"))
+                rows = [r for r in payload["checks"] if r["checker"] == "hygiene"]
+                notes = [r["detail"] for r in rows if r["status"] == "note"]
+                if state == "loaded":
+                    self.assertFalse(notes)
+                    self.assertTrue(any("bad.txt: sample" in r["detail"] for r in rows))
+                else:
+                    self.assertEqual(len(notes), 1)
+                    self.assertIn("generic groups only", notes[0])
+                    self.assertIn("repository root, lib/sub, lib", notes[0])
+                    self.assertIn("generic groups only", plain.stdout)
 
     def test_bad_component_policy_never_earns_coverage(self):
         top = self.sample()
@@ -56,8 +87,8 @@ class Components(Base):
             write(top, files)
             code, rows, _ = self.scoped(top)
             self.assertEqual(code, 1)
-            self.assertEqual([r["status"] for r in rows], ["unknown", "fail"])
-            self.assertIn("lib/example", rows[-1]["detail"])
+            self.assertEqual([r["status"] for r in rows], ["unknown", "fail", "note"])
+            self.assertIn("lib/example", rows[1]["detail"])
 
     def test_missing_folder_link_and_unsafe_prefix(self):
         top = self.sample("widget\tother\ttool\n")
@@ -85,6 +116,89 @@ class Components(Base):
         write(top, {"bad": ADDRESS, ".hygiene-allow": "bad: lan\n"})
         _, rows, _ = self.scoped(top)
         self.assertTrue(any(r["detail"].startswith("bad: lan") for r in rows))
+
+    def test_manifest_and_root_exemptions_are_one_index_snapshot(self):
+        from consult import check, components
+
+        top = self.repo(files={"components.tsv": "one\tlib\ta\n", ".hygiene-allow": "# empty\n",
+                               "lib/ok": "clean", "extra/item": ADDRESS})
+        self.git(top, "add", ".")
+        repo = discover.Repo(top, self.env)
+        git = discover.git
+        staged = False
+
+        def stage_together(folder, env, *args):
+            nonlocal staged
+            result = git(folder, env, *args)
+            if not staged and "--stage" in args:
+                # Both policies reject the item. Only the old ownership
+                # combined with the new root exemption could pass.
+                write(top, {"components.tsv": "one\tlib\ta\ntwo\textra\tb\n",
+                            ".hygiene-allow": "extra/item: lan\n"})
+                self.git(top, "add", "components.tsv", ".hygiene-allow")
+                staged = True
+            return result
+
+        with mock.patch.object(discover, "git", side_effect=stage_together):
+            rows = components.checks(repo, self.env, check.in_process, check.row)
+        self.assertTrue(staged)
+        self.assertTrue(any(r["status"] == "fail" and "extra/item: lan" in r["detail"] for r in rows))
+        self.assertTrue(any(r["status"] == "unknown" for r in rows))
+        self.assertFalse(any(r["status"] == "ok" for r in rows))
+        self.assertFalse(any("hygiene" in f.read for f in repo.files))
+        rows = components.checks(repo, self.env, check.in_process, check.row)
+        self.assertEqual([r["file"] for r in rows if r["status"] == "fail"], ["extra"])
+        self.assertFalse(any(r["status"] == "unknown" for r in rows))
+
+    def test_only_root_coverage_expires_when_its_indexed_policy_changes(self):
+        from consult import check, components
+
+        top = self.sample()
+        repo = discover.Repo(top, self.env)
+
+        def change_policy(repo, checker, run, env):
+            result = check.in_process(repo, checker, run, env)
+            if run.about == ".":
+                write(top, {".hygiene-allow": "# empty\n"})
+                self.git(top, "add", ".hygiene-allow")
+            return result
+
+        rows = components.checks(repo, self.env, change_policy, check.row)
+        self.assertEqual([r["status"] for r in rows if r["file"] == "." and r["status"] != "note"],
+                         ["unknown"])
+        covered = {f.rel for f in repo.files if "hygiene" in f.read}
+        self.assertIn("lib/sub/bad.txt", covered)
+        self.assertNotIn("root.txt", covered)
+
+    def test_unrelated_staging_does_not_expire_policy(self):
+        from consult import check, components
+
+        top = self.sample()
+        repo = discover.Repo(top, self.env)
+
+        def stage_content(repo, checker, run, env):
+            result = check.in_process(repo, checker, run, env)
+            if run.about == ".":
+                self.git(top, "add", "root.txt")
+            return result
+
+        rows = components.checks(repo, self.env, stage_content, check.row)
+        self.assertFalse(any(r["status"] == "unknown" for r in rows))
+        self.assertIn("root.txt", {f.rel for f in repo.files if "hygiene" in f.read})
+
+    def test_nonregular_indexed_allowlist_leaves_component_findings_visible(self):
+        top = self.sample()
+        path = os.path.join(top, ".hygiene-allow")
+        os.unlink(path)
+        os.symlink("root.txt", path)
+        self.git(top, "add", ".hygiene-allow")
+        os.unlink(path)
+        write(top, {".hygiene-allow": "root.txt: lan\n"})
+        _, rows, coverage = self.scoped(top)
+        self.assertEqual([r["file"] for r in rows if r["status"] == "unknown"], ["."])
+        self.assertEqual([r["file"] for r in rows if r["status"] == "fail"], ["lib/sub"])
+        self.assertNotIn("root.txt", coverage)
+        self.assertIn("lib/sub/bad.txt", coverage)
 
     def test_missing_index_objects_stay_offline_without_claiming_coverage(self):
         top = self.sample()

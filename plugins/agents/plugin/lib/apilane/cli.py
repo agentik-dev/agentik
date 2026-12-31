@@ -19,6 +19,7 @@ import math
 import os
 import platform
 import re
+import selectors
 import shlex
 import signal
 import subprocess
@@ -952,6 +953,26 @@ def _text(path):
         return ""
 
 
+def _feed_job(pipe, data: bytes, deadline: float) -> None:
+    """Send a complete job or close stdin within the child's startup window."""
+    with pipe, selectors.DefaultSelector() as ready:
+        fd = pipe.fileno()
+        os.set_blocking(fd, False)
+        ready.register(fd, selectors.EVENT_WRITE)
+        pending = memoryview(data)
+        while pending:
+            left = deadline - time.monotonic()
+            if left <= 0 or not ready.select(left):
+                return
+            try:
+                sent = os.write(fd, pending[:65536])
+            except BlockingIOError:
+                continue
+            if sent <= 0:
+                raise OSError("detached job write made no progress")
+            pending = pending[sent:]
+
+
 def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes=None, free=False,
                opus=None):
     """--detach: start `fanout - --yes` in a session of its own, then poll, never signal, until
@@ -968,6 +989,7 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
     after that one reads `detach.lost`."""
     from apilane import messages, proc, runs
     budget = None if free else _raised_usd(job)
+    data = json.dumps(job_obj(job)).encode()
     path, made = runs.make(roots, job.id)
     err(messages.say("detach.starting", id=job.id))
     log = os.path.join(path, "log.txt")
@@ -985,6 +1007,7 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
         runs.drop(roots, job.id, made)
         raise
     os.close(fd)
+    deadline = time.monotonic() + runs.START_SEC
     try:
         record = {"pid": kid.pid, "pid_started": (started or proc.started)(kid.pid)}
         if opus is not None:
@@ -993,11 +1016,9 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
     except runs.RunError:
         pass
     try:
-        kid.stdin.write(json.dumps(job_obj(job)).encode())
-        kid.stdin.close()
+        _feed_job(kid.stdin, data, deadline)
     except OSError:
         pass
-    deadline = time.monotonic() + runs.START_SEC
     while True:
         done = kid.poll() is not None
         seen = runs.read(roots, job.id) or {}

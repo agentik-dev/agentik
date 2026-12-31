@@ -311,6 +311,7 @@ class Resolved:
     renamed: list = field(default_factory=list)      # "layer: agent-relay ...", for doctor
     tier_origins: dict = field(default_factory=dict)  # {role: the layer its model is from}
     warning: str | None = None                       # pf1 F2: `profile_warning`'s words
+    explicit_restart_cap: bool = False  # launch policy only, never a serialized setting
 
     def as_dict(self) -> dict:
         """The resolved file's document: `relay` alone (packet hk1 R4; the relay reads it), no
@@ -1211,7 +1212,11 @@ def resolve(cwd, session_id: str, env, profile: str | None = None,
     provider = {"plugin": PLUGIN, "version": SEMVER, "profile": name,
                 "resolved_at": _iso(mtime),
                 "inputs": [{"path": p, "sha256": h} for p, h in inputs]}
-    return Resolved(session_id=str(session_id), sections=sections,
+    # An explicit 40 has the same value as the shipped default, but stays absolute.
+    layers = [*ub, own, repo_s.get("session"), local_s.get("session"), ov_session]
+    explicit_cap = any(isinstance(body, dict) and isinstance(body.get("respawn"), dict)
+                       and "cap" in body["respawn"] for body in layers)
+    return Resolved(session_id=str(session_id), sections=sections, explicit_restart_cap=explicit_cap,
                     provider=provider, inputs=inputs, unknown=unknown, renamed=renamed,
                     tier_origins=origins, warning=warning)
 

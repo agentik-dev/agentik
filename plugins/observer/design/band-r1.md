@@ -50,7 +50,7 @@ observer-r1 §3.8 stands and gains: the module calls none of the nouns §6 line 
 ## §5 Where it lands (for the packet's drafter)
 - `observer/report.py`: `band_line(sessions, verdict_by_sid, moves)`, pure. `observer/headline.py` (new): `path()`, `facts(...)`, `write(...)`, called from `watch.tick` and `cli.report_verb`, whose error line names it.
 - `Makefile`: `modtest` (`scripts/bounded --wall 60 -- claude plugin test plugin`) in `check-unlocked`, unrun without `claude` as `validate`.
-- `tests/test_headline.py`; twins as in agentik-session: the Python test reads `HEADLINE` and `BAND_LINE` from `band.test.tsx`.
+- `tests/test_headline.py`; twins as in agentik-session: both tests read the headline and band from `plugin/hooks/fixtures/headline.mjs`.
 - 0.5.0 in `observer/__init__.py`, `pyproject.toml`, `plugin.json`, `tests/test_cli.py`.
 - `design/readme/source.md` (the band in What it does, Commands and skills, The state it reads, Tests, Status, Layout); `README.md` its byte copy; the sidecar re-summed.
 - `SKILL.md`, The rule: `stale` means the owner's watch is off; a session never starts `watch` to clear it.
@@ -68,7 +68,7 @@ Fixture runs: the kit (`TZ=UTC`, a fresh `AGENTIK_OBSERVER_STATE`, the fixture `
 8. The file changed, the mock clock moved 30 s: the new line shows; `fs.read` counts one per period, none per render.
 9. A `Text` drawn beneath follows the band's row; the engine's own beneath gives the row alone.
 10. The path: `<AGENTIK_OBSERVER_STATE>/headline.json`, else `<XDG_STATE_HOME>/agentik-observer/`, else `<HOME>/.local/state/agentik-observer/`.
-11. `grep -cE '\$\.(process|http|model|prompt|agent|tool|command|session|store)\b|\$\.fs\.write|\$\.env\.set' plugin/hooks/band.tsx` prints 0; `grep -oE "on\('[a-z.]+'" plugin/hooks/band.tsx | sort -u` names `session.start` and `ui.render` alone.
+11. `grep -cE '\$\.(process|http|model|prompt|agent|tool|command|session|store)\b|\$\.fs\.write|\$\.env\.set' plugin/hooks/band.tsx` prints 0; `grep -oE "on\('[a-z.]+'" plugin/hooks/band.tsx | sort -u` names `session.start`, `session.end` and `ui.render` alone. The end observer only cancels timers and invalidates outstanding reads.
 12. `make validate` green, no `gating hook` line; `make modtest` green in its wall.
 13. `make check` green, hygiene clean, 0.5.0 in four places, `readme: fresh`.
 14. Live, by hand, read-only: `watch` running, two sessions draw its line within 90 s; stopped, the stale line within `fresh_s` + 30 s; agentik-session's band still drawn. The charter records counts only.

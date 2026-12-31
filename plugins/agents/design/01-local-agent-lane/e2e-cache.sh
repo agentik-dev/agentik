@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # Two-turn non-bare runs through the router with a full system-prompt dump.
 # Run A: default env  -> expect the system prompt to change between turns (reminder block).

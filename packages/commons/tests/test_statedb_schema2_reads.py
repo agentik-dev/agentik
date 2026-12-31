@@ -71,7 +71,7 @@ class ReadsBase(s2.Base):
             c.close()
 
     def migrate(self):
-        c = state_db.open(str(self.db))
+        c = self.open()
         try:
             self.assertEqual(state_db.schema_version(c), 3)
         finally:
@@ -135,7 +135,7 @@ class TestR12StoredRoot(ReadsBase):
             self.db.unlink()
         a = self.store(kind, version)
         for fn, argv in self.READS:
-            if version == 1 and argv[0] == "status":    # below schema 3 it has no stage to derive
+            if version == 1:
                 rc, text = self.call(fn, argv, a)
                 self.assertEqual(rc, 2, text)
                 self.assertIn("unavailable", text)
@@ -143,6 +143,8 @@ class TestR12StoredRoot(ReadsBase):
             self.answered(fn, argv, a)
         self.assertEqual(self.version(), 3 if version == 2 else version,
                          "a read-only verb left the version")
+        if version == 1:
+            self.migrate()
         for fn, argv in self.WRITES:
             self.answered(fn, argv, a)
 
@@ -155,8 +157,10 @@ class TestR12StoredRoot(ReadsBase):
                     w = self.hq(self.tmp / ("w%d" % version) / "beta", "b1")
                     self.schema1([["open"], ["import", str(w), NOW, "beta"]])
                     self.set_root(1, self.not_text(kind, b"beta"))
-                    if version == 2:
-                        self.migrate()
+                    if version == 1:
+                        rc, text = self.call(search_cli.run_search, ["lanterns", "--json"], w)
+                        self.assertEqual(rc, 2, text)
+                    self.migrate()
                     other = self.tmp / "other" / "beta"
                     other.mkdir(parents=True, exist_ok=True)
                     self.git(other, "init", "-q")
@@ -172,6 +176,7 @@ class TestR12StoredRoot(ReadsBase):
         two = self.hq(self.tmp / "two" / "beta", "b2")
         self.schema1([["open"], ["import", str(one), NOW, "beta"],
                       ["import", str(two), NOW + 10, "beta"]])
+        self.migrate()
         self.set_root(2, os.fsencode(str(one)))        # the control: both roots the caller's
         doc = json.loads(self.answered(search_cli.run_search,
                                        ["lanterns", "--reindex", "--json"], one))
@@ -191,14 +196,15 @@ class TestR12StoredRoot(ReadsBase):
         self.git(replaced, "init", "-q")
         a = self.hq(self.tmp / "a" / "proj")
         self.schema1([["open"], ["import", str(a), NOW, None]])
+        self.migrate()
         for kind in KINDS:
             with self.subTest(root=kind):
                 self.set_root(1, self.not_text(kind, b"r1"))
                 with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
                     text = self.answered(work_cli.run_work, ["show", "r1", "--json"], self.tmp)
                 asked = [arg for call in run.call_args_list for arg in call[0][0]]
-                self.assertEqual([a for a in asked if "r1" in str(a) or "x" in Path(str(a)).parts],
-                                 [])
+                # by whole parts: the scratch folder's random name may hold "r1"
+                self.assertEqual([a for a in asked if {"r1", "x"} & set(Path(str(a)).parts)], [])
                 self.assertNotIn("\\ufffd", text)
                 self.assertNotIn("\ufffd", text)
 
@@ -242,15 +248,16 @@ class TestR14RunName(ReadsBase):
         self.migrate()
         self.assertEqual(self.handoffs(a), {"proj": None})
 
-    def test_r14_version_1_reads_counts_and_stays_version_1(self):
+    def test_r14_version_1_refused_and_stays_version_1(self):
         a = self.hq(self.tmp / "a" / "proj")
         b = self.hq(self.tmp / "b" / "other")
         self.schema1([["open"], ["import", str(a), NOW, "proj"],
                       ["import", str(b), NOW + 10, "other"]])
         for root in (a, b):
             (root / "HANDOFF.md").write_text("# Open work\n", encoding="utf-8")
-        self.assertEqual(self.handoffs(a), {"proj": str(a / "HANDOFF.md"),
-                                            "other": str(b / "HANDOFF.md")})
+        rc, text = self.call(work_cli.run_findings, ["list", "--json"], a)
+        self.assertEqual(rc, 2, text)
+        self.assertIn("unavailable", text)
         self.assertEqual(self.version(), 1)
 
 

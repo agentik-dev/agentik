@@ -399,6 +399,83 @@ def reserve(roots, fanout, budget, max_day=10.0, now=DAY):
 
 
 class LedgerTest(Base):
+    def test_settle_once_despite_damaged_history(self):
+        reserve(self.roots, "a", 2.0)
+        path = os.path.join(self.roots.state, L.LOG)
+        with open(path, "ab") as fh:
+            fh.write(b"damaged\n")
+        for _ in range(2):
+            L.settle(self.roots, fanout="a", spent_usd=0.5, now=DAY + timedelta(days=1))
+        self.assertCode("log.fault", L.day, self.roots, now=DAY)
+        with open(path, "rb") as fh:
+            rows = fh.readlines()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1], b"damaged\n")
+        row = json.loads(rows[2])
+        self.assertEqual((row["kind"], row["day"], row["spent_usd"]), ("settle", "2026-11-13", 0.5))
+        with open(path, "wb") as fh:
+            fh.writelines([rows[0], rows[2]])
+        L.settle(self.roots, fanout="a", spent_usd=0.5, now=DAY)
+        self.assertEqual(len(log_lines(self.roots)), 2)
+        self.assertEqual(L.day(self.roots, now=DAY)["settled_usd"], 0.5)
+
+    def test_settle_refuses_conflicting_amount(self):
+        reserve(self.roots, "a", 2.0)
+        L.settle(self.roots, fanout="a", spent_usd=0.5, now=DAY)
+        self.assertCode("id.used", L.settle, self.roots, fanout="a", spent_usd=0.4, now=DAY)
+        self.assertEqual(len(log_lines(self.roots)), 2)
+
+    def test_failed_append_rolls_back_before_retry(self):
+        reserve(self.roots, "a", 2.0)
+        write = os.write
+        counts = iter((5, 0))
+        with mock.patch("os.write", side_effect=lambda fd, data: write(fd, data[:next(counts)])):
+            with self.assertRaises(OSError):
+                L.settle(self.roots, fanout="a", spent_usd=0.5, now=DAY)
+        self.assertEqual(L.day(self.roots, now=DAY)["held_usd"], 2.0)
+        with mock.patch("os.write", side_effect=lambda fd, data: write(fd, data[:7])):
+            L.settle(self.roots, fanout="a", spent_usd=0.5, now=DAY)
+        self.assertEqual([x["kind"] for x in log_lines(self.roots)], ["reserve", "settle"])
+        with open(os.path.join(self.roots.state, L.SPEND)) as fh:
+            self.assertEqual(json.load(fh)["day_usd"], 0.5)
+
+    def test_torn_tail_blocks_settlement(self):
+        reserve(self.roots, "a", 2.0)
+        path = os.path.join(self.roots.state, L.LOG)
+        with open(path, "ab") as fh:
+            fh.write(b'{"kind":')
+        size = os.path.getsize(path)
+        self.assertCode("log.fault", L.settle, self.roots, fanout="a", spent_usd=0.5, now=DAY)
+        self.assertEqual(os.path.getsize(path), size)
+
+    def test_torn_tail_blocks_shard_append(self):
+        reserve(self.roots, "a", 2.0)
+        path = os.path.join(self.roots.state, L.LOG)
+        with open(path, "ab") as fh:
+            fh.write(b'{"kind":')
+        size = os.path.getsize(path)
+        error = self.assertCode("log.fault", L.book, self.roots, fanout="a", run="a-01",
+                                type="review", model="m", state="ok", cost_usd=0.5,
+                                estimated=False, now=DAY)
+        self.assertEqual(error.fields["line"], 2)
+        self.assertEqual(os.path.getsize(path), size)
+
+    def test_invalid_settlement_keeps_the_reservation(self):
+        reserve(self.roots, "a", 2.0)
+        for amount in (-1.0, math.inf, math.nan):
+            with self.subTest(amount=amount), self.assertRaises(ValueError):
+                L.settle(self.roots, fanout="a", spent_usd=amount, now=DAY)
+        self.assertEqual(len(log_lines(self.roots)), 1)
+        self.assertEqual(L.day(self.roots, now=DAY)["held_usd"], 2.0)
+
+    def test_sync_failure_restores_the_previous_record(self):
+        reserve(self.roots, "a", 2.0)
+        before = log_lines(self.roots)
+        with mock.patch("os.fsync", side_effect=[OSError("sync failed"), None]):
+            with self.assertRaises(OSError):
+                L.settle(self.roots, fanout="a", spent_usd=0.5, now=DAY)
+        self.assertEqual(log_lines(self.roots), before)
+
     def test_one_synced_line(self):
         with mock.patch("os.fsync", wraps=os.fsync) as fsync:
             reserve(self.roots, "a", 2.0)

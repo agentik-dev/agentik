@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from agentik_core import state_db, work_cli
+from agentik_core import state_db
 from claude_session import cli, gate
 
 from test_gate import ENV, World
@@ -27,6 +27,20 @@ COLUMNS = ("job_id, repo_path, head_sha, label, command, state, exit_code, start
            "selection_reason, completed_components")
 
 
+@pytest.fixture(autouse=True)
+def installed_store(monkeypatch):
+    """These jobs run from an installed Session tree under each fixture's HOME."""
+    resolve = state_db.default_path
+
+    def installed(env):
+        file = Path(env["HOME"]) / ".local/share/agentik-session/tree/_vendor/agentik_core/state_db.py"
+        with monkeypatch.context() as patch:
+            patch.setattr(state_db, "__file__", str(file))
+            return resolve(env)
+
+    monkeypatch.setattr(state_db, "default_path", installed)
+
+
 def store_path(w) -> Path:
     return w.home / ".local" / "state" / "agentik" / "state.db"
 
@@ -34,7 +48,7 @@ def store_path(w) -> Path:
 def make_store(w) -> Path:
     p = store_path(w)
     p.parent.mkdir(parents=True)
-    state_db.open(str(p)).close()
+    state_db.open(str(p), create=True).close()
     return p
 
 
@@ -111,7 +125,7 @@ def test_no_store_makes_none_and_says_nothing(tmp_path, folder):
     # the same world with the file there writes the row: the silence above is the rule's
     if folder == "absent":
         store_path(w).parent.mkdir(parents=True)
-    state_db.open(str(store_path(w))).close()
+    state_db.open(str(store_path(w)), create=True).close()
     gid = serve(w)
     assert [r[0] for r in rows(store_path(w))] == [gid]
 
@@ -123,7 +137,7 @@ def test_a_link_to_no_file_is_no_store(tmp_path):
     gid = serve(w)
     assert not (w.home / "gone.db").exists() and "state.db" not in log_of(w, gid)
     (store_path(w)).unlink()
-    state_db.open(str(store_path(w))).close()
+    state_db.open(str(store_path(w)), create=True).close()
     assert serve(w) == rows(store_path(w))[0][0]
 
 
@@ -132,9 +146,9 @@ def test_the_store_is_the_one_the_work_verbs_resolve(tmp_path):
     for env in ({"HOME": str(w.home)},
                 {"HOME": str(w.home), "XDG_STATE_HOME": str(tmp_path / "xdg")},
                 {"HOME": str(w.home), "AGENTIK_STATE_DB": str(tmp_path / "named" / "s.db")}):
-        p = Path(work_cli._default_db_path(env))
+        p = Path(state_db.default_path(env))
         p.parent.mkdir(parents=True)
-        state_db.open(str(p)).close()
+        state_db.open(str(p), create=True).close()
         gid = serve(w, env=env)
         assert [r[0] for r in rows(p)] == [gid]
 
@@ -441,15 +455,18 @@ def test_row_refused_job_unchanged(tmp_path):
     assert rows(db) == []
 
 
-def test_a_version_1_store_is_left_to_the_verbs(tmp_path):
+def test_a_version_1_store_is_left_to_activation(tmp_path):
     """The move to schema 3 may spend 30 s of git, which would hold every other job's end."""
     def spoil(db, after):
-        with contextlib.closing(sqlite3.connect(str(db))) as c:
-            c.execute("DELETE FROM schema_version WHERE version > 1")
-            c.commit()
+        import importlib.util
+        fixture = Path(__file__).resolve().parents[3] / "packages/commons/tests/fixtures/state_db_schema1.py"
+        spec = importlib.util.spec_from_file_location("schema1", fixture)
+        one = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(one)
+        db.unlink()
+        one.open(db).close()
     _w, _gid, db = same_as_without(tmp_path, spoil, "schema version 1")
-    with contextlib.closing(state_db.open(str(db), readonly=True)) as c:
-        assert state_db.schema_version(c) == 1
+    assert state_db.version(db) == 1
 
 
 # One job and one import over a path that is no regular file, in a child, so that a hang fails
@@ -461,6 +478,7 @@ from claude_session import gate
 from test_s2_gate_dualwrite import log_of, make_store, serve, store_path, World
 w = World(Path(sys.argv[1]))
 p = store_path(w)
+state_env = {"HOME": str(w.home), "AGENTIK_STATE_DB": str(p)}
 p.parent.mkdir(parents=True)
 os.chdir(str(p.parent))
 if sys.argv[2] == "socket":
@@ -468,10 +486,10 @@ if sys.argv[2] == "socket":
     s.bind(p.name)
 else:
     (os.mkdir if sys.argv[2] == "folder" else os.mkfifo)(p.name)
-gid = serve(w)
+gid = serve(w, env=state_env)
 print(w.result(gid)["exit"], "state.db" in log_of(w, gid), os.listdir("."))
 try:
-    gate.import_results(w.root, {"HOME": str(w.home)})
+    gate.import_results(w.root, state_env)
 except gate.GateError as err:
     print(str(err).startswith("no store at "), os.listdir("."))
 """

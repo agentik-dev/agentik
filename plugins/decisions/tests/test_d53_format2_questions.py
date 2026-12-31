@@ -7,7 +7,7 @@ import os
 import subprocess
 from unittest import mock
 
-from decisions import adrlog, ask, format2, format2_questions, questions
+from decisions import adr, adrlog, ask, format2, format2_questions, questions
 from decisions.common import Refusal
 from tests.test_d45_format_guard import snapshot
 from tests.test_d48_format2_writes import ADR3, PROSE_ADR3, S102, TODAY, Base, git, in_prose
@@ -179,7 +179,8 @@ FORMAT1 = [["--amends", "3"], ["--text", "T."], ["--add", "S."], ["--shorter"],
 
 class Answer(Fixture):
     # c2 R1: the prose tests, on the prose form of the shared fixture
-    PROSE = ("test_r1_answer_runs",
+    PROSE = ("test_r1_answer_runs", "test_fenced_decision_survives_answer",
+             "test_invalid_rewrite_leaves_draft_and_question",
              "test_r4_atomic",
              "test_r4_left_skeleton_must_parse",
              "test_r4_left_under_a_decided_number",
@@ -198,6 +199,51 @@ class Answer(Fixture):
     def gates(self, repo):
         return [l.strip() for l in self.read(os.path.join(repo, ".claude", "edit-gates"))
                 .splitlines() if l.strip() and not l.startswith("#")]
+
+    def test_fenced_decision_survives_answer(self):
+        repo = self.ask4(title="Café socket")
+        path = self.draft_path(4)
+        example = "Café  \n\n```md\n## Decision\n~~~\n## Example\n```\n\nEnd."
+        self.write(path, self.read(path).replace(P4, example))
+        os.chmod(path, 0o640)
+        preview = self.refused_ok(repo, *self.answer("--pick", "Keep TCP", "--preview"))
+        self.assertIn("nothing written", preview)
+        self.ok(*self.answer("--pick", "Keep TCP"))
+        after = self.read(path)
+        parsed = adr.parse(after)
+        # Check the saved bytes before the parser normalizes trailing blanks.
+        self.assertIn("````\n" + example + "\n````", after)
+        normalized = "\n".join(line.rstrip() for line in example.split("\n"))
+        self.assertIn("````\n" + normalized + "\n````", parsed.sections["Context"])
+        self.assertEqual(parsed.prose, format2.PROSE_PLACEHOLDER)
+        self.assertIn("Café", parsed.title)
+        for _ in range(2):
+            self.ok("render")
+            self.assertEqual(self.read(path), after)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+
+    def test_invalid_rewrite_leaves_draft_and_question(self):
+        repo = self.asked4()
+        with mock.patch.object(format2_questions, "left_text", return_value="invalid"):
+            said = self.refused(repo, *self.answer("--pick", "Keep TCP"))
+        self.assertIn("ADR 4", said)
+        self.assertIn("Nothing written", said)
+
+    def test_fenced_example_is_verbatim_across_writes(self):
+        hint = format2.PLACEHOLDER % 4
+        example = ("```inline`text\n"
+                   "   ~~~~md\n~~~\n~~~~ more\n## Coverage\n## Decision\n" + hint
+                   + "\n    ~~~~\n## Consequences\n~~~~~\nEnd.  ")
+        draft = format2_questions.draft_text(
+            4, "Socket", "Transport", "2027-01-02", "Why.  ", [example])
+        draft = draft.replace("\n", "\r\n")
+        self.assertFalse(format2._holds_coverage(draft))
+        self.assertTrue(format2._holds_coverage(draft + "## Coverage\r\n"))
+        self.assertEqual(format2.renumbered(draft, 4, 5).count(hint), 1)
+        after = format2_questions.left_text(draft, 4, "Admin")
+        self.assertIn(example.replace("\n", "\r\n"), after)
+        self.assertIn("Why.  \r\n", after)
+        self.assertEqual(adr.parse(after).prose, format2.PROSE_PLACEHOLDER)
 
     def test_r1_answer_runs(self):
         self.asked4()

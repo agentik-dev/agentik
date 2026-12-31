@@ -10,6 +10,7 @@ Python 3.9 floor; standard library alone.
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -66,15 +67,28 @@ def heartbeat(payload: dict) -> dict:
 
 
 def write_heartbeat(path, payload: dict) -> None:
-    """Replace `path` with the heartbeat built from `payload`; the folder must exist."""
+    """Replace `path` in its existing folder. Refuse oversized records before staging."""
     path = os.fspath(path)
-    data = json.dumps(heartbeat(payload), separators=(",", ":")).encode("utf-8")
+    obj = heartbeat(payload)
+    data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    if len(data) > MAX_BYTES:
+        # A valid UTF-8 spool may grow when escaped or when missing fields become null.
+        # Keep lone surrogates escaped even in the compact representation.
+        text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        data = text.encode("utf-8", errors="backslashreplace")
+        if len(data) > MAX_BYTES:
+            raise OSError(errno.EFBIG, "heartbeat exceeds the reader size limit")
     folder, name = os.path.split(path)
     tmp = os.path.join(folder, ".%s.%d.%s.tmp" % (name, os.getpid(), secrets.token_hex(4)))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         try:
-            os.write(fd, data)
+            remaining = memoryview(data)
+            while remaining:
+                written = os.write(fd, remaining)
+                if written == 0:
+                    raise OSError("heartbeat write made no progress")
+                remaining = remaining[written:]
         finally:
             os.close(fd)
         os.replace(tmp, path)
@@ -111,9 +125,10 @@ def read_heartbeat(path) -> dict | None:
     A sandboxed worker writes the spool its supervisor reads, so the read never blocks: a
     FIFO, a socket, a device, a folder or a link (`os.lstat`) is no heartbeat and is not
     opened; the open itself refuses a link and never waits (`O_NOFOLLOW|O_NONBLOCK`), a file
-    swapped in after the `lstat` is checked again by `fstat`, and at most `MAX_BYTES` are
-    read. Decode and parse errors in `READ_ERRORS` (a file nested past `MAX_JSON_DEPTH`
-    included) and any mistyped field return None; unexpected errors propagate."""
+    swapped in after the `lstat` is checked again by `fstat`, and an extra byte beyond
+    `MAX_BYTES` rejects the file before decoding. Decode and parse errors in `READ_ERRORS`
+    (including a file nested past `MAX_JSON_DEPTH`) and mistyped fields return None.
+    Unexpected errors propagate."""
     path = os.fspath(path)
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -124,7 +139,13 @@ def read_heartbeat(path) -> dict | None:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        data = os.read(fd, MAX_BYTES + 1)
+        # Only EOF ends the object. One extra byte distinguishes the exact limit.
+        data = bytearray()
+        while len(data) <= MAX_BYTES:
+            chunk = os.read(fd, MAX_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
     except OSError:
         return None
     finally:

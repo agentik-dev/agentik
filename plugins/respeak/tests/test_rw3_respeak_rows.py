@@ -4,7 +4,6 @@ keys (n23), and the render's edit-report strip below a list (n24). The plug case
 test_plug's temp HOME and temp project folder; the render cases run a fake runner in a temp folder.
 Run: python3 -m unittest tests.test_rw3_respeak_rows -v
 """
-import json
 import os
 import shutil
 import subprocess
@@ -190,7 +189,8 @@ class ReportBelowAList(unittest.TestCase):
                     "CLAUDE_PLUGIN_ROOT": test_plug.PLUGIN})
         p = subprocess.run(["bash", RENDER, "--mode", "technical", "--source", self.source, "--out", self.out],
                            cwd=self.work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
-        with open(self.out) as f:
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(self.out, encoding="utf-8") as f:
             return p, f.read()
 
     def test_n24_a_break_below_the_report_s_bullets_is_no_title(self):

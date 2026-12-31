@@ -34,6 +34,8 @@ in this folder, and whose first prompt holds the tag, so another Codex's record 
 taken) and changes nothing of Codex. Use `agentik session checkpoint --commit FILE --respawn --charter FILE`
 at the repository root with the exact relative charter path. Only a successful commit
 that changes that charter and opens Next act with `RESPAWN` publishes a handoff.
+Keep the opening line outside examples and checklists. If the first instruction changes
+when Session excludes those blocks, checkpoint refuses the restart before committing.
 Each start advances `launch.json`. The successor reads `$AGENTIK_HANDOFF`, the previous
 generation's `handoff-gen-N.json`. If publication fails after a commit, verify HEAD,
 update the charter and checkpoint again. A different HEAD or edited charter holds restart.
@@ -44,6 +46,12 @@ fresh one. Before each start, and in its stop line, it prints the band: the proj
 model, and Codex's 5-hour and weekly use with their resets (`unknown` until a record holds
 them, or where a reset is no time the platform can show). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
 from a Claude Code chain's.
+
+A fresh manual launch shows the remaining restart allowance before each
+start. With the default cap, it allows 40 more restarts in 24 hours even
+if an earlier launch used all 40. Automatic restarts and unattended work
+cannot renew that allowance. A configured `respawn.cap` or `--cap` always
+counts the chain's full 24-hour history. Use `--cap 0` for one start.
 
 Each start prompt ends with one text, `METER` in `codex_chain.py`, the same on
 the first start and every restart. It says that the charter leads and what to do
@@ -61,14 +69,56 @@ The check includes changes committed since launch. On restart, `resume --inspect
 reports open charter line numbers (`open_lines` in JSON) separately from the
 Next act. Read those lines as data within the existing assignment.
 
+Before the first handoff, `resume --inspect` uses the charter directory saved
+when Codex started. If that folder has no charter, inspection shows no task.
+Inspection checks the selection again after reading gate results. If the
+selected file or its contents changed, inspect again before acting.
+Check the launch and its directory if inspection refuses a missing handoff,
+a different checkout or a symbolic link. Outside a chain, inspection without
+a handoff looks in `history/sittings`. Both modes refuse symbolic links in
+the charter directory path or at the selected file.
+
 A checkpoint carries the chain's open gate jobs. Add `--pending-gate ID` for each
-job from another chain. On either host, `agentik session resume --inspect [--json]`
-reads the handoff and checks each job's ID, repository, branch and commit. To inspect
-a different chain's handoff, specify `--handoff FILE`. The report compares landing
+job from another chain. If a queued job ID disagrees with its filename, the
+Codex checkpoint stops before committing. Reconcile the named queue entry
+and retry with the same charter. A later checkpoint keeps an inherited job
+until it can verify a finished attempt for the recorded inputs. A failed
+attempt can finish a job. A missing or mismatched result keeps the job
+visible for reconciliation. On either host, `agentik session resume --inspect [--json]`
+reads the handoff and checks each job's ID, repository, branch and commit.
+If one job ID has conflicting repositories, branches or commits, reconcile
+the original gate records before reporting progress or checkpointing. Repeated
+copies of the same job with the same inputs count once.
+Before skipping a landing step tied to a job, inspection requires a finished
+attempt. A branch or commit given alone refers to the current repository,
+including its linked worktrees. To select a job in a different repository,
+name its gate job ID or give its branch and commit together.
+If the gate reports an interruption, its exit code must match the
+reason. An interrupted attempt cannot trigger a load retry. A job dropped
+before it ran proves no check. Reconcile conflicting results before continuing.
+
+For a rerun, both results must identify the same candidate and refer
+to each other, even if the handoff names the rerun directly. A conflicting
+queue entry, a missing parent result or an unfinished rerun requires reconciliation.
+While the retry waits, both job IDs show `queued`. If the gate withdraws it
+before it starts, the original shows `failed`. A handoff that also names the
+retry keeps that ID open as `mismatch`. Inspection names the original job
+(`withdrawn_from` in JSON) because the retry checked no commit.
+If only the original result remains, its withdrawal marker still counts.
+If retry records remain, they must agree that the retry never started.
+A queued retry without a withdrawal receipt or a conflicting result keeps
+the original job open for reconciliation.
+In a Codex successor, inspection also verifies that the current launch
+still names the expected generation, checkout, commit and charter directory.
+If these disagree, check which launch is active before continuing.
+To inspect a different chain's handoff, specify `--handoff FILE`. The report compares landing
 instructions against local `origin/main` without fetching. It shows the candidate commit,
-the tracking commit and the time of the local read. If a name changes or
+the tracking commit and the time of the local read. The branch and tracking
+reference must exist under their exact names. A similarly named tag or
+branch cannot stand in for a missing reference. If a name changes or
 disappears during comparison, inspect again before continuing. The ancestry
-result describes the recorded commits. The remote's current state remains unknown.
+result uses the parents stored in the commits. Inspection ignores local
+replacement objects and grafts. The remote's current state remains unknown.
 For a push or publication step, check a fresh receipt for the destination and
 commit before acting. A moved branch and a result for another commit need
 reconciliation. `gate status` and `gate wait ID` only observe
@@ -103,8 +153,9 @@ use `agentik session resume --record stopped`, even if you never acknowledged it
 Each report records its first timestamp in private chain state. A stop closes
 the sequence. A changed action requires another inspection. If a local ref,
 checkout or gate result used to select the action changes while reading the
-report, inspect again before recording progress. Unrelated jobs can finish
-during inspection.
+report, inspect again before recording progress. If the successor reports
+new progress while Session verifies that evidence, repeat the inspection
+to see the new event. Unrelated jobs can finish during inspection.
 
 These are self-reports. Inspection shows report times in UTC. Missing reports
 appear as unknown. A clock that moves backwards can leave a report unverified.
@@ -112,7 +163,12 @@ Check `recovery_advice` before acting on `next_act`. If work has already started
 compare its output and outstanding jobs with the charter before repeating it.
 Inspection writes nothing and no report triggers a launch, job or remote operation.
 
-To try the recovery checks offline, use the Session test environment from
+Run `python3 plugins/session/scripts/demo-recovery` from the checkout root
+for a local exercise. It uses a temporary home and Git repository, the
+checkout launcher and a stub successor. Watch the two refusals and compare
+the advice before and after the stop. The exercise needs no model host.
+
+For the full recovery checks, use the Session test environment from
 `plugins/session`. Run `PYTHONPATH=plugin/lib .venv/bin/python -m pytest -v tests/test_resume_evidence.py`.
 The tests use temporary checkouts and a stub host. They interrupt a checkpoint
 between commit and handoff, change the candidate and replay successor reports.
@@ -140,6 +196,12 @@ sandbox and approval keys of a Codex `--profile` unless you give one of those op
 In a shell with job control, Ctrl-Z suspends the current Codex and its launcher.
 Use `fg` to return to the same Codex process. Time spent suspended does not
 count toward the launcher's record deadline or minimum restart time.
+
+If Codex exits with the terminal still in raw mode, the launcher restores shell
+input and unwinds keyboard reporting on the alternate and main screens. With
+`--no-alt-screen` it restores only the main screen. It also turns off mouse
+and focus reports and bracketed paste. A clean exit leaves keyboard reporting
+to Codex. If the launcher itself is killed, use the terminal's reset command.
 
 You end the chain by quitting Codex, or with a stop file (`touch
 <state>/respawn-codex/<name>/STOP`, or `<state>/respawn/STOP` for every chain): it then ends
@@ -226,8 +288,11 @@ diagnostic grants trust or edits configuration.
 
 An unattended launch requires those checks before each start. It sets workspace-write
 and approval policy never, with no additional host overrides. The first prompt only
-requests the status command. The tool guard supplies the work instructions once the
-current thread is observed. A missing guard or unreadable thread stops the launch.
+requests the status command. Codex may report its first token count after the first
+tool result. In that case the guard blocks the command and the prompt requests one
+retry of the same command. The guard supplies work only after it can read this
+thread's meter and the command passes the normal checks. A failed retry, missing
+guard or unreadable thread stops the launch.
 Supervisor messages during the TUI go to `chain.log` in the chain folder. On macOS
 the launcher prevents idle sleep while the child runs or a gate wait is pending.
 Subagent routing and observer support remain outside this mode.

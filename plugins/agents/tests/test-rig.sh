@@ -15,6 +15,7 @@
 #
 #     tests/test-rig.sh
 set -uo pipefail
+export AGENTIK_PYTHON="${AGENTIK_PYTHON:-$(command -v python3)}"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 LOCALRIG="$REPO/plugin/lib/localrig"
 CLAUDE_LOCAL="$REPO/plugin/lib/claude-local"
@@ -22,7 +23,10 @@ passed=0; failed=0
 check() { if [ "$1" = "0" ]; then printf '  PASS  %s\n' "$2"; passed=$((passed+1)); else printf '  FAIL  %s\n     %s\n' "$2" "${3:-}"; failed=$((failed+1)); fi; }
 contains() { case "$1" in *"$2"*) return 0;; *) return 1;; esac; }
 
-TMP="$(cd "$(mktemp -d)" && pwd -P)"   # physical: claude-local resolves its path with readlink -f
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 2
+TMP="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 2
+[[ $TMP == "$base"/agentik.?????????? && -d $TMP && ! -L $TMP && -O $TMP ]] || exit 2
+[[ "$(CDPATH= cd -- "$TMP" && pwd -P)" == "$TMP" ]] || exit 2
 # A pid in $TMP/cold/pids was written by a stub router this suite's claude-local copy started;
 # it is signalled only while its argv still names that stub.
 stub_router_pids() {
@@ -34,10 +38,12 @@ stub_router_pids() {
 cleanup() {
   local p
   for p in ${STUB_PID:-} ${DECOY_PID:-} $(stub_router_pids); do kill "$p" 2>/dev/null; done
-  rm -rf "$TMP"
+  rm -rf "${TMP:?}"
 }
 trap 'cleanup 2>/dev/null' EXIT   # quiet: the shell would report each job it reaps
-export AGENTROUTE_STATE_DIR="$TMP/state" XDG_CONFIG_HOME="$TMP/config"
+export HOME="$TMP/home" AGENTROUTE_STATE_DIR="$TMP/state" XDG_CONFIG_HOME="$TMP/config"
+mkdir -p "$HOME" || exit 2
+unset AGENTIK_AGENTS_SECRETS LOCALRIG_SECRETS_FILE LOCALRIG_LLAMA_KEY LOCALRIG_UNSLOTH_KEY
 
 # A fake claude, first on PATH for the whole suite: it logs its argv and exits 2, as the real
 # one does on an unknown flag. No test here reaches a real claude.
@@ -297,6 +303,22 @@ check "$( contains "$out" "router:" && contains "$out" "own router saw --check" 
   "  and asks it when no agentroute is on PATH at all" "$out"
 
 echo "== keys: sops-backed, env-overridable, never printed =="
+mkdir -p "$TMP/providers"
+touch "$TMP/providers/store"
+cat > "$TMP/providers/sops" <<'SH'
+#!/bin/sh
+[ "$2" != --extract ] || exit 0
+printf '%s\n' 'example-name_api_key: sample' 'bad[name]_api_key: sample' 'fake_api_key_extra: sample'
+SH
+chmod +x "$TMP/providers/sops"
+out="$(PATH="$TMP/providers:$PATH" LOCALRIG_SECRETS_FILE="$TMP/providers/store" \
+  LOCALRIG_EXAMPLE_NAME_KEY=made-up-provider "$LOCALRIG" keys status 2>&1)"; rc=$?
+check "$( [ "$rc" = 0 ] && grep -Eq 'example-name_api_key +environment' <<<"$out" \
+  && ! grep -Eq 'bad|fake|made-up-provider' <<<"$out" && echo 0 || echo 1 )" \
+  "keys status reads whole provider names and reports the source alone" "$out"
+out="$(printf 'sample\n' | "$LOCALRIG" keys set 'bad[name]' 2>&1)"; rc=$?
+check "$( [ "$rc" != 0 ] && contains "$out" "alphanumeric" && echo 0 || echo 1 )" \
+  "invalid provider names are refused without a store" "$out"
 # The store lives outside the repo ($AGENTIK_AGENTS_SECRETS, else the config home's
 # agentik/agents/secrets), so this suite never reads the real one: it builds a throwaway
 # age identity and a store of invented values under $TMP, under the rule in .sops.yaml.
@@ -404,8 +426,7 @@ echo "== claude-local: the Explore override is built from plugin/agents/local-ex
 # a-s6: a-s4 moved the agents into plugin/. A launcher left reading the old place only warns and
 # leaves Explore on the session model, so the override is built here, by the launcher's own
 # function with REPO at this tree, and its model is checked.
-fns="$(sed -n '/^explore_md() {/,/^}$/p;/^explore_agent_json() {$/,/^}$/p' "$CLAUDE_LOCAL")"
-out="$( eval "$fns"; BIN_DIR="$REPO/plugin/lib"; explore_agent_json 2>&1 )"; rc=$?
+out="$( . "$CLAUDE_LOCAL"; BIN_DIR="$REPO/plugin/lib"; explore_agent_json 2>&1 )"; rc=$?
 model="$(printf '%s' "$out" | /usr/bin/python3 -c 'import json, sys
 e = json.load(sys.stdin)["Explore"]
 print(e["model"] if e["prompt"].strip() and e["tools"] else "empty")' 2>/dev/null)"
@@ -417,11 +438,35 @@ check "$( [ "$rc" = "0" ] && [ "$model" = "local/default" ] && echo 0 || echo 1 
 cmp -s "$REPO/plugin/agents/local-explore.md" "$REPO/plugin/lib/share/local-explore.md"
 check "$?" "plugin/lib/share/local-explore.md is plugin/agents/local-explore.md byte for byte"
 mkdir -p "$TMP/frozen/tree" && cp -R "$REPO/plugin/lib/share" "$TMP/frozen/tree/"
-got="$( eval "$fns"; BIN_DIR="$TMP/frozen/tree"; explore_md )"
+got="$( . "$CLAUDE_LOCAL"; BIN_DIR="$TMP/frozen/tree"; explore_md )"
 check "$( [ "$got" = "$TMP/frozen/tree/share/local-explore.md" ] && echo 0 || echo 1 )" \
   "  and a tree with no agents/ above it reads that copy" "$got"
-out="$( eval "$fns"; BIN_DIR="$TMP/frozen/tree"; explore_agent_json 2>&1 )"
+out="$( . "$CLAUDE_LOCAL"; BIN_DIR="$TMP/frozen/tree"; explore_agent_json 2>&1 )"
 check "$( contains "$out" '"model": "local/default"' && echo 0 || echo 1 )" "  and builds the override from it" "${out:0:200}"
+
+cat > "$TMP/frozen/tree/share/local-explore.md" <<'MD'
+---
+description: >-
+  one --- two
+  three: four
+---
+Before
+---
+After
+MD
+out="$( . "$CLAUDE_LOCAL"; BIN_DIR="$TMP/frozen/tree"; explore_agent_json )"
+printf '%s' "$out" | "$AGENTIK_PYTHON" -I -c 'import json, sys
+e = json.load(sys.stdin)["Explore"]
+sys.exit(0 if e["description"].endswith("one --- two three: four") and
+         e["prompt"] == "Before\n---\nAfter" else 1)'
+check "$?" "a folded description and horizontal rule survive the Explore override"
+
+# The launcher starts in the user's folder, so a json.py there must never run (S1).
+mkdir -p "$TMP/planted"
+printf 'open("ran", "w").close()\nraise SystemExit(9)\n' > "$TMP/planted/json.py"
+out="$( . "$CLAUDE_LOCAL"; BIN_DIR="$REPO/plugin/lib"; cd "$TMP/planted" && explore_agent_json 2>&1 )"; rc=$?
+check "$( [ "$rc" = "0" ] && [ ! -e "$TMP/planted/ran" ] && contains "$out" '"model": "local/default"' && echo 0 || echo 1 )" \
+  "a json.py in the working folder never runs, and the override is still built" "rc=$rc ${out:0:200}"
 
 echo "== help, version, and unknown commands =="
 for a in --help -h help; do "$LOCALRIG" "$a" >/dev/null 2>&1; check "$?" "localrig $a exits 0"; done
@@ -440,9 +485,18 @@ echo "== claude-local: refuses to add a second router =="
 # The decoy is an `agentroute --serve` this suite starts and stops, so the guard always has a
 # router to collide with, whatever else runs on this machine. NOT --help/--version: both exit
 # before the router logic. Any other argument reaches the guard, which dies before exec.
-# /usr/bin/python3 re-execs itself before it runs a script, and pgrep can miss a process while
-# it execs: "before" is read once the decoy's script runs (its .ready file), never while the
-# decoy may still exec, else "after" can come up empty under load (ft1, gate jobs 7920, 7946).
+# Observe this launcher's own executable. Other tests may start or stop routers concurrently.
+mkdir -p "$TMP/guard"
+cp "$CLAUDE_LOCAL" "$TMP/guard/claude-local"
+cat > "$TMP/guard/agentroute" <<'SH'
+#!/bin/sh
+if [ "$1" = --serve ]; then
+    : > "$0.started"
+    exit 1
+fi
+exec "$REAL_ROUTER" "$@"
+SH
+chmod +x "$TMP/guard/agentroute"
 mkdir -p "$TMP/decoy/bin"
 printf '#!/usr/bin/python3\nimport time\nopen(__file__ + ".ready", "w").close()\ntime.sleep(600)\n' > "$TMP/decoy/bin/agentroute"
 chmod +x "$TMP/decoy/bin/agentroute"
@@ -451,17 +505,15 @@ disown "$DECOY_PID"
 for _ in $(seq 1 600); do [ -e "$TMP/decoy/bin/agentroute.ready" ] && break; sleep 0.05; done
 check "$( [ -e "$TMP/decoy/bin/agentroute.ready" ] && echo 0 || echo 1 )" \
   "the decoy router runs its script (its .ready file, inside 30 s)" "no $TMP/decoy/bin/agentroute.ready"
-before="$(pgrep -f '/agentroute --serve' | sort)"
 : > "$FAKE_CLAUDE_LOG"
 # the harness's table names a local default, so the launcher's first read (R4) lets it reach the guard
 out="$(CLAUDE_LOCAL_NO_PREFLIGHT=1 AGENTROUTE_LISTEN=127.0.0.1:$DEAD \
        AGENTROUTE_BACKENDS='{"default": {"kind": "endpoint", "url": "http://127.0.0.1:9", "model": "made-up-one"}}' \
-       "$CLAUDE_LOCAL" --not-a-real-flag 2>&1)"; rc=$?
-after="$(pgrep -f '/agentroute --serve' | sort)"
+       REAL_ROUTER="$REPO/plugin/lib/agentroute" "$TMP/guard/claude-local" --not-a-real-flag 2>&1)"; rc=$?
 check "$( [ "$rc" != "0" ] && contains "$out" "refusing to start a second router" && echo 0 || echo 1 )" \
   "with a router already running but not answering here, claude-local refuses rather than spawning another" "rc=$rc $out"
 check "$( [ ! -s "$FAKE_CLAUDE_LOG" ] && echo 0 || echo 1 )" "  and never reaches claude" "$(cat "$FAKE_CLAUDE_LOG")"
-check "$( [ "$before" = "$after" ] && echo 0 || echo 1 )" "  and starts no router of its own" "before: $before; after: $after"
+check "$( [ ! -e "$TMP/guard/agentroute.started" ] && echo 0 || echo 1 )" "  and starts no router of its own" "$out"
 code=$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$DEAD/api/hello" 2>/dev/null) || code=000
 check "$( [ "$code" = "000" ] && echo 0 || echo 1 )" "  and afterwards nothing listens on :$DEAD" "got '$code'"
 kill "$DECOY_PID" 2>/dev/null; gone "$DECOY_PID"

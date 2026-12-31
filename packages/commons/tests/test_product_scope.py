@@ -454,13 +454,11 @@ class TestP3Backup(ScopeBase):
         self.refused(self.state("backup", str(dangling)), "backup_target_invalid")
         self.assertEqual(self.state("backup", json_mode=False)[0], 2)
 
-    def test_an_older_store_is_backed_up_as_it_is(self):
+    def test_an_older_store_needs_activation_before_backup(self):
         version_2(self.db, lambda c: None)
-        self.ok(self.state("backup", str(self.tmp / "all.db")))
-        for path in (self.db, self.tmp / "all.db"):
-            c = sqlite3.connect(str(path))
-            self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 2)
-            c.close()
+        self.refused(self.state("backup", str(self.tmp / "all.db")), "store_unavailable")
+        self.assertFalse((self.tmp / "all.db").exists())
+        self.assertEqual(state_db.version(self.db), 2)
 
 
 class TestP4AlphaAndBeta(ScopeBase):
@@ -734,7 +732,7 @@ class TestP5Migration(ScopeBase):
         version_2(self.db, self.fill)
         self.open()
         new = self.tmp / "new.db"
-        state_db.open(str(new)).close()
+        state_db.open(str(new), create=True).close()
 
         def shape(path):
             c = sqlite3.connect(str(path))
@@ -750,7 +748,7 @@ class TestP5Migration(ScopeBase):
     def test_what_a_check_covered_has_its_columns_in_both(self):
         version_2(self.db, self.fill)
         c = self.open()
-        new = state_db.open(str(self.tmp / "new.db"))
+        new = state_db.open(str(self.tmp / "new.db"), create=True)
         self.addCleanup(new.close)
         four = ["base_tree", "head_tree", "selection_reason", "completed_components"]
         for conn in (c, new):
@@ -778,14 +776,14 @@ class TestP5Migration(ScopeBase):
 
         with mock.patch.object(state_db, "repo_identity", asked):
             self.open()
-        self.assertEqual(sorted(seen), sorted([str(self.alpha), str(self.beta)]))
+        self.assertEqual(sorted(seen), sorted([str(self.alpha), str(self.beta), str(self.tmp)]))
 
     def test_a_failure_leaves_version_2_whole(self):
         version_2(self.db, self.fill)
         before = self.whole()
         with mock.patch.object(state_db, "_issue", side_effect=sqlite3.OperationalError("x")):
             with self.assertRaises(sqlite3.OperationalError):
-                state_db.open(str(self.db))
+                state_db.migrate(self.db, lambda value: None)
         self.assertEqual(self.whole(), before)
 
 

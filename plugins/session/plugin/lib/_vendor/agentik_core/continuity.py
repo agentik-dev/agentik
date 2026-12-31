@@ -41,9 +41,14 @@ def _items(text, hidden=None):
             separated = True
             continue
         marker = re.match(r"^ *(`{3,}|~{3,})", line)
+        # A backtick fence cannot have a backtick in its info string.
+        # Treating an inline code span as a fence would hide later tasks.
+        if marker and marker[1][0] == "`" and "`" in line[marker.end():]:
+            marker = None
         heading = _HEADING.match(line)
-        # A RESPAWN marker can share a line with a checklist.
-        bullet = _LIST.match(re.sub(r"^RESPAWN\b[:.]?\s*", "", line))
+        # A RESPAWN marker can share a line with a checklist. Preserve
+        # indentation so nested tasks and code examples keep their scope.
+        bullet = _LIST.match(re.sub(r"^( *)RESPAWN\b[:.]?\s*", r"\1", line))
         indent = len(bullet[1]) if bullet else len(line) - len(line.lstrip(" "))
         # Lazy continuation lines can be unindented within a paragraph.
         # A new block instead returns to its enclosing list item.
@@ -128,12 +133,14 @@ def check(versions, *, history="", destination=()):
 
 
 def _git(folder, *args, allow=()):
+    # Follow stored parents. Legacy grafts can still hide an intervening
+    # charter change when replacement objects are disabled.
     try:
         p = subprocess.run(["git", "--literal-pathspecs", *args], cwd=folder, timeout=5,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            env={**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                                 "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
-                                "LC_ALL": "C"})
+                                "GIT_GRAFT_FILE": os.devnull, "LC_ALL": "C"})
     except (OSError, subprocess.SubprocessError):
         raise ValueError(_EVIDENCE) from None
     if p.returncode in allow:

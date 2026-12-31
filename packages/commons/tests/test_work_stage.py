@@ -52,6 +52,13 @@ def git(repo, *args, when="2025-12-10T10:00:00Z"):
                           universal_newlines=True).stdout.strip()
 
 
+def init(repo):
+    """A repository whose commits start no `git maintenance run --auto --detach`: a detached
+    one can still write in .git while a test removes its folder."""
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "maintenance.auto", "false")
+
+
 def put(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -107,7 +114,7 @@ class Tree:
         return got
 
     def code(self):
-        git(self.pear, "init", "-q", "-b", "main")
+        init(self.pear)
         self.commit("Makefile", "stamp:\n\ttrue\n")
         self.head = {n: self.branch(n) for n in (
             "r-pushed", "r-owes", "r-landed", "r-batch", "r-gone", "r-done")}
@@ -168,7 +175,7 @@ class Tree:
             "started": NOW, "ended": NOW + 5, "seconds": 5.0}, **more)))
 
     def records(self):
-        git(self.hq, "init", "-q", "-b", "main")
+        init(self.hq)
         # The rows' targets are those the product's own registry names, never a folder's name.
         put(self.hq / ".claude" / "agentik" / "config.yaml",
             "schema: agentik.repo/1\nrole: product\ntargets:\n" + "".join(
@@ -368,7 +375,7 @@ class TestS1TheStage(Shared):
 class TestS1TheGateJob(Own):
     def test_the_store_answers_where_the_result_file_is_gone(self):
         before = {r["row"]: r for r in self.json(self.tree.new("status", "--json"))["rows"]}
-        conn = state_db.open(str(self.tree.db))
+        conn = state_db.open(str(self.tree.db), create=True)
         try:
             state_db.import_results(conn, str(self.tree.gate), now=NOW)
         finally:
@@ -502,7 +509,7 @@ class TestS4Unavailable(unittest.TestCase):
 
     def test_a_healthy_empty_store_is_an_empty_list(self):
         db = self.tmp / "state.db"
-        state_db.open(str(db)).close()
+        state_db.open(str(db), create=True).close()
         for fn, argv in self.READS:
             if argv[0] == "show":
                 continue
@@ -519,10 +526,10 @@ class TestS5OneQuery(Shared):
         plum = self.tree.tmp / "plum"
         plum.mkdir()
         self.addCleanup(shutil.rmtree, str(plum))
-        git(plum, "init", "-q", "-b", "main")
+        init(plum)
         git(plum, "commit", "-q", "--allow-empty", "-m", "one")
         git(plum, "branch", "-q", "k-1")        # it has a tip, and each job checked another commit
-        conn = state_db.open(str(self.tree.db))
+        conn = state_db.open(str(self.tree.db), create=True)
         try:
             conn.execute("BEGIN")
             conn.execute("UPDATE work_items SET status = 'closed' WHERE key <> 'r-building'")
@@ -587,7 +594,7 @@ class TestS5OneQuery(Shared):
 
     def test_one_query_for_all_items_whose_target_does_not_resolve(self):
         self.fill()
-        conn = state_db.open(str(self.tree.db))
+        conn = state_db.open(str(self.tree.db), create=True)
         try:
             conn.execute("UPDATE work_items SET target_repo = 'nowhere-' || key "
                          "WHERE key IN ('k-1', 'k-2', 'k-3', 'k-4')")
@@ -620,7 +627,7 @@ class TestS5OneQuery(Shared):
         _, _, asked = self.spied("list", "--json")
         # The two targets' worktree lists and branch tips, then one worktree's status and count.
         self.assertEqual(len(asked), 6, asked)
-        conn = state_db.open(str(self.tree.db))
+        conn = state_db.open(str(self.tree.db), create=True)
         conn.execute("UPDATE work_items SET status = 'closed'")
         conn.close()
         for argv in (["list", "--json"], ["list", "--all", "--json"]):

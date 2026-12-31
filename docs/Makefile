@@ -2,6 +2,7 @@
 # The interpreter: the pyenv virtualenv .python-version names (`make venv` makes it)
 # when pyenv has it, else python3 (the cloud image, a fresh machine); a caller's PY
 # wins. Resolved once, when make reads this file.
+PY_VER ?= 3.12.7
 ifndef PY
 PY := $(shell p="$$(pyenv prefix agentik-site 2>/dev/null)" && [ -x "$$p/bin/python3" ] && echo "$$p/bin/python3" || command -v python3)
 endif
@@ -20,7 +21,9 @@ COMMONS_AT := $(call prefix_of,commons)
 RESPEAK := $(if $(RESPEAK_AT),$(TOP)/$(RESPEAK_AT),.sources/agentik-respeak)/plugin/scripts
 HYGIENE := $(if $(COMMONS_AT),$(TOP)/$(COMMONS_AT),.sources/agentik-commons)/scripts/hygiene
 
-.PHONY: setup venv sources deps npm check structure paths style hygiene site a11y links shots serve include
+# The browser checks read the output of the strict build in the same directory.
+.NOTPARALLEL:
+.PHONY: test check-full require-node browser-test setup venv sources deps npm check structure paths style hygiene site a11y links shots serve include
 
 # With pyenv the packages go into the virtualenv; without it, into the system python.
 ifneq ($(HAVE_PYENV),)
@@ -29,10 +32,10 @@ else
 setup: sources deps npm
 endif
 
-# The virtualenv .python-version names, on pyenv 3.12.7, with requirements.txt.
+# Create the named virtualenv with the selected Python version.
 venv:
-	@pyenv virtualenvs --bare | grep -qx '3.12.7/envs/agentik-site' \
-		|| pyenv virtualenv 3.12.7 agentik-site
+	@pyenv virtualenvs --bare | grep -qx '$(PY_VER)/envs/agentik-site' \
+		|| pyenv virtualenv $(PY_VER) agentik-site
 	"$$(pyenv prefix agentik-site)/bin/python3" -m pip install --quiet -r requirements.txt
 	@echo "venv: agentik-site, requirements.txt installed"
 
@@ -48,10 +51,27 @@ deps:
 npm:
 	PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --no-audit --no-fund
 
-check: structure paths style hygiene site a11y links
+check: test structure paths style hygiene site a11y links browser-test
+	@if [ ! -d node_modules ]; then echo "INCOMPLETE: no browser or link evidence. Run make check-full with site dependencies installed." >&2; fi
+
+# Require every browser step even outside CI.
+check-full: override PAGES =
+check-full: require-node check
+
+require-node:
+	@test -d node_modules || { echo "check-full requires local dependencies. Run make npm." >&2; exit 1; }
+
+test:
+	$(PY) -m unittest discover -s tests
+	@if command -v node >/dev/null || [ -d node_modules ] || [ -n "$$CI" ]; then node --test tests/site.test.mjs; else echo "test: skipped Node fixtures, no node on PATH"; fi
+	bash tests/test_sources.sh
+
+browser-test:
+	@$(call node_run,tests/browser.mjs)
 
 structure:
 	$(PY) scripts/check
+	$(PY) scripts/sources-page . --check
 
 # Where style and hygiene find respeak and commons, at docs/ and at a repo's top; and that
 # test, run from a hook in a linked work tree, leaves the caller's repository as it was.

@@ -81,7 +81,7 @@ class Base(unittest.TestCase):
         self._tmp.cleanup()
 
     def open(self, **kw):
-        c = state_db.open(str(self.db), **kw)
+        c = state_db.open(str(self.db), create=not kw.get("readonly"), **kw)
         self.conns.append(c)
         return c
 
@@ -131,10 +131,8 @@ class TestOpen(Base):
 
     def test_r1_readonly_never_migrates_and_refuses_writes(self):
         sqlite3.connect(str(self.db)).close()              # an empty file: version 0
-        c = self.open(readonly=True)
-        names = [r[0] for r in c.execute("SELECT name FROM sqlite_master")]
-        self.assertEqual(names, [])
-        c.close()
+        with self.assertRaises(state_db.Unavailable):
+            self.open(readonly=True)
         self.open().close()
         c = self.open(readonly=True)
         self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 3)
@@ -169,7 +167,7 @@ class TestOpen(Base):
     def test_r1_no_folder_is_created(self):
         deep = self.tmp / "absent" / "state.db"
         with self.assertRaises(state_db.Unavailable):
-            state_db.open(str(deep))
+            state_db.open(str(deep), create=True)
         self.assertFalse((self.tmp / "absent").exists())
 
 
@@ -305,7 +303,7 @@ class TestGate(Base):
                 (root / "20251213-100000-2").mkdir()
                 bad = root / "20251213-100000-2" / "result.json"
                 bad.write_text('{"id": "20251213-100000-2", %s}' % member)
-                c = state_db.open(str(self.tmp / ("state-%s.db" % name)))
+                c = state_db.open(str(self.tmp / ("state-%s.db" % name)), create=True)
                 self.conns.append(c)
                 try:
                     n = state_db.import_results(c, str(root), now=NOW)
@@ -352,7 +350,7 @@ class TestGate(Base):
                 inner = depth - 1                       # the result object is one level itself
                 (root / job_id / "result.json").write_text(
                     body[:-1] + ', "s": "]]]\\"}}", "a": %s%s}' % ("[" * inner, "]" * inner))
-                c = state_db.open(str(self.tmp / ("state-%d.db" % depth)))
+                c = state_db.open(str(self.tmp / ("state-%d.db" % depth)), create=True)
                 self.conns.append(c)
                 n = state_db.import_results(c, str(root), now=NOW)
                 issues = c.execute("SELECT path, detail FROM import_issues").fetchall()
@@ -398,7 +396,7 @@ class TestGate(Base):
         self.assertEqual(len(over_bytes), 65537)
         over_path = over_root / "20251213-100000-2" / "result.json"
         over_path.write_bytes(over_bytes)
-        c2 = state_db.open(str(self.tmp / "state-over.db"))
+        c2 = state_db.open(str(self.tmp / "state-over.db"), create=True)
         self.conns.append(c2)
         loads_calls = []
         with mock.patch.object(state_db.json, "loads", side_effect=loads_calls.append):
@@ -561,7 +559,7 @@ def result_bytes(gid, field, token):
 
 class TestResultValues(Base):
     def store(self, name):
-        c = state_db.open(str(self.tmp / ("state-%s.db" % name)))
+        c = state_db.open(str(self.tmp / ("state-%s.db" % name)), create=True)
         self.conns.append(c)
         return c
 
@@ -749,7 +747,7 @@ class TestCoverage(Base):
         doc = dict(result(gid), **more)
         n = len(self.conns)
         for how in ("import", "record"):
-            c = state_db.open(str(self.tmp / ("%d-%s.db" % (n, how))))
+            c = state_db.open(str(self.tmp / ("%d-%s.db" % (n, how))), create=True)
             self.conns.append(c)
             path = self.tmp / ("%d-%s" % (n, how)) / gid / "result.json"
             path.parent.mkdir(parents=True)
@@ -848,7 +846,7 @@ class TestCoverage(Base):
         n, got = len(self.conns), {}
         path = self.tmp / ("result-%d.json" % n)
         for how in ("upsert", "record"):
-            c = state_db.open(str(self.tmp / ("%d-%s.db" % (n, how))))
+            c = state_db.open(str(self.tmp / ("%d-%s.db" % (n, how))), create=True)
             self.conns.append(c)
             getattr(state_db, how + "_gate_result")(c, doc, str(path))
             self.assertEqual(path.exists(), how == "record")
@@ -888,7 +886,7 @@ class TestCoverage(Base):
         doc, path = dict(result(), repo=str(repo), **WHOLE), str(self.tmp / "result.json")
         read, got = state_db.gate_target(str(repo)), []
         for n, more in enumerate(({}, {"target": read}, {"target": None})):
-            c = state_db.open(str(self.tmp / ("handed-%d.db" % n)))
+            c = state_db.open(str(self.tmp / ("handed-%d.db" % n)), create=True)
             self.conns.append(c)
             with mock.patch.object(state_db, "gate_target", return_value=read) as asked:
                 state_db.upsert_gate_result(c, doc, path, **more)
@@ -1277,6 +1275,11 @@ class TestReadonlyBare(Bare):
                 w.commit()
                 w.close()
                 before = self.bare()
+                if version == 1:
+                    with self.assertRaises(state_db.SchemaOld):
+                        self.open(readonly=True)
+                    self.assertEqual(state_db.version(self.db), version)
+                    continue
                 c = self.open(readonly=True)
                 self.assertEqual(state_db.schema_version(c), version)
                 self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("g1",)])
@@ -1348,9 +1351,9 @@ class TestReadonlyBare(Bare):
 
     def test_s10_an_empty_file_reads_as_version_0(self):
         self.db.write_bytes(b"")
-        c = self.open(readonly=True)
-        self.assertEqual(state_db.schema_version(c), 0)
-        c.close()
+        self.assertEqual(state_db.version(self.db), 0)
+        with self.assertRaises(state_db.Unavailable):
+            self.open(readonly=True)
         self.assertEqual(self.db.read_bytes(), b"")
 
     @unittest.skipIf(os.geteuid() == 0, "root reads every file")
@@ -1385,7 +1388,7 @@ class TestReadonlyBare(Bare):
         hold.execute("INSERT INTO schema_version VALUES (9, 'x', 'y')")
         seen = self.connects()
         with mock.patch.object(state_db, "BUSY_TIMEOUT_MS", 40):
-            with self.assertRaises(sqlite3.OperationalError) as cm:
+            with self.assertRaises(state_db.Unavailable) as cm:
                 self.open(readonly=True)
         self.assertIn("locked", str(cm.exception))
         self.assertEqual(len(seen), 1)

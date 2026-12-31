@@ -474,10 +474,15 @@ class DiskTest(World):
         self.check_helper_one(self.go(fault))
 
     def test_a_folder_at_the_tmp_name_fails_it_and_run_json_still_ends(self):
+        from apilane import fs
+        stage = fs.staging_path
+
         def fault(run_dir):
             path = os.path.join(run_dir, "run.json")
-            os.mkdir("%s.tmp.%d" % (path, os.getpid()))
-            al21b.RUN._write_json(path, {"state": "running", "id": "c1-01"})
+            blocked = stage(path)
+            os.mkdir(blocked)
+            with mock.patch.object(fs, "staging_path", lambda p: blocked if p == path else stage(p)):
+                al21b.RUN._write_json(path, {"state": "running", "id": "c1-01"})
         self.check_helper_one(self.go(fault))
 
     def test_a_fault_of_the_events_write_fails_it(self):

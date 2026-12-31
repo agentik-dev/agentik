@@ -147,6 +147,12 @@ class TestAdmittedForms(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         return seen[0]
 
+    def test_invalid_since_limits_log_to_one_commit(self):
+        for value in (False, -1, float("nan"), float("inf"), 1e300, 10 ** 500):
+            with self.subTest(value=value):
+                argv = self.argv_of(lambda: readers.git_log_since("repo", value))
+                self.assertEqual(argv[-2:], ["--max-count=1", "HEAD"])
+
     def test_git_log_since_format_head(self):
         argv = self.argv_of(lambda: readers.git_log_since("repo", 1792148400.0))
         self.assertEqual(argv, ["git", "-C", "repo", "log", "--format=%h%x09%s%x09%ct",
@@ -194,6 +200,8 @@ class TestRun(unittest.TestCase):
         ["git", "commit", "-m", "x"],
         ["git"],
         ["agentik-agents", "fanout"],
+        ["git", "rev-parse", "--unknown"],
+        ["git", "rev-parse", "--show-toplevel", "HEAD"],
         ["agentik-agents"],
         ["agentik-agents", "status"],
         ["agentik-agents", "status", "--json", "--since", "30m"],
@@ -241,7 +249,7 @@ class TestRun(unittest.TestCase):
 
     def test_the_table_holds_exactly_the_forms_sources_runs(self):
         self.assertEqual(sorted(guard.ALLOWED_ARGV),
-                         ["agentik-agents", "agentik-harness", "agentik-spec", "agy", "df", "lsof", "ps"])
+                         ["agentik-agents", "agentik-harness", "agentik-session", "agentik-spec", "agy", "df", "lsof", "ps"])
         self.assertEqual(guard.ALLOWED_ARGV["agentik-spec"],
                          [["agentik-spec", "status", "--check", "--json", "--repo", guard.DIR],
                           ["agentik-spec", "status", "--json", "--repo", guard.DIR]])

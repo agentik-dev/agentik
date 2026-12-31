@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from agentik_term import term
 
-from . import repo_config, search_cli, source_ids, stage, state_db
+from . import activation, repo_config, search_cli, source_ids, stage, state_db
 
 __all__ = [
     "ROWS_SCHEMA",
@@ -125,17 +125,6 @@ def _make_term(out=None, err=None, env=None, flags: Optional[Dict[str, Any]] = N
     )
 
 
-def _default_db_path(env: Optional[Dict[str, str]] = None) -> str:
-    env_map = os.environ if env is None else env
-    if env_map.get("AGENTIK_STATE_DB"):
-        return os.path.expanduser(env_map["AGENTIK_STATE_DB"])
-    state_home = env_map.get("XDG_STATE_HOME")
-    if not state_home:
-        home = env_map.get("HOME") or os.path.expanduser("~")
-        state_home = os.path.join(home, ".local", "state")
-    return os.path.join(state_home, "agentik", "state.db")
-
-
 def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
                 *, fix: str = "", json_mode: bool = False, exit_code: int = 2,
                 extra: Optional[Dict[str, Any]] = None) -> int:
@@ -162,8 +151,9 @@ def _unavailable(t: term.Term, schema: str, label: str, exc: state_db.StateError
     the error's `state` `unavailable`, never an empty list."""
     return _emit_error(t, schema, label, "store_unavailable",
                        "the store is unavailable: %s" % exc.reason,
-                       fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
-                       extra={"state": "unavailable"})
+                       fix=("scripts/activate-store" if isinstance(exc, state_db.SchemaOld)
+                            else "agentik work import-rows"),
+                       json_mode=json_mode, exit_code=2, extra={"state": "unavailable"})
 
 
 def _store_busy(exc: BaseException) -> bool:
@@ -209,6 +199,9 @@ def _guarded(body, argv: Sequence[str], **kwargs: Any) -> int:
     except state_db.StateError as exc:      # a product or a repository that does not resolve
         if "t" not in ctx:
             raise
+        if isinstance(exc, state_db.Unavailable):
+            return _emit_error(ctx["t"], ctx["schema"], ctx["label"], exc.code, exc.reason,
+                               json_mode=ctx["json_mode"], exit_code=2, extra={"state": "unavailable"})
         return _emit_error(ctx["t"], ctx["schema"], ctx["label"], exc.code,
                            "refused: %s; nothing written" % _printed(exc.reason),
                            json_mode=ctx["json_mode"], exit_code=2)
@@ -541,43 +534,10 @@ def _query_work_items(conn: sqlite3.Connection, *, status: Optional[str] = None,
     return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
-def _open_store(db_path: str, *, readonly: bool = False, create_parent: bool = False) -> sqlite3.Connection:
-    """The store at `db_path`. A read of one that is not there is `Unavailable`, as a read of a
-    file that is no store: an empty answer is a healthy store's alone."""
-    if readonly and not os.path.lexists(db_path):
-        raise state_db.Unavailable("there is no store at %s" % db_path)
-    if create_parent and not readonly:
-        parent = os.path.dirname(os.path.abspath(db_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-    conn = state_db.open(db_path, readonly=readonly)
-    if readonly:
-        try:
-            held = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                                "AND name = 'schema_version'").fetchone()
-        except BaseException:
-            conn.close()
-            raise
-        if not held:
-            conn.close()
-            raise state_db.Unavailable("%s holds no store (no schema_version table)" % db_path)
-    return conn
-
-
-def _open_order_store(db_path: str) -> sqlite3.Connection:
-    """The store at `db_path`, to read what schema 3 brought: the build order and the products a
-    stage is derived by. One below it has neither, which is no empty answer (W30, W36)."""
-    conn = _open_store(db_path, readonly=True)
-    try:
-        version = state_db.schema_version(conn)
-    except BaseException:
-        conn.close()
-        raise
-    if version < 3:
-        conn.close()
-        raise state_db.SchemaOld("%s is at schema version %d, below 3; the next import moves it"
-                                 % (db_path, version))
-    return conn
+def _open_store(db_path: str, *, readonly=False, create=False) -> sqlite3.Connection:
+    if create:
+        os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    return state_db.open(db_path, readonly=readonly, create=create)
 
 
 def _has_surrogate(argv: Sequence[str]) -> bool:
@@ -669,7 +629,7 @@ def _work_order(t: term.Term, json_mode: bool, db_path: str, ns: argparse.Namesp
     and the marker, and imports again to the same items)."""
     label = "work order"
     try:
-        conn = _open_order_store(db_path)
+        conn = _open_store(db_path, readonly=True)
     except state_db.StateError as exc:
         return _unavailable(t, WORK_ORDER_SCHEMA, label, exc, json_mode)
     try:
@@ -931,10 +891,10 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             fix="agentik work --help", json_mode=json_mode, exit_code=2,
         )
 
-    db_path = ns.db or _default_db_path(env_map)
-    ctx.update(t=t, json_mode=json_mode, db=db_path, label="work " + ns.subcommand,
+    ctx.update(t=t, json_mode=json_mode, label="work " + ns.subcommand,
                schema={"import-rows": WORK_IMPORT_SCHEMA, "close": WORK_CLOSE_SCHEMA}.get(
                    ns.subcommand, ROWS_SCHEMA))
+    db_path = ctx["db"] = ns.db or state_db.default_path(env_map)
 
     if ns.subcommand == "import-rows":
         if ns.dry_run and ns.replay:
@@ -1005,7 +965,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             """One import into the store at `path`: the exit code of a refusal it has printed,
             or None and the answer. The first run settles the records name for both."""
             try:
-                conn = _open_store(path, readonly=False, create_parent=write)
+                conn = _open_store(path, readonly=False, create=True)
             except state_db.StateError as exc:
                 return _emit_error(
                     t, WORK_IMPORT_SCHEMA, "work import-rows", "store_unavailable", exc.reason,
@@ -1066,8 +1026,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             return _emit_error(t, ROWS_SCHEMA, "work status", "usage", why,
                                json_mode=json_mode, exit_code=2)
         try:
-            conn = (_open_order_store(db_path) if ns.subcommand == "status" else
-                    _open_store(db_path, readonly=True))
+            conn = _open_store(db_path, readonly=True)
         except state_db.StateError as exc:
             return _unavailable(t, ROWS_SCHEMA, "work " + ns.subcommand, exc, json_mode)
         try:
@@ -1329,9 +1288,9 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
             fix="agentik findings --help", json_mode=json_mode, exit_code=2,
         )
 
-    db_path = ns.db or _default_db_path(env_map)
-    ctx.update(t=t, json_mode=json_mode, db=db_path, label="findings " + ns.subcommand,
+    ctx.update(t=t, json_mode=json_mode, label="findings " + ns.subcommand,
                schema=FINDINGS_LEVEL_SCHEMA if ns.subcommand == "level" else BACKLOG_SCHEMA)
+    db_path = ctx["db"] = ns.db or state_db.default_path(env_map)
 
     if ns.subcommand == "list":
         if ns.level is not None and ns.level not in _VALID_LEVELS:
@@ -1611,6 +1570,10 @@ def _build_state_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--db", default=None)
     p_imp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    p_move = subs.add_parser("migrate", add_help=False)
+    p_move.add_argument("--db", default=None)
+    p_move.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
     p_bak = subs.add_parser("backup", add_help=False)
     p_bak.add_argument("dest")
     p_bak.add_argument("--db", default=None)
@@ -1625,7 +1588,7 @@ def _state_backup(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
     one new file outside git (`state_db.backup`). The store is read, never moved to a newer
     schema."""
     t, json_mode = ctx["t"], ctx["json_mode"]
-    db_path = ns.db or _default_db_path(env_map)
+    db_path = ns.db
     ctx.update(db=db_path, label="state backup", schema=STATE_BACKUP_SCHEMA,
                os_code="backup_target_invalid")
     try:
@@ -1691,7 +1654,7 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
     transaction (`state_db.import_snapshot`), then the search index of the names written."""
     t, json_mode = ctx["t"], ctx["json_mode"]
     schema, label = STATE_IMPORT_SCHEMA, "state import"
-    db_path = ns.db or _default_db_path(env_map)
+    db_path = ns.db
     ctx.update(db=db_path, label=label, schema=schema)
 
     def refuse(code: str, message: str, fix: str = "") -> int:
@@ -1732,7 +1695,7 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
                 % (_printed(real_prod), _printed(exc.reason)),
                 "git -C %s rev-parse --git-common-dir" % shlex.quote(real_prod))
     try:
-        conn = _open_store(db_path, readonly=False, create_parent=True)
+        conn = _open_store(db_path, readonly=False, create=True)
     except state_db.StateError as exc:
         return refuse("store_unavailable", exc.reason)
     try:
@@ -1938,7 +1901,7 @@ def _write_atomic_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
 def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
               now: Optional[float] = None, cwd: Optional[str] = None,
               global_flags: Optional[Dict[str, Any]] = None) -> int:
-    """Execute `agentik state (export|import|backup)`; a store or file error is one refusal."""
+    """Execute `agentik state (export|import|backup|migrate)`; a store or file error is one refusal."""
     return _guarded(_run_state, argv, out=out, err=err, env=env, now=now, cwd=cwd,
                     global_flags=global_flags)
 
@@ -1946,7 +1909,7 @@ def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
 def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
                now: Optional[float] = None, cwd: Optional[str] = None,
                global_flags: Optional[Dict[str, Any]] = None) -> int:
-    """Execute `agentik state (export|import|backup)`."""
+    """Execute `agentik state (export|import|backup|migrate)`."""
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
     work_cwd = os.getcwd() if cwd is None else cwd
@@ -1966,9 +1929,24 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
     if err_msg or ns is None or not ns.subcommand:
         return _emit_error(
             t, SNAPSHOT_SCHEMA, "state", "usage",
-            err_msg or "expected subcommand: export, import or backup",
+            err_msg or "expected subcommand: export, import, backup or migrate",
             fix="agentik state --help", json_mode=json_mode, exit_code=2,
         )
+    schema = {"import": STATE_IMPORT_SCHEMA, "backup": STATE_BACKUP_SCHEMA,
+              "migrate": "agentik.state.migrate/1"}.get(ns.subcommand, SNAPSHOT_SCHEMA)
+    ctx.update(t=t, json_mode=json_mode, schema=schema, label="state " + ns.subcommand)
+    if ns.subcommand == "migrate":
+        try:
+            path = ns.db or state_db.default_path(env_map)
+            save = activation.activation_writer(env_map, path)
+        except state_db.Unavailable as exc:
+            return _emit_error(t, schema, "state migrate", exc.code,
+                               "run scripts/activate-store: " + exc.reason, json_mode=json_mode)
+        state_db.migrate(path, save)
+        if json_mode:
+            t.json({"schema": schema, "ok": True, "schema_version": state_db.SCHEMA_VERSION})
+        return 0
+    ns.db = ns.db or state_db.default_path(env_map)
     if ns.subcommand == "import":
         ctx.update(t=t, json_mode=json_mode)
         return _state_import(ns, ctx, env_map, now_ts, work_cwd)
@@ -2011,15 +1989,16 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
             "refused: %s must be a folder and %s a file" % (state_dir, snap_candidate),
             json_mode=json_mode, exit_code=2,
         )
-    db_path = ns.db or _default_db_path(env_map)
+    db_path = ns.db
     ctx.update(t=t, json_mode=json_mode, db=db_path, label="state export", schema=SNAPSHOT_SCHEMA,
                os_code="export_target_invalid")
     try:
         conn = _open_store(db_path, readonly=True)
     except state_db.StateError as exc:
         return _emit_error(
-            t, SNAPSHOT_SCHEMA, "state export", "store_unavailable", exc.reason,
-            fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+            t, SNAPSHOT_SCHEMA, "state export", exc.code, exc.reason,
+            fix="scripts/activate-store" if isinstance(exc, state_db.SchemaOld) else "agentik work import-rows",
+            json_mode=json_mode, exit_code=2,
         )
 
     # The whole file is rendered and measured before the one replace: no reader and no crash

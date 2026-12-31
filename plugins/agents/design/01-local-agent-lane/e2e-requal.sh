@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 cd "$(dirname "$0")"
 echo "=== keep-alive in server config ==="; grep -oE 'OLLAMA_KEEP_ALIVE:[^ ]*' ~/Library/Logs/ollama.log | tail -1

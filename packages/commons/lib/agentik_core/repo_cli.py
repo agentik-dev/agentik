@@ -91,17 +91,6 @@ def _make_term(out=None, err=None, env=None, flags: Optional[Dict[str, Any]] = N
     )
 
 
-def _default_db_path(env: Optional[Dict[str, str]] = None) -> str:
-    env_map = os.environ if env is None else env
-    if env_map.get("AGENTIK_STATE_DB"):
-        return os.path.expanduser(env_map["AGENTIK_STATE_DB"])
-    state_home = env_map.get("XDG_STATE_HOME")
-    if not state_home:
-        home = env_map.get("HOME") or os.path.expanduser("~")
-        state_home = os.path.join(home, ".local", "state")
-    return os.path.join(state_home, "agentik", "state.db")
-
-
 def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
                 *, fix: str = "", json_mode: bool = False, exit_code: int = 2,
                 extra: Optional[Dict[str, Any]] = None) -> int:
@@ -528,6 +517,8 @@ def _active_leases_for_repo(db_path: str, worktrees: Sequence[str], now: float) 
         return [], False
     try:
         conn = state_db.open(db_path, readonly=True)
+    except state_db.SchemaOld:
+        raise
     except (state_db.StateError, sqlite3.Error, OSError):
         return [], True
     leases: List[Dict[str, Any]] = []
@@ -876,7 +867,11 @@ def run_repo(argv: Sequence[str], *, out=None, err=None, env=None,
             fix="agentik repo --help", json_mode=json_mode, exit_code=2,
         )
 
-    db_path = ns.db or _default_db_path(env_map)
+    try:
+        db_path = ns.db or state_db.default_path(env_map)
+    except state_db.StateError as exc:
+        return _emit_error(t, REPO_SCHEMA, "repo " + ns.subcommand, exc.code, exc.reason,
+                           json_mode=json_mode, exit_code=2)
     product_repos = list(ns.product_repos or [])
 
     if ns.subcommand == "list":
@@ -894,6 +889,9 @@ def run_repo(argv: Sequence[str], *, out=None, err=None, env=None,
         for p in unique_paths:
             try:
                 repos.append(_inspect_repo(p, all_prods, db_path, now_ts, env=env_map))
+            except state_db.SchemaOld as exc:
+                return _emit_error(t, REPO_SCHEMA, "repo list", "store_unavailable",
+                                   exc.reason, json_mode=json_mode, exit_code=2)
             except repo_config.RepoConfigError as exc:
                 return _emit_error(
                     t, REPO_SCHEMA, "repo list", "invalid_config", str(exc),
@@ -916,6 +914,9 @@ def run_repo(argv: Sequence[str], *, out=None, err=None, env=None,
             )
         try:
             info = _inspect_repo(target_path, product_repos, db_path, now_ts, env=env_map)
+        except state_db.SchemaOld as exc:
+            return _emit_error(t, REPO_SCHEMA, "repo status", "store_unavailable",
+                               exc.reason, json_mode=json_mode, exit_code=2)
         except repo_config.RepoConfigError as exc:
             return _emit_error(
                 t, REPO_SCHEMA, "repo status", "invalid_config", str(exc),

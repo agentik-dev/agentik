@@ -182,7 +182,7 @@ class TestASecondWriter(Base):
         self.folder({} if done is None else {"k": si.row_md("k", done)})
 
     def writer(self):
-        conn = state_db.open(str(self.db))
+        conn = state_db.open(str(self.db), create=True)
         try:
             state_db.import_hq(conn, str(self.prod), WRITER_NOW, records_repo="proj",
                                identity=self.ident)

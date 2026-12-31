@@ -8,11 +8,15 @@
 # Every git call here runs in the scratch folder, never in the repo that holds this file.
 # Exit 0 when the case passes, 1 otherwise.
 set -u
+unset CDPATH
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
 site="$(cd "$(dirname "$0")/.." && pwd -P)"
 script="$(cd "$(dirname "${1:-$site/scripts/test-makefile}")" && pwd -P)/$(basename "${1:-$site/scripts/test-makefile}")"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 1
+tmp="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 1
+[[ $tmp == "$base"/agentik.?????????? && -d $tmp && ! -L $tmp && -O $tmp ]] || exit 1
+[[ "$(CDPATH= cd -- "$tmp" && pwd -P)" == "$tmp" ]] || exit 1
+trap 'rm -rf "${tmp:?}"' EXIT
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test
 : > "$tmp/gitconfig"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$tmp/gitconfig"

@@ -40,8 +40,19 @@
     function draw(upto) {
       var part = {};
       for (var k in ctx) part[k] = ctx[k];
-      part.out = all.slice(0, upto);
-      cards(part);
+      part.out = all.slice(shown, upto);
+      if (shown) {
+        // The cards renderer clears its host. Render only the new batch off
+        // screen and move those rows into the existing list, preserving focus.
+        part.host = document.createElement("div");
+        cards(part);
+        var batch = part.host.querySelector(".gb-cards");
+        var list = ctx.host.querySelector(".gb-cards");
+        while (batch.firstChild) list.appendChild(batch.firstChild);
+        ctx.host.querySelector(".ak-more").remove();
+      } else {
+        cards(part);
+      }
       shown = Math.min(upto, all.length);
       if (shown < all.length) {
         var p = document.createElement("p");
@@ -147,7 +158,12 @@
   }
 
   /* Fold the static list once the browse has drawn its table or cards. */
+  var listObserver;
   function foldStaticList() {
+    if (listObserver) {
+      listObserver.disconnect();
+      listObserver = null;
+    }
     var mount = document.querySelector('.gb-browse[data-page="sources"]');
     var list = document.querySelector(".ak-static-list");
     if (!mount || !list || list.dataset.akFolded) return;
@@ -172,8 +188,16 @@
       return true;
     };
     if (done()) return;
-    var obs = new MutationObserver(function () { if (done()) obs.disconnect(); });
-    obs.observe(mount, { childList: true, subtree: true });
+    // On a failed request the kit replaces the placeholder with plain text.
+    // Keep the static list visible and stop watching until the next page.
+    if (!window.MutationObserver) return;
+    listObserver = new MutationObserver(function () {
+      if (done() || !mount.childElementCount) {
+        listObserver.disconnect();
+        listObserver = null;
+      }
+    });
+    listObserver.observe(mount, { childList: true, subtree: true });
   }
 
   /* ---- Sidebars ------------------------------------------------------ */
@@ -387,13 +411,14 @@
       if (vb && vb.width > 0) return vb.width;
     }
     var hostStyle = host.style;
+    var previousWidth = hostStyle.width;
     var w1 = host.clientWidth, h1 = host.clientHeight;
     if (!w1 || !h1) return 0;
     hostStyle.width = Math.round(w1 * 0.5) + "px";
     var w2 = host.clientWidth, h2 = host.clientHeight;
     hostStyle.width = "6000px";
     var h3 = host.clientHeight;
-    hostStyle.width = "";
+    hostStyle.width = previousWidth;
     var ratio = (h1 - h2) / (w1 - w2);
     if (!(ratio > 0) || h3 <= h1 + 1) return w1;
     return Math.min((h3 - (h1 - w1 * ratio)) / ratio, 6000);
@@ -478,14 +503,15 @@
     });
   }
 
+  var diagrams;
   if (window.MutationObserver) {
-    new MutationObserver(function (records) {
+    diagrams = new MutationObserver(function (records) {
       records.forEach(function (r) {
         r.addedNodes.forEach(function (n) {
           if (n.nodeType === 1 && n.tagName === "DIV" && n.classList.contains("mermaid")) adoptDiagram(n);
         });
       });
-    }).observe(document.body, { childList: true, subtree: true });
+    });
   }
 
   /* ---- Each page ----------------------------------------------------- */
@@ -496,6 +522,10 @@
       groupBackrefs(root);
       glueCode(root);
       glueText(root);
+      if (diagrams) {
+        diagrams.disconnect();
+        diagrams.observe(root, { childList: true, subtree: true });
+      }
       wrapDiagrams(root);
       watchScrollers();
       foldStaticList();

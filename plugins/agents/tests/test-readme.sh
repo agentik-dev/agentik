@@ -7,8 +7,11 @@
 set -u
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$REPO/scripts/readme-render"
-D="$(mktemp -d)" || exit 2
-trap 'rm -rf "$D"' EXIT
+base="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)" || exit 2
+D="$(mktemp -d "$base/agentik.XXXXXXXXXX")" || exit 2
+[[ $D == "$base"/agentik.?????????? && -d $D && ! -L $D && -O $D ]] || exit 2
+[[ "$(CDPATH= cd -- "$D" && pwd -P)" == "$D" ]] || exit 2
+trap 'rm -rf "${D:?}"' EXIT
 pass=0; fail=0
 check() { if [ "$2" = 0 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $1"; fi; }
 
@@ -40,10 +43,32 @@ run() {  # the script on R with the fakes, plus the caller's assignments; sets r
     RESPEAK_PYTHON="$D/python" FAKE_LOG="$R/.fake-log" "$@" "$SCRIPT" --repo "$R" > "$D/out" 2>&1
   rc=$?
 }
+no_temps() {
+  local item
+  for item in "$R"/.readme-render.* "$R"/design/readme/.rendered.sha256.*; do
+    [[ ! -e $item && ! -L $item ]] || return 1
+  done
+  return 0
+}
 untouched() {  # README as it was, no sidecar, no temp file left
   [ "$(cat "$R/README.md")" = "# old README" ] && [ ! -e "$R/design/readme/rendered.sha256" ] &&
-    ! ls "$R"/.readme-render.* >/dev/null 2>&1
+    no_temps
 }
+
+"$SCRIPT" --repo > "$D/out" 2>&1
+check "missing directory exits 2" "$([ "$?" = 2 ]; echo $?)"
+grep -q -- '--repo needs a directory' "$D/out"
+check "missing directory gives usage" "$?"
+
+fresh
+printf 'previous stamp\n' > "$R/design/readme/rendered.sha256"
+printf '#!/bin/sh\necho partial\nexit 1\n' > "$D/shasum"
+chmod +x "$D/shasum"
+run PATH="$D:$PATH"
+check "failed stamp exits 2" "$([ "$rc" = 2 ]; echo $?)"
+check "failed stamp preserves sidecar" "$(grep -qx 'previous stamp' "$R/design/readme/rendered.sha256"; echo $?)"
+check "failed stamp preserves README" "$(grep -qx '# old README' "$R/README.md"; echo $?)"
+check "failed stamp leaves no temporary" "$(no_temps; echo $?)"
 
 # no renderer: exit 2, naming the install line, nothing written
 fresh; run RESPEAK_RENDER=
@@ -57,7 +82,7 @@ check "a render exits 0 (got $rc)" $([ "$rc" = 0 ]; echo $?)
 check "a render writes the fake's README" $(grep -q 'The fake renderer wrote this.' "$R/README.md"; echo $?)
 check "a render's sidecar passes shasum -c" $(cd "$R" && shasum -a 256 -c --status design/readme/rendered.sha256; echo $?)
 check "the renderer runs one level down, marked a helper" $(grep -q '^depth=1 helper=1$' "$R/.fake-log"; echo $?)
-check "a render leaves no temp file" $(! ls "$R"/.readme-render.* >/dev/null 2>&1; echo $?)
+check "a render leaves no temp file" $(no_temps; echo $?)
 
 # the renderer's 1 (the style gate): 1; its other exits: 2
 fresh; run FAKE_RENDER_RC=1

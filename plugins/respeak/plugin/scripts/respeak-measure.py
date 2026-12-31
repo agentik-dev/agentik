@@ -96,7 +96,6 @@ without it.
 import argparse
 import bisect
 import fnmatch
-import json
 import os
 import re
 import sys
@@ -110,6 +109,7 @@ import respeak_term  # noqa: E402
 
 try:
     import yaml
+    from respeak_yaml import read_yaml
 except ImportError:
     t = respeak_term.make_term()
     respeak_term.refuse(
@@ -181,14 +181,17 @@ def sentences(text: str):
     stub bullet, a label) stays below the noise floor."""
     prose = re.sub(r"^#+ .*$", "", text, flags=re.M)     # headings
     prose = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", prose)  # link targets
-    units, unit = [], []
+    units: list[list[str]] = []
+    unit: list[str] = []
     for line in prose.split("\n"):
         if not line.strip() or TABLE_ROW_RE.match(line):
-            units.append(unit); unit = []    # blank line or table row ends the unit
+            units.append(unit)
+            unit = []    # blank line or table row ends the unit
             continue
         item = LIST_ITEM_RE.match(line)
         if item:
-            units.append(unit); unit = []    # a list item is a unit of its own
+            units.append(unit)
+            unit = []    # a list item is a unit of its own
             line = line[item.end():]         # ... and its marker is not a word
         unit.append(line.strip())
     units.append(unit)
@@ -282,8 +285,7 @@ def sentence_window(text: str, start: int, end: int) -> str:
 
 
 def load_yaml(path):
-    with open(path) as f:
-        return yaml.safe_load(f) or {}
+    return read_yaml(path) or {}
 
 
 def rule_text(entry) -> str:
@@ -582,7 +584,9 @@ def join_docs(docs):
     several keeps the first one's place and fields, its entries in pack order;
     a category new to a later pack goes after the category before it there.
     A top-level list is concatenated; another key keeps its first value."""
-    out, names, cats = {}, [], {}
+    out: dict = {}
+    names: list[str] = []
+    cats: dict = {}
     for doc in docs:
         if not doc:
             continue
@@ -711,7 +715,7 @@ def scan_doc(text: str, corpus, allow_regexes):
     hit buckets, honoring gate.allow (skip the rule entirely) and the entry's
     own exceptions: (skip a match the exception excuses; see excused()). A
     suggest rule's bucket entry also lists each hit's text and sentence."""
-    hits = {"error": [], "warn": [], "density": [], "suggest": []}
+    hits: dict[str, list[dict[str, object]]] = {"error": [], "warn": [], "density": [], "suggest": []}
     bounds = Bounds(text)
     for cat, cdef in corpus["categories"].items():
         for e in cdef["entries"]:
@@ -802,7 +806,7 @@ def scan_text(text, corpus, allow_regexes, max_sentence_words):
 
     sents = list(sentences(text))
     lens = [len(s.split()) for s in sents]
-    over = [(l, s) for l, s in zip(lens, sents) if l > max_sentence_words]
+    over = [(length, s) for length, s in zip(lens, sents) if length > max_sentence_words]
     words = len(text.split())
     emdash = len(re.findall(" \u2014 ", text))
 
@@ -1130,7 +1134,7 @@ def main(argv=None):
                 if i:
                     print()
                 print_result(r, args.max_sentence_words, t=t)
-    except (OSError, yaml.YAMLError, SetupError) as e:
+    except (OSError, UnicodeError, RecursionError, yaml.YAMLError, SetupError) as e:
         respeak_term.refuse(t, "respeak-measure", f"respeak-measure: {e}",
                             fix="respeak-measure.py --help", exit_code=2)
         sys.exit(2)

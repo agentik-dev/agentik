@@ -530,7 +530,7 @@ def test_g3_three_of_the_four_are_refused(pub, capsys, name):
 def test_g3_the_store_takes_the_longer_result(pub, capsys, monkeypatch):
     db = pub.tmp / "store" / "state.db"
     db.parent.mkdir()
-    state_db.open(str(db)).close()
+    state_db.open(str(db), create=True).close()
     monkeypatch.setenv("AGENTIK_STATE_DB", str(db))
     components(pub, None)
     change(pub, "three/b")

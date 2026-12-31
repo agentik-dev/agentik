@@ -72,6 +72,7 @@ type Clock interface {
 
 // FS is the file system, as far as the relay reads and writes it.
 type FS interface {
+	ModTime(path string) (time.Time, error)
 	ReadFile(path string) ([]byte, error)
 	WriteFile(path string, data []byte, perm fs.FileMode) error
 	MkdirAll(path string, perm fs.FileMode) error

@@ -4,6 +4,7 @@ regex ever printed. Fixture strings are assembled at runtime, and the private
 list's regexes bracket a letter, so this file stays clean under the scan itself.
 Every term of the private list here is invented."""
 import json
+from functools import cached_property
 import os
 import random
 import re
@@ -68,25 +69,26 @@ def lf(group):
 
 
 class HygieneTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.repo = self.tmp.name
-        git(self.repo, "init", "-q")
+    @cached_property
+    def repo(self):
+        # Cases that build their own repo never need the full set of groups.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = tmp.name
+        git(repo, "init", "-q")
         for group, text in FIXTURES.items():
-            Path(self.repo, group + ".txt").write_text("clean\n" + text + "\n" + text + "\n")
-        Path(self.repo, "docs").mkdir()
-        Path(self.repo, "docs", "allowed.md").write_text(FIXTURES["sibling"] + "\n")
-        Path(self.repo, "docs", "deep").mkdir()
-        Path(self.repo, "docs", "deep", "x.md").write_text(FIXTURES["sibling"] + "\n")
-        Path(self.repo, "blob.bin").write_bytes(b"\0\1" + FIXTURES["lan"].encode())
-        Path(self.repo, "untracked.txt").write_text(FIXTURES["domain"] + "\n")
-        Path(self.repo, ".hygiene-allow").write_text(
+            Path(repo, group + ".txt").write_text("clean\n" + text + "\n" + text + "\n")
+        Path(repo, "docs").mkdir()
+        Path(repo, "docs", "allowed.md").write_text(FIXTURES["sibling"] + "\n")
+        Path(repo, "docs", "deep").mkdir()
+        Path(repo, "docs", "deep", "x.md").write_text(FIXTURES["sibling"] + "\n")
+        Path(repo, "blob.bin").write_bytes(b"\0\1" + FIXTURES["lan"].encode())
+        Path(repo, "untracked.txt").write_text(FIXTURES["domain"] + "\n")
+        Path(repo, ".hygiene-allow").write_text(
             "# comment\ndocs/*.md: sibling\nlan.txt: lan,home\n")
-        git(self.repo, "add", "--", *[p for p in os.listdir(self.repo)
+        git(repo, "add", "--", *[p for p in os.listdir(repo)
                                       if p not in (".git", "untracked.txt")])
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        return repo
 
     def json_result(self, *args):
         code, out, _ = run(self.repo, "--json", *args)
@@ -611,13 +613,11 @@ class PrivateListTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = self.tmp.name
         git(self.repo, "init", "-q", "-b", "main")
         Path(self.repo, "a.md").write_text("clean\n")
         self.commit("base")
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def commit(self, message):
         git(self.repo, "add", "-A")

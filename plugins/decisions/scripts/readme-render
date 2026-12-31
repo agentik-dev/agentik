@@ -7,8 +7,8 @@ renderer in technical mode, under the notes in design/readme/contract.txt:
      failure leaves an older one (a setup refusal writes nothing and keeps it);
      a path there that cannot go, such as a directory, is refused before any
      other write;
-  1. the status line, the first line under `## Status`, is rewritten in the
-     source: the manifest's version, today's date, the suite's collected count;
+  1. the status line, the first line under `## Status`, is set in a temporary
+     copy of the source with the manifest's version, today's date, the suite's collected count;
   2. respeak-render.sh writes a temp file in the repo as a marked helper (RESPEAK_DEPTH=1, CLAUDE_SESSION_DEPTH=d+1, CLAUDE_SESSION_HELPER=1, its `claude -p` with --max-turns; a set RESPEAK_DEPTH or d+1 over 2 refuses);
   3. the line under `## Status` becomes the source's again; then (packet d51)
      3a. with as many fenced code blocks as the source, each block of the render
@@ -19,8 +19,8 @@ renderer in technical mode, under the notes in design/readme/contract.txt:
      and the refused render is kept as .readme-refused.md as step 3 left it,
      before 3a and 3b, named on stderr;
      no other failure keeps a temp file;
-  5. the temp file moves over README.md, and the sidecar
-     design/readme/rendered.sha256 gets its two lines (source, README).
+  5. stage the verified README, checksum file and stamped source together.
+     A failed rename triggers a rollback of the preceding replacements.
 The plugin root is --plugin-root, else the one `decisions.speak.respeak_root`
 finds without RESPEAK_ROOT: the suite's sources, else the one respeak installed
 at scope user or managed beside --cache (packet fk4).
@@ -38,14 +38,13 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "plugin" / "lib"))
-from decisions import speak  # noqa: E402  the finder lives in the package
+from decisions import common, speak  # noqa: E402  the finder lives in the package
 
 SOURCE = "design/readme/source.md"
 CONTRACT = "design/readme/contract.txt"
@@ -85,7 +84,7 @@ def installed_root(cache):
 def status_index(lines, where):
     """The index of the first non-blank line under `## Status`."""
     for i, line in enumerate(lines):
-        if line.rstrip("\n") == "## Status":
+        if line.rstrip("\r\n") == "## Status":
             for j in range(i + 1, len(lines)):
                 if lines[j].strip():
                     return j
@@ -112,23 +111,22 @@ def status_line(repo):
         version, today, run.stdout.strip())
 
 
-def stamp_source(repo):
-    """Rewrite the source's status line; return it."""
-    path = repo / SOURCE
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+def stamped_source(repo, original):
+    """Return the stamped text and status line without touching the source."""
+    lines = original.splitlines(keepends=True)
     i = status_index(lines, SOURCE)
     if not lines[i].startswith("Status: version "):
         raise Refused("the line under `## Status` in %s is not a status line" % SOURCE)
-    lines[i] = status_line(repo)
-    path.write_text("".join(lines), encoding="utf-8")
-    return lines[i]
+    line = status_line(repo)
+    lines[i] = line.replace("\n", "\r\n") if lines[i].endswith("\r\n") else line
+    return "".join(lines), line
 
 
 def restore_status(out, line):
     """Make the line under `## Status` in the rendered file the source's again."""
     lines = out.read_text(encoding="utf-8").splitlines(keepends=True)
     lines[status_index(lines, "the render")] = line
-    out.write_text("".join(lines), encoding="utf-8")
+    common.write_text(out, "".join(lines))
 
 
 OPEN_FENCE = re.compile(r" {0,3}(`{3,}(?!.*`)|~{3,})")
@@ -219,10 +217,6 @@ def runner_wrapper(where, max_turns):
     return str(path)
 
 
-def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def render(args):
     repo = Path(args.repo).resolve()
     if os.environ.get("RESPEAK_DEPTH"):
@@ -239,15 +233,10 @@ def render(args):
         if not (repo / part).is_file():
             raise Refused("absent %s" % part)
     print("readme-render: respeak %s" % root, flush=True)
-    original = (repo / SOURCE).read_bytes()
-    try:
-        code = stamp_and_render(repo, root, python, args.max_rounds, depth, args.max_turns)
-    except BaseException:
-        (repo / SOURCE).write_bytes(original)
-        raise
-    if code != 0:
-        (repo / SOURCE).write_bytes(original)
-    return code
+    drop_refused(repo)
+    with tempfile.TemporaryDirectory(prefix=".readme-", dir=repo) as folder:
+        return stamp_and_render(repo, root, python, args.max_rounds, depth, args.max_turns,
+                                Path(folder))
 
 
 def drop_refused(repo):
@@ -259,12 +248,12 @@ def drop_refused(repo):
                       % (REFUSED, exc.strerror or exc))
 
 
-def repair(repo, out):
+def repair(source_path, out):
     """Steps 3a and 3b (packet d51 R1 to R3): the render's fenced code blocks become
     the source's, then what it appended after the document's end is cut; the
     verifier then reads the result. Returns the render as it was before them."""
     raw = out.read_text(encoding="utf-8")
-    source = (repo / SOURCE).read_text(encoding="utf-8")
+    source = source_path.read_text(encoding="utf-8")
     fixed, k = restore_fences(source, raw)
     if k:  # R4: one line per repair, only when it changed something
         print("readme-render: restored %d fenced code blocks from the source" % k,
@@ -279,23 +268,24 @@ def repair(repo, out):
     return raw
 
 
-def stamp_and_render(repo, root, python, max_rounds, depth, max_turns):
-    """Steps 0 to 5; the caller restores the source on any failure."""
-    drop_refused(repo)
-    line = stamp_source(repo)
+def stamp_and_render(repo, root, python, max_rounds, depth, max_turns, folder):
+    """Render and verify a private copy before replacing any tracked files."""
+    original = common.disk_text(repo / SOURCE)
+    stamped, line = stamped_source(repo, original)
+    source = folder / "source.md"
+    source.write_bytes(stamped.encode("utf-8"))
     print("readme-render: %s" % line.strip(), flush=True)
-    fd, tmp = tempfile.mkstemp(prefix=".readme-", suffix=".md", dir=repo)
-    os.close(fd)
-    out = Path(tmp)
-    wrap = tempfile.mkdtemp(prefix="readme-render-")
     env = dict(os.environ, RESPEAK_DEPTH="1", RESPEAK_PYTHON=python,
                CLAUDE_PLUGIN_ROOT=str(root))
     helper = dict(env, CLAUDE_SESSION_DEPTH=str(depth), CLAUDE_SESSION_HELPER="1",
-                  RESPEAK_RENDER_CMD=runner_wrapper(wrap, max_turns))
+                  RESPEAK_RENDER_CMD=runner_wrapper(folder, max_turns))
+    fd, tmp = tempfile.mkstemp(prefix=".readme-", suffix=".md", dir=repo)
+    os.close(fd)
+    out = Path(tmp)
     try:
         run = subprocess.run(
             ["bash", str(Path(root) / RENDER), "--mode", "technical",
-             "--source", SOURCE, "--out", str(out), "--contract", CONTRACT,
+             "--source", str(source), "--out", str(out), "--contract", CONTRACT,
              "--max-rounds", str(max_rounds)], cwd=repo, timeout=RENDER_WALL,
             env=helper)
         if run.returncode == 1:
@@ -304,9 +294,11 @@ def stamp_and_render(repo, root, python, max_rounds, depth, max_turns):
             return 1
         if run.returncode != 0:
             raise Refused("the renderer exited %d" % run.returncode)
+        if out.is_symlink():
+            raise Refused("renderer replaced its temporary output with a link")
         restore_status(out, line)
-        raw = repair(repo, out)
-        check = subprocess.run([python, str(Path(root) / VERIFY), SOURCE, str(out)],
+        raw = repair(source, out)
+        check = subprocess.run([python, str(Path(root) / VERIFY), str(source), str(out)],
                                cwd=repo, env=env, timeout=VERIFY_WALL)
         if check.returncode != 0:
             try:
@@ -319,20 +311,24 @@ def stamp_and_render(repo, root, python, max_rounds, depth, max_turns):
             print("readme-render: the refused render is %s; diff %s %s"
                   % (REFUSED, README, REFUSED), file=sys.stderr)
             raise Refused("the verifier refused the render (exit %d)" % check.returncode)
-        try:
-            os.replace(out, repo / README)
-        except OSError as exc:
-            raise Refused("the render cannot replace %s (%s)" % (README, exc.strerror or exc))
+        # commit_texts follows links. Never redirect a generated output to another file.
+        for name in (README, SIDECAR, SOURCE):
+            if (repo / name).is_symlink():
+                raise Refused("cannot publish through a link at %s" % name)
+        if common.disk_text(repo / SOURCE) != original or common.disk_text(source) != stamped:
+            raise Refused("source changed during rendering, retry with the current source")
+        rendered = out.read_bytes()
+        stamp = "%s  %s\n%s  %s\n" % (hashlib.sha256(stamped.encode("utf-8")).hexdigest(),
+                                       SOURCE, hashlib.sha256(rendered).hexdigest(), README)
+        common.commit_texts([(repo / README, rendered.decode("utf-8")), (repo / SIDECAR, stamp),
+                             (repo / SOURCE, stamped)],
+                            as_read=True)
     except subprocess.TimeoutExpired as exc:
         name = Path(exc.cmd[1]).name
         raise Refused("%s took over %d s" % (name, VERIFY_WALL if name == Path(VERIFY).name
                                              else RENDER_WALL))
     finally:
-        shutil.rmtree(wrap, ignore_errors=True)
-        if out.exists():
-            out.unlink()
-    (repo / SIDECAR).write_text("%s  %s\n%s  %s\n" % (
-        sha(repo / SOURCE), SOURCE, sha(repo / README), README), encoding="utf-8")
+        out.unlink(missing_ok=True)
     print("readme-render: wrote %s and %s" % (README, SIDECAR))
     return 0
 
@@ -349,7 +345,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return render(args)
-    except Refused as exc:
+    except (Refused, common.Refusal, OSError) as exc:
         print("readme-render: refused, %s" % exc, file=sys.stderr)
         return 2
 

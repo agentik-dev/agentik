@@ -17,6 +17,8 @@ import tempfile
 import threading
 import types as pytypes
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -96,8 +98,10 @@ class FloorTest(unittest.TestCase):
         self.assertEqual(p["budget_usd"], 10.0)
         self.assertEqual([s["grant_usd"] for s in p["shards"]], [5.0, 5.0])
         text = M.plan(p, lane())
-        self.assertIn("  raised to its floors: budget $9.99 to $10.00 (explore $5, the other "
-                      "types $10, a fable shard twice its type's)", text)
+        self.assertIn("  raised to its floors: budget $9.99 to $10.00 (mend $3, explore $5, "
+                      "review/analyze/implement/design $10, a fable shard twice its type's)", text)
+        with mock.patch.dict(T.FLOORS, {"mend": 4.0}):
+            self.assertIn("mend $4", M.plan(p, lane()))
         self.assertLess(text.index("raised"), text.index("  01 explore"))
 
     def test_max_shard_raised(self):
@@ -293,6 +297,28 @@ class MonthTest(unittest.TestCase):
             again = plan(tmp, job([sh("explore")], 5.0), lane(day=1e6, month=self.KEY), now=MID)
             self.assertEqual(codes(again), [("month.pace", None)])
         self.assertEqual(codes(plan_none(month=None)), [])
+
+    def test_simultaneous_month_marks_merge(self):
+        from apilane import month
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = roots_in(tmp)
+            reached = threading.Event()
+            both = threading.Barrier(2, action=reached.set, timeout=10)
+            flock = fcntl.flock
+
+            def together(fd, mode):
+                both.wait()
+                flock(fd, mode)
+
+            with mock.patch.object(fcntl, "flock", together), ThreadPoolExecutor(2) as workers:
+                jobs = [workers.submit(month.mark, roots, [level], now=MID) for level in (80, 100)]
+                for job in jobs:
+                    job.result()
+            self.assertTrue(reached.is_set())
+            with open(os.path.join(roots.state, month.SAID)) as fh:
+                self.assertEqual(json.load(fh)["said"], [80, 100])
 
     def test_80_and_100_once_a_day(self):
         from apilane import month

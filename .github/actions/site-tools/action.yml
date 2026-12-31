@@ -1,0 +1,19 @@
+name: Site tools
+description: Prepare the local site checks using the components in this revision
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libcairo2-dev libfreetype6-dev libffi-dev libjpeg-dev libpng-dev libz-dev pngquant
+    - shell: bash
+      working-directory: docs
+      run: |
+        python -m pip install -r requirements.txt
+        make npm
+        ./node_modules/.bin/playwright install --with-deps chromium

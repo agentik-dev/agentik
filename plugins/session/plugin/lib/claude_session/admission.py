@@ -310,7 +310,8 @@ def _rows(p: Path) -> list:
     except OSError:
         return []
     rows = []
-    for ln in text.splitlines():
+    # Unicode separators can occur inside JSON strings. Only physical newlines end a row.
+    for ln in text.split("\n"):
         try:
             r = json.loads(ln)
         except ValueError:
@@ -373,7 +374,13 @@ def _append(d: Path, lines: list) -> None:
                 f.seek(-1, os.SEEK_END)
                 if f.read(1) != b"\n":
                     data = b"\n" + data   # a torn tail never swallows this line
-        os.write(fd, data)
+        # The admission lock covers the entire batch, including any short writes.
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if not written:
+                raise OSError("admission ledger write made no progress")
+            view = view[written:]
     finally:
         os.close(fd)
 
@@ -1765,7 +1772,7 @@ def read_band(env):
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size > BAND_MAX:
                 return None
-            data = os.read(fd, BAND_MAX + 1)
+            data = store.read_up_to(fd, BAND_MAX + 1)
         finally:
             os.close(fd)
         if len(data) > BAND_MAX:
@@ -1967,7 +1974,7 @@ def api_records(folder) -> list:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode) or st.st_size > API_MAX:
                     continue
-                data = os.read(fd, API_MAX + 1)
+                data = store.read_up_to(fd, API_MAX + 1)
             finally:
                 os.close(fd)
             if len(data) <= API_MAX:
@@ -2067,7 +2074,7 @@ def api_spend(live) -> str | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > SPEND_MAX:
             return None
-        data = os.read(fd, SPEND_MAX + 1)
+        data = store.read_up_to(fd, SPEND_MAX + 1)
         return data.decode("utf-8") if len(data) <= SPEND_MAX else None
     except (OSError, ValueError):
         return None

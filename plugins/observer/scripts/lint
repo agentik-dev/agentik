@@ -1,0 +1,32 @@
+"""Compile into private temporary storage and run the available offline linters."""
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="observer-lint-") as tmp:
+        subprocess.run([sys.executable, "-m", "compileall", "-q", "observer", "tests", "features"],
+                       env=dict(os.environ, PYTHONPYCACHEPREFIX=tmp), check=True)
+        if importlib.util.find_spec("pyflakes"):
+            subprocess.run([sys.executable, "-m", "pyflakes", "observer", "tests", "features/steps"], check=True)
+        else:
+            print("lint: pyflakes absent, Python compile only")
+        if not shutil.which("tsc"):
+            print("lint: no tsc, offline band type and lifecycle checks unrun")
+            return
+        subprocess.run(["tsc", "--noEmit", "-p", "plugin"], check=True, timeout=60)
+        if not shutil.which("node"):
+            print("lint: no node, offline band lifecycle checks unrun")
+            return
+        subprocess.run(["tsc", "-p", "plugin", "--noEmit", "false", "--outDir", tmp,
+                        "--module", "commonjs", "--jsx", "react", "--jsxFactory", "h"], check=True, timeout=60)
+        subprocess.run(["node", "tests/band_lifecycle.mjs", os.path.join(tmp, "band.js")],
+                       check=True, timeout=60)
+
+
+if __name__ == "__main__":
+    main()

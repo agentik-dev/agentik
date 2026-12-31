@@ -1,6 +1,7 @@
 package effects
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,7 +14,7 @@ import (
 // TestAR20_3_LsRemoteTimesOut is ADV11-16: an ls-remote whose transport
 // stalls (a fake ssh that sleeps, and a grandchild of it) returns an error
 // within its timeout, and its whole process group is gone after. No
-// network: lsRemoteSSH is the fake (AR22 act 1), the host never resolved.
+// network: ssh is the fake (AR22 act 1), the host never resolved.
 func TestAR20_3_LsRemoteTimesOut(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -24,12 +25,7 @@ func TestAR20_3_LsRemoteTimesOut(t *testing.T) {
 	if err := os.WriteFile(ssh, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	was0 := lsRemoteSSH // AR22 act 1: LsRemote's ssh is its own, never the env's
-	lsRemoteSSH = ssh
-	t.Cleanup(func() { lsRemoteSSH = was0 })
-	was := LsRemoteTimeout
-	LsRemoteTimeout = 400 * time.Millisecond
-	t.Cleanup(func() { LsRemoteTimeout = was })
+	timeout := 400 * time.Millisecond
 
 	// A loaded machine may take the whole timeout to start git's ssh; the
 	// timeout then still held, and the attempt is made again (AR35): until
@@ -46,17 +42,20 @@ func TestAR20_3_LsRemoteTimesOut(t *testing.T) {
 	}
 	deadline := time.Now().Add(time.Minute)
 	for attempt := 1; ; attempt++ {
-		guard := 10 * LsRemoteTimeout
+		guard := 10 * timeout
 		done := make(chan error, 1)
 		start := time.Now()
-		go func() { _, err := (OSGit{}).LsRemote(dir, "ssh://relay.invalid/x.git"); done <- err }()
+		go func() {
+			_, err := readRemote(context.Background(), dir, "ssh://relay.invalid/x.git", ssh, timeout)
+			done <- err
+		}()
 		select {
 		case err := <-done:
 			if err == nil || !strings.Contains(err.Error(), "timed out") {
 				t.Fatalf("LsRemote = %v, want a timeout", err)
 			}
 			if took := time.Since(start); took > guard {
-				t.Fatalf("LsRemote took %s, its timeout %s", took, LsRemoteTimeout)
+				t.Fatalf("LsRemote took %s, its timeout %s", took, timeout)
 			}
 		case <-time.After(2 * guard):
 			t.Fatalf("LsRemote still running after %s: no timeout", 2*guard)
@@ -66,8 +65,8 @@ func TestAR20_3_LsRemoteTimesOut(t *testing.T) {
 		} else if time.Now().After(deadline) {
 			t.Fatalf("the fake ssh never wrote its grandchild in %d attempts over a minute: %v", attempt, err)
 		}
-		t.Logf("attempt %d: the fake ssh did not stall inside a timeout of %s", attempt, LsRemoteTimeout)
-		LsRemoteTimeout = min(2*LsRemoteTimeout, 6400*time.Millisecond)
+		t.Logf("attempt %d: the fake ssh did not stall inside a timeout of %s", attempt, timeout)
+		timeout = min(2*timeout, 6400*time.Millisecond)
 	}
 	for _, name := range []string{"child", "grandchild"} {
 		pid, err := pidIn(name)

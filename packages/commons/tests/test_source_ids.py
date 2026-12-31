@@ -458,11 +458,11 @@ class TestI5DryRun(Fixture):
 
     def test_i5_a_dry_run_does_not_move_an_older_store(self):
         self.schema1([["open"]])
-        before = self.db.read_bytes()
-        self.assertEqual(self.verb("--dry-run")[0], 0)
+        before = state_db.digest(self.raw())
+        self.refused(flags=("--dry-run",), code="store_unavailable")
         self.row("beta", row_md("beta", done_line=False))
-        self.refused("history/rows/beta/row.md", flags=("--dry-run",))
-        self.assertEqual(self.db.read_bytes(), before)
+        self.refused(flags=("--dry-run",), code="store_unavailable")
+        self.assertEqual(state_db.digest(self.raw()), before)
         self.assertEqual(self.raw().execute("SELECT max(version) FROM schema_version").fetchone(),
                          (1,))
 

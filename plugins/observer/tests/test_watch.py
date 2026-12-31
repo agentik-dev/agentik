@@ -15,7 +15,7 @@ import tracemalloc
 import unittest
 from unittest import mock
 
-from observer import cli, record, report, verdict, watch
+from observer import cli, guard, record, report, verdict, watch
 from observer.agentik_term import term
 from tests import kit
 
@@ -41,6 +41,103 @@ def block(screen, title):
     start = lines.index(title) + 1
     end = lines.index("", start) if "" in lines[start:] else len(lines)
     return lines[start:end]
+
+
+class TestInteractiveInput(unittest.TestCase):
+    def test_closed_pipe_ends_after_one_read_and_restores_terminal(self):
+        args = cli.build_parser().parse_args(["watch", "--every", "60"])
+        fd, writer = os.pipe()
+        os.close(writer)
+        attrs = ["saved"]
+        out = Terminal()
+        real_read = os.read
+        reads = []
+
+        def read(handle, count):
+            if handle == fd:
+                reads.append(handle)
+                self.assertEqual(len(reads), 1, "repeated read after EOF")
+            return real_read(handle, count)
+
+        def tick(args, now, previous, state):
+            state["cursor_hidden"] = True
+            return {}, [], []
+
+        with os.fdopen(fd, "rb") as pipe, \
+             mock.patch("sys.stdin", pipe), \
+             contextlib.redirect_stdout(out), \
+             mock.patch.object(watch, "resolve_mode", return_value=mock.Mock(prompt=True)), \
+             mock.patch.object(watch, "tick", side_effect=tick) as sample, \
+             mock.patch.object(watch.termios, "tcgetattr", return_value=attrs), \
+             mock.patch.object(watch.termios, "tcsetattr") as restore, \
+             mock.patch.object(watch.tty, "setcbreak"), \
+             mock.patch.object(watch.os, "read", side_effect=read):
+            self.assertEqual(watch.run(args), 0)
+        self.assertEqual(reads, [fd])
+        sample.assert_called_once()
+        restore.assert_called_once_with(fd, watch.termios.TCSADRAIN, attrs)
+        self.assertEqual(out.getvalue(), watch.SHOW_CURSOR)
+
+    def test_incomplete_escape_and_arrow_keys(self):
+        for raw, key in ((b"\x1b[A", "\x1b[A"), (b"\x1bOB", "\x1bOB"), (b"\x1b", None), (b"\x1b[", None)):
+            with self.subTest(raw=raw):
+                fd, writer = os.pipe()
+                with os.fdopen(fd, "rb"), os.fdopen(writer, "wb") as send:
+                    send.write(raw)
+                    send.close()
+                    if key:
+                        self.assertEqual(watch._read_tty_key(fd), key)
+                    else:
+                        with self.assertRaises(EOFError):
+                            watch._read_tty_key(fd)
+
+    def test_failed_cbreak_restores_terminal_before_noninteractive_tick(self):
+        args = cli.build_parser().parse_args(["watch"])
+        master, slave = os.openpty()
+        with os.fdopen(master, "wb"), os.fdopen(slave, "rb") as tty:
+            def settings():
+                attrs = watch.termios.tcgetattr(slave)
+                # BSD sets PENDIN when canonical mode resumes without flushing.
+                attrs[3] &= ~getattr(watch.termios, "PENDIN", 0)
+                return attrs
+
+            before = settings()
+            setcbreak = watch.tty.setcbreak
+
+            def fail(fd):
+                setcbreak(fd)
+                raise OSError("interrupted")
+
+            def tick(args, now, previous, state):
+                self.assertEqual(settings(), before)
+                self.assertFalse(state["interactive"])
+                self.assertFalse(state["view"].interactive)
+                return {}, [], []
+
+            with mock.patch("sys.stdin", tty), contextlib.redirect_stdout(Terminal()), \
+                    mock.patch.object(watch, "resolve_mode", return_value=mock.Mock(prompt=True)), \
+                    mock.patch.object(watch.tty, "setcbreak", side_effect=fail), \
+                    mock.patch.object(watch, "tick", side_effect=tick), \
+                    mock.patch.object(watch, "sleep", side_effect=KeyboardInterrupt) as sleep:
+                self.assertEqual(watch.run(args), 0)
+            sleep.assert_called_once_with(args.every)
+            self.assertEqual(settings(), before)
+
+    def test_idle_timeout_waits_for_next_tick(self):
+        args = cli.build_parser().parse_args(["watch", "--ticks", "2"])
+        with mock.patch.object(watch, "tick", return_value=({}, [], [])) as tick, \
+                mock.patch.object(watch, "sleep") as sleep:
+            self.assertEqual(watch.run(args, read_key=lambda remaining: None), 0)
+        self.assertEqual(tick.call_count, 2)
+        sleep.assert_called_once()
+
+    def test_quit_does_not_wait(self):
+        args = cli.build_parser().parse_args(["watch", "--ticks", "2"])
+        with mock.patch.object(watch, "tick", return_value=({}, [], [])) as tick, \
+                mock.patch.object(watch, "sleep") as sleep:
+            self.assertEqual(watch.run(args, read_key=lambda remaining: "q"), 0)
+        tick.assert_called_once()
+        sleep.assert_not_called()
 
 
 class TestWatch(kit.FixtureCase):
@@ -361,13 +458,26 @@ class TestWatch(kit.FixtureCase):
                 raise ValueError("year must be in 1..9999")
             return real(*args)
 
-        with mock.patch.object(watch, "sleep") as _sleep, \
+        with mock.patch.object(watch, "sleep"), \
                 mock.patch.object(watch.record, "sightings", side_effect=once):
             code, out, err = self.cli("watch", "--every", "60", "--ticks", "3", *self.hooks())
         self.assertEqual(code, 0, err)
         self.assertEqual(err.splitlines(), ["watch: read 2 failed: ValueError: year must be in 1..9999; next in 60 s"])
         self.assertTrue(screens(out)[-1].startswith("Observer 12:02 "), out[-300:])
         self.assertIn("read 3 \u00b7", header(screens(out)[-1]))
+
+    def test_first_record_failure_exits_one_with_doctor_remedy(self):
+        for error in (guard.GuardError("outside"), OSError("full")):
+            with self.subTest(error=error), mock.patch.object(record, "append", side_effect=error):
+                code, out, err, calls = self.watch()
+                self.assertEqual((code, out, calls), (1, "", []))
+                self.assertIn("agentik-observer doctor", err)
+
+    def test_first_usage_error_exits_two(self):
+        with mock.patch.object(watch, "tick", side_effect=cli.UsageError("bad input")):
+            code, out, err, calls = self.watch()
+        self.assertEqual((code, out, calls), (2, "", []))
+        self.assertIn("agentik-observer watch --help", err)
 
     def test_a_first_read_that_fails_exits_3(self):
         os.rename(self.session_root, self.session_root + ".away")

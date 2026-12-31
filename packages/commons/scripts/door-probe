@@ -20,7 +20,7 @@ that `install` reaches (its rules and, through the prerequisites as written,
 theirs) is one `make -n` would run (it starts with `+` after any `@` or `-`, or
 holds `$(MAKE)` or `${MAKE}`), or when that reach cannot be read (a reached
 target or prerequisite holds `$` or `%`, or a makefile has an include line).
-Each writer and `make -n` run as `env -i HOME=<a temp folder>
+Each writer and `make -n` run in a fresh environment with `HOME=<a temp folder>
 PATH=/usr/bin:/bin TMPDIR=<under it>`, a fresh P for each case, under a wall of
 20 s that kills its process group.
 
@@ -55,7 +55,10 @@ USAGE = "usage: door-probe [--code DIR] [--rounds N] [--keep]"
 ROOT = Path(__file__).resolve().parents[1]
 DOOR = ROOT / "bin" / "agentik"
 SYSTEM = "/usr/bin:/bin"
-GIT, MAKE = "/usr/bin/git", "/usr/bin/make"
+# Preserve the clean system search first. A host without a system tool can supply
+# its absolute path through the caller's PATH without exporting that PATH to writers.
+GIT = shutil.which("git", path=SYSTEM) or shutil.which("git")
+MAKE = shutil.which("make", path=SYSTEM) or shutil.which("make")
 WALL = float(os.environ.get("DOOR_PROBE_WALL") or 20)  # tests shorten it; by hand it is 20 s
 MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
 # a recipe line make -n runs: it starts with + after any @, - or blanks, or holds $(MAKE) or
@@ -65,18 +68,17 @@ INCLUDE = re.compile(r"\A *(?:-include|sinclude|include)(?:[ \t]|\Z)")
 DEFINE = re.compile(r"\A *(?:(?:override|export) +)*define(?:[ \t]|\Z)")
 ENDEF = re.compile(r"\A *endef(?:[ \t]|\Z)")
 VERSION = re.compile(rb"^VERSION=(.*)$", re.M)
-FAILS = []
-
-
-def say(checkout, writer, case, kind, text):
-    print("%-22s %-9s %-7s %-4s %s" % (checkout, writer, case, kind, text), flush=True)
-    if kind == "FAIL":
-        FAILS.append((checkout, writer, case))
 
 
 class Probe:
     def __init__(self, t, rounds):
         self.t, self.rounds, self.n = t, rounds, 0
+        self.failures = []
+
+    def say(self, checkout, writer, case, kind, text):
+        print("%-22s %-9s %-7s %-4s %s" % (checkout, writer, case, kind, text), flush=True)
+        if kind == "FAIL":
+            self.failures.append((checkout, writer, case))
 
     def fresh(self, what):
         self.n += 1
@@ -93,11 +95,11 @@ class Probe:
 
     def start(self, argv, cwd, env):
         """The process, in a group of its own, its output to a file under T."""
-        out = open(str(self.fresh("out") / "out"), "wb")
-        cmd = ["/usr/bin/env", "-i"] + ["%s=%s" % kv for kv in env.items()] + list(argv)
-        proc = subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=out,
-                                stderr=subprocess.STDOUT, start_new_session=True)
-        proc.log = out
+        log = self.fresh("out") / "out"
+        with log.open("wb") as out:
+            proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        proc.log = log
         return proc
 
     @staticmethod
@@ -112,9 +114,7 @@ class Probe:
         except OSError:
             pass
         proc.wait()
-        proc.log.close()
-        with open(proc.log.name, "rb") as fh:
-            return code, fh.read().decode("utf-8", "replace")
+        return code, proc.log.read_bytes().decode("utf-8", "replace")
 
     def run(self, argv, cwd, **more):
         return self.finish(self.start(argv, cwd, self.env(**more)), time.monotonic() + WALL)
@@ -323,24 +323,24 @@ def cases(p, name, w, twin):
     prefix, path = prefix_with(p, kept)
     code, _ = p.run(w.argv(prefix), w.clone)
     if code is None:
-        say(name, w.label, "kept", "FAIL", "hangs past %d s" % WALL)
+        p.say(name, w.label, "kept", "FAIL", "hangs past %d s" % WALL)
     elif path.is_file() and not path.is_symlink() and path.read_bytes() == kept:
-        say(name, w.label, "kept", "ok", "the newer door kept byte for byte (exit %d)" % code)
+        p.say(name, w.label, "kept", "ok", "the newer door kept byte for byte (exit %d)" % code)
     else:
-        say(name, w.label, "kept", "FAIL", "put back to %s (exit %d)" % (what_is(path), code))
+        p.say(name, w.label, "kept", "FAIL", "put back to %s (exit %d)" % (what_is(path), code))
 
     prefix, path = prefix_with(p)
     code, _ = p.run(w.argv(prefix), w.clone)
     if code is not None and path.is_file() and os.access(str(path), os.X_OK):
-        say(name, w.label, "absent", "ok", "written, executable, %s (exit %d)" % (what_is(path), code))
+        p.say(name, w.label, "absent", "ok", "written, executable, %s (exit %d)" % (what_is(path), code))
     else:
-        say(name, w.label, "absent", "FAIL", "hangs" if code is None else
+        p.say(name, w.label, "absent", "FAIL", "hangs" if code is None else
             "%s after it, exit %d" % ("not executable" if path.is_file() else what_is(path), code))
 
     prefix, path = prefix_with(p, fifo=True)
     began = time.monotonic()
     code, _ = p.run(w.argv(prefix), w.clone)
-    say(name, w.label, "fifo", "note", "hangs; killed at %d s" % WALL if code is None else
+    p.say(name, w.label, "fifo", "note", "hangs; killed at %d s" % WALL if code is None else
         "back in %.1f s, exit %d, %s left" % (time.monotonic() - began, code, what_is(path)))
 
     raw = with_version(kept, b"0.2.0\xff")
@@ -348,26 +348,30 @@ def cases(p, name, w, twin):
     code, out = p.run(w.argv(prefix), w.clone, LC_ALL="en_US.UTF-8")
     after = path.read_bytes() if path.is_file() else None
     if code == 0 and "Traceback" not in out and after == raw:
-        say(name, w.label, "raw", "note", "exit 0, no Traceback, the bytes kept")
+        p.say(name, w.label, "raw", "note", "exit 0, no Traceback, the bytes kept")
     else:
         did = ["hangs" if code is None else "exit %d" % code]
         did += ["a Traceback"] if "Traceback" in out else []
         did += [] if after == raw else ["the door now %s" % what_is(path)]
-        say(name, w.label, "raw", "note", ", ".join(did))
+        p.say(name, w.label, "raw", "note", ", ".join(did))
 
     if twin is None:
-        say(name, w.label, "race", "note", "no second clone; not raced")
+        p.say(name, w.label, "race", "note", "no second clone; not raced")
         return
     below = hung = 0
     for _ in range(p.rounds):
         prefix, path = prefix_with(p, with_version(kept, b"0.0.9"))
-        procs = [p.start(x.argv(prefix), x.clone, p.env()) for x in (w, twin)]
-        deadline = time.monotonic() + WALL
-        codes = [p.finish(proc, deadline)[0] for proc in procs]
+        procs = []
+        try:
+            for writer in (w, twin):
+                procs.append(p.start(writer.argv(prefix), writer.clone, p.env()))
+        finally:
+            deadline = time.monotonic() + (WALL if len(procs) == 2 else 0)
+            codes = [p.finish(proc, deadline)[0] for proc in procs]
         hung += codes.count(None)
         ver = order(version_of(path.read_bytes())) if path.is_file() else None
         below += ver is None or ver < (0, 9, 0)
-    say(name, w.label, "race", "note", "%d of %d rounds ended below 0.9.0%s" % (
+    p.say(name, w.label, "race", "note", "%d of %d rounds ended below 0.9.0%s" % (
         below, p.rounds, "; %d writers hung" % hung if hung else ""))
 
 
@@ -435,11 +439,11 @@ def probe(p, code):
             continue
         clone = p.t / "code" / name
         if not p.git("clone", "-q", "--branch", "main", str(src), str(clone))[0]:
-            say(name, "-", "-", "note", "the clone at main failed; not probed")
+            p.say(name, "-", "-", "note", "the clone at main failed; not probed")
             continue
         ws, note = writers(p, clone / sub if sub else clone)
         if note:
-            say(name, "make", "-", "note", note)
+            p.say(name, "make", "-", "note", note)
         for w in ws:
             found += 1
             cases(p, name, w, newer_twin(p, src, name, w, sub))
@@ -465,22 +469,30 @@ def main(argv):
             sys.stderr.write(USAGE + "\n")
             return 2
     code = code or os.environ.get("AGENTIK_CODE")
+    missing = [name for name, path in (("git", GIT), ("make", MAKE), (str(DOOR), DOOR))
+               if not path or not os.access(path, os.X_OK)]
+    if missing:
+        sys.stderr.write("door-probe: missing %s\n" % ", ".join(missing))
+        return 2
     rows = None if code else components(main_checkout())
     code = Path(code) if code else (rows if rows is not None else main_checkout().parent)
-    missing = [x for x in (GIT, MAKE, str(DOOR)) if not os.access(x, os.X_OK)]
-    if missing or not (isinstance(code, list) or code.is_dir()):
-        sys.stderr.write("door-probe: missing %s\n" % ", ".join(missing or [str(code)]))
+    if not (isinstance(code, list) or code.is_dir()):
+        sys.stderr.write("door-probe: missing %s\n" % code)
         return 2
     t = Path(tempfile.mkdtemp(prefix="door-probe-")).resolve()
     try:
-        probe(Probe(t, rounds), code)
+        current = Probe(t, rounds)
+        probe(current, code)
+    except OSError as exc:
+        sys.stderr.write("door-probe: %s\n" % exc)
+        return 2
     finally:
         if keep:
             print("door-probe: kept %s" % t, flush=True)
         else:
             shutil.rmtree(str(t), ignore_errors=True)
-    if FAILS:
-        print("door-probe: stop: %d failed" % len(FAILS))
+    if current.failures:
+        print("door-probe: stop: %d failed" % len(current.failures))
         return 1
     print("door-probe: go")
     return 0

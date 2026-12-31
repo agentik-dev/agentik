@@ -122,13 +122,12 @@ def refusals(err):
 
 class Fixture(unittest.TestCase):
     def setUp(self):
-        self.tmps = []
         self.fresh()
 
     def fresh(self, folder="widget"):
         """A clone level with its upstream, holding every record name, and a holder repo."""
         tmp = tempfile.TemporaryDirectory()
-        self.tmps.append(tmp)
+        self.addCleanup(self.remove_fixture, tmp)
         self.top = os.path.realpath(tmp.name)
         self.origin = os.path.join(self.top, "remotes", "widget.git")
         self.clone = os.path.join(self.top, "work", folder)
@@ -150,12 +149,14 @@ class Fixture(unittest.TestCase):
         commit(self.holder, push=False)
         self.dest = os.path.join(self.holder, "repos", folder)
 
-    def tearDown(self):
-        for tmp in self.tmps:
-            for base, dirs, _ in os.walk(tmp.name):
-                for name in dirs:
-                    os.chmod(os.path.join(base, name), 0o755)
-            tmp.cleanup()
+    @staticmethod
+    def remove_fixture(tmp):
+        for base, dirs, _ in os.walk(tmp.name):
+            for name in dirs:
+                path = os.path.join(base, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o755)
+        tmp.cleanup()
 
     def args(self, go=False, repo=None, holder=None):
         return ["--repo", repo or self.clone, "--holder", holder or self.holder] + (
@@ -163,6 +164,27 @@ class Fixture(unittest.TestCase):
 
 
 class DryRunTest(Fixture):
+    def test_reads_declarations_without_running_scanner(self):
+        scanner = Path(self.clone, "scripts/hygiene")
+        with scanner.open("a", encoding="utf-8") as stream:
+            stream.write("\nfrom pathlib import Path\nPath(__file__).with_name('ran').touch()\n")
+        commit(self.clone)
+        before = snapshot(self.clone, self.holder)
+        code, _, err = run(*self.args())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(snapshot(self.clone, self.holder), before)
+
+    def test_refuses_computed_declaration_before_writing(self):
+        scanner = Path(self.clone, "scripts/hygiene")
+        source = scanner.read_text(encoding="utf-8")
+        scanner.write_text(source.replace("RECORD_DIRS = (", "RECORD_DIRS = () + ("), encoding="utf-8")
+        commit(self.clone)
+        before = snapshot(self.clone, self.holder)
+        code, _, err = run(*self.args())
+        self.assertEqual(code, 2, err)
+        self.assertIn("matching literal RECORD_DIRS", err)
+        self.assertEqual(snapshot(self.clone, self.holder), before)
+
     def test_dry_run_lists_and_writes_nothing(self):
         before = snapshot(self.clone, self.holder)
         code, out, err = run(*self.args())
@@ -269,9 +291,45 @@ class FolderNameTest(Fixture):
 
 
 class NamesTest(unittest.TestCase):
+    def test_only_single_literal_declarations_match(self):
+        cut = load("records_cut_names", SCRIPT)
+        dirs = f"RECORD_DIRS = {cut.RECORD_DIRS!r}\n"
+        files = f"RECORD_FILES = {cut.RECORD_FILES!r}\n"
+        live = "LIVE_FILE = '.hygiene-live'\n"
+        referenced = files.replace("'.hygiene-live'", "LIVE_FILE")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "scanner")
+            for label, source, matches in [
+                    ("match", dirs + files, True),
+                    ("scanner", live + dirs + referenced, True),
+                    ("missing constant", dirs + referenced, False),
+                    ("late constant", dirs + referenced + live, False),
+                    ("repeated constant", live + dirs + referenced + live, False),
+                    ("computed constant", "LIVE_FILE = name()\n" + dirs + referenced, False),
+                    ("wrong constant", "LIVE_FILE = 'wrong'\n" + dirs + referenced, False),
+                    ("missing", files, False),
+                    ("mismatch", dirs + "RECORD_FILES = ()", False),
+                    ("conditional", dirs + files + "if flag: RECORD_FILES = ()", False),
+                    ("duplicate", dirs + files + files, False),
+                    ("delete", dirs + files + "del RECORD_FILES", False),
+                    ("update", dirs + files + "RECORD_DIRS += ()", False),
+                    ("dynamic", dirs + "RECORD_FILES = names()", False),
+                    ("malformed", dirs + "(", False)]:
+                with self.subTest(label):
+                    path.write_text(source, encoding="utf-8")
+                    self.assertEqual(cut.same_names(path), matches)
+
+            path.write_bytes(b"\xff")
+            self.assertFalse(cut.same_names(path))
+            path.write_text(dirs + files, encoding="utf-8")
+            link = Path(tmp, "link")
+            link.symlink_to(path)
+            self.assertFalse(cut.same_names(link))
+
     def test_the_names_are_the_scanners(self):
         cut = load("records_cut_rc0", SCRIPT)
         scanner = load("hygiene_rc0", SCANNER)
+        self.assertTrue(cut.same_names(SCANNER))
         self.assertEqual(cut.RECORD_DIRS, scanner.RECORD_DIRS)
         self.assertEqual(cut.RECORD_FILES, scanner.RECORD_FILES)
         for path in list(RECORDS) + list(KEEP) + ["History/x.md", "Design/Packets/p.md",
@@ -452,7 +510,8 @@ class RefusalTest(Fixture):
         names = [case[0] for case in self.cases()]
         for index, name in enumerate(names):
             with self.subTest(name):
-                self.fresh()
+                if index:
+                    self.fresh()
                 _, setup, words = self.cases()[index]
                 got = setup() or (None, None)
                 repo, holder = got if isinstance(got, tuple) else (None, None)

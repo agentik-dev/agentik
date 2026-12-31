@@ -35,12 +35,34 @@ def verify(repo):
 class SyncTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = os.path.join(self.tmp.name, "tool repo")
         os.mkdir(self.repo)
         subprocess.run(["git", "-C", self.repo, "init", "-q"], check=True)
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def test_stages_removed_on_command_failure(self):
+        for command in ("cp", "chmod", "mv", "shasum"):
+            with self.subTest(command=command):
+                directory = Path(self.tmp.name, command)
+                directory.mkdir()
+                target = directory / "tool repo"
+                subprocess.run(["git", "init", "-q", str(target)], check=True)
+                double = directory / command
+                double.write_text("#!/bin/sh\nexit 17\n")
+                double.chmod(0o755)
+                env = dict(os.environ, PATH=str(directory) + os.pathsep + os.environ["PATH"])
+                proc = subprocess.run(["sh", str(SYNC), str(target)], env=env, capture_output=True)
+                self.assertEqual(proc.returncode, 17, proc.stderr)
+                self.assertEqual(list(target.rglob(".*.sync.*")), [])
+                self.assertFalse((target / "scripts/vendored.sha256").exists())
+
+    def test_destination_directory_never_receives_a_staging_file(self):
+        dest = Path(self.repo, "scripts/agentik")
+        dest.mkdir(parents=True)
+        code, _, err = sync(self.repo)
+        self.assertEqual(list(dest.iterdir()), [])
+        self.assertEqual(code, 2, err)
+        self.assertFalse(Path(self.repo, "scripts/vendored.sha256").exists())
 
     def test_copies_and_pin_file(self):
         code, out, err = sync(self.repo)

@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 cd "$(dirname "$0")"
 until ! pgrep -f live2.sh >/dev/null; do sleep 3; done

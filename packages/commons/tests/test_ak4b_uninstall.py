@@ -11,9 +11,7 @@ import signal
 import stat
 import sys
 import threading
-import time
 import unittest
-from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -386,7 +384,7 @@ class Uninstall(Base):
             t = threading.Thread(target=waiter, daemon=True)
             t.start()
             self.assertTrue(waiting.wait(scaled(10)))
-            time.sleep(0.3)
+            # The waiter has opened the old inode before calling flock.
             os.unlink(os.path.join(share, ".lock"))    # what uninstall does under its lock
             first.close()
             t.join(scaled(10))

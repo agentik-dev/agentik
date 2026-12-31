@@ -30,7 +30,7 @@ import re
 
 import reqlint
 
-from . import config
+from . import config, journal, options
 
 SCHEMA = "agentik.spec.intake/1"
 CLASSES = ("removed", "added", "reworded", "group changed", "held", "released", "unchanged")
@@ -352,7 +352,10 @@ def take_in(folder, copy, log, data, line):
         try:
             view = memoryview(data)
             while view:
-                view = view[os.write(fd, view):]
+                written = os.write(fd, view)
+                if not written:
+                    raise OSError("the frozen copy was written short")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -363,25 +366,18 @@ def take_in(folder, copy, log, data, line):
         except OSError:
             pass
         raise
-    fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
-    try:
-        size = os.fstat(fd).st_size
-        if os.write(fd, line) != len(line):
-            os.ftruncate(fd, size)
-            raise OSError("the log line was written short")
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    journal.append(log, line)
 
 
 def parse_args(argv):
     path, dry, as_json = None, False, False
-    for word in argv:
-        if word == "--dry-run" and not dry:
+    for arg in options.parse("intake", argv).items:
+        word, name = arg.word, arg.name
+        if name == "--dry-run" and not dry:
             dry = True
-        elif word == "--json" and not as_json:
+        elif name == "--json" and not as_json:
             as_json = True
-        elif word.startswith("-") and word != "-":
+        elif name is not None and word != "-":
             raise Refusal("no option `%s`; agentik spec intake --help" % reqlint.shown(word))
         elif path is None:
             path = word
@@ -439,6 +435,17 @@ def run(argv, env):
     if not is_live(folder, key, path):
         raise Refusal("%s: the requirements file of key `%s` is %s"
                       % (reqlint.shown(path, None), key, reqlint.shown(live, None)), "bad_place")
+    try:
+        with journal.transaction(folder, dry=dry):
+            return _submit(folder, key, path, data, doc, date, dry, as_json)
+    except OSError as exc:
+        raise Refusal("%s: cannot update the intake log (%s)"
+                      % (reqlint.shown(folder, None), exc.strerror or str(exc)),
+                      "write_failed") from exc
+
+
+def _submit(folder, key, path, data, doc, date, dry, as_json):
+    """Compare the candidate with the latest committed revision under the lock."""
     keydir = os.path.join(folder, key)
     log = os.path.join(keydir, "intake.jsonl")
     plog = os.path.join(keydir, "proposals.jsonl")
@@ -539,10 +546,11 @@ def error_object(schema, exc):
 
 def main(argv, out, err, env=None):
     env = os.environ if env is None else env
+    argv = options.parse("intake", argv)
     try:
-        code, text = run(list(argv), env)
+        code, text = run(argv, env)
     except Refusal as exc:
-        if "--json" in argv:
+        if argv.json:
             reqlint.write(out, error_object(SCHEMA, exc))
         reqlint.write(err, "intake: %s\n" % exc.message)
         return getattr(exc, "exit", 2)

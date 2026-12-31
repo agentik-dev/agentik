@@ -143,6 +143,18 @@ class CasesTest(unittest.TestCase):
                      ("broken", "missing"), ("broken", "inside"), ("broken", "name"), ("broken", "holder")]:
             self.assertIn(pair, seen)
 
+    def test_explicit_environment_controls_git_for_every_lookup(self):
+        records = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            env = quiet_env(root)
+            path = os.path.join(root, "code/widget")
+            repo(env, path)
+            with mock.patch.dict(os.environ, {"PATH": ""}, clear=True):
+                self.assertEqual(records.resolve(path, env=env)["records"], path)
+                with self.assertRaises(records.NoRepo):
+                    records.resolve(path)
+
     def test_a_hooks_git_dir_does_not_move_the_answer(self):
         records = load()
         with tempfile.TemporaryDirectory() as tmp:

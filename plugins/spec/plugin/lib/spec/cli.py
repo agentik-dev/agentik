@@ -33,7 +33,7 @@ one line on stderr and nothing on stdout; `--json` never changes an exit code. `
 imports nothing that starts a process and writes nothing (GUIDE section 11.1); `describe config
 --json` reads the setting `spec.accept` (module `config`) and writes nothing. `lint` runs
 `reqlint.main`, the module beside this package, in this process, given the key's proposals log
-where the line names none (`with_proposals`), and its stdout, stderr and exit code are reqlint's; `intake`, `status`, `allocation`, `raise` and the spec store's five verbs (module `store`) write
+where the line names none (`proposals_path`), and its stdout, stderr and exit code are reqlint's; `intake`, `status`, `allocation`, `raise` and the spec store's five verbs (module `store`) write
 through reqlint's `write` as well, so the bytes of these verbs do not leave through
 `agentik_term`. `trace`, `milestone` and `log` (module `proof`) write through reqlint's
 `write` too.
@@ -45,7 +45,7 @@ import sys
 
 from agentik_term import catalogue, term
 
-from . import VERSION
+from . import VERSION, environment
 
 TOOL = "agentik-spec"
 SHOWN = "agentik spec"
@@ -470,7 +470,7 @@ def cmd_config(t, key):
     except (Refusal, OSError):
         top = None
     try:
-        got = config.answer(top, os.environ, key)
+        got = config.answer(top, environment.current(), key)
     except config.BadValue as exc:
         t.json(config.failure(exc))
         return 2
@@ -483,46 +483,24 @@ def cmd_doctor(t, rest):
         if word != "--json" or rest.count(word) > 1:
             return _bad_option(t, "doctor", word)
     from . import doctor
-    return doctor.cmd_doctor(t, as_json=bool(rest))
+    return doctor.cmd_doctor(t, as_json=bool(rest), env=environment.current())
 
 
 def cmd_lint(t, rest):
     # the module beside this package, on the launcher's path; it prints plain lines alone
     import reqlint
     t.flush()
-    return reqlint.main(with_proposals(rest), out=t.out.raw, err=t.err.raw)
+    return reqlint.main(rest, out=t.out.raw, err=t.err.raw, default_proposals=proposals_path)
 
 
-def with_proposals(argv):
-    """`argv` of `lint` with `--proposals <log>` added where it names none: the log `intake`
-    reads, `<key>/proposals.jsonl` in the folder that holds the file, else the empty file
-    `os.devnull`, an empty log, so an answer line names a logged proposal (row sp1 R3). A
-    frozen snapshot, `<N>.md` in a folder named as its key (spelled or resolved), sits in the
-    key's folder itself, so its log is `proposals.jsonl` beside it. Where
-    the line is not one file to lint, or the file cannot be read or names no key, reqlint is
-    given the line as it is or the empty log, and says what it says of it."""
-    import reqlint
-    words, path, seen_json = list(argv), None, False
-    while words:
-        word = words.pop(0)
-        if word in ("-h", "--help", "--proposals") or argv == ["--version"]:
-            return list(argv)
-        if word == "--json" and not seen_json:
-            seen_json = True
-        elif word == "--history" and words:
-            words.pop(0)
-        elif word.startswith("-") and word != "-" or path is not None:
-            return list(argv)
-        else:
-            path = word
-    if path is None:
-        return list(argv)
+def proposals_path(path, key):
+    """The proposals log for an already parsed file, or an empty log.
+
+    Frozen revisions have their log beside them. A live file has its log
+    under the subfolder named for its key.
+    """
     log = os.devnull
-    try:
-        key = reqlint.parse(reqlint.read_text(path, "requirements file")).value("key")
-    except Exception:  # reqlint reads the file again and says what is wrong with it
-        key = None
-    if key and reqlint.KEY_VALUE.match(key):
+    if key:
         folder = os.path.dirname(path)
         if _is_snapshot(path, folder, key):
             found = os.path.join(folder, "proposals.jsonl")
@@ -530,7 +508,7 @@ def with_proposals(argv):
             found = os.path.join(folder, key, "proposals.jsonl")
         if os.path.lexists(found):
             log = found
-    return list(argv) + ["--proposals", log]
+    return log
 
 
 SNAPSHOT_NAME = re.compile(r"[1-9][0-9]*\.md\Z")
@@ -553,25 +531,25 @@ def _is_snapshot(path, folder, key):
 def cmd_intake(t, rest):
     from . import intake
     t.flush()
-    return intake.main(rest, out=t.out.raw, err=t.err.raw)
+    return intake.main(rest, out=t.out.raw, err=t.err.raw, env=environment.current())
 
 
 def cmd_status(t, rest):
     from . import status
     t.flush()
-    return status.main(rest, out=t.out.raw, err=t.err.raw)
+    return status.main(rest, out=t.out.raw, err=t.err.raw, env=environment.current())
 
 
 def cmd_allocation(t, rest):
     from . import allocation
     t.flush()
-    return allocation.main(rest, out=t.out.raw, err=t.err.raw)
+    return allocation.main(rest, out=t.out.raw, err=t.err.raw, env=environment.current())
 
 
 def cmd_raise(t, rest):
     from . import proposals
     t.flush()
-    return proposals.main(rest, out=t.out.raw, err=t.err.raw)
+    return proposals.main(rest, out=t.out.raw, err=t.err.raw, env=environment.current())
 
 
 def cmd_install_cli(t, rest):
@@ -590,7 +568,7 @@ def cmd_install_cli(t, rest):
             return _bad_option(t, "install-cli", word)
     import agentik_install
     t.flush()
-    return agentik_install.install_cli(prefix, force=force, takes_force=True)
+    return agentik_install.install_cli(prefix, env=environment.current(), force=force, takes_force=True)
 
 
 def cmd_store(verb):
@@ -623,11 +601,14 @@ COMMANDS = {"lint": cmd_lint, "intake": cmd_intake, "status": cmd_status,
 def main(argv=None, out=None, err=None, env=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        t = term.Term(out=out, err=err, env=os.environ if env is None else env)
+        # The launcher restores its process environment. Embedded callers own their input.
+        values = os.environ if env is None else dict(env)
+        t = term.Term(out=out, err=err, env=values)
     except (OSError, ValueError, KeyError, UnicodeError):
         return term.unreadable(catalogue.PATH, err)
     try:
-        return _run(t, argv)
+        with environment.using(values):
+            return _run(t, argv)
     finally:
         t.flush()
 
@@ -660,12 +641,22 @@ def _run(t, argv):
         return _bad_option(t, None, first)
     if first not in COMMANDS:
         return _unknown_verb(t, first)
-    if "-h" in rest or "--help" in rest:
+    if first == "lint":
+        import reqlint
+        rest = reqlint.Arguments(rest)
+        help_requested = rest.help
+    else:
+        from . import options
+        parsed = options.parse(first, rest)
+        help_requested = parsed.help
+        if first in options.OPTIONS or first in ("intake", "allocation", "raise", "status"):
+            rest = parsed
+    if help_requested:
         return _page(t, verb_help(first))
     if first != "describe" or rest[:1] == ["config"]:
         # GUIDE section 10: the launcher's record undone before a verb can start a process
         from agentik_install import restore_parent_env
-        restore_parent_env()
+        restore_parent_env(environment.current())
     return COMMANDS[first](t, rest)
 
 

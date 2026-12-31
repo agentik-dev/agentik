@@ -20,9 +20,10 @@ import select
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple, Protocol
 
 from . import stream_host as sh
 from .process import ProcessEffects, exit_status
@@ -33,6 +34,7 @@ DEFAULTS = {"settle": 60, "hold_max": 0, "floor": 600, "cap": 40, "grace": 30, "
 DAY = 86400
 EXCERPT = 4096                 # characters of a written message kept in the record
 READ_SIZE = 64 * 1024          # bytes a pipe read or write takes at once
+DRAIN_LIMIT = 64 * 1024 * 1024  # bytes after exit, even if another writer inherited the pipe
 SEPARATOR = "\n\n"             # between texts joined into one message
 # The home folder's files besides each session's `<id>.stream.jsonl` and `<id>.stderr`.
 RECORD = "record.jsonl"
@@ -46,7 +48,7 @@ GROUP_WAIT = 2.0               # seconds, at most `grace`, between the group's S
 # Where `os.waitid` is (Linux under the 3.9 floor; macOS only from 3.13), the child's end is
 # seen with WNOWAIT and it is reaped after its group's signals, so its zombie holds the id.
 _WAITID = hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
-SIGNALS = {signal.SIGTERM: "terminated", signal.SIGINT: "interrupted", signal.SIGHUP: "hangup"}
+SIGNALS: dict[int, str] = {signal.SIGTERM: "terminated", signal.SIGINT: "interrupted", signal.SIGHUP: "hangup"}
 
 
 class ServiceError(ValueError):
@@ -131,6 +133,23 @@ def _private(path: str, flags: int, create: bool = True) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if not written:
+            raise OSError(errno.EIO, "write made no progress")
+        view = view[written:]
+
+
+class _Cursor(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    modified: int
+    complete: bool
 
 
 class ServiceEffects(ProcessEffects):
@@ -253,9 +272,7 @@ class ServiceEffects(ProcessEffects):
     def append(self, path: str, data: bytes) -> None:
         fd = _private(path, os.O_WRONLY | os.O_APPEND)
         try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
+            _write_all(fd, data)
         finally:
             os.close(fd)
 
@@ -279,15 +296,42 @@ class ServiceEffects(ProcessEffects):
 
     def replace(self, path: str, data: bytes) -> None:
         """The file replaced whole: written beside it, then renamed over it."""
-        tmp = path + ".tmp"
-        fd = _private(tmp, os.O_WRONLY | os.O_TRUNC)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".state-")
         try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def record_tail(self, path: str, previous: _Cursor | None):
+        """Read only appended lines of the locked home's record. Rebuild after a
+        replacement, truncation, same-size edit or continuation of a cut line."""
+        try:
+            fd = _private(path, os.O_RDONLY, create=False)
+        except FileNotFoundError:
+            return None, True, ""
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(fd)
+            if previous and (previous.device, previous.inode) == (st.st_dev, st.st_ino):
+                if (previous.size, previous.modified) == (st.st_size, st.st_mtime_ns):
+                    return previous, False, ""
+                if previous.complete and previous.size < st.st_size:
+                    f.seek(previous.size)
+            reset = f.tell() == 0
+            data = f.read()
+            if f.tell() != st.st_size:
+                raise OSError(errno.EIO, "record changed during read", path)
+        cursor = _Cursor(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                         not data or data.endswith(b"\n"))
+        return cursor, reset, data.decode("utf-8")
 
     def read_text(self, path: str):
         """The file's text; None where it does not exist. Any other fault raises, and a path
@@ -298,6 +342,16 @@ class ServiceEffects(ProcessEffects):
             return None
         with os.fdopen(fd, encoding="utf-8") as f:
             return f.read()
+
+
+class _Child(Protocol):
+    pid: int
+
+
+@dataclass
+class _Pending:
+    remaining: int
+    fields: dict[str, Any]
 
 
 class Service:
@@ -314,25 +368,28 @@ class Service:
         self.stop = stop
         self.fx = effects if effects is not None else ServiceEffects()
         self.trap = trap
-        self.proc = None
+        self.proc: _Child | None = None
         self.sid = settings.host.session_id
-        self.predecessor = None
-        self.started = None
-        self.reader = None
+        self.predecessor: str | None = None
+        self.started: float | None = None
+        self.reader: sh.StreamReader | None = None
         self.count = 0                # messages written and not seen answered
         self.inited = False
-        self.armed = None             # when a checkpoint or exit line armed the restart
-        self.last_event = None
+        self.armed: float | None = None
+        self.last_event: float | None = None
         self.out = bytearray()        # message bytes the child's input has not taken yet
-        self.pending = []             # [bytes of `out` left, its `message` line] per message
+        self.pending: list[_Pending] = []
         self.cost_before = 0.0
         self.cost = 0.0
-        self.faults = 0               # record lines that could not be written
+        self.faults = 0               # failed record, stream or snapshot writes
         self.group_done = False       # the ended child's group signalled
         self.input_closed = False     # the child's input found closed while it lives (B5)
-        self._signal = None
-        self._held = None
-        self._state = None
+        self._signal: int | None = None
+        self._held: tuple[str, str | None] | None = None
+        self._state: dict[str, Any] | None = None
+        self._cursor: _Cursor | None = None
+        self._attempts: list[tuple[float, bool]] = []
+        self._latest: dict[str | None, int] = {}
 
     def path(self, name: str) -> str:
         return os.path.join(self.s.home, name)
@@ -364,20 +421,18 @@ class Service:
         while True:
             why = self._stop_reason()
             if why is not None:
-                status = self._stop_child() if self.proc is not None else None
-                self._record("stop", reason=why, status=status)
-                self._set("stopped", why)
-                return Outcome(why, status)
+                return self._stopped(why)
             if self.proc is None:
                 held = self._start_guard(self.fx.now())
-                if not held:
-                    if not self._record("start", session_id=self.sid, predecessor=self.predecessor):
-                        held = ("record", None)
-                    elif not self._spawn():
-                        return self._not_started()
+                if not held and not self._record("start", session_id=self.sid, predecessor=self.predecessor):
+                    held = ("record", None)
                 if held:
                     self._hold(held)
                     self.fx.sleep(self.s.poll)
+                    continue
+                outcome = self._spawn(self.sid)
+                if outcome is not None:
+                    return outcome
                 continue
             rc = self._pump(self.s.poll, write=True)
             if rc is not None:
@@ -387,6 +442,7 @@ class Service:
                 self._record("child_exit", reason="input_closed", status=status)
                 self._set("stopped", "input_closed")
                 return Outcome("input_closed", status)
+            assert self.started is not None
             if not self.inited and self.fx.now() - self.started >= self.s.init_wait:
                 status = self._stop_child()            # N1: no `init`; no successor
                 self._record("child_exit", reason="stalled", status=status)
@@ -397,46 +453,72 @@ class Service:
                 if held:
                     self._hold(held)
                     continue
-                if not self._restart():
-                    self._hold(("record", None))       # B4: the predecessor keeps running
-                elif self.proc is None:
-                    return self._not_started()
+                why = self._stop_reason()
+                if why is not None:
+                    return self._stopped(why)
+                outcome = self._restart()
+                if outcome is not None:
+                    return outcome
                 continue
             if self.inited and self.count == 0 and not self.out and not self.input_closed:
+                # Polling can finish a turn after a stop arrived. Asking for work can
+                # acknowledge a delivery, so check before calling the queue owner.
+                why = self._stop_reason()
+                if why is not None:
+                    return self._stopped(why)
                 texts = self.work()
                 if texts:
                     self._write(list(texts))
             self._set("busy" if self.count else "idle" if self.inited else "starting")
 
+    def _stopped(self, why: str, status: int | None = None) -> Outcome:
+        if self.proc is not None:
+            status = self._stop_child()
+        self._record("stop", reason=why, status=status)
+        self._set("stopped", why)
+        return Outcome(why, status)
+
     def _stop_reason(self):
+        if self._signal is None and self.stop is not None:
+            why = self.stop()
+            if why:
+                return str(why)
+        # A signal can arrive while the callback is reading its stop request.
         if self._signal is not None:
             return SIGNALS.get(self._signal, "signal %d" % self._signal)
-        why = self.stop() if self.stop is not None else None
-        return str(why) if why else None
+        return None
 
     # ---- the guards (R5) ------------------------------------------------------------------
 
-    def _starts(self, now: float):
+    def _starts(self, now: float) -> tuple[int, float | None] | None:
         """(the record's starts from 24 hours before now on, its last start's time not later
         than now), or None where the record cannot be read; a line that is no JSON object is
         skipped."""
         try:
-            text = self.fx.read_text(self.path(RECORD))
+            cursor, reset, text = self.fx.record_tail(self.path(RECORD), self._cursor)
         except (OSError, ValueError):
             return None
-        starts, last = [], {}         # [time, counted for the cap]; a session id's last start
-        for line in (text or "").splitlines():
+        starts, last = self._attempts, self._latest
+        if reset:
+            starts.clear()
+            last.clear()
+        for line in text.splitlines():
             try:
                 obj = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(obj, dict):
                 continue
+            sid = obj.get("session_id")
+            if sid is not None and not isinstance(sid, str):
+                continue
             if obj.get("kind") == "start" and _seconds(obj.get("at")):
-                last[obj.get("session_id")] = len(starts)
-                starts.append([obj["at"], True])
-            elif obj.get("kind") == "not_started" and obj.get("session_id") in last:
-                starts[last.pop(obj.get("session_id"))][1] = False     # N1: no child, not for the cap
+                last[sid] = len(starts)
+                starts.append((obj["at"], True))
+            elif obj.get("kind") == "not_started" and sid in last:
+                index = last.pop(sid)
+                starts[index] = (starts[index][0], False)     # N1: no child, not for the cap
+        self._cursor = cursor
         # N2: a start dated ahead of now counts for the cap and holds no floor
         return (sum(1 for t, counted in starts if counted and t > now - DAY),
                 max((t for t, _ in starts if t <= now), default=None))
@@ -454,6 +536,7 @@ class Service:
         return None
 
     def _restart_guard(self, now: float):
+        assert self.last_event is not None and self.armed is not None and self.started is not None
         if self.count:
             return ("unanswered", None)
         if now - self.last_event < self.s.settle:
@@ -479,46 +562,47 @@ class Service:
 
     # ---- the child ------------------------------------------------------------------------
 
-    def _spawn(self) -> bool:
-        """The child of a start already counted: its `start` line is in the record (B1, B4).
-        False where it could not be started (N1: the program missing); no child then."""
-        host = dataclasses.replace(self.s.host, session_id=self.sid)
+    def _spawn(self, sid: str, status: int | None = None) -> Outcome | None:
+        """Start a reserved child unless stopped. Retain the predecessor's
+        identity and exit status if the reservation is cancelled."""
+        host = dataclasses.replace(self.s.host, session_id=sid)
         argv = sh.argv(host, program=self.s.program)
         env = sh.environment(self.fx.environ(), host)
+        why = self._stop_reason()
+        if why is not None:
+            self._record("not_started", session_id=sid, why=why)
+            return self._stopped(why, status)
+        if sid != self.sid:
+            self.predecessor, self.sid = self.sid, sid
         try:
             self.proc = self.fx.start(argv, env, self.s.cwd, self.path(self.sid + ".stderr"))
         except OSError as e:
             self.proc = None
             self._record("not_started", session_id=self.sid, why=str(e)[:EXCERPT])
-            return False
+            self._set("stopped", "spawn")
+            return Outcome("spawn", None)
         now = self.fx.now()
         self.started = self.last_event = now
         self.reader = sh.StreamReader()
         self.count, self.inited, self.armed, self._held = 0, False, None, None
         self.out, self.pending, self.group_done, self.input_closed = bytearray(), [], False, False
         self.cost_before, self.cost = self.cost_before + self.cost, 0.0
+        assert self.proc is not None
         self._record("child_start", session_id=self.sid, pid=self.proc.pid)
         self._write([self.s.prompt])
         self._set("starting")
-        return True
+        return None
 
-    def _restart(self) -> bool:
-        """B4: the successor is counted before the predecessor is stopped. Its `start` line is
-        written first; where it cannot be, nothing is stopped (False). Then the predecessor's
-        stop, and the successor's child on that one line."""
+    def _restart(self) -> Outcome | None:
+        """Reserve a start before stopping the predecessor. A failed reservation
+        leaves it alive. Check again for stop after the shutdown grace period."""
         sid = self.fx.uuid()
         if not self._record("start", session_id=sid, predecessor=self.sid):
-            return False
+            self._hold(("record", None))
+            return None
         status = self._stop_child()
         self._record("child_exit", reason="restart", status=status)
-        self.predecessor, self.sid = self.sid, sid
-        self._spawn()
-        return True
-
-    def _not_started(self) -> Outcome:
-        """N1: the child could not be started; the start counts for the floor, not the cap."""
-        self._set("stopped", "spawn")
-        return Outcome("spawn", None)
+        return self._spawn(sid, status)
 
     def _ended(self, rc: int) -> Outcome:
         """The child ended unasked: no successor; the next start is the caller's."""
@@ -532,6 +616,7 @@ class Service:
 
     def _finish(self) -> None:
         self._end_group()
+        assert self.reader is not None
         self._events(self.reader.close())
         self.fx.release(self.proc)
         self.proc, self.inited = None, False
@@ -602,15 +687,24 @@ class Service:
         rc = self.fx.poll(self.proc)
         if rc is not None:
             self._end_group()
-            for _ in range(1024):
-                data = self.fx.read(self.proc, 0)
-                if not data:
+            remaining = DRAIN_LIMIT
+            while data := self.fx.read(self.proc, 0):
+                if len(data) > remaining:
+                    if remaining:
+                        self._output(data[:remaining])
+                    self.faults += 1
+                    self._record("stream_truncated", session_id=self.sid, limit=DRAIN_LIMIT)
                     break
                 self._output(data)
+                remaining -= len(data)
         return rc
 
     def _output(self, data: bytes) -> None:
-        self.fx.append(self.path(self.sid + ".stream.jsonl"), data)
+        try:
+            self.fx.append(self.path(self.sid + ".stream.jsonl"), data)
+        except OSError:
+            self.faults += 1
+        assert self.reader is not None
         self._events(self.reader.feed(data))
 
     def _events(self, events) -> None:
@@ -639,7 +733,8 @@ class Service:
     def _write(self, texts) -> None:
         """The texts joined in order while they fit one message, the rest as the next; a text
         `message` refuses is recorded and dropped. Written as far as the child takes it now."""
-        groups, size = [], 0
+        groups: list[list[str]] = []
+        size = 0
         for text in texts:
             try:
                 sh.message(text)
@@ -658,19 +753,21 @@ class Service:
             data = sh.message(text).encode("ascii")
             self.out += data
             self.count += 1
-            self.pending.append([len(data), dict(length=len(text.encode("utf-8", "surrogatepass")),
-                                                 texts=len(group), text=text[:EXCERPT])])
+            fields = dict(length=len(text.encode("utf-8", "surrogatepass")),
+                          texts=len(group), text=text[:EXCERPT])
+            self.pending.append(_Pending(len(data), fields))
         if groups and self.proc is not None:
             self._pump(0, write=True)
 
     def _delivered(self, n: int) -> None:
         """`n` more bytes taken by the child: a message's line is written at its last byte."""
         while n and self.pending:
-            take = min(n, self.pending[0][0])
-            self.pending[0][0] -= take
+            message = self.pending[0]
+            take = min(n, message.remaining)
+            message.remaining -= take
             n -= take
-            if not self.pending[0][0]:
-                self._record("message", **self.pending.pop(0)[1])
+            if not message.remaining:
+                self._record("message", **self.pending.pop(0).fields)
 
     def _drop(self, why: str, lower: bool = True) -> None:
         """The bytes the child never took, at a stop, an unasked end or a closed input: one
@@ -678,7 +775,7 @@ class Service:
         the count, at a closed input they do not (B5: the child is stopped next)."""
         if self.out:
             self._record("dropped", why=why, bytes=len(self.out),
-                         texts=sum(m[1]["texts"] for m in self.pending))
+                         texts=sum(m.fields["texts"] for m in self.pending))
             if lower:
                 self.count = max(0, self.count - len(self.pending))
         self.out, self.pending = bytearray(), []
@@ -702,5 +799,9 @@ class Service:
                "unanswered": self.count, "last_event": self.last_event,
                "cost_usd": round(self.cost_before + self.cost, 6)}
         if obj != self._state:
-            self.fx.replace(self.path(STATE), (json.dumps(obj) + "\n").encode("ascii"))
-            self._state = obj
+            try:
+                self.fx.replace(self.path(STATE), (json.dumps(obj) + "\n").encode("ascii"))
+            except OSError:
+                self.faults += 1
+            else:
+                self._state = obj

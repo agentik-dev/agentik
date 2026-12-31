@@ -18,6 +18,7 @@ the answered line alone. Every outcome removes block N and writes its files by o
 
 import difflib
 import os
+import re
 
 from . import adr, ask, format2, questions, recover
 from .answer import pick, since
@@ -78,25 +79,25 @@ def left_text(text, number, first):
     fence under one sentence naming `first`, to the end of `## Context`, and c3 R1
     `format2.PROSE_PLACEHOLDER` as its decision; every other byte kept."""
     lines = adr._lines(text)
-    fenced, at = False, {}
-    for index, line in enumerate(lines):
-        bare = adr._bare(line)
-        if adr.CODE_FENCE.match(bare):
-            fenced = not fenced
-        match = None if fenced else adr.HEADING.match(bare)
-        if match and match.group(1) in ("Decision", "Consequences"):
-            at.setdefault(match.group(1), index)
+    at = {}
+    for index, line in adr.outside_fences(lines):
+        match = adr.HEADING.match(line)
+        if match:
+            at[match[1]] = index
     start, stop = at["Decision"], at["Consequences"]
-    # s4f2 R4: each line as it stands, blank ones too; the blank lines around them go
-    operations = [adr._bare(line) for line in lines[start + 1:stop]]
-    while operations and not operations[0].strip():
-        operations.pop(0)
-    while operations and not operations[-1].strip():
-        operations.pop()
-    head = "".join(lines[:start]).rstrip()
-    return "%s\n\n%s\n\n```\n%s\n```\n\n## Decision\n%s\n\n%s" % (
-        head, DRAFTED % first, "\n".join(operations), format2.PROSE_PLACEHOLDER,
-        "".join(lines[stop:]))
+    # Keep hard breaks and internal line endings in the original prose.
+    lo, hi = start + 1, stop
+    while lo < hi and not lines[lo].strip():
+        lo += 1
+    while hi > lo and not lines[hi - 1].strip():
+        hi -= 1
+    body = "".join(lines[lo:hi])
+    ticks = max((len(run) for run in re.findall(r"`+", body)), default=0)
+    fence = "`" * max(3, ticks + 1)
+    newline = "\r\n" if lines[start].endswith("\r\n") else "\n"
+    head = "".join(lines[:start]).rstrip("\r\n")
+    return newline.join((head, "", DRAFTED % first, "", fence, body + fence, "",
+                         "## Decision", format2.PROSE_PLACEHOLDER, "", "".join(lines[stop:])))
 
 
 def answered_title(title):
@@ -231,10 +232,12 @@ def _left(number, title, first, area, draft, block, line, date, no_entry, folder
         text = format2._bytes_text(draft)
         try:
             adr.parse(text)
+            rewritten = left_text(text, number, first)
+            adr.parse(rewritten)
         except adr.Malformed as exc:
             raise Refusal("answer: ADR %d: %s. Nothing written." % (number,
                                                                      exc.at(display(draft))))
-        return draft, left_text(text, number, first)
+        return draft, rewritten
     if area is None:
         raise Refusal("answer: no draft ADR %d is in %s/%s/, so name its area with --area A, "
                       "or pass --no-entry for an answer that decides nothing; nothing written"

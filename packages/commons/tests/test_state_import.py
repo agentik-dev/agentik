@@ -894,7 +894,7 @@ class TestR1Verb(VerbBase):
         self.assertFalse(self.db.exists())
 
     def test_the_usage_names_each_verb(self):
-        self.assertIn("export, import or backup", self.refused(self.state(), "usage"))
+        self.assertIn("export, import, backup or migrate", self.refused(self.state(), "usage"))
 
 
 if __name__ == "__main__":

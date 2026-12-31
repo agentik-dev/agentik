@@ -6,6 +6,7 @@ git's global config pointing into it, so no test reads the owner's checkouts and
 gate jobs of (d) run in a queue of their own, never the live one. No network.
 """
 
+import ast
 import glob
 import json
 import os
@@ -1516,10 +1517,21 @@ class TestScript(unittest.TestCase):
         p = subprocess.run(["grep", "-c", "git push", LAND_PY], text=True, stdout=subprocess.PIPE)
         self.assertEqual(p.stdout.strip(), "0")
 
-    def test_the_module_imports_the_standard_library_alone(self):
-        with open(LAND_PY) as fh:
-            heads = [ln.split()[1] for ln in fh if ln.startswith(("import ", "from "))]
-        self.assertEqual(sorted(heads), ["os", "re", "signal", "subprocess", "sys"])
+    def test_the_module_imports_only_stdlib_and_runner(self):
+        with open(LAND_PY, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    self.assertEqual(node.level, 1)
+                    continue
+                names = [node.module]
+            else:
+                continue
+            for name in names:
+                self.assertIn(name.split(".")[0], sys.stdlib_module_names)
 
 
 if __name__ == "__main__":

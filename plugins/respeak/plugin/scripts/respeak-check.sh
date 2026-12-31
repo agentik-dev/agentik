@@ -214,7 +214,10 @@ say() { [ "$quiet" -eq 1 ] || [ "$json_mode" -eq 1 ] || echo "$*"; }
 git_failure() {
   "$RESPEAK_PY" "$resolver" gate --for "$1" --committed 2>&1 >/dev/null | grep -m1 'respeak-config: git failed'
 }
-tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records" "$tmp.sg"' EXIT
+. "$script_dir/respeak-scratch.sh" || exit 2
+scratch="$(respeak_scratch check)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }
+tmp="$scratch/report"
+trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records" "$tmp.sg"; rmdir "${scratch:?}"' EXIT
 passed=0; skipped=0; blocked=0; errors=0; missing=0; verified=0; vfailed=0
 : > "$tmp.records"
 
@@ -239,7 +242,8 @@ if d.get("applies") and isinstance(rel, str):
     if target.endswith(os.sep + rel):
         p = os.path.join(target[:-len(rel) - 1], ".claude", "respeak", "suggestions.yaml")
         sg = p if os.path.isfile(p) else ""
-open(sys.argv[2], "w").write(sg)
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    fh.write(sg)
 fail_on = d.get("fail_on") if d.get("fail_on") in ("none", "warn", "error") else "error"
 print(("1" if d.get("applies") else "0") + " " + fail_on)
 for x in d.get("dropped") or []:
@@ -259,17 +263,16 @@ for x in d.get("dropped") or []:
   fi
   deadline="${RESPEAK_GATE_DEADLINE:-15}"
   case "$deadline" in ''|*[!0-9]*|0) deadline=15 ;; esac
-  ascii_flag=""
-  [ "$ascii_mode" -eq 1 ] && ascii_flag="--ascii"
   # The measure reads the packs the committed configuration names, or this
   # run's --packs; a project's own suggestions.yaml replaces their joined
   # one (wish-list n20).
   sg_args=()
-  [ -s "$tmp.sg" ] && sg_args=(--suggestions "$(cat "$tmp.sg")")
+  [ "$ascii_mode" -eq 1 ] && sg_args+=(--ascii)
+  [ -s "$tmp.sg" ] && sg_args+=(--suggestions "$(cat "$tmp.sg")")
   [ "$packs_given" -eq 1 ] && sg_args+=(--packs "$cli_packs")
   report="$(bash "$script_dir/respeak-deadline.sh" "$deadline" "$RESPEAK_PY" "$script_dir/respeak-measure.py" "$1" \
     --fail-on "$fail_on" --config "$tmp.cfg" ${sg_args[@]+"${sg_args[@]}"} \
-    $ascii_flag --plain 2>&1 </dev/null)"
+    --plain 2>&1 </dev/null)"
   status=$?
   # A passing file's suggest block (design/41): candidates to read, never a
   # verdict; the caller prints it under the file's pass line.
@@ -291,7 +294,7 @@ for x in d.get("dropped") or []:
 # own files, never the repo top's file at the same relative path.
 verify_one() {
   git cat-file -e "$ref:./$1" 2>/dev/null && ! git diff --quiet "$ref" -- "$1" 2>/dev/null || return 0
-  git show "$ref:./$1" > "$tmp.before"
+  git show "$ref:./$1" > "$tmp.before" || exit 2
   vargs=()
   while IFS= read -r a; do [ -n "$a" ] && vargs+=("$a"); done < <(verify_flags "$1")
   [ -n "$cli_keys" ] && vargs+=("--prose-keys=$cli_keys")
@@ -300,6 +303,10 @@ verify_one() {
   note=""; [ "${#vargs[@]}" -gt 0 ] && note="; ${vargs[*]}"
   if "$RESPEAK_PY" "$script_dir/respeak-verify-edit.py" ${vargs[@]+"${vargs[@]}"} "$tmp.before" "$1" >"$tmp" 2>&1; then
     verified=$((verified + 1)); say "verified $1 (prose-only edit since $ref$note)"
+  elif [ "$?" -ne 1 ]; then
+    echo "respeak-check: cannot verify $1 against $ref" >&2
+    sed 's/^/         /' "$tmp" >&2
+    exit 2
   else
     vfailed=$((vfailed + 1))
     if [ "$json_mode" -ne 1 ]; then
@@ -368,8 +375,7 @@ if [ "$counted" -ne "${#files[@]}" ]; then
 fi
 if [ "$json_mode" -eq 1 ]; then
   "$RESPEAK_PY" -B - "$tmp.records" "$passed" "$skipped" "$blocked" "$errors" "$missing" "$suggestions" "$suggest_files" "$verified" "$vfailed" "$ref" <<'PY'
-import json, os, sys
-here = os.path.dirname(os.path.abspath(sys.argv[1]))
+import json, sys
 records_file, passed, skipped, blocked, errors, missing, suggestions, suggest_files, verified, vfailed, ref = sys.argv[1:12]
 rows = []
 with open(records_file, encoding="utf-8") as fh:

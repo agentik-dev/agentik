@@ -304,7 +304,7 @@ def replay(root: str, now: float, *, records_repo: str, identity, snapshot_to_wr
         return check, counts
 
     with tempfile.TemporaryDirectory(prefix="agentik-work-replay-") as folder:
-        with contextlib.closing(state_db.open(os.path.join(folder, "first.db"))) as conn:
+        with contextlib.closing(state_db.open(os.path.join(folder, "first.db"), create=True)) as conn:
             check, counts = run(conn, STEPS[0])
             data = snapshot_to_write(conn, folder, now, identity=identity)[0]
         snapshot = state_db._read_snapshot(data)
@@ -312,7 +312,7 @@ def replay(root: str, now: float, *, records_repo: str, identity, snapshot_to_wr
         _compare_records(STEPS[1], check.sources, expected,
                          snapshot["work_items"] + snapshot["closed_tombstones"],
                          snapshot["findings"], check.warnings)
-        with contextlib.closing(state_db.open(os.path.join(folder, "second.db"))) as conn:
+        with contextlib.closing(state_db.open(os.path.join(folder, "second.db"), create=True)) as conn:
             state_db.import_snapshot(conn, snapshot, now, records_repo=records_repo,
                                      identity=identity, claim=claim, in_window=in_window)
             _compare_records(STEPS[2], check.sources, expected,

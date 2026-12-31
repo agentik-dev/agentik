@@ -35,7 +35,7 @@ def stamped(days):
 class ClosuresBase(si.VerbBase):
     def distill(self, root=None, **kw):
         """`distill_milestone` at NOW, over the store the verbs use."""
-        conn = state_db.open(str(self.db))
+        conn = state_db.open(str(self.db), create=True)
         try:
             with mock.patch.object(time, "time", return_value=NOW):
                 return distill.distill_milestone(conn, str(root or self.prod), 4, **kw)

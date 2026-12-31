@@ -39,7 +39,22 @@ names the store, the store's top or a spec record.
 
 The report is the file godog (`--godog.format=cucumber`), Cucumber.js (`--format json`) and
 pytest-bdd (`--cucumberjson`) write, at most 32 MiB (33,554,432 bytes); a file that is no such
-report is refused, exit 2.
+report is refused, exit 2. Each JSON object must use distinct keys. A repeated key
+could hide a failed result, so the reader refuses the entire report.
+The reader also refuses `NaN`, `Infinity` and `-Infinity` as numeric values,
+even in a field such as duration that has no effect on the verdict.
+Use a local path for each feature. A `file:` URI may omit the host or name
+`localhost` without a port or user information. A matching path on a different
+host cannot prove a local test.
+Use UTF-8 for percent-encoded paths in `file:` URIs. Encode tabs and line breaks
+as `%09`, `%0A` or `%0D`. The reader refuses these characters in raw form
+because dropping them could attribute a result to another feature.
+
+A scenario passes when it includes at least one step and every step and hook reports
+`passed`. This includes `before` and `after` hooks on individual steps. Hooks listed
+among the steps do not count as steps. An explicit scenario or background status
+must also be `passed`. Background results count toward the next scenario in the same
+feature.
 
 ## The two milestone events
 

@@ -5,6 +5,8 @@ import json
 import os
 import re
 import tempfile
+import threading
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -203,6 +205,146 @@ class TestResourcesAndCpuTagging(AgyFixtureMixin, kit.FixtureCase):
         self.write_usage()
         self.alpha = os.path.join(self.repos, "alpha")
 
+    def test_unfinished_scan_is_not_reported_as_an_empty_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "entry").write_text("data", encoding="utf-8")
+            for limit in ({"max_entries": 0}, {"max_seconds": 0}):
+                with self.subTest(limit=limit):
+                    size, _ = resources._dir_size_bounded([folder], **limit)
+                    self.assertIsNone(size)
+
+    def test_invalid_threshold_does_not_replace_a_valid_setting(self):
+        base, local = Path(self.tmp, "global.yaml"), Path(self.tmp, "local.yaml")
+        base.write_text("resources:\n  cache_warn_gb: 8\n", encoding="utf-8")
+        for value in ("1e900", "9" * 500, "-10"):
+            local.write_text("resources:\n  cache_warn_gb: " + value + "\n", encoding="utf-8")
+            with self.subTest(value=value[:5]):
+                self.assertEqual(resources.load_config([base, local])["cache_warn_gb"], 8)
+
+    def test_cache_rejects_invalid_rows_and_nested_json(self):
+        target = resources.cache_path()
+        for row in ({"gb": True}, {"gb": float("inf")}, {"label": []}, {"clean_cmd": {}}, {"warn_gb": -1}):
+            with self.subTest(row=row):
+                data = {"schema": resources.CACHE_SCHEMA, "at": NOW,
+                        "caches": [{"name": "test", "gb": 5, "warn_gb": 4, **row}]}
+                guard.write(target, json.dumps(data))
+                self.assertIsNone(resources.read_cache(target, NOW))
+        guard.write(target, "[" * 5000 + "]" * 5000)
+        self.assertIsNone(resources.read_cache(target, NOW))
+
+    def test_inline_cache_maps_keep_quoted_delimiters(self):
+        config = Path(self.tmp, "inline.yaml")
+        config.write_text(
+            'resources:\n  caches: [{name: a, path: "~/a,b", clean_cmd: "show a, b # c"}, '
+            "{name: b, path: '~/b', clean_cmd: 'show b, a'}] # comment\n", encoding="utf-8")
+        self.assertEqual(resources.load_config([config])["caches"], [
+            {"name": "a", "path": "~/a,b", "clean_cmd": "show a, b # c"},
+            {"name": "b", "path": "~/b", "clean_cmd": "show b, a"},
+        ])
+
+    def test_empty_override_clears_inherited_caches(self):
+        base, local = Path(self.tmp, "base.yaml"), Path(self.tmp, "local.yaml")
+        base.write_text("resources:\n  caches:\n    - {name: first, path: ~/first}\n", encoding="utf-8")
+        local.write_text("resources:\n  caches: []\n", encoding="utf-8")
+        self.assertEqual(resources.load_config([base, local])["caches"], [])
+
+    def sample(self, *argv):
+        args = cli.build_parser().parse_args(list(argv))
+        with mock.patch.object(sources, "ps_listing", return_value=self.ps_text), \
+             mock.patch.object(sources, "agents_status"), \
+             mock.patch.object(sources, "gather", return_value=([], {})), \
+             mock.patch.object(sources, "spec_reads"), \
+             mock.patch.object(sources, "quotas", return_value=[]), \
+             mock.patch.object(resources, "load_config", return_value={"languages": []}), \
+             mock.patch.object(resources, "snapshot", wraps=resources.snapshot) as sample, \
+             mock.patch.object(watch, "maybe_refresh_usage"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            if argv[0] == "watch":
+                watch.tick(args, NOW, None)
+            else:
+                cli.look(args, NOW)
+        return sample
+
+    def test_one_foreground_read_never_refreshes(self):
+        with mock.patch.object(resources, "refresh_caches_async") as refresh:
+            sample = self.sample("status")
+        sample.assert_called_once_with(NOW, sessions=[], allow_bg=False)
+        refresh.assert_not_called()
+
+    def test_continuous_watch_samples_once_and_publishes(self):
+        with mock.patch.dict(os.environ, HOME=self.tmp):
+            sample = self.sample("watch")
+            self.join_scan(resources.cache_path())
+        sample.assert_called_once_with(NOW, sessions=[], allow_bg=True)
+        self.assertEqual(resources.read_cache(resources.cache_path(), NOW)[0]["name"], "worktrees")
+
+    def test_bounded_watch_does_not_start_scans(self):
+        with mock.patch.object(resources, "refresh_caches_async") as refresh:
+            sample = self.sample("watch", "--ticks", "1")
+        sample.assert_called_once_with(NOW, sessions=[], allow_bg=False)
+        refresh.assert_not_called()
+
+    def test_saved_ps_skips_machine_read(self):
+        self.sample("watch", "--ps", self.ps_path).assert_not_called()
+
+    def join_scan(self, target):
+        thread = resources._BG_STATE[os.path.realpath(target)][0]
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+
+    def test_refresh_one_worker_and_retry_interval_per_target(self):
+        release = threading.Event()
+        entered = threading.Event()
+        a, b = Path(self.observer_state, "a"), Path(self.observer_state, "b")
+
+        def scan(specs):
+            entered.set()
+            release.wait(timeout=5)
+            return []
+
+        with mock.patch.object(resources, "_measure_all_caches", side_effect=scan):
+            self.assertTrue(resources.refresh_caches_async([], NOW, a))
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                self.assertFalse(resources.refresh_caches_async([], NOW + 30, a))
+                self.assertTrue(resources.refresh_caches_async([], NOW, b))
+            finally:
+                release.set()
+                self.join_scan(a)
+                self.join_scan(b)
+        self.assertFalse(resources.refresh_caches_async([], NOW + 1, a))
+        self.assertTrue(resources.refresh_caches_async([], NOW + 30, a))
+        self.join_scan(a)
+
+    def test_cache_write_failure_is_visible(self):
+        target = resources.cache_path()
+        with mock.patch.object(guard, "write", side_effect=guard.GuardError("refused")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(resources.refresh_caches_async([], NOW, target))
+            self.join_scan(target)
+        self.assertIn("resource cache was not written: refused", err.getvalue())
+
+    def test_cache_screen_distinguishes_expiry_from_zero(self):
+        path = resources.cache_path()
+
+        def frame(now):
+            data = resources.snapshot(now, cfg={"languages": []}, home=self.tmp)
+            return "\n".join(watch.screen([], {}, [], [], None, now, {"resources": data}, 140, False))
+
+        self.assertIn("unavailable", frame(NOW))
+        guard.write(path, json.dumps({"schema": resources.CACHE_SCHEMA, "at": NOW,
+                                      "caches": [{"name": "empty", "gb": 0, "warn_gb": 5}]}))
+        self.assertIn("empty 0.0 GB", frame(NOW))
+        expired = frame(NOW + resources.CACHE_TTL_S + 1)
+        self.assertIn("stale", expired)
+        self.assertNotIn("empty 0.0 GB", expired)
+
+    def test_unavailable_disk_never_prompts_cleanup(self):
+        with mock.patch.object(resources.shutil, "disk_usage", side_effect=OSError):
+            disk = resources.disk_snapshot(self.tmp)
+        self.assertIsNone(disk["free_gb"])
+        self.assertEqual(resources.resource_moves({"disk": disk}), [])
+
     def test_config_parsing_languages_custom_caches_and_thresholds(self):
         with tempfile.TemporaryDirectory() as tmp:
             global_cfg = os.path.join(tmp, "config.yaml")
@@ -292,6 +434,12 @@ class TestResourcesAndCpuTagging(AgyFixtureMixin, kit.FixtureCase):
         self.assertEqual([strip_ansi(ln) for ln in red_colored], red_plain)
         self.assertIn(watch.RED + "reserve" + watch.RESET, "\n".join(red_colored))
         self.assertIn("#" * 9 + "-", "\n".join(red_plain))
+
+    def test_cpu_tag_does_not_stick_to_a_reused_source_row(self):
+        row = {"sid": "s", "process": {"pid": 1}}
+        tagged = resources.with_session_cpu([row], [{"pid": 1, "cpu": 90}])
+        self.assertEqual(tagged[0]["cpu_tag"], "CPU 90%")
+        self.assertNotIn("cpu_tag", row)
 
     def test_cpu_subtree_tagging_in_gather_watch_and_inspect(self):
         cid = "b7000000-0000-4000-8000-000000000001"

@@ -251,15 +251,16 @@ class Remove:
         self.config = sources.config_dir(self.env)
         self.prefix = os.path.join(self.home, ".local")
         self.bindir = os.path.join(self.prefix, "bin")
-        self.slots = dict(cmd.slots(), setup=cmd.say("remove"))
+        # Save the command before removal can change which launcher is available.
+        self.retry = self.again()
+        self.preview_all = cmd.say("remove", "--all", "--dry-run", *apply.host_args(cmd))
+        self.slots = dict(cmd.slots(), setup=self.retry, remove=self.retry)
         self.tools, self.others, self.extra, self.keep = [], [], [], []
         self.spare, self.suite_rows, self.cache, self.cache_root = (), [], (None, ""), None
         self.user_files = {}  # {tool: the `user` layer its config read names, or None} (ak10c5 R6)
         self.agy_plugin = None
         self.guard = []  # every path R7 names, standing or not: the cache walk reaches none (F1)
         self.soft = set()  # kept rows named only where they stand: gone after the run, no fault
-        self.remedy = cmd.say("remove")  # every word the close prints, filled before step 5 (R6)
-        self.retry = self.again()  # the screen's `next:`: the remove this run named (sc18 review 1 L4)
 
     # ---- which tools (R3), what they keep (R7) ------------------------------------------------
 
@@ -273,7 +274,7 @@ class Remove:
         known = tools.known(self.env, self.cmd.lib)
         for name in self.nouns:
             if name not in known and name not in (SUITE, self.own_short) and not os.path.lexists(self.launcher(name)):
-                raise self.cmd.Refusal("bad_name", "err.setup.name", self.cmd.say("remove", "--all", "--dry-run"),
+                raise self.cmd.Refusal("bad_name", "err.setup.name", self.preview_all,
                                        name=name)
         names = [n for n in known if n not in (SUITE, self.own_short)] if self.all else self.nouns
         rows = tools.rows(self.env, self.cmd.lib, self.cmd.cwd,
@@ -352,7 +353,7 @@ class Remove:
 
     def build(self):
         """The plan's steps, and the held text where a row is held (R2)."""
-        steps, held = list(self.others), None
+        steps = list(self.others)
         for e in self.tools:
             if e["plugin"]:
                 steps.append(plan._step(1, "plugin", "todo", e["plugin"], "remove.plugin",
@@ -471,9 +472,13 @@ class Remove:
             obj["error"] = error
         self.t.json(obj)
 
-    def again(self, dry=False):
+    def again(self, dry=False, confirm=False):
         """The line that runs this remove again."""
-        words = self.nouns + (["--all"] if self.all else []) + (["--dry-run"] if dry and self.o["dry_run"] else [])
+        words = apply.host_args(self.cmd) + (["--all"] if self.all else self.nouns)
+        if dry and self.o["dry_run"]:
+            words.append("--dry-run")
+        elif confirm:
+            words.append("--yes")
         return self.cmd.say("remove", *words)
 
     def held(self, what, steps=(), unread=False):
@@ -507,10 +512,10 @@ class Remove:
     def main(self):
         cmd = self.cmd
         if bool(self.nouns) == self.all:
-            raise cmd.Refusal("usage", "err.remove.usage", cmd.say("remove", "--all", "--dry-run"), **self.slots)
+            raise cmd.Refusal("usage", "err.remove.usage", self.preview_all, **self.slots)
         for name in self.nouns:
             if not tools.NAME.match(name):
-                raise cmd.Refusal("bad_name", "err.setup.name", cmd.say("remove", "--all", "--dry-run"), name=name)
+                raise cmd.Refusal("bad_name", "err.setup.name", self.preview_all, name=name)
         what, unread = update.holding(cmd)
         if what:
             return self.held(what, unread=unread)
@@ -539,13 +544,13 @@ class Remove:
         if not terminal and any(s["command"] and s["state"] == "todo" for s in steps):
             gate, why = apply.gated(self.config, self.home, t)  # both commands write it (R8)
             if why:
-                raise cmd.Usage("gate_unread", "err.remove.gate_unread", cmd.say("remove"),
+                raise cmd.Usage("gate_unread", "err.remove.gate_unread", self.retry,
                                 path=self.shown(gate), why=why, **self.slots)
             if gate:
-                raise cmd.Usage("gated", "err.remove.gated", cmd.say("remove"), path=self.shown(gate), **self.slots)
+                raise cmd.Usage("gated", "err.remove.gated", self.retry, path=self.shown(gate), **self.slots)
         if not o["yes"]:
             if not terminal or o["json"]:
-                raise cmd.Usage("needs_yes", "err.remove.yes", cmd.say("remove", "--yes"), **self.slots)
+                raise cmd.Usage("needs_yes", "err.remove.yes", self.again(confirm=True), **self.slots)
             self.ask(len(todo))
         saved = {}
         try:
@@ -571,15 +576,15 @@ class Remove:
             answer = None
             t.blank(err=True)
         if (answer or "").strip().lower() not in ("y", "yes"):
-            raise self.cmd.Usage("declined", "err.remove.declined", self.cmd.say("remove"), **self.slots)
+            raise self.cmd.Usage("declined", "err.remove.declined", self.retry, **self.slots)
 
     def execute(self, command, n, ran, wrote):
         if not self.t.quiet:
             self.t.line("setup.running", err=True, command=command)
             self.t.flush()
-        before = apply.look(self.home, self.config)
+        before = apply.look(self.home, self.config, env=self.env)
         result = apply.execute(command, self.env)
-        after = apply.look(self.home, self.config)
+        after = apply.look(self.home, self.config, env=self.env)
         wrote.extend(p for p in sorted(after) if after[p] != before.get(p) and p not in wrote)
         ran.append({"n": n, "command": command, "exit": result["exit"]})
         if result["why"] or result["exit"] != 0:
@@ -732,7 +737,7 @@ class Remove:
             said = failure[1].get("last") if mid in SAID else None  # the child's own line (sc18 R2)
             message = t.text(mid, **dict(self.slots, **failure[1]))
         if self.o["json"]:
-            remedy = None if failure and failure[0] == "err.remove.cache.partly" else self.remedy  # F5: no verb is left
+            remedy = None if failure and failure[0] == "err.remove.cache.partly" else self.retry  # F5: no verb is left
             if said:  # its line stays in the message, as setup's JSON keeps it
                 message = t.text("err.setup.last", message=message, last=said)
             error = {"code": "step_failed", "message": message, "remedy": remedy} if failure else None

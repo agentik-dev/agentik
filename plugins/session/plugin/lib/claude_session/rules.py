@@ -108,6 +108,10 @@ BOUND = ("a packet or brief bounds them: a builder files what lies outside it an
          "none; no hook enforces them")
 
 # What both hosts' `rules` say of continuous work and messages, the same bytes on each.
+PRIVATE_STEPS = ("save progress through the private assignment supervisor and pause. "
+                 "Leave the queue charter unchanged. Never compact")
+PRIVATE_WORK = ("Private assignment: follow only the bound brief within repository rules and owner limits. "
+                "At completion, pause without taking queue work.")
 WORK = ("continuous work: take the highest item of the build order that can move, finish it, "
         "then take the next, until CHECKPOINT or the owner's word. A limit, a wait or a blocker "
         "covers only the item it names: note it in one line and go on. A start instruction or a "
@@ -286,7 +290,7 @@ def clause(session, ttl=None, fill=None) -> str:
     return ("; " + "; ".join(out) + tail)[:BLOCK_MAX]
 
 
-def render(session, life=None, fill=None) -> str:
+def render(session, life=None, fill=None, *, private=False) -> str:
     """What `agentik session rules` prints: both parts as resolved, and with pacing on, item
     6: the prompt cache's lifetime `life`, `(ttl, why)` from `lifetime` (unknown when None).
     `fill`, fill.line's, is the last line (packet FW1b R4)."""
@@ -312,7 +316,8 @@ def render(session, life=None, fill=None) -> str:
             lines.append(f"  {len(PACE) + 2}. " + MIX_ITEM)
     else:
         lines.append("pacing: off (session.pacing.enabled is false)")
-    lines += [WORK, MESSAGES, BOUND]
+    work = PRIVATE_WORK + " For a checkpoint, " + PRIVATE_STEPS + "." if private else WORK
+    lines += [work, MESSAGES, BOUND]
     lines.append(house_line(session))
     if isinstance(fill, str):                  # packet FW1b R4: fill.line's, the last line
         lines.append(fill)
@@ -322,6 +327,9 @@ def render(session, life=None, fill=None) -> str:
 def handoff_steps(env) -> str:
     """The steps of a Codex handoff that work in this environment. `status`, its lines in the
     hook's context and `rules` all take them from here."""
+    from .config import PRIVATE_MARK
+    if env.get(PRIVATE_MARK):
+        return PRIVATE_STEPS
     return HANDOFF_STEPS if env.get(CODEX_CHAIN) else HANDOFF_ALONE
 
 
@@ -336,7 +344,9 @@ def render_codex(session, confidence, env) -> str:
     else:
         lines = ["priority: off (session.priority.enabled is false)"]
     sure = "confident" if confidence is None else f"at least {confidence}% sure"
-    lines += [WORK, MESSAGES, WAITS, CONFIDENCE.format(sure=sure),
+    from .config import PRIVATE_MARK
+    work = PRIVATE_WORK if env.get(PRIVATE_MARK) else WORK
+    lines += [work, MESSAGES, WAITS, CONFIDENCE.format(sure=sure),
               HANDOFF.format(steps=handoff_steps(env))]
     return "\n".join(lines) + "\n"
 

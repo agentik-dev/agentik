@@ -146,6 +146,66 @@ class Lane(unittest.TestCase):
         return go, done
 
 
+class TransportTest(Lane):
+    def test_large_response_survives_short_reads_and_pipe_writes(self):
+        payload = "x" * (192 * 1024) + " last line"
+        self.serve.work = lambda *args: (payload, False)
+        short = """import os
+read, write = os.read, os.write
+os.read = lambda fd, size: read(fd, min(1021, size))
+os.write = lambda fd, data: write(fd, data[:997 if fd == 1 else 17])
+"""
+        with mock.patch.object(CT, "SERVER", short + CT.SERVER):
+            server = self.live(own_ms=5000)
+        self.assertEqual(self.call(server, 5, [0])[1], payload)
+
+    def test_failed_turn_releases_open_directory(self):
+        self.serve.close()
+        opened = []
+        real_open = os.open
+
+        def record(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if path == self.dir:
+                opened.append(fd)
+            return fd
+
+        with mock.patch.object(os, "open", record), \
+                mock.patch.object(RUN, "_write_json", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.serve.turn()
+        self.assertIsNone(self.serve.fd)
+        with self.assertRaises(OSError):
+            os.fstat(opened[-1])
+
+    def test_failed_answer_leaves_no_temporary(self):
+        with mock.patch.object(os, "replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                CT.write_at(self.serve.fd, "response-1.json", b"answer")
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_answer_handles_short_writes_and_request_handles_short_reads(self):
+        write, read = os.write, os.read
+        data = b"complete"
+        with mock.patch.object(os, "write", lambda fd, part: write(fd, part[:2])):
+            CT.write_at(self.serve.fd, "answer", data)
+        with mock.patch.object(os, "read", lambda fd, n: read(fd, min(n, 2))):
+            self.assertEqual(CT.read_at(self.serve.fd, "answer", len(data)), data)
+
+    def test_request_growing_over_the_limit_is_rejected(self):
+        CT.write_at(self.serve.fd, "request", b"abcde")
+        with mock.patch.object(os, "fstat", return_value=types.SimpleNamespace(
+                st_mode=0o100600, st_size=4)):
+            self.assertIsNone(CT.read_at(self.serve.fd, "request", 4))
+
+    def test_failed_request_rename_removes_staging_file(self):
+        os.mkdir(os.path.join(self.dir, "request-1.json"))
+        conf = CT.config(python=PY, tool_dir=self.dir, shown=["a"], cap_sec=5)
+        srv = Server(self, conf)
+        self.assertIn("refused:", self.call(srv, 1, [0])[1])
+        self.assertEqual(os.listdir(self.dir), ["request-1.json"])
+
+
 # -- n184 --------------------------------------------------------------------------------------
 class CountTest(Lane):
     def test_a_repeated_index_is_refused_and_not_counted(self):

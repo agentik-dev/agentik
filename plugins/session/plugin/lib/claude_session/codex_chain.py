@@ -45,6 +45,7 @@ from .codex_countdown import Notice
 from .resume import HOME, _git, _note, _proof, home
 
 CHAIN_VAR = rules.CODEX_CHAIN
+NO_GUARD = "no verified guard on the first turn"
 LEDGER_PREFIX = "codex:"   # R8: a Codex chain's ledger lines; a Claude chain's name never holds ":"
 MANY = ("more than one Codex record of this folder begun at or after this start holds this "
         "chain's tag; the launcher cannot tell which is its own")
@@ -228,7 +229,7 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
         if not incoming or gen < 2 or Path(incoming) != previous:
             raise ValueError("missing or wrong predecessor handoff")
         predecessor, inherited = resume.predecessor(folder, gen, launch["charter_dir"], launch.get("base"))
-        carried = [j for j in inherited if not gate.result_path(root, gate.followed(root, j["job_id"])).exists()]
+        carried = [j for j in inherited if not resume.settled(root, j)]
     try:
         jobs = resume.capture(root, env, requested, carried)
     except gate.GateError as e:
@@ -372,7 +373,7 @@ class Chain:
         self.got: list = []
         self.restarts = 0
         self.child_exited = False  # ordinary exit, including nonzero, after the last start
-        self.tally: list = []
+        self.budget = chain.RestartBudget(self.fx, self.state, self.key)
         self.started = 0.0
         self.model = None
         self.limits = None
@@ -428,7 +429,7 @@ class Chain:
     def guards(self) -> dict:
         g = self._guards() if callable(self._guards) else self._guards
         return {**chain.DEFAULTS, **{k: v for k, v in (g or {}).items()
-                                     if k in chain.DEFAULTS}}
+                                     if k in chain.DEFAULTS or k == "manual_default"}}
 
     def _cannot(self, why: str) -> int:
         self.fx.say(f"error: agentik-session run: {why}")
@@ -448,7 +449,8 @@ class Chain:
             p = codex_record.newest(root)
             self.limits = codex_record.last_limits(p) if p else None
         model = self.model or codex_record.configured_model(self.env)
-        return codex_record.band(self.cwd, model, self.limits)
+        from . import headroom
+        return headroom.with_warning(codex_record.band(self.cwd, model, self.limits), self.env)
 
     def _chain(self) -> int:
         self.env = env = self.fx.environ()
@@ -480,6 +482,7 @@ class Chain:
                         "Auto-review settings")
         while True:
             self.fx.say(self._band())
+            self.budget.announce(self.name, self.g, self.fx.now(), initial=incoming is None)
             gen += 1
             self.gen = gen
             if handoff_path(self.home, gen).exists():
@@ -540,9 +543,11 @@ class Chain:
                 raise
             finally:
                 self.notice.clear()
+                raw = codex_process.left_raw(attrs, self.fx.tty_save())
                 self.fx.tty_restore(attrs)
-                if forced:
-                    codex_process.restore_screen()
+                if forced or raw:
+                    alternate = "--no-alt-screen" not in self.options
+                    codex_process.restore_screen(raw=raw, alternate=alternate)
                 self.fx.log = None
             seconds = round(self.fx.now() - start)
             sid = record.meta.get("id") if record is not None and record.meta else None
@@ -559,14 +564,16 @@ class Chain:
                     return self._stop(sid, "record", 1, seconds)
                 incoming = handoff_path(self.home, gen)
                 now = self.fx.now()
-                count = self._count(now)
+                count = self.budget.read(self.g, now)
+                if count is None or count >= self.budget.limit:
+                    return self._stop(sid, "cap", code, seconds)
                 entry = {"kind": "restart", "chain": self.key, "seq": self.restarts + 1,
                          "from_session": sid, "to_session": None,
                          "profile": env.get("CLAUDE_SESSION_PROFILE") or None,
                          "repo": Path(self.cwd).name, "charter": str(self._charter or ""),
                          "sitting_seconds": seconds, "ended_by": "launcher",
-                         "restarts_24h": (len(self.tally) if count is None else count) + 1,
-                         "cap": self.g["cap"],
+                         "restarts_24h": count + 1,
+                         "cap": self.budget.limit,
                          "model": self.model}
                 try:
                     self.fx.append(self.state, entry)
@@ -575,7 +582,7 @@ class Chain:
                                 "no successor starts")
                     return self._stop(sid, "cap", code, seconds)
                 self.restarts += 1
-                self.tally.append(now)
+                self.budget.tally.append(now)
                 continue
             self.child_exited = rc >= 0
             return self._stop(sid, reason, code, seconds)
@@ -587,19 +594,10 @@ class Chain:
             self._said.add(key)
             self.fx.say(f"{self.name}: {line}")
 
-    def _count(self, now: float) -> int | None:
-        """The restarts in the past 24 h, the larger of the ledger's count of this host's
-        lines and the launcher's tally; None where the ledger cannot be read (R7)."""
-        try:
-            n = self.fx.restarts(self.state, self.key, now)
-        except ledger.LedgerError:
-            return None
-        return max(n, sum(1 for t in self.tally if t > now - 86400))
-
     def _capped(self, now: float) -> bool:
         """R7: an unreadable ledger holds the restart as `cap`, as the Claude chain's does."""
-        n = self._count(now)
-        return n is None or n >= self.g["cap"]
+        n = self.budget.read(self.g, now)
+        return n is None or n >= self.budget.limit
 
     def _find(self, start: float):
         """(the record's reader, more than one): the one record of this folder begun at or
@@ -615,6 +613,16 @@ class Chain:
             self._taken.add(found[0])
             return codex_record.Reader(found[0]), False
         return None, False
+
+    def _read_record(self, record):
+        try:
+            record.read()
+        except codex_record.Unread as e:
+            self.notice.clear()
+            why = f"its record cannot be read: {e}"
+            self._once("why", f"{why}; this sitting is not restarted")
+            return why
+        return None
 
     def _watch(self, proc, start: float, attrs=None):
         """Wait for the child; end it when the restart's conditions hold. Returns (status,
@@ -644,7 +652,7 @@ class Chain:
                 continue
             if rc is not None:
                 if not guarded:
-                    return rc, "guard", "no observed first-turn guard", record
+                    return rc, "guard", why or self._guard_hold(record, many), record
                 if record is None and why is None:
                     why = MANY if many else missing
                 return rc, ended_by, why, record
@@ -662,7 +670,8 @@ class Chain:
                     ended_by = "guard-kill" if ended_by == "guard" else "kill"
                 continue
             if self.unattended and (why or (not guarded and now - active_since >= self.record_wait)):
-                self._once("guard", "unattended hold: no readable record and first-turn guard")
+                why = why or self._guard_hold(record, many)
+                self._once("guard", f"unattended hold: {why}")
                 self.fx.send(proc, signal.SIGTERM)
                 ended_by, term_at = "guard", now
                 continue
@@ -683,12 +692,8 @@ class Chain:
                                "in its first prompt")
                     self._once("missing", f"{missing}; still looking while Codex runs")
                     continue
-            try:
-                record.read()
-            except codex_record.Unread as e:
-                self.notice.clear()
-                why = f"its record cannot be read: {e}"
-                self._once("why", f"{why}; this sitting is not restarted")
+            why = self._read_record(record)
+            if why is not None:
                 continue
             if self.unattended:
                 from . import codex_ready
@@ -698,9 +703,9 @@ class Chain:
                 if not guarded:
                     self.notice.clear()
                     if record.turns_ended:
-                        why = "a turn ended with no guard"
+                        why = NO_GUARD
                     continue
-            if record.turn_open or record.turns_ended == 0:
+            if record.partial or record.turn_open or record.turns_ended == 0:
                 self.notice.clear()
                 ended_seen = None
                 continue
@@ -725,17 +730,17 @@ class Chain:
             if now < deadline:
                 self.notice.show(*status)
                 continue
-            if self._capped(now):
-                self.notice.show(*status, "restart cap")
-                self._once("cap", f"the cap of {self.g['cap']} restarts in 24 h is reached; "
-                                  "the chain ends when Codex does")
-                continue
             try:
                 self.g = self.guards()                  # again before each restart
             except resolver.ResolveError as e:
                 self.notice.clear()
                 why = str(e)
                 self._once("why", f"{why}; this sitting is not restarted")
+                continue
+            if self._capped(now):
+                self.notice.show(*status, "restart cap")
+                self._once("cap", "restart cap reached or ledger unreadable. "
+                                  "The chain ends when Codex does")
                 continue
             busy = codex_record.other_open(codex_record.sessions(self.env), self.cwd, start,
                                            record.path, now=self.fx.now(),
@@ -745,11 +750,24 @@ class Chain:
                                  else "unreadable record")
                 self._once("busy:" + busy, f"{busy}; no restart until it ends")
                 continue
+            # Verification and scanning other threads can outlast a new turn.
+            why = self._read_record(record)
+            if why is not None:
+                continue
             self.notice.clear()
+            if record.partial or record.turn_open or record.turns_ended != ended_turn:
+                ended_seen = None
+                continue
             self._handoff = handoff
             self._charter = Path(self.cwd) / handoff["charter_path"]
             self.fx.send(proc, signal.SIGINT)
             ended_by, term_at = "launcher", now
+
+    @staticmethod
+    def _guard_hold(record, many):
+        if record is None:
+            return MANY if many else "no matching Codex thread record"
+        return NO_GUARD
 
     def _decide(self, rc, ended_by, why):
         """(reason, exit code): reason None restarts."""
@@ -757,8 +775,8 @@ class Chain:
         if self._stopping():
             return ("hangup" if signal.SIGHUP in self.got else "terminated"), code
         if ended_by in ("guard", "guard-kill"):
-            self.fx.say("Unattended launch held: no verified guard or readable thread record")
-            return "record", 1
+            self.fx.say(f"Unattended launch held: {why}")
+            return ("guard" if why == NO_GUARD else "record"), 1
         if ended_by in ("launcher", "term", "kill"):
             if self._stop_file():
                 return "stop-file", code
@@ -790,7 +808,8 @@ class Chain:
                 self.fx.say(f"{self.name}: the stop line was not written ({e})")
         if not quiet:
             words = {"quit": "Codex was quit", "crash": f"Codex ended with exit {code}",
-                     "record": "its record could not be read",
+                     "guard": "first-turn verification failed",
+                     "record": "could not identify or read its record",
                      "stop-file": "a stop file", "cap": "the cap was reached"}
             self.fx.say(f"{self.name}: the chain stopped ({reason}: "
                         f"{words.get(reason, reason)}) after {self.restarts} restart(s); "
@@ -851,7 +870,7 @@ def readings(r, checkpoint_at, policy=None):
             "five_hour_limit": codex_record.five_hour(r.limits)}
 
 
-def sittings(env, now):
+def sittings(env, now, *, observations=False):
     """The same activity window as the Claude sitting list, including resumed threads."""
     seen, rows = set(), []
     for path in reversed(codex_record.recent(codex_record.sessions(env), now - hooks.OPEN_S)):
@@ -865,6 +884,9 @@ def sittings(env, now):
         rows.append(dict(host="codex", session_id=r.meta["id"], at=r.last_at,
                          pct_context=r.pct(), pct_turns=None, profile=None,
                          zone=readings(r, 0.8)["zone"]))
+        if observations:
+            from . import codex_countdown
+            rows[-1]["observation"] = codex_countdown.observation(env, r.meta["id"], r.meta["cwd"], now)
     return rows
 
 

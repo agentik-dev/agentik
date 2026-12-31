@@ -438,9 +438,11 @@ RM_SET_UNSURE = (
 
 def _bash_operand(line: str) -> str:
     """What `/bin/bash` hands the `rm` of `line` as its operand: `rm -rf` becomes a `printf`
-    and `make` becomes `true`, so nothing is removed or built, and neither variable is set."""
+    and `make` and `ls` become `true`, so nothing is removed, built or listed, whatever the
+    machine holds at the paths the line names, and neither variable is set."""
     import subprocess
-    line = line.replace("make clean", "true clean").replace("rm -rf", "printf '<%s>'")
+    line = line.replace("make clean", "true clean").replace('ls "$T"', 'true "$T"')
+    line = line.replace("rm -rf", "printf '<%s>'")
     env = {"PATH": "/usr/bin:/bin", "LANG": "C"}
     with tempfile.TemporaryDirectory() as scratch:
         done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", line], cwd=scratch,

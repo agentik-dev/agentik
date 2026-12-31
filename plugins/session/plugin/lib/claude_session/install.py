@@ -344,7 +344,7 @@ def _locked_install(prefix, share, env, ps_timeout=60, akt=True):
     akt_note = _akt(os.path.join(bin_dir, AKT), write=akt)
     _write_launcher(launcher, launcher_text(code, version))    # last: what a retry reads
     try:
-        pruned, lines = prune.prune(share, tree, ps_timeout=ps_timeout)
+        pruned, lines = prune.prune(share, tree, ps_timeout=ps_timeout, env=env)
     except Exception as e:                                     # noqa: BLE001
         pruned, lines = 1, ["prune-trees: %s" % e]
     if pruned:
@@ -374,6 +374,8 @@ def install(prefix=None, env=None, force=False) -> dict:
         try:
             kept = None if force else _ahead(launcher, share)    # again, under the lock
             if not kept:
+                from agentik_core import activation
+                activation.require(env, explicit=True)
                 return dict(_locked_install(prefix, share, env), kept=None)
         finally:
             lock.close()
@@ -501,6 +503,8 @@ def _refresh(env):
         return None
     try:
         if _behind(path):
+            from agentik_core import activation
+            activation.require(env)
             _locked_install(prefix, share, env, ps_timeout=REFRESH_PS_TIMEOUT, akt=False)
     finally:
         lock.close()

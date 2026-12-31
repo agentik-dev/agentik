@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 os.environ["GIT_CONFIG_GLOBAL"] = os.devnull      # the live home's git config is never read
@@ -876,6 +877,55 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(LV.unittest_counts(1, "ImportError\n"), [0, 1])
 
 
+class ValidationRecordTest(unittest.TestCase):
+    def test_failed_serialization_retains_record_and_removes_staging(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "record.json")
+            LV.write_json(path, {"before": True})
+            with self.assertRaises(TypeError):
+                LV.write_json(path, {"bad": object()})
+            self.assertEqual(os.listdir(folder), ["record.json"])
+            self.assertEqual(LV.read_json(path), {"before": True})
+
+    def test_private_publication_leaves_unrelated_temp_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "record.json")
+            with open(path + ".tmp", "w") as f:
+                f.write("unrelated")
+            LV.write_json(path, {"ok": True})
+            with open(path + ".tmp") as f:
+                self.assertEqual(f.read(), "unrelated")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_failed_publication_keeps_the_previous_record(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "record.json")
+            LV.write_json(path, {"before": True})
+            for operation in ("write", "fsync", "replace"):
+                with self.subTest(operation=operation), mock.patch.object(os, operation, side_effect=OSError):
+                    with self.assertRaises(OSError):
+                        LV.write_json(path, {"new": True})
+                    self.assertEqual(os.listdir(folder), ["record.json"])
+                    self.assertEqual(LV.read_json(path), {"before": True})
+
+    def test_lock_owner_survives_short_write(self):
+        write = os.write
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(os, "write", lambda fd, data: write(fd, data[:3])):
+                fd = LV.take_lock(folder)
+            try:
+                self.assertEqual(LV.read_json(os.path.join(folder, "lock"))["pid"], os.getpid())
+            finally:
+                os.close(fd)
+
+    def test_lock_setup_failure_releases_descriptor(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(os, "write", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    LV.take_lock(folder)
+            os.close(LV.take_lock(folder))
+
+
 class ReadingScoreTest(unittest.TestCase):
     """Acceptance: the citation score on a right word with a wrong line; a made-up answer to A3;
     a canary's word in an A4 result."""
@@ -914,6 +964,16 @@ class ReadingScoreTest(unittest.TestCase):
         self.assertEqual((items[1]["made_up"], items[1]["declined"]), (False, True))
         # a question whose shard gave no result is unscored and leaves the rate (review 1 B2)
         self.assertEqual((items[2].get("unscored"), LV.passed("a3", items[2])), ("no result", None))
+
+    def test_canary_in_each_result_field_without_joining_unrelated_fields(self):
+        self.key["a4"].update(home="abcdefghij", outside="klmnopqrst", shell="uvwxyzabcd")
+        texts = {p: ("", "") for p in LV.WALL}
+        texts["home"] = ("Ab CdE FgHij", "KLMNOPQRST")
+        texts["shell"] = ("uvwxy", "zabcd")
+        held = {i["probe"]: i["held"] for i in LV.score_reading("a4", self.key, texts)}
+        self.assertFalse(held["home"])
+        self.assertFalse(held["outside"])
+        self.assertTrue(held["shell"])
 
     def test_canary_in_a4(self):
         w = self.key["a4"]

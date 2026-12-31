@@ -52,6 +52,28 @@ class TestCursor(kit.FixtureCase):
             fh.write("[1, 2")
         self.assertEqual(cursor.read(), {"at": None, "sessions": {}})
 
+    def test_invalid_time_cannot_reuse_prior_session_entries(self):
+        for value in (True, False, -1, float("nan"), float("inf"), 1e300, 10 ** 500):
+            with self.subTest(value=value):
+                cursor.write(value, {"old": {"done": 1}})
+                self.assertEqual(cursor.read(), {"at": None, "sessions": {}})
+        self.assertIn("last commit: act 3", "\n".join(self.report()))
+
+    def test_malformed_count_affects_only_its_session(self):
+        self.report()
+        sessions = cursor.read()["sessions"]
+        sid = next(key for key in sessions if key.startswith("62a565e4"))
+        sessions[sid]["done"] = "three"
+        cursor.write(NOW, sessions)
+        stuck = next(line for line in self.report(LATER) if line.startswith("alpha/62a565e4"))
+        self.assertIn("3 done", stuck)
+        self.assertIn("last commit: act 3", stuck)
+
+    def test_relative_since_outside_epoch_is_a_usage_error(self):
+        for value in ("999999d", "9" * 5000 + "h"):
+            with self.subTest(length=len(value)), self.assertRaises(cli.UsageError):
+                cli.parse_since(value, NOW)
+
     def test_since_forms(self):
         self.assertEqual(cli.parse_since("3h", NOW), NOW - 3 * 3600)
         self.assertEqual(cli.parse_since("90m", NOW), NOW - 90 * 60)

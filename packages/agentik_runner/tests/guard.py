@@ -63,3 +63,16 @@ def install():
     if not any(isinstance(f, Guard) for f in sys.meta_path):
         sys.meta_path.insert(0, Guard())
         sys.addaudithook(on_audit)
+
+
+if __name__ == "__main__":
+    install()
+    import unittest
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.dirname(here))
+    suite = unittest.defaultTestLoader.discover(here)
+    if not suite.countTestCases() or not any(isinstance(f, Guard) for f in sys.meta_path):
+        sys.exit("expected a nonempty guarded suite")
+    result = unittest.TextTestRunner().run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)

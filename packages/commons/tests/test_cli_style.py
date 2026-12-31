@@ -8,6 +8,7 @@
 import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,6 @@ CORPUS = ROOT / "templates" / "screen.yaml"
 VECTORS_PATH = ROOT / "tests" / "surface-vectors.json"
 STYLE_GUIDE = ROOT / "docs" / "CLI-STYLE-GUIDE.md"
 SYNC = ROOT / "scripts" / "sync"
-FLOOR_PYTHON = "/usr/bin/python3" if os.access("/usr/bin/python3", os.X_OK) else sys.executable
 
 
 class FakeStream(io.StringIO):
@@ -46,6 +46,50 @@ class SurfaceVectorsAndTermTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+
+    def test_shared_boolean_spellings(self):
+        for value, expected in self.vectors["boolean_flags"].items():
+            with self.subTest(value=value):
+                flags, rest = term.parse_global_flags(["--ascii=" + value, "--", "--plain"])
+                self.assertIs(flags["ascii_mode"], expected)
+                self.assertEqual(rest, ["--", "--plain"])
+
+    def test_oversized_columns_never_require_a_large_integer(self):
+        self.assertEqual(term.resolve_width("9" * 5000, 72), 72)
+
+    def test_ascii_reading_counts_at_narrow_width(self):
+        for surface in (term.SURFACE_PLAIN, term.SURFACE_SCREEN):
+            with self.subTest(surface=surface):
+                lines = term.format_reading(mode=term.Mode(surface=surface, ascii=True, color=False),
+                                            width=40, need=1, unknown=1, passed=5)
+                self.assertTrue(lines[0].isascii())
+                self.assertIn("1 check needs you . 1 unknown . 5 pass", lines[0])
+
+    def test_reading_supplementary_lines_are_clean(self):
+        for key in ("under", "tail"):
+            with self.subTest(key=key):
+                lines = term.format_reading(**{key: ["  a\x1b[31m\nb\x07\u202e "]})
+                self.assertEqual(lines[-1], "  a b")
+
+    def test_stanza_description_begins_at_display_column_twenty(self):
+        mode = term.Mode(surface=term.SURFACE_SCREEN, color=True, tier=term.Color16)
+        for command in ("  run 界", "  run e\u0301"):
+            with self.subTest(command=command):
+                line = command + " " * (20 - term.measure(command)) + "read the page"
+                rendered, = term.format_help_page(line, mode=mode, tool_name="tool")
+                self.assertEqual(term.visible(rendered), line)
+                self.assertTrue(rendered.endswith("read the page"), rendered)
+
+    def test_wide_help_topics_align(self):
+        lines = term.format_help_index(name="tool", groups=[("wide界", "first"), ("short", "second")])
+        columns = [term.measure(line.split(word)[0]) for word in ("first", "second")
+                   for line in lines if line.endswith(word)]
+        self.assertEqual(columns, [22, 22])
+
+    def test_standalone_screenlines_strips_the_same_sequences(self):
+        pattern = runpy.run_path(str(SCREENLINES))["ESCAPE"]
+        for text in ("\x1b[31mx\x1b[0m", "\x1b]2;header\x07x", "\x9b2Kx", "x\x1b["):
+            self.assertEqual(pattern.sub("", text), term.visible(text))
 
     def test_width_ladder_vectors(self):
         for case in self.vectors["width_ladder"]:
@@ -221,7 +265,7 @@ class ScreenlinesTest(unittest.TestCase):
 
     def run_cli(self, *args):
         proc = subprocess.run(
-            [FLOOR_PYTHON, "-I", str(SCREENLINES), *args],
+            [sys.executable, "-I", str(SCREENLINES), *args],
             capture_output=True,
             text=True,
             timeout=30,
@@ -293,6 +337,33 @@ class ScreenlinesTest(unittest.TestCase):
         )
         self.assertEqual(rc_bad, 1)
         self.assertIn("contraction", out_bad)
+
+    def test_json_overlay_with_exceptions(self):
+        overlay = self.dir / "overlay.json"
+        overlay.write_text(json.dumps({"version": 1, "categories": {"words": {"entries": [
+            {"id": "old-word", "phrase": "widget", "severity": "error",
+             "exceptions": ["kept widget"], "fix": "use item"}
+        ]}}}, indent=4), encoding="utf-8")
+        screen = self.dir / "screen.txt"
+        screen.write_text("kept widget\nwidget\n", encoding="utf-8")
+        code, out, err = self.run_cli("check", "--corpus", str(CORPUS),
+                                      "--overlay", str(overlay), "--json", str(screen))
+        self.assertEqual((code, err), (1, ""))
+        hits = [(h["rule"], h["line"]) for h in json.loads(out)["findings"]]
+        self.assertEqual(hits, [("old-word", 2)])
+
+    def test_invalid_json_corpora_are_usage_errors(self):
+        corpus = self.dir / "rules.json"
+        screen = self.dir / "screen.txt"
+        screen.write_text("text\n", encoding="utf-8")
+        for data in ('{"version":1, "version":1}', '{"version":1,"categories":{"x":null}}',
+                     '{"version":NaN}', '[]', '{'):
+            with self.subTest(data=data):
+                corpus.write_text(data, encoding="utf-8")
+                code, _, err = self.run_cli("check", "--corpus", str(corpus), str(screen))
+                self.assertEqual(code, 2)
+                self.assertIn("rules.json", err)
+                self.assertNotIn("Traceback", err)
 
     def test_overlay_and_refusals_exit_two(self):
         overlay = self.dir / "overlay.yaml"

@@ -94,17 +94,20 @@ for name, code in red:
 sys.exit(128 + stops[0] if stops else bool(red))
 endef
 
+.PHONY: test-boundary-runtime
+test-boundary-runtime: test  ## the complete suite under the runtime import guard
+
 ifeq ($(filter 1,$(AGENTIK_CPUS))$(if $(PY312),,absent),)
 test: export SIDE_BY_SIDE := $(SIDE_BY_SIDE)
 test:  ## the suite under the floor and under python3.12 where one runs (each says which ran)
 	@PYTHONDONTWRITEBYTECODE=1 $(FLOOR) -I -c "$$SIDE_BY_SIDE" "$(FLOOR)" "$(PY312)" \
-	"$(FLOOR)" "$(PY312)" -m unittest discover -s tests
+	"$(FLOOR)" "$(PY312)" -W error::ResourceWarning tests/guard.py
 else
 test:
 	@echo "test: $(FLOOR)"
-	PYTHONDONTWRITEBYTECODE=1 $(FLOOR) -m unittest discover -s tests
+	PYTHONDONTWRITEBYTECODE=1 $(FLOOR) -W error::ResourceWarning tests/guard.py
 	@if [ -n "$(PY312)" ]; then echo "test: $(PY312)"; else echo "test: no python3.12 runs here; the floor alone ran"; fi
-	@if [ -n "$(PY312)" ]; then PYTHONDONTWRITEBYTECODE=1 "$(PY312)" -m unittest discover -s tests; fi
+	@if [ -n "$(PY312)" ]; then PYTHONDONTWRITEBYTECODE=1 "$(PY312)" -W error::ResourceWarning tests/guard.py; fi
 endif
 
 lint:  ## byte-compile the package and the tests under both interpreters

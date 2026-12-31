@@ -24,13 +24,12 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 
 from agentik_term import term
 
-from . import VERSION
+from . import VERSION, child as child_process
 
 TOOL = "agentik-spec"
 MARKETPLACE = "agentik"
@@ -45,8 +44,6 @@ MARKETPLACE_LIST = ("plugin", "marketplace", "list", "--json")
 PLUGIN_LIST = ("plugin", "list", "--json")
 # three children at most, each bounded, so the read ends inside the guide's 20 s
 TIMEOUT = 5
-# the wait for the pipe to drain after the kill at the timeout
-DRAIN = 1
 OUT_BYTES = 1 << 20
 
 
@@ -59,22 +56,7 @@ def bounded(argv, env, timeout=None):
     stderr dropped; its process group is killed at `timeout` and TimeoutExpired raised."""
     child = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, env=dict(env), start_new_session=True)
-    try:
-        data, _ = child.communicate(timeout=TIMEOUT if timeout is None else timeout)
-    except subprocess.TimeoutExpired as late:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        # a grandchild that left the group may still hold the pipe: the drain is bounded too,
-        # then the pipe is closed and the killed child reaped, so the read ends inside 20 s
-        try:
-            child.communicate(timeout=DRAIN)
-        except subprocess.TimeoutExpired:
-            if child.stdout is not None:
-                child.stdout.close()
-            child.wait()
-        raise late
+    data, _ = child_process.communicate(child, TIMEOUT if timeout is None else timeout)
     return child.returncode, data[:OUT_BYTES].decode("utf-8", errors="replace")
 
 
@@ -98,7 +80,7 @@ def placed_off_path(env):
 
 
 def check_tool(env):
-    found = shutil.which(TOOL, path=env.get("PATH"))
+    found = shutil.which(TOOL, path=env.get("PATH", ""))
     if not found:
         if placed_off_path(env):
             return ("warn", "`%s` is placed in ~/.local/bin, and ~/.local/bin is not on PATH"
@@ -166,7 +148,7 @@ def same_code(found):
 def claude_list(env, words):
     """(list, None) as `claude <words>` prints it, (None, why) where it could not be read, or
     (None, None) where no `claude` is on PATH."""
-    exe = shutil.which("claude", path=env.get("PATH"))
+    exe = shutil.which("claude", path=env.get("PATH", ""))
     if not exe:
         return None, None
     shown = "`claude %s`" % " ".join(words)

@@ -48,6 +48,10 @@ def wait(name):
 
 class MadeUp(unittest.TestCase):
     def test_the_run(self):
+        # Check the interpreter that actually runs the suite, including the held pass.
+        with self.assertRaisesRegex(ImportError, "^boundary:"):
+            import importlib.util
+            importlib.util.find_spec("claude" + "_session")
         time.sleep(float(os.environ.get("MADE_UP_LATE", "0")))
         if RUN == os.environ.get("MADE_UP_DEAF"):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -74,6 +78,7 @@ class SideBySide(unittest.TestCase):
         for folder in (os.path.join(self.copy, "tests"), self.place, self.spool):
             os.makedirs(folder)
         shutil.copy(os.path.join(ROOT, "Makefile"), self.copy)
+        shutil.copy(os.path.join(ROOT, "tests", "guard.py"), os.path.join(self.copy, "tests"))
         self.write(os.path.join(self.copy, "tests", "__init__.py"), "")
         self.write(os.path.join(self.copy, "tests", "test_made_up.py"), SUITE)
         self.python = {run: self.launcher(run) for run in ("live", "held")}
@@ -170,7 +175,7 @@ class SideBySide(unittest.TestCase):
                 self.assertEqual(rc, 0, log)
                 self.assertEqual(sorted(os.listdir(self.copy)), ["Makefile", "tests"])
                 self.assertEqual(sorted(os.listdir(os.path.join(self.copy, "tests"))),
-                                 ["__init__.py", "test_made_up.py"])
+                                 ["__init__.py", "guard.py", "test_made_up.py"])
 
     def test_a_red_run_is_red_and_named_and_its_output_is_whole(self):
         # Whichever ends last: that run waits for the other one's end.
@@ -195,7 +200,7 @@ class SideBySide(unittest.TestCase):
     def test_a_run_killed_outright_is_red(self):
         for run in ("live", "held"):
             with self.subTest(run=run):
-                self.write(self.python[run], '#!/bin/sh\n[ "$1" = -m ] || exec "%s" "$@"\n'
+                self.write(self.python[run], '#!/bin/sh\n[ "$1" = -W ] || exec "%s" "$@"\n'
                                              'kill -9 $$\n' % sys.executable)
                 rc, log = self.run_rule()
                 self.assertEqual(rc, 2, log)

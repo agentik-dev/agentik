@@ -11,12 +11,14 @@ each fixture checkout is planted under the temp dir."""
 import copy
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "scripts" / "marketplace-check"
@@ -104,11 +106,34 @@ def check(*args, cwd=ROOT):
 class MarketplaceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.data = json.loads(FILE.read_text())
         self.code = os.path.join(self.tmp.name, "code dir")
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def test_interrupted_serialization_keeps_previous_marketplace(self):
+        published = self.write(self.data)
+        target = Path(self.write("previous", "local.json"))
+        with mock.patch.object(sys, "path", sys.path.copy()):
+            main = runpy.run_path(str(LOCAL))["main"]
+        with mock.patch.object(json, "dumps", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            main([str(LOCAL), published, self.code, str(target.parent / "absent"), str(target)])
+        self.assertEqual(target.read_text(), "previous")
+
+    def test_failed_replacement_keeps_previous_marketplace_and_removes_stage(self):
+        published = self.write(self.data)
+        overlay = self.write({"plugins": []}, "overlay.json")
+        target = Path(self.write("previous", "local.json"))
+        before = set(target.parent.iterdir())
+        with mock.patch.object(sys, "path", sys.path.copy()):
+            main = runpy.run_path(str(LOCAL))["main"]
+        with mock.patch.object(os, "replace", side_effect=OSError("unavailable")), \
+                mock.patch.object(sys, "stderr") as err:
+            code = main([str(LOCAL), published, self.code, overlay, str(target)])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot write", err.write.call_args[0][0])
+        self.assertEqual(target.read_text(), "previous")
+        self.assertEqual(set(target.parent.iterdir()), before)
 
     def write(self, data, name="m.json"):
         path = os.path.join(self.tmp.name, name)

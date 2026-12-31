@@ -1836,6 +1836,8 @@ def run(repo, keep=None, fx: Fx | None = None, stall: float = STALL, poll: float
     """The run: 0 on `queue-spent`, `until` or `max-rows`, 3 on another stop; UnattendedError
     before the run's folder."""
     fx = fx or Fx()
+    if fx.env.get(gate.PRIVATE_MARK):
+        raise UnattendedError("Private assignment active. Leave the unattended queue parked.")
     repo = Path(os.path.realpath(repo))
     if max_rows is not None and (type(max_rows) is not int or max_rows <= 0):
         raise UnattendedError(f"max-rows: {max_rows!r} is not a positive count")
@@ -1903,7 +1905,7 @@ def read_ledger(path: Path) -> list:
         text = path.read_text(errors="replace")
     except OSError:
         return out
-    for ln in text.splitlines():
+    for ln in text.split("\n"):
         try:
             obj = json.loads(ln)
         except ValueError:

@@ -10,12 +10,14 @@ Times are epoch floats. A file that is absent reads None; a file that is present
 but unreadable or misshapen reads None and adds `{path, what}` to the session's
 `errors`, which the verdict and the record name.
 """
+from collections import deque
 import datetime
 import glob
 import json
 import math
 import os
 import re
+import threading
 import time
 
 from observer import guard, roots
@@ -469,6 +471,13 @@ def session_ids(root):
         return []
 
 
+def _ledger_fields(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("duplicate ledger field")
+    return row
+
+
 def ledger(root):
     """`ledger.jsonl`: `{"sessions": {sid: [ended, ...]}, "chains": [...], "errors": [...]}`.
 
@@ -485,12 +494,12 @@ def ledger(root):
     except OSError as exc:
         out["errors"].append({"path": path, "what": "unreadable: %s" % (exc.strerror or exc)})
         return out
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
-        except ValueError:
+            row = json.loads(line, object_pairs_hook=_ledger_fields)
+        except (ValueError, RecursionError):
             out["errors"].append({"path": path, "what": "misshapen: line %d not JSON" % n})
             continue
         if not isinstance(row, dict):
@@ -949,8 +958,15 @@ WAKE_MIN, WAKE_MAX, WAKE_GRACE = 60, 3600, 300
 # the call's use after it, seconds later as a rule: the stop reader looks back WAKE_SLACK, 5 min,
 # before the hook's stamp for the call's row.
 WAKE_SLACK = 300
+_WAKE_LOCK = threading.Lock()
 _WAKE_CACHE = {}
 WAKE_CACHE_CAP = 64
+
+
+def clear_wake_cache():
+    """Forget earlier transcript reads when changing observation roots."""
+    with _WAKE_LOCK:
+        _WAKE_CACHE.clear()
 
 
 def _newest_wake(path, floor, ceiling):
@@ -985,7 +1001,8 @@ def _newest_wake_cached(path, floor, ceiling):
     except OSError:
         return None, None
     key = (path, st.st_ino, st.st_size, st.st_mtime_ns, ceiling)
-    cached = _WAKE_CACHE.get(key)
+    with _WAKE_LOCK:
+        cached = _WAKE_CACHE.get(key)
     if cached is not None and cached[0] <= floor:
         at, given = cached[1]
     else:
@@ -993,9 +1010,10 @@ def _newest_wake_cached(path, floor, ceiling):
             at, given = _newest_wake(path, floor, ceiling)
         except OSError:
             return None, None
-        if len(_WAKE_CACHE) >= WAKE_CACHE_CAP:
-            _WAKE_CACHE.clear()
-        _WAKE_CACHE[key] = (floor, (at, given))
+        with _WAKE_LOCK:
+            if len(_WAKE_CACHE) >= WAKE_CACHE_CAP:
+                _WAKE_CACHE.clear()
+            _WAKE_CACHE[key] = (floor, (at, given))
     if at is None or at < floor:
         return None, None
     return at, given
@@ -1096,15 +1114,16 @@ def agents_status(since_minutes=30):
 
 
 def git_log_since(repo, since=None):
-    """`[(sha, subject, epoch)]` on HEAD since an epoch; the last commit alone when since is None.
+    """`[(sha, subject, epoch)]` on HEAD since an epoch; the last commit alone for a missing or invalid epoch.
 
     None when git says no (not a repository, no commit).
     """
     argv = ["git", "-C", repo, "log", "--format=%h%x09%s%x09%ct"]
-    if since is None:
+    timestamp = iso(since)
+    if timestamp is None:
         argv.append("--max-count=1")
     else:
-        argv.append("--since=%s" % iso(since).replace("Z", "+00:00"))
+        argv.append("--since=%s" % timestamp.replace("Z", "+00:00"))
     argv.append("HEAD")
     result = guard.run(argv)
     if result.code != 0:
@@ -1433,6 +1452,18 @@ def fmt_countdown(seconds):
     return "%dm" % max(1, mins)
 
 
+def _quota_band(short=0.0, weekly=0.0, pace=0.0, *, credits=0.0):
+    """Ratios. Credit thresholds follow the week but also have a paced band."""
+    long_term = max(weekly, credits)
+    if short >= 0.92 or long_term >= 0.95:
+        return "reserve"
+    if short >= 0.82 or long_term >= 0.85 or pace >= 0.15:
+        return "conserve"
+    if short >= 0.65 or credits >= 0.65 or pace >= 0.08:
+        return "paced"
+    return "steady"
+
+
 def classify_quota_bucket(bucket_id, label, used_5h, reset_5h, used_7d, reset_7d, now,
                           source_path=None, window=None):
     """Build one normalized multi-bucket quota entry (`band`, `5h`, `reset_in`, `7d`, `pace_delta`)."""
@@ -1450,14 +1481,7 @@ def classify_quota_bucket(bucket_id, label, used_5h, reset_5h, used_7d, reset_7d
     u5 = eff_5h if eff_5h is not None else 0.0
     u7 = eff_7d if eff_7d is not None else 0.0
     pd = pace_delta if pace_delta is not None else 0.0
-    if u5 >= 0.92 or u7 >= 0.95:
-        band_name = "reserve"
-    elif u5 >= 0.82 or u7 >= 0.85 or pd >= 0.15:
-        band_name = "conserve"
-    elif u5 >= 0.65 or pd >= 0.08:
-        band_name = "paced"
-    else:
-        band_name = "steady"
+    band_name = _quota_band(u5, u7, pd)
 
     return {
         "id": bucket_id,
@@ -1699,14 +1723,7 @@ def _api_lane_quota(agents_root, agents_data, now):
     day_pct = (day_usd / day_cap * 100.0) if (day_cap and day_cap > 0) else 0.0
     month_pct = (month_usd / month_cap * 100.0) if (month_cap and month_cap > 0) else 0.0
     peak_pct = max(day_pct, month_pct)
-    if peak_pct >= 92.0:
-        band_name = "reserve"
-    elif peak_pct >= 82.0:
-        band_name = "conserve"
-    elif peak_pct >= 65.0:
-        band_name = "paced"
-    else:
-        band_name = "steady"
+    band_name = _quota_band(short=peak_pct / 100.0)
 
     return {
         "id": "api_lane",
@@ -1819,14 +1836,7 @@ def _auggie_quota(harness_root, now):
             "reset_in": None,
             "source": aug["path"],
         }
-    if ratio >= 0.95:
-        band_name = "reserve"
-    elif ratio >= 0.85:
-        band_name = "conserve"
-    elif ratio >= 0.65:
-        band_name = "paced"
-    else:
-        band_name = "steady"
+    band_name = _quota_band(credits=ratio)
     reset_at = aug.get("reset_at")
     return {
         "id": "auggie",
@@ -2215,6 +2225,39 @@ def _cid_from_transcript_path(path):
     return None
 
 
+def _call_id(row):
+    for key in ("tool_call_id", "toolCallId", "call_id", "callId"):
+        value = row.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+class _PendingRoles:
+    """Use call identity across planner steps and order only for legacy unkeyed pairs."""
+
+    def __init__(self):
+        self.keyed = {}
+        self.legacy = deque()
+
+    def add(self, call, args):
+        role = _unquote_arg(args.get("Role")) or _unquote_arg(args.get("TypeName"))
+        model = _unquote_arg(args.get("Model"))
+        pair = (role if isinstance(role, str) else "subagent",
+                model if isinstance(model, str) and model != "inherit" else None)
+        key = _call_id(call) or call.get("id")
+        if isinstance(key, str) and key:
+            self.keyed[key] = pair
+        else:
+            self.legacy.append(pair)
+
+    def take(self, row, result):
+        key = _call_id(result) or _call_id(row)
+        if key:
+            return self.keyed.pop(key, ("subagent", None))
+        return self.legacy.popleft() if self.legacy else ("subagent", None)
+
+
 def agy_transcript(path, cap=guard.TAIL_CAP):
     """Structured turn state from an Antigravity `transcript.jsonl`'s last `cap` bytes.
 
@@ -2257,7 +2300,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
     is_swarm_worker = False
     caller_cid = None
     fallback_root_cid = None
-    pending_subagent_roles = []
+    roles = _PendingRoles()
     spawned_by_cid = {}
     killed_names = set()
     killed_cids = set()
@@ -2328,7 +2371,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                     tokens = exact
             calls = [c for c in (row.get("tool_calls") or [])
                      if isinstance(c, dict) and isinstance(c.get("name"), str)]
-            pending_subagent_roles = []
+            roles.legacy.clear()
             for call in calls:
                 cname = call["name"]
                 cargs = call.get("args") if isinstance(call.get("args"), dict) else {}
@@ -2341,12 +2384,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                         if isinstance(kname, str) and kname:
                             killed_names.add(kname)
                 elif cname == "invoke_subagent":
-                    role_val = _unquote_arg(cargs.get("Role")) or _unquote_arg(cargs.get("TypeName"))
-                    model_val = _unquote_arg(cargs.get("Model"))
-                    pending_subagent_roles.append((
-                        role_val if isinstance(role_val, str) else "subagent",
-                        model_val if isinstance(model_val, str) and model_val != "inherit" else None,
-                    ))
+                    roles.add(call, cargs)
                 elif cname == "manage_subagents":
                     act = _unquote_arg(cargs.get("Action"))
                     if act == "kill_all":
@@ -2428,8 +2466,7 @@ def agy_transcript(path, cap=guard.TAIL_CAP):
                 # `invoke_subagent` output: `{"conversationId": "...", "workspaceUris": [...]}`
                 sub_cid = obj.get("conversationId")
                 if isinstance(sub_cid, str) and SID.match(sub_cid):
-                    role_label, sub_model = (pending_subagent_roles.pop(0)
-                                             if pending_subagent_roles else ("subagent", None))
+                    role_label, sub_model = roles.take(row, obj)
                     ws_uris = obj.get("workspaceUris") if isinstance(obj.get("workspaceUris"), list) else []
                     ws_first = None
                     for uri in ws_uris:
@@ -2858,7 +2895,7 @@ def _resolve_agy_workspaces(raw_by_cid, allowed_sandboxes, state_roots):
     return resolved
 
 
-def _link_successors(out, bound_cids, now):
+def _link_successors(out, bound_cids, now, horizon):
     """Set each session's `successor`: None without a `successor_cid`, else `{cid, exists, attached, active, at}`."""
     by_cid = {s["sid"]: s for s in out}
     for session in out:
@@ -2898,7 +2935,7 @@ def _link_successors(out, bound_cids, now):
         # While the predecessor is still within horizon and pointing the owner at an unattached
         # interactive successor, suppress duplicate standalone display of the parked stub.
         pred_basis = [t for t in (handed, _newest_at(session)) if t is not None]
-        pred_within_horizon = bool(pred_basis) and (now - max(pred_basis) <= 6 * 3600)
+        pred_within_horizon = bool(pred_basis) and (now - max(pred_basis) <= horizon)
         if other is not None and not active and (mode or "interactive") == "interactive" and pred_within_horizon:
             other["parked_for_predecessor"] = True
 
@@ -3128,7 +3165,7 @@ def _gather_agy(harness_root, agy_data_dir, agys, unbound_agy_rows, procs, seen_
         unbound_agy_rows, out, bound_cids, launches_by_pid, launches_by_sup,
         procs, now, horizon, allow_lsof, allowed_sandboxes, state_roots,
     )
-    _link_successors(out, bound_cids, now)
+    _link_successors(out, bound_cids, now, horizon)
     return out, unmatched_agys
 
 
@@ -4343,9 +4380,9 @@ def gather(session_root, relay_root, ps_text, now, horizon=6 * 3600, agents=None
     cpu_rows = ps_cpu_rows if ps_cpu_rows is not None else (ps_cpu() if allow_lsof else None)
     if cpu_rows:
         from observer import resources
-        resources.attach_session_cpu(out, cpu_rows)
+        out = resources.with_session_cpu(out, cpu_rows)
 
     out.sort(key=lambda s: s["sid"])
-    return out, {"anonymous": anonymous, "anonymous_agys": anonymous_agys,
+    return out, {"process_count": len(procs), "anonymous": anonymous, "anonymous_agys": anonymous_agys,
                  "anonymous_auggies": anonymous_auggies, "ledger_errors": led["errors"],
                  "agents": agents is not None, "root_exists": root_exists, "gate_jobs": gate_summary}

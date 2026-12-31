@@ -439,7 +439,9 @@ class WorkflowScriptTest(unittest.TestCase):
         self.space = {}
         exec(compile(source, "orchestrate.py", "exec"), self.space)
 
-    def run_script(self, fake):
+    def run_script(self, fake, packets=None):
+        if packets is None:
+            packets = [{"name": "p1", "brief": "b1"}]
         built = []
 
         class Phase:
@@ -457,9 +459,39 @@ class WorkflowScriptTest(unittest.TestCase):
             return "done"
 
         with mock.patch("subprocess.run", side_effect=fake):
-            out = self.space["_workflow"]({"packets": [{"name": "p1", "brief": "b1"}], "repo": "/r"},
-                                          Phase, agent)
+            out = self.space["_workflow"]({"packets": packets, "repo": "/r"}, Phase, agent)
         return json.loads(out), built
+
+    def test_validate_every_brief_before_band_or_dispatch(self):
+        for bad in (None, [], "text", {}, {"brief": None}, {"brief": 7}, {"brief": ""}, {"brief": "  "}):
+            with self.subTest(bad=bad):
+                packets = [{"brief": "first"}, bad, {"brief": "last"}]
+                result, built = self.run_script(AssertionError("unexpected usage read"), packets)
+                self.assertEqual(built, [])
+                self.assertEqual(result["completed"], [])
+                self.assertEqual(result["halted"]["reason"], "invalid_packet")
+                self.assertEqual(result["halted"]["index"], 1)
+                self.assertEqual(result["halted"]["remaining_packets"], packets)
+
+    def test_invalid_packet_container_halts_and_empty_list_finishes(self):
+        fake = AssertionError("unexpected usage read")
+        result, built = self.run_script(fake, {"brief": "one"})
+        self.assertEqual(built, [])
+        self.assertEqual(result["halted"]["reason"], "invalid_packets")
+        self.assertEqual(self.run_script(fake, []), ({"completed": [], "halted": None}, []))
+
+    def test_after_success_only_unstarted_packets_remain(self):
+        packets = [{"brief": "first"}, {"brief": "second"}, {"brief": "third"}]
+        steady = subprocess.CompletedProcess([], 0, '{"band":{"band":"steady"}}')
+        reserve = subprocess.CompletedProcess([], 0, '{"band":{"band":"reserve"}}')
+        for stop, reason in ((reserve, "reserve"), (subprocess.TimeoutExpired("band", 15), "usage_unreadable")):
+            with self.subTest(reason=reason):
+                result, built = self.run_script([steady, stop], packets)
+                self.assertEqual(len(built), 2)
+                self.assertEqual(built[0], "first")
+                self.assertEqual(len(result["completed"]), 1)
+                self.assertEqual(result["halted"]["reason"], reason)
+                self.assertEqual(result["halted"]["remaining_packets"], packets[1:])
 
     def test_r6_workflow_halts_where_usage_is_unread(self):
         def proc(code=0, out=""):

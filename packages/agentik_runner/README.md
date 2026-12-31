@@ -12,6 +12,14 @@
 - `land`: one landing as one job: the merge message's scan, the check in the branch's worktree, the tree's and the range's hygiene scans, the ready step (main merged into the branch, then the stamp where the makefile has a `stamp` rule), `git merge --no-ff` in the main checkout, then the worktree and the branch removed. `main` prints one verdict line, `land <repo>: ok <sha>` or `land <repo>: red <step> exit <code>`, and exits with that code.
 - `train`: two or more ready branches of one repo landed as one job: the cars merged in order on a scratch branch through `land`'s functions and checked once, then main fast-forwarded to that merge; a red before the fast-forward lands nothing.
 
+## Service callbacks
+
+The supervisor checks `stop()` at loop entry and again after polling before it asks for work or starts a restart. After recording a start and preparing the command, it checks again just before launching the first child or a successor. A stop seen there cancels the reservation and records `not_started`. Once process creation begins, a later stop can still require child shutdown. The first stop reason it observes goes into the stop record and the outcome. A stop observed at either check leaves the queue untouched. The supervisor calls `work()` only when the session is idle and no restart is armed. The queue owner controls acknowledgements and retries. A stop that arrives inside `work()` cannot undo changes the callback has already made.
+
+The supervisor counts failed writes in `Service.faults`. It retries an unpublished snapshot on the next state update even if the state is unchanged. A stream write failure can leave gaps on disk. The supervisor still processes those events in memory. If it cannot record a start, it holds the start and keeps any running predecessor.
+
+The supervisor assumes a single writer appending to the locked home's record. It reads new lines for the restart guards and rebuilds the history after replacement or truncation. After exit it drains available output up to 64 MiB. Extra bytes increment `faults` and produce a `stream_truncated` record.
+
 ## The check seam
 
 `land.land`, `land.main`, `train.train`, `train.scratch_add` and `train.main` reach the check only through a `checks` object. Where none is given the default is `land.PlainChecks`: no links, no kept record, and `make check` in the worktree with the caller's environment less the eight names a landing drops (`land.DROPPED`: `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and make's five inherited variables). A consumer with a check proof of its own passes an object that answers the same four calls:
@@ -29,7 +37,9 @@ The consumer imports the core as it imports its other vendored packages, `from a
 
 ## The import boundary and the Python floor
 
-`agentik_runner` imports the Python standard library and itself, nothing else, at any depth, lazy imports included. `tests/test_boundary.py` reads every module's syntax tree to prove it; `tests/test_boundary_runtime.py` imports every module and runs the suite in a fresh interpreter whose import guard refuses the consumer's package. The package runs on Python 3.9 and later: `make test` runs the suite under `/usr/bin/python3` (3.9, the floor) and again under a Python 3.12 where one runs; a red under either is the target's red.
+`agentik_runner` imports only itself and the Python standard library. The static check in `tests/test_boundary.py` reads every module's syntax tree. The runtime check in `tests/test_boundary_runtime.py` imports each module in a fresh interpreter and exercises the lazy checkout import.
+
+`make test` and `make test-boundary-runtime` run the full suite once per interpreter through `tests/guard.py`. The guard refuses imports of the Session package by name and by path. The suite runs under `/usr/bin/python3` (3.9, the floor) and under Python 3.12 where available. A failure on either interpreter fails the target.
 
 ## Checks and versions
 

@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # rig v0 / backend "unsloth": Unsloth Studio's API server (llama-server underneath) on Unsloth's own
 # Dynamic GGUF, which ships WITH a chat template (Ollama's blob does not). First run downloads

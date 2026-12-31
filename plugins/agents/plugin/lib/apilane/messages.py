@@ -486,6 +486,15 @@ def say(code, **fields):
     return text.format_map(_Fields(_texts(fields)))
 
 
+def _floor_summary():
+    from apilane.types import FLOORS
+    groups = {}
+    for kind, amount in FLOORS.items():
+        groups.setdefault(amount, []).append(kind)
+    return ", ".join("%s %s" % ("/".join(kinds), money(amount))
+                     for amount, kinds in sorted(groups.items()))
+
+
 def plan(p, lane):
     """The plan a fan-out prints before it asks or runs."""
     shards = p.get("shards") or []
@@ -499,7 +508,7 @@ def plan(p, lane):
         out.append("  raised to its floors: " + ", ".join(
             "%s %s to %s" % ({"budget_usd": "budget", "max_shard_usd": "max shard"}[k],
                              cents(v[0]), cents(v[1])) for k, v in sorted(raised.items()))
-            + " (explore $5, the other types $10, a fable shard twice its type's)")
+            + " (%s, a fable shard twice its type's)" % _floor_summary())
     for w in (p.get("warn") or []) + (p.get("month") or []):
         out.append("  " + say(w.get("code"), **{k: v for k, v in w.items() if k != "code"}))
     for i, s in enumerate(shards, 1):

@@ -1,3 +1,6 @@
+# Archived experiment transcript. Do not run or source this file.
+return 2 2>/dev/null || exit 2
+
 #!/bin/bash
 # Rig trial, backend "mlx": Ollama's MLX runner on qwen3.8:27b-mxfp8 (prefix trie across conversations + MTP).
 # Same four tests as rig-llama.sh so the rows compare. Waits for the pull, frees llama-server's 32 GiB first.

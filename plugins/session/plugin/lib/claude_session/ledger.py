@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -87,11 +88,28 @@ def append_chain(state: Path, entry: dict) -> Path:
     return _append_line(state, json.dumps(line, ensure_ascii=False))
 
 
+def _open_regular(p, flags: int) -> int:
+    """A ledger is a regular file. Never wait for a peer when opening a pipe."""
+    fd = os.open(p, flags | os.O_NONBLOCK | os.O_NOCTTY, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("session ledger is not a regular file")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _text(state: Path) -> str:
+    with open(path(state), encoding="utf-8", opener=_open_regular) as f:
+        return f.read()
+
+
 def _last_byte(p: Path) -> bytes | None:
     """The file's last byte; None when it cannot be read (the caller then writes the
     newline anyway: an empty line is skipped by every reader)."""
     try:
-        with open(p, "rb") as f:
+        with open(p, "rb", opener=_open_regular) as f:
             f.seek(-1, os.SEEK_END)
             return f.read(1)
     except OSError:
@@ -101,16 +119,35 @@ def _last_byte(p: Path) -> bytes | None:
 def _append_line(state: Path, line: str) -> Path:
     p = path(state)
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    fd = _open_regular(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
     try:
         os.fchmod(fd, 0o600)
         data = (line + "\n").encode()
         if os.fstat(fd).st_size and _last_byte(p) != b"\n":
             data = b"\n" + data        # a torn tail never swallows this line (S20a A-F1)
-        os.write(fd, data)
+        # Other launchers append without a shared lock. Retrying a suffix could
+        # interleave two records. Leave the torn tail for the next append.
+        if os.write(fd, data) != len(data):
+            raise OSError("incomplete session ledger write")
     finally:
         os.close(fd)
     return p
+
+
+def _unique_fields(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("duplicate ledger field")
+    return row
+
+
+def _row(line: str) -> dict | None:
+    """Reports skip unreadable rows. The cap still checks the original line for the chain."""
+    try:
+        value = json.loads(line, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def lines(state: Path) -> list[dict]:
@@ -118,15 +155,12 @@ def lines(state: Path) -> list[dict]:
     unfiltered and unfolded, in the file's order."""
     out = []
     try:
-        raw_lines = path(state).read_text().splitlines()
+        raw_lines = _text(state).split("\n")
     except OSError:
         return out
     for raw in raw_lines:
-        try:
-            d = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(d, dict) or "kind" in d:
+        d = _row(raw)
+        if d is None or "kind" in d:
             continue
         out.append(d)
     return out
@@ -183,15 +217,12 @@ def read_chains(state: Path, since: str | None = None) -> list[dict]:
     `report --chains`; lenient as `read` is. The cap reads `restarts_in`, never this."""
     out = []
     try:
-        lines = path(state).read_text().splitlines()
+        lines = _text(state).split("\n")
     except (OSError, ValueError):
         return out
     for raw in lines:
-        try:
-            d = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(d, dict) or _kind(d) is None:
+        d = _row(raw)
+        if d is None or _kind(d) is None:
             continue
         if since and str(d.get("at") or "")[:10] < since:
             continue
@@ -215,24 +246,22 @@ def restarts_in(state: Path, chain: str, now: float, hours: float = 24) -> int:
     counts when its `at` is in the window or unparsable; a line that is not a JSON object
     counts when it holds the chain's name as JSON (`json.dumps(chain)`)."""
     try:
-        raw = path(state).read_bytes()
+        with open(path(state), "rb", opener=_open_regular) as f:
+            raw = f.read()
     except FileNotFoundError:
         return 0
     except OSError as e:
         raise LedgerError(f"the ledger cannot be read: {e}") from None
     try:
-        lines = raw.decode("utf-8").splitlines()
+        lines = raw.decode("utf-8").replace("\r", "\n").split("\n")
     except UnicodeDecodeError as e:
         raise LedgerError(f"the ledger cannot be read: {e}") from None
     name, floor, n = json.dumps(chain), now - hours * 3600, 0
     for line in lines:
         if not line.strip():
             continue
-        try:
-            d = json.loads(line)
-        except ValueError:
-            d = None
-        if not isinstance(d, dict):
+        d = _row(line)
+        if d is None:
             n += name in line
         elif d.get("kind") == "restart" and d.get("chain") == chain:
             t = _epoch(d.get("at"))

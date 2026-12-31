@@ -13,11 +13,11 @@ import (
 // stormRow runs one row whose child (4242) has 4243 to 4246 below it, the
 // first n of 4243 to 4245 reading `claude` by comm (4246 a zsh), and returns
 // the sitting, its line and the kills.
-func stormRow(t *testing.T, n int) (*relay.Sitting, map[string]any, []int) {
+func stormRow(t *testing.T, n int, live bool) (*relay.Sitting, map[string]any, []int) {
 	t.Helper()
 	repo, _ := fixture(t)
 	fx, g, _, l := fakes(repo, false)
-	sp := &effects.FakeSpawner{PID: 4242}
+	var sp effects.Spawner = &effects.FakeSpawner{PID: 4242}
 	comms := map[int]string{4246: "/bin/zsh"}
 	for i, c := range []string{"claude", "/opt/elsewhere/claude", "claude"}[:n] {
 		comms[4243+i] = c
@@ -31,6 +31,12 @@ func stormRow(t *testing.T, n int) (*relay.Sitting, map[string]any, []int) {
 	rp := &RowPlan{ID: "r1", Worktree: "/root/.claude/worktrees/r1", SessionID: "s1", Spawn: []string{"claude", "-p"}}
 	st := &Staged{Path: rp.Worktree, Branch: "r1", Base: "main", HeadBefore: "abc"}
 	g.Heads = map[string]string{st.Path: "abc"}
+	// The immediate-exit fake is allowed to finish before the first
+	// watchdog sample. Keep the live child until its group is killed.
+	if live {
+		child := &hangSpawner{pid: 4242}
+		sp, procs.OnKill = child, child.kill
+	}
 	fx.Procs = procs
 	s, _ := RunRow(fx, sp, st, rp, []byte("prompt"), RunOptions{Context: 1000, Wall: time.Hour})
 	return s, sittingOf(l, "r1"), procs.Kills()
@@ -64,7 +70,7 @@ func TestAR25_4_HelperStorm(t *testing.T) {
 	if MaxHelpers != 2 || relay.HelperStorm != "helper-storm" {
 		t.Fatalf("MaxHelpers %d, HelperStorm %q", MaxHelpers, relay.HelperStorm)
 	}
-	s, sit, kills := stormRow(t, 3)
+	s, sit, kills := stormRow(t, 3, true)
 	if s.State != relay.Failed || s.Reason != relay.HelperStorm || sit["stop"] != "helper-storm" {
 		t.Fatalf("three claudes: sitting %+v, line %v; want failed helper-storm", s, sit)
 	}
@@ -73,10 +79,13 @@ func TestAR25_4_HelperStorm(t *testing.T) {
 			t.Fatalf("kills %v: %d not killed", kills, pid)
 		}
 	}
+	if s, sit, _ := stormRow(t, 3, false); s.State != relay.Failed || s.Reason != relay.HelperStorm || sit["stop"] != "helper-storm" {
+		t.Fatalf("storm during exit: sitting %+v, line %v", s, sit)
+	}
 	if got, err := relay.NightStep(relay.NightRunning, relay.OnSittingFailed, relay.HelperStorm); err != nil || got != relay.Stopped(relay.HelperStorm) {
 		t.Fatalf("a helper storm steps the night to %v, %v", got, err)
 	}
-	if s, sit, _ := stormRow(t, 2); s.Reason == relay.HelperStorm || sit["stop"] == "helper-storm" {
+	if s, sit, _ := stormRow(t, 2, false); s.Reason == relay.HelperStorm || sit["stop"] == "helper-storm" {
 		t.Fatalf("two claudes: sitting %+v, line %v; want no storm", s, sit)
 	}
 

@@ -566,7 +566,10 @@ func Run(fx effects.Effects, sp effects.Spawner, q *queue.Queue, opts NightOptio
 	if since.IsZero() { // a plan not built by BuildPlan: the night's own start
 		since = n.Started
 	}
-	saidStop, saidKills := OpenControl(fx.FS, control, since)
+	saidStop, saidKills, controlErr := OpenControl(fx.FS, control, since)
+	if controlErr != nil {
+		return nil, fmt.Errorf("open control: %w", controlErr)
+	}
 	gfile, self := filepath.Join(dir, GroupsFile), groupsDoc{PID: os.Getpid(), Started: selfStarted(fx.Procs), Root: p.Root}
 	groups.Watch(func(gs []effects.Group) {
 		doc := self
