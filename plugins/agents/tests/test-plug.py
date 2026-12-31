@@ -419,6 +419,22 @@ class Plug(unittest.TestCase):
             "LLAMA_CACHE_RAM", "LLAMA_THINK_BUDGET", "FLASH_CTX", "FLASH_SLOTS",
             "UNSLOTH_MODEL", "UNSLOTH_VARIANT")})
         self.assertEqual(local, {"CLAUDE_LOCAL_SUBAGENT", "CLAUDE_LOCAL_EXPLORE"})
+        # review-b-agents-2 note 1: a launcher that reads a setting of these two families outside
+        # the table would show in no report, so every read of one in plugin/lib and plugin/bin is
+        # a row of the table; the debug switch CLAUDE_LOCAL_NO_PREFLIGHT is the one name beside it
+        reads = set()
+        for folder in (LIB, os.path.dirname(A)):
+            for name in sorted(os.listdir(folder)):
+                path = os.path.join(folder, name)
+                if not os.path.isfile(path) or name == "local-settings.tsv":
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+                reads |= set(re.findall(r"\$\{?((?:LOCALRIG|CLAUDE_LOCAL)_[A-Z0-9_]+)", text))
+                reads |= set(re.findall(r"""environ(?:\.get\(|\[)\s*["']((?:LOCALRIG|CLAUDE_LOCAL)_[A-Z0-9_]+)""",
+                                        text))
+        self.assertIn("CLAUDE_LOCAL_NO_PREFLIGHT", reads)
+        self.assertEqual(reads - set(variables) - {"CLAUDE_LOCAL_NO_PREFLIGHT"}, set())
         for group, names, cut in (("route", route, ""), ("local", local, "CLAUDE_LOCAL_"),
                                   ("rig", rig, "LOCALRIG_")):
             want = {"%s.%s" % (group, n[len(cut):].lower()) for n in names}
