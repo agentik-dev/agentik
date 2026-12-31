@@ -24,6 +24,7 @@ other's lock or files. The global stop file `<state>/respawn/STOP` stops both.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -190,6 +191,32 @@ def handoff_path(folder, gen):
     return folder / f"handoff-gen-{gen}.json"
 
 
+TRANSITION = "transition.lock"
+IDLE = "idle-turn.json"            # design/71 section 4: the marker of an idle turn
+
+
+@contextlib.contextmanager
+def transition(folder, wait: float = 0.0):
+    """The chain's transition lock, taken by a wake's offer and acceptance, a checkpoint's
+    handoff write and the supervisor's interrupt decision (design/71 sections 4 and 7). Raises
+    ValueError where another holder keeps it past `wait` seconds; never waits longer."""
+    fd = os.open(Path(folder) / TRANSITION, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                 0o600)
+    try:
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    raise ValueError("the chain's transition lock is held") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        os.close(fd)
+
+
 def verified(folder, gen, cwd):
     launch = _launch(folder, gen, cwd)
     data = chain._json(handoff_path(folder, gen))
@@ -250,14 +277,18 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
     blob, committed = _proof(cwd, launch, rel, sha, predecessor)
     if raw != committed:
         raise ValueError("charter changed during checkpoint. Reconcile and retry")
-    _launch(folder, gen, cwd)
     doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
            "pending_gate_jobs": jobs}
     if "base" in launch:
         doc["launch_base"] = launch["base"]
     if predecessor:
         doc["predecessor_sha"] = predecessor[0]
-    store._write_private(target, json.dumps(doc) + "\n")
+    # design/71 section 7: a wake is accepted or refused under the same lock.
+    with transition(folder, wait=5.0):
+        _launch(folder, gen, cwd)
+        if os.path.lexists(target):
+            raise ValueError("this generation already has a handoff")
+        store._write_private(target, json.dumps(doc) + "\n")
     print(f"checkpoint recorded at {sha} in {target}")
 
 
@@ -537,8 +568,13 @@ class Chain:
             if self.unattended:
                 # R5: the first probe compares both stop files with the chain's first start.
                 launch_doc.update(unattended=True, launched=self.started)
+            if launch_doc.get("wake") is True:
+                from . import codex_wake
+                kid[codex_wake.LAUNCH_VAR] = codex_wake.launch_id(self.name, launch_doc)
             try:
                 store._write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
+                # design/71 section 4: a new launch removes any marker it finds.
+                (self.home / IDLE).unlink(missing_ok=True)
             except OSError as e:
                 return self._cannot(f"cannot advance launch.json: {e}")
             argv = command(program, self.options, f"{text} {self.tag}")
@@ -820,8 +856,10 @@ class Chain:
             except (OSError, ValueError):
                 return False
 
-        if not store.write_private_if(source, json.dumps(claimed) + "\n", lambda: current(doc)):
-            raise ValueError("launch.json changed before the interrupt")
+        # design/71 section 7: never while a wake is offered or accepted.
+        with transition(self.home):
+            if not store.write_private_if(source, json.dumps(claimed) + "\n", lambda: current(doc)):
+                raise ValueError("launch.json changed before the interrupt")
 
         def release():
             if not store.write_private_if(source, json.dumps(doc) + "\n", lambda: current(claimed)):

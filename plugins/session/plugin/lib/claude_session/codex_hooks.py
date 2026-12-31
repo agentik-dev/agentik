@@ -180,6 +180,12 @@ def handle(event, payload, env):
     env = dict(env, CODEX_THREAD_ID=sid)
     payload = dict(payload, session_id=sid, _agentik_host="codex")
     payload.pop("transcript_path", None)
+    if event == "UserPromptSubmit":
+        from . import codex_wake
+        # design/71 section 8: before any handler that takes inbox lines, since another hook's
+        # output is still added to a refused turn.
+        if refused := codex_wake.submitted(env, payload):
+            return {"decision": "block", "reason": refused}
     context = ""
     if event in ("PreToolUse", "UserPromptSubmit"):
         from .cli import _codex_session
@@ -207,6 +213,11 @@ def handle(event, payload, env):
     raw = {}
     if event == "Stop":
         hooks._backs(payload, env)
+        if raw.get("decision") != "block":
+            from . import codex_wake
+            # A marker that cannot be written leaves the turn unwakeable, never unended.
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                codex_wake.ended(env, payload)
     elif event == "PreToolUse":
         try:
             for call in calls(payload):

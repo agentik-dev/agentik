@@ -1,0 +1,276 @@
+"""design/71 section 4: a wake starts at most one turn, and only the idle turn it was offered for.
+
+Every launch here is a hand-written `launch.json` in a temporary state folder; no Codex runs."""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from claude_session import codex_chain, codex_hooks, codex_wake
+from test_codex_chain import box as _box
+
+box = _box
+SID = "01234567-89ab-cdef-0123-456789abcdef"
+NAME = "crate-none-codex"
+
+
+class Writer:
+    """One Codex session of an opted-in launch, driven through the real hook entry."""
+
+    def __init__(self, box, wake=True):
+        self.state, self.cwd = box["state"], os.path.realpath(box["crate"])
+        self.home = codex_chain.home(self.state, NAME)
+        self.home.mkdir(parents=True, mode=0o700)
+        self.launch, self.marker = self.home / "launch.json", self.home / "idle-turn.json"
+        self.handoff = codex_chain.handoff_path(self.home, 1)
+        now = time.time() - 5
+        doc = {"gen": 1, "cwd": self.cwd, "base": None, "incoming": False,
+               "charter_dir": "history/sittings", "started": now, "launched": now}
+        self.env = {**box["env"], "AGENTIK_HOST": "codex", "AGENTIK_CHAIN": NAME,
+                    codex_chain.CHAIN_VAR: NAME, "AGENTIK_CHAIN_GEN": "1", "CODEX_THREAD_ID": SID}
+        self.issue(dict(doc, wake=True) if wake else doc)
+
+    def issue(self, doc):
+        self.launch.write_text(json.dumps(doc))
+        self.env[codex_wake.LAUNCH_VAR] = codex_wake.launch_id(NAME, doc)
+
+    def drift(self, **new):
+        self.launch.write_text(json.dumps(dict(json.loads(self.launch.read_bytes()), **new)))
+
+    def hook(self, event, **data):
+        return codex_hooks.handle(
+            event, {"session_id": SID, "cwd": self.cwd, "hook_event_name": event, **data}, self.env)
+
+    def end(self, turn="turn-1", **data):
+        return self.hook("Stop", turn_id=turn, stop_hook_active=False,
+                         last_assistant_message="done", **data)
+
+    def offer(self):
+        found = codex_wake.offer(self.state, NAME, 1, self.cwd, self.env[codex_wake.LAUNCH_VAR])
+        return found and found["text"]
+
+    def submit(self, prompt, turn="turn-2", **data):
+        return self.hook("UserPromptSubmit", prompt=prompt, turn_id=turn, **data)
+
+    def refused(self):
+        return json.loads((self.home / "wake-refused.json").read_text())
+
+
+@pytest.fixture
+def writer(box):
+    return Writer(box)
+
+
+def blocked(out):
+    return out.get("decision") == "block" and out["reason"].startswith("Stale wake skipped: ")
+
+
+def test_one_turn_then_spent(writer):
+    assert writer.offer() is None                      # nothing ended yet
+    writer.end()
+    text = writer.offer()
+    assert text.startswith(codex_wake.PREFIX) and "line inbox" in text
+    assert not blocked(writer.submit(text)) and not writer.marker.exists()
+    accepted = json.loads((writer.home / "wake-accepted.json").read_text())
+    assert accepted == {"thread": SID, "turn": "turn-1"}
+    out = writer.submit(text, "turn-3")                # a second copy finds no marker
+    assert blocked(out) and writer.refused()["turn"] == "turn-3" and writer.offer() is None
+    writer.end("turn-2")
+    assert blocked(writer.submit(text))                # the next idle turn needs its own offer
+    assert len(writer.refused()["digest"]) == 64 and "passed" in writer.refused()["reason"]
+    writer.end("turn-3")
+    assert not blocked(writer.submit(writer.offer(), "turn-4"))
+
+
+def test_a_stale_digest_is_refused(writer):
+    writer.end()
+    text = writer.offer()
+    assert blocked(writer.submit(text[:-66] + "[agentik wake " + "0" * 64 + "]"))
+    assert writer.marker.exists() and not blocked(writer.submit(text))
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_owner_input_first(writer, ended):
+    writer.end()
+    text = writer.offer()
+    assert "decision" not in writer.submit("please look at the tests")
+    assert not writer.marker.exists()
+    if ended:
+        writer.end("turn-2")
+    assert blocked(writer.submit(text))
+    if ended:                                          # refusing the old copy spends nothing new
+        assert writer.offer() and not blocked(writer.submit(writer.offer()))
+
+
+def test_an_interrupted_turn_leaves_no_marker(writer):
+    """The prompt that began the turn took the marker, and an interrupted turn runs no Stop."""
+    writer.end()
+    text = writer.offer()
+    writer.submit("start something")
+    assert writer.offer() is None and blocked(writer.submit(text))
+
+
+CHANGES = {
+    "chain STOP": lambda w: (w.home / "STOP").touch(),
+    "global STOP": lambda w: (w.state / "respawn").mkdir(exist_ok=True) or (w.state / "respawn/STOP").touch(),
+    "dangling STOP": lambda w: (w.home / "STOP").symlink_to("absent"),
+    "handoff written": lambda w: w.handoff.write_text("{}"),
+    "dangling handoff": lambda w: w.handoff.symlink_to("absent"),
+    "handoff started": lambda w: w.drift(interrupting="a" * 40),
+    "generation": lambda w: w.drift(gen=2),
+    "another launch": lambda w: w.drift(started=1),
+    "opted out": lambda w: w.drift(wake=False),
+    "launch gone": lambda w: w.launch.unlink(),
+    "torn launch": lambda w: w.launch.write_text("{"),
+    "torn marker": lambda w: w.marker.write_text("{"),
+    "linked marker": lambda w: (w.marker.rename(w.home / "copy"), w.marker.symlink_to("copy")),
+    "other thread": lambda w: w.marker.write_text(json.dumps({"thread": "x" * 36, "turn": "turn-1"})),
+}
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_change_after_the_offer(writer, change):
+    writer.end()
+    text = writer.offer()
+    CHANGES[change](writer)
+    out = writer.submit(text)
+    assert blocked(out), change
+    assert writer.refused()["turn"] == "turn-2"
+    assert "decision" not in writer.submit("owner input still works")
+
+
+def test_another_generation_of_the_hook(writer):
+    writer.end()
+    text = writer.offer()
+    writer.env["AGENTIK_CHAIN_GEN"] = "2"
+    assert blocked(writer.submit(text))
+
+
+def test_a_stop_refuses_the_offer_itself(writer):
+    writer.end()
+    (writer.home / "STOP").touch()
+    with pytest.raises(ValueError, match="STOP"):
+        writer.offer()
+
+
+def test_a_helper_payload_cannot_take_a_wake(writer, monkeypatch):
+    writer.end()
+    text = writer.offer()
+    assert blocked(writer.submit(text, agent_id="helper-1"))
+    assert writer.marker.exists()
+    monkeypatch.setitem(writer.env, "CLAUDE_SESSION_HELPER", "1")
+    assert blocked(writer.submit(text))
+    del writer.env["CLAUDE_SESSION_HELPER"]
+    writer.submit("a helper's own prompt", agent_id="helper-1")
+    assert writer.marker.exists() and not blocked(writer.submit(text))
+
+
+def test_busy_transition_refuses_without_spending(writer):
+    writer.end()
+    text = writer.offer()
+    with codex_chain.transition(writer.home):
+        assert blocked(writer.submit(text))
+    assert not blocked(writer.submit(text))
+
+
+@pytest.mark.parametrize("freed", [True, False])
+def test_owner_input_outlasts_a_transition(writer, monkeypatch, freed):
+    monkeypatch.setattr(codex_wake, "LOCK_WAIT", 20 if freed else 0.2)
+    writer.end()
+    text, done = writer.offer(), []
+    with codex_chain.transition(writer.home):
+        owner = threading.Thread(target=lambda: done.append(writer.submit("look at this first")))
+        owner.start()
+        if freed:
+            time.sleep(0.3)
+            assert not done and writer.marker.exists()
+        else:
+            owner.join(20)                             # never blocked, whatever holds the lock
+            assert done and "decision" not in done[0]
+    owner.join(20)
+    assert done and "decision" not in done[0]
+    assert writer.marker.exists() is not freed
+    if freed:
+        assert blocked(writer.submit(text))
+
+
+def test_a_lock_held_past_one_second(writer):
+    """Owner input goes through after LOCK_WAIT; a wake is refused at once."""
+    writer.end()
+    text = writer.offer()
+    with codex_chain.transition(writer.home):
+        began = time.monotonic()
+        assert "decision" not in writer.submit("owner words")
+        assert codex_wake.LOCK_WAIT <= time.monotonic() - began < 10
+        began = time.monotonic()
+        assert blocked(writer.submit(text)) and time.monotonic() - began < codex_wake.LOCK_WAIT
+    assert writer.marker.exists()
+
+
+def test_no_opt_in_records_nothing(box):
+    writer = Writer(box, wake=False)
+    writer.end()
+    assert not writer.marker.exists()
+    with pytest.raises(ValueError, match="opt in"):
+        writer.offer()
+    assert blocked(writer.submit(codex_wake.PREFIX + "go [agentik wake " + "a" * 64 + "]"))
+
+
+def test_a_helper_turn_end_is_not_idle(writer):
+    writer.end(agent_id="helper-1")
+    assert not writer.marker.exists()
+    writer.end()
+    assert writer.marker.exists()
+
+
+def test_quoted_wake_is_the_owners_text(writer):
+    writer.end()
+    assert "decision" not in writer.submit("why did this arrive? " + writer.offer())
+    assert not writer.marker.exists()
+
+
+def test_a_new_launch_removes_the_marker(box, monkeypatch):
+    from test_codex_chain import _chain
+    writer = Writer(box)
+    writer.end()
+    assert writer.marker.exists()
+    writer.launch.unlink()
+    assert _chain(box, "quit")[0] == 0
+    assert not writer.marker.exists()
+
+
+RACE = """import json, os, sys, time
+from claude_session import codex_hooks
+payload = json.load(sys.stdin); print('ready', flush=True); end = time.monotonic() + 30
+while not os.path.exists(sys.argv[1]) and time.monotonic() < end: time.sleep(0.001)
+out = codex_hooks.handle('UserPromptSubmit', payload, dict(os.environ))
+print('blocked' if out.get('decision') == 'block' else 'started')
+"""
+
+
+def test_two_copies_start_once(writer, tmp_path):
+    for turn in ("turn-1", "turn-5"):
+        writer.end(turn)
+        payload = json.dumps({"session_id": SID, "cwd": writer.cwd,
+                              "hook_event_name": "UserPromptSubmit",
+                              "prompt": writer.offer(), "turn_id": "next"})
+        gate = tmp_path / ("gate-" + turn)
+        kids = [subprocess.Popen([sys.executable, "-c", RACE, str(gate)], env=writer.env,
+                                 cwd=writer.cwd, text=True, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for _ in range(3)]
+        for kid in kids:
+            kid.stdin.write(payload)
+            kid.stdin.close()
+            assert kid.stdout.readline() == "ready\n"
+        gate.touch()                                   # every child polls for it, so none can miss it
+        ends = [kid.wait(60) for kid in kids]
+        out = sorted(kid.stdout.read().strip() for kid in kids)
+        assert ends == [0, 0, 0], [kid.stderr.read() for kid in kids]
+        # A copy that meets the lock is refused; the holder alone may start.
+        assert out == ["blocked", "blocked", "started"], out
+        assert not writer.marker.exists()
