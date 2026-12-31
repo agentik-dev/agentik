@@ -21,6 +21,7 @@ OK (skipped=<k>)` or `FAILED (...)`, and one line per failing test,
 Exits: 0 when every module passed under every PYTHON and the counts agree, 1 otherwise,
 2 on a usage error.
 """
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import os
 import re
 import subprocess
@@ -88,8 +89,9 @@ def modules(start, top):
     return [name for _, name in sorted(found, key=lambda pair: (-pair[0], pair[1]))]
 
 
-class Task(object):
-    def __init__(self, python, module):
+class Task:
+    def __init__(self, python, module, slot):
+        self.slot = slot
         self.python, self.module = python, module
         self.proc = self.out = None
         self.started = self.took = 0.0
@@ -103,46 +105,54 @@ class Task(object):
         else:
             argv = [self.python, "-m", "unittest", self.module]
         self.started = time.monotonic()
-        self.proc = subprocess.Popen(argv, cwd=top, stdin=subprocess.DEVNULL, stdout=self.out,
-                                     stderr=subprocess.STDOUT)
+        try:
+            self.proc = subprocess.Popen(argv, cwd=top, stdin=subprocess.DEVNULL, stdout=self.out,
+                                         stderr=subprocess.STDOUT)
+        except BaseException:
+            self.out.close()
+            raise
 
-    def done(self):
-        code = self.proc.poll()
-        if code is None:
-            return False
-        self.took = time.monotonic() - self.started
-        self.code = code
-        self.out.seek(0)
-        self.text = self.out.read().decode("utf-8", "replace")
-        self.out.close()
-        return True
+    def finish(self):
+        with self.out:
+            self.code = self.proc.wait()
+            self.took = time.monotonic() - self.started
+            self.out.seek(0)
+            self.text = self.out.read().decode("utf-8", "replace")
 
 
 def run(jobs, start, top, tasks):
-    pending, running, finished = list(tasks), [], []
-    try:
-        while pending or running:
-            busy = set(t.module for t in running if t.module is not None)
-            while len(running) < jobs:
-                pick = next((t for t in pending if t.module is None or t.module not in busy),
-                            None)
-                if pick is None:
-                    break
-                pending.remove(pick)
-                pick.start(start, top)
-                running.append(pick)
-                if pick.module is not None:
-                    busy.add(pick.module)
-            for task in list(running):
-                if task.done():
-                    running.remove(task)
+    pending, running, finished = list(tasks), {}, []
+    # Only the coordinator launches processes and assigns modules. Waiters
+    # block on their own children and wake it as soon as a slot is free.
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        try:
+            while pending or running:
+                busy = {t.module for t in running.values() if t.module is not None}
+                while len(running) < jobs:
+                    pick = next((t for t in pending if t.module not in busy), None)
+                    if pick is None:
+                        break
+                    pending.remove(pick)
+                    pick.start(start, top)
+                    try:
+                        running[pool.submit(pick.finish)] = pick
+                    except BaseException:
+                        pick.proc.kill()
+                        pick.proc.wait()
+                        pick.out.close()
+                        raise
+                    if pick.module is not None:
+                        busy.add(pick.module)
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    task = running.pop(future)
+                    future.result()
                     finished.append(task)
                     report(task)
-            time.sleep(0.05)
-    except KeyboardInterrupt:
-        for task in running:
-            task.proc.terminate()
-        raise
+        except BaseException:
+            for task in running.values():
+                task.proc.kill()
+            raise
     return finished
 
 
@@ -177,6 +187,7 @@ def main(argv):
     jobs, start, top, times, alone, pythons = parse(argv)
     if not os.path.isdir(start):
         usage("no folder %r" % start)
+    start, top = os.path.abspath(start), os.path.abspath(top)
     names = modules(start, top)
     if not names:
         usage("no test module under %r" % start)
@@ -185,16 +196,16 @@ def main(argv):
         usage("--alone names no discovered module: %s" % ", ".join(unknown))
     # Each interpreter's count first, then the modules interleaved by interpreter; then each
     # alone module under each interpreter in turn, one process at a time.
-    tasks = [Task(p, None) for p in pythons] + [Task(p, m) for m in names if m not in alone
-                                                 for p in pythons]
+    tasks = [Task(p, None, i) for i, p in enumerate(pythons)]
+    tasks.extend(Task(p, m, i) for m in names if m not in alone for i, p in enumerate(pythons))
     began = time.monotonic()
     finished = run(jobs, start, top, tasks)
-    finished += run(1, start, top, [Task(p, m) for m in alone for p in pythons])
+    finished += run(1, start, top, [Task(p, m, i) for m in alone for i, p in enumerate(pythons)])
     wall = time.monotonic() - began
     green = True
     lines = []
-    for python in pythons:
-        mine = [t for t in finished if t.python == python]
+    for i, python in enumerate(pythons):
+        mine = [t for t in finished if t.slot == i]
         count = [t for t in mine if t.module is None][0]
         found = count.text.strip().splitlines()[-1:] if count.code == 0 else []
         discovered = int(found[0]) if found and found[0].isdigit() else None

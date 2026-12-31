@@ -77,8 +77,9 @@ def alone(line):
     """A requirements file that holds one line of the table in its section, and what that
     line needs to stand: a group for a sentence, and each id an open question names."""
     m = ITEM.match(line)
-    assert m, line
-    kind, n, _k, named = m.group(1), m.group(2), m.group(3), m.group(4)
+    if m is None:
+        raise AssertionError(line)
+    kind, n, named = m.group(1, 2, 4)
     groups = {}
     if kind == "R":
         groups.setdefault(n, []).append("- " + line)
