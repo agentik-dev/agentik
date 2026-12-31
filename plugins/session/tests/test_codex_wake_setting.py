@@ -1,13 +1,16 @@
 """design/71 section 7: `wake.codex` ships off, and is read again at the launch, the offer and
 the acceptance. With it off nothing is written, offered or refused. No Codex runs."""
 import json
+import os
+import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from claude_session import codex_wake, plug, resolver
-from test_codex_chain import _chain, box as _box
+from claude_session import codex_chain, codex_wake, plug, resolver
+from test_codex_chain import NOTE, _chain, _run, box as _box
 from test_codex_wake import Writer, blocked
 
 box = _box
@@ -105,3 +108,67 @@ def test_off_an_owner_prompt_that_quotes_a_wake_goes_through(box):
         out = w.submit(prompt)
         assert not blocked(out) and "decision" not in out, prompt
     assert _untouched(w)
+
+
+# ---- the checkpoint's lock (review 2, F2): only for a launch that opted in, before the commit --
+
+def _checkpoint_ready(box, wake):
+    if wake:
+        on(box)
+    _, _, _, c = _chain(box, "quit")
+    assert (json.loads((c.home / "launch.json").read_text()).get("wake") is True) is wake
+    env = {"AGENTIK_HOST": "codex", "AGENTIK_CHAIN": c.name, "AGENTIK_CHAIN_GEN": "1"}
+    note = Path(box["crate"]) / NOTE
+    note.parent.mkdir(parents=True)
+    note.write_text("## Next act\nRESPAWN: ready\n")
+    args = ["checkpoint", "--commit", NOTE, "--respawn", "--charter", NOTE]
+    return c, (lambda: _run(box, *args, env=env)), c.home / "handoff-gen-1.json"
+
+
+def _head(box):
+    return subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=box["crate"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _odd_lock(c, kind):
+    lock = c.home / codex_chain.TRANSITION
+    if kind == "link":
+        lock.symlink_to(c.home / "elsewhere")
+    elif kind == "folder":
+        lock.mkdir()
+    return lock
+
+
+@pytest.mark.parametrize("kind", ["none", "link", "folder", "held"])
+def test_off_the_checkpoint_runs_as_before(box, kind):
+    c, run, handoff = _checkpoint_ready(box, wake=False)
+    _odd_lock(c, kind)
+    if kind == "held":
+        with codex_chain.transition(c.home):
+            began = time.monotonic()
+            rc, out, err = run()
+            assert time.monotonic() - began < 4.5
+    else:
+        rc, out, err = run()
+    assert rc == 0, err
+    assert handoff.exists() and _head(box)
+    if kind == "none":
+        assert not os.path.lexists(c.home / codex_chain.TRANSITION)   # no lock file is made
+
+
+@pytest.mark.parametrize("kind", ["link", "folder", "held"])
+def test_on_a_lock_that_cannot_be_had_leaves_no_commit_and_a_retry_works(box, kind):
+    c, run, handoff = _checkpoint_ready(box, wake=True)
+    lock = _odd_lock(c, kind)
+    if kind == "held":
+        with codex_chain.transition(c.home):
+            rc, out, err = run()
+    else:
+        rc, out, err = run()
+    assert rc != 0 and not handoff.exists() and _head(box) == "", (rc, err)
+    if kind == "link":
+        lock.unlink()
+    elif kind == "folder":
+        lock.rmdir()
+    rc, out, err = run()
+    assert rc == 0 and handoff.exists() and _head(box), err

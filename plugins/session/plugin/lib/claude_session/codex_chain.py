@@ -196,12 +196,31 @@ IDLE = "idle-turn.json"            # design/71 section 4: the marker of an idle 
 
 
 @contextlib.contextmanager
-def transition(folder, wait: float = 0.0):
+def transition(folder, wait: float = 0.0, unusable=None):
     """The chain's transition lock, taken by a wake's offer and acceptance, a checkpoint's
-    handoff write and the supervisor's interrupt decision (design/71 sections 4 and 7). Raises
-    ValueError where another holder keeps it past `wait` seconds; never waits longer."""
-    fd = os.open(Path(folder) / TRANSITION, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                 0o600)
+    handoff write and the supervisor's interrupt decision, each only for a launch that opted in
+    (design/71 sections 4 and 7). Raises ValueError where another holder keeps it past `wait`
+    seconds; never waits longer. A lock file that is a link, a folder or any other entry but a
+    regular file raises OSError, unless `unusable` is given: it is then called with that error
+    and the block runs without the lock."""
+    path = Path(folder) / TRANSITION
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as e:
+        if unusable is None or not _not_a_file(path):
+            raise
+        unusable(e)
+        fd = None
+    else:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            fd, e = None, OSError(f"{path.name} is not a regular file")
+            if unusable is None:
+                raise e
+            unusable(e)
+    if fd is None:
+        yield
+        return
     try:
         until = time.monotonic() + wait
         while True:
@@ -215,6 +234,13 @@ def transition(folder, wait: float = 0.0):
         yield
     finally:
         os.close(fd)
+
+
+def _not_a_file(path) -> bool:
+    try:
+        return not stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def verified(folder, gen, cwd):
@@ -273,20 +299,22 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
     continuity.verify(Path(cwd) / rel, raw, base=launch.get("base"),
                       unborn="base" in launch and launch["base"] is None,
                       predecessor=predecessor, require_change=True)
-    sha = commit()
-    blob, committed = _proof(cwd, launch, rel, sha, predecessor)
-    if raw != committed:
-        raise ValueError("charter changed during checkpoint. Reconcile and retry")
-    doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
-           "pending_gate_jobs": jobs}
-    if "base" in launch:
-        doc["launch_base"] = launch["base"]
-    if predecessor:
-        doc["predecessor_sha"] = predecessor[0]
-    # design/71 section 7: a wake is accepted or refused under the same lock.
-    with transition(folder, wait=5.0):
+    # design/71 section 7: a launch that opted in to wakes commits and writes its handoff under
+    # the lock its wakes are accepted or refused under; one it cannot have leaves no commit.
+    wake = launch.get("wake") is True
+    with transition(folder, wait=5.0) if wake else contextlib.nullcontext():
+        sha = commit()
+        blob, committed = _proof(cwd, launch, rel, sha, predecessor)
+        if raw != committed:
+            raise ValueError("charter changed during checkpoint. Reconcile and retry")
         _launch(folder, gen, cwd)
-        if os.path.lexists(target):
+        doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
+               "pending_gate_jobs": jobs}
+        if "base" in launch:
+            doc["launch_base"] = launch["base"]
+        if predecessor:
+            doc["predecessor_sha"] = predecessor[0]
+        if wake and os.path.lexists(target):
             raise ValueError("this generation already has a handoff")
         store._write_private(target, json.dumps(doc) + "\n")
     print(f"checkpoint recorded at {sha} in {target}")
@@ -889,21 +917,29 @@ class Chain:
             except (OSError, ValueError):
                 return False
 
-        # design/71 section 7: never while a wake is offered or accepted.
-        with transition(self.home):
-            if not store.write_private_if(source, json.dumps(claimed) + "\n", lambda: current(doc)):
-                raise ValueError("launch.json changed before the interrupt")
-
         def release():
             if not store.write_private_if(source, json.dumps(doc) + "\n", lambda: current(claimed)):
                 self._once("release", "the interrupt decision was not released: launch.json changed")
 
-        if self._stop_pending() is not False or self._stopping():
-            release()
-            return None
-        if not current(claimed):
-            return None                                 # another launch's record: not ours
-        return release
+        def unusable(e):
+            # Every other taker of the lock fails closed on the same entry, so no wake is marked,
+            # offered or accepted while it stands: the restart is the safe side.
+            self._once("take-lock", f"the transition lock cannot be used ({e}); the restart goes "
+                                    "ahead without it")
+
+        # design/71 section 7: a launch that opted in decides never while a wake is offered or
+        # accepted, and row 278's last checks stay last, inside the lock. A held lock holds this
+        # poll alone.
+        wake = doc.get("wake") is True
+        with transition(self.home, unusable=unusable) if wake else contextlib.nullcontext():
+            if not store.write_private_if(source, json.dumps(claimed) + "\n", lambda: current(doc)):
+                raise ValueError("launch.json changed before the interrupt")
+            if self._stop_pending() is not False or self._stopping():
+                release()
+                return None
+            if not current(claimed):
+                return None                             # another launch's record: not ours
+            return release
 
     @staticmethod
     def _guard_hold(record, many):
