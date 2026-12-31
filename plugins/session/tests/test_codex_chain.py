@@ -2010,8 +2010,19 @@ def test_codex_unattended_probe_only_once(box, monkeypatch):
 
 def test_codex_unattended_late_first_count(box, monkeypatch):
     from claude_session import codex_hooks as ch, codex_ready as ready, hooks
-    env = dict(box["env"], **_record(box, 50000), AGENTIK_CHAIN="fixture",
-               AGENTIK_CHAIN_GEN="1", AGENTIK_CODEX_WORK="private task")
+    # The work goes out only for a real unattended launch: take the child's own environment.
+    monkeypatch.setattr(ready, "doctor", lambda *a: {"prelaunch": True, "roots": []})
+    fx = Fx(box["env"])
+    env = {}
+
+    def capture(argv, child):
+        env.update(child)
+        raise OSError("stop before starting the host")
+
+    monkeypatch.setattr(fx, "spawn", capture)
+    supervisor = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True)
+    assert supervisor.run() == 1
+    env.update(_record(box, 50000))
     path = codex_record.by_thread(codex_record.sessions(env), env["CODEX_THREAD_ID"])
     rows = path.read_bytes().splitlines(keepends=True)
     pre = {"cwd": str(box["crate"]), "tool_name": "Bash",
@@ -2430,7 +2441,7 @@ def test_footer_supervisor(box, monkeypatch, finish):
     thread = {"id": "made-up-0010", "workspace": {"cwd": c.cwd}}
     snap = {"thread": thread}
     monkeypatch.setattr(c, "_find", lambda start: (codex_record.Reader(own), False))
-    proof = {"charter_path": NOTE}
+    proof = {"charter_path": NOTE, "commit_sha": "1" * 40}   # a verified handoff names its commit
     verify = Mock(return_value=proof)
     monkeypatch.setattr(codex_chain, "verified", verify)
     monkeypatch.setattr(c, "_capped", lambda now: False)

@@ -205,7 +205,16 @@ to Codex. If the launcher itself is killed, use the terminal's reset command.
 
 You end the chain by quitting Codex, or with a stop file (`touch
 <state>/respawn-codex/<name>/STOP`, or `<state>/respawn/STOP` for every chain): it then ends
-when Codex does. A crash or an unreadable record ends the chain with the reason. A record
+when Codex does. A stop file, a hangup or a termination also stops the next start, the first
+one included: the launcher checks before it reserves a restart, before it prepares a launch
+and directly before the spawn, and the first readiness check of an unattended start withholds
+its work. A stop is honoured when it is visible at the last observation before the spawn,
+before work is released or before the interrupt; one that lands later is honoured at the next
+of those points, and no lock makes the last check and the spawn one operation. A stop file
+that cannot be read ends the chain with `stop-unreadable` and status 1, and holds the
+interrupt while Codex runs; an absent file is no stop. A restart line already written stays
+charged to the cap, and the stop line counts only the successors that started.
+A crash or an unreadable record ends the chain with the reason. A record
 is the child's only where its start is at or after the launch and its first prompt holds
 the tag; where two qualify the launcher takes neither, restarts nothing, and says so after its bound. An
 interactive start warns after 60 seconds without a match and keeps checking
