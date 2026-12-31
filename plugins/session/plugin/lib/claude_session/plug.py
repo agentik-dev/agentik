@@ -349,7 +349,7 @@ class _Files:
             found, v = _get(doc, key)
             if found:
                 out.append(self._row(layer, v, path, pre + key))
-        if self.launch and key[0] != "lines":       # lr5 A4: a named launch leaves `lines` to the files
+        if self.launch and key[0] not in resolver.FILE_KEYS:  # `lines` and `wake` are the files'
             found, v = _get(resolver._merge(self.sp, self.up), key)
             if found:
                 out.append(("launch", v, None, None))

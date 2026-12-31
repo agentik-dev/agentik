@@ -144,6 +144,18 @@ def test_a4_describe_says_the_layer_that_holds(two, monkeypatch):
     assert rc == 0 and row["value"] == "off" and "repo" in json.dumps(row), row
 
 
+def test_a4_describe_says_the_repo_holds_wake_codex_under_a_named_launch(two, monkeypatch):
+    """design/71 section 7: the launch row is left out for `wake` as it is for `lines`."""
+    alpha, beta = two
+    user_file("profiles:\n  frontier:\n    wake: {codex: on}\n")
+    repo_file(alpha, "session:\n  wake: {codex: off}\n")
+    monkeypatch.setenv("CLAUDE_SESSION_PROFILE", "frontier")
+    d, rc = plug.config_read(str(alpha), dict(os.environ), "wake.codex")
+    [row] = d["settings"]
+    assert rc == 0 and row["value"] == "off" and row["source"]["layer"] == "repo", row
+    assert "launch" not in [v["layer"] for v in row["values"]]
+
+
 @pytest.mark.parametrize("body,words", [
     ("{wake: maybe}", "lines.wake must be one of on, off"),
     ("{wake: true}", "lines.wake must be one of on, off"),

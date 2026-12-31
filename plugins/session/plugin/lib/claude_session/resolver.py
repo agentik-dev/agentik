@@ -198,6 +198,8 @@ HELPERS_KEYS += ("model",)
 # waiter reads it at each look (waiter.py), and a file keeps it by hand (entry 9).
 LINES_KEYS = ("wake",)
 WAKE_KEYS = ("codex",)                 # design/71 section 7: one key for each host
+# lr5 A4 and design/71 section 7: a named launch leaves these keys to the files (resolve, plug)
+FILE_KEYS = ("lines", "wake")
 # Packet ux-answers-hooks R1 (hq entry 20): the house rules, the Workflow denial and the family
 # rule, are on unless the user file's `defaults.house_rules` is `off`; a profile whose body
 # states `keep` holds them on whatever the setting. No other layer moves them: a repo's file,
@@ -1138,7 +1140,7 @@ def resolve(cwd, session_id: str, env, profile: str | None = None,
             ("profiles.yaml", _split(_merge(defaults, own), "profiles.yaml", unknown)),
             ("config.yaml", repo_s),
             ("config.local.yaml", local_s),
-            ("launch", _split({k: v for k, v in own.items() if k not in ("lines", "wake")},
+            ("launch", _split({k: v for k, v in own.items() if k not in FILE_KEYS},
                               "launch", unknown) if profile else {})):  # lr5 A4: `lines` and
                                                     # design/71 section 7: `wake` are a file's
         for s, body in secs.items():
