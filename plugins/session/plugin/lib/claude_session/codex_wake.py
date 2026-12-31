@@ -41,7 +41,10 @@ TEXTS = {1: TEXT,
              "handover or an owner hold, and keep it. Then read the charter's Next act, and what it "
              "waits for: a reply with `agentik session line inbox`, a gate job's result with "
              "`agentik session gate show` and the job's ID. If there is nothing to do, end the "
-             "turn.")}
+             "turn."),
+         3: ("This session has stood idle and its charter may hold ready work. Before anything "
+             "else, check for a STOP, a handover or an owner hold, and keep it. Then read the "
+             "charter's Next act. If there is nothing to do, end the turn.")}
 # A prompt that is a wake as `offer` writes it, and nothing else.
 WAKE = re.compile(re.escape(PREFIX) + "(?:" + "|".join(map(re.escape, TEXTS.values()))
                   + r") \[agentik wake [0-9a-f]{64}\]\Z")
@@ -267,6 +270,10 @@ def messages(state, cwd, thread, env, now):
     return checkout, ready + waiter._takable(rest, checkout), here
 
 
+def _event(sent):
+    return {2: "its event is", 3: "its idle turn is"}.get(sent.get("stage"), "its lines are")
+
+
 DELIVERY = 120.0    # s with no turn open after which an offer's delivery is unknown
 AGAIN = 60.0        # s after a refusal before one more offer
 
@@ -279,6 +286,7 @@ class Offers:
     def __init__(self, issued, work=False):
         self.issued = issued
         self.work = work            # the launch opted in to stages 2 and 3
+        self.asked = None           # the idle turn ready work was offered for last
         self.sent = None            # the offer out: thread, turn, digest, ids, at
         self.quiet = 0.0            # s judged with no turn open since it was sent
         self.last = None            # the last poll with no turn open, None after an open turn
@@ -336,7 +344,7 @@ class Offers:
                 found = messages(chain.state, chain.cwd, thread, chain.env, now)
                 stage, work = 1, None
                 if self.work:
-                    work, stage, found = self._work(chain, thread, checkout, found, now)
+                    work, stage, found = self._work(chain, record, thread, checkout, found, now)
                 if found is None:
                     return None
                 wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued, stage)
@@ -349,6 +357,8 @@ class Offers:
             checkout, ids, here = found
             sent = {k: wake[k] for k in ("thread", "turn", "digest")}
             sent.update(ids=ids, at=now, checkout=checkout)
+            if stage > 1:
+                sent["stage"] = stage
             # The offer and its events are recorded first: one not recorded is not sent.
             if not waiter.record(chain.state, checkout, thread, now, ids, here):
                 return None
@@ -361,14 +371,17 @@ class Offers:
         finally:
             os.close(held)
         self.sent, self.quiet = sent, 0.0
+        if stage == 3:
+            self.asked = wake["turn"]           # one offer for each idle turn, however it ends
         if not chain.fx.queue(thread, wake["text"]):
             self.sent = None
-            return "the wake was not delivered; its lines are spent and it is not sent again"
+            return f"the wake was not delivered; {_event(sent)} spent and it is not sent again"
         if stage > 1:
-            return "a wake is offered for what the Next act waits for"
+            return "a wake is offered for " + ("ready work" if stage == 3 else
+                                               "what the Next act waits for")
         return f"a wake is offered for {len(ids)} waiting line" + ("s" if len(ids) > 1 else "")
 
-    def _work(self, chain, thread, checkout, found, now):
+    def _work(self, chain, record, thread, checkout, found, now):
         """(the look at the work, the stage, what `messages` gives) with the lines it `found` put
         first. The box's names take in every ID the thread was woken for: a named one is in no
         box, and must stay used when a later wake is recorded."""
@@ -378,7 +391,7 @@ class Offers:
         work, stage = codex_work.Work(chain, launch, checkout, thread), 1
         payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
         if found is None and lines.taker(payload, chain.env) == checkout:
-            if event := work.event(now):
+            if event := work.event(now, idle_turn(chain.home), record.ended_at, self.asked):
                 stage, ids = event
                 found = checkout, ids, set()
         if found is not None:
@@ -408,7 +421,8 @@ class Offers:
                 store.write_private(waiter._wakes_file(chain.state, sent["checkout"], sent["thread"]),
                                      json.dumps({"session": sent["thread"], "at": sorted(had["at"]),
                                                  "ids": sorted(had["ids"] - set(sent["ids"]))}))
-            return f"the wake was refused ({str(refused.get('reason'))[:120]}); one more in a minute"
+            more = "" if sent.get("stage") == 3 else "; one more in a minute"
+            return f"the wake was refused ({str(refused.get('reason'))[:120]}){more}"
         if sent["digest"] in record.wakes_seen:
             # The host let the prompt through without the hook's acceptance.
             self.sent, self.deaf = None, sent["turn"]
@@ -416,5 +430,5 @@ class Offers:
                     "this launch until a hook run is seen to work")
         if self.quiet >= DELIVERY:
             self.sent = None
-            return "the wake's delivery is unknown; its lines are spent and it is not sent again"
+            return f"the wake's delivery is unknown; {_event(sent)} spent and it is not sent again"
         return None
