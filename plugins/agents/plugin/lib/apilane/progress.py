@@ -11,10 +11,37 @@ import os
 import threading
 import time
 
+from apilane.fs import own_bytes
+
 NAME = "events.jsonl"
 EVENTS = ("plan", "reserved", "shard.start", "turn.start", "turn.end", "check.start",
           "check.end", "commit", "shard.end", "overlap", "trial", "done")
 HIDDEN = frozenset(("prompt", "prompt0", "tail", "result", "text", "stdin"))
+
+
+def events(folder):
+    """The job's events (`events.jsonl` in its own folder), each a dict, read as `read_own`
+    reads; a line that is no object is left out."""
+    raw = own_bytes(os.path.join(folder, NAME))
+    out = []
+    for line in (raw or b"").split(b"\n"):
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def shard_ends(evs):
+    """The first recorded end of each helper in the job's own event log."""
+    got = {}
+    for event in evs:
+        run, rec = event.get("run"), event.get("record")
+        if event.get("event") == "shard.end" and isinstance(run, str) and isinstance(rec, dict):
+            got.setdefault(run, rec)
+    return got
 
 
 def stamp():
@@ -44,7 +71,11 @@ class Events(object):
         # review 1 note 7: a link at the path is never followed
         self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND
                           | os.O_NOFOLLOW, 0o600)
-        os.fchmod(self.fd, 0o600)
+        try:
+            os.fchmod(self.fd, 0o600)
+        except BaseException:
+            os.close(self.fd)
+            raise
 
     def add(self, event, **fields):
         """The event's line, written whole by one `write`; its `n`, or None where it could not be

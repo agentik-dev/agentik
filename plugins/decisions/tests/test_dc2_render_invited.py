@@ -160,7 +160,7 @@ class Invited(Base):
             lines = out.splitlines()
             self.assertEqual(lines[0], "render: CLAUDE.md %s; %s" % (state, INIT if hand else
                              "`agentik decisions render` writes it holding the block alone"))
-            self.assertFalse([l for l in lines if l.startswith("+++")], out)
+            self.assertFalse([line for line in lines if line.startswith("+++")], out)
             self.assertEqual(lines[-1], loads)
             self.assertEqual(len(lines), 2, out)
             self.assertEqual(snapshot(self.tmp), before)

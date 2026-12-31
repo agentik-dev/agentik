@@ -48,17 +48,21 @@ import signal
 import subprocess
 import sys
 import time
-import uuid
 from pathlib import Path
 
 from . import charter, gate, harness, hooks, ledger, meter, models, resolver, store
 from . import state as statefile
 from agentik_runner import launch
 from agentik_runner import process
-from agentik_runner.claude_args import (ALLOWED, FORBIDDEN, _BARE, _COMPACT, _EVERY,
-                                        _LISTS, _LOOP, _MINUTES, _PRINT, _scan,
-                                        long_loop, options, prints, prompt_gap)
-from agentik_runner.process import _lstart, _status, on_tty, termios
+from agentik_runner.claude_args import (
+    ALLOWED as ALLOWED, FORBIDDEN as FORBIDDEN, _BARE as _BARE, _COMPACT as _COMPACT,
+    _EVERY as _EVERY, _LISTS as _LISTS, _LOOP as _LOOP, _MINUTES as _MINUTES, _PRINT as _PRINT,
+    _scan as _scan, long_loop as long_loop, options as options, prints as prints,
+    prompt_gap as prompt_gap,
+)
+from agentik_runner.process import (
+    _lstart as _lstart, _status as _status, on_tty as on_tty, termios as termios,
+)
 
 DEFAULTS = {"cap": 40, "floor": 600, "settle": 60}
 HOLD_MAX = "hold_max"                # nw6b H1: the held respawn's ceiling, run_guards' fourth key
@@ -325,7 +329,7 @@ def launcher_gone(state, name: str) -> bool:
     nothing (review 1, F1: an older install's launcher writes none, and a write can fail), and
     a start time that cannot be said is no gone launcher. The lock is never read: testing it
     takes it."""
-    d = hooks._small_json(Path(state) / "respawn" / name / LAUNCHER) or {}
+    d = store.small_json(Path(state) / "respawn" / name / LAUNCHER) or {}
     pid, started = d.get("pid"), d.get("started")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
@@ -370,7 +374,7 @@ def left(state, sid: str) -> str | None:
     of each chain's home; a home that cannot be read names none."""
     root = Path(state) / "respawn"
     for name in chain_names(state):
-        d = hooks._small_json(root / name / gate.SITTING)
+        d = store.small_json(root / name / gate.SITTING)
         if (d is not None and d.get("session") == sid and _num(d.get("launched"))
                 and launcher_gone(state, name)):
             return name
@@ -416,7 +420,7 @@ def openers(sdir: Path) -> list:
     except FileNotFoundError:
         names = []
     for n in names:
-        rec = hooks._small_json(d / n)
+        rec = store.small_json(d / n)
         if record_open(rec):
             live.append(rec["pid"])
         elif rec is not None:
@@ -424,7 +428,7 @@ def openers(sdir: Path) -> list:
                 os.unlink(d / n)
             except OSError:
                 pass
-    old = hooks._small_json(Path(sdir) / hooks.PROCESS)
+    old = store.small_json(Path(sdir) / hooks.PROCESS)
     return live + ([old["pid"]] if record_open(old) else [])
 
 
@@ -435,7 +439,7 @@ class Rejoin:
 
     def __init__(self, state, name: str, rows=None):
         self.state, self.name = Path(state), name
-        self.sit = hooks._small_json(self.state / "respawn" / name / gate.SITTING) or {}
+        self.sit = store.small_json(self.state / "respawn" / name / gate.SITTING) or {}
         self.sid = self.sit.get("session")
         self.start = saved_start(self.state, name)
         self._rows, self.processes = rows, None
@@ -511,7 +515,7 @@ class Rejoin:
     def launcher(self) -> str | None:
         """No launcher is alive: launcher.json's process; where that cannot be said the lock
         decides."""
-        d = hooks._small_json(self.state / "respawn" / self.name / LAUNCHER) or {}
+        d = store.small_json(self.state / "respawn" / self.name / LAUNCHER) or {}
         at = d.get("started")
         now = proc_started(d.get("pid")) if gate._alive(d.get("pid")) and _num(at) else None
         if now is not None and abs(now - at) <= 1:
@@ -632,7 +636,7 @@ def rejoin_model(sdir: Path, table) -> str | None:
     put on where the meter's window is 1M and the table has the family's, as in `carry`: a
     transcript names a model without its mark."""
     m = meter.load(sdir) or {}
-    for doc in (m, hooks._small_json(Path(sdir) / hooks.MODEL_REC) or {}):
+    for doc in (m, store.small_json(Path(sdir) / hooks.MODEL_REC) or {}):
         v = doc.get("model")
         fam = models.family(v, table) if isinstance(v, str) and v != meter.SYNTHETIC else None
         if fam is not None:
@@ -1185,7 +1189,7 @@ class Chain:
         said in one line, and the launch goes on."""
         path = self.home / name
         try:
-            store._write_private(path, json.dumps(doc()) + "\n")
+            store.write_private(path, json.dumps(doc()) + "\n")
         except (OSError, TypeError, ValueError) as e:
             try:
                 path.unlink(missing_ok=True)

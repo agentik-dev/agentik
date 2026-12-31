@@ -17,7 +17,7 @@ func hookSays(t *testing.T, cmd string, inRow bool) string {
 		return ""
 	}
 	in, _ := json.Marshal(map[string]any{"tool_name": "Bash", "tool_input": map[string]string{"command": cmd}})
-	b, _ := json.Marshal(preToolUse(in, env))
+	b, _ := json.Marshal(preToolUse(in, env, nil))
 	s := string(b)
 	if s == "null" {
 		return ""

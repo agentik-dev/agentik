@@ -197,8 +197,8 @@ class Answer(Fixture):
         return ["answer", "4"] + list(argv) + ["--source", "2027-01-02"]
 
     def gates(self, repo):
-        return [l.strip() for l in self.read(os.path.join(repo, ".claude", "edit-gates"))
-                .splitlines() if l.strip() and not l.startswith("#")]
+        return [line.strip() for line in self.read(os.path.join(repo, ".claude", "edit-gates"))
+                .splitlines() if line.strip() and not line.startswith("#")]
 
     def test_fenced_decision_survives_answer(self):
         repo = self.ask4(title="Café socket")

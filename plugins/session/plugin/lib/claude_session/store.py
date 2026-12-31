@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import stat
 import tempfile
@@ -26,6 +27,38 @@ def read_regular(path: Path) -> str:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             raise OSError(errno.EINVAL, "not a regular file", str(path))
         return f.read()
+
+
+SMALL = 65536
+
+
+def small_json(path: Path) -> dict | None:
+    """A regular file of at most SMALL bytes holding a JSON object, else None; never blocks
+    on a FIFO and never raises."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        raw = read_up_to(fd, SMALL + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(raw) > SMALL:
+        return None
+    try:
+        d = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write atomically through the same operation older callers and tests use."""
+    _write_private(path, text)
 
 
 def _write_private(path: Path, text: str) -> None:

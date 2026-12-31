@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _timing import scaled
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -125,7 +127,7 @@ def under_this_conftest(tmp_path, text):
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "conftest",
          "--rootdir", str(tmp_path), "test_leaves.py"],
         cwd=tmp_path, env={**os.environ, "PYTHONPATH": path}, capture_output=True, text=True,
-        timeout=120)
+        timeout=scaled(120))
 
 
 def test_a_test_that_leaves_sigterm_changed_changes_no_later_test(tmp_path):

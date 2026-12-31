@@ -55,8 +55,9 @@ SENTENCE = "question %s holds text on its answer line"  # the pointer's text, se
 # its agents' variable families and process names, copied, since no plugin imports another's module
 MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
 FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")
-# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets
-OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets;
+# s2-session-owner-tmpdir: Claude Code's temp folder, which the owner's login shell exports
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR", "CODEX_HOME")
 AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")
 PS = "/bin/ps"  # by full path: no PATH entry chooses it
 
@@ -785,7 +786,8 @@ HOST = {"ancestors": _ancestors, "tty": _open_tty}
 
 def _at_terminal(cmd):
     """R5: a Refusal, exit 2, where `--yes` would write from inside an agent's session (one of
-    MARKERS or a variable of FAMILIES in the environment, or one of AGENTS this process or above
+    MARKERS or a variable of FAMILIES but the exact names of OWNER_NAMES in the environment, or
+    one of AGENTS this process or above
     it, or a listing that cannot say) or where `/dev/tty` does not open; the device opened is
     closed at once."""
     key = next((k for k in sorted(cmd.env) if k not in OWNER_NAMES

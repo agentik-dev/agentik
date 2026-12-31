@@ -579,7 +579,7 @@ func Run(fx effects.Effects, sp effects.Spawner, q *queue.Queue, opts NightOptio
 	})
 	defer func() {
 		groups.Watch(nil)
-		os.Remove(gfile)
+		_ = fx.FS.Remove(gfile)
 	}()
 
 	rows := map[string]queue.Row{}
@@ -1599,8 +1599,8 @@ func Run(fx effects.Effects, sp effects.Spawner, q *queue.Queue, opts NightOptio
 		// AR62 act 2: a red or failed row's cause, after its resume line
 		// (the state, log and resume lines stay adjacent).
 		cause := ""
-		if (s.State == relay.Red || s.State == relay.Failed) && RedCause != nil {
-			cause = RedCause(o.g)
+		if s.State == relay.Red || s.State == relay.Failed {
+			cause = o.g.Cause(os.Getenv("HOME"))
 		}
 		lg.mu.Lock()
 		lg.rows[o.id].Cause = cause

@@ -27,9 +27,9 @@ import stat
 import time
 
 from apilane import job as _job
-from apilane.fs import atomic_write
+from apilane.fs import FANOUT_FOLDER, OWN_MAX as OWN_MAX, atomic_write, own_bytes as own_bytes, read_own
 
-FOLDER = "fanouts"
+FOLDER = FANOUT_FOLDER
 START_SCHEMA = "agentik.fanout.start/1"
 BOUND_SEC = 86400     # a detached job's latest end, a constant and no setting (A2-5)
 WAIT_SEC = 540
@@ -146,7 +146,7 @@ def _locked(roots):
 
 def _taken(roots, fid):
     """`id.used` with the log's day where the log holds the id's reservation, else `id.taken`."""
-    days = [l.get("day") for l in usage(roots, fid) if l.get("kind") == "reserve"]
+    days = [row.get("day") for row in usage(roots, fid) if row.get("kind") == "reserve"]
     if days and isinstance(days[0], str):
         return RunError("id.used", id=fid, day=days[0])
     return RunError("id.taken", id=fid, path=folder(roots, fid))
@@ -173,7 +173,7 @@ def logged(roots, fid):
     """al26 review 1 B1: the `id.used` refusal `ledger.reserve` would raise where the day's log
     holds this id's reservation, read leniently with no lock and no write (`fanout plan`)."""
     from apilane import ledger
-    days = [l.get("day") for l in usage(roots, fid) if l.get("kind") == "reserve"]
+    days = [row.get("day") for row in usage(roots, fid) if row.get("kind") == "reserve"]
     return ledger.LedgerError("id.used", id=fid, day=days[0]) if days else None
 
 
@@ -275,7 +275,7 @@ def write(roots, fid, name, obj):
             os.makedirs(path, mode=0o700, exist_ok=True)
         atomic_write(target, json.dumps(obj, sort_keys=True).encode())
     except OSError as e:
-        raise RunError("run.record", id=fid, path=target, why=e.strerror or type(e).__name__)
+        raise RunError("run.record", id=fid, path=target, why=e.strerror or type(e).__name__) from e
     return target
 
 
@@ -312,14 +312,14 @@ def _own_name(roots, fid):
 def read(roots, fid, own=False):
     """{id, folder, start, end, child, log} of a run, or None where it has no folder. An end older
     than the start is an earlier run's and no end of this one (R1-F3). With `own` each record is
-    read as `_read_own` reads (al25 review 1 B3: `resume`)."""
+    read as `read_own` reads (al25 review 1 B3: `resume`)."""
     fid = _own_name(roots, check(fid))
     path = folder(roots, fid)
     if not os.path.isdir(path):
         return None
     log = os.path.join(path, "log.txt")
     start_path, end_path = os.path.join(path, "start.json"), os.path.join(path, "fanout.json")
-    rd = _read_own if own else _read
+    rd = read_own if own else _read
     start, end = rd(start_path), rd(end_path)
     if start is not None and end is not None:
         began, ended = _mtime(start_path), _mtime(end_path)
@@ -433,23 +433,23 @@ def failed_shards(roots, run):
     return out
 
 
-def row(roots, run, alive):
+def row(roots, run, alive, *, detailed=False):
     """A run's status row (R4)."""
     from apilane import report
     st = state(run, alive)
     start, end = run["start"] or {}, run["end"] or {}
     live = {} if st == "ended" else _live(roots, run)
-    shards = report._running(roots, live, alive) if live else []
+    shards = report.running_helpers(roots, live, alive) if live else []
     if end:
         done = [s for s in end.get("shards") or [] if isinstance(s, dict)]
         ok = sum(1 for s in done if s.get("state") == "ok")
         failed, spent = len(done) - ok, _money(end.get("spent_usd"))
         total = len(done) if isinstance(end.get("shards"), list) else None
     else:
-        ok, failed = report._count(live.get("ok")), report._count(live.get("failed"))
+        ok, failed = report.count(live.get("ok")), report.count(live.get("failed"))
         spent = _money(live.get("spent_usd"))
         listed = live.get("running")
-        total = (ok + failed + report._count(live.get("queued")) + len(listed) + len(_waiting(live))
+        total = (ok + failed + report.count(live.get("queued")) + len(listed) + len(_waiting(live))
                  if live and isinstance(listed, list) else None)
     out = {"id": run["id"], "state": "ended" if st == "never" else st,
             "tag": start.get("tag", end.get("tag")), "session": _session(run), "pid": start.get("pid"), "started": start.get("at"),
@@ -457,7 +457,7 @@ def row(roots, run, alive):
             "cwd": start.get("cwd") or end.get("cwd"),
             "budget_usd": _money(start.get("budget_usd", end.get("budget_usd"))),
             "spent_usd": spent,
-            "queued": report._count(live.get("queued")) if st == "running" else 0,
+            "queued": report.count(live.get("queued")) if st == "running" else 0,
             "running": [dict({"run": r, "type": t}, **_phase(live, r)) for r, t, _j in shards],
             "shards_ok": ok, "shards_failed": failed,
             "shards_done": None if total is None else ok + failed, "shards_total": total}
@@ -479,6 +479,9 @@ def row(roots, run, alive):
                              for rec in _write_recs(roots, run["id"])) if f]
         if found:   # al20 R6: the one record as it was, a list for several writers
             out["write"] = found[0] if len(found) == 1 else found
+    if detailed:
+        out["helpers"] = _helper_views(roots, run, st, live)
+        out.update((k, end[k]) for k in ("overlap", "trial") if k in end)
     return out
 
 
@@ -614,7 +617,7 @@ def diff(roots, word, *, session, alive=None):
             where, "diff", "--no-ext-diff", "--no-textconv", "--stat", span)
         if rc or rc2:
             raise RunError("diff.git", base=base, head=head, path=where,
-                           why=_write._first(why or why2) or "exit %d" % (rc or rc2))
+                           why=_write.first_line(why or why2) or "exit %d" % (rc or rc2))
         files = [n for n in names.decode("utf-8", "replace").split("\0") if n]
         # al20 R11: the lane's own list of the paths a check runs joins this one, and a shard
         # that did not end ok is not offered to the gate
@@ -685,6 +688,13 @@ def resolve(roots, word, session, alive, verb):
     return max(rest, key=lambda r: _ending(r, order))
 
 
+def named_status(roots, word, *, session, alive=None):
+    """The detailed status row and the same record for failure reporting."""
+    alive = _alive(alive)
+    run = resolve(roots, word, session, alive, "status")
+    return row(roots, run, alive, detailed=True), run
+
+
 def status(roots, word, *, every_run=False, session, alive=None):
     alive = _alive(alive)
     if word is not None:
@@ -706,7 +716,7 @@ def _at(v):
     comes back None or a float, an integer no float can hold included, and never raises."""
     from apilane import report
     try:
-        at = report._epoch(v)
+        at = report.epoch(v)
     except (OverflowError, ValueError, TypeError):
         return None
     return at if at is not None and math.isfinite(at) else None
@@ -762,7 +772,7 @@ def wait(roots, word, *, session, timeout=WAIT_SEC, alive=None, clock=time.monot
             run = read(roots, fid) or run
             if run["end"]:
                 return {"kind": "ended", "run": run, "row": row(roots, run, alive)}
-            settles = [l for l in usage(roots, fid) if l.get("kind") == "settle"]
+            settles = [row for row in usage(roots, fid) if row.get("kind") == "settle"]
             out = {"kind": "gone" if settles else "lost", "run": run, "row": row(roots, run, alive)}
             if settles:
                 out["spent_usd"] = _money(settles[-1].get("spent_usd"))
@@ -784,7 +794,7 @@ def running_runs(roots, fid, alive, own=False):
     """The `run.json` of each run of this fan-out whose turn's process, as the lane's own record
     of it names it (`turn_at`, R41), lives with its start time, its `pid` and `pid_started` that
     record's: the runs `end_groups` ends, and `fanout resume` waits for (adv-cli B4), that one
-    read as `_read_own` reads (`own`)."""
+    read as `read_own` reads (`own`)."""
     base = os.path.join(roots.state, "runs")
     try:
         names = sorted(os.listdir(base))
@@ -796,12 +806,12 @@ def running_runs(roots, fid, alive, own=False):
         if not (name.startswith(fid + "-") and name[len(fid) + 1:].isdigit()
                 and _job.ID_RE.match(name)):
             continue
-        turn = _read_own(turn_at(os.path.join(base, name))) or {}
+        turn = read_own(turn_at(os.path.join(base, name))) or {}
         pid, known = turn.get("pid"), turn.get("pid_started")
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or not known \
                 or not alive(pid, known):
             continue
-        rec = (_read_own if own else _read)(os.path.join(base, name, "run.json")) or {}
+        rec = (read_own if own else _read)(os.path.join(base, name, "run.json")) or {}
         rec = dict(rec if isinstance(rec, dict) else {}, pid=pid, pid_started=known)
         rec.setdefault("id", name)
         found.append(rec)
@@ -872,7 +882,7 @@ def left_checks(roots, fid, alive, *, end=True, started=None, killpg=os.killpg,
     out, live, done = [], [], []
     for name in names:
         path = _check.group_at(os.path.join(base, name))
-        rec = _read_own(path) or {}
+        rec = read_own(path) or {}
         pid, at = rec.get("pid"), rec.get("at")
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
             continue
@@ -1043,17 +1053,17 @@ def _sweep(roots, alive, now):
         d = os.path.join(base, s)
         if os.path.islink(d) or not os.path.isdir(d):
             continue
-        for path, rec in report._records(d):
+        for path, rec in report.records(d):
             if rec.get("ended"):
-                at = report._epoch(rec.get("ended"))
+                at = report.epoch(rec.get("ended"))
                 if at is not None and now - at > DAY:
                     _unlink(path)
                 continue
             if alive(rec.get("pid"), rec.get("pid_started")):
                 continue
-            if report._running(roots, rec, alive):
+            if report.running_helpers(roots, rec, alive):
                 continue
-            beat = report._epoch(rec.get("beat"))
+            beat = report.epoch(rec.get("beat"))
             if _age(path, now) > DAY and (beat is None or now - beat > DAY):
                 _unlink(path)
         try:
@@ -1104,52 +1114,6 @@ def watch(roots, word, *, session, since=0, alive=None, clock=time.monotonic, sl
 
 
 RESULT_MAX = 16 * 1024
-OWN_MAX = 64 * 1024 * 1024     # the most of a run folder's JSON file the reader takes
-
-
-def own_bytes(path, limit=OWN_MAX, tail=False):
-    """A run folder's file as bytes (al25 review 1 B3): opened with no link followed and no wait
-    on a FIFO, read only where `fstat` says a regular file; one past `limit` bytes is None, or with
-    `tail` its last `limit` bytes. On any fault, None."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except (OSError, TypeError, ValueError):
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (st.st_size > limit and not tail):
-            return None     # n201: a hard link is no file of the run's own
-        if tail and st.st_size > limit:
-            os.lseek(fd, st.st_size - limit, os.SEEK_SET)
-        chunks, left = [], limit + 1
-        while left > 0:
-            chunk = os.read(fd, min(left, 1 << 20))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            left -= len(chunk)
-        raw = b"".join(chunks)
-        if len(raw) > limit:
-            return raw[-limit:] if tail else None
-        return raw
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-
-
-def _read_own(path, limit=OWN_MAX):
-    """A JSON object in a run folder the helper writes (review 2 notes 2, 3): opened with no
-    link followed and no wait on a FIFO, read only where `fstat` says a regular file of at most
-    `limit` bytes; else, or on any fault, None."""
-    raw = own_bytes(path, limit)
-    if raw is None:
-        return None
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except ValueError:
-        return None
-    return obj if isinstance(obj, dict) else None
 
 
 def _regular(path):
@@ -1167,7 +1131,7 @@ def _cut(text, limit=RESULT_MAX):
 
 def _result_text(path):
     """The helper's last message: the result object's `result`, or None."""
-    obj = _read_own(path) if isinstance(path, str) else None
+    obj = read_own(path) if isinstance(path, str) else None
     text = (obj or {}).get("result")
     return text if isinstance(text, str) else None
 
@@ -1175,7 +1139,7 @@ def _result_text(path):
 def _secs(a, b):
     from apilane import report
     try:
-        x, y = report._epoch(a), report._epoch(b)
+        x, y = report.epoch(a), report.epoch(b)
     except (OverflowError, ValueError, TypeError):
         return None
     return round(y - x, 1) if x is not None and y is not None and y >= x else None
@@ -1190,12 +1154,10 @@ def helper(roots, shard, repo=None):
     w = s.get("write") if isinstance(s.get("write"), dict) else {}
     run_id = s.get("run") or w.get("id")
     rec = {}
-    if not run_id:
-        rec = {}
     run_dir = None
-    for d in ([os.path.join(roots.state, "runs", run_id)] if isinstance(run_id, str)
-              and "/" not in run_id else []):
-        run_dir, rec = d, _read_own(os.path.join(d, "run.json")) or {}
+    if isinstance(run_id, str) and run_id not in ("", ".", "..") and "/" not in run_id:
+        run_dir = os.path.join(roots.state, "runs", run_id)
+        rec = read_own(os.path.join(run_dir, "run.json")) or {}
     out = dict(w)
     out.update({k: v for k, v in s.items() if k != "write"})
     v = w.get("verify") if isinstance(w.get("verify"), dict) else None
@@ -1292,22 +1254,24 @@ def helpers_of(roots, fid, alive=None):
     """Each helper of a job: `helper`'s objects once it ended, else the live record's views. In
     a job neither running nor starting (lost), a helper with a `shard.end` reads as `helper`
     gives it, one with none reads the job's state and `next` names `fanout resume ID` for a
-    writer, a queued one too (adv-cli B5, n287 N5). Use the same pid and start time as job status unless
-    the caller supplies its own liveness check."""
+    writer, a queued one too (adv-cli B5, n287 N5). The default liveness check compares the
+    start time too, so a recycled pid cannot keep a helper running."""
     run = read(roots, fid)
     if run is None:
         return []
+    st = state(run, _alive(alive))
+    return _helper_views(roots, run, st, {} if st == "ended" else _live(roots, run))
+
+
+def _helper_views(roots, run, st, live):
     if run["end"]:
         return helpers(roots, run["end"])
-    views = [v for v in _live(roots, run).get("shards") or [] if isinstance(v, dict)]
-    st = state(run, _alive(alive))
+    fid = run["id"]
+    views = [v for v in live.get("shards") or [] if isinstance(v, dict)]
     if st in ("running", "starting"):
         return [running_helper(roots, fid, v) for v in views]
-    from apilane import resume as _resume
-    got = {}
-    for e in _resume.events(run["folder"]):
-        if e.get("event") == "shard.end" and isinstance(e.get("record"), dict):
-            got.setdefault(e.get("run"), e["record"])
+    from apilane.progress import events, shard_ends
+    got = shard_ends(events(run["folder"]))
     out = []
     for v in views:
         rid = v.get("run")
@@ -1342,7 +1306,7 @@ def running_helper(roots, fid, view):
                + (("tokens",) if "tokens" in known else ()))
     if view.get("phase") == "done" and isinstance(run_id, str) and "/" not in run_id:
         # n223: a helper done in a running job reads the proof and commit its record holds
-        rec = _read_own(os.path.join(roots.state, "runs", run_id, "run.json")) or {}
+        rec = read_own(os.path.join(roots.state, "runs", run_id, "run.json")) or {}
         out.update((k, rec[k]) for k, kind in (("verify", dict), ("commit", str))
                    if isinstance(rec.get(k), kind))
     out.update(view)

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from consult import ledger, review
+from consult import ledger, review_core
 
 
 class Outputs(unittest.TestCase):
@@ -20,7 +20,7 @@ class Outputs(unittest.TestCase):
         self.stamp = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/stamp"))
 
     def test_failed_replace_keeps_original_and_removes_staging(self):
-        for write in (review.write_text, self.stamp["write_manifest"]):
+        for write in (review_core.write_text, self.stamp["write_manifest"]):
             with self.subTest(writer=write.__name__), mock.patch.object(
                     os, "replace", side_effect=OSError("no space")):
                 with self.assertRaises(OSError):
@@ -38,14 +38,14 @@ class Outputs(unittest.TestCase):
 
         with mock.patch.object(tempfile, "NamedTemporaryFile", interrupted):
             with self.assertRaises(KeyboardInterrupt):
-                review.write_text(self.path, "new")
+                review_core.write_text(self.path, "new")
         self.assertEqual(self.path.read_bytes(), b"original")
         self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def test_review_replaces_link_instead_of_writing_through_it(self):
         link = self.root / "report"
         link.symlink_to(self.path)
-        review.write_text(link, "result")
+        review_core.write_text(link, "result")
         self.assertEqual(self.path.read_bytes(), b"original")
         self.assertEqual(link.read_bytes(), b"result")
         self.assertEqual(link.stat().st_mode & 0o077, 0)

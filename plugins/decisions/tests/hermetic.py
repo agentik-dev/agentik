@@ -90,6 +90,7 @@ class Hermetic(unittest.TestCase):
                "XDG_STATE_HOME": os.path.join(tmp, "state"),
                "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
                "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        env["TMPDIR"] = tempfile.gettempdir()
         for name in ("HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"):
             os.makedirs(env[name])
         for patcher in (mock.patch.dict(os.environ, env, clear=True),

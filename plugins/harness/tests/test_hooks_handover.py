@@ -10,6 +10,7 @@ from agentik_harness import hooks
 from agentik_harness.agy_assets import render_agy_plugin_files
 from agentik_harness.band import patch_meter, read_meter, session_dir
 from agentik_harness.hooks import evaluate_stop_handover, handle_hook_event, swarm_names
+from agentik_harness.statusline import render_statusline
 from agentik_harness.yaml_lite import DEFAULT_PREFERENCES
 from tests.test_harness import SAMPLE_USAGE, HarnessBase
 
@@ -305,7 +306,6 @@ class StopHandoverTest(HookHandoverBase):
 
     def test_every_paste_line_is_built_by_the_one_function(self):
         # fix 2 F2 and F3: each caller's output, listed; -i drops only where the wrapper started it
-        import io
         from agentik_harness import conversations_client as cc
         from agentik_harness.session_loop import SessionSupervisor
         self.seed()
@@ -906,12 +906,18 @@ class ThinGuardsTest(HookHandoverBase):
         self.assertEqual(post["matcher"], "swarm")
         self.assertTrue(post["hooks"][0]["command"].endswith("hook PostToolUse"))
 
+    def test_unlinked_cwd_cannot_bypass_tool_guards(self):
+        with mock.patch("os.getcwd", side_effect=FileNotFoundError()):
+            reply = handle_hook_event("PreToolUse", {"toolCall": {"name": "edit_file"}}, host="agy")
+            self.assertEqual(reply["decision"], "deny")
+            self.assertEqual(handle_hook_event("Stop", {}, host="agy"), {"decision": "stop"})
+
     def test_runner_wrap_and_read_bounds_when_on(self):
         self.write_config("context:\n  thin_orchestrator_guards: true\n")
         resp = self.pre_tool("run_command", {"CommandLine": "make check 2>&1 | tail -5"})
         self.assertEqual(resp["decision"], "allow")
         self.assertEqual(resp["overwrite"]["CommandLine"],
-                         "agentik-harness run-bounded -- sh -c 'make check 2>&1 | tail -5'")
+                         self.home + "/.local/bin/agentik-harness run-bounded -- sh -c 'make check 2>&1 | tail -5'")
         self.assertEqual(self.pre_tool("run_command", {"CommandLine": "agentik-harness run-bounded -- make check"}),
                          {"decision": "allow"})
         self.assertEqual(self.pre_tool("run_command", {"CommandLine": "git status"}), {"decision": "allow"})
@@ -1062,6 +1068,16 @@ class SwarmWorkerTest(HookHandoverBase):
         self.assertEqual(resp, {"decision": "stop"})
         self.assertNotIn("handover_state", read_meter(child_cid))
         self.assertFalse(os.path.exists(os.path.join(session_dir(child_cid), "handover.latch")))
+
+    def test_statusline_inherits_workspace_from_transcript_parent(self):
+        parent = "a7c6fc62-db3d-4ce8-a908-19df2857a04e"
+        patch_meter(parent, {"workspace": self.repo})
+        path = os.path.join(self.tmp, "transcript.jsonl")
+        self.write(path, json.dumps({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                                     "content": f"[Message] sender={parent} priority=MESSAGE_PRIORITY_HIGH"}))
+        render_statusline({"conversationId": "child-status", "transcriptPath": path,
+                           "cwd": self.plugin_dir}, host="agy", color=False)
+        self.assertEqual(read_meter("child-status")["workspace"], self.repo)
 
     def test_child_subagent_detected_from_transcript_line_one(self):
         parent_uuid = "a7c6fc62-db3d-4ce8-a908-19df2857a04e"

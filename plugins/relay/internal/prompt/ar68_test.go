@@ -45,7 +45,7 @@ func TestAR68_1_ResumeBlock(t *testing.T) {
 	if n := strings.Count(b, "  (+5 more)\n"); n != 2 {
 		t.Fatalf("`(+5 more)` %d times, want 2 (the commits', the paths'):\n%s", n, b)
 	}
-	if ci, pi := strings.Index(b, "c20"), strings.Index(b, "p01"); ci < 0 || pi < 0 || strings.Index(b[ci:pi], "(+5 more)") < 0 {
+	if ci, pi := strings.Index(b, "c20"), strings.Index(b, "p01"); ci < 0 || pi <= ci || !strings.Contains(b[ci:pi], "(+5 more)") {
 		t.Fatalf("the commits' `(+5 more)` is not between them and the paths:\n%s", b)
 	}
 

@@ -58,7 +58,7 @@ class Reply(Hermetic):
                     "--recommend", recommend, "--ledger", self.ledger]
             for option in options:
                 argv += ["--option", option]
-            with mock.patch.object(ask, "today", lambda: DAY):
+            with mock.patch("decisions.common.today_iso", lambda: DAY):
                 code, out, err = self.run_tool(*argv)
             self.assertEqual(code, 0, out + err)
             self.numbers.append(int(out.split(":")[1].split(",")[0]))
@@ -102,14 +102,14 @@ class Reply(Hermetic):
         return next(q for q in view["repos"][0]["questions"] if q["n"] == number)
 
     def refused(self, argv, *says):
-        q, l = self.read(self.file), self.read(self.ledger)
+        q, ledger_text = self.read(self.file), self.read(self.ledger)
         code, out, err = self.reply(*argv)
         self.assertEqual((code, out), (1, ""), err)
         self.assertIn("reply", err)
         self.assertIn("question %d" % argv[0], err)
         for said in says:
             self.assertIn(said, err)
-        self.assertEqual((self.read(self.file), self.read(self.ledger)), (q, l))
+        self.assertEqual((self.read(self.file), self.read(self.ledger)), (q, ledger_text))
         self.assertFalse(os.path.exists(os.path.join(self.pear, ".new.lock")))
         return err
 
@@ -126,7 +126,7 @@ class Reply(Hermetic):
 class Line1Pick(Reply):
 
     def test_1_pick_writes_one_line(self):
-        q, l = self.read(self.file), self.read(self.ledger)
+        q, ledger_text = self.read(self.file), self.read(self.ledger)
         base = self.block(q, self.n).base
         code, out, err = self.reply(self.n, "--pick", "north gate.", "--yes")
         self.assertEqual((code, err), (0, ""))
@@ -135,7 +135,7 @@ class Line1Pick(Reply):
                          "agentik decisions answer %d\n" % (self.n, self.n))
         now = self.read(self.file)
         self.assertEqual(self.changed(q, now), [(ANSWER, ANSWER + " North gate")])
-        self.assertEqual(self.read(self.ledger), l)
+        self.assertEqual(self.read(self.ledger), ledger_text)
         self.assertEqual(self.block(now, self.n).base, base)
         for number in (self.numbers[0], self.numbers[2]):
             self.assertEqual(self.block(now, number).text, self.block(q, number).text)
@@ -164,13 +164,13 @@ class Line1Pick(Reply):
 class Line2Say(Reply):
 
     def test_2_say_writes_one_line(self):
-        q, l = self.read(self.file), self.read(self.ledger)
+        q, ledger_text = self.read(self.file), self.read(self.ledger)
         code, out, err = self.reply(self.n, "--say", "  Paint the east one, it is new  ", "--yes")
         self.assertEqual((code, err), (0, ""))
         now = self.read(self.file)
         self.assertEqual(self.changed(q, now),
                          [(ANSWER, ANSWER + " Paint the east one, it is new")])
-        self.assertEqual(self.read(self.ledger), l)
+        self.assertEqual(self.read(self.ledger), ledger_text)
         self.assertEqual(self.typed(self.n)["typed"], "Paint the east one, it is new")
         code, out, err = self.run_tool("answer", str(self.n), "--other", "The east gate",
                                        "--source", "chat", "--no-entry", "--ledger", self.ledger)

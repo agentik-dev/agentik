@@ -59,7 +59,7 @@ class World(al21b.Checks):
             self.keeps[(n, turn)] = dict(k.get("keep") or {})
             run_dir = os.path.join(self.roots.state, "runs", run)
             os.makedirs(run_dir, exist_ok=True)
-            al21b.RUN._write_json(os.path.join(run_dir, "run.json"), dict(
+            al21b.RUN.write_json(os.path.join(run_dir, "run.json"), dict(
                 {"id": run, "type": shard.type, "state": "running"},
                 **{x: y for x, y in (k.get("keep") or {}).items() if x in al21b.RUN.KEEP}))
             self.trees[n] = k["write"]["worktree"]
@@ -255,7 +255,7 @@ class Resume(World):
         rec = self.run_json(run)
         rec.update(state="running", grant_usd=grant)
         rec.pop("cost_usd", None)
-        al21b.RUN._write_json(path, rec)
+        al21b.RUN.write_json(path, rec)
         self.events_edit(lambda e: None if (e["event"], e.get("run")) == ("shard.end", run)
                          else e)
 
@@ -445,7 +445,7 @@ class DiskTest(World):
             run = "%s-%02d" % (k["fanout"], n)
             run_dir = os.path.join(self.roots.state, "runs", run)
             os.makedirs(run_dir, exist_ok=True)
-            al21b.RUN._write_json(os.path.join(run_dir, "run.json"),
+            al21b.RUN.write_json(os.path.join(run_dir, "run.json"),
                                   {"id": run, "type": shard.type, "state": "running"})
             put(k["write"]["worktree"], "f%d.txt" % n)
             if n == 1:
@@ -482,7 +482,7 @@ class DiskTest(World):
             blocked = stage(path)
             os.mkdir(blocked)
             with mock.patch.object(fs, "staging_path", lambda p: blocked if p == path else stage(p)):
-                al21b.RUN._write_json(path, {"state": "running", "id": "c1-01"})
+                al21b.RUN.write_json(path, {"state": "running", "id": "c1-01"})
         self.check_helper_one(self.go(fault))
 
     def test_a_fault_of_the_events_write_fails_it(self):
@@ -625,7 +625,7 @@ class JsonTest(Resume):
         self.assertTrue(self.unmarked())
         self.assertFalse(os.path.isdir(RUNS.folder(self.roots, "c1-r2")))
         from apilane import write as W2
-        self.assertNotIn("c1-r2", {h.lower() for h in W2._held_ids(self.roots)})
+        self.assertNotIn("c1-r2", {h.lower() for h in W2.held_ids(self.roots)})
 
     def test_a_detached_resume_hands_the_resumed_job_to_its_child(self):
         self.first()
@@ -656,7 +656,7 @@ class JsonTest(Resume):
     def test_only_of_a_shared_label_answers_one_object(self):
         """Review 1 note 4, under `--json`."""
         self.first()
-        o = RUNS._read_own(os.path.join(RUNS.folder(self.roots, "c1"), "job.json"))
+        o = RUNS.read_own(os.path.join(RUNS.folder(self.roots, "c1"), "job.json"))
         o["shards"][1]["label"] = "s1"
         RUNS.write(self.roots, "c1", "job.json", o)
         brief = os.path.join(self.roots.home, "brief.txt")
@@ -698,7 +698,7 @@ def poke(path):
 
 class OwnRecordsTest(Resume):
     """Review 1 B3 (`probe_resume.py attack`, `only`): the old job's files are read as
-    `runs._read_own` reads, kept is the job's own word, and repo, worktree and branch the job's."""
+    `runs.read_own` reads, kept is the job's own word, and repo, worktree and branch the job's."""
     main = JsonTest.main
 
     def fifo(self, path):
@@ -748,10 +748,10 @@ class OwnRecordsTest(Resume):
         path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
         rec = dict(self.run_json("c1-02"), state="ok")
         rec["verify"] = dict(rec["verify"], proof="verified")
-        al21b.RUN._write_json(path, rec)
+        al21b.RUN.write_json(path, rec)
         self.assertEqual([k["label"] for k in self.plan()[1]["kept"]], ["s1"])
         outside = os.path.join(self.root, "outside.json")
-        al21b.RUN._write_json(outside, rec)
+        al21b.RUN.write_json(outside, rec)
         os.unlink(path)
         os.symlink(outside, path)
         new, info = self.plan()
@@ -765,7 +765,7 @@ class OwnRecordsTest(Resume):
         self.git("-C", other, "init", "-q")
         put(other, "OTHERREPO-NAME.txt")
         path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
-        al21b.RUN._write_json(path, dict(self.run_json("c1-02"), state="running", repo=other,
+        al21b.RUN.write_json(path, dict(self.run_json("c1-02"), state="running", repo=other,
                                          worktree=other, branch="c1-01"))
         new, info = self.plan()
         s = new["shards"][0]
@@ -869,7 +869,7 @@ class KillTest(Resume):
             rec.pop(k, None)
         rec.update(state="running", grant_usd=1.0, checkpoint=dict(
             rec["checkpoint"], phase="turn", round=2, head=self.sha("c1-02")))
-        al21b.RUN._write_json(path, rec)
+        al21b.RUN.write_json(path, rec)
         return self.plan()
 
     def test_a_kill_between_rounds_puts_the_last_failing_check_in_the_prompt(self):
@@ -1323,7 +1323,7 @@ class MendArgvTest(World):
             seen[turn] = (shard.prompt, {x: k[x] for x in ("keep_session", "resume") if x in k})
             run_dir = os.path.join(self.roots.state, "runs", "%s-01" % k["fanout"])
             os.makedirs(run_dir, exist_ok=True)
-            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": "%s-01" % k["fanout"]})
+            RUN.write_json(os.path.join(run_dir, "run.json"), {"id": "%s-01" % k["fanout"]})
             if k.get("write"):
                 mend(k["write"]["worktree"], 1, turn)
             return RUN.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m",
@@ -1378,7 +1378,7 @@ class SweepTest(World):
         folder = os.path.join(run_dir, "config", "projects", "-w-c9")
         os.makedirs(folder)
         put(folder, SID + ".jsonl")
-        al21b.RUN._write_json(os.path.join(run_dir, "run.json"), {"id": "c9-01", "pid": 1})
+        al21b.RUN.write_json(os.path.join(run_dir, "run.json"), {"id": "c9-01", "pid": 1})
         RUNS.sweep(self.roots, alive=lambda *a: False, now=time.time() + 30 * 86400)
         self.assertFalse(os.path.exists(run_dir))
 

@@ -30,7 +30,6 @@ sys.path.insert(0, HERE)
 from _timing import scaled  # noqa: E402
 import test_tw14_screen as S  # noqa: E402  (its throwaway repo and worktree)
 from apilane import run as RUN  # noqa: E402
-from apilane import trial as T  # noqa: E402
 
 W = S.W
 
@@ -291,7 +290,7 @@ class CapReadTest(S.Screen):
 class KeyShownTest(S.Screen):
     def test_n323_a_key_prints_bidirectional_controls_escaped(self):
         self.git("config", "filter.a‮b.clean", "cat")
-        self.assertEqual(T._config_routes(self.tree), ["filter.a\\u202eb.clean"])
+        self.assertEqual(W.config_routes(self.tree), ["filter.a\\u202eb.clean"])
 
     def test_n323_shown_escapes_as_run_shown_does(self):
         self.assertEqual(W.HIDDEN, RUN.HIDDEN)

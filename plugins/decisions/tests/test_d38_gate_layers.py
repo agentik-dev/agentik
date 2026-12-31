@@ -18,7 +18,7 @@ from tests.test_tree_scope import Tree
 
 def lines(path):
     with open(path, encoding="utf-8") as handle:
-        return [l.strip() for l in handle if l.strip() and not l.startswith("#")]
+        return [line.strip() for line in handle if line.strip() and not line.startswith("#")]
 
 
 def lists_under(root):
@@ -44,7 +44,7 @@ class FolderLayer(Tree):
             handle.write("~/work/orchard/CLAUDE.md\n")
         code, _, err = self.render("--scope", "tree", "--lint")
         self.assertEqual(code, 0, err)
-        self.assertEqual(len([l for l in err.splitlines() if GATES in l]), 1, err)
+        self.assertEqual(len([line for line in err.splitlines() if GATES in line]), 1, err)
 
 
 class Home(Hermetic):
@@ -98,7 +98,7 @@ class Layers(Home):
     def test_a_new_lists_header_names_no_hq(self):
         self.assertEqual(self.render()[0], 0)
         with open(os.path.join(self.repo, ".claude", GATES), encoding="utf-8") as handle:
-            head = [l for l in handle if l.startswith("#")]
+            head = [line for line in handle if line.startswith("#")]
         self.assertTrue(head)
         self.assertNotIn("hq", "".join(head).lower())
         self.assertNotIn("design/", "".join(head))
@@ -111,7 +111,7 @@ class Lint(Home):
 
     def lint(self):
         code, _, err = self.render("--lint")
-        return code, [l for l in err.splitlines() if GATES in l]
+        return code, [line for line in err.splitlines() if GATES in line]
 
     def put(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -178,7 +178,7 @@ class Round1(Home):
         self.put(os.path.join(self.repo, ".claude", GATES), b"CLAUDE\x00x\nCLAUDE.md\n")
         code, _, err = self.render("--lint")
         self.assertEqual(code, before, err)
-        warned = [l for l in err.splitlines() if GATES in l]
+        warned = [line for line in err.splitlines() if GATES in line]
         self.assertEqual(len(warned), 1, err)
         self.assertIn("pear/z", warned[0])
 
@@ -190,7 +190,7 @@ class Round1(Home):
         self.assertEqual(code, 0, err)
         self.assertIn("render: wrote", out)
         self.assertTrue(os.path.exists(target))
-        warned = [l for l in err.splitlines() if "warning" in l]
+        warned = [line for line in err.splitlines() if "warning" in line]
         self.assertEqual(len(warned), 1, err)
         self.assertIn(os.path.join("blocked", ".claude", GATES), warned[0])
 
@@ -198,7 +198,7 @@ class Round1(Home):
         self.put(os.path.join(self.repo, ".claude"), b"")
         code, _, err = self.render()
         self.assertEqual(code, 0, err)
-        self.assertEqual(len([l for l in err.splitlines() if "warning" in l]), 1, err)
+        self.assertEqual(len([line for line in err.splitlines() if "warning" in line]), 1, err)
 
     def test_a_link_into_a_checkout_lists_at_its_top_level(self):
         os.makedirs(os.path.join(self.repo, "sub"))

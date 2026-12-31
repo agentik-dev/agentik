@@ -24,7 +24,7 @@ COVERAGE = "Coverage"
 
 FENCE = "---"
 # s4a R1: a UTF-8 byte-order mark, as `str` decoding with "utf-8" keeps it
-BOM = "﻿"
+BOM = "\ufeff"
 BLANKS = " \t"
 KEY = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:[ \t]+(.*))?$")
 NUMBER = re.compile(r"^[1-9][0-9]*$")
@@ -67,7 +67,7 @@ class Adr:
     (`sections`, outer blank lines dropped; `Coverage` where the file has one). a1 R1:
     `prose`, the text of its `## Decision`."""
 
-    def __init__(self, keys, sections, prose=None):
+    def __init__(self, keys: dict[str, str], sections: dict[str, str], prose=None):
         self.keys = keys
         self.prose = prose
         self.sections = sections
@@ -75,8 +75,8 @@ class Adr:
         self.title, self.status = keys["title"], keys["status"]
         self.area, self.date = keys["area"], keys["date"]
         # d56 R4: the preferences named, in file order; empty where the key is absent
-        for key, name in PREFERENCE_KEYS:
-            setattr(self, name, tuple(keys[key].split(", ")) if keys.get(key) else ())
+        self.drawn_from = tuple(keys["drawn-from"].split(", ")) if keys.get("drawn-from") else ()
+        self.departs_from = tuple(keys["departs-from"].split(", ")) if keys.get("departs-from") else ()
         # d60 R6: "none", or None where the key is absent
         self.proof = keys.get(PROOF)
         # a1 R2: the numbers `supersedes` names, in file order; empty where it is absent
@@ -87,15 +87,15 @@ class Adr:
         return "Adr(%d, %r)" % (self.number, self.title)
 
 
-def parse(text):
+def parse(text: str) -> Adr:
     """The `Adr` of one file's `text`, or `Malformed` naming the first line at fault. A line
     ends at `\n` and nowhere else, a `\r` before it belonging to the ending, as in `digest`
     and `with_status`. s4a R1: a byte-order mark at the start is `Malformed` at line 1."""
     if text.startswith(BOM):
         raise Malformed(1, "the file starts with a UTF-8 byte-order mark, and an ADR file "
                         "holds none")
-    lines = [_bare(line) for line in _lines(text)]
-    keys, body, lines_of = _front_matter(lines)
+    lines = [bare(line) for line in lines_of(text)]
+    keys, body, _ = _front_matter(lines)
     expected = "# ADR %s: %s" % (keys["adr"], keys["title"])
     at = _next_text(lines, body)
     if at is None or lines[at].rstrip() != expected:
@@ -195,7 +195,7 @@ def outside_fences(lines, start=0):
     """Yield the index and text of each line outside a fenced example."""
     fence = None
     for index in range(start, len(lines)):
-        line = _bare(lines[index])
+        line = bare(lines[index])
         marker = CODE_FENCE.match(line)
         if fence is not None:
             if marker and marker[1].startswith(fence) and marker.end() == len(line):
@@ -206,22 +206,27 @@ def outside_fences(lines, start=0):
             yield index, line
 
 
+def section_headings(lines, start=0):
+    """Yield (name, index) of each heading outside fenced examples."""
+    for index, line in outside_fences(lines, start):
+        heading = HEADING.match(line)
+        if heading:
+            yield heading[1], index
+
+
 def _sections(lines, start):
     """Section text and spans for the three sections and optional Coverage."""
     first = _next_text(lines, start)
     if first is not None and not HEADING.match(lines[first]):
         raise Malformed(first + 1, "text before `## Context`")
     headings = []
-    for index, line in outside_fences(lines, start):
-        match = HEADING.match(line)
-        if match:
-            name = match.group(1)
-            if name not in SECTIONS + (COVERAGE,):
-                raise Malformed(index + 1, "%r is not a section of an ADR (%s)"
-                                % (name, ", ".join(SECTIONS)))
-            if any(seen == name for seen, _ in headings):
-                raise Malformed(index + 1, "the section %r is given twice" % name)
-            headings.append((name, index))
+    for name, index in section_headings(lines, start):
+        if name not in SECTIONS + (COVERAGE,):
+            raise Malformed(index + 1, "%r is not a section of an ADR (%s)"
+                            % (name, ", ".join(SECTIONS)))
+        if any(seen == name for seen, _ in headings):
+            raise Malformed(index + 1, "the section %r is given twice" % name)
+        headings.append((name, index))
     names = [name for name, _ in headings]
     for position, want in enumerate(SECTIONS):
         if position < len(names) and names[position] == want:
@@ -238,7 +243,7 @@ def _sections(lines, start):
     return sections, starts
 
 
-def _set_aside(text):
+def set_aside(text: str) -> str:
     """`text` with its code spans, then its double-quoted text, each one space."""
     return vocab.QUOTED_SPAN.sub(" ", vocab.CODE_SPAN.sub(" ", text))
 
@@ -248,7 +253,7 @@ def digest(text):
     front matter's `status:` line, that line's newline included (R4), so the status the
     tool rewrites never moves it."""
     data = text.encode("utf-8") if isinstance(text, str) else bytes(text)
-    lines = _lines(data)
+    lines = lines_of(data)
     index = _status_index(lines)
     if index is not None:
         del lines[index]
@@ -261,7 +266,7 @@ def with_status(text, status):
     bytes decoded as UTF-8, as `digest` takes it; a str is returned."""
     if status not in STATUSES:
         raise ValueError("status %r is not one of %s" % (status, ", ".join(STATUSES)))
-    lines = _lines(text.decode("utf-8") if isinstance(text, bytes) else text)
+    lines = lines_of(text.decode("utf-8") if isinstance(text, bytes) else text)
     index = _status_index(lines)
     if index is None:
         raise Malformed(1, "the front matter holds no `status:` line")
@@ -270,14 +275,14 @@ def with_status(text, status):
     return "".join(lines)
 
 
-def _lines(text):
+def lines_of(text):
     """`text` (str or bytes) cut after each newline, every byte kept."""
     newline = "\n" if isinstance(text, str) else b"\n"
     parts = text.split(newline)
     return [part + newline for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
-def _bare(line):
+def bare(line):
     """`line` (str or bytes) without its `\n`, a `\r` before it, and trailing blanks."""
     newline, ret, blanks = ("\n", "\r", BLANKS) if isinstance(line, str) else (
         b"\n", b"\r", BLANKS.encode())
@@ -293,10 +298,10 @@ def _status_index(lines):
     line `parse` reads the status from, since it refuses a second."""
     fence, key = (FENCE, "status:") if lines and isinstance(lines[0], str) else (b"---",
                                                                                   b"status:")
-    if not lines or _bare(lines[0]) != fence:
+    if not lines or bare(lines[0]) != fence:
         return None
     for index in range(1, len(lines)):
-        if _bare(lines[index]) == fence:
+        if bare(lines[index]) == fence:
             return None
         if lines[index].startswith(key):
             return index

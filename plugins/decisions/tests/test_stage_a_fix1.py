@@ -1,5 +1,5 @@
-"""Stage A fix round 1 (review r1 of a1 to a3): rows f1 to f5. f1 `convert` refuses a
-conversion draft whose decision is prose (B1); f2 `migrate --plan` and `--import` refuse an
+"""Stage A fix round 1 (review r1 of a1 to a3): rows f2 to f5.
+f2 `migrate --plan` and `--import` refuse an
 entry whose paragraph is in the form of an operation (B2); f3 `accept` refuses a
 `supersedes` that names an ADR of the same batch (N2); f4 the lint refuses `supersedes` on
 a log line that is not an accept line (N3); f5 `accept` refuses a heading line in a
@@ -18,20 +18,6 @@ from tests.test_d46_adr_log import name, prose
 from tests.test_d48_format2_writes import Base as WritesBase, git
 from tests.test_d64_migrate_plan import E1, E3, E6
 from tests.test_d65_migrate_import import Base as ImportBase
-from tests.builders import FRONT, SENTENCE1, SENTENCE2, D67cBase as ConvertBase
-
-PROSE_DRAFT = FRONT + (
-    "## Decision\n"
-    "The daemon keeps three limits, each a setting.\n\n"
-    "## Consequences\n\n"
-    "## Coverage\n"
-    "- dropped (restated in prose): %s\n"
-    "- dropped (restated in prose): %s\n" % (SENTENCE1, SENTENCE2))
-HOLDS_OPERATIONS = "a conversion draft's decision holds operations"
-
-
-class F1Convert(ConvertBase):
-    """B1: a conversion draft whose `## Decision` is prose is refused, nothing written."""
 
 BODIES = (
     ("retires", "- retires the old cap. Each limit is a setting.", "`- retires `"),

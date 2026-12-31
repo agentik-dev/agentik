@@ -156,8 +156,8 @@ class Doctor(unittest.TestCase):
         self.assertEqual(rc, 0)
         lines = out.splitlines()
         self.assertEqual(len(lines), len(NAMES))
-        for name, l in zip(NAMES, lines):
-            self.assertIn(name, l)
+        for name, line in zip(NAMES, lines):
+            self.assertIn(name, line)
         self.assertEqual(err, "")
 
     def test_plain_exit_1_on_fail(self):
@@ -166,7 +166,7 @@ class Doctor(unittest.TestCase):
         os.symlink(os.path.join(self.tmp, "nowhere"), root)
         rc, out, _ = self.main("doctor")
         self.assertEqual(rc, 1)
-        self.assertTrue(any(l.startswith("fail") and "state" in l for l in out.splitlines()), out)
+        self.assertTrue(any(line.startswith("fail") and "state" in line for line in out.splitlines()), out)
 
     def test_usage(self):
         for argv in (("doctor", "--yaml"), ("doctor", "--json", "x")):

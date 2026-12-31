@@ -28,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import chain, gate, harness, hooks, lines, records, resolver, standing, store  # noqa: F401
+from . import gate, harness, hooks, lines, records, resolver, standing, store
 
 WAKE = 90                                   # the tool's own code for a wake (A2): the shim's 2
 EVERY = 30.0                                # seconds between two looks
@@ -134,7 +134,7 @@ def _closed(root, rec: dict) -> bool:
     """The session's sitting has closed since it stands here: its confirmed mark is newer than
     its record. One opened again after its mark is an open one; a mark with no time is no close."""
     sid = rec["session"]
-    mark = hooks._small_json(resolver.session_dir(Path(root), sid) / gate.MARKER)
+    mark = store.small_json(resolver.session_dir(Path(root), sid) / gate.MARKER)
     at = mark.get("written") if mark else None
     return standing._num(at) and at > rec["at"] and gate.sitting_closed(root, sid)
 
@@ -335,7 +335,7 @@ def record(root, t: str, sid: str, now: float, ids, here) -> bool:
     try:
         if os.path.islink(f.parent):
             return False
-        store._write_private(f, json.dumps(
+        store.write_private(f, json.dumps(
             {"session": sid, "at": _recent(had["at"], now) + [now],
              "ids": sorted((had["ids"] & here) | set(ids))}))
     except OSError:
@@ -368,8 +368,7 @@ def _wake(root, t: str, sid: str, now: float, there) -> int:
 def _takable(found, t: str) -> list:
     """Those the take would print, by its own question. A resolver that gave no answer is asked
     again at the next look (its answers are kept for the process's life)."""
-    for k in [k for k, a in records._ANSWERS.items() if records.failed(a)]:
-        del records._ANSWERS[k]
+    records.drop_failed()
     return [p.stem for p, ptr in found if lines._take_why(p, ptr, t) is None]
 
 

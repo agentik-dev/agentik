@@ -151,7 +151,7 @@ class Backlog(Hermetic):
         self.assertEqual(self.item("session", "- **Rename it (S4).**")["title"], "Rename it (S4)")
         row = "- Row rtfix4 takes findings S1 and S2"
         self.assertIsNone(self.level("table", row))
-        printed = [l for l in self.text("table") if "%s:%d " % (NICE, line_of("table", row)) in l]
+        printed = [line for line in self.text("table") if "%s:%d " % (NICE, line_of("table", row)) in line]
         self.assertEqual(len(printed), 1)
         self.assertRegex(printed[0], r"^\d+ S4\?  ")
         # example-app's line 50: the lead runs to the first `. `
@@ -190,7 +190,7 @@ class Backlog(Hermetic):
         self.assertEqual((first["rank"], first["line"], first["level"], first["placed_as"]),
                          (1, line, "S1", "S1"))
         lines = self.text("agents")
-        printed = [l for l in lines if re.match(r"^\d+ S[1-4]\??  ", l)]
+        printed = [line for line in lines if re.match(r"^\d+ S[1-4]\??  ", line)]
         self.assertEqual(printed[0], "1 S1  %s:%d  S1 · tests/test-apirun.py: the mid-run "
                                      "read races the writer" % (NICE, line))
         self.assertEqual(lines[-1], "3 of 13 items carry no level (placed as S4)")
@@ -226,7 +226,7 @@ class Backlog(Hermetic):
         got = self.item("table", "- Row rtfix4 takes findings")
         self.assertEqual((got["level"], got["placed_as"], got["level_from"]), (None, "S4", None))
         lines = self.text("table")
-        unlevelled = [l for l in lines if re.match(r"^\d+ S4\?  ", l)]
+        unlevelled = [line for line in lines if re.match(r"^\d+ S4\?  ", line)]
         self.assertEqual(len(unlevelled), 5)
         self.assertEqual(lines[-1], "5 of 7 items carry no level (placed as S4)")
         self.assertEqual(self.text("relay")[-1], "3 of 7 items carry no level (placed as S4)")
@@ -258,7 +258,7 @@ class Backlog(Hermetic):
         self.assertEqual(lines[0], '== numbered  build order: HANDOFF.md:%d "Open work, highest '
                          'value first", 4 open steps'
                          % line_of("numbered", "## Open work", "HANDOFF.md"))
-        steps = [l.split()[1] for l in lines if l.startswith("step ")]
+        steps = [line.split()[1] for line in lines if line.startswith("step ")]
         self.assertEqual(steps, ["1", "2", "4", "6"])
         self.assertIn("step 4  HANDOFF.md:%d  Install the LaunchAgent from the repo copy"
                       % line_of("numbered", "4. **Install", "HANDOFF.md"), lines)
@@ -281,7 +281,7 @@ class Backlog(Hermetic):
                           (7, line_of("both", "| 7 |", "HANDOFF.md"), False)])
         self.assertEqual(got["order"]["open"], 2)
         self.assertEqual(self.item("both", "- S3:")["after_step"], 7)
-        steps = [l.split()[1] for l in self.text("both") if l.startswith("step ")]
+        steps = [line.split()[1] for line in self.text("both") if line.startswith("step ")]
         self.assertEqual(steps, ["4", "7"])
         # the other order: the list comes first, so the table is ignored
         repo = self.empty_dir("list-first")
@@ -317,7 +317,7 @@ class Backlog(Hermetic):
         self.assertEqual([(i["rank"], i["level"]) for i in got[:2]], [(1, "S1"), (2, "S2")])
         self.assertIsNone(got[0]["after_step"])
         lines = self.text("numbered")
-        first_step = next(n for n, l in enumerate(lines) if l.startswith("step "))
+        first_step = next(n for n, line in enumerate(lines) if line.startswith("step "))
         self.assertRegex(lines[1], r"^1 S1  ")
         self.assertRegex(lines[2], r"^2 S2  ")
         self.assertEqual(first_step, 3)
@@ -334,7 +334,7 @@ class Backlog(Hermetic):
         got = self.item("table", "- S3: `docs/design-credential-life.md:40-52`")
         self.assertEqual(got["after_step"], 7)
         lines = self.text("numbered")
-        at = lines.index(next(l for l in lines if l.startswith("step 4  ")))
+        at = lines.index(next(line for line in lines if line.startswith("step 4  ")))
         self.assertIn("%s:%d " % (NICE, line_of("numbered", "- S3, the LaunchAgent")), lines[at + 1])
 
     def test_done_step_attaches_nothing(self):
@@ -428,7 +428,7 @@ class Backlog(Hermetic):
         code, out, err = self.run_cli(fixture("relay"), one, fixture("numbered"), two)
         self.assertEqual((code, err), (0, ""))
         lines = out.splitlines()
-        heads = [l.split()[1] for l in lines if l.startswith("== ")]
+        heads = [line.split()[1] for line in lines if line.startswith("== ")]
         self.assertEqual(heads, ["relay", "numbered"])
         self.assertEqual(lines[-1], "skipped (no NICE_TO_HAVE.md): one, two")
         data = self.view(fixture("relay"), one, fixture("numbered"), two)

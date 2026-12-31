@@ -316,7 +316,7 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
             doc["predecessor_sha"] = predecessor[0]
         if wake and os.path.lexists(target):
             raise ValueError("this generation already has a handoff")
-        store._write_private(target, json.dumps(doc) + "\n")
+        store.write_private(target, json.dumps(doc) + "\n")
     print(f"checkpoint recorded at {sha} in {target}")
 
 
@@ -525,7 +525,7 @@ class Chain:
 
     def _save(self, name: str, doc: dict) -> None:
         try:
-            store._write_private(self.home / name, json.dumps(doc) + "\n")
+            store.write_private(self.home / name, json.dumps(doc) + "\n")
         except (OSError, TypeError, ValueError) as e:
             self.fx.say(f"{self.name}: {name} was not written ({e})")
 
@@ -624,7 +624,7 @@ class Chain:
                 self._issued = codex_wake.launch_id(self.name, launch_doc)
                 kid[codex_wake.LAUNCH_VAR] = self._issued
             try:
-                store._write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
+                store.write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
                 # design/71 section 4: a new launch removes any marker it finds.
                 (self.home / IDLE).unlink(missing_ok=True)
             except OSError as e:

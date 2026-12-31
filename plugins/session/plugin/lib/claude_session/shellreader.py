@@ -26,6 +26,89 @@ from pathlib import Path
 from typing import NamedTuple
 
 
+# The read-only exception needs the literal spelling of a descriptor and its quotes.
+# The general command walk removes them before returning its words.
+_READ_OFF = frozenset("{}$`*?[~#\n\r")
+
+
+def simple_commands(cmd: str) -> list[list[str]] | None:
+    """The line's simple commands as word lists, or None where it holds anything but words,
+    the joins `|`, `;` and `&&`, and a `>/dev/null` or `2>/dev/null`. The shell's quoting is
+    read here (a `'...'`, a `"..."`, a backslash), so a quoted `|` stays a word."""
+    if any(ch in _READ_OFF for ch in cmd):
+        return None
+    cmds: list[list[str]] = []
+    words: list[str] = []
+    word, n, i, last = None, len(cmd), 0, ""
+    glued2 = False
+    while i < n:
+        ch = cmd[i]
+        if ch in " \t|;&<>()":
+            start = word is None                    # no word glued before this character
+            if word is not None:
+                words.append(word)
+            word = None
+            if ch in " \t":
+                i += 1
+                continue
+            j = i
+            while j < n and cmd[j] in "|;&<>()":
+                j += 1
+            op, i = cmd[i:j], j
+            if op == ">":                           # `>/dev/null`, or `2>` glued
+                if not start and words and words[-1].isdigit():
+                    if words[-1] != "2" or glued2 is False:
+                        return None
+                    words.pop()
+                while i < n and cmd[i] in " \t":
+                    i += 1
+                k = i
+                while k < n and cmd[k] not in " \t|;&<>()":
+                    k += 1
+                if cmd[i:k] != "/dev/null":
+                    return None
+                i = k
+                continue
+            if op not in ("|", ";", "&&") or not words:
+                return None
+            cmds.append(words)
+            words, last = [], op
+            continue
+        if word is None:                            # a word starts: is it a bare `2`?
+            word, glued2 = "", cmd[i:i + 2] == "2>"
+        last = ""
+        if ch == "'":
+            k = cmd.find("'", i + 1)
+            if k < 0:
+                return None
+            word, i = word + cmd[i + 1:k], k + 1
+            glued2 = False
+        elif ch == '"':
+            i += 1
+            while i < n and cmd[i] != '"':
+                if cmd[i] == "\\" and i + 1 < n and cmd[i + 1] in '"\\':
+                    i += 1
+                word, i = word + cmd[i], i + 1
+            if i >= n:
+                return None
+            i, glued2 = i + 1, False
+        elif ch == "\\":
+            if i + 1 >= n:
+                return None
+            word, i, glued2 = word + cmd[i + 1], i + 2, False
+        elif ch == "^":                             # zsh's EXTENDED_GLOB reads it bare
+            return None
+        else:
+            word, i = word + ch, i + 1
+    if word is not None:
+        words.append(word)
+    if words:
+        cmds.append(words)
+    elif last in ("|", "&&"):
+        return None
+    return cmds
+
+
 # ---- g3, g5: the strict reading ---------------------------------------------------------
 
 def _home(env) -> str:

@@ -167,10 +167,12 @@ def folder_file(path):
     return os.path.join(os.path.dirname(checkout(path)[0]), "CLAUDE.md")
 
 
-def tilde(path):
-    """`path`, real, with the home folder written `~` when it is under it."""
-    real, home = os.path.realpath(path), os.path.realpath(os.path.expanduser("~"))
-    return "~" + real[len(home):] if real.startswith(home.rstrip(os.sep) + os.sep) else real
+def tilde(path, *, resolve=True) -> str:
+    """Shorten paths under home. Preserve symlink spelling in generated commands."""
+    normalize = os.path.realpath if resolve else os.path.abspath
+    path = normalize(path)
+    home = normalize(os.path.expanduser("~")).rstrip(os.sep)
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
 
 
 def tree_text(ledger, path, short_tail, begin, end):

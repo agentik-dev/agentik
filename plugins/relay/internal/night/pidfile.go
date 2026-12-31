@@ -13,7 +13,6 @@ import (
 	"syscall"
 
 	"github.com/agentik-dev/agentik-relay/internal/effects"
-	"github.com/agentik-dev/agentik-relay/internal/hooks"
 )
 
 // PidFileName is the account's pid file under PidDir (relay-r1 §8, §15;
@@ -94,10 +93,6 @@ func PidDir() (string, error) {
 	}
 	return effects.StateIn(filepath.Join(home, ".local", "state")), nil
 }
-
-// The Write door denies the pid dir wherever XDG_STATE_HOME points
-// (ADV12-8); hooks imports nothing of the relay, so it is handed PidDir.
-func init() { hooks.PidDir = PidDir }
 
 // NestedError is PidFile's refusal: the account's lock port is held. Pid
 // is the holder relay.pid names when that pid is live and started when its

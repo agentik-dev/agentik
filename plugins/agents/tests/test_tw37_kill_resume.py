@@ -61,10 +61,10 @@ class KillTest(tw16.Base):
             rec.update({x: y for x, y in (k.get("keep") or {}).items() if x in RUN.KEEP})
             rec.update({x: k["write"].get(x) for x in ("repo", "worktree", "branch", "from",
                                                        "from_sha")})
-            RUN._write_json(os.path.join(run_dir, "run.json"), rec)
+            RUN.write_json(os.path.join(run_dir, "run.json"), rec)
             put(k["write"]["worktree"], "a.txt" if cut and n == 2 else "fixed.txt")
             rec.update(state="ok", cost_usd=0.01, ended="t")
-            RUN._write_json(os.path.join(run_dir, "run.json"), rec)
+            RUN.write_json(os.path.join(run_dir, "run.json"), rec)
             return al21b.al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None,
                                           "m")
         return run_shard
@@ -194,8 +194,17 @@ class LeftTest(tw16.Base):
         self.assertEqual(got, [{"run": "c9-trial", "pid": kid.pid, "state": "ended"}])
         self.assertEqual((sent[0], sent[-1]), (signal.SIGTERM, signal.SIGKILL), sent)
         kid.wait(scaled(5))
-        with self.assertRaises(ProcessLookupError):
-            os.killpg(kid.pid, 0)
+        # The leader may be reaped while the rest of its group is still exiting.
+        end = time.monotonic() + scaled(5)
+        while True:
+            try:
+                os.killpg(kid.pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                pass  # Still present. Only ESRCH proves the group has gone.
+            self.assertLess(time.monotonic(), end, "killed process group still present")
+            time.sleep(0.02)
 
     def test_f2_only_a_start_in_ats_second_or_the_next_is_the_checks(self):
         """Review 1 F2: `ps` dates a start to the second, and the check's process starts after
@@ -288,7 +297,7 @@ class EarlierTest(tw16.Base):
             fh.write("".join(json.dumps(e) + "\n" for e in evs))
         rec = self.run_json("c1-01")
         rec["checkpoint"] = dict(rec.get("checkpoint") or {}, round=2, phase="check")
-        RUN._write_json(os.path.join(self.roots.state, "runs", "c1-01", "run.json"), rec)
+        RUN.write_json(os.path.join(self.roots.state, "runs", "c1-01", "run.json"), rec)
         n2, _ = self.plan("c1-r2", only="s1", prompt="the next step for s1")
         self.assertIn("after 2 rounds already made.", n2["shards"][0]["prompt"])
 

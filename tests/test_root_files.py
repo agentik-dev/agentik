@@ -91,7 +91,32 @@ class MakefileTest(unittest.TestCase):
                          ["$(PY) scripts/root-gates --check",
                           "$(PY) scripts/build-plugins --check",
                           "$(MAKE) --no-print-directory sync-check",
+                          "$(MAKE) --no-print-directory copy-check",
                           "$(MAKE) --no-print-directory hygiene"])
+
+    def test_copy_check_detects_each_drift(self):
+        paths = ("plugins/session/plugin/lib/claude_session/guardproc.py",
+                 "plugins/harness/plugin/lib/agentik_harness/guardproc.py",
+                 "packages/commons/scripts/recordlint",
+                 "plugins/harness/plugin/lib/scaffold/hq/scripts/recordlint")
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            shutil.copy(ROOT / "Makefile", top)
+            (top / "components.tsv").touch()
+            for path in paths:
+                (top / path).parent.mkdir(parents=True, exist_ok=True)
+                (top / path).write_bytes(b"same")
+
+            def check():
+                return subprocess.run(["make", "-s", "copy-check"], cwd=tmp,
+                                      capture_output=True, text=True)
+
+            self.assertEqual(check().returncode, 0)
+            for path in paths[1::2]:
+                with self.subTest(path=path):
+                    (top / path).write_bytes(b"drift")
+                    self.assertNotEqual(check().returncode, 0)
+                    (top / path).write_bytes(b"same")
 
     def test_sync_check_runs_commons_sync_check_on_every_component_with_a_pin_list(self):
         recipe = " ".join(self.recipe("sync-check"))

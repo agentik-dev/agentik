@@ -65,7 +65,7 @@ class HeldTest(World):
     def test_an_id_of_the_trials_name_and_a_helpers_suffix_is_not_refused(self):
         _r, obj = self.run_job(two())
         self.assertEqual(obj["trial"]["merged"], ["c1-01", "c1-02"], obj["trial"])
-        self.assertNotIn("c1-trial", W._held_ids(self.roots))
+        self.assertNotIn("c1-trial", W.held_ids(self.roots))
         code, _f = al20.code_of(F.plan, self.wjob(1, id="c1-trial-01"), lane=self.lane(),
                                 roots=self.roots, check_dirs=lambda d, home: list(d))
         self.assertIsNone(code)
@@ -210,7 +210,7 @@ class ViewFaultTest(unittest.TestCase):
             seen.append(argv)
             if len(seen) == 1:
                 raise OSError("made-up")
-        started, told = V.teller(ctx, "/nowhere", 1, view, trial=True)
+        started, told, raised = V.teller(ctx, "/nowhere", 1, view, trial=True)
         try:
             started(1, ["a"])
         except OSError:

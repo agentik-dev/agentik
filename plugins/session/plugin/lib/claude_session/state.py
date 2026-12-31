@@ -22,6 +22,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from .ids import SESSION_ID as _SID
 from . import store
 
 SECTIONS = ("## Helpers", "## Gates", "## Last acts", "## Read first")
@@ -48,7 +49,6 @@ TITLE = re.compile(r"^# State for the successor of [A-Za-z0-9_-]{1,128}, "
 _ACT = re.compile(r"^- [0-9a-f]{7,40}\b\W*\S")
 _PATH = re.compile(r"^- \S*[/.]\S*")          # a path line: its first word holds / or .
 _HEX = re.compile(r"^[0-9a-f]{64}\Z")
-_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 _SHAPE = "'# State for the successor of <sid-short>, <YYYY-MM-DD> <HH:MM>'"
 
 
@@ -117,7 +117,7 @@ def _section(name: str, rows: list[tuple[int, str]]) -> list[str]:
 
 
 def _write_bytes(path: Path, raw: bytes) -> None:
-    """Atomic, 0600, same-directory temp: store._write_private for bytes."""
+    """Atomic, 0600, same-directory temp: store.write_private for bytes."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
     try:
@@ -149,7 +149,7 @@ def write(home: Path, src: Path, sid: str, now) -> dict:
     record = {"from_session": sid, "written": now,
               "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
     _write_bytes(home / FILE, raw)
-    store._write_private(home / RECORD, json.dumps(record) + "\n")
+    store.write_private(home / RECORD, json.dumps(record) + "\n")
     return record
 
 
@@ -177,7 +177,7 @@ def hand(home: Path, prev, sid: str) -> bool:
         d = None
     if prev and isinstance(d, dict) and d.get("from_session") == prev:
         d["to_session"] = sid
-        store._write_private(home / RECORD, json.dumps(d) + "\n")
+        store.write_private(home / RECORD, json.dumps(d) + "\n")
         return True
     clear(home)
     return False

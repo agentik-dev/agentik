@@ -9,7 +9,7 @@ from unittest import mock
 
 from tests.test_c1_check import Base
 from tests.test_c3_review import FOUR, GOOD, ReviewBase, answer, fenced
-from consult import check, doctor, ledger, proc, review, table
+from consult import review_core, check, doctor, ledger, proc, review, table
 
 
 class Processes(Base):
@@ -100,7 +100,7 @@ class Bytes(ReviewBase):
         return p.returncode, row
 
     def test_multibyte_reply_within_limit(self):
-        for size in (review.REPLY_BYTES - 1, review.REPLY_BYTES):
+        for size in (review_core.REPLY_BYTES - 1, review_core.REPLY_BYTES):
             with self.subTest(size=size):
                 body = answer(fenced(GOOD)).encode()
                 prefix = body[:-1] + b',"pad":"'
@@ -109,14 +109,14 @@ class Bytes(ReviewBase):
                 self.assertEqual(code, 0, row["detail"])
 
     def test_split_reply_keeps_exact_prefix(self):
-        body = b"x" * (review.REPLY_BYTES - 1) + "é".encode()
+        body = b"x" * (review_core.REPLY_BYTES - 1) + "é".encode()
         code, row = self.reply(body)
         self.assertEqual(code, 3)
         self.assertIn("over 1 MiB", row["detail"])
         self.assertEqual(Path(row["output"]).read_bytes(), body[:-1])
 
     def test_malformed_reply_is_not_overflow(self):
-        body = b"x" * (review.REPLY_BYTES - 1) + b"\xff"
+        body = b"x" * (review_core.REPLY_BYTES - 1) + b"\xff"
         code, row = self.reply(body)
         self.assertEqual(code, 3)
         self.assertIn("invalid UTF-8", row["detail"])

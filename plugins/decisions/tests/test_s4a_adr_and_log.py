@@ -1,6 +1,6 @@
 """s4a (design/packets/s4a-adr-and-log.md): the S4 rows of the ADR parser, `precise` and
 the log's lint, rulings R1 to R10. Fixture L is d65's, imported in each test that needs a
-log; draft D2 is d67a's; `Base.by_hand` and `Base.set_line` are d67b's. The daemon is the
+log; draft D2 is d67a's; `Base.set_line` is d67b's. The daemon is the
 made-up `spoold`."""
 
 import os
@@ -10,7 +10,7 @@ import unittest
 
 from decisions import adr, adrlog
 from tests import test_d56_preferences_hierarchy as d56
-from tests.builders import D2, DATE, OWN, D67bBase as Base
+from tests.builders import D2, DATE, OWN, ImportedLedger as Base
 
 DOC = OWN % ""
 # c2 R1: DOC in prose

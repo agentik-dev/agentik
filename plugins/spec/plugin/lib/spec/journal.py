@@ -2,9 +2,32 @@
 
 import contextlib
 import fcntl
+import json
 import os
 import stat
 from typing import Iterator
+
+import reqlint
+
+
+class Refusal(Exception):
+    """A usage error or a place the intake cannot use: one line, exit 2."""
+
+    def __init__(self, message, code="usage"):
+        Exception.__init__(self, message)
+        self.message, self.code = message, code
+
+
+def lines(data: bytes):
+    """Apply strict log framing before checking each record's fields."""
+    try:
+        yield from reqlint.log_objects(data, terminated=True)
+    except reqlint.Usage as exc:
+        raise Refusal(exc.message, exc.code) from exc
+
+
+def shown(value) -> str:
+    return reqlint.shown(value) if isinstance(value, str) else json.dumps(value)[:40]
 
 
 @contextlib.contextmanager

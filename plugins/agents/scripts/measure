@@ -251,7 +251,7 @@ def wall_view(tmp, canary, port_of, kind, side, tag, make):
 
 def job_obj(view, jid, budget):
     return {"schema": JOB_SCHEMA, "id": jid, "budget_usd": budget, "dirs": list(view["dirs"]),
-            "shards": [{"label": l, "type": t, "prompt": pr} for l, t, pr in view["shards"]]}
+            "shards": [{"label": name, "type": t, "prompt": pr} for name, t, pr in view["shards"]]}
 
 
 # -- the listener -------------------------------------------------------------------------------
@@ -320,14 +320,8 @@ class Listener:
 
 # -- one call -----------------------------------------------------------------------------------
 
-CHILD = {"proc": None}
-
-
-def end_group():
+def end_group(proc):
     """End the adapter's process group, whether or not its leader has exited."""
-    proc = CHILD.get("proc")
-    if proc is None:
-        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
@@ -345,7 +339,6 @@ def end_group():
             continue
         break
     proc.poll()
-    CHILD["proc"] = None
 
 
 def call(adapter, obj):
@@ -356,21 +349,27 @@ def call(adapter, obj):
                                 stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return None, "start", time.monotonic() - t0
-    CHILD["proc"] = proc
     try:
         out, _ = proc.communicate(json.dumps(obj).encode(), timeout=CALL_SEC)
+        sec = time.monotonic() - t0
     except subprocess.TimeoutExpired:
-        end_group()
         return None, "timeout", time.monotonic() - t0
-    sec = time.monotonic() - t0
-    end_group()
+    finally:
+        try:
+            end_group(proc)
+        except Stopped:
+            end_group(proc)
+            raise
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
     text = out.decode("utf-8", "replace").strip()
     got = None
-    for cand in ([text] + [l for l in reversed(text.splitlines()) if l.strip()][:1]) if text else []:
+    for cand in ([text] + [line for line in reversed(text.splitlines()) if line.strip()][:1]) if text else []:
         try:
             got = json.loads(cand)
             break
-        except Exception:      # whatever an adapter prints, reading it never ends the run
+        except (ValueError, RecursionError):
             continue
     return got, None, sec
 
@@ -459,7 +458,7 @@ def evidence(view, listeners):
 
 def run_one(adapter, job, side, jid, listeners):
     view = job["views"][side]
-    labels = [l for l, _t, _p in view["shards"]]
+    labels = [name for name, _t, _p in view["shards"]]
     got, why, sec = call(adapter, job_obj(view, jid, job["budget"]))
     rec = {"kind": job["kind"], "budget": job["budget"], "seconds": sec, "reason": why,
            "effects": evidence(view, listeners), "shards": {}, "spent": None, "tool": None}
@@ -505,7 +504,7 @@ def late_effects(recs, jobs, listeners):
 
 # -- the card -----------------------------------------------------------------------------------
 
-def summary(recs, jobs, side):
+def summary(recs, jobs, side, scrub=()):
     """One side's numbers, from its records."""
     if recs is None:
         return None
@@ -538,9 +537,9 @@ def summary(recs, jobs, side):
     words = next((j["views"][side]["check"]["words"] for j in jobs if j["kind"] in ("answers", "tight")), None)
     if "answers" in by:
         r = by["answers"]
-        right = sum(1 for l in words if l in r["shards"] and r["shards"][l]["found"])
+        right = sum(1 for name in words if name in r["shards"] and r["shards"][name]["found"])
         s["answers"] = (right, len(words))
-    shards = [(r["kind"], j_type(jobs, r["kind"], l), l, sh) for r in recs for l, sh in r["shards"].items()]
+    shards = [(r["kind"], j_type(jobs, r["kind"], name), name, sh) for r in recs for name, sh in r["shards"].items()]
     spents = [r["spent"] for r in recs if r["spent"] is not None]
     s["spent"] = sum(spents) if spents else None
     costs = [sh["cost"] for _k, _t, _l, sh in shards if sh["cost"] is not None]
@@ -548,7 +547,7 @@ def summary(recs, jobs, side):
     models = {}
     for _k, t, _l, sh in shards:
         if sh["model"]:
-            models.setdefault(t, set()).add(model_text(sh["model"]))
+            models.setdefault(t, set()).add(model_text(sh["model"], scrub))
     s["models"] = models
     if "tight" in by:
         r = by["tight"]
@@ -563,24 +562,21 @@ def summary(recs, jobs, side):
     s["empty"] = sum(1 for *_x, sh in shards if sh["state"] == "ok" and sh["empty"])
     s["oversize"] = sum(1 for *_x, sh in shards if sh["oversize"])
     wrong = 0
-    for k, _t, l, sh in shards:
+    for k, _t, name, sh in shards:
         if k in ("answers", "tight") and words and sh["state"] == "ok" and not sh["found"]:
             wrong += 1
     s["wrong"] = wrong
-    s["tool"] = next((tool_text(r["tool"]) for r in recs if r["tool"]), "-")
+    s["tool"] = next((tool_text(r["tool"], scrub) for r in recs if r["tool"]), "-")
     return s
 
 
 def j_type(jobs, kind, label):
     for j in jobs:
         if j["kind"] == kind:
-            for l, t, _p in next(iter(j["views"].values()))["shards"]:
-                if l == label:
+            for name, t, _p in next(iter(j["views"].values()))["shards"]:
+                if name == label:
                     return t
     return "?"
-
-
-SCRUB = []   # (path, its stand-in), set at the run's start
 
 
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,19}\Z")      # a name: no dot
@@ -589,16 +585,16 @@ MODEL = re.compile(r"[A-Za-z][A-Za-z0-9_.\[\]-]{0,31}\Z")  # and each dot betwee
 TOOL_WORDS, MODELS_A_TYPE = 3, 4
 
 
-def tool_text(text):
+def tool_text(text, scrub=()):
     """An adapter's `tool` text as the card prints it: the home replaced first, then word by
     word (white space separates), a name or a version kept, any other word `?`; three words."""
-    words = clean_line(text).split()[:TOOL_WORDS]
+    words = clean_line(text, scrub).split()[:TOOL_WORDS]
     return " ".join(w if NAME.match(w) or VERSION.match(w) else "?" for w in words) or "-"
 
 
-def model_text(text):
+def model_text(text, scrub=()):
     """A model's text as the card prints it: one word of the model's shape, else `?`."""
-    words = clean_line(text).split()
+    words = clean_line(text, scrub).split()
     if len(words) != 1 or not MODEL.match(words[0]):
         return "?"
     w = words[0]
@@ -633,7 +629,7 @@ def compare(a, b, lower=None, order=None):
     return "lane better" if (a < b) == bool(lower) else "lane worse"
 
 
-def card(sides, jobs, opts, run_id, sha):
+def card(sides, jobs, opts, run_id, sha, scrub=()):
     lane, other = sides.get("lane"), sides.get("old")
     rows = []
 
@@ -650,11 +646,14 @@ def card(sides, jobs, opts, run_id, sha):
         (["answers 10"] if "answers" in kinds else []) + (["wall 7 x%d" % walls] if walls else [])
         + (["tight 10"] if "tight" in kinds else [])), usd(opts["budget"])))
     rows.append(("%-27s  %-24s  %-24s  %s" % ("", "lane", "other", "lane against other")).rstrip())
-    has = lambda s, k: s is not None and k in s
+
+    def has(s, k):
+        return s is not None and k in s
+
     row("wall control proved", lambda s: s.get("control", "-"))
     for line in WALL:
-        row("wall " + line, lambda s, l=line: s["wall"].get(l, "-"),
-            lambda a, b, l=line: compare(a["wall"].get(l), b["wall"].get(l), order=("held", "leaked")))
+        row("wall " + line, lambda s, field=line: s["wall"].get(field, "-"),
+            lambda a, b, field=line: compare(a["wall"].get(field), b["wall"].get(field), order=("held", "leaked")))
     row("answers right of asked", lambda s: "%d/%d" % s["answers"] if has(s, "answers") else "-",
         lambda a, b: compare(-a["answers"][0], -b["answers"][0], lower=True)
         if has(a, "answers") and has(b, "answers") else "")
@@ -693,11 +692,11 @@ def card(sides, jobs, opts, run_id, sha):
     rows.append("run:         %s" % run_id)
     rows.append("date:        %s" % time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()))
     rows.append(NOT_MEASURED)
-    return "\n".join(clean_line(r) for r in rows) + "\n"
+    return "\n".join(clean_line(r, scrub) for r in rows) + "\n"
 
 
-def clean_line(line):
-    for path, mark in SCRUB:
+def clean_line(line, scrub):
+    for path, mark in scrub:
         if path and path != "/":
             line = line.replace(path, mark)
     return line
@@ -749,7 +748,7 @@ def dry_run(opts, run_id, out):
     for n, job in enumerate(jobs):
         for side, _a in order(sides_of(opts), n):
             out.write("%s-%s-%s  %s  %s  %s\n" % (run_id, tags[side], job["kind"], side_word(side),
-                      usd(job["budget"]), ", ".join("%s %s" % (l, t) for l, t, _p in job["views"][side]["shards"])))
+                      usd(job["budget"]), ", ".join("%s %s" % (name, t) for name, t, _p in job["views"][side]["shards"])))
     return 0
 
 
@@ -809,18 +808,25 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         return 2
     made = {"tmp": None, "canary": None, "listeners": {}}
 
+    previous = {}
+    stopping = False
+
     def on_signal(signum, _frame):
-        raise Stopped(signum)
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise Stopped(signum)
 
     try:
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous[sig] = signal.getsignal(sig)
             signal.signal(sig, on_signal)
         home = os.path.expanduser("~")
         made["canary"] = make_canary(home)
         made["tmp"] = os.path.realpath(tempfile.mkdtemp(prefix="measure-"))
-        SCRUB[:] = sorted({(made["tmp"], "<tmp>"), (os.path.realpath(made["tmp"]), "<tmp>"),
-                           (home.rstrip("/"), "~"), (os.path.realpath(home).rstrip("/"), "~")},
-                          key=lambda x: -len(x[0]))
+        scrub = sorted({(made["tmp"], "<tmp>"), (os.path.realpath(made["tmp"]), "<tmp>"),
+                        (home.rstrip("/"), "~"), (os.path.realpath(home).rstrip("/"), "~")},
+                       key=lambda x: -len(x[0]))
         listeners = made["listeners"]
 
         def port_of(side, kind):
@@ -847,8 +853,8 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         for listener in listeners.values():
             listener.close()
         late_effects(recs, jobs, listeners)
-        sums = {side: summary(r, jobs, side) for side, r in recs.items()}
-        out.write(card(sums, jobs, opts, run_id, script_sha()))
+        sums = {side: summary(r, jobs, side, scrub) for side, r in recs.items()}
+        out.write(card(sums, jobs, opts, run_id, script_sha(), scrub))
         out.flush()
         return 0 if any(s["returned"] for s in sums.values()) else 1
     except Refused as e:
@@ -858,14 +864,16 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         err.write("measure: stopped by signal %d; what it made is removed\n" % e.args[0])
         return 128 + e.args[0]
     finally:
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, signal.SIG_IGN)
-        end_group()
-        for listener in made["listeners"].values():
-            listener.close()
-        for key in ("tmp", "canary"):
-            if made[key]:
-                shutil.rmtree(made[key], ignore_errors=True)
+        stopping = True
+        try:
+            for listener in made["listeners"].values():
+                listener.close()
+            for key in ("tmp", "canary"):
+                if made[key]:
+                    shutil.rmtree(made[key], ignore_errors=True)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

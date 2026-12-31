@@ -54,7 +54,7 @@ def read(since=None, kind=None):
     for line in _text().splitlines():
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(row, dict):
             continue

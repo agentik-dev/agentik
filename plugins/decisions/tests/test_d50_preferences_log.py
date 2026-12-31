@@ -225,7 +225,7 @@ class Check(unittest.TestCase):
         for word in words:
             self.assertIn(word, warnings[0])
 
-    @mock.patch("decisions.ask.today", lambda: "2027-12-31")  # c3 r1 B1: after the fixtures
+    @mock.patch("decisions.common.today_iso", lambda: "2027-12-31")  # c3 r1 B1: after the fixtures
     def test_r5_each_warning(self):
         self.warned([], dict(ADD1, text="even over " + "word " * 120), "120")
         self.warned([], dict(ADD1, text="`spoold` stays simple."), "even over")
@@ -304,7 +304,7 @@ class ReviewOne(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("log line 2", problems[0])
 
-    @mock.patch("decisions.ask.today", lambda: "2027-12-31")  # c3 r1 B1: after the fixtures
+    @mock.patch("decisions.common.today_iso", lambda: "2027-12-31")  # c3 r1 B1: after the fixtures
     def test_r4_sections_alike_but_for_blanks_are_one_section(self):
         log = [add("P1", "a even over b", section="A  b"),
                add("P2", "c even over d", section=" A b ")]

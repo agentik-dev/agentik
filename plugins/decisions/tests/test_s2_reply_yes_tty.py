@@ -52,7 +52,7 @@ class Base(Reply):
     def stopped(self, argv, *says):
         """Exit 2, `nothing written` and each of `says` on stderr, nothing on stdout, the two
         files as they were, no lock left, no terminal opened."""
-        q, l = self.read(self.file), self.read(self.ledger)
+        q, ledger_text = self.read(self.file), self.read(self.ledger)
         code, out, err = self.reply(*argv)
         said = " ".join(err.split())
         self.assertEqual((code, out), (2, ""), err)
@@ -60,7 +60,7 @@ class Base(Reply):
         self.assertIn("nothing written", said)
         for word in says:
             self.assertIn(word, said)
-        self.assertEqual((self.read(self.file), self.read(self.ledger)), (q, l))
+        self.assertEqual((self.read(self.file), self.read(self.ledger)), (q, ledger_text))
         self.assertFalse(os.path.exists(os.path.join(self.pear, ".new.lock")))
         return said
 
@@ -163,13 +163,13 @@ class CannotAskInsideSession(Base):
     terminal of the person's own. Outside a session the `--yes` line stays."""
 
     def refused(self, *front):
-        q, l = self.read(self.file), self.read(self.ledger)
+        q, ledger_text = self.read(self.file), self.read(self.ledger)
         code, out, err = self.run_tool(*(list(front) + ["reply", str(self.n), "--say", "north",
                                                          "--ledger", self.ledger]))
         said = " ".join(err.split())
         self.assertEqual((code, out), (1, ""), err)
         self.assertIn("nothing written", said)
-        self.assertEqual((self.read(self.file), self.read(self.ledger)), (q, l))
+        self.assertEqual((self.read(self.file), self.read(self.ledger)), (q, ledger_text))
         return said
 
     def test_no_yes_line_inside_session(self):

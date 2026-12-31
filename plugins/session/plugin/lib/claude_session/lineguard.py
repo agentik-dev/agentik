@@ -2176,7 +2176,7 @@ def _mark(payload: dict, env, names: list) -> None:
                 and _ID.match(tid)):
             return
         sdir = resolver.session_dir(resolver.state_dir(env), sid)
-        store._write_private(sdir / "refused" / tid, "".join(n + "\n" for n in names))
+        store.write_private(sdir / "refused" / tid, "".join(n + "\n" for n in names))
     except Exception:                                   # noqa: BLE001 - a mark never changes it
         pass
 

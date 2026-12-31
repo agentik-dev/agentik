@@ -7,9 +7,8 @@ set up here, `no` and exit 1 when not, exit 3 on a fault: the text `doctor` take
 none before it runs `agentroute --check`).
 
 The settings are one table (SETTINGS) and the checks one list (CHECKS), each row data, so a
-later row adds lines and no function. A setting's default is read from the script that owns it,
-at run time, by the form it is written in (`env("NAME", "default")` in agentroute,
-`${NAME:-default}` in the shell tools); none is typed here.
+later row adds lines and no function. Router settings use route_config, also read by agentroute.
+The shell scripts share local-settings.tsv with this reader.
 
 The API lane's rows (packet al6): a layer `user`, the lane's config file; its `api.` keys,
 each default read from `apilane.config`; and, only while the file says on, five checks named
@@ -19,9 +18,6 @@ Stdlib, 3.9. The describe and config reads open no socket and write nothing; `do
 `lane` make one loopback connect, and `doctor --json` runs `agentroute --check --json` only where
 a lane is set up.
 """
-import __future__
-import ast
-import builtins
 import fnmatch
 import json
 import math
@@ -40,6 +36,7 @@ if HERE not in sys.path:
 
 from agentik_term import term  # noqa: E402
 import agents_cli  # noqa: E402
+import route_config  # noqa: E402
 
 TOOL = "agents"
 REMEDY = "/agents:install-cli"
@@ -71,10 +68,9 @@ READS = [
     {"kind": "status", "name": "sessions", "argv": ["status", "--json"]},
 ]
 
-# The settings: one row a group. `read` names how the script is read; `pattern` finds a variable
-# in a shell script, its default after it; `verb` is the line a `launch` change starts.
+# One row per group. The verb starts a launch change.
 SETTINGS = [
-    {"group": "route", "script": "agentroute", "read": "python", "prefix": "AGENTROUTE_",
+    {"group": "route", "read": "router", "prefix": "AGENTROUTE_",
      # R22: the harness's four limit variables govern nothing under the provider table (R7),
      # so they are no row, as AGENTROUTE_BACKENDS is none
      "skip": ("BACKENDS", "LOCAL_MAX_TOKENS", "LOCAL_CONCURRENCY", "LOCAL_DEFAULT_EFFORT",
@@ -82,12 +78,11 @@ SETTINGS = [
      "note": "The router reads it when it starts; a shell profile keeps it."},
     {"group": "providers", "read": "providers", "prefix": "AGENTROUTE_", "variable": "BACKENDS",
      "note": "The user file is edited by hand; the router reads it when it starts."},
-    {"group": "local", "script": "claude-local", "read": "shell", "prefix": "CLAUDE_LOCAL_",
-     "pattern": r'(?m)^\s*[A-Za-z_][A-Za-z0-9_]*="?\$\{(CLAUDE_LOCAL_[A-Z0-9_]+):-',
+    {"group": "local", "read": "shell", "prefix": "CLAUDE_LOCAL_",
      "verb": "agentik agents local",
      "note": "agents local reads it when it starts; a shell profile keeps it."},
-    {"group": "rig", "script": "localrig", "read": "shell", "prefix": "LOCALRIG_",
-     "pattern": r"\$\{(LOCALRIG_[A-Z0-9_]+):-", "verb": "agentik agents rig up {backend}",
+    {"group": "rig", "read": "shell", "prefix": "LOCALRIG_",
+     "verb": "agentik agents rig up {backend}",
      "note": "The rig reads it when it starts; a shell profile keeps it."},
 ]
 DEFAULT_NOTE = ("It takes a declared backend's name, never a value, and copies that backend's "
@@ -257,133 +252,61 @@ def exists(path):
     return isinstance(path, str) and os.path.exists(path)
 
 
-def read_python(row):
-    """agentroute's `env`/`env_num` reads: each module-level assignment that holds one is run
-    twice, from the script's own text, with the functions it defines: once as the router runs it,
-    once with every `env` giving its default. [(NAME, value, default, feeds)], in the script's
-    order; `feeds` are the variables, other than its own, that the value is computed from
-    through the assignments it reads (review 1, R1-F2: `LOG` from `STATE_DIR`)."""
-    path = os.path.join(HERE, row["script"])
-    with open(path, encoding="utf-8") as handle:
-        tree = ast.parse(handle.read(), path)
-    defs = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-            and n.name in ("env", "env_num", "migrated")]
-    reads = {"env", "env_num"}
-    assigns = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
-                and isinstance(node.targets[0], ast.Name):
-            names = [c.args[0].value for c in ast.walk(node.value)
-                     if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
-                     and c.func.id in reads and c.args and isinstance(c.args[0], ast.Constant)]
-            assigns.append((node, names))
-    # what an assignment with a read loads from the module (CONFIG_HOME, STATE_DIR, ...)
-    wanted = {n.targets[0].id for n, names in assigns if names}
-    grew = True
-    while grew:
-        grew = False
-        for node, _ in assigns:
-            if node.targets[0].id in wanted:
-                for sub in ast.walk(node.value):
-                    if isinstance(sub, ast.Name) and sub.id not in wanted \
-                            and any(a.targets[0].id == sub.id for a, _ in assigns):
-                        wanted.add(sub.id)
-                        grew = True
-    reading = {n.targets[0].id: names for n, names in assigns}
-    refers = {n.targets[0].id: {s.id for s in ast.walk(n.value) if isinstance(s, ast.Name)}
-              & set(reading) for n, _ in assigns}
-
-    def feeds(target, seen):
-        out = set()
-        for other in refers.get(target, ()) - seen:
-            out |= set(reading[other]) | feeds(other, seen | {other})
-        return out
-    flags = __future__.annotations.compiler_flag
-
-    def run(bare):
-        ns = {"__builtins__": builtins, "os": os, "pathlib": pathlib, "sys": sys}
-        exec(compile(ast.Module(body=defs, type_ignores=[]), path, "exec", flags, True), ns)
-        if bare:
-            ns["env"] = lambda name, default: default
-        for node, _ in assigns:
-            if node.targets[0].id not in wanted:
-                continue
-            try:
-                exec(compile(ast.Module(body=[node], type_ignores=[]), path, "exec", flags, True), ns)
-            except Exception:  # noqa: BLE001  a statement that cannot run here is left unread
-                pass
-        return ns
-
-    live, bare = run(False), run(True)
+def read_router(row):
+    """Router settings with their defaults and the variables that feed them."""
+    environ = dict(os.environ)
+    live = route_config.settings(environ)
+    bare = route_config.settings(bare_environ())
     out = []
-    for node, names in assigns:
-        target = node.targets[0].id
-        for name in names:
-            if name in row.get("skip", ()):
-                continue
-            fed = sorted(row["prefix"] + n for n in feeds(target, {target}) - {name})
-            out.append((name, plain(live.get(target)), plain(bare.get(target)), fed))
+    for field, value in live._asdict().items():
+        name = field.upper()
+        if name in row["skip"]:
+            continue
+        default = getattr(bare, field)
+        if field == "upstream":
+            # A refused address can contain a login or query. Never show the input.
+            value, default = value.shown or None, default.shown
+        feeds = [row["prefix"] + "STATE_DIR"] if field == "log" else []
+        out.append((name, plain(value), plain(default), feeds))
     return out
 
 
-def shell_default(text, start):
-    """The text of a `${NAME:-default}` default from `start` to its closing brace."""
-    depth, i = 1, start
-    while i < len(text):
-        if text.startswith("${", i):
-            depth, i = depth + 1, i + 2
-            continue
-        if text[i] == "}":
-            depth -= 1
-            if not depth:
-                return text[start:i]
-        i += 1
-    return text[start:]
+def shell_settings():
+    with open(os.path.join(HERE, "local-settings.tsv"), encoding="utf-8") as handle:
+        return [line.rstrip("\n").split("\t") for line in handle]
 
 
-def expand(text, environ):
-    """A shell default as sh computes it: `${NAME:-alt}`, `${NAME}` and `$NAME`."""
-    out, i = [], 0
-    while i < len(text):
-        if text.startswith("${", i):
-            inner = shell_default(text, i + 2)
-            name, sep, alt = inner.partition(":-")
-            got = environ.get(name, "")
-            out.append(got if got else (expand(alt, environ) if sep else ""))
-            i += 2 + len(inner) + 1
+def read_shell(row, entries):
+    """The two launchers' defaults. Only the secrets folder has a setting of its own."""
+    home = os.environ.get("HOME") or ""
+    config = os.environ.get("XDG_CONFIG_HOME") or home + "/.config"
+    secrets = config + "/agentik/agents/secrets"
+    out = []
+    for var, _target, base, text in entries:
+        if not var.startswith(row["prefix"]):
             continue
-        m = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)", text[i:])
-        if m:
-            out.append(environ.get(m.group(1), ""))
-            i += len(m.group(0))
-            continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
-
-
-def read_shell(row):
-    """[(NAME less the prefix, value, default, feeds)], each variable once, in the script's order;
-    `feeds` are the settings' variables its default names (FEEDS), whose value moves it."""
-    with open(os.path.join(HERE, row["script"]), encoding="utf-8") as handle:
-        text = handle.read()
-    bare, seen, out = bare_environ(), set(), []
-    for m in re.finditer(row["pattern"], text):
-        var = m.group(1)
-        if var in seen:
-            continue
-        seen.add(var)
-        name = var[len(row["prefix"]):]
-        alt = shell_default(text, m.end())
-        default = expand(alt, bare) or None
-        fed = sorted({n for n in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", alt)
-                      if n.startswith(FEEDS) and n != var})
-        raw = os.environ.get(var) or None
-        value = raw if raw is not None else (expand(alt, os.environ) or None)
+        feeds = []
+        if base == "secrets":
+            default = secrets + "/" + text
+            feeds = ["AGENTIK_AGENTS_SECRETS"]
+            value = (os.environ.get(feeds[0]) or secrets) + "/" + text
+        elif base == "home":
+            value = default = home + "/" + text
+        elif base == "empty":
+            value = default = None
+        elif base == "literal":
+            value = default = text
+        else:
+            raise ValueError("unknown settings base for " + var)
+        value = os.environ.get(var) or value
         if default is not None and DIGITS.fullmatch(default):
             default = int(default)
-            value = int(value) if isinstance(value, str) and DIGITS.fullmatch(value) else value
-        out.append((name, value, default, fed))
+            if DIGITS.fullmatch(value):
+                try:
+                    value = int(value)
+                except ValueError:
+                    pass  # keep an outsize number as the text the launcher receives
+        out.append((var[len(row["prefix"]):], value, default, feeds))
     return out
 
 
@@ -549,18 +472,17 @@ def api_settings(roots):
 
 def config(key=None, roots=None):
     state = {"warnings": []}
-    settings, route, any_set = [], {}, False
+    settings, any_set = [], False
+    shell = shell_settings()
     for row in SETTINGS:
         if row["read"] == "providers":
             got = read_providers(row, state, roots)
             any_set = any_set or set_(row["prefix"] + row["variable"])
         else:
-            found = read_python(row) if row["read"] == "python" else read_shell(row)
+            found = read_router(row) if row["read"] == "router" else read_shell(row, shell)
             got = from_env(row, found)
             any_set = any_set or any(set_(row["prefix"] + f[0]) or any(set_(v) for v in f[3])
                                      for f in found)
-        if row["group"] == "route":
-            route = {s["key"]: s for s in got}
         settings.extend(got)
     roots = api_roots(roots)
     settings.extend(api_settings(roots))
@@ -607,15 +529,10 @@ def lane_set_up():
     set, or something answers a loopback connect on the router's address inside 1 s."""
     if any(k.startswith("AGENTROUTE_") and v for k, v in os.environ.items()):
         return True
-    route = {}
-    for row in SETTINGS:
-        if row["read"] == "python":
-            route = {"%s.%s" % (row["group"], f[0].lower()): f[1] for f in read_python(row)}
-            break
     import agents_providers
     if agents_providers.load().providers:
         return True
-    host, _, port = str(route.get("route.listen", "")).rpartition(":")
+    host, _, port = router_listen().rpartition(":")
     host = host.strip("[]")
     if not port.isdigit() or not (host.startswith("127.") or host in ("localhost", "::1")):
         return False
@@ -748,11 +665,7 @@ def router_rows(c):
 
 
 def router_listen():
-    """The address the router listens on, as its own assignment reads it here."""
-    for row in SETTINGS:
-        if row["read"] == "python":
-            return {f[0]: f[1] for f in read_python(row)}.get("LISTEN")
-    return None
+    return route_config.settings(os.environ).listen
 
 
 def not_started(r):
@@ -764,7 +677,8 @@ def check_lane(c):
         return [{"name": c["name"], "status": "note", "detail": NO_LANE, "remedy": None}]
     try:
         rows, _ = router_rows(c)
-        return [{"name": r["what"].strip(), "status": "note", "detail": NOT_STARTED % router_listen(),
+        listen = router_listen()
+        return [{"name": r["what"].strip(), "status": "note", "detail": NOT_STARTED % listen,
                  "remedy": None} if not_started(r) else
                 {"name": r["what"].strip(), "status": ROUTER_STATES.get(r["state"], "unknown"),
                  "detail": r["detail"], "remedy": None} for r in rows]
@@ -783,9 +697,10 @@ def lane_text():
     started is one line, as the no-lane note is, and out of the count (row ak7b-router-note)."""
     rows, err = router_rows(next(c for c in CHECKS if c["kind"] == "lane"))
     lines, counts = err.splitlines(), {}
+    listen = router_listen()
     for r in rows:
         if not_started(r):
-            lines.append(NOT_STARTED % router_listen())
+            lines.append(NOT_STARTED % listen)
             continue
         lines.append("  %-5s %-16s %s" % (r["state"], r["what"], r["detail"]))
         counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -962,7 +877,12 @@ def main(argv=None, out=None, err=None):
     device, so each read ends with its own code; `sys.stdout` stays None (ab1 R1, its F1)."""
     raw_out = sys.stdout if out is None else out
     if raw_out is None:
-        raw_out = open(os.devnull, "w")
+        with open(os.devnull, "w") as sink:
+            return _main(argv, out, err, sink)
+    return _main(argv, out, err, raw_out)
+
+
+def _main(argv, out, err, raw_out):
     raw_err = sys.stderr if err is None else err
     argv = sys.argv[1:] if argv is None else argv
     version, raw_args = (argv[0], argv[1:]) if argv else ("0.0.0-unknown", [])

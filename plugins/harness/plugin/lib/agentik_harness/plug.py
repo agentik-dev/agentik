@@ -4,11 +4,13 @@ import json
 import os
 
 from . import VERSION
-from .sync import default_agy_plugin_dir
+from .paths import default_agy_plugin_dir
 from .vocabulary import discover_vocabulary
 from .yaml_lite import (
     HOST_CONFIG_CHOICES,
-    configured_default_host,
+    DEFAULT_PREFERENCES,
+    find_git_top,
+    host_preference,
     load_merged_preferences,
 )
 
@@ -67,7 +69,7 @@ SUMMARIES = {
 
 
 def _verbs_list():
-    from .cli import ALL_VERB_SUMMARIES, TOP_VERBS
+    from .verbs import ALL_VERB_SUMMARIES, TOP_VERBS
     return [
         {"name": name, "summary": summary, "top": name in TOP_VERBS}
         for name, summary in ALL_VERB_SUMMARIES.items()
@@ -126,29 +128,39 @@ def config_object(key=None, cwd=None, env=None, summaries=None):
     env = os.environ if env is None else env
     sources = {}
     prefs, layers = load_merged_preferences(cwd=cwd, env=env, sources=sources)
-    aug_key = "context.auggie_ceiling_tokens"
-    aug_layer, aug_path = sources.get(aug_key, ("default", None))
-    active_layer = "default"
-    active_path = None
-    for ly in layers:
-        if ly["present"] and ly["path"]:
-            active_layer = ly["name"]
-            active_path = ly["path"]
+    warnings = []
+
+    def preference(dotted, kind, convert):
+        section, name = dotted.split(".")
+        default = DEFAULT_PREFERENCES[section][name]
+        block = prefs.get(section)
+        value = block.get(name, default) if isinstance(block, dict) else default
+        origin = sources.get(dotted, ("default", None))
+        try:
+            value = convert(value)
+        except (TypeError, ValueError, OverflowError):
+            warnings.append({"key": dotted, "path": origin[1], "line": None,
+                             "reason": "value", "value": value})
+            value, origin = default, ("default", None)
+        return _make_setting(dotted, value, default, kind, *origin)
 
     vpath = discover_vocabulary(cwd, env=env)
+    vocab_layer = "default"
+    if vpath:
+        top = find_git_top(cwd)
+        vocab_layer = "tree" if top and os.path.dirname(os.path.dirname(vpath)) == os.path.dirname(top) else "repo"
     pdir = default_agy_plugin_dir(env)
-    default_host = configured_default_host(prefs)
-    host_warnings = []
+    plugin_layer = "env" if env.get("AGENTIK_AGY_PLUGIN_DIR") else "default"
+    host_key, default_host = host_preference(prefs)
+    host_layer, host_path = sources.get(host_key, ("default", None))
     if default_host not in HOST_CONFIG_CHOICES:
-        host_warnings.append({
-            "path": active_path,
+        warnings.append({
+            "path": host_path,
             "line": None,
             "key": "defaults.host",
             "reason": "choice",
             "value": default_host,
         })
-    host_layer = active_layer if default_host != "auto" else "default"
-    host_path = active_path if default_host != "auto" else None
     rows = [
         _make_setting(
             "defaults.host",
@@ -159,56 +171,18 @@ def config_object(key=None, cwd=None, env=None, summaries=None):
             host_path,
             choices=list(HOST_CONFIG_CHOICES),
         ),
-        _make_setting(
-            "context.ceiling_tokens",
-            int((prefs.get("context") or {}).get("ceiling_tokens", 350000)),
-            350000,
-            "integer",
-            active_layer,
-            active_path,
-        ),
-        _make_setting(
-            aug_key,
-            (prefs.get("context") or {}).get("auggie_ceiling_tokens", "auto"),
-            "auto",
-            "integer",
-            aug_layer,
-            aug_path,
-        ),
-        _make_setting(
-            "alignment.max_parallel_workers",
-            int((prefs.get("alignment") or {}).get("max_parallel_workers", 1)),
-            1,
-            "integer",
-            active_layer,
-            active_path,
-        ),
-        _make_setting(
-            "alignment.cutoff_severity",
-            str((prefs.get("alignment") or {}).get("cutoff_severity", "S3")),
-            "S3",
-            "string",
-            active_layer,
-            active_path,
-        ),
-        _make_setting(
-            "pacing.steady_max_5h",
-            float((prefs.get("pacing") or {}).get("steady_max_5h", 0.65)),
-            0.65,
-            "number",
-            active_layer,
-            active_path,
-        ),
-        _make_setting(
-            "pacing.reserve_5h",
-            float((prefs.get("pacing") or {}).get("reserve_5h", 0.92)),
-            0.92,
-            "number",
-            active_layer,
-            active_path,
-        ),
-        _make_setting("agy.plugin_dir", pdir, pdir, "path", "default", None),
-        _make_setting("vocabulary.path", vpath, None, "path", "repo" if vpath else "default", vpath),
+        preference("context.ceiling_tokens", "integer", int),
+        _make_setting("context.auggie_ceiling_tokens",
+                      (prefs["context"].get("auggie_ceiling_tokens", "auto")
+                       if isinstance(prefs["context"], dict) else "auto"),
+                      "auto", "integer", *sources.get("context.auggie_ceiling_tokens", ("default", None))),
+        preference("alignment.max_parallel_workers", "integer", int),
+        preference("alignment.cutoff_severity", "string", str),
+        preference("pacing.steady_max_5h", "number", float),
+        preference("pacing.reserve_5h", "number", float),
+        _make_setting("agy.plugin_dir", pdir, default_agy_plugin_dir({"HOME": env.get("HOME")}),
+                      "path", plugin_layer, None),
+        _make_setting("vocabulary.path", vpath, None, "path", vocab_layer, vpath),
     ]
     from agentik_suite import settings as suite_settings
     suite_body = suite_settings.resolve(env, cwd, summaries or SUITE_DEFAULT_SUMMARIES)
@@ -227,16 +201,13 @@ def config_object(key=None, cwd=None, env=None, summaries=None):
         "tool": TOOL,
         "layers": merged_layers,
         "settings": rows,
-        "warnings": host_warnings + list(suite_body["warnings"]),
+        "warnings": warnings + list(suite_body["warnings"]),
     }
 
 
 def cmd_describe(args, out, err):
     env = getattr(args, "_env", None)
     words = list(args.words or [])
-    if args.json and words and words[0] == "sources":
-        from agentik_suite import cli as suite_cli
-        return suite_cli.main(["describe"] + words + ["--json"], env=env, out=out, err=err)
     if not args.json or (words and words[0] != "config") or len(words) > 2:
         err.write("describe takes `describe --json` or `describe config --json [KEY]`\n")
         return 2

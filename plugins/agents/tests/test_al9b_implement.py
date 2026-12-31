@@ -185,7 +185,7 @@ class World(unittest.TestCase):
             self.shard_kw.append(k)
             run_dir = os.path.join(self.roots.state, "runs", "%s-%02d" % (k["fanout"], k["number"]))
             os.makedirs(run_dir, exist_ok=True)
-            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": k["fanout"] + "-01",
+            RUN.write_json(os.path.join(run_dir, "run.json"), {"id": k["fanout"] + "-01",
                                                                 "type": shard.type})
             if writes:
                 writes(k["write"]["worktree"])
@@ -677,6 +677,17 @@ class LiteralTest(World):
                          ["*", ":(exclude)x", ":(top)y"])
 
 
+class GateGlobTest(unittest.TestCase):
+    def test_many_recursive_patterns_can_miss(self):
+        self.assertFalse(W.gate_match("**/" * 1200 + "end", "a/b/c"))
+
+    def test_later_recursive_pattern_can_expand(self):
+        self.assertTrue(W.gate_match("**/a/**/x/y", "b/a/x/z/a/x/y"))
+
+    def test_trailing_recursive_patterns_can_match_no_segments(self):
+        self.assertTrue(W.gate_match("a/**/**", "a"))
+
+
 class RefusedTest(World):
     def refused(self, why, make, expect=None):
         w = self.worktree(id="r%d" % len(self.seen))
@@ -881,7 +892,7 @@ class DoctorTest(World):
         writes(w["worktree"])
         run_dir = os.path.join(self.roots.state, "runs", "w1-01")
         os.makedirs(run_dir)
-        RUN._write_json(os.path.join(run_dir, "run.json"), dict(w, id="w1-01", state="running"))
+        RUN.write_json(os.path.join(run_dir, "run.json"), dict(w, id="w1-01", state="running"))
         return w
 
     def test_lost(self):
@@ -942,7 +953,7 @@ class LeftTest(World):
     def record(self, id, rec, pid=None):
         run_dir = os.path.join(self.roots.state, "runs", id + "-01")
         os.makedirs(run_dir)
-        RUN._write_json(os.path.join(run_dir, "run.json"), dict(rec, id=id + "-01"))
+        RUN.write_json(os.path.join(run_dir, "run.json"), dict(rec, id=id + "-01"))
         pid = dead_pid() if pid is None else pid
         RUNS.write(self.roots, id, "start.json", {"pid": pid, "pid_started": started_of(pid)})
 

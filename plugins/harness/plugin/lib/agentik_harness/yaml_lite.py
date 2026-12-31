@@ -9,13 +9,18 @@ double/single-quoted strings.
 import copy
 import json
 import os
+import re
 import stat
 import subprocess
 
 __all__ = [
     "DEFAULT_PREFERENCES",
+    "YamlError",
     "HOST_CONFIG_CHOICES",
+    "config_home",
+    "safe_getcwd",
     "configured_default_host",
+    "host_preference",
     "deep_merge",
     "dump_yaml",
     "find_git_top",
@@ -24,6 +29,7 @@ __all__ = [
     "load_merged_preferences",
     "load_yaml_file",
     "parse_yaml",
+    "preferences_or_defaults",
     "resolve_clean_workspace",
 ]
 
@@ -105,21 +111,92 @@ DEFAULT_PREFERENCES = {
 }
 
 
+class YamlError(ValueError):
+    """An invalid preference or vocabulary file."""
+
+
+def _quote_end(text, start):
+    """Offset of the quote that closes the one at `start`, or -1."""
+    quote = text[start]
+    i = start + 1
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote == '"':
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "'" and text[i + 1:i + 2] == "'":
+                i += 2
+                continue
+            return i
+        i += 1
+    return -1
+
+
+def _list_marks(body, delimiter):
+    """Offsets of `delimiter` in an inline list's text outside its quoted items.
+
+    A quote opens only where an item begins, so an apostrophe inside a plain item is text.
+    A comment mark is `#` after a space, as in a plain value. In the comment scan a quote opens
+    a quoted item only where its closing quote is followed, after spaces, by `,`, `]` or the
+    end of the text. At any other quote the scan yields -1 and stops: the list is not one its
+    quotes can read, so a quote in the comment never hides the mark and the caller cuts at the
+    first ` #`, as the base cut.
+    """
+    i, item_start = 0, True
+    while i < len(body):
+        ch = body[i]
+        if item_start and ch in "'\"":
+            end = _quote_end(body, i)
+            if end < 0 and delimiter != "#":
+                return  # an unclosed quote holds the rest of the list, as before
+            if delimiter == "#" and (end < 0 or body[end + 1:].lstrip(" ")[:1] not in ("", ",", "]")):
+                yield -1  # a quote that opens no item: the caller cuts as the base cut
+                return
+            i, item_start = end + 1, False
+            continue
+        if ch == delimiter and (delimiter != "#" or (i and body[i - 1] == " ")):
+            yield i
+        if ch in "[,":
+            item_start = True
+        elif not ch.isspace():
+            item_start = False
+        i += 1
+
+
+# The base reader's escapes, decoded once, plus \r and \uXXXX. A \uXXXX of a printable ASCII
+# character and every other escape (\b, \f, \s, \d) stay text, so a regex keeps its meaning.
+_ESCAPES = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\nrt])')
+
+
+def _unescape(match):
+    text = match[0]
+    if text[1] == "u" and " " <= chr(int(text[2:], 16)) <= "~":
+        return text
+    return json.loads('"' + text + '"')
+
+
 def _parse_scalar(raw):
     s = raw.strip()
     if not s:
         return None
+    if s[0] in ("'", '"'):
+        # A comment after a closing quote is not part of the value.
+        end = _quote_end(s, 0)
+        if 0 < end < len(s) - 1 and s[end + 1].isspace() and s[end + 1:].lstrip().startswith("#"):
+            s = s[:end + 1]
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
         inner = s[1:-1]
         if s[0] == "'":
             return inner.replace("''", "'")
-        return (
-            inner.replace("\\n", "\n")
-            .replace("\\t", "\t")
-            .replace('\\"', '"')
-            .replace("\\\\", "\\")
-        )
-    if " #" in s:
+        return _ESCAPES.sub(_unescape, inner)
+    if s.startswith("["):
+        cut = next(_list_marks(s, "#"), None)
+        if cut is not None and cut >= 0:
+            s = s[:cut].rstrip()
+        if (cut == -1 or not s.endswith("]")) and " #" in s:
+            s = s.split(" #", 1)[0].rstrip()  # no list the quotes can read: cut as the base cut
+    elif " #" in s:
         s = s.split(" #", 1)[0].rstrip()
     if s in ("true", "True"):
         return True
@@ -143,28 +220,17 @@ def _parse_scalar(raw):
 
 def _parse_inline_list(raw):
     body = raw.strip()[1:-1].strip()
-    if not body:
-        return []
-    out, cur, quote = [], [], None
-    for ch in body:
-        if quote:
-            cur.append(ch)
-            if ch == quote:
-                quote = None
-        elif ch in ("'", '"'):
-            quote = ch
-            cur.append(ch)
-        elif ch == ",":
-            item = "".join(cur).strip()
-            if item:
-                out.append(_parse_scalar(item))
-            cur = []
-        else:
-            cur.append(ch)
-    tail = "".join(cur).strip()
-    if tail:
-        out.append(_parse_scalar(tail))
+    out, start = [], 0
+    for end in list(_list_marks(body, ",")) + [len(body)]:
+        item = body[start:end].strip()
+        if item:
+            out.append(_parse_scalar(item))
+        start = end + 1
     return out
+
+
+# A key's block scalar header may carry a comment (`key: |- # note`).
+_BLOCK_HEADER = re.compile(r"([|>]-?)\s+#")
 
 
 def _strip_lines(text):
@@ -229,6 +295,8 @@ def _parse_map(tokens, pos, map_indent, raw_lines):
         if indent < map_indent or stripped.startswith("- ") or stripped == "-":
             break
         if indent > map_indent:
+            # A stray indented line is ignored, never an error: one bad line in the user's
+            # settings must not deny a tool call or stop the status line (hold 1 of pile B).
             pos += 1
             continue
         key, sep, rest = stripped.partition(":")
@@ -239,6 +307,9 @@ def _parse_map(tokens, pos, map_indent, raw_lines):
         rest = rest.strip()
         if rest and rest.startswith("#"):
             rest = ""
+        header = _BLOCK_HEADER.match(rest)
+        if header:
+            rest = header[1]
         if rest in ("|", "|-", ">", ">-"):
             val, next_raw = _collect_block_scalar(raw_lines, line_idx, indent, rest)
             result[key] = val
@@ -328,8 +399,23 @@ def parse_yaml(text):
 
 
 def load_yaml_file(path):
-    with open(path, encoding="utf-8") as fh:
-        return parse_yaml(fh.read())
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return parse_yaml(fh.read())
+    except (ValueError, RecursionError) as exc:
+        raise YamlError(f"{path}: {exc}") from exc
+
+
+def preferences_or_defaults(cwd=None, env=None, user_only=False):
+    """`load_merged_preferences`, or the defaults where a settings file cannot be read.
+
+    For hooks and the status line: a bad settings file never denies a tool call or stops a
+    status line or Stop hook."""
+    try:
+        return load_merged_preferences(cwd=cwd, env=env, user_only=user_only)
+    except (YamlError, OSError):
+        return copy.deepcopy(DEFAULT_PREFERENCES), [
+            {"name": "default", "path": None, "present": True, "travels": False}]
 
 
 def deep_merge(base, override):
@@ -525,7 +611,7 @@ def is_ignored_workspace_path(path, env=None):
     return False
 
 
-def _safe_getcwd():
+def safe_getcwd():
     try:
         return os.getcwd()
     except OSError:
@@ -551,7 +637,7 @@ def resolve_clean_workspace(candidates, env=None, fallback_workspaces=()):
             if top and not is_ignored_workspace_path(top, env):
                 return top
             return os.path.abspath(os.path.expanduser(fw))
-    for pwd_cand in (env.get("PWD"), _safe_getcwd()):
+    for pwd_cand in (env.get("PWD"), safe_getcwd()):
         if pwd_cand and os.path.isdir(pwd_cand) and not is_ignored_workspace_path(pwd_cand, env):
             top = find_git_top(pwd_cand)
             if top and not is_ignored_workspace_path(top, env):
@@ -560,7 +646,7 @@ def resolve_clean_workspace(candidates, env=None, fallback_workspaces=()):
     return ""
 
 
-def _config_home(env):
+def config_home(env):
     xdg = env.get("XDG_CONFIG_HOME")
     if xdg:
         return os.path.abspath(os.path.expanduser(xdg))
@@ -568,7 +654,7 @@ def _config_home(env):
     return os.path.join(os.path.abspath(home), ".config")
 
 
-def configured_default_host(prefs):
+def host_preference(prefs):
     """Extract configured session host from `defaults.host` or `host.default` (default `'auto'`)."""
     prefs = prefs if isinstance(prefs, dict) else {}
     defaults_blk = prefs.get("defaults")
@@ -582,10 +668,14 @@ def configured_default_host(prefs):
     elif isinstance(host_blk, str) and host_blk.strip():
         h_default = host_blk.strip().lower()
     if d_host and d_host != "auto":
-        return d_host
+        return "defaults.host", d_host
     if h_default:
-        return h_default
-    return d_host or "auto"
+        return ("host.default" if isinstance(host_blk, dict) else "host"), h_default
+    return "defaults.host", d_host or "auto"
+
+
+def configured_default_host(prefs):
+    return host_preference(prefs)[1]
 
 
 def _extract_host_defaults_only(doc):
@@ -605,69 +695,54 @@ def load_merged_preferences(cwd=None, env=None, sources=None, *, user_only=False
     merged = copy.deepcopy(DEFAULT_PREFERENCES)
     layers = [{"name": "default", "path": None, "present": True, "travels": False}]
 
-    cfg_home = _config_home(env)
-    for sub_cfg in (
-        os.path.join(cfg_home, "agentik", "suite", "config.yaml"),
-        os.path.join(cfg_home, "agentik", "harness", "config.yaml"),
-    ):
-        if os.path.isfile(sub_cfg):
-            merged = deep_merge(merged, _extract_host_defaults_only(load_yaml_file(sub_cfg)))
-
-    def merge_file(path, layer):
-        # The two user files share a layer. Keep the exact supplying file even
-        # when the later file or a higher layer changes another context key.
+    def merge_file(path, layer, *, host_only=False, optional=False):
+        nonlocal merged
+        present = os.path.isfile(path)
+        if present or not optional:
+            layers.append({"name": layer, "path": path, "present": present, "travels": layer == "repo" and not host_only})
+        if not present:
+            return
         doc = load_yaml_file(path)
-        context = doc.get("context")
-        key = "auggie_ceiling_tokens"
-        if isinstance(context, dict) and key in context:
-            value = context[key]
-            if type(value) is not int or value <= 0:
-                del context[key]
+        if host_only:
+            doc = _extract_host_defaults_only(doc)
+        # Null inherits the previous value and its source. Only a valid Auggie
+        # override supersedes the automatic window or an earlier token limit.
+        for section, block in list(doc.items()):
+            if block is None or (isinstance(DEFAULT_PREFERENCES.get(section), dict)
+                                 and not isinstance(block, dict)):
+                del doc[section]
+            elif isinstance(block, dict):
+                for name, value in list(block.items()):
+                    key = section + "." + name
+                    if value is None or (key == "context.auggie_ceiling_tokens"
+                                         and (type(value) is not int or value <= 0)):
+                        del block[name]
+                    elif sources is not None:
+                        sources[key] = (layer, path)
             elif sources is not None:
-                sources["context." + key] = (layer, path)
-        return deep_merge(merged, doc)
+                sources[section] = (layer, path)
+        merged = deep_merge(merged, doc)
 
-    prefs_path = os.path.join(cfg_home, "agentik", "preferences.yaml")
-    cfg_path = os.path.join(cfg_home, "agentik", "config.yaml")
-    prefs_present = os.path.isfile(prefs_path)
-    cfg_present = os.path.isfile(cfg_path)
-    user_present = prefs_present or cfg_present
-    user_path = cfg_path if cfg_present else prefs_path
-    layers.append({"name": "user", "path": user_path, "present": user_present, "travels": False})
-    if prefs_present:
-        merged = merge_file(prefs_path, "user")
-    if cfg_present:
-        merged = merge_file(cfg_path, "user")
-
-    if user_only:
-        return merged, layers
-
-    top = find_git_top(os.getcwd() if cwd is None else cwd)
-    if top:
-        tree_dir = os.path.dirname(top)
-        tree_cfg = os.path.join(tree_dir, ".agentik", "config.yaml")
-        tree_present = os.path.isfile(tree_cfg)
-        if tree_present:
-            layers.append({"name": "tree", "path": tree_cfg, "present": True, "travels": False})
-            merged = merge_file(tree_cfg, "tree")
-
-        claude_repo_cfg = os.path.join(top, ".claude", "agentik", "config.yaml")
-        if os.path.isfile(claude_repo_cfg):
-            merged = deep_merge(merged, _extract_host_defaults_only(load_yaml_file(claude_repo_cfg)))
-
-        repo_cfg = os.path.join(top, ".agentik", "config.yaml")
-        repo_present = os.path.isfile(repo_cfg)
-        layers.append({"name": "repo", "path": repo_cfg, "present": repo_present, "travels": True})
-        if repo_present:
-            merged = merge_file(repo_cfg, "repo")
-
-        local_cfg = os.path.join(top, ".agentik", "config.local.yaml")
-        local_present = os.path.isfile(local_cfg)
-        layers.append({"name": "local", "path": local_cfg, "present": local_present, "travels": False})
-        if local_present:
-            merged = merge_file(local_cfg, "local")
-
+    cfg = os.path.join(config_home(env), "agentik")
+    for tool in ("suite", "harness"):
+        merge_file(os.path.join(cfg, tool, "config.yaml"), "user", host_only=True, optional=True)
+    user = os.path.join(cfg, "config.yaml")
+    merge_file(os.path.join(cfg, "preferences.yaml"), "user", optional=os.path.isfile(user))
+    merge_file(user, "user", optional=True)
+    if not user_only:
+        start = cwd or safe_getcwd()
+        top = find_git_top(start) if start else None
+        if top:
+            merge_file(os.path.join(os.path.dirname(top), ".agentik", "config.yaml"), "tree", optional=True)
+            merge_file(os.path.join(top, ".claude", "agentik", "config.yaml"), "repo",
+                       host_only=True, optional=True)
+            merge_file(os.path.join(top, ".agentik", "config.yaml"), "repo")
+            merge_file(os.path.join(top, ".agentik", "config.local.yaml"), "local")
     return merged, layers
+
+
+_JSON_ESCAPE = re.compile(r"\\.")
+_WRITTEN = {"\\b": "\\u0008", "\\f": "\\u000c"}
 
 
 def _fmt_scalar(v):
@@ -677,12 +752,23 @@ def _fmt_scalar(v):
         return "false"
     if v is None:
         return "null"
-    if isinstance(v, (int, float)):
+    if isinstance(v, float):
+        # The reader takes a float only with a dot, so 1e-05 is written 1.0e-05.
+        text = str(v)
+        if "e" in text and "." not in text:
+            text = text.replace("e", ".0e", 1)
+        return text
+    if isinstance(v, int):
         return str(v)
     s = str(v)
-    if not s or any(c in s for c in (":", "#", "[", "]", "{", "}", "\n", '"')):
-        escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-        return '"%s"' % escaped
+    if (not s or s != s.strip() or s.startswith(("-", "|", ">", "'"))
+            or any(c in s for c in ":#[]{},\"\\")
+            or any(not c.isprintable() for c in s)
+            or not isinstance(_parse_scalar(s), str)):
+        # \b and \f stay text for the reader, so a backspace and a form feed are written as \uXXXX.
+        text = json.dumps(s, ensure_ascii=False).replace("\u0085", "\\u0085").replace(
+            "\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        return _JSON_ESCAPE.sub(lambda m: _WRITTEN.get(m[0], m[0]), text)
     return s
 
 
@@ -691,7 +777,9 @@ def dump_yaml(data, indent=0):
     lines = []
     if isinstance(data, dict):
         for k, v in data.items():
-            if isinstance(v, dict):
+            if v == {}:
+                lines.append("%s%s: {}" % (pad, k))
+            elif isinstance(v, dict):
                 lines.append("%s%s:" % (pad, k))
                 lines.append(dump_yaml(v, indent + 2).rstrip("\n"))
             elif isinstance(v, list):
@@ -712,13 +800,17 @@ def dump_yaml(data, indent=0):
                     lines.append("%s- {}" % pad)
                     continue
                 first_k, first_v = items[0]
-                if isinstance(first_v, (dict, list)):
+                if first_v in ({}, []):
+                    lines.append("%s- %s: %s" % (pad, first_k, first_v))
+                elif isinstance(first_v, (dict, list)):
                     lines.append("%s- %s:" % (pad, first_k))
                     lines.append(dump_yaml(first_v, indent + 4).rstrip("\n"))
                 else:
                     lines.append("%s- %s: %s" % (pad, first_k, _fmt_scalar(first_v)))
                 for rest_k, rest_v in items[1:]:
-                    if isinstance(rest_v, (dict, list)):
+                    if rest_v in ({}, []):
+                        lines.append("%s  %s: %s" % (pad, rest_k, rest_v))
+                    elif isinstance(rest_v, (dict, list)):
                         lines.append("%s  %s:" % (pad, rest_k))
                         lines.append(dump_yaml(rest_v, indent + 4).rstrip("\n"))
                     else:

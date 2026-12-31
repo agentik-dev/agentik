@@ -1076,7 +1076,7 @@ class ScratchMaintenanceTest(unittest.TestCase):
         rh.scan_commit = lambda ctx, repo, sha, merge: []
         rh.scan_merge_content(None, "0" * 40, {"a.txt": (b"one\n", True),
                                                "b.txt": (b"two\n", False)}, tmp)
-        text = open(trace, encoding="utf-8", errors="replace").read()
+        text = Path(trace).read_text(encoding="utf-8", errors="replace")
         self.assertEqual(text.count("built-in: git commit"), 2, text)
         spawned = [line for line in text.splitlines() if "run_command:" in line
                    and ("maintenance" in line or " gc " in line + " ")]

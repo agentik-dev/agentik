@@ -1125,7 +1125,7 @@ type denyOutput struct {
 	PermissionDecisionReason string `json:"permissionDecisionReason"`
 }
 
-func preToolUse(b []byte, env func(string) string) any {
+func preToolUse(b []byte, env func(string) string, pidDir func() (string, error)) any {
 	var in struct {
 		ToolName  string `json:"tool_name"`
 		Cwd       string `json:"cwd"`
@@ -1168,9 +1168,9 @@ func preToolUse(b []byte, env func(string) string) any {
 			path = in.ToolInput.NotebookPath
 		}
 		if writesProbes(in.AgentType) {
-			g, ok = probeDoor(path, in.Cwd, env)
+			g, ok = probeDoor(path, in.Cwd, env, pidDir)
 		} else {
-			g, ok = fileDoor(path, in.Cwd, env)
+			g, ok = fileDoor(path, in.Cwd, env, pidDir)
 		}
 	}
 	if !ok {
@@ -1251,10 +1251,6 @@ var (
 	ClaudeConfig = Guard{Name: "claude-config", Why: "a session reads and writes nothing under a .claude directory but inside its own project dir: the settings there turn the hooks off"}
 )
 
-// PidDir is the account's pid dir (night.PidDir, which sets it at init:
-// hooks imports nothing of the relay); nil denies no pid dir (ADV12-8).
-var PidDir func() (string, error)
-
 // fileDoor is the file tools' guard in a row (inRow): path,
 // `~/` read under HOME, resolved against cwd when relative and Cleaned, is
 // denied when an element is .git (a worktree's .git file, a root's .git
@@ -1266,7 +1262,7 @@ var PidDir func() (string, error)
 // their existing prefixes' symlinks resolved (a /tmp root written through
 // /private/tmp); a symlink made after the call still walks past it: the
 // guards are advisory (§10).
-func fileDoor(path, cwd string, env func(string) string) (Guard, bool) {
+func fileDoor(path, cwd string, env func(string) string, pidDir func() (string, error)) (Guard, bool) {
 	if !inRow(env) || path == "" {
 		return Guard{}, false
 	}
@@ -1299,8 +1295,8 @@ func fileDoor(path, cwd string, env func(string) string) (Guard, bool) {
 			}
 		}
 	}
-	if PidDir != nil {
-		if dir, err := PidDir(); err == nil {
+	if pidDir != nil {
+		if dir, err := pidDir(); err == nil && dir != "" {
 			if under(dir) {
 				return PidLock, true
 			}
@@ -1328,13 +1324,13 @@ func writesProbes(agentType string) bool {
 // probeDoor is the file tools' door for that type: fileDoor's answer when it
 // denies, else HelperWrite for a path probePath does not pass. A panic in
 // either denies.
-func probeDoor(path, cwd string, env func(string) string) (g Guard, ok bool) {
+func probeDoor(path, cwd string, env func(string) string, pidDir func() (string, error)) (g Guard, ok bool) {
 	defer func() {
 		if recover() != nil {
 			g, ok = HelperWrite, true
 		}
 	}()
-	if g, ok = fileDoor(path, cwd, env); ok {
+	if g, ok = fileDoor(path, cwd, env, pidDir); ok {
 		return g, ok
 	}
 	return HelperWrite, !probePath(path, env)

@@ -714,7 +714,7 @@ def scans(repo, r, s):
     return ""
 
 
-def turn(arg, root, dry=False):
+def turn(arg: str, root, dry: bool = False) -> tuple[str, int]:
     """One repo's turn: (its line, its code)."""
     name, step = os.path.basename(os.path.normpath(arg)) or "?", "repo"
     try:
@@ -783,7 +783,7 @@ def _install(arg, root, env, dry, text, code):
     return code
 
 
-def main(repos, root, env, dry=False, install=False):
+def main(repos: list[str], root, env, dry: bool = False, install: bool = False) -> int:
     """`gate publish`: each repo's line on stdout (and with `install` its install line), the
     first non-zero code."""
     sys.stdout.reconfigure(errors="backslashreplace")
@@ -809,7 +809,7 @@ def main(repos, root, env, dry=False, install=False):
     return first
 
 
-def after_land(repo, root, dry=False, install=False, env=None):
+def after_land(repo, root, dry: bool = False, install: bool = False, env=None) -> int:
     """`gate land --push`'s half after an ok land line: one turn, its line and code; with
     `install`, the install line after an ok one."""
     _clean_env()

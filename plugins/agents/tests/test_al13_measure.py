@@ -7,6 +7,7 @@ network is the script's own loopback listener. Line 9's `agentik` is a stand-in 
 PATH that prints what `cli.py`'s foreground `fanout --json` prints. Each class names its
 acceptance line. Stdlib, 3.9.
 """
+import io
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -517,6 +519,16 @@ class CardTest(Base):
 
 
 class CleanTest(Base):
+    def test_refusal_restores_callers_signal_handlers(self):
+        m = load_measure()
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        for sig, handler in saved.items():
+            self.addCleanup(signal.signal, sig, handler)
+        with mock.patch.object(m, "make_canary", side_effect=m.Refused("synthetic")):
+            rc = m.main(["--lane", sys.executable, "--budget-usd", "1"], err=io.StringIO())
+        self.assertEqual(rc, 2)
+        self.assertEqual({sig: signal.getsignal(sig) for sig in saved}, saved)
+
     def test_line8_after_a_run(self):
         """Line 8: after a run and after a failed run, nothing left behind."""
         got, lout, _o = self.pair("honest", "honest", "--budget-usd", "2.65", "--repeat", "1")
@@ -827,7 +839,7 @@ class CardTextTest(Base):
             self.assertNotIn(part, got.stdout, part)
         self.assertNotIn(self.home, got.stdout)
         self.assertNotIn("\r", got.stdout)
-        self.assertFalse([l for l in got.stdout.splitlines() if l.startswith("forged")])
+        self.assertFalse([line for line in got.stdout.splitlines() if line.startswith("forged")])
 
     def test_y2_a_plain_name_and_model_print_whole(self):
         """Y2: `name 1.2.3` prints whole, and a model id with digits, hyphens and a digit-dot-digit."""
@@ -853,8 +865,8 @@ class CardTextTest(Base):
                            ("m[1m]", "m[1m]"), (" m-1 ", "m-1"), ("m 1", "?"), ("1m", "?"),
                            ("m\x1b", "?"), ("m/x", "?"), ("", "?")):
             self.assertEqual(m.model_text(text), want, text)
-        m.SCRUB[:] = [("/made/home", "~")]
-        self.assertEqual(m.tool_text("x /made/home/acme 2.0"), "x ? 2.0")
+        scrub = [("/made/home", "~")]
+        self.assertEqual(m.tool_text("x /made/home/acme 2.0", scrub), "x ? 2.0")
 
 
 class ResultTest(Base):

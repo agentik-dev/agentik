@@ -325,8 +325,8 @@ class Gates(Base):
     PROSE = ("test_r8_checkout",)
 
     def lines(self, gates):
-        return [l.strip() for l in self.read(gates).splitlines()
-                if l.strip() and not l.startswith("#")]
+        return [line.strip() for line in self.read(gates).splitlines()
+                if line.strip() and not line.startswith("#")]
 
     def test_r8_checkout(self):
         repo = self.repo()

@@ -33,18 +33,16 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
-import threading
-import time
 
 from agentik_term import term
 
-from . import format2
+from . import format2, proc
+from .output import term_of
 from .common import VERSION, Refusal, bounded, git_top
-from .ledger import FormatRefusal, lint, locate
-from .speak import respeak_source
+from .ledger import FormatRefusal, lint, resolve_ledger
+from .speak import RespeakSource, respeak_source
 
 __all__ = ["cmd_doctor", "run_checks", "read_provider", "session_state", "in_range", "first_path", "MARKETPLACE",
            "PLUGIN", "TOOL", "OLD_MARKETPLACE", "OLD_PLUGIN", "ALIAS", "SESSION_STATE",
@@ -140,30 +138,8 @@ def first_output(argv, env):
 
     The pipe closes after TOOL_BYTES, so a child still writing ends on SIGPIPE; its
     session is killed past TOOL_TIMEOUT, and `subprocess.TimeoutExpired` propagates."""
-    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, env=env, start_new_session=True)
-    deadline = time.monotonic() + TOOL_TIMEOUT
-    got = []
-    reader = threading.Thread(target=lambda: got.append(child.stdout.read(TOOL_BYTES)),
-                              daemon=True)
-    reader.start()
-    reader.join(TOOL_TIMEOUT)
-    code = None
-    if not reader.is_alive():
-        child.stdout.close()
-        try:
-            code = child.wait(max(deadline - time.monotonic(), 0.01))
-        except subprocess.TimeoutExpired:
-            code = None
-    if code is None:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        child.wait()
-        reader.join(1)
-        raise subprocess.TimeoutExpired(argv, TOOL_TIMEOUT)
-    return code, got[0].decode("utf-8", errors="replace")
+    code, data = proc.read_output(argv, TOOL_TIMEOUT, limit=TOOL_BYTES, prefix=True, env=env)
+    return code, data.decode("utf-8", errors="replace")
 
 
 def first_path(*paths):
@@ -324,17 +300,12 @@ def check_ledger(ledger, cwd):
     ledger is asked for (id1 R1); warn: none at the git top; fail: a named ledger absent
     (F16), or the lint finds problems."""
     try:
-        path = locate(ledger, cwd)
+        ref = resolve_ledger(ledger, cwd)
+        path = ref.path
+        if ref.version == format2.FORMAT:
+            format2.require_folder(path, ledger)
+            return format2.doctor_line(path, cwd)
     except Refusal as exc:
-        if isinstance(exc, FormatRefusal):
-            try:
-                # d47 R10: a format-2 ledger has its check; c4 R1: a format-2 file with no
-                # decisions/ fails with the line the verbs give, not d45's
-                found = format2.located(ledger, cwd, refuse=True)
-            except Refusal as folderless:
-                return "fail", str(folderless)
-            if found is not None:
-                return format2.doctor_line(found, cwd)
         if ledger or isinstance(exc, FormatRefusal):  # d45 R4: a format it cannot read fails
             return "fail", str(exc)
         try:
@@ -351,7 +322,7 @@ def check_ledger(ledger, cwd):
     return "ok", "%s: %d entries, lint clean" % (found.path, len(found.entries))
 
 
-def respeak_line(found):
+def respeak_line(found: RespeakSource):
     """fk4 R6: (status, detail, source) of what `speak.respeak_source` found; `source`
     is None by the variable or for `respeak@agentik`, else its five keys."""
     root, kind, by = found["root"], found["kind"], found["by"]
@@ -360,7 +331,8 @@ def respeak_line(found):
                 else ("note", RESPEAK_ABSENT, None))
     if kind == "own" and root:
         return "ok", root, None
-    source = {key: found[key] for key in ("kind", "plugin", "root", "version", "declared")}
+    source = {"kind": kind, "plugin": found["plugin"], "root": root,
+              "version": found["version"], "declared": found["declared"]}
     declared = found["declared"]
     if root:
         return "ok", ("a folder a line of the suite's sources names" if kind == "folder" else
@@ -391,13 +363,16 @@ def check_respeak(env, into=None):
     return status, detail
 
 
-def run_checks(cwd=None, env=None, ledger=None, sources=None):
+CheckResult = tuple[str, str, str]
+
+
+def run_checks(cwd=None, env=None, ledger=None, sources=None) -> tuple[list[CheckResult], str]:
     """[(name, status, detail)] and the provider summary; `sources`, a dict, takes each
     check's `source` where it has one (fk4: respeak's)."""
     cwd = os.getcwd() if cwd is None else cwd
     env = os.environ if env is None else env
     provider = read_provider(env)
-    checks = [("python",) + check_python(env), ("tool",) + check_tool(env),
+    checks: list[CheckResult] = [("python",) + check_python(env), ("tool",) + check_tool(env),
               ("marketplace",) + check_marketplace(env), ("plugin",) + check_plugin(env),
               ("provider",) + check_provider(provider), ("ledger",) + check_ledger(ledger, cwd),
               ("respeak",) + check_respeak(env, sources)]
@@ -423,24 +398,6 @@ def remedy(name, status, detail):
     return None
 
 
-def _doctor_term(args, out, err):
-    """Return the active Term for doctor output, honoring injected streams and flags."""
-    existing = getattr(args, "_term", None)
-    if existing is not None:
-        return existing
-    flags = getattr(args, "_flags", None) or {}
-    return term.Term(
-        no_color=bool(flags.get("no_color")),
-        env=os.environ,
-        out=out,
-        err=err,
-        plain=bool(flags.get("plain")),
-        force_color=bool(flags.get("force_color")),
-        ascii_mode=bool(flags.get("ascii_mode")),
-        accessible=bool(flags.get("accessible")),
-    )
-
-
 def _reading_grade(failed, unknowns, warned):
     """Map check counts to Reading's overall health grade."""
     if failed:
@@ -453,7 +410,7 @@ def _reading_grade(failed, unknowns, warned):
 
 
 def cmd_doctor(args, out, err):
-    t = _doctor_term(args, out, err)
+    t = term_of(args, out, err)
     sources = {}
     checks, provider = run_checks(ledger=getattr(args, "ledger", None), sources=sources)
     statuses = [status for _, status, _ in checks]

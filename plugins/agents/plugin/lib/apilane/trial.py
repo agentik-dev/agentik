@@ -15,6 +15,8 @@ import re
 import shlex
 import stat
 
+from apilane.text import argv_text
+
 SUFFIX = "-trial"
 # design 3 F20 and the refuter's N5: no colour, no external diff, no text conversion, no renames
 DIFF = ("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
@@ -34,8 +36,6 @@ HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@ ?(.*)\Z", re.S)
 # before a built-in, so each trial merge defines `union` as git's own three-way text merge; it
 # lives on the command line, as `info/attributes` is the repository's, shared by every worktree.
 TEXT = "merge.union.driver=%s merge-file --marker-size=%%L %%A %%O %%B"
-# N4: a configured command a merge or a checkout can reach through an attributes file
-ROUTED = re.compile(r"^(merge\..+\.driver|filter\..+\.(clean|smudge|process))\Z", re.S | re.I)
 
 
 def _held(lock):
@@ -225,34 +225,20 @@ def routed(path):
     """The keys of any scope of the configuration git reads at `path` (system, global, local,
     worktree, includes) that name a merge driver or a filter's command (N4); `["unreadable"]`
     where git cannot list it."""
-    return _config_routes(path)
-
-
-def _config_routes(path):
-    """`routed`'s reading, which `write._routing` calls in a helper's settle, so that a patch of
-    `routed` reaches the trial alone."""
     from apilane import write as _write
-    rc, out, _e = _write.git(path, "config", "--includes", "--list", "-z")
-    if rc != 0:
-        return ["unreadable"]
-    keys = []
-    for entry in out.split(b"\0"):
-        key = entry.split(b"\n", 1)[0].decode("utf-8", "replace")
-        if key and ROUTED.match(key) and _write.shown(key) not in keys:
-            keys.append(_write.shown(key))
-    return keys
+    return _write.config_routes(path)
 
 
 def _taken(repo, tree, branch):
     """The trial's path or branch where either is there already, as `write.plan` reads one."""
     from apilane import write as _write
     trees = os.path.dirname(tree)
-    entries = _write._folded_entries(trees)
-    if os.path.lexists(tree) or _write._fold(branch) in entries:
-        return os.path.join(trees, entries.get(_write._fold(branch), branch))
-    branches = _write._folded_branches(repo)
-    if _write._branch_sha(repo, branch) is not None or _write._fold(branch) in branches:
-        return "branch " + branches.get(_write._fold(branch), branch)
+    entries = _write.folded_entries(trees)
+    if os.path.lexists(tree) or _write.fold_name(branch) in entries:
+        return os.path.join(trees, entries.get(_write.fold_name(branch), branch))
+    branches = _write.folded_branches(repo)
+    if _write.branch_sha(repo, branch) is not None or _write.fold_name(branch) in branches:
+        return "branch " + branches.get(_write.fold_name(branch), branch)
     return None
 
 
@@ -276,7 +262,7 @@ def screen(tree, repo, home, key, changed, ignored, swap=None):
     B4 as `commit_paths` reads it), and on a volume that folds case two of its names that fold
     alike, one of them changed, are `fold` (n307)."""
     from apilane import write as _write
-    bad = sorted(r for r in changed + ignored if _write._control(r))
+    bad = sorted(r for r in changed + ignored if _write.has_control(r))
     if bad:
         return "kind", bad
     strange, gits = _write.odd(tree, skip={r.rstrip("/") for r in ignored})
@@ -297,10 +283,10 @@ def screen(tree, repo, home, key, changed, ignored, swap=None):
         return "kind", kind
     if leak:
         return "leak", sorted(leak)
-    bad = _folded(tree, swap, changed) if swap and _write._folds(tree) else []
+    bad = _folded(tree, swap, changed) if swap and _write.folds_case(tree) else []
     if bad:
         return "fold", bad
-    bad = _write._swapped(tree, swap, sorted(changed), blobs) if swap else None
+    bad = _write.swapped_path(tree, swap, sorted(changed), blobs) if swap else None
     return ("kind", [bad]) if bad else (None, [])
 
 
@@ -309,8 +295,8 @@ def _folded(tree, commit, changed):
     `changed`, which a volume that folds case holds as one file."""
     from apilane import write as _write
     rc, out, _e = _write.git(tree, "ls-tree", "-r", "-z", "--name-only", commit)
-    def fold(name):     # review 1 B1: as APFS opens a name, each part (write._key)
-        return "/".join(_write._key(x) for x in name.split("/"))
+    def fold(name):     # review 1 B1: as APFS opens a name, each part (write.path_key)
+        return "/".join(_write.path_key(x) for x in name.split("/"))
     names = {}
     for n in out.split(b"\0") if rc == 0 else ():
         if n:
@@ -336,9 +322,9 @@ def _registered(repo, tree):
     if rc != 0:
         rc, out, _e = _write.git(repo, "worktree", "list", "--porcelain")
         sep = "\n"
-    want = {_write._fold(tree), _write._fold(os.path.realpath(tree))}
+    want = {_write.fold_name(tree), _write.fold_name(os.path.realpath(tree))}
     for line in out.decode("utf-8", "surrogateescape").split(sep) if rc == 0 else ():
-        if line.startswith("worktree ") and _write._fold(line[len("worktree "):]) in want:
+        if line.startswith("worktree ") and _write.fold_name(line[len("worktree "):]) in want:
             return True
     return False
 
@@ -350,7 +336,7 @@ def _left(repo, tree, branch):
     out = []
     if os.path.lexists(tree) or _registered(repo, tree):
         out.append("worktree")
-    if _write._branch_sha(repo, branch) is not None:
+    if _write.branch_sha(repo, branch) is not None:
         out.append("branch")
     return out
 
@@ -415,7 +401,7 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         rc, _o, err = _write.git(repo, "worktree", "add", "--no-checkout", "-b", name, tree,
                                  from_sha)
     if rc != 0:
-        why = _write._fatal(err) or "git exit %d" % rc
+        why = _write.git_error(err) or "git exit %d" % rc
         if "already exists" in why:     # review 1 note 4: git's own `taken` keeps its label
             return skip("taken", taken=why)
         return skip("worktree", error=why)   # n175: a refusal of another kind
@@ -429,11 +415,11 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
     keys = routed(tree)     # a conditional include reads the trial's own path and branch
     if keys:
         return skip("config", keys=keys)
-    _write._exclude(repo, os.path.relpath(tree, repo))
+    _write.exclude_worktree(repo, os.path.relpath(tree, repo))
     with _held(lock):
         rc, _o, err = _write.git(tree, *(NOREC + ("reset", "--hard", "-q", from_sha)))
     if rc != 0:
-        return skip("worktree", error=_write._fatal(err) or "git exit %d" % rc)
+        return skip("worktree", error=_write.git_error(err) or "git exit %d" % rc)
     seen = 0                # n299: the merges the last `routed` read saw
     for h in helpers:
         if halt():
@@ -473,7 +459,7 @@ def _merge_one(rec, tree, branch, lock):
     False where `merge --abort` failed."""
     from apilane import write as _write
     with _held(lock):
-        rc, _o, err = _write.git(tree, "-c", TEXT % shlex.quote(_write._git()),
+        rc, _o, err = _write.git(tree, "-c", TEXT % shlex.quote(_write.git_binary()),
                                  "-c", "branch.%s.mergeOptions=" % rec["branch"],
                                  *(MERGE + (branch,)))
     if rc == 0:
@@ -485,7 +471,7 @@ def _merge_one(rec, tree, branch, lock):
         aborted = _write.git(tree, *(NOREC + ("merge", "--abort")))[0] == 0
     c = {"branch": branch, "paths": paths}
     if not paths:
-        c["error"] = _write._fatal(err) or "git exit %d" % rc
+        c["error"] = _write.git_error(err) or "git exit %d" % rc
     rec["conflicts"].append(c)
     return aborted
 
@@ -528,17 +514,17 @@ def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):
     except _write.WriteError:
         return _verify("git")
     os.makedirs(run_dir, mode=0o700, exist_ok=True)
-    if not _v._acquire(ctx):
+    if not _v.acquire_check(ctx):
         return _verify(halt() or "stopped")
     try:
         # al24, phase 2: its events marked `trial`, the job-level view naming the command
-        started, told = _v.teller(ctx, run_dir, 1, lambda a: ctx.progress(
-            None, phase="trial", check=_v._shown(a)[:200]), trial=True, round=1)
-        results, code = _v._check_once(ctx, None, [list(a) for a in commands], tree, run_dir, 1,
-                                        started=started)
+        started, told, raised = _v.teller(ctx, run_dir, 1, lambda a: ctx.progress(
+            None, phase="trial", check=argv_text(a)[:200]), trial=True, round=1)
+        results, code = _v.check_once(ctx, None, [list(a) for a in commands], tree, run_dir, 1,
+                                        started=started, raised=raised)
         told(results)
     finally:
-        _v._release(ctx)
+        _v.release_check(ctx)
     if any(r.get("cut") == "leak" for r in results):
         return _verify("state:leak", 1, results)
     if halt() or any(r.get("cut") == "stopped" for r in results):

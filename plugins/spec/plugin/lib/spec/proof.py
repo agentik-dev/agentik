@@ -10,7 +10,9 @@ import argparse
 
 import reqlint
 
-from . import environment, eventlog, milestone, store, trace
+from . import environment
+
+from . import eventlog, milestone, store, trace
 
 
 class _Usage(Exception):

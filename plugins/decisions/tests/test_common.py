@@ -1,5 +1,6 @@
 """The shared helpers: the bounded child (ADV6-6), the git top, the one-rename write."""
 
+import ast
 import os
 import shutil
 import stat
@@ -7,12 +8,32 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from unittest import mock
 
-from decisions import common
+from decisions import common, proc, selector, speak
 from decisions.common import Refusal
 from tests._timing import scaled
 from tests.hermetic import Hermetic
+
+
+class Dependencies(Hermetic):
+    def test_parsers_and_log_do_not_import_verbs(self):
+        root = Path(common.__file__).parent
+        allowed = {"common", "syntax", "vocab", "adr", "questions", "ledger", "legacy"}
+        for name in ("syntax", "questions", "ledger", "adr", "legacy", "adrlog"):
+            with self.subTest(module=name):
+                source = (root / (name + ".py")).read_text(encoding="utf-8")
+                imports = set()
+                for node in ast.walk(ast.parse(source)):
+                    if isinstance(node, ast.ImportFrom) and node.level:
+                        if node.module:
+                            imports.add(node.module)
+                        else:
+                            imports.update(alias.name for alias in node.names)
+                self.assertLessEqual(imports, allowed)
+                if name == "questions":
+                    self.assertNotIn("ledger", imports)
 
 
 class Bounded(Hermetic):
@@ -41,8 +62,49 @@ class Bounded(Hermetic):
     def test_bounded_returns_the_output(self):
         self.assertEqual(common.bounded(["/bin/echo", "x"], 5), (0, "x\n"))
 
+    def test_bounded_decodes_both_streams(self):
+        argv = ["/bin/sh", "-c", r"printf '\377'; printf 'error\r\n' >&2; exit 3"]
+        self.assertEqual(common.bounded_err(argv, 5), (3, "\ufffd", "error\n"))
+
+    def test_binary_output_at_limit(self):
+        argv = ["/bin/sh", "-c", r"printf '\377\r\n'"]
+        self.assertEqual(proc.read_output(argv, 5, limit=3), (0, b"\xff\r\n"))
+
+    def test_prefix_may_end_before_eof(self):
+        argv = ["/bin/echo", "long"]
+        self.assertEqual(proc.read_output(argv, 5, limit=2, prefix=True), (0, b"lo"))
+
+    def test_complete_reply_must_fit(self):
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            proc.read_output(["/bin/echo", "long"], 5, limit=4)
+
     def test_outside_a_work_tree_is_none(self):
         self.assertIsNone(common.git_top(self.tmp))
+
+
+class Config(Hermetic):
+    def test_selector_and_renderer_respect_worktree_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            checkout = root / "checkout"
+            sub = checkout / "sub"
+            sub.mkdir(parents=True)
+            (checkout / ".git").touch()
+            (root / speak.CONFIG).mkdir(parents=True)
+            with mock.patch.object(speak, "git_top", return_value=str(checkout)) as top:
+                self.assertIsNone(selector.respeak_config(sub))
+                top.assert_not_called()
+                self.assertIsNone(speak.repo_config(sub))
+                config = checkout / speak.CONFIG
+                config.mkdir(parents=True)
+                self.assertEqual(selector.respeak_config(sub), str(config))
+                self.assertEqual(speak.repo_config(sub), str(config))
+
+    def test_unrelated_git_top_does_not_expand_search(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / speak.CONFIG).mkdir(parents=True)
+            self.assertIsNone(speak.config_under(root / "sub", root / "other"))
 
 
 class Write(Hermetic):

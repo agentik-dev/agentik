@@ -479,8 +479,8 @@ class Unrunnable(Plug):
         import io
         from unittest import mock
         from decisions import cli, common, plug
-        cases = ((mock.patch.object(plug, "locate", side_effect=PermissionError(13, "denied",
-                                                                                "/x/DECISIONS.md")),
+        cases = ((mock.patch.object(plug, "resolve_ledger",
+                                    side_effect=PermissionError(13, "denied", "/x/DECISIONS.md")),
                   ["describe", "config", "--json"], "agentik.config/1", "unreadable"),
                  (mock.patch.object(plug, "settings", side_effect=UnicodeDecodeError(
                      "utf-8", b"\xff", 0, 1, "invalid start byte")),

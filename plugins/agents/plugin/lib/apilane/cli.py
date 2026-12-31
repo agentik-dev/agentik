@@ -424,7 +424,7 @@ def _stamp():
 
 
 def fanout(rest, roots, lane, parts, stdin, stdout, err, child=None, t=None):
-    from apilane import messages, report, runs
+    from apilane import messages
     if rest[:1] in (["--help"], ["-h"], ["help"]):
         if isinstance(stdout, Shut):
             err(messages.say("fanout.help"))
@@ -573,7 +573,7 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
         raise Usage()
     budget = None
     if "--budget-usd" in got:
-        budget = _jobs._value("--budget-usd", got["--budget-usd"], float)
+        budget = _jobs.option_value("--budget-usd", got["--budget-usd"], float)
         if budget <= 0:
             raise _jobs.JobError("job.shape", field="budget_usd", why="range")
     prompt = None
@@ -642,7 +642,7 @@ def _resume_lines(info):
 
 def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_json, detach,
              resumed=None, words=None):
-    from apilane import messages, report, runs  # noqa: F401 -- as `fanout` imported them
+    from apilane import messages, runs
     if getattr(job, "providers", None) is None and (
             resumed is not None or runs.adopted(roots, job.id, stdout)):
         # R27: the parent that showed this job, or the run it resumes, named no provider
@@ -776,7 +776,7 @@ def _prompt_file(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > runs.OWN_MAX:
             return None
-        with os.fdopen(os.dup(fd), "rb") as fh:
+        with os.fdopen(fd, "rb", closefd=False) as fh:
             raw = fh.read(runs.OWN_MAX + 1)
         return raw.decode("utf-8") if len(raw) <= runs.OWN_MAX else None
     except (OSError, ValueError):
@@ -1038,8 +1038,8 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
             return 0
         if done:
             text = _text(log).rstrip("\n")
-            if lost or any(l.get("kind") == "reserve" and l.get("pid") == kid.pid
-                   for l in runs.usage(roots, job.id)):
+            if lost or any(row.get("kind") == "reserve" and row.get("pid") == kid.pid
+                           for row in runs.usage(roots, job.id)):
                 said = messages.say("detach.lost", id=job.id, budget_usd=budget, free=free)
                 err(said)
                 if text:
@@ -1056,7 +1056,7 @@ def detach_run(job, roots, stdout, err, as_json, child=None, started=None, notes
             if as_json:     # n213: the child's last line is what it said; n375: `exit` is the
                 # child's return code here, not the verb's, which is 2 for 0, else 128 - rc below 0
                 # (n392: above 0 the verb returns rc itself, so the two agree)
-                said = ([l for l in text.split("\n") if l.strip()] or [""])[-1]
+                said = ([line for line in text.split("\n") if line.strip()] or [""])[-1]
                 fanout_error(stdout, "detach.ended", {"id": job.id, "exit": rc}, text=(
                     "fan-out %s: its process ended (exit %s) before its start record; nothing is "
                     "reserved.%s" % (job.id, rc, " It said: " + said if said else "")))
@@ -1228,13 +1228,11 @@ def run_verbs(picked, roots, parts, stdout, err):
         return watch(roots, word, since, session, as_json, parts, stdout, err)
     try:
         if verb == "status":
-            rows = runs.status(roots, word, every_run=every, session=session, alive=parts.alive)
-            if word is not None:    # al24 R5, R8: each helper of the job named
-                for r in rows:
-                    r["helpers"] = runs.helpers_of(roots, r["id"], alive=parts.alive)
-                    # phase 2: an ended job's `overlap` and `trial` (al23), where it holds them
-                    end = (runs.read(roots, r["id"]) or {}).get("end") or {}
-                    r.update((k, end[k]) for k in ("overlap", "trial") if k in end)
+            if word is not None:
+                detail, run_rec = runs.named_status(roots, word, session=session, alive=parts.alive)
+                rows = [detail]
+            else:
+                rows = runs.status(roots, None, every_run=every, session=session, alive=parts.alive)
             if as_json:
                 stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": True, "tool": "agents",
                                          "running": sum(len(r["running"]) for r in rows),
@@ -1251,8 +1249,7 @@ def run_verbs(picked, roots, parts, stdout, err):
                         for line in messages.overlap_lines(r) + messages.trial_lines(r):
                             stdout.write("  " + line + "\n")
                     if word is not None:
-                        run_rec = runs.read(roots, r["id"])
-                        for s in (runs.failed_shards(roots, run_rec) if run_rec else []):
+                        for s in runs.failed_shards(roots, run_rec):
                             stdout.write("  " + messages.shard(_shard(s), s.get("write")) + "\n")
             stdout.flush()
             return 0
@@ -1261,12 +1258,7 @@ def run_verbs(picked, roots, parts, stdout, err):
                 res = runs.wait(roots, word, session=session, timeout=timeout, alive=parts.alive)
             except KeyboardInterrupt:
                 # n267: a ^C ends the wait as it ends `watch`: by the signal, no traceback
-                try:
-                    signal.signal(signal.SIGINT, signal.SIG_DFL)
-                    os.kill(os.getpid(), signal.SIGINT)
-                except (OSError, ValueError):   # not the main thread: the code the shell reads
-                    pass
-                return 130
+                return _reraise_sigint()
         else:
             res = runs.stop(roots, word, session=session, alive=parts.alive)
     except runs.RunError as e:
@@ -1326,6 +1318,15 @@ def _line_out(stdout, text):
             signal.raise_signal(signal.SIGINT)
 
 
+def _reraise_sigint():
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGINT)
+    except (OSError, ValueError):   # off the main thread, return the shell's code
+        pass
+    return 130
+
+
 def watch(roots, word, since, session, as_json, parts, stdout, err):
     """`fanout watch` (al24 R7): one line an event, flushed; `wait`'s exit codes at the end."""
     from apilane import messages, progress, runs
@@ -1369,12 +1370,7 @@ def watch(roots, word, since, session, as_json, parts, stdout, err):
             stdout.flush()
         except (OSError, ValueError):
             pass
-        try:
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            os.kill(os.getpid(), signal.SIGINT)
-        except (OSError, ValueError):   # not the main thread: the code the shell would read
-            pass
-        return 130
+        return _reraise_sigint()
     return 1
 
 
@@ -1559,7 +1555,7 @@ def _gated(roots):
     path = os.path.join(roots.home, ".claude", "edit-gates")
     try:
         with open(path, encoding="utf-8") as fh:
-            lines = [l.strip() for l in fh]
+            lines = [line.strip() for line in fh]
     except (OSError, UnicodeDecodeError):
         return False, path
     shown = "~" + roots.config[len(roots.home.rstrip("/")):]
@@ -1575,7 +1571,7 @@ def _live(roots):
     except OSError:
         return found
     for s in sessions:
-        for _path, rec in report._records(os.path.join(base, s)):
+        for _path, rec in report.records(os.path.join(base, s)):
             if not rec.get("ended"):
                 found.append({"fanout": rec.get("fanout"), "pid": rec.get("pid"), "session": s})
     return found
@@ -1813,26 +1809,10 @@ def doctor_block(roots, lane, parts):
          if old_forward() else []))
 
 
-def _closed_pipe(run):
-    """`run()`'s code, or 141, the shell's code for a closed pipe, where stdout's reader has left
-    (packet ux12-agents-verbs R3): stdout then points at the null device, so the exit's flush
-    says nothing. A stdout closed at start (`>&-`) is None, left as Python leaves it, so the
-    entry's own code stands (review 1's F1). No traceback; SIGPIPE keeps Python's ignore, so a
-    socket's closed peer stays an exception."""
-    try:
-        try:
-            return run()
-        finally:
-            if sys.stdout is not None:      # None where fd 1 was closed at start (`>&-`)
-                sys.stdout.flush()
-    except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 141
-
-
 def entry(argv):
     """The dispatcher's way in: `main` under the closed-pipe catch."""
-    return _closed_pipe(lambda: main(argv))
+    from agents_common import closed_pipe
+    return closed_pipe(lambda: main(argv))
 
 
 if __name__ == "__main__":

@@ -64,8 +64,8 @@ class Base(Repo, test_new.Base):
                     if b.number == number)
 
     def bases(self):
-        return [l for l in self.read(self.questions).splitlines()
-                if l.startswith("<!-- decisions: base ")]
+        return [line for line in self.read(self.questions).splitlines()
+                if line.startswith("<!-- decisions: base ")]
 
     def refused(self, argv, *named):
         before = sha(self.ledger), sha(self.questions)

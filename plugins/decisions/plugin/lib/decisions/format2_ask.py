@@ -28,6 +28,7 @@ import json
 import os
 
 from . import ask, format2, format2_prefs, preferences, questions, selector
+from . import common
 from .common import Refusal, read_text, records_of
 from .ledger import display
 
@@ -54,11 +55,7 @@ PREFERENCE_OPTIONS = (
 
 def draft_numbers(folder):
     """The numbers of the files in `proposed/` named as ADRs, sorted, each once."""
-    place = os.path.join(folder, format2.DRAFTS)
-    names = sorted(os.listdir(place)) if os.path.isdir(place) else ()
-    return sorted({int(format2.LEADING.match(name).group(1)) for name in names
-                   if format2.adrlog.ADR_FILE.match(name)
-                   and os.path.isfile(os.path.join(place, name))})
+    return sorted(format2.draft_index(folder))
 
 
 def ready(path, numbers, err):
@@ -71,28 +68,14 @@ def ready(path, numbers, err):
             err.write("ask: no draft is asked, since the folder fails the lint: %s; "
                       "`agentik decisions render --check` lists every problem\n" % problems[0])
         return None
-    date = ask.today()
-    taken, batch = [], None
-    # d67a r1 N4: a conversion draft, of an ADR whose status is imported, is asked by
-    # `convert N --preview` in d67c, so it is passed over with no line
-    imported = {parsed.number for _name, _text, parsed
-                in format2.adrlog._files(format2.folder_of(path))
-                if isinstance(parsed, format2.adr.Adr) and parsed.status == "imported"}
-    for number in numbers:
-        if number in imported:
-            continue
-        try:
-            trial = format2.Batch(path, taken + [number], "ask", date)
-        except Refusal as exc:
-            err.write("ask: draft ADR %d is not asked: %s\n" % (number, exc))
-            continue
-        if trial.refusals:
-            err.write("ask: draft ADR %d is not asked: %s\n" % (number, " ".join(
-                trial.refusals)))
-            continue
-        taken.append(number)
-        batch = trial
-    return batch
+    if not numbers:
+        return None
+
+    def skip(number, reason):
+        err.write("ask: draft ADR %d is not asked: %s\n" % (number, reason))
+
+    batch = format2.Batch(path, numbers, "ask", common.today_iso(), on_skip=skip)
+    return batch if batch.items else None
 
 
 def accept_question(text, fmt="claude"):
@@ -141,8 +124,8 @@ def _preferences(path, home, named, err):
         found = format2_prefs.departures(path, state, "ask")
     except (preferences.Unreadable, Refusal) as exc:
         if named:
-            raise Refusal("ask: %s" % format2_prefs._bare(str(exc), "ask"))
-        err.write("ask: no preference is asked: %s\n" % format2_prefs._bare(str(exc), "ask"))
+            raise Refusal("ask: %s" % format2_prefs.bare_message(str(exc), "ask")) from exc
+        err.write("ask: no preference is asked: %s\n" % format2_prefs.bare_message(str(exc), "ask"))
         return []
     if named:
         missing = [ident for ident in named if ident not in found]

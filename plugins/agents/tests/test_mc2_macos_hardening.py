@@ -261,7 +261,7 @@ class SweepTest(MacCase):
         run_dir = self.home.mkdir("state", "run-pin")
         old = pin.run([[PY, "-I", "-S", "-c", "print('same')"]], worktree=self.wt, run_dir=run_dir,
                       dirs=[], wall_sec=30, memory_mb=1024, round_no=1, home=self.home.root,
-                      path="/usr/bin:/bin", grace_sec=1)[0]
+                      path="/usr/bin:/bin", grace_sec=1, python=probe.launch_python())[0]
         self.assertEqual(sorted(rec), sorted(list(old) + ["swept"]))
         for k in old:
             if k == "log":

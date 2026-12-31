@@ -324,7 +324,7 @@ class TheRefusals(Temp):
                                                    "admin-socket.md"))
         self.refused(["accept", "2", "--source", SOURCE], 2, "spec record 1: one number names")
         self.assertEqual(speclog.check_accept(
-            speclog._fold({2: rec.parse(self.read("spec", "0002-stray.md")
+            speclog.fold_events({2: rec.parse(self.read("spec", "0002-stray.md")
                                         .replace("spec: 1", "spec: 2")
                                         .replace("record 1:", "record 2:")
                                         .replace("- 1.", "- 2."))}, []),
@@ -820,7 +820,7 @@ class TheSurface(Temp):
             events.append(speclog.record("accept", records[n], text, DATE, "s"))
         self.write("spec/log.jsonl", "".join(speclog.line(e) + "\n" for e in events))
         self.write("SPEC.md", speclog.live_view("---\nformat: spec/1\n---\n",
-                                                speclog._fold(records, events)))
+                                                speclog.fold_events(records, events)))
         cpu = children_cpu()
         p = self.run_tool("render", "--check")
         took = children_cpu() - cpu
@@ -829,6 +829,16 @@ class TheSurface(Temp):
 
 
 class TheParserAndTheLog(unittest.TestCase):
+    def test_store_callers_can_catch_batch_and_adoption_refusals(self):
+        from spec import accept, adopt
+        with self.assertRaises(store.Refusal) as repeated:
+            accept.Cut(None, [1, 1], [])
+        self.assertEqual(repeated.exception.exit, 1)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(store.Refusal) as missing:
+                adopt.read(os.path.join(folder, "missing"))
+        self.assertEqual(missing.exception.code, "bad_export")
+
     TEXT = ("---\nspec: 3\ntitle: T\nstatus: proposed\narea: A\ndate: 2026-12-01\n---\n"
             "# Spec record 3: T\n\n## Statements\n- 3.1 `x` MUST hold.\n")
 
@@ -892,7 +902,7 @@ class TheParserAndTheLog(unittest.TestCase):
             "- 2.1 `x` MUST hold.\n", "- 2.1 `x` MUST hold. (rewords 1.1)\n- retires 1.2\n"))
         events = [speclog.record("accept", one, "a", DATE), speclog.record("accept", two, "b",
                                                                             DATE)]
-        state = speclog._fold({1: one, 2: two}, events)
+        state = speclog.fold_events({1: one, 2: two}, events)
         self.assertEqual(speclog.resolve("1.1", state), {"2.1"})
         self.assertEqual(speclog.resolve("1.2", state), set())
         self.assertEqual(speclog.resolve(1, state), {"2.1"})

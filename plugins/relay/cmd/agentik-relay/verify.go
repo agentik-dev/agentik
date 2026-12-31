@@ -61,7 +61,9 @@ func doctorVerify(dir, line string, asJSON bool, stdout, stderr io.Writer) int {
 		}
 		switch {
 		case asJSON:
-			writeJSON(stdout, rep)
+			if !writeJSON(stdout, stderr, rep) {
+				return exitUsage
+			}
 		case err != nil:
 			fmt.Fprintf(stderr, "relay doctor --verify: %v\n", err)
 		default:

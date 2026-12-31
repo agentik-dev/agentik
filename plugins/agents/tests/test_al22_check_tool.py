@@ -7,6 +7,7 @@ server is the lane's own body run by this interpreter's system twin, the CLI is 
 `fake-claude` against the probe's loopback stub, every repo a throwaway, every key made up and
 the wall a list's copy. Stdlib, 3.9.
 """
+import ast
 import json
 import os
 import shutil
@@ -34,7 +35,7 @@ from apilane import stubapi  # noqa: E402
 from apilane import types as T  # noqa: E402
 
 FAKE = os.path.join(HERE, "fake-claude")
-PY = P._launch_python()
+PY = P.launch_python()
 sh, ok_txt, put = al21b.sh, al21b.ok_txt, al21b.put
 TOOLREC = {"ok": True, "restricted": None, "format": "stream-json",     # al24 R4
            "writer": {"checks": [{"name": "checktool", "ok": True, "detail": "made up"}],
@@ -104,7 +105,7 @@ class Tool(al21b.Checks):
             self.kw[(n, turn)], self.prompts[(n, turn)] = k, shard.prompt
             run_dir = os.path.join(self.roots.state, "runs", run)
             os.makedirs(run_dir, exist_ok=True)
-            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            RUN.write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
             h = self.helpers[(n, turn)] = Helper(k, run_dir)
             script(h, n, turn)
             return al9b.ShardResult(shard.label, shard.type, state, 0.01, False, None, None, "m")
@@ -189,6 +190,18 @@ class ServerTest(unittest.TestCase):
         got = self.hear()
         self.assertEqual((got["id"], got["result"]["content"][0]["text"], got["result"]["isError"]),
                          (7, "the lane's", True))
+
+
+class EmbeddedPrograms(unittest.TestCase):
+    def test_python_floor(self):
+        from apilane import check
+        for name, body in (("server", CT.SERVER), ("watcher", RUN.WATCHER), ("check", check.BODY),
+                           ("launcher", P._LAUNCH), ("inside", P._CHECK_INSIDE)):
+            with self.subTest(name=name):
+                ast.parse(body, filename=name, feature_version=(3, 9))
+
+    def test_direct_shell(self):
+        subprocess.run(["/bin/sh", "-n"], input=P._DIRECT_SH, text=True, check=True)
 
 
 # -- 2: the lane's side, alone --------------------------------------------------------------------

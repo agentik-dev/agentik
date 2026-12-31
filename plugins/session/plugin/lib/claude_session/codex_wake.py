@@ -139,7 +139,7 @@ def ended(env, payload):
     with codex_chain.transition(folder, LOCK_WAIT):
         current(folder, name, gen, payload.get("cwd") or os.getcwd(), resolver.state_dir(env),
                 env.get(LAUNCH_VAR))
-        store._write_private(folder / IDLE, json.dumps(idle))
+        store.write_private(folder / IDLE, json.dumps(idle))
 
 
 def offer(state, name, gen, cwd, issued):
@@ -161,7 +161,7 @@ def _refuse(folder, tag, reason, turn):
     doc = {"digest": tag, "reason": reason, "at": time.time(),
            "turn": turn if isinstance(turn, str) and _ID.match(turn) else None}
     with suppress(OSError, ValueError):
-        store._write_private(folder / REFUSED, json.dumps(doc))
+        store.write_private(folder / REFUSED, json.dumps(doc))
 
 
 def submitted(env, payload):
@@ -327,7 +327,7 @@ class Offers:
             try:
                 for old in (ACCEPTED, REFUSED):
                     (chain.home / old).unlink(missing_ok=True)
-                store._write_private(chain.home / OFFER, json.dumps(sent))
+                store.write_private(chain.home / OFFER, json.dumps(sent))
             except OSError:
                 return None
         finally:
@@ -357,7 +357,7 @@ class Offers:
             from . import waiter
             had = waiter._wakes(chain.state, sent["checkout"], sent["thread"])
             with suppress(OSError):
-                store._write_private(waiter._wakes_file(chain.state, sent["checkout"], sent["thread"]),
+                store.write_private(waiter._wakes_file(chain.state, sent["checkout"], sent["thread"]),
                                      json.dumps({"session": sent["thread"], "at": sorted(had["at"]),
                                                  "ids": sorted(had["ids"] - set(sent["ids"]))}))
             return f"the wake was refused ({str(refused.get('reason'))[:120]}); one more in a minute"

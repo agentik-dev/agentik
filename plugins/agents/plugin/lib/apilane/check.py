@@ -72,7 +72,6 @@ returned. On a hit the record reads `cut` `leak`, with no tail and no log.
 """
 
 import atexit
-import errno
 import json
 import os
 import platform
@@ -88,6 +87,8 @@ import sys
 import tempfile
 import threading
 import time
+
+from apilane.fs import launch_python, write_all
 
 CUTS = ("wall", "memory", "stopped", "leak")
 # The check's own folders under `<run>/check`, and the variable each is.
@@ -208,7 +209,7 @@ def lane_path(path=None):
     return out
 
 
-def _shown(argv):
+def shown_command(argv):
     try:
         return " ".join(str(a) for a in argv)
     except TypeError:
@@ -232,28 +233,28 @@ def resolve(argv, path, home):
         raise CheckError("check.command", command="[]", why="an empty command")
     for a in argv:
         if not isinstance(a, str):
-            raise CheckError("check.command", command=_shown(argv),
+            raise CheckError("check.command", command=shown_command(argv),
                              why="an argument that is no string")
         if "\0" in a:
-            raise CheckError("check.command", command=_shown(argv),
+            raise CheckError("check.command", command=shown_command(argv),
                              why="an argument that holds a NUL")
         raw = _encoded(a)
         if raw is None:
-            raise CheckError("check.command", command=_shown(argv),
+            raise CheckError("check.command", command=shown_command(argv),
                              why="an argument the file system's encoding cannot encode")
         if len(raw) > WORD_MAX:
-            raise CheckError("check.command", command=_shown(argv)[:200],
+            raise CheckError("check.command", command=shown_command(argv)[:200],
                              why="an argument of more than %d bytes" % WORD_MAX)
     first = argv[0]
     if not first:
-        raise CheckError("check.command", command=_shown(argv), why="an empty first word")
+        raise CheckError("check.command", command=shown_command(argv), why="an empty first word")
     if os.path.isabs(first):
         real = os.path.realpath(first)
         if not _runnable(real):
-            raise CheckError("check.command", command=_shown(argv),
+            raise CheckError("check.command", command=shown_command(argv),
                              why="not an executable regular file")
     elif "/" in first:
-        raise CheckError("check.command", command=_shown(argv),
+        raise CheckError("check.command", command=shown_command(argv),
                          why="a relative path; name an absolute path or a bare name")
     else:
         real = None
@@ -263,13 +264,13 @@ def resolve(argv, path, home):
                 real = os.path.realpath(cand)
                 break
         if real is None:
-            raise CheckError("check.command", command=_shown(argv),
+            raise CheckError("check.command", command=shown_command(argv),
                              why="not found on the lane's PATH")
     from apilane import wall
     try:
         folder = wall.check_dirs([os.path.dirname(real)], home=home)[0]
     except wall.WallError as e:
-        raise CheckError("check.command", command=_shown(argv),
+        raise CheckError("check.command", command=shown_command(argv),
                          why="its folder %s" % (e.fields.get("why") or e.code))
     return [real] + list(argv[1:]), folder
 
@@ -595,15 +596,12 @@ def _write_log(path, data):
     tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        view = memoryview(bytes(data))
-        while view:
-            n = os.write(fd, view)
-            view = view[n:]
-    finally:
-        os.close(fd)
-    try:
+        try:
+            write_all(fd, data)
+        finally:
+            os.close(fd)
         os.replace(tmp, path)
-    except OSError:
+    except BaseException:
         os.unlink(tmp)
         raise
 
@@ -807,7 +805,7 @@ def _one(argv, *, cmd, worktree, log_path, wall_sec, memory_mb, key, stop, grace
         if getattr(e, "filename", None) == worktree:
             raise CheckError("check.folder", path=worktree,
                              why="the worktree cannot be entered: %s" % (e.strerror or e))
-        raise CheckError("check.command", command=_shown(argv)[:200],
+        raise CheckError("check.command", command=shown_command(argv)[:200],
                          why="it could not be started: %s" % (getattr(e, "strerror", None) or e))
     pg, marked = proc.pid, held
     try:
@@ -877,7 +875,7 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     `write` after the worktree and `<run>/check`, so the `.git`, state and secret rules still win.
     `started`, where given, is called at each command's start with its number (from 1) and its
     argv (al24 review 1 B6); a fault of it never stops the check."""
-    from apilane import probe, run as _run, wall
+    from apilane import run as _run, wall
     if wrap is None:
         wrap = wall.wrap
     if home is None:
@@ -955,7 +953,7 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     words = []
     for name, value in variables(check_dir, entries, extra):
         words += [name, value]
-    py = python or probe._launch_python()
+    py = python or launch_python()
     popen_env = {"PATH": ":".join(entries) or "/usr/bin:/bin"}     # as `exec_bytes` counts it
     # mc2: a fresh tag a command, where the call is to macOS's own wall
     tagged = sys.platform == "darwin" and wrap is wall.wrap
@@ -978,7 +976,7 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
         # the argv `exec` gets, held under the kernel's bound before anything runs (B3)
         size = exec_bytes(argv, words=words, python=py, entries=entries, wall=cmd[3:])
         if size > ARG_ROOM:
-            raise CheckError("check.command", command=_shown(argv)[:200],
+            raise CheckError("check.command", command=shown_command(argv)[:200],
                              why="%d bytes of argv and variables, past the system's limit of %d"
                              % (size, ARG_ROOM))
         return cmd
@@ -988,7 +986,7 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
         try:
             cmds.append(build(argv, folder, n))
         except CheckError as e:
-            e.fields.update(number=n, command=_shown(argv)[:200], ran=0)
+            e.fields.update(number=n, command=shown_command(argv)[:200], ran=0)
             e.records = []
             raise
     # every refusal is above, but a swapped folder's; the lane makes folders only from here
@@ -1045,7 +1043,7 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
             except CheckError as e:
                 # al21b N1, N4: the refusal names the command by number and by its argv, says how
                 # many ran, and carries the records of those that did
-                e.fields.update(number=n, command=_shown(argv)[:200], ran=n - 1)
+                e.fields.update(number=n, command=shown_command(argv)[:200], ran=n - 1)
                 raise
             out.append(rec)
             if rec["cut"] or rec["exit"] != 0:
@@ -1067,10 +1065,10 @@ SHOWN_BYTES = 200
 
 
 def shown_bytes(argv, limit=SHOWN_BYTES):
-    """`_shown(argv)` cut at `limit` bytes of UTF-8 on a character boundary (al28 review 1 N4);
+    """`shown_command(argv)` cut at `limit` bytes of UTF-8 on a character boundary (al28 review 1 N4);
     a lone surrogate is shown as its escape (n296), whole or not at all (n326)."""
     out, size = [], 0
-    for ch in _shown(argv):
+    for ch in shown_command(argv):
         piece = ch.encode("utf-8", "backslashreplace")
         size += len(piece)
         if size > limit:
@@ -1214,6 +1212,7 @@ def _group_runs(top):
 # n297: `[tree, top, scan]` of the placeholders the last start left, for the next start of `tree`
 _KEPT = []
 _KEPT_LOCK = threading.Lock()
+_EXIT_REGISTERED = False
 
 
 def _scan(worktree):
@@ -1249,19 +1248,20 @@ def _take(tree):
 
 
 def _keep(tree, top, scan):
+    global _EXIT_REGISTERED
     with _KEPT_LOCK:
+        if not _EXIT_REGISTERED:
+            atexit.register(drop_kept)
+            _EXIT_REGISTERED = True
         old = list(_KEPT)
         _KEPT[:] = [tree, top, scan]
     if old:
         _remove(old[1])
 
 
-def _drop_kept():
+def drop_kept():
     """N297: the kept folder removed; run at the process's exit."""
     _take(None)
-
-
-atexit.register(_drop_kept)
 
 
 def _remove(top, say=True):

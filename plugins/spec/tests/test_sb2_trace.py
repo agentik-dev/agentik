@@ -14,7 +14,6 @@ import time
 import unittest
 from unittest import mock
 
-import spec
 from spec import gherkin, trace
 from spec import record as adr
 from spec import speclog as adrlog

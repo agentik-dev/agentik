@@ -315,7 +315,7 @@ class Serve(object):
                 raise OSError("the tool's folder is no folder")
             from apilane import run as _run
             path = os.path.join(self.run_dir, CONFIG)
-            _run._write_json(path, config(python=self.python, tool_dir=os.path.realpath(self.dir),
+            _run.write_json(path, config(python=self.python, tool_dir=os.path.realpath(self.dir),
                                           shown=self.shown, cap_sec=self.cap_sec))
             with self.lock:
                 self.calls, self.expected, self.seen = 0, 1, set()

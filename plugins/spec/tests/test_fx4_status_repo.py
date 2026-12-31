@@ -18,7 +18,7 @@ import unicodedata
 from spec import record, speclog, store
 from tests import states_fixture
 from tests.sb2_fixture import make
-from tests.test_s2_intake import desk, file_of
+from tests.test_s2_intake import file_of
 from tests.test_s4d_status_json import KEY, Status, with_lists
 from tests.test_s4d_status_page import doc, section
 

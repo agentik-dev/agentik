@@ -15,6 +15,7 @@ machine: the stub binds loopback, and NetTest's one outside connect runs only in
 import importlib
 import json
 import os
+from pathlib import Path
 import shutil
 import socket
 import stat
@@ -778,7 +779,7 @@ class ProbeArgvTest(ProbeCase):
                 os.unlink(os.path.join(rec_dir, name))
             self.probe.run(claude=claude, roots=self.roots, build_argv=b_argv,
                            build_env=b_env, wrap=wrap)
-            (seen,) = [json.load(open(os.path.join(rec_dir, n))) for n in os.listdir(rec_dir)]
+            (seen,) = [json.loads(Path(rec_dir, n).read_bytes()) for n in os.listdir(rec_dir)]
             got = {kind: (kw, out) for kind, kw, out in calls}
             self.assertEqual(seen["argv"], got["wrap"][1])
             env = {k: v for k, v in seen["env"].items() if k not in MACOS_ADDS}

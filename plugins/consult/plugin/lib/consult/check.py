@@ -13,15 +13,13 @@ and a wall, after which the group is killed. No file of the repo under review is
 executed, and nothing is written.
 """
 
-import os
 import shlex
-import shutil
 import io
 from subprocess import TimeoutExpired as Timeout
 
 from agentik_term import term
 
-from . import discover, gaps, inprocess, proc, table
+from . import discover, gaps, inprocess, proc, table, tools
 from .activity import activity
 
 OUT_BYTES = 1 << 20
@@ -52,38 +50,6 @@ def row(repo, run, status, detail, remedy=None, line=None, command=None, kind=No
     return {"name": "%s %s" % (run.checker, shown), "status": status, "detail": detail,
             "remedy": remedy, "repo": repo.top, "kind": getattr(about, "kind", kind),
             "checker": run.checker, "file": shown, "line": line, "command": command}
-
-
-def identity(path):
-    """(st_dev, st_ino) of `path`, or None where it cannot be read."""
-    try:
-        st = os.stat(path)
-    except (OSError, ValueError):
-        return None
-    return st.st_dev, st.st_ino
-
-
-def inside(path, folders):
-    """The first of `folders` that holds `path`'s real path, or None.
-
-    Decided by file identity, never by the paths' strings: a spelling in another letter case on
-    a case-insensitive volume, or through another mount path of the same volume, is inside. A
-    folder that cannot be read is the same as none."""
-    real = os.path.realpath(path)
-    parents = set()
-    here = os.path.dirname(real)
-    while True:
-        seen = identity(here)
-        if seen:
-            parents.add(seen)
-        up = os.path.dirname(here)
-        if up == here:
-            break
-        here = up
-    for f in folders:
-        if f and identity(f) in parents:
-            return f
-    return None
 
 
 def exit_code(exc):
@@ -178,20 +144,13 @@ def one_run(repo, checker, run, env, walls, under=()):
     if run.script:
         return in_process(repo, checker, run, env)
     if run.tool:
-        exe = shutil.which(run.tool, path=env.get("PATH"))
-        if not exe:
-            return [row(repo, run, "unknown", "%s not on PATH, so %s gave no verdict"
-                        % (run.tool, checker.id), remedy=table.REMEDY[run.tool])], False
-        # an empty or relative PATH entry answers from this process's folder: the path is made
-        # absolute here, since the child runs in the repo's top
-        exe = os.path.abspath(exe)
-        held = inside(exe, [repo.top, repo.records] + list(under))
-        if held:
-            return [row(repo, run, "unknown", "the %s found on PATH, %s, is inside the repo under "
-                        "review %s, so it is not run and %s gave no verdict"
-                        % (run.tool, exe, held, checker.id),
-                        remedy=table.inside_remedy(run.tool))], False
-        argv = [exe] + run.argv[1:]
+        tool = tools.resolve(run.tool, env, [repo.top, repo.records, *under])
+        if not tool.exe:
+            remedy = table.inside_remedy(run.tool) if tool.held else table.REMEDY[run.tool]
+            detail = ("%s and %s gave no verdict" % (tool.refusal, checker.id) if tool.held else
+                      "%s not on PATH, so %s gave no verdict" % (run.tool, checker.id))
+            return [row(repo, run, "unknown", detail, remedy=remedy)], False
+        argv = [tool.exe] + run.argv[1:]
     else:
         return [row(repo, run, "unknown", "no command to run", command=run.argv)], False
     wall = walls.get(checker.id, walls.get("*", run.wall))
@@ -208,7 +167,7 @@ def one_run(repo, checker, run, env, walls, under=()):
 
 def context(env, under=()):
     """The run's context for check's own rules: each tool's describe runs once, bounded."""
-    return gaps.Context(env, under, run=bounded, inside=inside, child_env=child_env,
+    return gaps.Context(env, under, run=bounded, child_env=child_env,
                         timeout=Timeout)
 
 
@@ -251,7 +210,7 @@ def check_repo(top, env, walls, under=(), ctx=None, repo=None, leave=()):
 
 
 def counting(top, files, ran, rows):
-    kinds = {}
+    kinds: dict[str, int] = {}
     for f in files:
         if f.kind:
             kinds[f.kind] = kinds.get(f.kind, 0) + 1
@@ -303,7 +262,7 @@ def machine_rows(found):
 
 def run_check(t, paths, as_json, env, walls=None, *, components=False):
     walls = walls or {}
-    unread = []
+    unread: list[tuple[str, str, str]] = []
     try:
         with activity(t, "live.check", "live.discover", as_json) as phase:
             tops = discover.repos_of(paths or ["."], env, unread)
@@ -333,7 +292,7 @@ def run_check(t, paths, as_json, env, walls=None, *, components=False):
         return 2
     machine = machine_rows(machine)
     every = machine + every
-    held = {}  # one report a folder, however many of its children are not checked (N8)
+    held: dict[str, list[dict]] = {}  # one report per folder (N8)
     for folder, child, why in unread:
         every.append(unread_row(folder, child, why))
         if folder not in held:

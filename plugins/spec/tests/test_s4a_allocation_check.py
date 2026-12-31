@@ -256,6 +256,14 @@ class Row6Places(Check):
         self.usage("Not-a-key", said="is no key")
         self.usage("desk", "loans", said="--check takes one key or none")
 
+    def test_stored_and_serialized_statements_have_identical_indexes(self):
+        from spec import statement_lists
+        path = self.stmts("counter", ["1.1"], {
+            "1.2": {"record": 2, "kind": "retires", "statement": None}})
+        data = self.read(path)
+        self.assertEqual(statement_lists.index("the store", json.loads(data)),
+                         statement_lists.read_list(path, data))
+
     def test_each_bad_statements_file_exits_2_on_one_line(self):
         self.take(desk(1))
         good = self.stmts("counter", ["1.1"])

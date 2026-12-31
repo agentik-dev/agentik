@@ -424,7 +424,7 @@ def _git_out(repo, *argv: str) -> str | None:
     return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else None
 
 
-def blob(repo, s, path):
+def blob(repo, s: str, path: str) -> str | None:
     """The text of `path` at S, or None where S holds no such file."""
     return _git_out(repo, "cat-file", "blob", "%s:%s" % (s, path))
 
@@ -524,7 +524,7 @@ def components(repo, s):
         raise _through(link, s, "the root plugin's", ROOT_JSON)
     if link is None and blob(repo, s, ROOT_JSON) is not None:
         return None
-    found = []          # [(name, folder, plugin folder)], each plugin folder once (R25)
+    found: list[tuple[object, str, str]] = []  # name, folder, unique plugin folder (R25)
     if text is not None:
         market = _doc(text).get("name")
         if not isinstance(market, str) or not PART.match(market):     # the id's M (R15)
@@ -563,7 +563,7 @@ def components(repo, s):
         if link is not None:        # no entry is read through it: the file names them (R28)
             note("%s at %s is a symbolic link and is not read; %s names the plugins"
                  % (link, s[:12], MARKET))
-    table = []
+    table: list[tuple[str, str]] = []
     for row in (blob(repo, s, TABLE) or "").splitlines():
         cols = row.split("\t")
         if row.startswith("#") or len(cols) < 2:
@@ -572,7 +572,7 @@ def components(repo, s):
         if folder is not None and folder not in [f for _, f in table]:
             table.append((cols[0].strip(), folder))
     listed = dict((f, n) for n, f in table)
-    out = []
+    out: list[tuple[object, str, str, object, str | None]] = []
     for n, f in table:
         mine = [c for c in found if c[1] == f]   # a folder's plugins, keyed by source (R25)
         if mine:
@@ -582,13 +582,13 @@ def components(repo, s):
     out += [(n, f, p, n, None) for n, f, p in found if f not in listed]   # no role (R31)
     if text is None and not out:
         return None
-    out = [(_label(n, f), f, p, e if isinstance(e, str) and PART.match(e) else None, market,
-            None if r is None else _label(r, f)) for n, f, p, e, r in out]
+    entries = [(_label(name, f), f, p, e if isinstance(e, str) and PART.match(e) else None,
+                market, None if r is None else _label(r, f)) for name, f, p, e, r in out]
     # stable: relay, then session first (R36), commons last (R10), else as read; by the
     # folder's role (R27)
     rank = {ZERO: -1, FIRST: 0, LAST: 2}
-    out = sorted(out, key=lambda c: rank.get(c[5], 1))
-    return pinned(repo, s, out)
+    entries.sort(key=lambda c: rank.get(c[5], 1) if c[5] is not None else 1)
+    return pinned(repo, s, entries)
 
 
 def _pins(doc):

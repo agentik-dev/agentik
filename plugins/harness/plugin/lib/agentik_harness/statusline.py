@@ -17,18 +17,8 @@ from agentik_term import term
 
 from . import auggie_meter, drivers
 from .band import (
-    COMPACTION_DROP_CEILING,
-    COMPACTION_PREV_FLOOR,
-    SEVEN_DAYS_SECONDS,
-    USAGE_GROUPS,
     _count_open_gates,
     _count_open_questions,
-    _estimate_transcript_tokens,
-    _extract_groups,
-    _fmt_duration,
-    bucket_for_model,
-    classify_auggie_band,
-    classify_band,
     extract_agy_pid,
     extract_launch_id,
     extract_parent_cid,
@@ -39,16 +29,21 @@ from .band import (
     parse_iso_epoch,
     read_agy_usage,
     read_auggie_usage,
-    read_meter,
+    resolve_hook_workspace,
     resolve_agy_next_move,
     state_dir,
     valid_conversation_id,
 )
+from .io_util import atomic_write_json
+from .meter import estimate_transcript_tokens, merge_context
+from .pacing import (
+    SEVEN_DAYS_SECONDS, USAGE_GROUPS, bucket_for_model, classify_auggie_band, classify_band,
+    extract_groups, format_duration,
+)
 from .session_loop import bind_launch
 from .yaml_lite import (
     is_ignored_workspace_path,
-    load_merged_preferences,
-    resolve_clean_workspace,
+    preferences_or_defaults,
 )
 
 __all__ = ["cmd_statusline", "detect_statusline_host", "render_statusline"]
@@ -128,46 +123,6 @@ def detect_statusline_host(payload, explicit_host="auto", env=None):
     return "agy"
 
 
-def _resolve_hook_workspace(payload, env=None):
-    payload = payload if isinstance(payload, dict) else {}
-    ws = payload.get("workspace") if isinstance(payload.get("workspace"), dict) else {}
-    candidates = [
-        ws.get("project_dir"),
-        ws.get("current_dir"),
-        payload.get("workspace_root"),
-        payload.get("workspaceRoot"),
-        payload.get("cwd"),
-    ]
-    wpaths = payload.get("workspacePaths")
-    if isinstance(wpaths, list):
-        candidates.extend(wpaths)
-    fallbacks = []
-    cid = str(
-        payload.get("conversation_id")
-        or payload.get("conversationId")
-        or payload.get("session_id")
-        or ""
-    )
-    if cid and valid_conversation_id(cid) and cid != "local":
-        cur_meter = read_meter(cid, env=env)
-        if cur_meter and cur_meter.get("workspace"):
-            fallbacks.append(cur_meter["workspace"])
-        parent_from_meter = (cur_meter or {}).get("parent_cid")
-        if parent_from_meter and valid_conversation_id(parent_from_meter):
-            pmeter = read_meter(parent_from_meter, env=env)
-            if pmeter and pmeter.get("workspace"):
-                fallbacks.append(pmeter["workspace"])
-    pcid = extract_parent_cid(payload)
-    if pcid:
-        pmeter = read_meter(pcid, env=env)
-        if pmeter and pmeter.get("workspace"):
-            fallbacks.append(pmeter["workspace"])
-    return resolve_clean_workspace(candidates, env=env, fallback_workspaces=fallbacks)
-
-
-_pick_workspace = _resolve_hook_workspace
-
-
 def _format_model_name(display_name, model_id, fallback="auto"):
     disp = (display_name or "").strip()
     mid = (model_id or "").strip()
@@ -222,10 +177,7 @@ def _cache_usage_doc(usage_doc, env=None):
     cache_path = os.path.join(sdir, "agy-usage.json")
     try:
         os.makedirs(sdir, exist_ok=True)
-        tmp = cache_path + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(usage_doc, fh)
-        os.replace(tmp, cache_path)
+        atomic_write_json(cache_path, usage_doc, durable=False)
     except OSError:
         pass
 
@@ -263,10 +215,11 @@ def _extract_exact_tokens(payload):
     return None
 
 
-def _bar(ratio, width=8):
+def _bar(ratio, width=8, *, ascii_mode=False) -> str:
     clamped = max(0.0, min(1.0, float(ratio)))
     filled = int(round(clamped * width))
-    return ("\u2588" * filled) + ("\u2591" * (width - filled))
+    full, empty = ("#", "-") if ascii_mode else ("\u2588", "\u2591")
+    return full * filled + empty * (width - filled)
 
 
 def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceiling, mark, band_info,
@@ -282,30 +235,14 @@ def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceilin
     def merge(prev):
         # Start from the previous doc (read under the meter lock) so handover, lineage,
         # and swarm fields written by `respawn` and the hooks survive every refresh.
-        doc = dict(prev)
         now_ep = round(time.time(), 3)
-        prev_tokens = int(prev.get("estimated_tokens") or 0)
-        compacted = int(prev.get("compacted_count") or 0)
-        eff_tokens = int(tokens)
-        if not has_token_reading and prev_tokens > 0 and eff_tokens == 0:
-            eff_tokens = prev_tokens
-        eff_ratio = round(eff_tokens / float(ceiling), 4) if ceiling > 0 else 0.0
-        eff_mark = mark
-        if (
-            has_token_reading
-            and prev_tokens >= COMPACTION_PREV_FLOOR
-            and 0 < eff_tokens < COMPACTION_DROP_CEILING
-            and not prev.get("successor_cid")
-        ):
-            compacted += 1
-            doc["compacted_count"] = compacted
-            doc["pre_compaction_tokens"] = prev_tokens
-            doc["last_compacted_at_epoch"] = now_ep
-        elif compacted > 0:
-            doc["compacted_count"] = compacted
-        if compacted > 0:
-            eff_mark = "RESPAWN"
-
+        doc = merge_context(prev, {
+            "estimated_tokens": int(tokens),
+            "ceiling_tokens": int(ceiling),
+            "ratio": round(tokens / float(ceiling), 4) if ceiling > 0 else 0.0,
+            "mark": mark,
+            "updated_at_epoch": now_ep,
+        }, has_token_reading)
         prev_ws = prev.get("workspace") or ""
         if prev_ws and is_ignored_workspace_path(prev_ws, env):
             prev_ws = ""
@@ -320,10 +257,6 @@ def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceilin
             "tool_confirmation_pending": bool(payload.get("tool_confirmation_pending", False)),
             "running_subagents": len(running_subs),
             "task_count": int(payload.get("task_count") or 0),
-            "estimated_tokens": eff_tokens,
-            "ceiling_tokens": int(ceiling),
-            "ratio": eff_ratio,
-            "mark": eff_mark,
             "last_notified_mark": prev.get("last_notified_mark", "OK"),
             "last_notified_band": prev.get("last_notified_band", "steady"),
             "band": band_info.get("band", "steady"),
@@ -331,7 +264,6 @@ def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceilin
             "used_5h": band_info.get("used_5h"),
             "used_7d": band_info.get("used_7d"),
             "reset_5h": band_info.get("reset_5h"),
-            "updated_at_epoch": now_ep,
         })
         if agy_pid is not None:
             doc["agy_pid"] = agy_pid
@@ -369,17 +301,6 @@ def handover_segment(meter, env=None, now=None):
     if state == "requested":
         return "HANDOVER requested", "pending"
     return None, None
-
-
-def _is_ascii_terminal(env=None):
-    env = os.environ if env is None else env
-    if str(env.get("TERM") or "").strip().lower() == "dumb":
-        return True
-    lc_all = str(env.get("LC_ALL") or "").strip()
-    if lc_all in ("C", "POSIX"):
-        return True
-    lang = str(env.get("LANG") or "").strip()
-    return (not lc_all) and lang in ("C", "POSIX")
 
 
 def _int_count(val):
@@ -474,7 +395,7 @@ def _format_observer_alert(parsed, headline, ascii_mode=False):
     return _truncate_words(headline, limit=48, ellipsis="..." if ascii_mode else "\u2026")
 
 
-def _observer_alert(env=None, now=None):
+def _observer_alert(env=None, now=None, *, ascii_mode=False):
     """Return a compact width-1 glyph alert string when `headline.json` is fresh and `waits` is true."""
     env = os.environ if env is None else env
     base = _xdg_state_base(env)
@@ -497,7 +418,7 @@ def _observer_alert(env=None, now=None):
         if headline.startswith("Observer:"):
             headline = headline[len("Observer:"):].strip()
         parsed = _extract_observer_counts(doc, headline)
-        return _format_observer_alert(parsed, headline, ascii_mode=_is_ascii_terminal(env))
+        return _format_observer_alert(parsed, headline, ascii_mode=ascii_mode)
     except (OSError, ValueError):
         return None
 
@@ -628,12 +549,12 @@ def _windows(used_5h, used_7d, reset_5h, reset_7d, now, mode, show_missing=False
     if used_5h is not None or show_missing:
         text = "5h ?" if used_5h is None else "5h %d%%" % _display_percent(used_5h)
         if used_5h is not None and reset_5h is not None:
-            text += ", " + _fmt_duration(reset_5h - now)
+            text += ", " + format_duration(reset_5h - now)
         parts.append(text)
     if used_7d is not None or show_missing:
         text = _weekly(used_7d, mode)
         if used_7d is not None and reset_7d is not None:
-            text += ", " + _fmt_duration(reset_7d - now)
+            text += ", " + format_duration(reset_7d - now)
         parts.append(text)
     return " · ".join(parts)
 
@@ -673,7 +594,7 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
     has_token_reading = exact_tokens is not None or bool(
         tpath and os.path.isfile(tpath) and os.path.getsize(tpath) > 0
     )
-    tokens = exact_tokens if exact_tokens is not None else _estimate_transcript_tokens(tpath)
+    tokens = exact_tokens if exact_tokens is not None else estimate_transcript_tokens(tpath)
     ratio = (tokens / float(ceiling)) if ceiling > 0 else 0.0
     if ratio >= rs_pct:
         mark = "RESPAWN"
@@ -686,14 +607,14 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
     if raw_usage is not None:
         _cache_usage_doc(raw_usage, env=env)
     else:
-        raw_usage, _ = read_agy_usage(refresh=False, ttl_seconds=600, env=env, now=now)
+        raw_usage, _ = read_agy_usage(ttl_seconds=600, env=env, now=now, cache_only=True)
 
     model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
     model_id = str(model_obj.get("id") or "")
     model_display = str(model_obj.get("display_name") or "")
     raw_model_str = str(payload.get("model")) if isinstance(payload.get("model"), str) else ""
     model_label = _format_model_name(model_display, model_id or raw_model_str, fallback="auto")
-    groups = _extract_groups(raw_usage)
+    groups = extract_groups(raw_usage)
     try:
         band_info = classify_band(raw_usage, prefs=prefs, now=now, model=(model_id or model_label))
     except (ValueError, TypeError, OverflowError):
@@ -705,7 +626,7 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
                 group.pop("remaining_fraction")
             clean.append(group)
         band_info = classify_band({"groups": clean}, prefs=prefs, now=now, model=(model_id or model_label))
-    cid = str(payload.get("conversation_id") or payload.get("session_id") or "")
+    cid = str(payload.get("conversation_id") or payload.get("conversationId") or payload.get("session_id") or "")
     meter_doc = _persist_live_telemetry(
         cid, payload, workspace, model_label, tokens, ceiling, mark, band_info,
         env=env, has_token_reading=has_token_reading,
@@ -876,10 +797,7 @@ def _first_seen(sid, pairs, now, env):
     if changed:
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = "%s.tmp.%d" % (path, os.getpid())
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(out, fh, allow_nan=False)
-            os.replace(tmp, path)
+            atomic_write_json(path, out, allow_nan=False, durable=False)
         except (OSError, ValueError):
             return {w: stamp for w in pairs}
     return seen
@@ -919,7 +837,7 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now, mode)
     if tokens is None and smeter and smeter.get("context") is not None:
         tokens = int(smeter.get("context") or 0)
     if tokens is None:
-        tokens = _estimate_transcript_tokens(
+        tokens = estimate_transcript_tokens(
             payload.get("transcript_path") or payload.get("transcriptPath")
         )
 
@@ -1158,7 +1076,7 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
             int(round(frac * 100)), int(round(limit_usd))
         )
     else:
-        auggie_usage = read_auggie_usage(refresh=False, ttl_seconds=600, env=env, now=now)
+        auggie_usage = read_auggie_usage(ttl_seconds=600, env=env, now=now, cache_only=True)
         if auggie_usage.get("used_ratio") is not None:
             frac = max(0.0, min(1.0, float(auggie_usage["used_ratio"])))
             bname = classify_auggie_band(frac, prefs=prefs)["band"]
@@ -1170,22 +1088,19 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
     if cache_path:
         try:
             os.makedirs(cache_dir, exist_ok=True)
-            tmp = cache_path + ".tmp.%d" % os.getpid()
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({
-                    "session_id": sid,
-                    "host": "auggie",
-                    "launch": launch,
-                    "workspace": workspace,
-                    "model": model_label,
-                    "model_id": model_id,
-                    "estimated_tokens": tokens,
-                    "ceiling_tokens": ceiling,
-                    "mark": mark,
-                    "band": bname,
-                    "updated_at_epoch": round(now, 3),
-                }, fh, indent=2)
-            os.replace(tmp, cache_path)
+            atomic_write_json(cache_path, {
+                "session_id": sid,
+                "host": "auggie",
+                "launch": launch,
+                "workspace": workspace,
+                "model": model_label,
+                "model_id": model_id,
+                "estimated_tokens": tokens,
+                "ceiling_tokens": ceiling,
+                "mark": mark,
+                "band": bname,
+                "updated_at_epoch": round(now, 3),
+            }, indent=2, durable=False)
         except OSError:
             pass
 
@@ -1232,14 +1147,9 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
     )
 
     resolved_host = detect_statusline_host(payload, explicit_host=eff_host, env=env)
-    workspace = _pick_workspace(payload, env=env)
-    try:
-        fallback_cwd = os.getcwd()
-    except OSError:
-        fallback_cwd = "."
-    pref_cwd = workspace or fallback_cwd
+    workspace = resolve_hook_workspace(payload, env=env, status=True, host=resolved_host)
     repo_label = os.path.basename(workspace.rstrip(os.sep)) if workspace else "unassigned"
-    prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
+    prefs, _ = preferences_or_defaults(cwd=workspace or None, env=env)
     ctx_cfg = prefs.get("context") or {}
     cp_pct = float(ctx_cfg.get("checkpoint_pct", 0.80))
     rs_pct = float(ctx_cfg.get("respawn_pct", 0.90))
@@ -1261,6 +1171,8 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
     state_tok = st["state_tok"]
     model_label = st["model_label"]
     quota_txt = st["quota_txt"]
+    if quota_txt and mode.ascii:
+        quota_txt = quota_txt.replace(" · ", " | ")
     helpers_txt = st["helpers_txt"]
 
     mark_tok = (
@@ -1279,11 +1191,11 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
         ctx_k = int(round(tokens / 1000.0))
         ceil_k = round(Decimal(ceiling) / 1000)
         pct_i = _display_percent(Decimal(tokens) / ceiling) if ceiling > 0 else 0
-        ctx_body = "%s %dk/%dk (%d%% %s)" % (_bar(ratio), ctx_k, ceil_k, pct_i, mark)
+        ctx_body = "%s %dk/%dk (%d%% %s)" % (_bar(ratio, ascii_mode=mode.ascii), ctx_k, ceil_k, pct_i, mark)
 
     open_g = _count_open_gates(env=env)
     open_q = _count_open_questions(workspace) if workspace else 0
-    obs_alert = _observer_alert(env=env, now=now)
+    obs_alert = _observer_alert(env=env, now=now, ascii_mode=mode.ascii)
 
     parts = [
         term.paint_token(_HOST_PREFIX[resolved_host], term.TokenTitle, mode),
@@ -1328,7 +1240,7 @@ def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
     if next_move_txt:
         parts.append(term.paint_token(next_move_txt, term.TokenWarn, mode))
 
-    sep = " %s " % term.paint_token("\u00b7", term.TokenMuted, mode)
+    sep = " %s " % term.paint_token("|" if use_ascii else "\u00b7", term.TokenMuted, mode)
     return sep.join(parts), st
 
 

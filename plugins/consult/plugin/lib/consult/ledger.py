@@ -24,9 +24,9 @@ import shutil
 import stat
 import tempfile
 
-from . import check, proc, review, table
+from . import check, proc, review_core as core, table, tools
 
-KIND = review.LEDGER
+KIND = core.LEDGER
 # the ledger tool as a person types it through the suite's command
 SHOWN_TOOL = table.LEDGER_TOOL.replace("-", " ", 1)
 QUESTIONS = "OPEN-QUESTIONS.md"
@@ -79,19 +79,6 @@ def open_questions(text):
     return found
 
 
-def tool(env, tops):
-    """(the ledger tool's absolute path, None), or (None, why it is not run)."""
-    exe = shutil.which(table.LEDGER_TOOL, path=env.get("PATH"))
-    if not exe:
-        return None, "%s is not on PATH" % table.LEDGER_TOOL
-    exe = os.path.abspath(exe)
-    held = check.inside(exe, tops)
-    if held:
-        return None, ("the %s found on PATH, %s, is inside the repo under review %s, so it is "
-                      "not run" % (table.LEDGER_TOOL, exe, held))
-    return exe, None
-
-
 def sentence(code, out, err):
     """A tool's one sentence: the last line of its stderr, else of its stdout, spaces closed up."""
     every = [" ".join(ln.split()) for ln in (table.lines(err) or table.lines(out))]
@@ -106,9 +93,9 @@ def run_audit(path, top, env, tops):
     """(audit's stdout, None, whether it was cut at the runner's bound) where it answers, else
     (None, its one line `audit: <sentence>`, False). Its JSON is passed on as text, never
     parsed, so a format-2 audit reaches the model as it is; a cut is said, never silent (n15)."""
-    exe, why = tool(env, tops)
+    exe, why, _ = tools.resolve(table.LEDGER_TOOL, env, tops)
     if not exe:
-        return None, "audit: " + why, False
+        return None, "audit: " + (why or "ledger tool unavailable"), False
     try:
         result = proc.run(audit_argv(exe, path), check.child_env(env), table.WALL,
                           check.OUT_BYTES, cwd=top)
@@ -125,7 +112,7 @@ def run_audit(path, top, env, tops):
 
 
 def fenced(text):
-    fence = review.fence_for(text)
+    fence = core.fence_for(text)
     body = text if text.endswith("\n") or not text else text + "\n"
     return fence + "\n" + body + fence
 
@@ -140,7 +127,7 @@ def build_prompt(rubric_text, shown, rows, text, questions, audit_out=None, audi
     elif not rows:
         said = ["None: the check gave no row for the ledger's files."]
     else:
-        said = [review.row_line(r) for r in rows]
+        said = [core.row_line(r) for r in rows]
     audit = fenced(audit_out) if audit_out is not None else (audit_line or "audit: not run")
     if audit_cut:
         audit = "Its JSON is incomplete: %s.\n\n%s" % (CUT, audit)
@@ -158,10 +145,10 @@ def proposal(n, p):
     """Proposal `n` of R4's shape as c5's R1 cut it, the five fields alone; raises Unread. A key
     outside them, `area`, `statements` or `retires` among them, is not read."""
     if not isinstance(p, dict):
-        raise review.Unread("proposal %d is not an object" % n)
+        raise core.Unread("proposal %d is not an object" % n)
 
     def wrong(key, shape):
-        return review.Unread("proposal %d's %s is %s, not %s"
+        return core.Unread("proposal %d's %s is %s, not %s"
                              % (n, key, json.dumps(p.get(key))[:80], shape))
     for key in TEXT_FIELDS:
         if not isinstance(p.get(key), str):
@@ -179,13 +166,13 @@ def proposal(n, p):
 def parse_reply(text, allowed):
     """(findings, proposals) of a reply in R4's shape; raises Unread. `rewrite` is null or
     absent: the rendered ledger is never rewritten."""
-    data = review.reply_object(text)
+    data = core.reply_object(text)
     if not isinstance(data, dict) or not isinstance(data.get("findings"), list) \
             or not isinstance(data.get("proposals"), list):
-        raise review.Unread("the reply is not one object with findings and proposals")
+        raise core.Unread("the reply is not one object with findings and proposals")
     if data.get("rewrite") is not None:
-        raise review.Unread("the reply's rewrite is not null, and a ledger is never rewritten")
-    findings = review.read_findings(data["findings"], allowed)
+        raise core.Unread("the reply's rewrite is not null, and a ledger is never rewritten")
+    findings = core.read_findings(data["findings"], allowed)
     return findings, [proposal(n, p) for n, p in enumerate(data["proposals"], 1)]
 
 
@@ -338,7 +325,7 @@ def temp_copy(top, env, tops):
     copy = tempfile.mkdtemp(prefix=".ledger-")
     made = False
     try:
-        held = check.inside(copy, tops)
+        held = tools.inside(copy, tops)
         if held:
             raise Copy("the temp folder %s is inside the repo under review %s" % (copy, held))
         taken = []
@@ -384,9 +371,9 @@ def keep(n, before, after, folder, under):
         name, data = (rel, after[rel]) if old is None else (rel + ".diff",
                                                            unified(rel, old, after[rel]))
         path = os.path.join(folder, str(n), name)
-        if review.holder(os.path.dirname(path), under):
+        if tools.holder(os.path.dirname(path), under):
             raise Copy("the proposal output is inside a repo under review")
-        review.write_bytes(path, data)
+        core.write_bytes(path, data)
         kept.append(path)
     return kept
 
@@ -404,15 +391,16 @@ def render_lint(exe, led, copy, env):
     return ("exit %d: " % code if code else "") + ("; ".join(every) or "no line")
 
 
-def prove(proposals, top, ctx, folder):
+def prove(proposals, top, ctx: core.ReviewContext, folder):
     """(each proposal's result, why it or the next ones were not proved, or None, the remedy for
     that, or None). A result is
     {n, proposal, verdict: accepted, said, warnings, written, lint} or {..., refused, sentence}.
     Each proposal runs in its own fresh temp copy, removed after it (N8)."""
-    exe, why = tool(ctx["env"], ctx["tops"])
+    exe, why, held = tools.resolve(table.LEDGER_TOOL, ctx.env, ctx.under)
     if not exe:
-        return [], "%s, %s" % (why, stopped([])), table.REMEDY[table.LEDGER_TOOL]
-    env = check.child_env(ctx["env"])
+        remedy = table.inside_remedy(table.LEDGER_TOOL) if held else table.REMEDY[table.LEDGER_TOOL]
+        return [], "%s, %s" % (why, stopped([])), remedy
+    env = check.child_env(ctx.env)
     results = []
     for n, p in enumerate(proposals, 1):
         got = {"n": n, "proposal": p}
@@ -422,7 +410,7 @@ def prove(proposals, top, ctx, folder):
             results.append(got)
             continue
         try:
-            copy = temp_copy(top, ctx["env"], ctx["tops"])
+            copy = temp_copy(top, ctx.env, ctx.under)
         except Link as exc:
             return results, link_why("the ledger's file", exc.rel, results), None
         except Copy as exc:
@@ -444,12 +432,12 @@ def prove(proposals, top, ctx, folder):
                                          results), None
             if code == 0:
                 try:
-                    written = keep(n, before, files_of(copy), folder, ctx["tops"])
+                    written = keep(n, before, files_of(copy), folder, ctx.under)
                 except Copy as exc:
                     return results, "%s, %s" % (exc, stopped(results)), None
                 got.update(verdict="accepted", said=table.lines(out), warnings=table.lines(err),
                            written=written,
-                           lint=render_lint(exe, led, copy, ctx["env"]))
+                           lint=render_lint(exe, led, copy, ctx.env))
             else:
                 got.update(verdict=REFUSED, sentence=sentence(code, out, err))
             results.append(got)
@@ -465,7 +453,7 @@ def block(lines):
 
 
 def page(shown, rubric_path, findings, proposals, results, audit_line, why, txt, cut=False):
-    cell = review.cell
+    cell = core.cell
     lines = ["# Review of %s" % shown, "", "| item | value |", "|---|---|",
              "| file | %s |" % cell(shown), "| kind | %s |" % KIND,
              "| rubric | %s |" % os.path.basename(rubric_path),
@@ -480,7 +468,7 @@ def page(shown, rubric_path, findings, proposals, results, audit_line, why, txt,
     if findings:
         lines += ["| lines | first words | name | test | detail | action |",
                   "|---|---|---|---|---|---|"]
-        lines += ["| %s |" % " | ".join(cell(f[k]) for k in review.FIELDS) for f in findings]
+        lines += ["| %s |" % " | ".join(cell(f[k]) for k in core.FIELDS) for f in findings]
     else:
         lines.append("No finding.")
     done = {r["n"]: r for r in results}
@@ -507,33 +495,34 @@ def counted(n, word):
     return "%d %s%s" % (n, word, "" if n == 1 else "s")
 
 
-def review_ledger(top, rel, rows, ctx):
+def review_ledger(top, rel, rows, ctx: core.ReviewContext):
     """The row of one ledger's run; writes its page, its proposals and its commands under ctx's
     output folder."""
     path = os.path.join(top, rel)
-    rubric_path, rubric_text = review.rubric(KIND)
+    rubric_path, rubric_text = core.rubric(KIND)
     text = read(path)
     if text is None:
-        return review.file_row(top, rel, KIND, "unknown", "%s cannot be read" % rel)
+        return core.file_row(top, rel, KIND, "unknown", "%s cannot be read" % rel)
     questions = open_questions(read(os.path.join(top, QUESTIONS)) or "")
-    base = os.path.join(ctx["out"], ctx["names"][top], rel)
+    base = ctx.base(top, rel)
     audit = {}
 
     def prompt():
-        audit["out"], audit["line"], audit["cut"] = run_audit(path, top, ctx["env"], ctx["tops"])
+        audit["out"], audit["line"], audit["cut"] = run_audit(path, top, ctx.env, ctx.under)
         return build_prompt(rubric_text, rel, rows, text, questions, audit["out"], audit["line"],
                             audit["cut"])
-    failed, out = review.ask(top, rel, KIND, prompt, base, ctx)
-    if failed:
+    failed, out = core.ask(top, rel, KIND, prompt, base, ctx)
+    if failed is not None:
         if audit.get("cut"):
             failed["detail"] = "%s; %s" % (failed["detail"], CUT)
         return failed
+    assert out is not None
     raw = base + ".reply.txt"
     try:
-        findings, proposals = parse_reply(review.reply_text(out), set(review.names(rubric_text)))
-    except review.Unread as exc:
-        review.write_text(raw, out)
-        return review.file_row(top, rel, KIND, "unknown", "%s; the raw reply is kept in %s"
+        findings, proposals = parse_reply(core.reply_text(out), set(core.names(rubric_text)))
+    except core.Unread as exc:
+        core.write_text(raw, out)
+        return core.file_row(top, rel, KIND, "unknown", "%s; the raw reply is kept in %s"
                                % (exc, raw), output=raw)
     results, why, remedy = prove(proposals, top, ctx, base + ".proposals") if proposals \
         else ([], None, None)
@@ -544,10 +533,10 @@ def review_ledger(top, rel, rows, ctx):
                   "action": "Reword the proposal; it has no line in the commands."}
                  for r in refused]
     txt = base + ".proposals.txt"
-    review.write_text(txt, "".join(shown_new(r["proposal"]) + "\n" for r in results
+    core.write_text(txt, "".join(shown_new(r["proposal"]) + "\n" for r in results
                                    if r["verdict"] == "accepted"))
     out_page = base + ".review.md"
-    review.write_text(out_page, page(rel, rubric_path, findings, proposals, results,
+    core.write_text(out_page, page(rel, rubric_path, findings, proposals, results,
                                      audit.get("line"), why, txt, audit.get("cut")))
     detail = "%s, %s, %d refused; %s" % (counted(found, "finding"),
                                          counted(len(proposals), "proposal"), len(refused),
@@ -557,9 +546,9 @@ def review_ledger(top, rel, rows, ctx):
     more = {"findings": found, "proposals": len(proposals), "refused": len(refused),
             "output": out_page, "commands": txt}
     if why:
-        return review.file_row(top, rel, KIND, "unknown", "%s; %s" % (why, detail),
+        return core.file_row(top, rel, KIND, "unknown", "%s; %s" % (why, detail),
                                remedy=remedy, **more)
-    return review.file_row(top, rel, KIND, "ok", detail, **more)
+    return core.file_row(top, rel, KIND, "ok", detail, **more)
 
 
 def dry_facts(top, rel, env, tops):
@@ -567,11 +556,11 @@ def dry_facts(top, rel, env, tops):
     on whether audit answers for this ledger's format, and whether it does). It runs `audit`,
     which writes nothing, and starts nothing else (R8, n21)."""
     path = os.path.join(top, rel)
-    _, rubric_text = review.rubric(KIND)
+    _, rubric_text = core.rubric(KIND)
     questions = open_questions(read(os.path.join(top, QUESTIONS)) or "")
     size = len(build_prompt(rubric_text, rel, None, read(path) or "", questions,
                             audit_line="audit: not run in this dry run").encode("utf-8"))
-    exe, why = tool(env, tops)
+    exe, why, _ = tools.resolve(table.LEDGER_TOOL, env, tops)
     command = " ".join(shlex.quote(w) for w in audit_argv(exe or table.LEDGER_TOOL, path))
     if not exe:
         return size, command, why, False

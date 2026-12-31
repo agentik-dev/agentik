@@ -103,6 +103,7 @@ from pathlib import Path
 from typing import Callable
 
 from agentik_term import term
+from .ids import SESSION_ID as _SID
 from . import install
 from . import machine
 from .config import PRIVATE_MARK as PRIVATE_MARK
@@ -110,7 +111,6 @@ from . import state as statefile
 from . import store
 
 ID = re.compile(r"^\d{8}-\d{6}-[1-9]\d{0,11}\Z")
-_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")     # hooks._SID's pattern (a test pins it)
 WALL = 5400
 # p1b change 3: a --check job's default wall, from its own history: CHECK_WALL_FACTOR times the
 # median of its key's greens of its own command form, times 1 + the load per core at its start,
@@ -849,7 +849,7 @@ def predecessor(root, name: str, sid: str) -> str | None:
     return prev if isinstance(prev, str) and _SID.match(prev) and prev != sid else None
 
 
-def _env_chain(env) -> str | None:
+def sitting_chain(env) -> str | None:
     """The chain's name where the environment is a chain's sitting or its helper: no depth
     mark and no relay row (`state.main_sitting`, its helper's test aside)."""
     name = environment_chain(env)
@@ -862,7 +862,7 @@ def chain_for(root, env, caller, named: bool = False) -> str | None:
     """design/31 item 8: the chain an entry is addressed to, or None. `named`: `--session`
     was given, which names a session and no chain. With `sitting.json` in the chain's home,
     only the session it names queues for the chain."""
-    name = None if named else _env_chain(env)
+    name = None if named else sitting_chain(env)
     if name is None:
         return None
     there, sid = sitting_of(root, name)
@@ -877,7 +877,7 @@ def chain_taker(root, env, sid) -> str | None:
     no helper, and `lines.taker`'s test of the entrypoint (no `claude -p` or SDK child; a
     session a supervisor marks with its own id is none, rs1 R2)."""
     from . import lines
-    name = _env_chain(env)
+    name = sitting_chain(env)
     if name is None or not isinstance(sid, str) or not _SID.match(sid):
         return None
     there, named = sitting_of(root, name)

@@ -6,10 +6,14 @@ caller's own repository variables dropped, so no read takes the index lock, answ
 repository or starts a program the repository's configuration names. Nothing here writes a file.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import stat
 import subprocess
+from dataclasses import InitVar, dataclass, field
+from typing import Mapping
 
 import agentik_records
 
@@ -107,7 +111,7 @@ def lineage(folder, top):
     """The identities of `folder`'s real path and of each of its parents, nearest first, up to
     the first that is `top` and no further (rule 5a); a parent that cannot be read ends it."""
     stop = identity(top)
-    chain = []
+    chain: list[tuple[int, int]] = []
     try:
         at = os.path.realpath(folder)
     except (OSError, ValueError):
@@ -129,7 +133,7 @@ def rel_of(path, top):
     None. A spelling in another letter case on a volume that ignores case is inside its top."""
     stop = identity(top)
     at = os.path.realpath(path)
-    names = []
+    names: list[str] = []
     while stop is not None:
         if identity(at) == stop:
             return "/".join(reversed(names)) or "."
@@ -329,26 +333,34 @@ def c1_kind(rel):
     return None
 
 
-class File(object):
+@dataclass(eq=False)
+class File:
     """One file: `rel` from its base, `base` the top or the records folder, `shown` as the
     report names it, `kind`, `read`, the checkers that read it, and its counts."""
 
-    def __init__(self, base, rel, shown, records=False, store=True):
-        self.base, self.rel, self.shown, self.records = base, rel, shown, records
-        self.path = os.path.join(base, rel)
-        self.kind = kind_of(rel, records, store)
-        self.read = []
-        # the counts `check`'s own rules give a file of a loaded kind (gaps.py), else None
-        self.bytes = self.tokens = None
+    base: str
+    rel: str
+    shown: str
+    records: bool = False
+    store: InitVar[bool] = True
+    path: str = field(init=False)
+    kind: str | None = field(init=False)
+    read: list[str] = field(init=False, default_factory=list)
+    bytes: int | None = field(init=False, default=None)
+    tokens: int | None = field(init=False, default=None)
+
+    def __post_init__(self, store: bool) -> None:
+        self.path = os.path.join(self.base, self.rel)
+        self.kind = kind_of(self.rel, self.records, store)
 
 
-class Repo(object):
+class Repo:
     """One repository's files and its records folder (R2)."""
 
-    def __init__(self, top, env):
+    def __init__(self, top: str, env: Mapping[str, str]):
         self.top = top
-        self.files, self.unread = [], None
-        self.records, self.records_state, self.records_why = None, "own", None
+        self.unread: str | None = None
+        self.records: str | None = None
         names = listed(top, env)
         if names is None:
             self.unread = "git ls-files failed in %s" % top

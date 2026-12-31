@@ -209,11 +209,10 @@ func TestSayTextIsWhole(t *testing.T) {
 	if err := os.WriteFile(self, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	oldSelf, oldExec := selfPath, execServe
-	t.Cleanup(func() { selfPath, execServe = oldSelf, oldExec })
-	selfPath = func() (string, error) { return self, nil }
+	app := systemCLI()
+	app.selfPath = func() (string, error) { return self, nil }
 	var got []string
-	execServe = func(_ string, argv []string) error { got = argv[1:]; return nil }
+	app.execServe = func(_ string, argv []string) error { got = argv[1:]; return nil }
 	for _, c := range []struct{ args, want []string }{
 		{[]string{"--plain", "stop", "made-hq", "--now"}, []string{"stop", "made-hq", "--now"}},
 		{[]string{"say", "made-hq", "--plain"}, []string{"say", "made-hq", "--plain"}},
@@ -221,15 +220,16 @@ func TestSayTextIsWhole(t *testing.T) {
 	} {
 		got = nil
 		var out, errb bytes.Buffer
-		run(c.args, strings.NewReader(""), &out, &errb)
+		app.run(c.args, strings.NewReader(""), &out, &errb)
 		if !slices.Equal(got, c.want) {
 			t.Errorf("run(%q): the Python side got %q, want %q (%s)", c.args, got, c.want, errb.String())
 		}
 	}
 	got = nil
 	var diag bytes.Buffer
-	if rc := run([]string{"--plain", "stop", "made-hq", "--json"}, strings.NewReader(""), &bytes.Buffer{}, &diag); rc != exitUsage || got != nil || !strings.Contains(diag.String(), "--json and --plain") {
-		t.Errorf("conflicting stop flags: exit %d, forwarded %q, error %q", rc, got, diag.String())
+	code := app.run([]string{"--plain", "stop", "made-hq", "--json"}, nil, &bytes.Buffer{}, &diag)
+	if got != nil || code != exitUsage || !strings.Contains(diag.String(), "--json and --plain") {
+		t.Fatalf("invalid stop: forwarded %q, exit %d, stderr %q", got, code, diag.String())
 	}
 }
 
@@ -278,8 +278,7 @@ func TestFlagValuesKeepSurfaceSpellings(t *testing.T) {
 	}
 }
 
-// TestJSONReadsAsBefore: run's own read of --json, which doctor and a stub
-// use, is any --json after the verb, one past `--` included; --plain in front
+// TestJSONReadsAsBefore: doctor's own read of --json is any --json after the verb, one past `--` included; --plain in front
 // of status and after it are one command.
 func TestJSONReadsAsBefore(t *testing.T) {
 	for _, args := range [][]string{
@@ -294,12 +293,9 @@ func TestJSONReadsAsBefore(t *testing.T) {
 			t.Errorf("%q: want --plain with no JSON conflict, got %+v, %q", args, flags, rest)
 		}
 	}
-	stubs["stubbed"] = true
-	t.Cleanup(func() { delete(stubs, "stubbed") })
-	for _, args := range [][]string{{"stubbed", "--json"}, {"stubbed", "--", "--json"}} {
-		var out, errb bytes.Buffer
-		if code := run(args, strings.NewReader(""), &out, &errb); code != exitNotBuilt || !strings.Contains(out.String(), `"verb"`) {
-			t.Errorf("run(%q) = %d, %q, %q; want the JSON answer", args, code, out.String(), errb.String())
+	for _, args := range [][]string{{"--json"}, {"--", "--json"}} {
+		if !doctorJSON(args) {
+			t.Errorf("doctor %q: want the JSON answer", args)
 		}
 	}
 	for _, args := range [][]string{{"--plain", "status", "--json"}, {"status", "--plain", "--json"}, {"status", "--json", "--plain"}} {

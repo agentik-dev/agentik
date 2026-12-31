@@ -107,6 +107,7 @@ import sys
 import time
 from pathlib import Path
 
+from .ids import SESSION_ID as _SID
 from . import resolver
 
 from .shellreader import (BRACE_BOUND, BRACE_MARK, GIT_ALL, GIT_KINDS, GIT_WRITE, _Bound,
@@ -146,7 +147,6 @@ GIT_REASON = ("agentik-session: this Bash line runs a git verb that overwrites f
 LOG = "guard.jsonl"
 LOG_CAP = 64 * 1024                       # past this a session's guard log takes no more lines
 TEXT_CAP = 1024
-_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 
 def _under(a: str, b: str, fold: bool) -> bool:

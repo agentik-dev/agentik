@@ -3,21 +3,20 @@
 import contextlib
 import datetime
 import http.client
+import ipaddress
 import json
 import os
 import re
 import shlex
-import shutil
-import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 
 from . import drivers
 from .band import (
     extract_launch_id,
-    handover_unattached_minutes,
     is_interactive_wrapper,
     modify_meter,
     patch_meter,
@@ -26,6 +25,7 @@ from .band import (
     state_dir,
     valid_conversation_id,
 )
+from .io_util import atomic_write_text
 from .term_io import refuse, term_from_args
 from .yaml_lite import find_git_top, is_ignored_workspace_path
 
@@ -39,7 +39,6 @@ __all__ = [
     "cmd_handover",
     "cmd_respawn",
     "cmd_spawn",
-    "cmd_status",
     "collect_agy_status",
     "create_respawn_conversation",
     "create_spawned_conversation",
@@ -191,6 +190,29 @@ def _exc_text(exc):
     return text
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_local(request, timeout):
+    # The local service must not inherit proxy settings or forward an authenticated request.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(
+        request, timeout=timeout)
+
+
+def _service_address(addr):
+    parsed = urllib.parse.urlsplit("http://" + addr)
+    host = parsed.hostname
+    if not host or not re.fullmatch(r"(?:localhost|[0-9.]+|\[[0-9a-f:]+\]):[0-9]{1,5}", addr, re.I):
+        raise ValueError("expected a loopback host and port")
+    if host != "localhost" and not ipaddress.ip_address(host).is_loopback:
+        raise ValueError("expected a loopback address")
+    if not parsed.port:
+        raise ValueError("missing port")
+    return addr
+
+
 def call_conversation_service(method, payload, env=None, timeout=10):
     """POST `payload` to `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/<method>`."""
     env = os.environ if env is None else env
@@ -198,10 +220,15 @@ def call_conversation_service(method, payload, env=None, timeout=10):
     csrf = env.get("ANTIGRAVITY_CSRF_TOKEN")
     if not addr or not csrf:
         return None, "ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset"
+    try:
+        addr = _service_address(addr)
+    except (TypeError, ValueError) as exc:
+        if str(exc) == "Invalid IPv6 URL":
+            return None, str(exc)
+        return None, "invalid ANTIGRAVITY_LS_ADDRESS: expected a loopback host and port"
     url = "http://%s/product.v1.ConversationService/%s" % (addr, method)
     data = json.dumps(payload).encode("utf-8")
     try:
-        # row hw2 n16: built inside the `try`, so a malformed address (`[::1`) is a reason
         req = urllib.request.Request(
             url,
             data=data,
@@ -212,12 +239,13 @@ def call_conversation_service(method, payload, env=None, timeout=10):
                 "x-antigravity-csrf-token": csrf,
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_local(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return (json.loads(raw) if raw.strip() else {}), None
     except urllib.error.HTTPError as exc:
         try:
-            body = exc.read().decode("utf-8", errors="replace")[:300]
+            with exc:
+                body = exc.read(1200).decode("utf-8", errors="replace")[:300]
         except (OSError, ValueError, http.client.HTTPException):
             body = ""  # an unreadable error body is still the HTTP failure, never a traceback
         return None, "HTTP %d: %s" % (exc.code, body)
@@ -465,26 +493,6 @@ def collect_agy_status(env=None, procs=None, uid=None):
     }
 
 
-def _claude_observer_status(env=None):
-    env = os.environ if env is None else env
-    obs_bin = shutil.which("agentik-observer", path=env.get("PATH"))
-    if not obs_bin:
-        return None
-    try:
-        proc = subprocess.run(
-            [obs_bin, "status", "--json"],
-            env=dict(env),
-            capture_output=True,
-            text=True,
-            timeout=6,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return json.loads(proc.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-    return None
-
-
 def _create_answer_problem(res):
     """The reason a `CreateConversation` answer of `200` has the wrong shape, else None."""
     if res is not None and not isinstance(res, dict):
@@ -528,6 +536,7 @@ def cmd_spawn(args, out, err):
         environment_id=args.environment_id,
         tags=args.tags,
         dry_run=args.dry_run,
+        env=getattr(args, "_env", None),
     )
     if not failure and not args.dry_run:
         failure = _create_answer_problem(res)  # row hw2 n15: a reason, as respawn gives
@@ -936,10 +945,7 @@ def cmd_respawn(args, out, err):
     patch_meter(new_cid, new_meter_fields, env=env)
     if defer_prompt:
         ip_path = os.path.join(session_dir(new_cid, env), "initial-prompt.txt")
-        fd = os.open(ip_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(prompt_text)
-        os.chmod(ip_path, 0o600)
+        atomic_write_text(ip_path, prompt_text, mode=0o600)
     if cid:
         patch_meter(cid, {
             "handover_state": "completed",
@@ -1053,59 +1059,4 @@ def cmd_handover(args, out, err):
         t.out.write("handover: cleared pointer for %s" % cid)
     else:
         t.out.write("handover: no active pointer recorded for %s" % cid)
-    return 0
-
-
-def cmd_status(args, out, err):
-    _ = err
-    env = getattr(args, "_env", None)
-    agy_meters = _local_agy_sessions(env)
-    unattached = []
-    for m in agy_meters:
-        mins = handover_unattached_minutes(m, env=env)
-        if mins is not None:
-            unattached.append({
-                "conversation_id": m.get("conversation_id"),
-                "successor_cid": m.get("successor_cid"),
-                "created_at": m.get("created_at"),
-                "unattached_minutes": mins,
-            })
-    live_convs, conv_err = list_conversations(page_size=20, env=env)
-    observer = _claude_observer_status(env=env)
-    doc = {
-        "schema": "agentik.harness.status/1",
-        "ok": True,
-        "antigravity": {
-            "metered_sessions": agy_meters,
-            "unattached_handovers": unattached,
-            "live_conversations": (live_convs or {}).get("conversations", []) if live_convs else [],
-            "live_note": conv_err,
-        },
-        "claude_observer": observer,
-    }
-    if args.json:
-        out.write(json.dumps(doc, indent=2) + "\n")
-        return 0
-    out.write("antigravity metered sessions: %d\n" % len(agy_meters))
-    for m in agy_meters[:10]:
-        out.write(
-            "  %s  band=%s  ctx=%dk/%dk [%s]  %s\n"
-            % (
-                str(m.get("conversation_id", ""))[:12],
-                m.get("band", "steady"),
-                int(round((m.get("estimated_tokens", 0)) / 1000.0)),
-                int(round((m.get("ceiling_tokens", 350000)) / 1000.0)),
-                m.get("mark", "OK"),
-                m.get("workspace", ""),
-            )
-        )
-    for u in unattached:
-        out.write(
-            "  notice: %s handed over to %s (unattached %dm > 15m; clear via: agentik harness handover clear %s)\n"
-            % (u["conversation_id"], u["successor_cid"], u["unattached_minutes"], u["conversation_id"])
-        )
-    if live_convs and live_convs.get("conversations"):
-        out.write("antigravity live conversations: %d\n" % len(live_convs["conversations"]))
-    if observer and isinstance(observer.get("sessions"), list):
-        out.write("claude observer sessions: %d\n" % len(observer["sessions"]))
     return 0

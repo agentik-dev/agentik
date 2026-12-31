@@ -40,8 +40,8 @@ class Gate(Base):
     def lines(self, gates):
         if not os.path.exists(gates):
             return []
-        return [l.strip() for l in self.read(gates).splitlines()
-                if l.strip() and not l.startswith("#")]
+        return [line.strip() for line in self.read(gates).splitlines()
+                if line.strip() and not line.startswith("#")]
 
     def gate(self, target):
         """(list written, warning text) of `list_gate` on `target`."""
@@ -176,7 +176,7 @@ class P1Union(Base):
         return code, log, folded, adrlog.lint(self.decisions), conflicts
 
     def accepts(self, log):
-        events = [json.loads(l) for l in log]
+        events = [json.loads(line) for line in log]
         return [e["adr"] for e in events if e["event"] == "accept"]
 
     def test_p1_the_same_event_last_on_both_branches_is_written_once(self):

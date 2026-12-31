@@ -89,7 +89,7 @@ done
 # the usage line. fanout reaches the lane only where a wall is proved; elsewhere, with no file
 # under this HOME, it exits 2 with nothing on stdout (its line is the platform's, below)
 mkdir "$D/lane"
-cp "$REPO/plugin/lib/agentik-agents" "$D/lane/"
+cp "$REPO/plugin/lib/agentik-agents" "$REPO/plugin/lib/agents_common.py" "$D/lane/"
 cp -R "$REPO/plugin/lib/apilane" "$D/lane/apilane"
 lane_case() {
   local name=$1 err code
@@ -128,7 +128,7 @@ fi
 # platform line; with one, the lane names HOME first, since the temp HOME is not the account's
 N="$F/nowall"
 mkdir -p "$N" "$F/home/.config/agentik/agents" "$F/none" "$F/mark"
-cp "$REPO/plugin/lib/agentik-agents" "$N/"
+cp "$REPO/plugin/lib/agentik-agents" "$REPO/plugin/lib/agents_common.py" "$N/"
 cp -R "$REPO/plugin/lib/apilane" "$N/apilane"
 echo 'apilane_walled() { return 1; }' > "$N/apilane/walled.sh"
 printf '#!/bin/sh\n: > "%s/mark/ran"\nexit 7\n' "$F" > "$F/mark/claude-fanout"

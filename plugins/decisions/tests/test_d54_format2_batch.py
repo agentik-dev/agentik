@@ -5,16 +5,17 @@ accepted where 9 and 11 remove their statements, and one open question written b
 The project is the made-up print daemon `spoold`. Rows r1 to r6 are the packet's."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 from unittest import mock
 
-from decisions import common, format2_ask, questions, selector
+from decisions import adrlog, common, format2_ask, questions, selector
 from tests.test_d45_format_guard import snapshot
 from tests.test_d46_adr_log import make
-from tests.test_d48_format2_writes import ADR3, ADR5, ADR9, ADR10, PROSE_ADR3, Base
+from tests.test_d48_format2_writes import ADR3, ADR5, ADR9, ADR10, PROSE_ADR3, PROSE_ADR5, Base
 from tests.test_d53_format2_questions import new_argv
 
 DESIGN = {3: ADR3, 5: ADR5, 9: ADR9, 10: ADR10}
@@ -120,6 +121,19 @@ class R1(Ask):
 class R2(Ask):
     # c2 R1: the prose tests, on the prose form of the shared fixture
     PROSE = ("test_r2_no_draft_ready_no_question",)
+
+    def test_ready_folds_once_and_leaves_a_rejected_draft_out(self):
+        self.made({3: PROSE_ADR3, 4: "bad draft", 5: PROSE_ADR5}, accept=(), question=False)
+        err = io.StringIO()
+        with mock.patch.object(adrlog, "fold", wraps=adrlog.fold) as fold:
+            batch = format2_ask.ready(self.ledger, [3, 4, 5], err)
+        fold.assert_called_once()
+        self.assertIn("draft ADR 4 is not asked", err.getvalue())
+        self.assertEqual([item[0] for item in batch.items], [3, 5])
+        self.assertEqual(batch.before.events, [])
+        rebuilt = adrlog.State(batch.after.adrs, batch.after.events)
+        self.assertEqual(batch.after.logged, rebuilt.logged)
+        self.assertEqual(batch.after.superseded_by, rebuilt.superseded_by)
 
     def preview_head(self, *numbers):
         out = self.ok("accept", *map(str, numbers), "--preview")

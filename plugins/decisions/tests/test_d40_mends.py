@@ -52,6 +52,15 @@ class GitVariables(Hermetic):
         with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(self.elsewhere, ".git")}):
             self.assertIsNotNone(head_holds(self.ledger, data))
 
+    def test_head_holds_compares_untranslated_bytes(self):
+        data = b"x\xff\r\n"
+        with open(self.ledger, "wb") as handle:
+            handle.write(data)
+        git(self.tmp, "-c", "core.autocrlf=false", "add", "DECISIONS.md")
+        git(self.tmp, "commit", "-q", "-m", "binary")
+        self.assertIsNotNone(head_holds(self.ledger, data))
+        self.assertIsNone(head_holds(self.ledger, b"x\xff\n"))
+
     def test_fold_tails_reads_the_files_own_head(self):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(self.elsewhere, ".git")}):
@@ -150,7 +159,7 @@ class Lists(Home):
         self.put(os.path.join(self.repo, ".claude", GATES), data)
         code, _, err = self.render("--lint")
         self.assertEqual(code, 0, err)
-        return [l for l in err.splitlines() if GATES in l]
+        return [line for line in err.splitlines() if GATES in line]
 
     def test_r4_a_nul_line_with_an_outside_prefix_warns_once(self):
         warned = self.checkout_list(b"/abs\x00x\n")
@@ -163,14 +172,14 @@ class Lists(Home):
         os.makedirs(os.path.join(os.path.dirname(self.repo), "plum"))
         self.assertEqual(self.checkout_list(b"CLAUDE.md\nplum\x00x\ndocs\x00y\n"), [])
         self.put(self.owner, b"~/work/orchard/pear/x\x00y\n")
-        self.assertEqual([l for l in self.render("--lint")[2].splitlines() if GATES in l], [])
+        self.assertEqual([line for line in self.render("--lint")[2].splitlines() if GATES in line], [])
 
     def test_r5_an_undecodable_byte_silences_no_other_line(self):
         warned = self.checkout_list(b"CLAUDE.md\n\xff\n/abs/x\n")
         self.assertEqual(len(warned), 1, warned)
         self.assertIn(":3:", warned[0])
         self.put(self.owner, b"\xff\n~/work/orchard/pear/z\n")
-        owner = [l for l in self.render("--lint")[2].splitlines() if "lies under" in l]
+        owner = [line for line in self.render("--lint")[2].splitlines() if "lies under" in line]
         self.assertEqual(len(owner), 1, owner)
 
     def test_r6_the_warning_spells_target_and_list_one_way(self):
@@ -180,7 +189,7 @@ class Lists(Home):
         self.put(os.path.join(self.repo, ".claude"), b"")
         code, _, err = self.render("--into", os.path.join(link, "CLAUDE.md"))
         self.assertEqual(code, 0, err)
-        warned = [l for l in err.splitlines() if "warning" in l]
+        warned = [line for line in err.splitlines() if "warning" in line]
         self.assertEqual(len(warned), 1, err)
         self.assertNotIn("link", warned[0])
         self.assertIn("is not listed: ~/work/orchard/pear/.claude/%s cannot be written" % GATES,
@@ -216,7 +225,7 @@ class Round1(Home):
             code, _, err = self.render("--ledger", os.path.join(top, "DECISIONS.md"),
                                        ledger=os.path.join(top, "DECISIONS.md"))
         self.assertEqual(code, 0, err)
-        warned = [l for l in err.splitlines() if "warning" in l]
+        warned = [line for line in err.splitlines() if "warning" in line]
         self.assertEqual(len(warned), 1, err)
         self.assertNotIn("~/", warned[0])
         self.assertIn("CLAUDE.md is not listed: .claude/%s cannot be written" % GATES, warned[0])
@@ -226,7 +235,7 @@ class Round1(Home):
         self.put(os.path.join(self.repo, ".claude", GATES), b"pl\xffum\n/ab\xffs\n")
         code, _, err = self.render("--lint")
         self.assertEqual(code, 0, err)
-        warned = [l for l in err.splitlines() if GATES in l]
+        warned = [line for line in err.splitlines() if GATES in line]
         self.assertEqual(len(warned), 1, warned)
         self.assertIn("reaches outside the checkout", warned[0])
 

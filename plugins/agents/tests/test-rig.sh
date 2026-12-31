@@ -287,6 +287,7 @@ echo "== status: the router asked is the copy's own bin/agentroute, never PATH's
 # a-s12: a copy of localrig beside a stub bin/agentroute that prints a marker, a decoy
 # agentroute first on PATH printing another; the router and Ollama are dead ports.
 OWN="$TMP/own"; mkdir -p "$OWN/bin" "$OWN/decoy"
+cp "$REPO/plugin/lib/local-settings."{sh,tsv} "$OWN/bin/"
 cp "$LOCALRIG" "$OWN/bin/localrig"
 printf '#!/bin/sh\necho "own router saw $*"\n' > "$OWN/bin/agentroute"
 printf '#!/bin/sh\necho "decoy router saw $*"\n' > "$OWN/decoy/agentroute"
@@ -487,6 +488,7 @@ echo "== claude-local: refuses to add a second router =="
 # before the router logic. Any other argument reaches the guard, which dies before exec.
 # Observe this launcher's own executable. Other tests may start or stop routers concurrently.
 mkdir -p "$TMP/guard"
+cp "$REPO/plugin/lib/local-settings."{sh,tsv} "$TMP/guard/"
 cp "$CLAUDE_LOCAL" "$TMP/guard/claude-local"
 cat > "$TMP/guard/agentroute" <<'SH'
 #!/bin/sh
@@ -528,6 +530,7 @@ echo "== claude-local: a cold start stops the router it started only while it ha
 # never answers, or its preflight fails. A router that answered may already serve another
 # launcher, so only the first is stopped.
 COLD="$TMP/cold"; mkdir -p "$COLD/bin" "$COLD/fakebin"
+cp "$REPO/plugin/lib/local-settings."{sh,tsv} "$COLD/bin/"
 cp "$CLAUDE_LOCAL" "$COLD/bin/claude-local"
 ln -s "$REPO/plugin/agents" "$COLD/agents"   # the copy builds its Explore override from the agents/ above it (a-s6, a-s18)
 cat > "$COLD/bin/agentroute" <<'PY'
@@ -625,6 +628,7 @@ echo "== claude-local: with no local_default, neither a router nor claude starts
 # wrapper handing it the roots of a user file with one provider and no local_default (R15:
 # no variable moves the user file, so the test hands the roots in).
 ND="$TMP/nodefault"; mkdir -p "$ND/bin" "$ND/home"
+cp "$REPO/plugin/lib/local-settings."{sh,tsv} "$ND/bin/"
 cp "$CLAUDE_LOCAL" "$ND/bin/claude-local"
 ln -s "$REPO/plugin/agents" "$ND/agents"
 printf 'providers:\n  made-up:\n    kind: endpoint\n    url: http://127.0.0.1:9\n    model: made-up-one\n' > "$ND/home/config.yaml"

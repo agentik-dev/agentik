@@ -283,6 +283,8 @@ doctor() {
 	doctor_sh
 }
 
+# Only the literal switches below enter g_flags. Split on the separator used to join them.
+IFS=' '
 g_flags=
 g_plain=0 g_json=0 g_nocolor=0 g_acc=0
 while [ $# -gt 0 ]; do

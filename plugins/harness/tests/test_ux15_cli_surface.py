@@ -11,12 +11,13 @@ from unittest import mock
 
 from agentik_harness import VERSION
 from agentik_harness.band import (
-    _key_shape,
     collect_band_snapshot,
     read_auggie_usage,
 )
 from agentik_harness.cli import main as harness_main
-from agentik_harness.doctor import cmd_doctor as harness_cmd_doctor
+from agentik_harness.usage_auggie import key_shape_of
+from agentik_harness.doctor import run_doctor
+from tests._fixtures import clean_env, doctor_read
 from agentik_harness.statusline import render_statusline
 from agentik_harness.sync import sync_targets
 from agentik_suite import apply as suite_apply
@@ -40,14 +41,7 @@ class _TTYCollect(io.StringIO):
 
 
 def _clean_env(home):
-    return {
-        "HOME": home,
-        "PATH": "/usr/bin:/bin",
-        "TERM": "xterm-256color",
-        "XDG_CONFIG_HOME": os.path.join(home, ".config"),
-        "XDG_STATE_HOME": os.path.join(home, ".local", "state"),
-        "XDG_CACHE_HOME": os.path.join(home, ".cache"),
-    }
+    return clean_env(home, TERM="xterm-256color")
 
 
 class TestUX15CliSurface(unittest.TestCase):
@@ -82,6 +76,18 @@ class TestUX15CliSurface(unittest.TestCase):
                 self.assertEqual(rc4, 0, msg="harness help sync failed with %s" % flag)
                 self.assertIn("sync", out4.getvalue())
 
+    def test_unsupported_global_json_is_a_usage_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for verb in ("render", "ask", "session", "start", "run-bounded", "statusline", "hook"):
+                with self.subTest(verb=verb):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = harness_main(["--json", verb], env=_clean_env(tmp), out=out, err=err)
+                    self.assertEqual(code, 2, err.getvalue())
+                    reply = json.loads(out.getvalue())
+                    self.assertEqual(reply["schema"], "agentik.usage/1")
+                    self.assertIn(verb, reply["error"]["message"])
+                    self.assertEqual(err.getvalue(), "")
+
     def test_zero_network_io_on_help_and_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = _clean_env(tmp)
@@ -109,70 +115,48 @@ class TestUX15CliSurface(unittest.TestCase):
                     rc = harness_main(argv, env=env, out=out, err=err)
                     self.assertEqual(rc, 0, msg="harness %r failed: %s" % (argv, err.getvalue()))
 
-    def test_harness_doctor_exit_grades_json_and_copy_safe_fix(self):
+    def test_harness_doctor_vocabulary_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = _clean_env(tmp)
-            # 1) Fail case -> exit 1 (never 2!) + copy-safe 4-space fix line (no "(mend:")
-            bad_vocab = os.path.join(tmp, ".agentik", "vocabulary.yaml")
-            os.makedirs(os.path.dirname(bad_vocab))
-            with open(bad_vocab, "w", encoding="utf-8") as fh:
-                fh.write(":::invalid\n")
-            with mock.patch("agentik_harness.doctor.discover_vocabulary", return_value=bad_vocab), \
-                    mock.patch("agentik_harness.doctor.load_vocabulary_spec", side_effect=ValueError("bad yaml")), \
-                    mock.patch("agentik_harness.doctor.shutil.which", return_value=None):
-                args = type("Args", (), {"json": False, "_env": env, "_global_flags": {"plain": True}})()
+            with mock.patch("agentik_harness.doctor.discover_vocabulary", return_value="vocabulary.yaml"), \
+                    mock.patch("agentik_harness.doctor.load_vocabulary_spec", side_effect=ValueError("bad yaml")):
+                doc = run_doctor(cwd=tmp, env=env)
+            self.assertEqual([c["name"] for c in doc["checks"] if c["status"] == "fail"], ["vocabulary"])
+            with mock.patch("agentik_suite.doctor.read", return_value=doctor_read(doc["checks"])):
                 out, err = io.StringIO(), io.StringIO()
-                rc = harness_cmd_doctor(args, out, err)
-                self.assertEqual(rc, 1)
-                rendered = out.getvalue()
-                self.assertNotIn("(mend:", rendered)
-                self.assertIn("\n    ", rendered)
+                self.assertEqual(harness_main(["doctor", "--plain"], out, err, env), 1)
+                self.assertIn("bad yaml", out.getvalue())
+                self.assertNotIn("(mend:", out.getvalue())
+                self.assertIn("\n    ", out.getvalue())
 
-                # Same under --json preserves exit 1 and emits UTF-8 JSON without ANSI
-                args_j = type("Args", (), {"json": True, "_env": env, "_global_flags": {}})()
-                out_j, err_j = io.StringIO(), io.StringIO()
-                rc_j = harness_cmd_doctor(args_j, out_j, err_j)
-                self.assertEqual(rc_j, 1)
-                self.assertFalse(SGR_RE.search(out_j.getvalue()))
-                parsed = json.loads(out_j.getvalue())
-                self.assertTrue(parsed["failed"] >= 1)
+                out = io.StringIO()
+                self.assertEqual(harness_main(["doctor", "--json"], out, err, env), 1)
+                self.assertFalse(SGR_RE.search(out.getvalue()))
+                self.assertEqual(json.loads(out.getvalue())["failed"], 1)
 
-            # 2) Unknown probe case (timed out agentik-harness --version, no failures) -> exit 3 and '?'
-            fake_bin_dir = os.path.join(tmp, "bin")
-            os.makedirs(fake_bin_dir)
-            ah_path = os.path.join(fake_bin_dir, "agentik-harness")
-            with open(ah_path, "w", encoding="utf-8") as fh:
+    def test_harness_doctor_launcher_timeout(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _clean_env(tmp)
+            launcher = os.path.join(tmp, "agentik-harness")
+            with open(launcher, "w", encoding="utf-8") as fh:
                 fh.write("#!/bin/sh\nexit 0\n")
-            os.chmod(ah_path, 0o755)
-            # Create valid plugin target so agy-plugin passes
-            pdir = os.path.join(tmp, ".gemini", "config", "plugins", "agentik-agy")
-            os.makedirs(pdir)
-            for fname in ("plugin.json", "hooks.json"):
-                with open(os.path.join(pdir, fname), "w", encoding="utf-8") as fh:
-                    json.dump({"name": "agentik-agy"}, fh)
-            import subprocess as sp
-            real_run = sp.run
-
-            def fake_run(cmd, *a, **kw):
-                if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == ah_path and "--version" in cmd:
-                    raise sp.TimeoutExpired(cmd, 5)
-                return real_run(cmd, *a, **kw)
-
-            env_u = dict(env, PATH=fake_bin_dir + ":/usr/bin:/bin")
-            with mock.patch("agentik_harness.doctor.discover_vocabulary", return_value=None), \
-                    mock.patch("agentik_harness.doctor.subprocess.run", side_effect=fake_run):
-                args_u = type("Args", (), {"json": False, "_env": env_u, "_global_flags": {"plain": True}})()
-                out_u, err_u = io.StringIO(), io.StringIO()
-                rc_u = harness_cmd_doctor(args_u, out_u, err_u)
-                self.assertEqual(rc_u, 3)
-                self.assertIn("?", out_u.getvalue())
-
-                # Verify JSON parity on unknown -> exit 3
-                args_uj = type("Args", (), {"json": True, "_env": env_u, "_global_flags": {}})()
-                out_uj, err_uj = io.StringIO(), io.StringIO()
-                rc_uj = harness_cmd_doctor(args_uj, out_uj, err_uj)
-                self.assertEqual(rc_uj, 3)
-                self.assertEqual(json.loads(out_uj.getvalue())["unknown"], 1)
+            os.chmod(launcher, 0o755)
+            env["PATH"] = tmp
+            with mock.patch("agentik_harness.doctor.subprocess", TimeoutExpired=subprocess.TimeoutExpired) as sp:
+                sp.run.side_effect = subprocess.TimeoutExpired(launcher, 5)
+                doc = run_doctor(cwd=tmp, env=env)
+                self.assertEqual(sp.run.call_args.args[0], [launcher, "--version"])
+            self.assertEqual([c["name"] for c in doc["checks"] if c["status"] == "unknown"], ["tool"])
+            with mock.patch("agentik_suite.doctor.read", return_value=doctor_read(doc["checks"])):
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(harness_main(["doctor", "--plain"], out, err, env), 3)
+                self.assertIn("?", out.getvalue())
+                self.assertIn("agentik-harness --version", out.getvalue())
+                out = io.StringIO()
+                self.assertEqual(harness_main(["doctor", "--json"], out, err, env), 3)
+                self.assertEqual(json.loads(out.getvalue())["unknown"], 1)
 
     def test_suite_doctor_and_status_grade_exit_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -383,7 +367,8 @@ class TestUX15CliSurface(unittest.TestCase):
 
             # Row qa2-harness-sanitization R7: a command that only holds a word of agentik's is
             # the user's own, kept unless --force (SPEC 5.4, ADR 5)
-            for ucmd in ("/usr/local/bin/custom-statusline", "bash ${CLAUDE_PLUGIN_ROOT}/run.sh"):
+            for ucmd in ("/usr/local/bin/custom-statusline", "npx cc-statusline",
+                         "bash ${CLAUDE_PLUGIN_ROOT}/run.sh"):
                 with open(cset, "w", encoding="utf-8") as fh:
                     json.dump({"statusLine": {"type": "command", "command": ucmd}}, fh)
                 r_keep = sync_targets(host="claude", repos=[tmp], env=env)
@@ -414,10 +399,10 @@ class TestUX15CliSurface(unittest.TestCase):
     def test_auggie_key_scrubbing_user_tier_and_bundle_endpoint_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = _clean_env(tmp)
-            # 1. _key_shape scrubs /, \, @, and >64 char keys
+            # 1. key_shape_of scrubs /, \, @, and >64 char keys
             long_k = "k" * 70
             email_k = "alice" + "@" + "example.invalid"
-            shape = _key_shape({
+            shape = key_shape_of({
                 "/opt/work/project-alpha": {"lastRun": 1},
                 "C:\\win\\project-beta": "ok",
                 email_k: {"role": "owner"},

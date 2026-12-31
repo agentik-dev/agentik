@@ -10,9 +10,16 @@ calls its checker's function and returns a `Found`, the verdict as data, or call
 where the verdict is reached only there and returns main's exit, its printed lines then parsed.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from .discover import File, Repo
 
 # This module is the one place of the tool's own code that names the three tools and the
 # ledger's files, so the public-hygiene scan's sibling row is this file's alone.
@@ -74,22 +81,29 @@ class Usage(Exception):
     exit outside the table did in a child: the run gave no verdict."""
 
 
-class Found(object):
+@dataclass(frozen=True)
+class Found:
     """A script checker's verdict as data (R1): whether it is a finding, its rows as (status,
     detail, line) triples, and the line an ok row shows (None for `clean`)."""
 
-    def __init__(self, finding, rows, ok=None):
-        self.finding, self.rows, self.ok = finding, rows, ok
+    finding: bool
+    rows: list[tuple[str, str, str | None]]
+    ok: str | None = None
 
 
-class Run(object):
+@dataclass(frozen=True)
+class Run:
     """One run: `argv` (its command word first, a tool name or a script under checkers/),
     what it is about (a File, or the folder as the report names it), the files it reads, and
     its wall, which a script checker run in this process does not take (R1)."""
 
-    def __init__(self, checker, argv, about, reads, wall=WALL, tool=None, script=None):
-        self.checker, self.argv, self.about, self.reads = checker, argv, about, reads
-        self.wall, self.tool, self.script = wall, tool, script
+    checker: str
+    argv: list[str]
+    about: File | str
+    reads: list[File]
+    wall: float = WALL
+    tool: str | None = None
+    script: str | None = None
 
 
 def lines(text):
@@ -106,7 +120,7 @@ def ledger_format(path):
     except OSError:
         return None
     rows = text.splitlines()
-    if rows and rows[0].startswith("﻿"):
+    if rows and rows[0].startswith("\ufeff"):
         rows[0] = rows[0][1:]
     if not rows or rows[0].strip() != "---":
         return "1"
@@ -201,7 +215,8 @@ def runs_render_check(repo):
 def parse_render_check(run, code, out, err, finding):
     """The lint's lines each a row; a diff is one row, its two header lines; the size line is
     the lint's to judge, so it is no row here."""
-    rows, diff = [], []
+    rows = []
+    diff: list[str] = []
     rest = []
     for line in out.splitlines():
         if line.startswith(("--- ", "+++ ")) or diff and DIFF_LINE.match(line) \
@@ -419,7 +434,8 @@ def runs_readme(repo):
 def call_readme(mod, run):
     """readme-top's `check(lines)` over each file's top, as its `top_of` takes it; the ok row
     shows the first file's passing line."""
-    rows, ok = [], None
+    rows: list[tuple[str, str, str | None]] = []
+    ok = None
     for name in run.argv[1:]:
         try:
             with open(name, encoding="utf-8", newline=None) as fh:
@@ -468,10 +484,15 @@ def ok_detail(checker, code, out, err):
     return "clean"
 
 
-class Checker(object):
-    def __init__(self, id, applies, runs, ok, finding, parse, call=None):
-        self.id, self.applies, self.runs = id, applies, runs
-        self.ok, self.finding, self.parse, self.call = ok, finding, parse, call
+@dataclass(frozen=True)
+class Checker:
+    id: str
+    applies: str
+    runs: Callable[[Repo], list[Run]]
+    ok: tuple[int, ...]
+    finding: tuple[int, ...]
+    parse: Callable[[Run, int, str, str, bool], list[tuple[str, str, str | None]]] | None
+    call: Callable[[object, Run], int | Found] | None = None
 
 
 # id, when it applies, its runs, its passing exits, its finding exits, its parse; a script

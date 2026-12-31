@@ -9,6 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .hermetic import Hermetic
+else:
+    from hermetic import Hermetic
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "hygiene"
 PRIVATE_ENV = "AGENTIK_HYGIENE_PRIVATE"
 
@@ -35,11 +40,6 @@ def write_private(path, rows, extra=""):
                           encoding="utf-8")
 
 
-_PRIVATE_DIR = tempfile.TemporaryDirectory()
-PRIVATE_FILE = os.path.join(_PRIVATE_DIR.name, "hygiene-private.tsv")
-write_private(PRIVATE_FILE, PRIVATE_ROWS)
-
-
 def git(repo, *args):
     subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
 
@@ -47,14 +47,17 @@ def git(repo, *args):
 def run(repo, *args, env=None):
     """The scan over `repo` with the invented private list; `env` overrides the
     environment, a None value unsets the name."""
-    full = dict(os.environ, **{PRIVATE_ENV: PRIVATE_FILE})
-    for name, value in (env or {}).items():
-        if value is None:
-            full.pop(name, None)
-        else:
-            full[name] = value
-    p = subprocess.run([str(SCRIPT), "--repo", repo, *args],
-                       capture_output=True, text=True, env=full)
+    with tempfile.TemporaryDirectory() as folder:
+        private = os.path.join(folder, "hygiene-private.tsv")
+        write_private(private, PRIVATE_ROWS)
+        full = dict(os.environ, **{PRIVATE_ENV: private})
+        for name, value in (env or {}).items():
+            if value is None:
+                full.pop(name, None)
+            else:
+                full[name] = value
+        p = subprocess.run([str(SCRIPT), "--repo", repo, *args],
+                           capture_output=True, text=True, env=full)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -63,9 +66,11 @@ def seen(group):
     return {"lines": group["lines"], "files": group["files"]}
 
 
-class HygieneTest(unittest.TestCase):
+class HygieneTest(Hermetic):
     def setUp(self):
+        super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = self.tmp.name
         git(self.repo, "init", "-q")
         for group, text in FIXTURES.items():
@@ -81,9 +86,6 @@ class HygieneTest(unittest.TestCase):
             "# comment\ndocs/*.md: sibling\nlan.txt: lan,home\n")
         git(self.repo, "add", "--", *[p for p in os.listdir(self.repo)
                                       if p not in (".git", "untracked.txt")])
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def json_result(self, *args):
         code, out, _ = run(self.repo, "--json", *args)
@@ -345,20 +347,19 @@ class HygieneTest(unittest.TestCase):
 
 
 
-class PrivateListTest(unittest.TestCase):
+class PrivateListTest(Hermetic):
     """The private list: loaded from the environment or the config home, its
     absence one stderr line, --require-private, comments and blanks, and no
     private pattern ever printed."""
 
     def setUp(self):
+        super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = os.path.join(self.tmp.name, "repo")
         os.mkdir(self.repo)
         git(self.repo, "init", "-q")
         self.term = "blorp" + "tastic"
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def scan(self, *args, env=None):
         code, out, err = run(self.repo, "--json", *args, env=env)

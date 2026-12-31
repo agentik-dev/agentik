@@ -110,7 +110,7 @@ def parse_iso(text):
         return None
     try:
         when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=datetime.timezone.utc)
@@ -167,7 +167,7 @@ def read_json(path, errors=None):
         return None
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         if errors is not None:
             errors.append({"path": path, "what": "misshapen: not JSON"})
         return None
@@ -885,7 +885,7 @@ def transcript_tail(path, cap=guard.TAIL_CAP):
     for line in reversed(lines):
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(row, dict) or row.get("type") in UNTIMED:
             continue
@@ -929,7 +929,7 @@ def _row(line):
     """A transcript line as a dict; None when it is not a JSON object."""
     try:
         row = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return row if isinstance(row, dict) else None
 
@@ -2176,7 +2176,7 @@ def _unquote_arg(value):
     if isinstance(value, str) and len(value) >= 2 and value[0] in ('"', "[", "{"):
         try:
             return json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             return value
     return value
 
@@ -2193,7 +2193,7 @@ def _extract_generic_json_objects(content):
                 parsed = json.loads(s)
                 if isinstance(parsed, dict):
                     objs.append(parsed)
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
     if not objs:
         idx = content.find("{")
@@ -2203,14 +2203,14 @@ def _extract_generic_json_objects(content):
                 parsed = json.loads(content[idx:ridx + 1])
                 if isinstance(parsed, dict):
                     objs.append(parsed)
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
     for match in _SUBAGENT_JSON_RE.finditer(content):
         try:
             parsed = json.loads(match.group(0))
             if isinstance(parsed, dict) and parsed not in objs:
                 objs.append(parsed)
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     return objs
 

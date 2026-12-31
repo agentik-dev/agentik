@@ -11,7 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Mapping, TypedDict
 
 from agentik_runner import service as sv
 from agentik_runner import stream_host as sh
@@ -30,7 +30,7 @@ LINE_ID = re.compile(r"[0-9a-f]{12}")             # the session tool's line ids 
 JOB_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9]+")  # the gate's job ids
 
 
-def private_dir(path):
+def private_dir(path: str) -> None:
     if os.path.islink(path):
         raise OSError("%s: a symbolic link, refused" % path)
     os.makedirs(path, mode=0o700, exist_ok=True)
@@ -118,11 +118,11 @@ class RecordTailer:
             return
 
 
-def owner_text(text):
+def owner_text(text: str) -> str:
     return OWNER_HEAD + "\n" + text
 
 
-def say_names(home):
+def say_names(home: str) -> list[str]:
     try:
         names = os.listdir(os.path.join(home, SAY))
     except OSError:
@@ -134,7 +134,7 @@ class SourceError(Exception):
     pass
 
 
-def run_json(argv, cwd, env, wall):
+def run_json(argv: list[str], cwd: str, env: Mapping[str, str], wall: float) -> dict[str, Any]:
     """The command's JSON object; SourceError naming why not. The command runs in its own
     process group, and its time limit ends the whole group, then waits for it (review 1, F5)."""
     try:
@@ -149,7 +149,8 @@ def run_json(argv, cwd, env, wall):
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
             pass
-        p.stdout.close()
+        if p.stdout is not None:
+            p.stdout.close()
         p.wait()
         raise SourceError("ran over %g seconds" % wall) from None
     if p.returncode != 0:
@@ -163,22 +164,30 @@ def run_json(argv, cwd, env, wall):
     return obj
 
 
+class SupervisorStatus(TypedDict):
+    pid: int
+    checkout: str
+    lines_open: int
+    backoff_until: float | None
+
+
 class Sources:
     """The `work` callable. `clock` is the time; `started` this supervisor's start."""
 
-    def __init__(self, home, checkout, chain, keys, env=None, clock=time.time, wall=WALL):
+    def __init__(self, home: str, checkout: str, chain: str, keys: Mapping[str, Any],
+                 env: Mapping[str, str] | None = None, clock: Callable[[], float] = time.time, wall: float = WALL):
         self.home, self.checkout, self.chain = home, checkout, chain
         self.look, self.again = keys["look"], keys["again"]
         self.env = dict(os.environ if env is None else env)
         self.clock, self.wall = clock, wall
         self.started = clock()
-        self.given = []                       # say/ files given at the last ask
-        self.looked = {}                      # source: the time it was last looked at
-        self.errors = {}                      # source: its error now, None when it answered
+        self.given: list[str] = []            # say/ files given at the last ask
+        self.looked: dict[str, float] = {}                      # source: the time it was last looked at
+        self.errors: dict[str, str | None] = {}                      # source: its error now, None when it answered
         self.lines_open = 0
         self.tail = RecordTailer(home)
         self.error_turns = 0
-        self.held_until = None
+        self.held_until: float | None = None
         self.ann = read_json(os.path.join(home, ANNOUNCED)) or {}
         if not isinstance(self.ann.get("lines"), dict):
             self.ann["lines"] = {}
@@ -187,20 +196,18 @@ class Sources:
 
     # ---- the record's error turns (R5) ----------------------------------------------------
 
-    def _turns(self):
+    def _turns(self) -> None:
         for o in self.tail.records():
             if o.get("kind") != "turn_end":
                 continue
             at = o.get("at") if isinstance(o.get("at"), (int, float)) else self.clock()
             if o.get("is_error") is True:
                 self.error_turns += 1
-                # The seventh consecutive failure already reaches the one-hour cap.
-                exponent = min(self.error_turns - 1, 6)
-                self.held_until = at + min(BACKOFF_FIRST * 2 ** exponent, BACKOFF_MOST)
+                self.held_until = at + min(BACKOFF_FIRST * 2 ** min(self.error_turns - 1, 6), BACKOFF_MOST)
             else:
                 self.error_turns, self.held_until = 0, None
 
-    def backoff(self):
+    def backoff(self) -> float | None:
         """The time the back-off ends, or None."""
         self._turns()
         if self.held_until is not None and self.clock() >= self.held_until:
@@ -209,7 +216,7 @@ class Sources:
 
     # ---- the log ---------------------------------------------------------------------------
 
-    def _failed(self, source, error):
+    def _failed(self, source: str, error: str | None) -> None:
         if self.errors.get(source) != error:
             self.errors[source] = error
             if error is not None:
@@ -219,7 +226,7 @@ class Sources:
                 except OSError:
                     pass
 
-    def _due(self, source, now):
+    def _due(self, source: str, now: float) -> bool:
         last = self.looked.get(source)
         if last is not None and now - last < self.look:
             return False
@@ -228,8 +235,9 @@ class Sources:
 
     # ---- the sources -----------------------------------------------------------------------
 
-    def _owner(self):
-        texts, size = [], 0
+    def _owner(self) -> list[str]:
+        texts: list[str] = []
+        size = 0
         for name in say_names(self.home):
             path = os.path.join(self.home, SAY, name)
             try:
@@ -245,7 +253,7 @@ class Sources:
             size += n
         return texts
 
-    def _lines(self, now):
+    def _lines(self, now: float) -> list[str]:
         try:
             obj = run_json(["agentik", "session", "line", "list", "--json"], self.checkout, self.env, self.wall)
             to = obj.get("to")
@@ -254,18 +262,25 @@ class Sources:
         except SourceError as e:
             self._failed("lines", str(e))
             return []
-        waiting = [e.get("id") for e in to if isinstance(e, dict) and e.get("state") == "waiting"]
-        bad = [i for i in waiting if not (isinstance(i, str) and LINE_ID.fullmatch(i))]
-        self._failed("lines", "%d waiting id%s not in the tool's form, left out" % (len(bad), "" if len(bad) == 1 else "s")
+        waiting: list[str] = []
+        bad = 0
+        for entry in to:
+            if not isinstance(entry, dict) or entry.get("state") != "waiting":
+                continue
+            ident = entry.get("id")
+            if isinstance(ident, str) and LINE_ID.fullmatch(ident):
+                waiting.append(ident)
+            else:
+                bad += 1
+        self._failed("lines", "%d waiting id%s not in the tool's form, left out" % (bad, "" if bad == 1 else "s")
                      if bad else None)
-        waiting = [i for i in waiting if i not in bad]
         self.lines_open = len(waiting)
         seen = self.ann["lines"]
         due = [i for i in waiting if i not in seen or now - seen[i] >= self.again]
         self.ann["lines"] = {i: (now if i in due else seen[i]) for i in waiting}
         return due
 
-    def _gates(self):
+    def _gates(self) -> list[str]:
         try:
             obj = run_json(["agentik", "session", "gate", "status", "--chain", self.chain, "--json"],
                            self.checkout, self.env, self.wall)
@@ -293,7 +308,7 @@ class Sources:
         return out
 
     @staticmethod
-    def announcement(lines, jobs):
+    def announcement(lines: list[str], jobs: list[str]) -> str:
         parts = []
         if lines:
             parts.append("%d line%s wait%s at this checkout: %s" % (
@@ -302,19 +317,19 @@ class Sources:
             parts.append("gate job%s %s ended" % ("" if len(jobs) == 1 else "s", ", ".join(jobs)))
         return SUPERVISOR_HEAD + " " + "; ".join(parts) + ".\n" + WHOSE
 
-    def status(self):
+    def status(self) -> SupervisorStatus:
         """What `ps` reads of this supervisor."""
         return {"pid": os.getpid(), "checkout": self.checkout, "lines_open": self.lines_open,
                 "backoff_until": self.held_until}
 
-    def save(self):
+    def save(self) -> None:
         try:
             write_private(os.path.join(self.home, ANNOUNCED), (json.dumps(self.ann, sort_keys=True) + "\n").encode())
             write_private(os.path.join(self.home, STATUS), (json.dumps(self.status()) + "\n").encode())
         except OSError:
             pass
 
-    def __call__(self):
+    def __call__(self) -> list[str]:
         for path in self.given:               # written or refused by the core: the next ask
             try:
                 os.unlink(path)
