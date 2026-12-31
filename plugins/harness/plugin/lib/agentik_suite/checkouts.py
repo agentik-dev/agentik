@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 import agentik_install
-from agentik_harness.yaml_lite import _config_home, find_git_top, load_yaml_file
+from agentik_harness.yaml_lite import config_home, find_git_top, load_yaml_file
 
 TRACKED_TOOLS = ("agentik-observer", "agentik-harness")
 GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
@@ -229,12 +229,12 @@ def record_sources(lib, env, cwd=None):
 
 def _config_yaml_sources(env):
     home = env.get("HOME") or ""
-    cfg_path = os.path.join(_config_home(env), "agentik", "config.yaml")
+    cfg_path = os.path.join(config_home(env), "agentik", "config.yaml")
     if not os.path.isfile(cfg_path):
         return {}
     try:
         doc = load_yaml_file(cfg_path)
-    except OSError:
+    except (OSError, ValueError):
         return {}
     block = doc.get("sources") if isinstance(doc, dict) else None
     if not isinstance(block, dict):

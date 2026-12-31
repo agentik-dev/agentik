@@ -24,9 +24,10 @@ from agentik_harness.cli import main as cli_main
 from agentik_harness.decisions_bridge import sync_agents_md
 from agentik_harness.hooks import handle_auggie_hook_event, handle_hook_event
 from agentik_harness.statusline import detect_statusline_host, render_statusline, statusline_with_state
+from agentik_harness.plug import config_object
 from agentik_harness.sync import sync_targets
 from agentik_harness.vocabulary import check_files, check_text, load_vocabulary_spec
-from agentik_harness.yaml_lite import load_merged_preferences, parse_yaml
+from agentik_harness.yaml_lite import dump_yaml, load_merged_preferences, parse_yaml
 
 
 SAMPLE_USAGE = {
@@ -121,6 +122,75 @@ command_guards:
         self.assertEqual(
             parsed["command_guards"][0]["reason"], "Never SSH directly to the live box."
         )
+
+    def test_yaml_escape_and_comment_boundaries(self):
+        parsed = parse_yaml(r"""
+path: "C:\\new\\token" # note
+items: ["a # b", "c\", # still c", 'd''s # name', plain] # note
+block: |- # note
+  # literal
+""")
+        self.assertEqual(parsed["path"], r"C:\new\token")
+        self.assertEqual(parsed["items"], ["a # b", 'c", # still c', "d's # name", "plain"])
+        self.assertEqual(parsed["block"], "# literal")
+
+    def test_yaml_scalar_round_trips(self):
+        for value in ("", "true", "false", "Null", "null", "~", "007", "42", "1.5", "1e-05",
+                      " x", "x ", "a,b", ">", "'quoted'", r"C:\new", r"\token", "a\tb\nc",
+                      "\x00\x1b\r", "\u2028", "a # b", "a:b", "\U0001f603", True, 1, 1e-5, None):
+            with self.subTest(value=value):
+                source = {"scalar": value, "items": [value, "tail"]}
+                result = parse_yaml(dump_yaml(source))
+                self.assertEqual(result, source)
+                self.assertIs(type(result["scalar"]), type(value))
+
+    def test_yaml_ignores_a_stray_indented_line(self):
+        # Hold 1 of pile B: a stray or tab-indented line is skipped, never an error, so one bad
+        # line in the user's settings cannot deny a plain tool call or stop the status line.
+        for raw in ("a: 1\n  b: 2\nc: 3", "a: 1\n\tb: 2\nc: 3", "a: 1\nc: 3\n  - 2"):
+            with self.subTest(raw=raw):
+                parsed = parse_yaml(raw)
+                self.assertEqual((parsed.get("a"), parsed.get("c")), (1, 3))
+        self.write(os.path.join(self.config, "agentik", "preferences.yaml"),
+                   "context:\n  ceiling_tokens: 222222\n      stray: 1\n\tpacing: x\n")
+        prefs, _ = load_merged_preferences(cwd=self.repo)
+        self.assertEqual(prefs["context"]["ceiling_tokens"], 222222)
+        payload = {"cwd": self.repo, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+        self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy", env=self.env)["decision"],
+                         "allow")
+
+    def test_setting_provenance_follows_each_value_including_null_inheritance(self):
+        user = Path(self.config, "agentik", "preferences.yaml")
+        second = user.with_name("config.yaml")
+        repo = Path(self.repo, ".agentik", "config.yaml")
+        local = repo.with_name("config.local.yaml")
+        self.write(user, "context:\n  ceiling_tokens: 222222\nhost:\n  default: agy\n")
+        self.write(second, "pacing:\n  reserve_5h: 0.75\n")
+        self.write(repo, "alignment:\n  cutoff_severity: S2\ncontext:\n  ceiling_tokens: null\n")
+        self.write(local, "alignment:\n  max_parallel_workers: null\npacing:\n  steady_max_5h: null\n")
+        body = config_object(cwd=self.repo, env=self.env)
+        rows = {row["key"]: row for row in body["settings"]}
+        for key, value, layer, path in (
+            ("context.ceiling_tokens", 222222, "user", user),
+            ("defaults.host", "agy", "user", user),
+            ("pacing.reserve_5h", 0.75, "user", second),
+            ("alignment.cutoff_severity", "S2", "repo", repo),
+            ("alignment.max_parallel_workers", 1, "default", None),
+            ("pacing.steady_max_5h", 0.65, "default", None),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(rows[key]["value"], value)
+                self.assertEqual(rows[key]["source"],
+                                 {"layer": layer, "path": str(path) if path else None, "line": None})
+
+    def test_null_ceiling_keeps_default_and_host_warning_names_its_own_file(self):
+        user = Path(self.config, "agentik", "harness", "config.yaml")
+        self.write(user, "defaults:\n  host: unknown-choice\n")
+        self.write(Path(self.repo, ".agentik", "config.yaml"), "context:\n  ceiling_tokens: null\n")
+        body = config_object(key="context.ceiling_tokens", cwd=self.repo, env=self.env)
+        self.assertEqual(body["settings"][0]["value"], 350000)
+        self.assertEqual(body["settings"][0]["source"]["layer"], "default")
+        self.assertEqual(body["warnings"][0]["path"], str(user))
 
     def test_layered_preferences_merge_order(self):
         self.write(
@@ -357,6 +427,15 @@ class VocabularyScannerTest(HarnessBase):
         rep_bad = check_files([scoped], repo=self.repo)
         self.assertFalse(rep_bad["ok"])
         self.assertEqual(rep_bad["errors"], 1)
+
+    def test_exception_covers_only_the_matched_phrase(self):
+        hits = check_text("usage window, bad window, context window", self.spec)
+        self.assertEqual([hit["match"] for hit in hits], ["window"])
+
+    def test_missing_explicit_vocabulary_is_an_error(self):
+        code, out, err = self.run_cli("vocabulary", "check", "--vocabulary", self.vpath + ".missing", "--json")
+        self.assertEqual(code, 2, err)
+        self.assertIn("vocabulary.yaml.missing", json.loads(out)["error"])
 
     def test_no_auto_vocab_env_vars_disable_discovery(self):
         scoped = os.path.join(self.repo, "docs", "chores", "cleanup.md")
@@ -747,6 +826,21 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("helpers 1/2", line)
         self.assertIn("questions 1 open", line)
         self.assertNotIn("\u2014", line)
+
+    def test_render_and_ask_use_supplied_decisions_and_environment(self):
+        binary = Path(self.tmp, "stub/agentik-decisions")
+        self.write(binary, '#!/bin/sh\nprintf "%s-%s\\n" "$1" "$MARKER"\n')
+        binary.chmod(0o755)
+        env = dict(self.env, PATH=str(binary.parent), MARKER="injected")
+        agents = Path(self.repo, "AGENTS.md")
+        self.write(agents, "kept\n")
+        for words in (["render", "--no-agents-md"], ["ask", "--format", "claude"]):
+            with self.subTest(words=words):
+                out, err = io.StringIO(), io.StringIO()
+                code = cli_main(words + ["--repo", self.repo], env=env, out=out, err=err)
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertIn(words[0] + "-injected", out.getvalue())
+        self.assertEqual(agents.read_bytes(), b"kept\n")
 
     def test_sync_does_not_replace_an_instruction_link(self):
         agents = Path(self.repo, "AGENTS.md")
