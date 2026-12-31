@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """tests/test_lv2_lane_validate_wide.py: the wide phases of scripts/lane-validate (packet lv2-lane-validate-wide).
 
-It runs the script against lv1's fake lane (`tests/test_lv1_lane_validate.py`), patched here so a
+It runs the script against lv1's fake lane (`tests/test_lv1_lane_validate.py`), in its wide mode so a
 writing shard commits the files a scenario names, every shard of a several-writer job writes, and
 `fanout status` answers; scores run with lv1's injected runner where the platform has no bubblewrap.
 No `claude`, no real lane verb, no key, no network; nothing is read from or written under the live
@@ -9,6 +9,7 @@ home or `~/.local/state`. Each class names its acceptance line. Stdlib, 3.9.
 """
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -20,116 +21,12 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import test_lv1_lane_validate as T1     # noqa: E402  (lv1's fake lane, bench and runner)
 
+from lane_fixture import check_cmds  # noqa: E402
+
 LV = T1.LV
 host_runner = T1.host_runner
 
 
-def patched(text, pairs):
-    for old, new in pairs:
-        assert text.count(old) == 1, old
-        text = text.replace(old, new)
-    return text
-
-
-CHECK_CMDS = r'''
-def check_cmds(commands, exit_=0):
-    """The lane's records of one check run (al21b, check.py): one per command, as `verify.commands` holds them."""
-    return [{"argv": list(argv), "exit": exit_, "seconds": 0.4, "cut": None, "tail": "OK" if exit_ == 0 else "FAILED",
-             "log": "/nowhere/runs/x/check-1-%d.log" % (n + 1)} for n, argv in enumerate(commands)]
-'''
-exec(CHECK_CMDS)        # the tests' scenarios and the fake (below) hold the one definition
-
-
-# The fake as al21b's lane (main 1.20.0): `check` judged by the lane's own `job._check`, and refused on a
-# reading job; `verify` on the shard's write record, `why` only where unverified, `rounds` the check runs
-# made; the job's `rc` 1 where a shard is not ok, a commit is not ok or a shard with a check is unverified,
-# and `wait` and a foreground run exit with that rc (fanout.py, cli.py).
-FAKE2 = patched(T1.FAKE, (
-    (r'''def refuse(code, **kw):
-    from apilane import messages
-    sys.stderr.write(messages.say(code, **kw) + "\n")''', CHECK_CMDS + r'''
-
-def refuse(code, **kw):
-    from apilane import messages
-    if code == "check.unproved":
-        kw.setdefault("failed", "network")
-    sys.stderr.write(messages.say(code, **kw) + "\n")'''),
-    (r'''"".join("  fanout %s [ID]\n" % v for v in VERBS))''',
-     r'''"".join("  fanout %s [ID]%s\n" % (v, " [--json]" if v == "status" and SCEN.get("status_json") else "")
-             for v in VERBS))'''),
-    (r'''git(repo, "worktree", "add", "-q", tree, "-b", jid, "main")''',
-     r'''git(repo, "worktree", "add", "-q", tree, "-b", jid + "-" + shard["label"], "main")'''),
-    (r'''    with open(os.path.join(tree, "NOTES-%s.md" % shard["label"]), "w") as fh:
-        fh.write("a note\n")''',
-     r'''    files = SCEN.get("files", {}).get(shard["label"].split("-")[0]) or {"NOTES-%s.md" % shard["label"]: "a note\n"}
-    for rel, text in files.items():
-        os.makedirs(os.path.dirname(os.path.join(tree, rel)) or tree, exist_ok=True)
-        with open(os.path.join(tree, rel), "w") as fh:
-            fh.write(text)'''),
-    (r'''"paths": ["NOTES-%s.md" % shard["label"]]}''', r'''"paths": sorted(files)}'''),
-    (r'''if "repo" in job and n == 0:
-            shard["write"] = write_for(job, s)''', r'''if "repo" in job and (n == 0 or SCEN.get("several")):
-            shard["write"] = write_for(job, s)
-            if "check" in job:     # al21b R7: on the write record; one passing run is `rounds` 1, no `why`
-                cmds = (s.get("check") or job["check"])["commands"]
-                shard["write"]["verify"] = (SCEN.get("verify") or {}).get(s["label"].split("-")[0]) or {
-                    "proof": "verified", "rounds": 1, "commands": check_cmds(cmds)}'''),
-    (r'''    if "check" in job and not SCEN.get("check"):''',
-     r'''    if "check" in job and SCEN.get("check"):     # the lane's own judge of the shape (job.py)
-        from apilane import job as lane_job
-        if "repo" not in job:
-            refuse("job.shape", field="check", why="unknown")      # a reading job holds no check
-        try:
-            lane_job._check(job["check"], job.get("jobs", lane_job.DEFAULT_JOBS))
-        except lane_job.JobError as e:
-            refuse(e.code, **e.fields)
-    if "check" in job and not SCEN.get("check"):'''),
-    (r'''    obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}''',
-     r'''    obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}
-    if any(sh.get("state") != "ok" or (sh.get("write") or {}).get("commit", "ok") != "ok"
-           or ("check" in job and "write" in sh and (sh["write"].get("verify") or {}).get("proof") != "verified")
-           for sh in shards):
-        obj["rc"] = 1
-    if SCEN.get("overlap") is not None and len(job["shards"]) > 1:
-        obj["overlap"] = {"files": [{"path": p, "flagged": True} for p in SCEN["overlap"]]
-                          + [{"path": p, "flagged": False} for p in SCEN.get("unflagged", [])]}'''),     # the lane's shape
-    (r'''    print(open(end).read().strip())
-    sys.exit(0)''', r'''    got = json.load(open(end))
-    print(json.dumps(got))
-    sys.exit(got.get("rc") if got.get("rc") in (0, 1) else 1)'''),
-    (r'''    print("fake: working")
-    print(json.dumps(obj))
-    sys.exit(0)''', r'''    print("fake: working")
-    print(json.dumps(obj))
-    sys.exit(obj["rc"])'''),
-    (r'''        if not os.path.exists(end):
-            store(jid,''', r'''        if not os.path.exists(end) or SCEN.get("stops"):
-            store(jid,'''),
-    (r'''        sys.exit(0)
-    count = os.path.join(STATE, "waits-%s" % jid)''', r'''        sys.exit(0)
-    if verb == "status":     # the lane's two forms: the object, or the line `<id> <state> ... N running`
-        st = SCEN.get("status_state", "running")
-        if "--json" in a:
-            print(json.dumps({"id": jid, "state": st}))
-        else:
-            print("%s %s  12s  %d running  $0.01 of $1.00  session -  tag -" % (jid, st, 1 if st == "running" else 0))
-        sys.exit(0)
-    count = os.path.join(STATE, "waits-%s" % jid)'''),
-    (r'''        print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": 4242}))''',
-     r'''        import subprocess
-        if SCEN.get("leave"):     # a process of the job, named by its id, that no stop ends
-            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", job["id"]],
-                                 start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            open(os.path.join(STATE, "sleepers"), "a").write("%d\n" % p.pid)
-        else:
-            p = subprocess.Popen(["/usr/bin/true"])
-            p.wait()
-        print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": p.pid}))'''),
-    (r'''        failed = ends(job["id"], "shard_state")''',
-     r'''        failed = ends(job["id"], "shard_state") or (["timeout"] if job.get("timeout_sec") else [])'''),
-    (r'''"state": failed[0], "reason": "api.error",''', r'''"state": failed[0],
-                           "reason": "time:limit" if failed[0] == "timeout" else "api.error",'''),
-))
 OPS = {"verbs": ["wait", "stop", "diff", "status"], "wait_running": 1, "stops": True}
 CHECKED = {"check": True, "status": {"probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True},
                                                "check": {"ok": True, "checks": []}}}}
@@ -157,10 +54,7 @@ SLICE_FILES = {
 
 
 class Bench(T1.Bench):
-    def setUp(self):
-        super().setUp()
-        with open(os.path.join(self.bin, "agentik"), "w") as fh:
-            fh.write("#!%s\n%s" % (sys.executable, FAKE2))
+    wide = True
 
     def report_of(self):
         rc, out, err = self.lv("report", self.out)
@@ -348,7 +242,7 @@ class CheckTest(Bench):
         from apilane import job as lane_job
         shapes = [LV.check_for(t) for t in LV.TASKS] + [{"commands": [["python3", "-m", "unittest"]]}]
         for c in shapes:
-            self.assertEqual(lane_job._check(c, lane_job.DEFAULT_JOBS)["commands"], tuple(c["commands"]))
+            self.assertEqual(lane_job.check_options(c, lane_job.DEFAULT_JOBS)["commands"], tuple(c["commands"]))
         self.scenario(CHECKED)
         repo = os.path.join(self.tmp, "r")
         bad = (({"commands": []}, "check.commands", "empty"), ({"commands": [["a"]], "rounds": 6}, "check.rounds", "range"),
@@ -411,7 +305,7 @@ class CheckTest(Bench):
         self.assertIn("round 1: tidepool/text.py: the lane's overlap report names it; the script's merge found no conflict", out)
         self.assertIn("- unverified, the lane's reason: b2 rounds", out)     # lv6: the report says why
         self.assertIn("check", self.summary(out))
-        jobs = [json.load(open(os.path.join(self.out, "raw", f))) for f in os.listdir(os.path.join(self.out, "raw"))
+        jobs = [json.loads(Path(self.out, "raw", f).read_bytes()) for f in os.listdir(os.path.join(self.out, "raw"))
                 if f.endswith(".job.json")]
         checks = [j["check"] for j in jobs if "check" in j]
         self.assertEqual(len(checks), 7)
@@ -555,7 +449,7 @@ class NoMendTest(Bench):
 
     def types_sent(self):
         return sorted({s["type"] for f in os.listdir(os.path.join(self.out, "raw")) if f.endswith(".job.json")
-                       for s in json.load(open(os.path.join(self.out, "raw", f)))["shards"]})
+                       for s in json.loads(Path(self.out, "raw", f).read_bytes())["shards"]})
 
     def test_na_without_opus_usd(self):
         self.scenario(self.NO_MEND)
@@ -605,7 +499,7 @@ class OperationsTest(Bench):
     def tearDown(self):
         path = os.path.join(self.state, "sleepers")
         if os.path.exists(path):
-            for pid in open(path).read().split():
+            for pid in Path(path).read_text(encoding="utf-8").split():
                 try:
                     os.kill(int(pid), 9)
                 except OSError:
@@ -752,8 +646,8 @@ class JudgedTest(Bench):
         self.assertIn("b:b1-r1", ids)
         self.assertNotIn("b:b7-r1", ids)          # b7 passed: not a failed run
         first = tj["runs"][0]
-        self.assertIn("NOTES-", open(first["diff"]).read())
-        self.assertIn("Done", open(first["message"]).read())
+        self.assertIn("NOTES-", Path(first["diff"]).read_text(encoding="utf-8"))
+        self.assertIn("Done", Path(first["message"]).read_text(encoding="utf-8"))
         sec = out.split("## Judged notes")[1].split("\n## ")[0]
         self.assertIn("not judged", sec)
         judged = os.path.join(self.out, "judged.json")
