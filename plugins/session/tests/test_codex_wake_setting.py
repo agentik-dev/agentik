@@ -4,6 +4,8 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from claude_session import codex_wake, plug, resolver
 from test_codex_chain import _chain, box as _box
 from test_codex_wake import Writer, blocked
@@ -58,11 +60,48 @@ def test_off_nothing_is_written_offered_or_refused(box):
     assert not (w.home / "wake-offer.json").exists()
 
 
-def test_turned_on_then_off_takes_effect_at_once(box):
+def _offered_then(box, setting, stop=False):
+    """A wake offered while the key is on; then a STOP, perhaps, and the settings as `setting`."""
     on(box)
     w = Writer(box)
     w.end()
     text = w.offer()
-    (box["crate"] / resolver.REPO_DIR / "config.yaml").write_text("session:\n  wake: {codex: \"off\"}\n")
+    assert text
+    if stop:
+        (w.home / "STOP").touch()
+    (box["crate"] / resolver.REPO_DIR / "config.yaml").write_text(setting)
+    return w, text
+
+
+def _untouched(w):
+    return (w.marker.exists() and not (w.home / "wake-accepted.json").exists()
+            and not (w.home / "wake-refused.json").exists())
+
+
+OFF = "session:\n  wake: {codex: \"off\"}\n"
+
+
+def test_turned_on_then_off_takes_effect_at_once(box):
+    """Review 2, F1: a wake queued while the key was on is blocked once it is off (design/71
+    sections 4 and 7), and nothing is written."""
+    w, text = _offered_then(box, OFF)
     out = w.submit(text)
-    assert not blocked(out) and w.marker.exists() and not (w.home / "wake-accepted.json").exists()
+    assert blocked(out) and "off" in out["reason"] and _untouched(w)
+
+
+@pytest.mark.parametrize("setting", [OFF, "session: [\n", "session:\n  wake: {codex: \"maybe\"}\n"],
+                         ids=["off", "torn", "invalid"])
+def test_off_or_unreadable_a_wake_after_a_stop_is_blocked(box, setting):
+    w, text = _offered_then(box, setting, stop=True)
+    out = w.submit(text)
+    assert blocked(out) and _untouched(w)
+
+
+def test_off_an_owner_prompt_that_quotes_a_wake_goes_through(box):
+    w, text = _offered_then(box, OFF)
+    tag = text[text.rindex(" [agentik wake "):]
+    for prompt in ("why did this come? " + text, text + " and what now?", text + "\n",
+                   codex_wake.PREFIX + "go" + tag, "plain words"):
+        out = w.submit(prompt)
+        assert not blocked(out) and "decision" not in out, prompt
+    assert _untouched(w)

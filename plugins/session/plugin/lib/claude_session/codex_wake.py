@@ -34,6 +34,8 @@ _MAX = 4096
 TEXT = ("Messages may be waiting for this session. Before anything else, check for a STOP, a "
         "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
         "inbox`. If there is nothing to do, end the turn.")
+# A prompt that is a wake as `offer` writes it, and nothing else.
+WAKE = re.compile(re.escape(PREFIX + TEXT) + r" \[agentik wake [0-9a-f]{64}\]\Z")
 
 
 def enabled(env, cwd, sid=None) -> bool:
@@ -169,7 +171,11 @@ def submitted(env, payload):
     if tag is None and _helper(env, payload):
         return None                     # a helper's own prompt is not this session's turn
     if not enabled(env, payload.get("cwd") or os.getcwd(), payload.get("session_id")):
-        return None                     # off: nothing is written or refused
+        # Off or unreadable (sections 4 and 7): a wake queued while it was on is blocked, and
+        # nothing is written; every other prompt goes through untouched.
+        if WAKE.match(text):
+            return "Stale wake skipped: wake.codex is off or cannot be read"
+        return None
     folder = None
     try:
         name, folder, gen = where(env)
