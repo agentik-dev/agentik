@@ -294,7 +294,8 @@ or in a refusal has each character of Unicode categories Cc and Cf (the C0 and C
 the bidirectional and zero-width marks) and U+2028 and U+2029 escaped (`\x1b`, `\x9b`,
 `\u202e`), so an old line cannot hide another; other letters are printed as they are.
 With no terminal it refuses and names each pattern removed. Three checks come before any code
-is made (eg5): inside an agent's session (a variable `CLAUDE_*` but `CLAUDE_CONFIG_DIR`,
+is made (eg5): inside an agent's session (a variable `CLAUDE_*` but the exact names that
+`OWNER_NAMES` holds, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_TMPDIR` and `CODEX_HOME`,
 `ANTIGRAVITY_*`, `GEMINI_*`, `AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE` or `CLAUDECODE` in
 the environment, or an
 ancestor process named `claude`, `agy`, `antigravity` or `auggie` in any case) it refuses
@@ -332,8 +333,10 @@ R12): `ssh localhost` with the user's own key, which passes through the system's
 terminal application an agent scripts or launches (AppleScript, `open -a`), whose window then
 shows the code to the agent; and a bundle an agent writes at a terminal application's path
 under `/Applications` where that application is not installed. Any other `CLAUDE_*`
-variable of your own shell, one a later release adds included, refuses too; `CLAUDE_CONFIG_DIR`
-alone says nothing about who runs the line and passes (eg5 R8). No flag, option or
+variable of your own shell, one a later release adds included, refuses too; the exact names
+that `OWNER_NAMES` holds, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_TMPDIR` and `CODEX_HOME`, say
+nothing about who runs the line and pass (eg5 R8), and a near name such as
+`CLAUDE_CODE_TMPDIRS` refuses. No flag, option or
 variable stands in for the code. A gated file that is no list (`CLAUDE.md`, `DECISIONS.md`,
 `SPEC.md`, a script a list names) is written the same way, only on the code: the preview's
 `asks:` line says so, and the hash alone writes nothing (eg5 R7).
