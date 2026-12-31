@@ -12,7 +12,7 @@ export PY
 # as agentik-session has it), held off above load 4 x cores; r6 edge 1: every
 # `claude` start is bounded too, and a machine without claude reads unrun.
 
-.PHONY: wheel-smoke check check-unlocked gates test acceptance trace lint doclint hygiene plugin-version-check validate decisions doctor install venv readme
+.PHONY: wheel-smoke ruff mypy check check-unlocked gates test acceptance trace lint doclint hygiene plugin-version-check validate decisions doctor install venv readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 3400 --load 4 -- $(MAKE) check-unlocked
@@ -108,8 +108,15 @@ trace:
 wheel-smoke:
 	$(PY) -I -B tests/wheel_smoke.py
 
+ruff:
+	ruff check --no-cache src plugin/lib/decisions scripts/readme-render tests
+
+mypy:
+	$(PY) -m mypy --cache-dir=/dev/null --ignore-missing-imports plugin/lib/decisions scripts/readme-render
+
 lint:
-	$(PY) -m compileall -q src plugin/lib tests features scripts/readme-render plugin/lib/agentik-decisions
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	PYTHONPYCACHEPREFIX="$$tmp" $(PY) -m compileall -q src plugin/lib tests features scripts/readme-render plugin/lib/agentik-decisions
 
 doclint:
 	$(PY) scripts/doclint

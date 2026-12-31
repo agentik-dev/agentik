@@ -22,3 +22,6 @@ py-modules = ["agentik_install", "agentik_records"]
 [tool.setuptools.package-data]
 decisions = ["axes.md"]
 agentik_term = ["messages.md"]
+
+[tool.mypy]
+exclude = "^src/decisions[.]py$"
