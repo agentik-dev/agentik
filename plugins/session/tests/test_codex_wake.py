@@ -243,6 +243,44 @@ def test_owner_input_past_the_wait_still_spends_the_marker(writer, monkeypatch, 
     assert not (writer.home / "wake-accepted.json").exists()
 
 
+# ---- review 2, F5: a test for each guard that the reviewer removed with no red ----------------
+
+def test_a_wake_for_a_launch_other_than_the_one_issued(writer):
+    """The digest is of the launch on disk; the hook's own launch identity must be that one."""
+    writer.end()
+    text = writer.offer()
+    issued = writer.env[codex_wake.LAUNCH_VAR]
+    writer.env[codex_wake.LAUNCH_VAR] = "b" * 64              # another launch's child
+    out = writer.submit(text)
+    assert blocked(out) and "issued" in out["reason"] and writer.marker.exists()
+    with pytest.raises(ValueError, match="issued"):
+        codex_wake.offer(writer.state, NAME, 1, writer.cwd, "b" * 64)
+    writer.env[codex_wake.LAUNCH_VAR] = issued
+    assert not blocked(writer.submit(text)) and not writer.marker.exists()
+
+
+def test_a_wake_in_another_thread(writer):
+    """The marker names the thread whose turn ended; a wake in any other thread is refused."""
+    writer.end()
+    text = writer.offer()
+    other = "01234567-89ab-cdef-0123-456789abcd00"
+    payload = {"prompt": text, "session_id": other, "cwd": writer.cwd, "turn_id": "turn-2"}
+    reason = codex_wake.submitted(dict(writer.env, CODEX_THREAD_ID=other), payload)
+    assert reason and "passed" in reason and writer.marker.exists()
+    assert not blocked(writer.submit(text)) and not writer.marker.exists()
+
+
+@pytest.mark.parametrize("unknown", [{"AGENTIK_CHAIN_GEN": "x"}, {"AGENTIK_CHAIN": "", codex_chain.CHAIN_VAR: ""}])
+def test_owner_input_goes_through_where_the_chain_cannot_be_named(writer, unknown):
+    env = dict(writer.env, **unknown)
+    base = {"session_id": SID, "cwd": writer.cwd, "turn_id": "turn-2"}
+    with pytest.raises(ValueError):
+        codex_wake.where(env)
+    assert codex_wake.submitted(env, dict(base, prompt="owner words")) is None
+    assert codex_wake.submitted(env, dict(base, prompt=codex_wake.PREFIX + "x [agentik wake "
+                                          + "a" * 64 + "]")).startswith("Stale wake skipped: ")
+
+
 def test_no_opt_in_records_nothing(box):
     writer = Writer(box, wake=False)
     writer.end()
