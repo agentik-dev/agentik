@@ -29,7 +29,13 @@ def read_regular(path: Path) -> str:
 
 
 def _write_private(path: Path, text: str) -> None:
-    """Atomic, 0600, same-directory temp. Never a truncate-then-stream."""
+    write_private_if(path, text, lambda: True)
+
+
+def write_private_if(path: Path, text: str, ready) -> bool:
+    """Atomic, 0600, same-directory temp. Never a truncate-then-stream. `ready()` is asked
+    once the temp file is in place, just before the rename: any result but True discards the
+    temp file, leaves `path` as it was and returns False."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
     try:
@@ -38,7 +44,11 @@ def _write_private(path: Path, text: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
+        if ready() is not True:
+            os.unlink(tmp)
+            return False
         os.replace(tmp, path)
+        return True
     except BaseException:
         try:
             os.unlink(tmp)

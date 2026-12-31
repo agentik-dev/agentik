@@ -31,6 +31,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -132,14 +133,21 @@ def default_name(cwd, env) -> str:
     return chain.default_name(cwd, env)[:58] + "-codex"
 
 
-def stop_file(state, name: str, since: float) -> bool:
-    """The global stop file, or the chain's own, written at or after `since`."""
+def stop_file(state, name: str, since: float, *, strict=False) -> bool:
+    """The global stop file, or the chain's own, written at or after `since`. With `strict`, a
+    stop state that cannot be read raises OSError: only an absent file reads as no stop."""
     for p in (Path(state) / "respawn" / "STOP", Path(state) / HOME / name / "STOP"):
         try:
-            if os.stat(p).st_mtime >= since:
+            info = os.stat(p, follow_symlinks=False) if strict else os.stat(p)
+            if strict and not stat.S_ISREG(info.st_mode):
+                raise OSError(f"{p} is not a regular file")
+            if info.st_mtime >= since:
                 return True
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            if strict:
+                raise
     return False
 
 
@@ -331,11 +339,12 @@ class Effects(ProcessEffects):
             # A background continue is not an invitation to take the tty.
         self.send(proc, signal.SIGCONT)
 
-    def send(self, proc, sig: int) -> None:
+    def send(self, proc, sig: int) -> bool:
         try:
             os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError):
-            pass
+            return False
+        return True
 
     def tty_restore(self, attrs) -> None:
         _restore_foreground()
@@ -480,7 +489,11 @@ class Chain:
         if own:
             self.fx.say(f"{self.name}: Codex starts with your {own}; the launcher adds no "
                         "Auto-review settings")
+        sid, code, seconds = None, 0, 0
         while True:
+            # R1: before each launch is prepared, the first one included.
+            if reason := self._cancelled():
+                return self._stop(sid, reason, 1 if reason == "stop-unreadable" else code, seconds)
             self.fx.say(self._band())
             self.budget.announce(self.name, self.g, self.fx.now(), initial=incoming is None)
             gen += 1
@@ -520,17 +533,25 @@ class Chain:
                 base = "unknown"
             launch_doc = {"gen": gen, "cwd": os.path.realpath(self.cwd), "base": base,
                           "incoming": bool(incoming), "charter_dir": self.charter_dir, "started": start}
+            if self.unattended:
+                # R5: the first probe compares both stop files with the chain's first start.
+                launch_doc.update(unattended=True, launched=self.started)
             try:
                 store._write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
             except OSError as e:
                 return self._cannot(f"cannot advance launch.json: {e}")
+            argv = command(program, self.options, f"{text} {self.tag}")
+            # R1: the last observation, with the argument list already built.
+            if reason := self._cancelled():
+                return self._stop(sid, reason, 1 if reason == "stop-unreadable" else code, seconds)
             try:
-                proc = self.fx.spawn(command(program, self.options,
-                                             f"{text} {self.tag}"), kid)
+                proc = self.fx.spawn(argv, kid)
             except OSError as e:
                 self.fx.tty_restore(attrs)
                 self.fx.say(f"{self.name}: codex did not start ({e})")
                 return self._stop(None, "spawn", 1, 0)
+            if incoming:
+                self.restarts += 1                      # R3: successors really started
             self.fx.log = self.home / "chain.log"
             forced = True
             try:
@@ -575,13 +596,16 @@ class Chain:
                          "restarts_24h": count + 1,
                          "cap": self.budget.limit,
                          "model": self.model}
+                # R1: before the restart is reserved.
+                if reason := self._cancelled():
+                    return self._stop(sid, reason, 1 if reason == "stop-unreadable" else code, seconds)
                 try:
                     self.fx.append(self.state, entry)
                 except (OSError, ledger.LedgerError) as e:
                     self.fx.say(f"{self.name}: the restart line was not written ({e}); "
                                 "no successor starts")
                     return self._stop(sid, "cap", code, seconds)
-                self.restarts += 1
+                # R3: a reservation written stays charged, whether or not its successor starts.
                 self.budget.tally.append(now)
                 continue
             self.child_exited = rc >= 0
@@ -723,7 +747,11 @@ class Chain:
                 self.notice.clear()
                 continue
             status = (record.meta["id"], self.gen, start, now, deadline)
-            if self._stop_file():
+            pending = self._stop_pending()
+            if pending is None:                         # R4: unknown holds this poll
+                self.notice.clear()
+                continue
+            if pending:
                 self.notice.show(*status, "stop file")
                 self._once("stop", "a stop file is written; the chain ends when Codex does")
                 continue
@@ -758,10 +786,52 @@ class Chain:
             if record.partial or record.turn_open or record.turns_ended != ended_turn:
                 ended_seen = None
                 continue
+            if self._stop_pending() is not False or self._stopping():
+                continue
+            try:
+                taken = self._take(handoff)
+            except (OSError, ValueError) as e:
+                self._once("take:" + str(e), f"restart held: {e}")
+                continue
+            if taken is None:
+                continue
+            if self.fx.send(proc, signal.SIGINT) is False:
+                taken()
+                self._once("no-interrupt", "restart held: could not interrupt Codex")
+                continue
             self._handoff = handoff
             self._charter = Path(self.cwd) / handoff["charter_path"]
-            self.fx.send(proc, signal.SIGINT)
             ended_by, term_at = "launcher", now
+
+    def _take(self, handoff):
+        """R4: save the interrupt decision in launch.json, then check the stop state again.
+        Returns the release of that decision, or None when the check held it (and released
+        it). Each write checks before it replaces, so a newer launch's record survives."""
+        source = self.home / "launch.json"
+        doc = _launch(self.home, self.gen, self.cwd)
+        if "interrupting" in doc:
+            raise ValueError("this launch already took its handoff")
+        claimed = dict(doc, interrupting=handoff["commit_sha"])
+
+        def current(expected):
+            try:
+                return _launch(self.home, self.gen, self.cwd) == expected
+            except (OSError, ValueError):
+                return False
+
+        if not store.write_private_if(source, json.dumps(claimed) + "\n", lambda: current(doc)):
+            raise ValueError("launch.json changed before the interrupt")
+
+        def release():
+            if not store.write_private_if(source, json.dumps(doc) + "\n", lambda: current(claimed)):
+                self._once("release", "the interrupt decision was not released: launch.json changed")
+
+        if self._stop_pending() is not False or self._stopping():
+            release()
+            return None
+        if not current(claimed):
+            return None                                 # another launch's record: not ours
+        return release
 
     @staticmethod
     def _guard_hold(record, many):
@@ -777,22 +847,49 @@ class Chain:
         if ended_by in ("guard", "guard-kill"):
             self.fx.say(f"Unattended launch held: {why}")
             return ("guard" if why == NO_GUARD else "record"), 1
-        if ended_by in ("launcher", "term", "kill"):
+        restart = ended_by in ("launcher", "term", "kill")
+        if not restart:
+            if why is not None:
+                return "record", code
+            if rc not in (0, None):
+                return "crash", code
+        # R2: one strict read for a restart and an ordinary exit alike.
+        try:
             if self._stop_file():
                 return "stop-file", code
+        except OSError:
+            return "stop-unreadable", 1
+        if restart:
             return None, code
-        if why is not None:
-            return "record", code
-        if rc not in (0, None):
-            return "crash", code
-        if self._stop_file():
-            return "stop-file", code
         if "cap" in self._said and self._capped(self.fx.now()):
             return "cap", code
         return "quit", code
 
     def _stop_file(self) -> bool:
-        return stop_file(self.state, self.name, self.started)
+        """Strict: raises OSError when either stop file cannot be read."""
+        return stop_file(self.state, self.name, self.started, strict=True)
+
+    def _cancelled(self):
+        """R1: a pending signal or a stop file since the launcher's start, else None. Signals
+        are read again after a stop check that found nothing, since one can land during it."""
+        if self._stopping():
+            return "hangup" if signal.SIGHUP in self.got else "terminated"
+        try:
+            if self._stop_file():
+                return "stop-file"
+        except OSError:
+            return "stop-unreadable"
+        if self._stopping():
+            return "hangup" if signal.SIGHUP in self.got else "terminated"
+        return None
+
+    def _stop_pending(self):
+        """R4: the watch's stop check. True or False, or None when it could not be read."""
+        try:
+            return self._stop_file()
+        except OSError:
+            self._once("unknown-stop", "restart held: could not check for a stop file")
+            return None
 
     def _stop(self, sid, reason: str, code: int, seconds: int) -> int:
         entry = {"kind": "stop", "chain": self.key, "session": sid,
@@ -810,6 +907,7 @@ class Chain:
             words = {"quit": "Codex was quit", "crash": f"Codex ended with exit {code}",
                      "guard": "first-turn verification failed",
                      "record": "could not identify or read its record",
+                     "stop-unreadable": "could not check for a stop file",
                      "stop-file": "a stop file", "cap": "the cap was reached"}
             self.fx.say(f"{self.name}: the chain stopped ({reason}: "
                         f"{words.get(reason, reason)}) after {self.restarts} restart(s); "

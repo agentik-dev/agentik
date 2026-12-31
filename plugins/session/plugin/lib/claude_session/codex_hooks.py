@@ -1,6 +1,8 @@
 """Adapt Codex hook inputs and return only fields accepted by that event."""
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -12,6 +14,7 @@ from pathlib import Path
 from . import codex_chain, hooks, store
 
 HEADER = re.compile(r"\*\*\* (Add File|Update File|Delete File|Move to): (.*)")
+STOPPED = "Unattended Codex launch stopped or unavailable"
 EVENTS = ("SessionStart", "PreToolUse", "PostToolUse", "UserPromptSubmit",
           "SubagentStart", "SubagentStop", "Stop", "PreCompact")
 
@@ -122,6 +125,52 @@ def observed(env):
     return {}
 
 
+def _can_release_work(env, cwd):
+    """R5: the unattended work goes out only for this chain's current unattended launch, in
+    this checkout, with no handoff of its generation begun and no stop since the chain's
+    first start. Any doubt, a stop state that cannot be read among them, withholds it."""
+    from . import resolver
+    name = env.get(codex_chain.CHAIN_VAR)
+    if not name or name != env.get("AGENTIK_CHAIN"):
+        return False
+    try:
+        state = resolver.state_dir(env)
+        folder = codex_chain.home(state, name)
+        if not folder:
+            return False
+        launch = hooks._i3_read_bounded_json(folder / "launch.json", unique=True)
+        gen, start, launched = (launch.get(k) for k in ("gen", "started", "launched"))
+        if ("interrupting" in launch or launch.get("unattended") is not True
+                or launch.get("cwd") != os.path.realpath(cwd)
+                or type(gen) is not int or gen < 1 or str(gen) != env.get("AGENTIK_CHAIN_GEN")
+                or not all(type(t) in (int, float) for t in (launched, start))
+                or not 0 < launched <= start <= time.time()):
+            return False
+        try:
+            # A dangling link or any entry at all is a handoff begun.
+            codex_chain.handoff_path(folder, gen).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        return not codex_chain.stop_file(state, name, launched, strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+@contextlib.contextmanager
+def _claim_observation(path):
+    """R6: one first-observation writer per thread at a time; a second raises
+    BlockingIOError and never waits."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(path) + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def handle(event, payload, env):
     if event not in EVENTS:
         raise ValueError("unsupported Codex hook event")
@@ -170,9 +219,12 @@ def handle(event, payload, env):
         if event == "PreCompact":
             payload.setdefault("trigger", "auto")
         raw = hooks.HANDLERS[event](payload) or {}
+    before_work = context
     if probe:
         if raw.get("hookSpecificOutput", {}).get("permissionDecision") == "deny":
             return output(event, raw, context)
+        if not _can_release_work(env, cwd):
+            return hooks._deny(STOPPED, None)
         context = "\n".join(filter(None, (context, work)))
     result = output(event, raw, context)
     old = observed(env)
@@ -181,7 +233,23 @@ def handle(event, payload, env):
             "thread_id": sid, "at": time.time(), "pre_tool": event == "PreToolUse",
             "generation": env.get("AGENTIK_CHAIN_GEN"), "chain": env.get("AGENTIK_CHAIN")})
         try:
-            store._write_private(stamp_path(env), stamp)
+            path = stamp_path(env)
+            with _claim_observation(path) if work else contextlib.nullcontext():
+                if work and codex_ready.observed(env, 0):
+                    # R6: another callback released the work first. Keep this one's own
+                    # output, never a second copy of the work, and never its older stamp.
+                    return output(event, raw, before_work) if probe else result
+                if probe:
+                    # R5: a stop or a change of launch while the stamp is prepared.
+                    if not store.write_private_if(path, stamp, lambda: _can_release_work(env, cwd)):
+                        return hooks._deny(STOPPED, None)
+                else:
+                    store._write_private(path, stamp)
+        except BlockingIOError:
+            if probe:
+                return hooks._deny("Codex readiness is being recorded; retry the check", None)
+            if event not in ("SessionStart", "UserPromptSubmit"):
+                raise
         except OSError:
             # These handlers may already have consumed lines or gate results. Return
             # their context and let the next hook retry the missing observation.
