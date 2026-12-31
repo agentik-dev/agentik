@@ -144,6 +144,8 @@ block: |- # note
             "[docs/*, 'notes/*] # it's": ["docs/*", "'notes/*"],
             "['til, tll] # [don't]": ["'til, tll"],
             "['til, tll] # do not": ["'til, tll"],
+            # A quote that closes at the comment's end leaves no mark: the value is still a list.
+            "[a, 'b, c] # do'": ["a", "'b, c"],
             # The ruled readings stay.
             '["a # b", "c, d", "e] # f"]': ["a # b", "c, d", "e] # f"],
             '["a\\"b, c", d] # e\'s': ['a"b, c', "d"],
@@ -716,6 +718,26 @@ class HooksContractTest(HarnessBase):
                     self.assertEqual(reply["decision"], decision, command)
                     if decision == "deny":
                         self.assertIn("No push.", reply["reason"])
+
+    def test_hook_verb_denies_for_a_block_scalar_whose_text_holds_a_colon(self):
+        # A list item's block scalar whose text sits at the key's column and holds a colon with no
+        # space before it is the guard's pattern, as on main, and the hook denies its command.
+        guards = {
+            "url": ("command_guards:\n  - deny_pattern: |-\n    curl\\s+https?://evil\n",
+                    "curl https://evil/x"),
+            "refspec": ("command_guards:\n  - deny_pattern: |-\n    git\\s+push\\s+\\S+\\s+HEAD:main\n",
+                        "git push origin HEAD:main"),
+        }
+        for name, (text, command) in guards.items():
+            with self.subTest(name):
+                self.write(os.path.join(self.repo, ".agentik", "config.yaml"), text)
+                for line, decision in ((command, "deny"), ("git status", "allow")):
+                    payload = {"cwd": self.repo,
+                               "toolCall": {"name": "run_command", "args": {"CommandLine": line}}}
+                    with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                        rc, out, err = self.run_cli("hook", "--host", "agy", "PreToolUse")
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(json.loads(out)["decision"], decision, line)
 
     def test_stop_hook_prevents_continuation_loops(self):
         resp = handle_hook_event("Stop", {"continuationActive": True, "cwd": self.repo})
