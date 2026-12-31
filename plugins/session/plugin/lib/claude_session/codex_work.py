@@ -5,18 +5,33 @@ line this checkout sent or of a gate job. The reply that closes that line as `do
 `declined`, or that job's result, wakes the session once.
 
 Stage 3. A Next act that is ready, with the session idle for IDLE_FOR since its last turn ended,
-wakes it once for each idle turn. Everything here reads and nothing here writes; what cannot be
-read is no wake.
+wakes it once for each idle turn.
+
+The limits, kept in the chain's folder in COUNT before each send, so that a supervisor started
+again goes on counting: with a wake for ready work among them, four wakes an hour over all stages;
+none for ready work after NO_PROGRESS accepted ones in a row without progress, until the owner
+types; and at most MOST_IDLE in a launch without owner input. The successor of a handoff is
+another launch. Progress is a changed Next act that is ready, or a commit by the chain's own
+checkpoint, which leaves COMMITTED; a handoff is one. The prompt hook leaves TYPED for the owner's
+input. What cannot be read, or cannot be kept, is no wake.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import time
+from contextlib import suppress
 from pathlib import Path
 
-from . import charter, gate, lines, waiter
+from . import charter, codex_chain, codex_wake, gate, lines, store, waiter
 
 ANSWERS = ("done", "declined")      # `waits` closes a request and answers nothing
 IDLE_FOR = 1800.0                   # s since the last turn ended before ready work wakes it
+NO_PROGRESS = 2
+MOST_IDLE = 8
+COUNT, TYPED, COMMITTED = "wake-work.json", "wake-typed.json", "wake-commit.json"
+_START = re.compile(r"\[agentik chain [A-Za-z0-9._-]+ [0-9a-f]{16}\]\Z")    # codex_chain.tag
 # A Next act that opens so, in any case of letters, waits, is done, or is the owner's.
 NOT_READY = ("waiting", "stalled", "wait", "none", "no pending work", "nothing pending", "hand:",
              "the owner", "owner")
@@ -89,18 +104,159 @@ def _answered(state, checkout, reply) -> bool:
             and (sent.get("closed") or {}).get("as") in ANSWERS)
 
 
+# ---- what the hook and the checkpoint leave for the count ----
+
+def _leave(env, name, **more):
+    """One mark in the folder of the hook's own launch, only where it opted in to stages 2 and 3."""
+    _, folder, gen = codex_wake.where(env)
+    launch = codex_chain.chain._json(folder / "launch.json") or {}
+    if launch.get("gen") == gen and launch.get("wake_work") is True:
+        store.write_private(folder / name, json.dumps(dict(more, at=time.time_ns())))
+
+
+def typed(env, text):
+    """The prompt hook, for a prompt that is no wake and no helper's: owner input, unless it is
+    the start prompt the chain gave Codex. A mark not left keeps the count as it was."""
+    if not _START.search(text.rstrip()):
+        with suppress(OSError, ValueError, RecursionError):
+            _leave(env, TYPED)
+
+
+def committed(env, sha):
+    """A checkpoint of this chain that made a commit and no handoff."""
+    if sha and env.get("CLAUDE_SESSION_HELPER") != "1":
+        with suppress(OSError, ValueError, RecursionError):
+            _leave(env, COMMITTED, sha=sha)
+
+
+def _mark(path):
+    """What tells one mark from the next; None for none left yet."""
+    doc = codex_wake.read_json(path)
+    if doc is not None and type(doc.get("at")) is not int:
+        raise ValueError(f"cannot read {path.name}")
+    return doc and doc["at"]
+
+
+class Count:
+    """The wakes of a chain whose launches opted in, as COUNT holds them:
+
+    launch, typed    the launch and the owner's mark they are counted for
+    at               [time, stage] of each in the last hour
+    wakes, idle      stage 3's: since the owner typed or a handoff; accepted in a row, no progress
+    out              the last one offered, until what it came to is known
+    base             the act and the commit that the one after `idle` is judged against
+    """
+
+    def __init__(self, home, launch, issued, idle, line):
+        """Read, and brought to now: `idle` is the marker and `line` the Next act."""
+        self.home, self.issued, self.idle_turn = home, issued, idle
+        self.act = _digest(ready(line))
+        self.commit = _mark(home / COMMITTED)
+        held = codex_wake.read_json(home / COUNT)
+        self.doc = d = _whole(held) if held is not None else {
+            "launch": issued, "typed": None, "at": [], "wakes": 0, "idle": 0, "out": None,
+            "base": None}
+        before = json.dumps(d)
+        self._settle(launch, _mark(home / TYPED))
+        if held is not None and json.dumps(d) != before:
+            self.write()
+
+    def _settle(self, launch, typed):
+        d, out, settled = self.doc, self.doc["out"], False
+        handed = d["launch"] != self.issued and launch.get("incoming") is True
+        if handed:
+            d["wakes"] = 0
+        d["launch"] = self.issued
+        if typed != d["typed"]:
+            d.update(typed=typed, wakes=0, idle=0, out=None, base=None)
+            return
+        if out and (out["launch"] != self.issued
+                    or self.idle_turn is not None and self.idle_turn["turn"] != out["turn"]):
+            # Its turn is over. One the last supervisor never judged is taken as accepted.
+            d["out"] = None
+            if out["started"] or out["launch"] != self.issued or self._accepted(out):
+                d["idle"], d["base"], settled = d["idle"] + 1, [out["act"], out["commit"]], True
+        # Two without progress stand until the owner types, whatever changes later.
+        if d["base"] and (settled or d["idle"] < NO_PROGRESS) and (
+                handed or self.commit != d["base"][1]
+                or self.act is not None and self.act != d["base"][0]):
+            d.update(idle=0, base=None)
+
+    def _accepted(self, out):
+        done = codex_wake.read_json(self.home / codex_wake.ACCEPTED) or {}
+        return (done.get("thread"), done.get("turn")) == (out["thread"], out["turn"])
+
+    def why_not(self, stage, now):
+        """None where one more wake of `stage` is within the limits, else the limit it meets."""
+        stages = [s for at, s in self.doc["at"] if abs(now - at) < waiter.HOUR]
+        if len(stages) >= waiter.MOST and 3 in (stage, *stages):
+            return "four wakes in the last hour"
+        if stage == 3 and self.doc["idle"] >= NO_PROGRESS:
+            return "two wakes made no progress; no more for ready work until the owner types"
+        if stage == 3 and self.doc["wakes"] >= MOST_IDLE:
+            return "eight wakes for ready work; no more until the owner types"
+        return None
+
+    def spend(self, stage, now):
+        """One more, kept before it is sent. Raises OSError where it cannot be."""
+        d = self.doc
+        d["at"] = [[at, s] for at, s in d["at"] if abs(now - at) < waiter.HOUR][-15:] + [[now, stage]]
+        if stage == 3:
+            d["wakes"] += 1
+            d["out"] = {"thread": self.idle_turn["thread"], "turn": self.idle_turn["turn"],
+                        "launch": self.issued, "act": self.act, "commit": self.commit,
+                        "started": False}
+        self.write()
+
+    def write(self):
+        store.write_private(self.home / COUNT, json.dumps(self.doc))
+
+
+def _digest(act):
+    return act and hashlib.sha256(act.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _whole(d):
+    """The held count, only with every member of its kind."""
+    out, base = d.get("out"), d.get("base")
+    if not (isinstance(d.get("launch"), str) and type(d.get("typed")) in (int, type(None))
+            and all(type(d.get(k)) is int and d[k] >= 0 for k in ("wakes", "idle"))
+            and isinstance(d.get("at"), list)
+            and all(isinstance(v, list) and len(v) == 2 and type(v[0]) in (int, float)
+                    and v[1] in (1, 2, 3) for v in d["at"])
+            and (out is None or isinstance(out, dict) and type(out.get("started")) is bool
+                 and {"thread", "turn", "launch", "act", "commit"} <= set(out))
+            and (base is None or isinstance(base, list) and len(base) == 2)):
+        raise ValueError(f"cannot read {COUNT}")
+    return d
+
+
+def ended(home, started):
+    """What the wake for ready work came to: `started` for one a failed hook let through, which
+    counts as an accepted one, else one that never began a turn."""
+    with suppress(OSError, ValueError, RecursionError):
+        doc = codex_wake.read_json(home / COUNT)
+        if doc and _whole(doc)["out"]:
+            doc["out"] = dict(doc["out"], started=True) if started else None
+            store.write_private(home / COUNT, json.dumps(doc))
+
+
 class Work:
     """One look at the work of a launch that opted in, under the checkout's lock."""
 
-    def __init__(self, chain, launch, checkout, thread):
+    def __init__(self, chain, launch, checkout, thread, issued):
         self.cwd, self.directory = chain.cwd, launch.get("charter_dir")
         self.state, self.checkout, self.thread = chain.state, checkout, thread
         self.line = act(self.cwd, self.directory)
+        self.idle = codex_wake.idle_turn(chain.home)
+        self.count = Count(chain.home, launch, issued, self.idle, self.line)
+        self.held = None            # the limit that held ready work back at this look
 
-    def event(self, now, idle, ended_at, asked):
-        """(stage, the IDs it spends) of the event that wakes the session now, or None. `idle` is
-        the marker, `ended_at` the last turn's end, refused turns left out, and `asked` the idle
-        turn ready work was offered for last."""
+    def event(self, now, ended_at, asked):
+        """(stage, the IDs it spends) of the event that wakes the session now, or None.
+        `ended_at` is the last turn's end, refused turns left out, and `asked` the idle turn
+        ready work was offered for last."""
+        idle = self.idle
         if waiter._spent(waiter._wakes(self.state, self.checkout, self.thread)["at"], now):
             return None
         name = named(self.line)
@@ -109,7 +265,8 @@ class Work:
             return 2, [name]
         if (ready(self.line) and idle is not None and idle["turn"] != asked
                 and ended_at is not None and now - ended_at >= IDLE_FOR):
-            return 3, []
+            self.held = self.count.why_not(3, now)
+            return None if self.held else (3, [])
         return None
 
     def stands(self) -> bool:

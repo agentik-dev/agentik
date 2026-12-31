@@ -261,6 +261,23 @@ receipt cannot be written, the command still prints the pointer JSON on stdout,
 explains the failure on stderr and exits 1. Opening a request leaves it open
 until closed.
 
+### Waking an idle session
+
+This ships off. With `session.wake.codex: "on"` in a settings file, a session started with
+`agentik session run --harness codex` is woken once for a request or text that waits in the inbox.
+Adding `--wake-work` to that command also wakes it in two more cases, over all its restarts:
+
+- Its charter's Next act opens `WAITING` and names exactly one ID. For a line this checkout sent,
+  the reply that closes it as `done` or `declined` wakes the session. For a gate job, its result
+  does, whatever the exit. Two IDs in the line register nothing.
+- Its Next act is ready work and the session has been idle for 30 minutes. A Next act that is empty,
+  or opens as a wait, a stall, nothing to do or the owner's act, is not ready.
+
+A checkout's newest charter is the one read. It must be open, and the only one of its date and number.
+Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
+Progress is a changed Next act that is ready, or a commit by `agentik session checkpoint`. With one
+among them, there are at most four wakes an hour. Turning `wake.codex` off stops every wake at once.
+
 ## Owner setup and unattended readiness
 
 From the workspace root, preview the configuration in an external owner terminal with

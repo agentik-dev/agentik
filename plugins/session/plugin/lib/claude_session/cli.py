@@ -2363,7 +2363,8 @@ def cmd_checkpoint(args) -> int:
         if not args.respawn and not rel:
             if getattr(args, "pending_gate", ()):
                 _die("checkpoint --pending-gate needs a Codex charter", 2)
-            commit()
+            from . import codex_work
+            codex_work.committed(os.environ, commit())
         else:
             try:
                 codex_chain.checkpoint(os.environ, os.getcwd(), paths, rel, commit,

@@ -213,6 +213,8 @@ def submitted(env, payload):
                 except (OSError, ValueError):
                     with suppress(OSError):
                         os.rename(folder / IDLE, folder / SPENT)
+                from . import codex_work
+                codex_work.typed(env, text)
             return None
         if _helper(env, payload):
             raise ValueError("a helper cannot take a wake")
@@ -287,6 +289,7 @@ class Offers:
         self.issued = issued
         self.work = work            # the launch opted in to stages 2 and 3
         self.asked = None           # the idle turn ready work was offered for last
+        self.told = None            # the limit on ready work said last
         self.sent = None            # the offer out: thread, turn, digest, ids, at
         self.quiet = 0.0            # s judged with no turn open since it was sent
         self.last = None            # the last poll with no turn open, None after an open turn
@@ -346,7 +349,10 @@ class Offers:
                 if self.work:
                     work, stage, found = self._work(chain, record, thread, checkout, found, now)
                 if found is None:
-                    return None
+                    if work is None or work.held in (None, self.told):
+                        return None
+                    self.told = work.held
+                    return f"ready work is left: {work.held}"
                 wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued, stage)
                 if stage > 1 and not work.stands():
                     return None
@@ -360,6 +366,11 @@ class Offers:
             if stage > 1:
                 sent["stage"] = stage
             # The offer and its events are recorded first: one not recorded is not sent.
+            if work is not None:
+                try:
+                    work.count.spend(stage, now)
+                except OSError:
+                    return None
             if not waiter.record(chain.state, checkout, thread, now, ids, here):
                 return None
             try:
@@ -374,7 +385,7 @@ class Offers:
         if stage == 3:
             self.asked = wake["turn"]           # one offer for each idle turn, however it ends
         if not chain.fx.queue(thread, wake["text"]):
-            self.sent = None
+            self._over(chain)
             return f"the wake was not delivered; {_event(sent)} spent and it is not sent again"
         if stage > 1:
             return "a wake is offered for " + ("ready work" if stage == 3 else
@@ -388,16 +399,25 @@ class Offers:
         from . import codex_work, lines, waiter
         launch = codex_chain._launch(chain.home, chain.gen, chain.cwd)
         _work(launch, True)
-        work, stage = codex_work.Work(chain, launch, checkout, thread), 1
+        work, stage = codex_work.Work(chain, launch, checkout, thread, self.issued), 1
         payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
         if found is None and lines.taker(payload, chain.env) == checkout:
-            if event := work.event(now, idle_turn(chain.home), record.ended_at, self.asked):
+            if event := work.event(now, record.ended_at, self.asked):
                 stage, ids = event
                 found = checkout, ids, set()
+        if work.count.why_not(stage, now):
+            found = None
         if found is not None:
             checkout, ids, here = found
             found = checkout, ids, here | waiter._wakes(chain.state, checkout, thread)["ids"]
         return work, stage, found
+
+    def _over(self, chain, started=False):
+        """The offer out began no turn, or one that no hook accepted."""
+        if self.sent.get("stage") == 3:
+            from . import codex_work
+            codex_work.ended(chain.home, started)
+        self.sent = None
 
     def _found(self, home, name):
         with suppress(OSError, ValueError, RecursionError):
@@ -414,7 +434,8 @@ class Offers:
         refused = self._found(chain.home, REFUSED)
         if refused and refused.get("digest") == sent["digest"]:
             # The state moved first: its lines stay eligible, for one more offer a minute on.
-            self.sent, self.not_before = None, now + AGAIN
+            self._over(chain)
+            self.not_before = now + AGAIN
             from . import waiter
             had = waiter._wakes(chain.state, sent["checkout"], sent["thread"])
             with suppress(OSError):
@@ -425,7 +446,8 @@ class Offers:
             return f"the wake was refused ({str(refused.get('reason'))[:120]}){more}"
         if sent["digest"] in record.wakes_seen:
             # The host let the prompt through without the hook's acceptance.
-            self.sent, self.deaf = None, sent["turn"]
+            self._over(chain, started=True)
+            self.deaf = sent["turn"]
             return ("the wake reached Codex with no acceptance: a hook failed. No more offers in "
                     "this launch until a hook run is seen to work")
         if self.quiet >= DELIVERY:

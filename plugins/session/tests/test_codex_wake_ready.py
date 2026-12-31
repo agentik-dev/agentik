@@ -11,6 +11,7 @@ import pytest
 
 from claude_session import codex_chain, codex_wake, codex_work, waiter
 from test_codex_offer import FIVE, T1, WEEK, switched_on  # noqa: F401
+from test_codex_chain import _run, box  # noqa: F401
 from test_codex_wake_named import JOB, Work, result, used, wait_on
 from test_in3_line import send, state, two  # noqa: F401
 from test_lr3_standing import plain  # noqa: F401
@@ -36,7 +37,9 @@ class Ready(Work):
 
     def woken(self, at):
         """Offered at `at`, accepted; its turn ends a minute on. False for no offer."""
-        if self.poll(at=at) is None:
+        had = len(self.fx.queued)
+        self.poll(at=at)
+        if len(self.fx.queued) == had:
             return False
         self.accept(at + 2)
         self.end(at + MIN)
@@ -156,3 +159,275 @@ def test_the_offer_waits(sup, monkeypatch, hold):
         real = codex_wake.offer
         monkeypatch.setattr(codex_wake, "offer", lambda *a: (real(*a), sup.note("wait"))[0])
     assert sup.poll(at=sup.t0 + 40 * MIN) is None and not sup.fx.queued
+
+
+# ---- the limits: four an hour, two with no progress, eight in a launch ------------------------
+
+HALF = 31 * MIN                        # one idle half hour, the woken minute included
+
+
+def hooked(sup, prompt, turn="turn-x"):
+    """The session's own prompt hook, over the launch's real files: None lets the prompt in."""
+    env = dict(sup.env, AGENTIK_CHAIN=sup.name, AGENTIK_CHAIN_GEN=str(sup.gen),
+               **{codex_chain.CHAIN_VAR: sup.name, codex_wake.LAUNCH_VAR: sup.offers.issued})
+    return codex_wake.submitted(env, {"prompt": prompt, "session_id": sup.thread, "cwd": sup.cwd,
+                                      "turn_id": turn})
+
+
+def types(sup, at, text="look at the parser first"):
+    assert hooked(sup, text) is None
+    sup.end(at)
+
+
+def restarted(sup, incoming, gen=2):
+    """The next launch of the chain: the supervisor's own successor, or a supervisor started
+    again. Codex begins it with the chain's start prompt."""
+    sup.gen = gen
+    sup.doc.update(gen=gen, started=sup.doc["started"] + gen, incoming=incoming)
+    (sup.home / "launch.json").write_text(json.dumps(sup.doc))
+    (sup.home / "idle-turn.json").unlink(missing_ok=True)
+    sup.offers = codex_wake.Offers(codex_wake.launch_id(sup.name, sup.doc), work=True)
+    assert hooked(sup, "Read the newest charter. " + codex_chain.tag(sup.name)) is None
+
+
+def wakes(sup, at, n, change=True):
+    """`n` tries half an hour apart, the Next act changed by each woken turn: (the wakes had,
+    the next time)."""
+    had = 0
+    for i in range(n):
+        if sup.woken(at):
+            had += 1
+            if change:
+                sup.note(f"{READY}, part {at + i}")
+        at += HALF
+    return had, at
+
+
+def test_eight_idle_hours_with_ready_work_and_no_progress_start_two_turns(sup):
+    """Each prompt goes through the session's own hook, and each turn ends without a change."""
+    started, ends, step = [], None, 30.0
+    at = sup.t0
+    while at < sup.t0 + 8 * 3600:
+        at += step
+        if ends is not None:
+            if at >= ends:
+                sup.end(ends)
+                ends = None
+            else:
+                sup.offers.busy()
+            continue
+        sup.poll(at=at)
+        if len(sup.fx.queued) > len(started):
+            assert hooked(sup, sup.fx.queued[-1][1]) is None
+            started.append(at)
+            ends = at + 5 * MIN
+    assert len(started) == len(sup.fx.queued) == 2
+    assert 30 * MIN <= started[0] - sup.t0 < 31 * MIN and 35 * MIN <= started[1] - started[0] < 37 * MIN
+
+
+def test_the_third_wake_after_two_without_progress_waits_for_the_owner(sup):
+    had, at = wakes(sup, sup.t0 + 30 * MIN, 2, change=False)
+    assert had == 2
+    assert "until the owner types" in sup.poll(at=at) and sup.poll(at=at + 5) is None
+    sup.note("Something else, ready, written later")          # too late: the owner is asked for
+    assert sup.poll(at=at + 3600) is None and len(sup.fx.queued) == 2
+    types(sup, at + 3700)
+    assert sup.poll(at=at + 3700 + 29 * MIN) is None and sup.poll(at=at + 3700 + 30 * MIN)
+
+
+@pytest.mark.parametrize("how", ["next act", "commit"])
+@pytest.mark.parametrize("after", [1, 2])
+def test_progress_begins_the_count_again(sup, how, after):
+    at = sup.t0 + 30 * MIN
+    for n in range(1, after + 3):
+        assert sup.woken(at), n
+        if n == after and how == "next act":
+            sup.note("Build the piece after it")
+        elif n == after:
+            codex_work.committed(dict(sup.env, AGENTIK_CHAIN=sup.name, AGENTIK_CHAIN_GEN="1"),
+                                 "b" * 40)
+        at += HALF
+    assert "until the owner types" in sup.poll(at=at) and len(sup.fx.queued) == after + 2
+
+
+@pytest.mark.parametrize("line", ["WAITING 1: a word; its line; by me; est none", READY + "  "])
+def test_a_wait_or_the_same_act_is_no_progress(sup, line):
+    at = sup.t0 + 30 * MIN
+    assert sup.woken(at)
+    assert sup.woken(at + HALF)
+    sup.note(line)
+    sup.poll(at=at + HALF + 2 * MIN)                         # its turn's end is judged as it stands
+    sup.note("Build another piece")
+    sup.poll(at=at + 2 * HALF)
+    assert len(sup.fx.queued) == 2
+
+
+def test_the_fifth_wake_in_an_hour(sup, two):
+    """Over all stages: four with a wake for ready work among them hold every stage."""
+    a, b = two
+    at = sup.t0 + 30 * MIN
+    assert sup.woken(at)
+    for n in range(3):
+        send(b, a, f"word {n}")
+        assert "waiting line" in sup.poll(at=at + (n + 2) * 3 * MIN)
+        sup.accept(at + (n + 2) * 3 * MIN + 2)
+        sup.end(at + (n + 2) * 3 * MIN + 4)
+    send(b, a, "one more word")
+    # Another thread's record knows none of them, so the chain's own count holds it.
+    f = waiter._wakes_file(state(), str(a.resolve()), T1)
+    f.write_text(json.dumps({"session": T1, "at": [], "ids": sorted(used(a))}))
+    assert sup.poll(at=at + 40 * MIN) is None and len(sup.fx.queued) == 4
+    assert sup.poll(at=at + 61 * MIN) and len(sup.fx.queued) == 5
+
+
+def test_four_waiting_lines_hold_ready_work_and_no_line_after_them(sup, two):
+    a, b = two
+    for n in range(4):
+        send(b, a, f"word {n}")
+        assert "waiting line" in sup.poll(at=sup.t0 + (n + 2) * MIN)
+        sup.accept(sup.t0 + (n + 2) * MIN + 2)
+        sup.end(sup.t0 + (n + 2) * MIN + 4)
+    f = waiter._wakes_file(state(), str(a.resolve()), T1)
+    f.write_text(json.dumps({"session": T1, "at": [], "ids": sorted(used(a))}))
+    assert "four wakes" in sup.poll(at=sup.t0 + 50 * MIN)    # the fifth would be stage 3's
+    assert len(sup.fx.queued) == 4
+    send(b, a, "one more word")                              # ADR 28's own count is stage 1's
+    assert "waiting line" in sup.poll(at=sup.t0 + 51 * MIN)
+
+
+def test_the_ninth_wake_in_a_launch_waits_for_the_owner(sup):
+    had, at = wakes(sup, sup.t0 + 30 * MIN, 9)
+    assert had == 8 and len(sup.fx.queued) == 8
+    types(sup, at)
+    had, _ = wakes(sup, at + 30 * MIN, 1)
+    assert had == 1
+
+
+@pytest.mark.parametrize("incoming", [False, True], ids=["supervisor restarted", "handed over"])
+def test_the_count_over_a_new_launch(sup, incoming):
+    """On disk before each send: a supervisor started again goes on counting. The successor of a
+    handoff is another launch."""
+    had, at = wakes(sup, sup.t0 + 30 * MIN, 8)
+    assert had == 8
+    restarted(sup, incoming)
+    sup.end(at)
+    had, _ = wakes(sup, at + 30 * MIN, 1)
+    assert had == int(incoming)
+
+
+def test_two_without_progress_are_kept_over_a_restarted_supervisor(sup):
+    """Even where the first supervisor went before it saw what the second wake came to."""
+    at = sup.t0 + 30 * MIN
+    assert sup.woken(at) and sup.poll(at=at + HALF)
+    os.rename(sup.home / "idle-turn.json", sup.home / "wake-accepted.json")
+    restarted(sup, False)
+    sup.end(at + 2 * HALF)
+    sup.poll(at=at + 3 * HALF)
+    assert len(sup.fx.queued) == 2
+    types(sup, at + 4 * HALF)
+    assert sup.poll(at=at + 5 * HALF) and len(sup.fx.queued) == 3
+
+
+def test_a_handoff_is_progress(sup):
+    at = sup.t0 + 30 * MIN
+    assert sup.woken(at) and sup.woken(at + HALF)
+    restarted(sup, True)                                     # its second turn committed a handoff
+    sup.end(at + 2 * HALF)
+    assert sup.woken(at + 3 * HALF)
+
+
+def test_only_accepted_wakes_count_toward_the_two(sup):
+    at = sup.t0 + 30 * MIN
+    for n in range(3):
+        assert sup.poll(at=at)
+        (sup.home / "wake-refused.json").write_text(json.dumps(
+            {"digest": sup.sent()["digest"], "reason": "the lock is held", "turn": "turn-9"}))
+        assert "refused" in sup.poll(at=at + 2)
+        sup.end(at + 4)
+        at += HALF
+    assert sup.woken(at)
+
+
+def test_a_wake_that_a_failed_hook_let_through_counts(sup):
+    at = sup.t0 + 30 * MIN
+    for n in range(2):
+        assert sup.poll(at=at)
+        sup.record.wakes_seen.add(sup.sent()["digest"])
+        assert "a hook failed" in sup.poll(at=at + 2)
+        sup.end(at + 4)
+        at += HALF
+    assert "until the owner types" in sup.poll(at=at) and len(sup.fx.queued) == 2
+
+
+@pytest.mark.parametrize("how", ["torn", "wrong", "a folder", "unwritable"])
+def test_a_count_that_cannot_be_kept_is_no_wake(sup, two, monkeypatch, how):
+    f = sup.home / codex_work.COUNT
+    if how == "torn":
+        f.write_text("{")
+    elif how == "wrong":
+        f.write_text(json.dumps({"wakes": "two"}))
+    elif how == "a folder":
+        f.mkdir()
+    else:
+        real = codex_work.store.write_private
+
+        def full(p, *a):
+            if p == f:
+                raise OSError("no space")
+            return real(p, *a)
+
+        monkeypatch.setattr(codex_work.store, "write_private", full)
+    send(two[1], two[0])
+    assert sup.poll(at=sup.t0 + 40 * MIN) is None and not sup.fx.queued
+
+
+def test_the_count_is_on_disk_before_the_send(sup):
+    seen = []
+    sup.fx.queue = lambda *a: seen.append(json.loads((sup.home / codex_work.COUNT).read_text())) or True
+    assert sup.poll(at=sup.t0 + 30 * MIN)
+    assert seen[0]["wakes"] == 1 and seen[0]["out"]["turn"] == "turn-1"
+
+
+def test_what_is_not_the_owners_typing(sup):
+    """The chain's own start prompt, a wake, a helper's prompt."""
+    f = sup.home / codex_work.TYPED
+    assert hooked(sup, "Read the newest charter. " + codex_chain.tag(sup.name)) is None
+    sup.idle("turn-1")
+    assert sup.poll(at=sup.t0 + 30 * MIN) and hooked(sup, sup.fx.queued[0][1]) is None
+    sup.env["CLAUDE_SESSION_HELPER"] = "1"
+    assert hooked(sup, "a helper's words") is None
+    del sup.env["CLAUDE_SESSION_HELPER"]
+    assert not f.exists()
+    assert hooked(sup, "why did this come? " + sup.fx.queued[0][1]) is None and f.exists()
+
+
+def test_without_the_flag_the_owners_typing_writes_nothing(sup):
+    del sup.doc["wake_work"]
+    (sup.home / "launch.json").write_text(json.dumps(sup.doc))
+    before = sorted(os.listdir(sup.home))
+    assert hooked(sup, "words") is None
+    codex_work.committed(dict(sup.env, AGENTIK_CHAIN=sup.name, AGENTIK_CHAIN_GEN="1"), "b" * 40)
+    after = sorted(os.listdir(sup.home))
+    assert set(after) - set(before) <= {codex_chain.TRANSITION}
+    assert not {codex_work.TYPED, codex_work.COMMITTED} & set(after)
+
+
+@pytest.mark.parametrize("work", [True, False])
+def test_the_chains_own_checkpoint_leaves_its_commit(box, work):
+    """`checkpoint --commit` with no handoff, by the command itself, in a real checkout."""
+    from test_codex_wake import NAME, Writer
+    w = Writer(box)
+    w.issue(dict(json.loads(w.launch.read_text()), **({"wake_work": True} if work else {})))
+    (box["crate"] / "part.txt").write_text("a part\n")
+    env = {k: w.env[k] for k in ("AGENTIK_HOST", "AGENTIK_CHAIN", "AGENTIK_CHAIN_GEN",
+                                 codex_chain.CHAIN_VAR)}
+    rc, _, err = _run(box, "checkpoint", "--commit", "part.txt", "-m", "a part", env=env)
+    assert rc == 0, err
+    f = codex_chain.home(box["state"], NAME) / codex_work.COMMITTED
+    assert f.exists() is work
+    if work:
+        rc, _, _ = _run(box, "checkpoint", "--commit", "part.txt", "-m", "again", env=env)
+        assert rc == 0 and json.loads(f.read_text())["sha"]
+        first = f.read_text()
+        assert _run(box, "checkpoint", "--commit", "part.txt", env=env)[0] == 0
+        assert f.read_text() == first                       # nothing was committed
