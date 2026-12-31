@@ -388,7 +388,7 @@ class Questions(unittest.TestCase):
                       self.lint("---\nstatus: x\n" + QHEAD + BLOCK.format(n=9)))
 
     def test_one_final_parenthetical(self):
-        # d-n3 item 13: one final_parenthetical (ledger.py) and one ANSWERED_LINE (questions.py).
+        # d-n3 item 13: one final_parenthetical (syntax.py) and one ANSWERED_LINE (questions.py).
         src = os.path.join(os.path.dirname(decisions.__file__))
         defs = {}
         for name in sorted(os.listdir(src)):
@@ -397,7 +397,7 @@ class Questions(unittest.TestCase):
                     text = handle.read()
                 defs[name] = (text.count("def final_parenthetical("),
                               text.count("ANSWERED_LINE = "))
-        self.assertEqual({n: d for n, d in defs.items() if d[0]}, {"ledger.py": (1, 0)})
+        self.assertEqual({n: d for n, d in defs.items() if d[0]}, {"syntax.py": (1, 0)})
         self.assertEqual({n: d for n, d in defs.items() if d[1]}, {"questions.py": (0, 1)})
 
 

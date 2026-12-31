@@ -77,10 +77,20 @@ class Base(D65Base):
 class Show(Base):
     """R1: `show N` for a number only the archive holds."""
     # c2 R1: the prose tests, on the prose form of the shared fixture
-    PROSE = ("test_r1_a_missing_archive_file",
+    PROSE = ("test_archive_is_read_once_per_command", "test_r1_a_missing_archive_file",
              "test_r1_fixture_n_keeps_its_refusal",
              "test_r1_one_number_in_three_places",
              "test_r1_the_archive_lines",)
+
+    def test_archive_is_read_once_per_command(self):
+        self.fixture()
+        original = builtins.open
+        archive = self.path(*ARCHIVED.split("/"))
+        for argv in (("show", "5", "90"), ("find", "printed")):
+            with self.subTest(argv=argv):
+                with mock.patch("builtins.open", wraps=original) as opened:
+                    self.ok(*argv)
+                self.assertEqual(sum(call.args[0] == archive for call in opened.call_args_list), 1)
 
     def test_r1_the_archive_lines(self):
         self.fixture()

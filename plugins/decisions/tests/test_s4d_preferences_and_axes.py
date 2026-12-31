@@ -141,7 +141,7 @@ class R3(unittest.TestCase):
     def test_r3_a_key_outside_the_nine_is_refused(self):
         self.assertEqual(len(refusals([], dict(ADD1, foo="x"))), 1)
 
-    @mock.patch("decisions.ask.today", lambda: "2027-12-31")  # c3 R5: a day after the line ahead
+    @mock.patch("decisions.common.today_iso", lambda: "2027-12-31")  # c3 R5: a day after the line ahead
     def test_r3_a_line_dated_before_the_line_ahead_of_it_is_refused(self):
         log = [ADD1, SEQUENCE[0]]
         self.assertEqual(refusals(log, dict(SEQUENCE[3], date="2027-01-15")), [
@@ -320,7 +320,7 @@ class N1(unittest.TestCase):
                 log = [ADD1, dict(SEQUENCE[0], date=ahead)]
                 self.assertEqual(refusals(log, dict(SEQUENCE[3], date="2027-02-28")), [])
 
-    @mock.patch("decisions.ask.today", lambda: "2027-12-31")  # c3 R5: a day after the line ahead
+    @mock.patch("decisions.common.today_iso", lambda: "2027-12-31")  # c3 R5: a day after the line ahead
     def test_n1_a_valid_date_ahead_still_refuses(self):
         log = [ADD1, dict(SEQUENCE[0], date="2027-02-28")]
         self.assertEqual(refusals(log, dict(SEQUENCE[3], date="2027-02-27")), [

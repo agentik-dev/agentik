@@ -22,6 +22,7 @@ import re
 
 from . import adr, ask, format2, questions, recover
 from .answer import pick, since
+from . import common
 from .common import Refusal, commit_texts, read_text, records_of
 from .ledger import display
 
@@ -78,12 +79,8 @@ def left_text(text, number, first):
     """R4: draft `number`'s `text` with its `## Decision` moved, verbatim and in a code
     fence under one sentence naming `first`, to the end of `## Context`, and c3 R1
     `format2.PROSE_PLACEHOLDER` as its decision; every other byte kept."""
-    lines = adr._lines(text)
-    at = {}
-    for index, line in adr.outside_fences(lines):
-        match = adr.HEADING.match(line)
-        if match:
-            at[match[1]] = index
+    lines = adr.lines_of(text)
+    at = dict(adr.section_headings(lines))
     start, stop = at["Decision"], at["Consequences"]
     # Keep hard breaks and internal line endings in the original prose.
     lo, hi = start + 1, stop
@@ -115,7 +112,7 @@ def _committed(texts, folder, journal=None):
             try:
                 os.makedirs(folder)
             except OSError as exc:
-                raise Refusal("%s: unwritable: %s" % (display(folder), exc))
+                raise Refusal("%s: unwritable: %s" % (display(folder), exc)) from exc
         commit_texts(texts, journal=journal)
     except Refusal:
         if made and os.path.isdir(folder):
@@ -154,7 +151,7 @@ def cmd_answer(args, path, out, err):
     home, asked = _records(path, "answer")
     batch = left = answered = None
     with recover.hold(home, ask.LOCK, ask.NEW_WAIT, err, "answer"):
-        format2._sound(path, "answer")
+        format2.require_sound(path, "answer")
         if not os.path.exists(asked):
             raise Refusal("answer: no %s beside the ledger; nothing written" % display(asked))
         old_q = read_text(asked)
@@ -165,7 +162,7 @@ def cmd_answer(args, path, out, err):
         label = pick(block, args, since(block))
         title = heading_of(block.title)
         first = block.options[0][0] if block.options else None
-        draft = format2._draft_of(folder, number, "answer")
+        draft = format2.draft_of(folder, number, "answer")
         if draft is not None and area is not None:
             raise Refusal("answer: draft ADR %d at %s holds its own area, so pass no --area; "
                           "nothing written" % (number, display(draft)))
@@ -174,7 +171,7 @@ def cmd_answer(args, path, out, err):
                           "--reason R` first, or give the same answer without --no-entry, "
                           "which leaves the draft for the next batch; nothing written"
                           % (number, display(draft), number))
-        state = format2._state(folder, "answer")
+        state = format2.read_state(folder, "answer")
         if draft is None and not args.no_entry and (number in state.logged
                                                     or number in state.adrs):
             # review r1 F2: a skeleton under a decided ADR's number fails I3 from then on
@@ -183,7 +180,7 @@ def cmd_answer(args, path, out, err):
                           "written" % (number, "in the log" if number in state.logged
                                        else "held by a file in the folder", number))
         new_q = questions.remove_block(old_q, block)
-        date = ask.today()
+        date = common.today_iso()
         if draft is not None and label == first:
             batch = _record(args, path, (asked, new_q), draft, label, source, date,
                             codes, out, err, journal=recover.path_of(home))
@@ -193,7 +190,7 @@ def cmd_answer(args, path, out, err):
             line = "- %d. %s: %s (%s; %s)" % (number, answered_title(title), label, date,
                                               source)
             answered = os.path.join(folder, format2.ANSWERED)
-            old_a = format2._bytes_text(answered) if os.path.exists(answered) else ""
+            old_a = format2.bytes_text(answered) if os.path.exists(answered) else ""
             if old_a and not old_a.endswith("\n"):
                 old_a += "\n"
             texts = [(asked, new_q), (answered, old_a + line + "\n")]
@@ -229,14 +226,14 @@ def _left(number, title, first, area, draft, block, line, date, no_entry, folder
     if no_entry:
         return None, None
     if draft is not None:
-        text = format2._bytes_text(draft)
+        text = format2.bytes_text(draft)
         try:
             adr.parse(text)
             rewritten = left_text(text, number, first)
             adr.parse(rewritten)
         except adr.Malformed as exc:
             raise Refusal("answer: ADR %d: %s. Nothing written." % (number,
-                                                                     exc.at(display(draft))))
+                                                                     exc.at(display(draft)))) from exc
         return draft, rewritten
     if area is None:
         raise Refusal("answer: no draft ADR %d is in %s/%s/, so name its area with --area A, "
@@ -253,7 +250,7 @@ def _left(number, title, first, area, draft, block, line, date, no_entry, folder
         adr.parse(draft_text(number, title, area, date, context,
                              [format2.PROSE_PLACEHOLDER]))
     except adr.Malformed as exc:
-        raise Refusal("answer: draft ADR %d: %s. Nothing written." % (number, exc))
+        raise Refusal("answer: draft ADR %d: %s. Nothing written." % (number, exc)) from exc
     return path, draft_text(number, title, area, date, context,
                             [format2.PROSE_PLACEHOLDER])
 
@@ -281,5 +278,5 @@ def _record(args, path, question, draft, label, source, date, codes, out, err, j
         path, batch, "the owner's answer to question %d, %s" % (number, source), date,
         "answer")
     commit_texts([question] + texts, journal=journal, removes=[draft],
-                 on_remove_error=format2._warn_unlink("answer", err))
+                 on_remove_error=format2.warn_unlink("answer", err))
     return batch

@@ -166,7 +166,7 @@ class R3(Base):
         self.build()
         unset = {"state": "unset", "repo": self.repo, "records": None, "holder": None,
                  "prefix": None}
-        with mock.patch.object(common, "records_answer", lambda folder: unset):
+        with mock.patch.object(common, "_resolved", return_value=(unset, [])):
             lines = self.plan()
         self.assertEqual(lines[-1], "no question file was sought: this repo keeps its records "
                          "out of its tree and the key agentik.records is not set; `git config "
@@ -290,12 +290,12 @@ class R6Question(Base):
     by R6's bound, never a `ValueError`."""
 
     def check(self, old, what):
-        from decisions import migrate
+        from decisions import syntax
         text = QUESTIONS.replace(old, old[:-2] + "7" * 5000 + ".", 1)
         self.build(questions=text)
         line = next(n for n, row in enumerate(text.splitlines(), 1) if "7" * 5000 in row)
         said = ("OPEN-QUESTIONS.md:%d: %s number has 5000 digits, more than the %d a number "
-                "of the ledger can hold" % (line, what, migrate.MAX_DIGITS))
+                "of the ledger can hold" % (line, what, syntax.MAX_DIGITS))
         self.assertEqual(self.plan(code=1)[-2:], ["these problems block the import:", said])
         self.assertEqual(self.plan("4", code=1)[-1], "DECISIONS.md: 1 problem blocks the "
                          "import; `agentik decisions migrate --plan` lists it")

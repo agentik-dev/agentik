@@ -2,29 +2,38 @@
 all-or-nothing write and the lock."""
 
 import contextlib
+from collections import deque
+from contextvars import ContextVar
 import datetime
 import fcntl
 import json
 import os
 import re
+import selectors
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from typing import Optional
 
-from . import proc
+from . import proc, syntax
 
 __all__ = ["Refusal", "bounded", "bounded_err", "git_top", "read_text", "write_text", "commit_texts", "held",
            "keeps_crlf", "disk_text", "on_disk", "records_of", "records_answer", "records_repo", "records_reset",
            "records_prime", "git_memo", "read_only", "today", "ledger_top",
            "RECORDS_KEY", "GIT_TIMEOUT", "VERSION"]
 
-def today():
+def today() -> datetime.date:
     """Today's date, a `datetime.date`: the one read of the clock's date in this tool.
     s4f5 R1: each verb looks it up here at call time, so one patch reaches every verb."""
     return datetime.date.today()
+
+
+def today_iso() -> str:
+    """Read the shared date at call time for ledger and question text."""
+    return today().isoformat()
 
 
 # This package's version, one with the three manifests; `agentik-decisions --version`
@@ -43,14 +52,14 @@ class Refusal(Exception):
     """A usage error, an unreadable file or a verb's refusal: exit 2."""
 
 
-def bounded(argv, timeout, **kwargs):
+def bounded(argv, timeout, **kwargs) -> tuple[int, str]:
     """(returncode, stdout) of `argv`, killed as a process group past `timeout`.
 
     Its own session, so a grandchild holding the pipe dies with it; past the
     bound `subprocess.TimeoutExpired` propagates, and OSError does too. bk1 R3: inside
     `git_memo`, a read-only git call (`read_only`) with no option but `cwd` runs once a
     (argv, cwd) pair, its failure kept as itself."""
-    memo = _GIT_MEMO
+    memo = _GIT_MEMO.get()
     if memo is None or set(kwargs) - {"cwd"} or not read_only(argv):
         return bounded_err(argv, timeout, **kwargs)[:2]
     key = (tuple(argv), kwargs.get("cwd"))
@@ -59,16 +68,19 @@ def bounded(argv, timeout, **kwargs):
             memo[key] = (bounded_err(argv, timeout, **kwargs)[:2], None)
         except (subprocess.TimeoutExpired, OSError) as exc:
             memo[key] = (None, exc)
-    got, exc = memo[key]
-    if exc is not None:
-        raise exc
+    got, failure = memo[key]
+    if failure is not None:
+        raise failure
+    assert got is not None
     return got
 
 
 # bk1 R3: the git subcommands that cannot change a repo, and git's options before one that the
 # memo reads past; `status` only under --no-optional-locks (else it may refresh the index),
 # `worktree` only as `worktree list`.
-_GIT_MEMO = None
+GitKey = tuple[tuple[str, ...], Optional[str]]
+GitResult = tuple[Optional[tuple[int, str]], Optional[Exception]]
+_GIT_MEMO: ContextVar[Optional[dict[GitKey, GitResult]]] = ContextVar("decisions_git_memo", default=None)
 READ_ONLY = ("diff", "diff-tree", "log", "merge-base", "rev-list", "rev-parse", "show")
 
 
@@ -98,12 +110,11 @@ def read_only(argv):
 def git_memo():
     """bk1 R3: while open, `bounded` asks each read-only git (argv, cwd) pair once; empty
     before and after, so no call outside it reads a memoized answer."""
-    global _GIT_MEMO
-    outer, _GIT_MEMO = _GIT_MEMO, {}
+    token = _GIT_MEMO.set({})
     try:
         yield
     finally:
-        _GIT_MEMO = outer
+        _GIT_MEMO.reset(token)
 
 
 def bounded_err(argv, timeout, **kwargs):
@@ -117,14 +128,14 @@ def git_top(cwd):
     try:
         code, out = bounded(["git", "rev-parse", "--show-toplevel"], GIT_TIMEOUT, cwd=cwd)
     except subprocess.TimeoutExpired:
-        raise Refusal("git rev-parse timed out after %d s in %s" % (GIT_TIMEOUT, cwd))
+        raise Refusal("git rev-parse timed out after %d s in %s" % (GIT_TIMEOUT, cwd)) from None
     except OSError:
         return None
     top = out.strip()
     return top if code == 0 and top else None
 
 
-LEDGER_MARKS = ("DECISIONS.md", "decisions")  # ledger.NAME and format2.FOLDER, side by side
+LEDGER_MARKS = ("DECISIONS.md", syntax.FOLDER)  # ledger.NAME and format2.FOLDER, side by side
 MARKETPLACE = os.path.join(".claude-plugin", "marketplace.json")
 MARKETPLACE_BOUND = 1048576  # rule 2a: a larger marketplace file registers nothing
 
@@ -236,7 +247,8 @@ def folder_identities(cwd, top=None):
 # `agentik_records`, beside this package in lib/. Each folder is resolved once a call: `main`
 # empties the cache, so a test's second call reads the key again.
 RECORDS_KEY = "agentik.records"
-_RESOLVED = {}
+Resolution = tuple[Optional[dict], list[str]]
+_RESOLVED: ContextVar[Optional[dict[str, Resolution]]] = ContextVar("decisions_resolved", default=None)
 WHY = {"unread": "git cannot read it as a path", "many": "it is set more than once",
        "relative": "it is not an absolute path", "missing": "it names no folder",
        "inside": "it lies inside the clone or one of its worktrees",
@@ -245,8 +257,18 @@ WHY = {"unread": "git cannot read it as a path", "many": "it is set more than on
 
 
 def records_reset():
-    """Forget every answer, so the next call resolves afresh."""
-    _RESOLVED.clear()
+    """End a standalone priming batch, so the next call resolves afresh."""
+    _RESOLVED.set(None)
+
+
+@contextlib.contextmanager
+def records_memo():
+    """Cache only for this invocation. Nested commands restore their caller's scope."""
+    token = _RESOLVED.set({})
+    try:
+        yield
+    finally:
+        _RESOLVED.reset(token)
 
 
 # review 1 C1: the resolver runs in a child of its own session, so GIT_TIMEOUT bounds the whole
@@ -314,10 +336,17 @@ def records_answer(folder):
     """The resolver's `agentik.records/1` object for `folder`, or None where `folder` is in
     no git checkout (read as `own`, today's behaviour); one resolve a folder a call. Besides
     the resolver's four states, `timeout` and `nogit` (see `_resolved`)."""
+    return _record(folder)[0]
+
+
+def _record(folder):
     key = os.path.realpath(folder)
-    if key not in _RESOLVED:
-        _RESOLVED[key] = _resolved(key)
-    return _RESOLVED[key][0]
+    cache = _RESOLVED.get()
+    if cache is None:
+        return _resolved(key)
+    if key not in cache:
+        cache[key] = _resolved(key)
+    return cache[key]
 
 
 def _start(argv, **kwargs):
@@ -329,6 +358,26 @@ def _collect(child, timeout):
     return proc.collect(child, timeout)[:2]
 
 
+def _next_resolver(started):
+    """Collect completed children first. A resolver emits JSON only at the end.
+    Wait for output or the earliest deadline when all are still running."""
+    first = next(iter(started))
+    deadline = started[first][1] + GIT_TIMEOUT
+    if len(started) == 1 or time.monotonic() >= deadline:
+        return first
+    for key, (child, _) in started.items():
+        if child.poll() is not None:
+            return key
+    # poll needs no extra descriptor, including after a failed start at EMFILE.
+    poll = getattr(selectors, "PollSelector", selectors.SelectSelector)
+    with poll() as selector:
+        for key, (child, _) in started.items():
+            for stream in (child.stdout, child.stderr):
+                selector.register(stream, selectors.EVENT_READ, key)
+        ready = selector.select(max(0, deadline - time.monotonic()))
+        return ready[0][0].data if ready else first
+
+
 def records_prime(folders):
     """bk1 R1: resolve every folder not yet cached at once, caching exactly what `_resolved`
     answers for each; a key never primed resolves as before. Review 1 B1: at most
@@ -336,41 +385,44 @@ def records_prime(folders):
     start (G1); a start that fails caches nothing, so the unprimed path resolves that key,
     and every running child is collected before the next start (G2); every start is inside
     the `finally` that kills and reaps what is left (G3)."""
+    cache = _RESOLVED.get()
+    if cache is None:
+        # Standalone priming explicitly starts a batch, ended by records_reset.
+        cache = {}
+        _RESOLVED.set(cache)
     if shutil.which("git") is None:
         return
-    keys = []
-    for folder in folders:
-        key = os.path.realpath(folder)
-        if os.path.isdir(key) and key not in _RESOLVED and key not in keys:
-            keys.append(key)
-    started, drain = [], False
+    keys = deque(key for key in dict.fromkeys(map(os.path.realpath, folders))
+                 if key not in cache and os.path.isdir(key))
+    started, drain = {}, False
     try:
         while keys or started:
             if keys and not drain and len(started) < PRIME_WIDTH:
-                key = keys.pop(0)
+                key = keys.popleft()
                 try:
                     child = _start(_child_argv(key), stdin=subprocess.DEVNULL)
                 except OSError:
                     drain = True  # left uncached: records_answer resolves it as unprimed
                 else:
-                    started.append((key, child, time.monotonic()))
+                    started[key] = (child, time.monotonic())
                 continue
             if not started:
                 drain = False
                 continue
-            key, child, begun = started[0]
+            key = _next_resolver(started)
+            child, begun = started[key]
             left = max(GIT_TIMEOUT - (time.monotonic() - begun), 0)
             if child.poll() is not None:
                 left = max(left, 1.0)  # done before the wall: read what it wrote
             try:
                 code, out = _collect(child, left)
             except subprocess.TimeoutExpired:
-                _RESOLVED[key] = ({"state": "timeout", "repo": key}, [])
+                cache[key] = ({"state": "timeout", "repo": key}, [])
             else:
-                _RESOLVED[key] = _answered(key, code, out)
-            started.pop(0)
+                cache[key] = _answered(key, code, out)
+            del started[key]
     finally:
-        for _, child, _ in started:  # an interrupt leaves no child behind
+        for child, _ in started.values():  # an interrupt leaves no child behind
             proc.stop(child)
 
 
@@ -386,7 +438,7 @@ def records_repo(folder):
     return os.path.realpath(answer["records"]), os.path.realpath(top) if top else real
 
 
-def _shown(value):
+def show_value(value: str) -> str:
     return "".join(c if c.isprintable() else "\\x%02x" % ord(c) for c in value)
 
 
@@ -394,7 +446,7 @@ def records_of(folder, verb, write=False):
     """D2: the folder holding the records of `folder`'s repo. `own` (or no checkout) gives
     `folder` back unchanged; `out`, the key's folder; `unset`, None for a read, a Refusal for a
     write; `broken`, a Refusal naming the key, its values and the reason."""
-    answer = records_answer(folder)
+    answer, values = _record(folder)
     if answer is None or answer["state"] == "own":
         return folder
     if answer["state"] == "out":
@@ -413,8 +465,7 @@ def records_of(folder, verb, write=False):
         raise Refusal("%s: this repo keeps its records out of its tree and the key %s is not "
                       "set in its clone; set it with `git config %s <folder>`; nothing written"
                       % (verb, RECORDS_KEY, RECORDS_KEY))
-    values = _RESOLVED[os.path.realpath(folder)][1]
-    shown = ", ".join("'%s'" % _shown(v) for v in values) or "none"
+    shown = ", ".join("'%s'" % show_value(v) for v in values) or "none"
     raise Refusal("%s: the key %s (%s) does not resolve: %s (%s); no record read or written"
                   % (verb, RECORDS_KEY, shown, WHY.get(answer["why"], answer["why"]),
                      answer["why"]))
@@ -426,7 +477,7 @@ def read_text(path):
         with open(path, encoding="utf-8") as handle:
             return handle.read()
     except (OSError, UnicodeDecodeError) as exc:
-        raise Refusal("%s: unreadable: %s" % (path, exc))
+        raise Refusal("%s: unreadable: %s" % (path, exc)) from exc
 
 
 def file_mode(path):
@@ -466,7 +517,7 @@ def disk_text(path):
         with open(path, encoding="utf-8", newline="") as handle:
             return handle.read()
     except (OSError, UnicodeDecodeError) as exc:
-        raise Refusal("%s: unreadable: %s" % (path, exc))
+        raise Refusal("%s: unreadable: %s" % (path, exc)) from exc
 
 
 def on_disk(text, crlf):
@@ -596,7 +647,7 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
         os.replace(jtemp, real_journal)
         journal_committed = True
         temps.pop()
-        recover._fsync_folder(os.path.dirname(real_journal))
+        recover.fsync_folder(os.path.dirname(real_journal))
         if on_commit is not None:
             try:
                 on_commit()
@@ -712,7 +763,7 @@ def held(path, wait, err):
         try:
             fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
         except OSError as exc:
-            raise Refusal("%s: unwritable: %s" % (path, exc))
+            raise Refusal("%s: unwritable: %s" % (path, exc)) from exc
         if flocked(fd):
             if own_inode(fd, path):
                 break

@@ -25,17 +25,18 @@ import posixpath
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
+from typing import Final, Iterator, Optional, TypedDict
 
 from agentik_term import term
 
-from . import ask as ask_module
+from . import common
 from .backlog import (CELL_LEVEL, DATE_WORD, DONE_FILE, HANDOFF, HEADING, HOME_CELL, LEVEL,
                       NICE, ROW_CELL, SHA_WORD, Git, build_order, building_red, done_red,
                       gathered, most_urgent, nice_items, short_name)
-from .common import (RECORDS_KEY, Refusal, commit_texts, git_memo, git_top, held, read_text,
+from .output import is_tty, term_of
+from .common import (RECORDS_KEY, Refusal, bounded, commit_texts, git_memo, git_top, held, read_text,
                      records_answer, records_of)
 from .doctor import session_state
 from .speak import CONTROL, ESCAPE
@@ -89,7 +90,7 @@ GATE_LAND = re.compile(r"^Gate-Land: [0-9a-f]{7,64}$")
 HISTORY = "history/"
 UNREADABLE = "unreadable"
 # st1: row.md's item and a row's key, `<repo>/<N.K>` tokens, data for the spec tool alone
-STATEMENTS = "statements"
+STATEMENTS: Final = "statements"
 # R6: a row's keys, in this order; rw2b R8 adds `cut`, op3a A4 `asks`, st1 R2 STATEMENTS.
 KEYS = ("row", "repo", "level", "from", "depends_on", "waits", "state", "stale", "branch",
         "worktree", "tip", "dirty", "past", "record", "head", "gate", "ruling", "owed", "next",
@@ -140,6 +141,47 @@ WHY_BAD = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u180e\u200b-\u200f\u2028-\u202e"
                      "\u2060-\u2064\u2066-\u206f\ufeff]")
 
 
+class Gate(TypedDict):
+    id: str
+    exit: Optional[int]
+
+
+class Build(TypedDict):
+    n: int
+    file: str
+    stage: str
+    head: Optional[str]
+    gate: Optional[Gate]
+
+
+class Review(TypedDict):
+    n: int
+    file: str
+    base: Optional[str]
+    end: Optional[str]
+    blocks: str
+    ruling: Optional[str]
+
+
+class Done(TypedDict):
+    state: str
+    date: Optional[str]
+    sha: Optional[str]
+
+
+class RowRecords(TypedDict):
+    cells: dict[str, str]
+    statements: list[str]
+    refused: list[str]
+    builds: list[Build]
+    reviews: list[Review]
+    owed: int
+    owed_first: Optional[str]
+    merge: bool
+    done: Done
+    depends_on: list[str]
+
+
 class RowsRefusal(Refusal):
     """A refusal with R6's code and remedy, for the `--json` error object."""
 
@@ -153,7 +195,7 @@ def bare(cell):
     return cell.replace("`", "").strip()
 
 
-def table_rows(lines):
+def table_rows(lines: list[str]) -> Iterator[tuple[int, list[str]]]:
     """(index, cells) of each body row of the first `| item | value |` table in `lines`,
     each cell less its backticks; rw2b R5 finds the `done` row by it."""
     inside = False
@@ -173,9 +215,9 @@ def table_rows(lines):
         yield index, cells
 
 
-def table(text):
+def table(text: str) -> dict[str, str]:
     """R3: {item: value} of the first `| item | value |` table, each value less its backticks."""
-    found = {}
+    found: dict[str, str] = {}
     for _index, cells in table_rows(text.splitlines()):
         # review 1 F5: the value is the second cell, whatever columns follow
         found.setdefault(cells[0].lower(), cells[1] if len(cells) > 1 else "")
@@ -206,7 +248,7 @@ def stage_of(value):
     return m.group(1) if m else value
 
 
-def gate_of(value):
+def gate_of(value: str) -> Optional[Gate]:
     """R6: {id, exit} of `<id> exit <code>`, exit null for `<id> running`, else None."""
     m = GATE_EXIT.match(value)
     if m:
@@ -255,7 +297,7 @@ def ruling_of(value):
     return first(value).lower() or None
 
 
-def done_of(value):
+def done_of(value: str) -> Done:
     """R3: open, withdrawn, or closed with the date and sha when they are its first two words."""
     words = value.split()
     if not words:
@@ -287,7 +329,7 @@ def owed_of(text):
     return boxes
 
 
-def tokens_of(value):
+def tokens_of(value: str) -> tuple[list[str], list[str]]:
     """st1 R1: (read, refused) tokens of the STATEMENTS item, each in the cell's order and
     a repeat kept; an empty cell and `none` hold none."""
     if not value.strip() or value.strip().lower() == "none":
@@ -297,11 +339,12 @@ def tokens_of(value):
             [t for t in tokens if not STATEMENT.match(t)])
 
 
-def records(folder):
+def records(folder: str) -> RowRecords:
     """The row's records: row.md's cells, its builds and reviews by number, merge.txt."""
     text = read_text(os.path.join(folder, ROW))
     cells = table(text)
-    builds, reviews = [], []
+    builds: list[Build] = []
+    reviews: list[Review] = []
     for name in os.listdir(folder):
         path = os.path.join(folder, name)
         build, review = BUILD.match(name), REVIEW.match(name)
@@ -392,7 +435,7 @@ def worktree_of(git, branch):
 def dirty_of(path):
     """The worktree's changed and untracked paths, read without the index lock."""
     out = Git(path).run("--no-optional-locks", "status", "--porcelain")
-    return None if out is None else len([l for l in out.splitlines() if l.strip()])
+    return None if out is None else len([line for line in out.splitlines() if line.strip()])
 
 
 def paths_of(path):
@@ -496,12 +539,12 @@ def cut_of(row, git, since):
     if charter:
         if text is None:
             text = git.run("show", "%s:%s" % (tip, charter)) or ""
-        unchecked = [l.rstrip() for l in section_of(text, "Done-ness") or []
-                     if l.startswith("- [ ]")]
+        unchecked = [line.rstrip() for line in section_of(text, "Done-ness") or []
+                     if line.startswith("- [ ]")]
         # review 1 F6: LISTED at most, as commits and paths; the text keeps the count
         row["unchecked_count"] = len(unchecked)
         unchecked = unchecked[:LISTED]
-        act = next((l.strip() for l in section_of(text, "Next act") or [] if l.strip()), None)
+        act = next((line.strip() for line in section_of(text, "Next act") or [] if line.strip()), None)
         next_act = act[:ACT_CAP] if act else None
     commits = []
     out = git.run("log", "--format=%H%x1f%s", "-n", str(LISTED), "%s..%s" % (since, tip)) \
@@ -1070,7 +1113,7 @@ def root_of(args, write=False):
 
 def read(args):
     """The verb's whole read: (check, root, home, open rows, closed rows, skipped groups,
-    open asks, None under `check`). bk1 R3: under one memo of read-only git calls, opened and
+    open asks, ready groups). bk1 R3: under one memo of read-only git calls, opened and
     closed here."""
     with git_memo():
         return read_rows(args)
@@ -1124,7 +1167,9 @@ def read_rows(args):
                 row["stale"].append("done " + red[len("stale: "):])
         row["stale"].extend(unread_of(row["rec"]))
     # review 1 Q1: an unreadable ask's name joins the skipped groups only past `known`
-    return check, root, home, opened, shut, skipped_of(skipped + unread), None if check else asks
+    groups = [] if check or getattr(args, "handbacks", False) else ready_groups(opened, repos)
+    return (check, root, home, opened, shut, skipped_of(skipped + unread),
+            None if check else asks, groups)
 
 
 def cut(line):
@@ -1202,7 +1247,7 @@ def age_of(row, git):
     return int(first_line) if first_line.isdigit() else 0
 
 
-def ready_groups(opened):
+def ready_groups(opened, repos):
     """bs1b H2: [(checkout, ready rows)], repo by repo in the read's order, the oldest row
     first, ties by name."""
     groups = []
@@ -1215,7 +1260,7 @@ def ready_groups(opened):
             groups.append(group)
         group[1].append(row)
     for path, rows in groups:
-        git = Git(path)
+        git = repos.git(path)
         rows.sort(key=lambda r: (age_of(r, git), r["row"]))
     return groups
 
@@ -1227,22 +1272,11 @@ def takes_push():
     if tool is None:
         return False
     try:
-        child = subprocess.Popen([tool, "gate", "train", "--help"], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                                 encoding="utf-8", errors="replace", start_new_session=True)
-    except OSError:
+        code, text = bounded([tool, "gate", "train", "--help"], PROBE_TIMEOUT,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
         return False
-    try:
-        text, _ = child.communicate(timeout=PROBE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        child.stdout.close()
-        child.wait()
-        return False
-    return child.returncode == 0 and push_in_usage(text or "")
+    return code == 0 and push_in_usage(text or "")
 
 
 def push_in_usage(text):
@@ -1330,11 +1364,6 @@ def skipped_lines(skipped):
             for group in skipped]
 
 
-def _term_of(args, out, err):
-    existing = getattr(args, "_term", None)
-    return existing if existing is not None else term.Term(out=out, err=err, env=os.environ)
-
-
 def _style_rows_line(t, line, check=False, reds=0):
     if t.out.mode.surface != term.SURFACE_SCREEN:
         return line
@@ -1365,16 +1394,16 @@ def cmd_rows(args, out, err):
             exc = RowsRefusal("usage", "rows close takes no --closed", "leave out --closed")
             if not getattr(args, "json", False):
                 raise exc
-            _term_of(args, out, err).json(error_of(exc))
+            term_of(args, out, err).json(error_of(exc))
             return 2
         if handbacks or lines_only:
             raise Refusal("rows close takes no --handbacks or --lines")
         return cmd_close(args, words[1:], out, err)
-    t = _term_of(args, out, err)
+    t = term_of(args, out, err)
     as_json = bool(getattr(args, "json", False))
     try:
         flags_refused(words, as_json, handbacks, lines_only, closed)
-        check, root, home, opened, shut, skipped, asks = read(args)
+        check, root, home, opened, shut, skipped, asks, groups = read(args)
     except RowsRefusal as exc:
         if not as_json:
             raise
@@ -1395,7 +1424,6 @@ def cmd_rows(args, out, err):
         for line in lines:
             t.out.write(clean(line))
         return 0
-    groups = [] if check else ready_groups(opened)
     trains = trains_of(groups)
     if lines_only:
         lines = []
@@ -1450,13 +1478,6 @@ def refused(message):
     return Refusal(clean(message))
 
 
-def is_tty(stream):
-    try:
-        return bool(stream.isatty())
-    except (AttributeError, ValueError, OSError):
-        return False
-
-
 def asked(stdin_tty, stderr_tty, reader, err):
     """rw2b R7: True for `y` or `yes` in any case, False for anything else, an end of file or
     an interrupt; None, nothing asked, unless stdin and stderr are both terminals."""
@@ -1482,11 +1503,11 @@ def snapshot(path):
     except FileNotFoundError:
         return None, ""
     except OSError as exc:
-        raise Refusal("%s: unreadable: %s" % (path, exc))
+        raise Refusal("%s: unreadable: %s" % (path, exc)) from exc
     try:
         return raw, raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise Refusal("%s: unreadable: %s" % (path, exc))
+        raise Refusal("%s: unreadable: %s" % (path, exc)) from exc
 
 
 def with_cell(text, cell):
@@ -1560,7 +1581,7 @@ def closing(args, row, root, home, text, old, err):
     prefix = "# Row %s: " % name
     title = lines[0][len(prefix):].strip() if lines and lines[0].startswith(prefix) else ""
     entry = "%s: %s, done %s" % (name, title, cell) if title else "%s, done %s" % (name, cell)
-    last = next((l for l in reversed(old.splitlines()) if l.strip()), "")
+    last = next((line for line in reversed(old.splitlines()) if line.strip()), "")
     entry = ("- " if last.startswith("- ") else "") + entry
     sep = "" if not old or old.endswith("\n") else "\n"
     return cell, old + sep + entry + "\n", entry
@@ -1569,7 +1590,7 @@ def closing(args, row, root, home, text, old, err):
 def cmd_close(args, names, out, err):
     """rw2b: `rows close ROW [--withdrawn WHY] [--root DIR] [--repo DIR] [--dry-run] [-y]`:
     0 written, dry or closed already; a Refusal, exit 2, for the rest."""
-    t = _term_of(args, out, err)
+    t = term_of(args, out, err)
     if getattr(args, "json", False):
         raise Refusal("rows close takes no --json")
     if not names:
@@ -1601,7 +1622,7 @@ def cmd_close(args, names, out, err):
     done = os.path.join(kept, DONE_FILE)
     shown = [(path, row_raw)]
     if why is not None:
-        cell, done_text, entry = "withdrawn %s: %s" % (ask_module.today(), why), None, None
+        cell, done_text, entry = "withdrawn %s: %s" % (common.today_iso(), why), None, None
     else:
         done_raw, old = snapshot(done)
         shown.append((done, done_raw))

@@ -387,6 +387,23 @@ class Archive(Base):
 class Check(Base):
     """R7: the check, then one write."""
 
+    def test_unprepared_import_cannot_write(self):
+        self.build()
+        with mock.patch.object(migrate.ledger, "parse", side_effect=AssertionError):
+            plan = migrate.Import(self.path("DECISIONS.md"), self.repo)
+        with self.assertRaisesRegex(Refusal, "unverified import"):
+            plan.write()
+
+    def test_preview_and_write_both_refuse_failed_verification(self):
+        self.build()
+        before = snapshot(self.repo)
+        for extra in (("--preview",), ()):
+            with self.subTest(extra=extra), mock.patch.object(
+                    migrate.Import, "lint", return_value=["invalid staged file"]):
+                said = self.refused("migrate", "--import", *extra)
+                self.assertIn("invalid staged file", said)
+                self.assertEqual(snapshot(self.repo), before)
+
     def test_r7_a_failed_write_leaves_nothing(self):
         self.build()
         before = snapshot(self.repo)

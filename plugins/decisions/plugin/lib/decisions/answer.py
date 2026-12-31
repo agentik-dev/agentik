@@ -94,6 +94,7 @@ import shlex
 import types
 
 from . import ask, questions
+from . import common
 from .common import (Refusal, commit_texts, disk_text, held, keeps_crlf, on_disk, read_text,
                      records_of)
 from .ledger import (DATE, EVERY_SESSION, IN_FORCE, IN_FORCE_CAP, LEGACY, PROPOSED, TITLED,
@@ -125,15 +126,15 @@ def insert_entry(text, ledger, area, line):
     """`text` with `line` last under `### area` (its name ignoring case), else under a
     new `### area`, last under `## In force`."""
     lines = text.splitlines(keepends=True)
-    stops = [i for i, l in enumerate(lines) if l.startswith("#") or l.strip() == LEGACY]
+    stops = [i for i, line in enumerate(lines) if line.startswith("#") or line.strip() == LEGACY]
     found = next((a for a in ledger.areas if a.name.lower() == area.lower()), None)
     if found:
         start = found.line - 1
         stop = next((i for i in stops if i > start), len(lines))
         last = max(i for i in range(start, stop) if lines[i].strip())
         return "".join(gapped(lines, last, [line + "\n"]))
-    head = next((i for i, l in enumerate(lines) if l.startswith("## ")
-                 and l[3:].strip().lower() == IN_FORCE.lower()), None)
+    head = next((i for i, line in enumerate(lines) if line.startswith("## ")
+                 and line[3:].strip().lower() == IN_FORCE.lower()), None)
     if head is None:
         raise Refusal("answer: the ledger has no `## In force`; nothing written")
     stop = next((i for i in stops if i > head and not lines[i].startswith("### ")), len(lines))
@@ -266,7 +267,7 @@ def pick(block, args, lacks=()):
         if label is None:
             raise Refusal("answer: question %d has no option %r; its options are %s; nothing "
                           "written" % (block.number, args.pick,
-                                       ", ".join(l for l, _m, _e in block.options)))
+                                       ", ".join(option for option, _m, _e in block.options)))
         if block.base is None:
             raise Refusal("answer: question %d's block has no base line, or more than one, "
                           "so answer cannot tell its lines from typed ones; pass --other, "
@@ -386,7 +387,7 @@ def cmd_answer(args, path, out, err):
                       % display(target))
     home = records_of(os.path.dirname(path), "answer", write=True)  # rr4 D3
     path_q = os.path.join(home, ask.QUESTIONS)
-    date = ask.today()
+    date = common.today_iso()
     with held(os.path.join(home, ask.LOCK), ask.NEW_WAIT, err):
         if not os.path.exists(path_q):
             raise Refusal("answer: no %s beside the ledger" % display(path_q))
@@ -429,7 +430,7 @@ def cmd_answer(args, path, out, err):
                     found_area = pick_area(parse(new_ledger), move, "answer", legacy=False,
                                            absent=True, whole=WHOLE)
                 except Refusal as exc:
-                    raise Refusal("%s; nothing written" % exc)
+                    raise Refusal("%s; nothing written" % exc) from exc
                 heading = found_area.name if found_area else move
                 new_ledger = move_entry(new_ledger, args.amends, heading)
                 done = "entry %d amended, under `### %s`" % (args.amends, heading)
@@ -440,7 +441,7 @@ def cmd_answer(args, path, out, err):
                 found_area = pick_area(current, area, "answer", legacy=False, absent=True,
                                        whole=WHOLE)
             except Refusal as exc:
-                raise Refusal("%s; nothing written" % exc)
+                raise Refusal("%s; nothing written" % exc) from exc
             heading = found_area.name if found_area else area
             new_ledger = insert_entry(new_ledger, current, heading, line)
             done = "entry %d under `### %s`" % (number, heading)
@@ -663,12 +664,3 @@ def rewrite_blocks(path, targets, out, err, named=None):
         out.write("answer: rewrote the block in %s: %s\n" % (display(dest),
                                                              growth(was, new, crlf)))
     gate_said(out, "answer", listed)
-
-
-def rewrite_block(path, target, out, err, named=None):
-    """The CLAUDE.md block at `target` rewritten from the ledger at `path`, when it has
-    markers; without them, a line naming the act that adds one, `render`'s own words (dc2
-    R5): `init`, with `--ledger` as the run `named` it, for the CLAUDE.md beside the ledger,
-    else the two marker lines; markers that are not one block get `apply`'s line, as
-    `init` and `render` give it, and no act (dc2 R1-F2)."""
-    rewrite_blocks(path, [target], out, err, named=named)

@@ -136,6 +136,22 @@ class Dispatch(Base):
              "test_r1_render_flags_refused",
              "test_r1_the_read_verbs_run",)
 
+    def test_answer_dispatch_reads_the_format_once(self):
+        repo = self.repo(adrs=[])
+        path = os.path.join(repo, "DECISIONS.md")
+        original = open
+        reads = []
+
+        def opened(file, *args, **kwargs):
+            if file == path:
+                reads.append(file)
+            return original(file, *args, **kwargs)
+
+        with mock.patch("builtins.open", opened), mock.patch.dict(
+                cli.VERBS2, {"answer": lambda *_: 0}):
+            self.ok("answer", "9", "--pick", "A", "--source", "s")
+        self.assertEqual(reads, [path])
+
     def test_r1_the_read_verbs_run(self):
         repo = self.repo()
         for argv in (["show", "9"], ["find", "admin"], ["render", "--check"], ["log"]):
@@ -297,7 +313,7 @@ class ReviewR1(Base):
         self.assertGreater(after, before)
         self.assertIn("render: wrote DECISIONS.md: %d B to %d B, %+d B\n"
                       % (before, after, after - before), out)
-        self.assertEqual([l for l in out.splitlines() if "DECISIONS.md" in l and "turn" in l], [])
+        self.assertEqual([line for line in out.splitlines() if "DECISIONS.md" in line and "turn" in line], [])
         self.assertIn("render: wrote CLAUDE.md: ", out)
         self.assertIn("; the block is loaded on every turn\n", out)
 

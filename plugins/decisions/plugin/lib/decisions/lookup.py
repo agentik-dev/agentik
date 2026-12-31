@@ -87,7 +87,7 @@ def legacy_text(ledger, area, level):
     start = area.line - marker - 1
     stop = next((i for i in range(start + 1, len(lines)) if HEADING.match(lines[i].rstrip())
                  and len(HEADING.match(lines[i].rstrip()).group(1)) <= level), len(lines))
-    return "\n".join(l.rstrip() for l in lines[start:stop]).rstrip("\n") + "\n"
+    return "\n".join(line.rstrip() for line in lines[start:stop]).rstrip("\n") + "\n"
 
 
 def pick_area(ledger, name, verb="show", legacy=True, absent=False, whole=()):

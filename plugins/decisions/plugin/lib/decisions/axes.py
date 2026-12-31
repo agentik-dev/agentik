@@ -183,7 +183,7 @@ def cmd_axes(args, path, out, err):
         with open(found, encoding="utf-8", newline="") as handle:
             text = handle.read()
     except (OSError, UnicodeDecodeError) as exc:
-        raise Refusal("prefs: the axes file %s cannot be read: %s" % (shown, exc))
+        raise Refusal("prefs: the axes file %s cannot be read: %s" % (shown, exc)) from exc
     said = problems(text)
     if said:
         err.writelines("%s:%d: %s\n" % (tree.tilde(found), line, sentence)

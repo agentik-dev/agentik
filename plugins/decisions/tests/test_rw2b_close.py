@@ -8,7 +8,7 @@ import os
 from unittest import mock
 
 import decisions
-from decisions import ask, rows as rows_module
+from decisions import common, rows as rows_module
 from decisions.rows import KEYS
 from tests.test_d39_backlog_check import DATE, commit, git
 from tests.test_rw2_rows import Rows
@@ -283,7 +283,7 @@ class Withdrawn(Depot):
         self.on_branch("p2-crate", "p2-1.txt")
         self.crate("p2-crate", owed=("- [ ] the tests", "- [ ] the gate"))
         before = self.text("p2-crate")
-        cell = "withdrawn %s: superseded by p9" % ask.today()
+        cell = "withdrawn %s: superseded by p9" % common.today_iso()
         code, out, err = self.close("close", "p2-crate", "--withdrawn", "superseded by p9", "-y")
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(out.splitlines(), self.lines("p2-crate", cell)
@@ -441,7 +441,7 @@ class Cut(Depot):
         code, out, _ = self.rows()
         self.assertEqual(code, 0)
         lines = out.splitlines()
-        at = next(i for i, l in enumerate(lines) if l.startswith(name + "  "))
+        at = next(i for i, line in enumerate(lines) if line.startswith(name + "  "))
         got = [lines[at]]
         for line in lines[at + 1:]:
             if not line.startswith("  "):
@@ -477,7 +477,7 @@ class Cut(Depot):
         line = self.text_of("p5-crate")
         self.assertEqual(line[1:], [
             "  charter history/sittings/2026-11-14-14-p5.md: 2 unchecked; next act: %s"
-            % act[:100]] + ["  past: %s" % l[:7] + l[40:] for l in log[:3]] + [
+            % act[:100]] + ["  past: %s" % line[:7] + line[40:] for line in log[:3]] + [
             "  past: and 2 more",
             "  dirty: history/sittings/2026-11-14-14-p5.md, loose-1.txt, loose-2.txt and 1 more"])
 
@@ -630,7 +630,8 @@ class Review1(Depot):
         self.assertIn(done, err)
         self.assertIn("changed since the close read", err)
         self.assertEqual(self.text("p1-crate"), before)
-        self.assertNotIn(cell.split()[1], open(done, encoding="utf-8").read())
+        with open(done, encoding="utf-8") as stream:
+            self.assertNotIn(cell.split()[1], stream.read())
 
     def test_f1_a_close_inside_a_close(self):
         self.pushed("a1-crate")

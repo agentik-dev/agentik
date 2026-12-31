@@ -219,7 +219,7 @@ def tree_of(args, ledger_path):
                       for row in rows]
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise Refusal('audit: --tree %s is not {"repos": [{"name": N, "path": P}]}: %s'
-                          % (tree, exc))
+                          % (tree, exc)) from exc
         root = os.path.dirname(os.path.dirname(os.path.realpath(tree)))
         for path, name in wanted:
             path = os.path.realpath(path if os.path.isabs(path) else os.path.join(root, path))
@@ -459,7 +459,7 @@ def audit2(path, repos, missing, verbs):
     P4 and P6 read lines `- N.K`, which an ADR in prose never holds, so they never mark;
     P4, P5 with no repo read, and P7 are named not run."""
     folder = format2.folder_of(path)
-    state = format2._state(folder, "audit")
+    state = format2.read_state(folder, "audit")
     text = read_text(path)
     view = format2.View(text, state)
     real = os.path.realpath(path)
@@ -596,9 +596,9 @@ def edits(repo, commit):
             return common.bounded(["git", "--no-optional-locks", "-c", "core.quotepath=off"]
                                   + argv, common.GIT_TIMEOUT, cwd=repo)
         except subprocess.TimeoutExpired:
-            raise Refusal("audit: git timed out after %d s in %s" % (common.GIT_TIMEOUT, repo))
+            raise Refusal("audit: git timed out after %d s in %s" % (common.GIT_TIMEOUT, repo)) from None
         except OSError as exc:
-            raise Refusal("audit: git cannot run in %s: %s" % (repo, exc))
+            raise Refusal("audit: git cannot run in %s: %s" % (repo, exc)) from exc
 
     code, out = run(["rev-parse", "--verify", "--quiet", "%s^{commit}" % commit])
     sha = out.strip()

@@ -18,12 +18,11 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
-import threading
-import time
+from typing import Optional, TypedDict
 
+from . import proc
 from .common import Refusal, bounded_err, git_top
 from .questions import NAME
 
@@ -82,12 +81,28 @@ def has_renderer(root):
     return isinstance(root, str) and bool(root) and os.path.isfile(os.path.join(root, RENDER))
 
 
-def _found(by, root, kind=None, plugin=None, version=None, declared=None, seen=()):
+class Declaration(TypedDict):
+    path: str
+    line: int
+
+
+class RespeakSource(TypedDict):
+    by: str
+    root: Optional[str]
+    kind: Optional[str]
+    plugin: Optional[str]
+    version: Optional[str]
+    declared: Optional[Declaration]
+    seen: list[dict[str, object]]
+
+
+def _found(by, root, kind=None, plugin=None, version=None, declared=None,
+           seen=()) -> RespeakSource:
     return {"by": by, "root": root, "kind": kind, "plugin": plugin, "version": version,
             "declared": declared, "seen": list(seen)}
 
 
-def _text(value):
+def _text(value) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
@@ -99,35 +114,12 @@ def _seen(rows):
             for row in rows if isinstance(row, dict)]
 
 
-def _declared(value):
+def _declared(value) -> Optional[Declaration]:
     """`{"path", "line"}` when the answer gives a path and a line number, else None."""
     if (isinstance(value, dict) and _text(value.get("path"))
             and isinstance(value.get("line"), int) and not isinstance(value.get("line"), bool)):
         return {"path": value["path"], "line": value["line"]}
     return None
-
-
-def _drain(child, got, cap):
-    """Read the child's stdout into `got` until EOF or past `cap` bytes."""
-    size, fd = 0, child.stdout.fileno()
-    while size <= cap:
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError:
-            break
-        if not chunk:
-            got.append(None)
-            return
-        got.append(chunk)
-        size += len(chunk)
-
-
-def _kill(child):
-    try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except OSError:
-        pass
-    child.wait()
 
 
 def read_sources(environ):
@@ -141,33 +133,14 @@ def read_sources(environ):
     if not os.path.isfile(launcher):
         return None
     try:
-        child = subprocess.Popen([launcher, "describe", "sources", "--json", "respeak"],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, env=dict(environ),
-                                 start_new_session=True)
-    except (OSError, ValueError):
+        code, data = proc.read_output([launcher, "describe", "sources", "--json", "respeak"],
+                                      SOURCES_WALL, limit=SOURCES_BYTES, env=dict(environ))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
-    try:
-        deadline = time.monotonic() + SOURCES_WALL
-        got = []
-        reader = threading.Thread(target=_drain, args=(child, got, SOURCES_BYTES), daemon=True)
-        reader.start()
-        reader.join(SOURCES_WALL)
-        if reader.is_alive() or not got or got[-1] is not None:
-            _kill(child)        # past the wall, or over the cap
-            reader.join(1)
-            return None
-        try:
-            code = child.wait(max(deadline - time.monotonic(), 0.01))
-        except subprocess.TimeoutExpired:
-            _kill(child)
-            return None
-    finally:
-        child.stdout.close()
     if code != 0:
         return None
     try:
-        answer = json.loads(b"".join(got[:-1]).decode("utf-8"))
+        answer = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError, MemoryError):
         return None
     if not (isinstance(answer, dict) and answer.get("schema") == SOURCES_SCHEMA
@@ -178,7 +151,7 @@ def read_sources(environ):
     return answer["tools"][0]
 
 
-def _from_file(cache):
+def _from_file(cache) -> RespeakSource:
     """R3: the respeak entries at scope user or managed in `installed_plugins.json`
     beside `cache`; one stands, two or more are undecided, none is absent."""
     path = os.path.join(os.path.dirname(os.path.normpath(cache)), INSTALLED)
@@ -206,7 +179,7 @@ def _from_file(cache):
     return _found("file", None, "undecided" if seen else "absent", seen=seen)
 
 
-def respeak_source(environ, cache):
+def respeak_source(environ, cache) -> RespeakSource:
     """The respeak `ask` renders through and how it was found (R1 to R5): a dict of
     `by` (`variable`, `read` or `file`), `root` (None when none stands and renders),
     and the source's `kind`, `plugin`, `version`, `declared` and `seen`."""
@@ -250,8 +223,15 @@ def repo_config(where):
         top = git_top(where)
     except Refusal:
         top = None
+    return config_under(where, top)
+
+
+def config_under(where, top):
+    """Search the ancestors of where within the supplied repository boundary."""
     here = os.path.realpath(where)
     top = os.path.realpath(top) if top else here
+    if os.path.commonpath((top, here)) != top:
+        top = here
     while True:
         found = os.path.join(here, CONFIG)
         if os.path.isdir(found):

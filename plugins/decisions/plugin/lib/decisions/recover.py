@@ -73,7 +73,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _fsync_folder(folder):
+def fsync_folder(folder):
     """The folder's entries made durable; a system that cannot fsync a folder is passed."""
     try:
         fd = os.open(folder, os.O_RDONLY)
@@ -101,8 +101,8 @@ def stage(journal, files, removes):
         with os.fdopen(fd, "wb") as handle:
             handle.write(text.encode("ascii"))
             handle.flush()
+            os.fchmod(handle.fileno(), file_mode(journal))
             os.fsync(handle.fileno())
-        os.chmod(temp, file_mode(journal))
     except BaseException:
         try:
             os.unlink(temp)
@@ -162,13 +162,13 @@ def check(data):
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        raise Fault("is not UTF-8")
+        raise Fault("is not UTF-8") from None
     try:
         found = json.loads(text, object_pairs_hook=_unique, parse_constant=_constant)
     except Fault:
         raise
     except (ValueError, RecursionError):
-        raise Fault("is not one JSON object")
+        raise Fault("is not one JSON object") from None
     if not isinstance(found, dict):
         raise Fault("is not one JSON object")
     _keys(found, KEYS, "the journal")
@@ -222,7 +222,7 @@ def _read(journal):
     try:
         found = os.lstat(journal)
     except OSError as exc:
-        raise Fault("cannot be read (%s)" % (exc.strerror or exc))
+        raise Fault("cannot be read (%s)" % (exc.strerror or exc)) from exc
     if not stat.S_ISREG(found.st_mode):
         raise Fault("is not a regular file")
     if found.st_size > MAX_BYTES:
@@ -232,7 +232,7 @@ def _read(journal):
         with os.fdopen(fd, "rb") as handle:
             data = handle.read(MAX_BYTES + 1)
     except OSError as exc:
-        raise Fault("cannot be read (%s)" % (exc.strerror or exc))
+        raise Fault("cannot be read (%s)" % (exc.strerror or exc)) from exc
     return data
 
 
@@ -495,13 +495,13 @@ class Bounds:
         try:
             _check_no_symlink_parent(path)
         except OSError:
-            raise Outside(path)
+            raise Outside(path) from None
         try:
             info = os.lstat(path)
         except FileNotFoundError:
             return
         except OSError:
-            raise Outside(path)
+            raise Outside(path) from None
         if stat.S_ISLNK(info.st_mode):
             raise Fault("%s is a symbolic link" % path)
         if not stat.S_ISREG(info.st_mode):
@@ -687,8 +687,9 @@ def _hold(temp, want, verb, shown):
         fd = os.open(temp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
         raise Refusal("%s: %s: the temp file %s cannot be opened (%s); nothing written"
-                      % (verb, shown, temp, exc.strerror or exc))
-    if _fd_bytes(fd) is None or digest(_fd_bytes(fd)) != want:
+                      % (verb, shown, temp, exc.strerror or exc)) from exc
+    data = _fd_bytes(fd)
+    if data is None or digest(data) != want:
         os.close(fd)
         raise Refusal("%s: %s: the temp file %s holds other bytes than the journal names; "
                       "nothing written" % (verb, shown, temp))
@@ -747,24 +748,24 @@ def _act(found, held_open, out, verb):
         except FileNotFoundError:
             pass
         except OSError as exc:
-            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc))
+            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc)) from exc
     for target, temp, want in replace:
         try:
             _place(target, held_open[temp], want, verb)
         except OSError as exc:
-            raise Refusal("%s: %s: unwritable: %s" % (verb, _shown(target), exc))
+            raise Refusal("%s: %s: unwritable: %s" % (verb, _shown(target), exc)) from exc
         try:
             os.unlink(temp)
         except FileNotFoundError:
             pass
         except OSError as exc:
-            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc))
+            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc)) from exc
         out.write("%s: completed %s\n" % (verb, _shown(target)))
     for path in remove:
         try:
             os.remove(path)
         except OSError as exc:
-            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(path), exc))
+            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(path), exc)) from exc
         out.write("%s: completed the removal of %s\n" % (verb, _shown(path)))
     if not replace and not remove:
         out.write("%s: removed %s\n" % (verb, shown))

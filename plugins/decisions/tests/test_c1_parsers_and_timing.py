@@ -1,6 +1,5 @@
-"""c1-parsers-and-timing: the parser, convert and timing rows. R1 (n279): `describe --json`
-is held to 1.0 s of the child's CPU time, not wall time. R3 (n265): `convert`'s coverage
-refusal names the extra row. R4 (n267): `common.TEMP_PREFIX`, read by `commit_texts` and
+"""c1-parsers-and-timing: the parser and timing rows. R1 (n279): `describe --json`
+is held to 1.0 s of the child's CPU time. R4 (n267): `common.TEMP_PREFIX`, read by `commit_texts` and
 `migrate.temp_prefix` with no `inspect`. R5 (n268): `questions.parse` refuses a heading
 number too long to hold. R2 (n214) is not built: s4a's R1 keeps `- retires N.0` parsing,
 and d65's `accept` takes `(rewords N.0)`. Temp homes and temp repos only."""
@@ -19,9 +18,7 @@ from decisions import common, migrate, questions
 from tests import test_ak6_plug
 from tests import test_d65_migrate_import as d65
 from tests.test_d65_migrate_import import QUESTIONS
-from tests.builders import D67cBase
 
-DRAFT = "decisions/proposed/0002-three-limits.md"
 Usage = collections.namedtuple("Usage", "ru_utime ru_stime")
 
 
@@ -60,9 +57,6 @@ class R1(unittest.TestCase):
         self.assertEqual((len(result.failures), result.errors), (1, []))
         self.assertIn("1.1", result.failures[0][1])
 
-
-class R3(D67cBase):
-    """R3 (n265): an extra coverage row at a row's end is named, not the row before it."""
 
 class R4(unittest.TestCase):
     """R4 (n267): one constant prefix, and no source read with `inspect`."""

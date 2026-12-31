@@ -14,7 +14,7 @@ import json
 import os
 import re
 
-from . import ask
+from . import common
 from .common import Refusal
 from .vocab import MARKDOWN_CODE_SPAN, in_order_aside
 
@@ -89,13 +89,13 @@ def _text(path):
         with open(path, "rb") as handle:
             raw = handle.read()
     except OSError as exc:
-        raise Refusal("%s: unreadable: %s" % (path, exc))
+        raise Refusal("%s: unreadable: %s" % (path, exc)) from exc
     try:
         return _universal(raw.decode("utf-8"))
     except UnicodeDecodeError as exc:
         before = _universal(raw[:exc.start].decode("utf-8", "replace"))
         raise Unreadable(path, before.count("\n") + 1, "not UTF-8: the byte 0x%02x"
-                         % raw[exc.start])
+                         % raw[exc.start]) from exc
 
 
 def read(path):
@@ -110,7 +110,7 @@ def read(path):
         try:
             event = json.loads(row)
         except ValueError as exc:
-            raise Unreadable(path, lineno, "not JSON: %s" % exc)
+            raise Unreadable(path, lineno, "not JSON: %s" % exc) from exc
         if not isinstance(event, dict):
             raise Unreadable(path, lineno, "not a JSON object")
         if event.get("event") != "prefer":
@@ -253,7 +253,7 @@ def _number(ident):
     return int(ident[1:])
 
 
-def _one_line(text):
+def one_line(text: str) -> str:
     return BREAK.sub(" ", text or "")
 
 
@@ -270,10 +270,10 @@ def _rendered(state):
             p = state.live[ident]
             tail = " (in place of %s)" % p.replaces if p.replaces else ""
             # s4d R2, c3 R1, c3 r1 N1: one stop after the tail, the title's own `?` or `.`
-            title = _one_line(p.title).rstrip()
+            title = one_line(p.title).rstrip()
             stop = title[-1] if title.endswith(("?", ".")) else "."
             title = title[:-1] if title.endswith(("?", ".")) else title
-            out += ["", "**%s. %s%s%s** %s" % (ident, title, tail, stop, _one_line(p.text))]
+            out += ["", "**%s. %s%s%s** %s" % (ident, title, tail, stop, one_line(p.text))]
     return "\n".join(out) + "\n"
 
 
@@ -424,7 +424,7 @@ def check(events, event, rules=None):
     A refused event is not applied, so it has no warnings. `rules` is kept for a later
     vocabulary check and not read here. c3 R5, c3 r1 B1: a line ahead dated after today is
     one warning; `prefer` dates the new line no earlier than it."""
-    acc, today = _folded(events), ask.today()
+    acc, today = _folded(events), common.today_iso()
     refusals = _refusals(acc, event)
     if refusals:
         return refusals, []
@@ -473,7 +473,7 @@ def append(path, event):
     except UnicodeEncodeError as exc:
         raise Refusal("The line %s holds U+%04X, which UTF-8 cannot encode; nothing is "
                       "written." % (text.encode("utf-8", "backslashreplace").decode("utf-8"),
-                                    ord(exc.object[exc.start])))
+                                    ord(exc.object[exc.start]))) from exc
     folder = os.path.dirname(os.path.abspath(path))
     # c3 R3: the nearest part of the path that exists names a file parent as a file
     found = folder

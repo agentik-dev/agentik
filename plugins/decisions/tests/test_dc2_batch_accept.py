@@ -11,6 +11,7 @@ import io
 import os
 import re
 import subprocess
+from pathlib import Path
 from unittest import mock
 
 import decisions
@@ -114,7 +115,7 @@ def expected_digest(parts):
     h = hashlib.sha256()
     for kind, path in parts:
         path = os.path.realpath(path)
-        data = open(path, "rb").read() if os.path.exists(path) else None
+        data = Path(path).read_bytes() if os.path.exists(path) else None
         h.update(("%s %s %s\n" % (kind, path, "-" if data is None else len(data)))
                  .encode("utf-8"))
         h.update(data or b"")
@@ -492,14 +493,14 @@ class R5Write(Batch):
     def test_r5_locks_are_taken_in_real_path_order(self):
         targets = self.two()
         taken = []
-        real = batchaccept.format2._lock
+        real = batchaccept.format2.write_lock
 
         def lock(path, verb, err):
             taken.append(os.path.realpath(path))
             return real(path, verb, err)
 
         self.host(env={}, ancestors=PERSON, answer=typed)
-        with mock.patch.object(batchaccept.format2, "_lock", side_effect=lock):
+        with mock.patch.object(batchaccept.format2, "write_lock", side_effect=lock):
             self.ok("accept", targets[1], targets[0])
         self.assertEqual(taken, sorted(taken))
         self.assertEqual(len(taken), 2)

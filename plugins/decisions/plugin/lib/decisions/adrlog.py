@@ -10,10 +10,10 @@ import json
 import os
 import re
 
-from . import adr
+from . import adr, legacy, questions, syntax
 
 __all__ = ["Unreadable", "State", "LOG", "EVENTS", "MILESTONE_EVENTS", "MIGRATE", "CONVERT",
-           "ORDER", "read", "line", "append", "record", "fold", "check_accept",
+           "ORDER", "read", "line", "append", "record", "fold", "adr_files", "check_accept",
            "lint", "adr_events", "converted", "superseded_by",
            "in_prose", "RELEASE", "RELEASED", "released", "prose_text_refusals"]
 
@@ -29,7 +29,7 @@ RELEASE = "release"
 RELEASED = ("accepted", "superseded", "rejected", "imported")
 # d65 R5: the import's one line, first in the log, which is no ADR event
 MIGRATE = "migrate"
-ARCHIVE = "archive"
+ARCHIVE = legacy.ARCHIVE
 # r1 B3: the highest milestone number, 9 digits as in a `@milestone-M` tag
 MILESTONE_MAX = 999999999
 # s4a r1 B1: the most digits of a number in `archive/` that the lint compares with `next`
@@ -98,9 +98,9 @@ def _event(path, number, raw):
     try:
         event = json.loads(raw, object_pairs_hook=_unique)
     except _Twice as exc:
-        raise Unreadable(path, number, "the key %r is given twice" % exc.args[0])
+        raise Unreadable(path, number, "the key %r is given twice" % exc.args[0]) from exc
     except ValueError as exc:
-        raise Unreadable(path, number, "not JSON (%s)" % exc)
+        raise Unreadable(path, number, "not JSON (%s)" % exc) from exc
     if not isinstance(event, dict):
         raise Unreadable(path, number, "not a JSON object")
     if event.get("event") in MILESTONE_EVENTS:
@@ -247,7 +247,7 @@ def record(kind, parsed, text, date, source=None):
 
 def superseded_by(adrs, events):
     """a1 R3: {N: M} of each ADR N that the accept line of an accepted ADR M names in
-    `supersedes`, the first such line's M where two do. An ADR is accepted, as `_fold` counts
+    `supersedes`, the first such line's M where two do. An ADR is accepted, as `State` counts
     it, when `adrs` holds it and the log has an accept line and no reject line for it."""
     kinds, found = {}, {}
     for _line, event in adr_events(events):
@@ -323,6 +323,16 @@ class State:
         for number, event in adr_events(events):
             self.logged.setdefault(event["adr"], []).append((number, event))
 
+    def accept_draft(self, parsed, text: str, date: str) -> None:
+        """Extend a private batch fold after check_accept approved a new number."""
+        number = parsed.number
+        event = record("accept", parsed, text, date)
+        self.events.append(event)
+        self.adrs[number] = parsed
+        self.logged[number] = [(len(self.events), event)]
+        for old in parsed.supersedes:
+            self.superseded_by.setdefault(old, number)
+
     def status(self, number):
         """c3 R3, in order: a released ADR keeps the status its release line carries until
         an accepted ADR's `supersedes` names it (b2 R3); `rejected` from a reject line; an
@@ -356,14 +366,14 @@ def fold(folder):
     names each of these faults."""
     events = read(os.path.join(folder, LOG))
     adrs = {}
-    for name, _data, parsed in _files(folder):
+    for name, _data, parsed in adr_files(folder):
         if isinstance(parsed, (adr.Malformed, Unreadable)):
             raise parsed
         adrs.setdefault(parsed.number, parsed)
-    return _fold(adrs, events)
+    return State(adrs, events)
 
 
-def _files(folder):
+def adr_files(folder):
     """(name, bytes, Adr or Malformed) of each ADR file directly in `folder`, by name. A
     file is read as bytes, with no newline translation, so its digest is over the bytes on
     disk, and decoded as UTF-8 for `adr.parse`; a file that cannot be is `Unreadable`. A
@@ -386,11 +396,6 @@ def _files(folder):
             parsed = exc.at(name)
         found.append((name, data, parsed))
     return found
-
-
-def _fold(adrs, events):
-    """The `State` of the parsed `adrs` and the log's `events`."""
-    return State(adrs, events)
 
 
 def check_accept(state, parsed, batch=()):
@@ -420,12 +425,10 @@ def prose_text_refusals(number, text):
 def _text_refusals(number, text):
     """([sentence], whether it stands alone) of `prose_text_refusals`: an empty text and the
     placeholder line are the one refusal `accept` gives."""
-    from .format2 import PLACEHOLDER, PROSE_PLACEHOLDER
     text = text.strip()
     if not text:
         return ["ADR %d's `## Decision` is empty." % number], True
-    hint = re.compile(r"^%s\Z" % re.escape(PLACEHOLDER).replace(r"%d", r"[1-9][0-9]*"))
-    if hint.match(text) or text == PROSE_PLACEHOLDER:  # s4f6 R1: either placeholder
+    if syntax.DRAFT_HINT.fullmatch(text) or text == syntax.PROSE_PLACEHOLDER:  # s4f6 R1: either placeholder
         return ["ADR %d's `## Decision` is still propose's placeholder line; write the "
                 "decision in its place." % number], True
     # stage A fix 1 (N1): a line starting `#` would render as a heading of `DECISIONS.md`
@@ -447,7 +450,7 @@ def _prose_refusals(state, parsed, batch=()):
     refusals, alone = _text_refusals(number, parsed.prose)
     if alone:
         return refusals
-    by = superseded_by(state.adrs, state.events)
+    by = state.superseded_by
     for old in parsed.supersedes:
         said = "ADR %d supersedes ADR %d, which" % (number, old)
         if old in batch:
@@ -482,7 +485,7 @@ def lint(folder):
         return ["%s:%d: %s" % (LOG, exc.line, exc.message)]
     problems, adrs, texts, numbered = [], {}, {}, {}
     broken = set()
-    for name, text, parsed in _files(folder):
+    for name, text, parsed in adr_files(folder):
         if isinstance(parsed, (adr.Malformed, Unreadable)):
             number = int(re.match(r"[0-9]+", name).group(0))
             broken.add(number)
@@ -500,7 +503,7 @@ def lint(folder):
     problems += _against_the_log(adrs, texts, events, broken, raw, physical)
     agree = not problems
     problems += _numbers(folder, numbered)
-    state = _fold(adrs, events)
+    state = State(adrs, events)
     problems += _supersedes_lines(events, physical)
     problems += _archive(folder, events, physical)
     for number, parsed in sorted(adrs.items()):
@@ -725,8 +728,7 @@ def _archive(folder, events, physical):
         else:
             # the import line's problem names the one missing line already; else a file
             # `show N` reads from `archive/`, where no other file there is the import's
-            from . import format2  # format2 imports this module
-            read = [name for name in (format2.LEDGER_NAME, format2.ANSWERED)
+            read = [name for name in (legacy.LEDGER_NAME, legacy.ANSWERED)
                     if os.path.isfile(os.path.join(folder, ARCHIVE, name))]
             if read:
                 problems.append("%s/ holds %s, which show N reads, and %s holds no migrate "
@@ -770,20 +772,19 @@ def _next(folder, events, at, line):
     """s4a R6: the problem of a `migrate` line at `at` whose `next` is not above every
     number the archive holds, as `migrate --import` counts them, and every number an import
     line names; else none."""
-    from . import format2, migrate, questions  # format2 imports this module
-    archived, numbers, held = format2.archived_ledger(folder), [], []
+    archived, numbers, held = legacy.archived_ledger(folder), [], []
     if archived is not None:
         parsed, on = archived[1], archived[3]
         numbers += [entry.number for entry in parsed.entries if entry.number is not None]
         for index, text in enumerate(parsed.legacy[1] if parsed.legacy else ()):
-            match = migrate.NUMBERED.match(text)
+            match = legacy.NUMBERED.match(text)
             if match:
-                held.append((match.group(1), format2.LEDGER_NAME, on[parsed.legacy[0] + index]))
-    answered = format2.file_lines(os.path.join(folder, ARCHIVE, format2.ANSWERED))
+                held.append((match.group(1), legacy.LEDGER_NAME, on[parsed.legacy[0] + index]))
+    answered = legacy.file_lines(os.path.join(folder, ARCHIVE, legacy.ANSWERED))
     for index, text in enumerate(answered[1] if answered is not None else ()):
         match = questions.ANSWERED_LINE.match(text)
         if match:
-            held.append((match.group(1), format2.ANSWERED, index))
+            held.append((match.group(1), legacy.ANSWERED, index))
     problems = []
     for digits, name, index in held:
         # s4a r1 B1: a number's length is read before `int`, as R7 reads a range's

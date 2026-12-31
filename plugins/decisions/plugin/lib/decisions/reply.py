@@ -40,6 +40,7 @@ import unicodedata
 from agentik_term import term
 
 from . import answer, ask, batchaccept, questions
+from .output import is_tty, term_of
 from .common import Refusal, commit_texts, disk_text, held, read_text, records_of
 from .ledger import display
 
@@ -88,7 +89,7 @@ def at_terminal(number):
     except OSError as exc:
         raise Outside("reply: question %d: %s, and there is no terminal (/dev/tty: %s), so "
                       "--yes is refused: run the line in a terminal of your own; nothing written"
-                      % (number, TERMINAL, exc.strerror or exc))
+                      % (number, TERMINAL, exc.strerror or exc)) from exc
     handle.close()
 
 
@@ -131,7 +132,7 @@ def picked(block, wanted):
     if len(found) > 1:
         raise Refusal("reply: question %d: %r could name any of %s; pick one label as it "
                       "stands; nothing written"
-                      % (block.number, wanted, ", ".join("`%s`" % l.strip("`") for l in found)))
+                      % (block.number, wanted, ", ".join("`%s`" % option.strip("`") for option in found)))
     if not found:
         raise Refusal("reply: question %d has no option %r; its options are %s; nothing "
                       "written" % (block.number, wanted, ", ".join(labels)))
@@ -183,11 +184,6 @@ def plan(path_q, number, args, say):
     return old, new, at, before, after
 
 
-def _term_of(args, out, err):
-    existing = getattr(args, "_term", None)
-    return existing if existing is not None else term.Term(out=out, err=err, env=os.environ)
-
-
 def shown(stream, path_q, number, at, before, after, term_obj=None, to_err=False):
     head = "question %d, %s line %d:" % (number, display(path_q), at + 1)
     minus = "- %s" % before
@@ -204,13 +200,6 @@ def shown(stream, path_q, number, at, before, after, term_obj=None, to_err=False
     stream.write("%s\n%s\n%s\n" % (head, minus, plus))
 
 
-def is_tty(stream):
-    try:
-        return bool(stream.isatty())
-    except (AttributeError, ValueError, OSError):
-        return False
-
-
 def asked(number, stdin, err):
     """R7: one question on `err`; True for `y` or `yes`, any case."""
     err.write("write it on question %d's answer line? [y/N] " % number)
@@ -225,7 +214,7 @@ def asked(number, stdin, err):
 
 
 def run(args, path, out, err):
-    t = _term_of(args, out, err)
+    t = term_of(args, out, err)
     number = args.number
     say = said(number, args.say) if args.say is not None else None
     home = records_of(os.path.dirname(path), "reply", write=True)
@@ -270,7 +259,7 @@ def cmd_reply(args, path, out, err):
     cannot open or decode is exit 2 first, as for the other verbs (s4e R6); an Outside refusal
     (an agent's session, no terminal for --yes) is exit 2."""
     read_text(path)
-    t = _term_of(args, out, err)
+    t = term_of(args, out, err)
     try:
         return run(args, path, out, err)
     except Refusal as exc:
