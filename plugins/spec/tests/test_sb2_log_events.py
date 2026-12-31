@@ -17,7 +17,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 from spec import record as rec  # noqa: E402
-from spec import speclog, store  # noqa: E402
+from spec import fs, speclog, store  # noqa: E402
 
 R1 = ("---\nspec: 1\ntitle: Dumps\nstatus: accepted\narea: Transport\ndate: 2026-12-01\n---\n"
       "# Spec record 1: Dumps\n\n## Statements\n"
@@ -86,6 +86,12 @@ class TheReader(Folder):
 
 
 class TheFold(Folder):
+    def test_duplicate_accepts_keep_original_lines_and_ignore_other_repeats(self):
+        other = dict(accepted(0), milestone=11)
+        events = [OPEN, OPEN, accepted(1), other, other, accepted(1), accepted(1)]
+        repeats = speclog.duplicate_milestone_accepts(events, 1)
+        self.assertEqual([(r.first, r.line) for r in repeats], [(3, 6), (3, 7)])
+
     def test_the_fold_keeps_the_milestones_apart_from_the_records(self):
         self.record("0001-dumps.md", R1)
         self.lines(speclog.line(OPEN))
@@ -164,6 +170,21 @@ class TheLibrary(Folder):
         inside = os.path.join(self.tmp, "features", "a.feature")
         self.assertEqual(store.display(inside, self.tmp), os.path.join("features", "a.feature"))
         self.assertEqual(store.display("/", self.tmp), "/")
+
+    def test_root_contains_descendants_but_not_itself(self):
+        self.assertTrue(fs.within(os.sep, self.tmp))
+        self.assertFalse(fs.within(os.sep, os.sep))
+
+    def test_sibling_prefix_and_link_to_it_are_outside(self):
+        sibling = self.spec + "-other"
+        link = os.path.join(self.spec, "link")
+        os.mkdir(sibling)
+        os.symlink(sibling, link)
+        self.assertFalse(fs.within(self.spec, link))
+        self.assertEqual(fs.relative(sibling, self.spec), sibling)
+
+    def test_leading_dots_in_a_filename_are_not_parent_traversal(self):
+        self.assertEqual(store.display(os.path.join(self.tmp, "..local"), self.tmp), "..local")
 
     def test_of_view_is_the_store_of_the_checkout(self):
         env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,

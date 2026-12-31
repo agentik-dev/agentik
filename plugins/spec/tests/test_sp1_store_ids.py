@@ -11,7 +11,6 @@ The verbs run as child processes in a temp home with git's user configuration sw
 
 import json
 import os
-import subprocess
 import unittest
 
 from tests import test_mr2_store_lookup as mr2

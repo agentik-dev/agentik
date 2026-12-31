@@ -124,7 +124,8 @@ def revised(text, revision, *changes):
     """`text` at another revision with each (old, new) replaced once."""
     text = text.replace("revision: 2\n", "revision: %d\n" % revision, 1)
     for old, new in changes:
-        assert text.count(old) == 1, old
+        if text.count(old) != 1:
+            raise AssertionError(old)
         text = text.replace(old, new)
     return text
 
@@ -809,7 +810,7 @@ class Row5StatusCheck(Checkout):
         p = self.run_tool("status", "--check")
         self.assertEqual(p.stdout, b"spec: requirements/big.md: front matter unreadable\n")
         module()
-        from spec import status
+        from spec import status_check
         read = []
 
         class Counted(io.FileIO):
@@ -827,11 +828,11 @@ class Row5StatusCheck(Checkout):
             self.assertEqual(mode, "rb")
             return io.BufferedReader(Counted(path, "r"))
 
-        with mock.patch.object(status, "open", counted_open, create=True):
-            self.assertIsNone(status.read_front(big))
+        with mock.patch.object(status_check, "open", counted_open, create=True):
+            self.assertIsNone(status_check.read_front(big))
             self.assertLessEqual(sum(read), 65536)
             read[:] = []
-            self.assertEqual(status.read_front(self.write(self.live, desk(1))).value("key"),
+            self.assertEqual(status_check.read_front(self.write(self.live, desk(1))).value("key"),
                              "loans")
             self.assertLessEqual(sum(read), 65536)
 

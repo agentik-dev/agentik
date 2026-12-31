@@ -9,7 +9,6 @@ Every run is a child process of the launcher in a temp git checkout with a temp 
 user's git configuration switched off. A text is split on `\\n` alone.
 """
 
-import os
 import unittest
 
 from tests import merge_fixture
@@ -32,7 +31,8 @@ def rows():
     columns = [c.strip().strip("`") for c in head.strip("|").split(" | ")]
     out = []
     for cells in table(HEADING, PAGE):
-        assert len(cells) == len(columns), cells
+        if len(cells) != len(columns):
+            raise AssertionError(cells)
         out.append((cells[0], cells[1], cells[2], dict(zip(columns[3:], cells[3:]))))
     return out
 

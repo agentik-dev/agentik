@@ -18,6 +18,8 @@ import re
 import stat
 from typing import NamedTuple, Optional, Tuple
 
+from .fs import inside
+
 FEATURE = ("Feature", "Business Need", "Ability")
 RULE = ("Rule",)
 BACKGROUND = ("Background",)
@@ -190,12 +192,6 @@ def tests(path, text):
     return found
 
 
-def _inside(top, path):
-    """Whether the resolved `path` lies inside the resolved folder `top`."""
-    real = os.path.realpath(path)
-    return real == top or real.startswith(top.rstrip(os.sep) + os.sep)
-
-
 def feature_paths(folder, onerror=None, onlink=None, top=None):
     """The sorted paths of the `*.feature` files below `folder` that `read_folder` reads
     or tries to read. A linked folder is not entered, and a linked file that resolves
@@ -216,7 +212,7 @@ def feature_paths(folder, onerror=None, onlink=None, top=None):
     for here, _, names in os.walk(folder, onerror=onerror):
         for name in names:
             path = os.path.join(here, name)
-            if not name.endswith(".feature") or not _inside(top, path):
+            if not name.endswith(".feature") or not inside(top, path, include_base=True):
                 continue
             try:
                 info, linked = os.stat(path), os.path.islink(path)

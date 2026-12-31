@@ -353,6 +353,22 @@ def _run(repo, env):
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
 
 
+def test_repo_argument_requires_a_directory(tmp_path):
+    result = subprocess.run([str(RENDER_SCRIPT), "--repo"], cwd=tmp_path, capture_output=True,
+                            text=True, timeout=10)
+    assert result.returncode == 2 and "--repo requires a directory" in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_stamp_failure_does_not_announce_success(tmp_path):
+    repo, log, _, env = _repo(tmp_path)
+    checksum = log / "shasum"
+    checksum.write_text("#!/bin/sh\nexit 7\n")
+    checksum.chmod(0o755)
+    run = _run(repo, {**env, "PATH": str(log) + ":" + env["PATH"]})
+    assert run.returncode == 2 and "sidecar written" not in run.stdout
+
+
 def _calls(log):
     return int((log / "calls").read_text()) if (log / "calls").exists() else 0
 

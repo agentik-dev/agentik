@@ -151,6 +151,17 @@ def test_session_end_clears_session_only_adjustments():
 
 # --- never break a session --------------------------------------------------
 
+@pytest.mark.parametrize("command,expected", [
+    ("cat 'a|b' 2>/dev/null && pwd", [["cat", "a|b"], ["pwd"]]),
+    ("cat x '2'>/dev/null", None),
+    ("cat x 2>out", None),
+    ("cat $file", None),
+    ("pwd |", None),
+])
+def test_read_only_command_spelling(command, expected):
+    from claude_session import shellreader
+    assert shellreader.simple_commands(command) == expected
+
 def test_dispatch_never_crashes_a_tool_call(capsys, monkeypatch):
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO("not json{{"))
     assert hooks.dispatch("pre-tool-use") == 0

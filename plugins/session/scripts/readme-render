@@ -37,12 +37,19 @@
 # verifier's second refusal or its fault, or the status step.
 #
 # bash 3.2 compatible (macOS default).
-set -u
+set -euo pipefail
+unset CDPATH
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="$(cd "$(dirname "$0")/.." && pwd)" || exit 2
 while [ $# -gt 0 ]; do
   case "$1" in
-    --repo) REPO="$(cd "$2" && pwd)" || exit 2; shift 2 ;;
+    --repo)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "readme-render: --repo requires a directory" >&2
+        exit 2
+      fi
+      REPO="$(cd -- "$2" && pwd)" || exit 2
+      shift 2 ;;
     -h|--help) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "readme-render: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -79,20 +86,21 @@ VERIFY="$(dirname "$RENDER")/respeak-verify-edit.py"
 # 1. The status line, from the manifest, the date and the suite.
 "$REPO/.venv/bin/python" - "$SOURCE" <<'PY' || { echo "readme: the status step failed" >&2; exit 2; }
 import datetime, json, re, subprocess, sys
-source = sys.argv[1]
-version = json.load(open("plugin/.claude-plugin/plugin.json"))["version"]
+from pathlib import Path
+source = Path(sys.argv[1])
+version = json.loads(Path("plugin/.claude-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
 out = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"],
-                     capture_output=True, text=True, timeout=120).stdout.strip().splitlines()
+                     capture_output=True, text=True, check=True, timeout=120).stdout.strip().splitlines()
 m = re.match(r"(\d+) tests? collected", out[-1] if out else "")
 if not m:
     sys.exit("readme: no collected count from pytest")
 line = "Status: version `v%s`, rendered `%s`, `%s` tests in the suite." % (
     version, datetime.date.today().isoformat(), m.group(1))
-text = open(source).read()
+text = source.read_text(encoding="utf-8")
 new, n = re.subn(r"^Status: version .*$", lambda _: line, text, flags=re.M)
 if n != 1:
     sys.exit("readme: the source holds %d status lines, not 1" % n)
-open(source, "w").write(new)
+source.write_text(new, encoding="utf-8")
 print(line)
 PY
 
@@ -109,11 +117,10 @@ printf '#!/bin/sh\nexec "$README_RUNNER" --max-turns %s "$@"\n' "$MAX_TURNS" > "
 # One render: $1 the contract, $2 the rounds; the renderer's exit, as it gave it.
 render() {
   echo "readme: rendering, up to $2 rounds of at most $ROUND_WALL s each"
-  started=$SECONDS
+  started=$SECONDS rc=0
   README_RUNNER="${RESPEAK_RENDER_CMD:-claude}" RESPEAK_RENDER_CMD="$RUNNER_DIR/runner" RESPEAK_PYTHON="$PY" \
     RESPEAK_RENDER_WALL="$ROUND_WALL" CLAUDE_SESSION_DEPTH=$((d + 1)) CLAUDE_SESSION_HELPER=1 \
-    "$RENDER" --mode technical --source "$SOURCE" --out "$OUT" --contract "$1" --max-rounds "$2"
-  rc=$?
+    "$RENDER" --mode technical --source "$SOURCE" --out "$OUT" --contract "$1" --max-rounds "$2" || rc=$?
   echo "readme: the renderer took $((SECONDS - started)) s"
   if [ $rc -ne 0 ]; then
     echo "readme: the renderer exited $rc; README.md untouched" >&2
@@ -127,8 +134,8 @@ render() {
 contract="$CONTRACT" rounds=$ROUNDS attempt=1
 while :; do
   render "$contract" "$rounds"
-  verdict="$("$PY" "$VERIFY" --type md "$SOURCE" "$OUT" 2>&1)"
-  vrc=$?
+  vrc=0
+  verdict="$("$PY" "$VERIFY" --type md "$SOURCE" "$OUT" 2>&1)" || vrc=$?
   if [ $vrc -eq 0 ]; then
     [ -n "$verdict" ] && printf '%s\n' "$verdict"
     break
@@ -139,9 +146,9 @@ while :; do
     echo "readme: README.md untouched" >&2; exit 2
   fi
   contract="$RUNNER_DIR/contract.txt"
-  { cat "$CONTRACT"
+  { cat "$CONTRACT" || exit 2
     printf '\nThe last render of this source was refused by its verifier, which holds the structure, every inline code span and every number byte-identical to the source. Its words, cut to %s bytes:\n\n' "$NOTE_BYTES"
-    printf '%s\n' "$verdict" | head -c "$NOTE_BYTES"
+    head -c "$NOTE_BYTES" <<< "$verdict" || exit 2
     printf '\n\nRender again from the source, and keep each item the verifier names exactly as the source has it.\n'
   } > "$contract" || exit 2
   : > "$OUT" || exit 2
@@ -150,5 +157,5 @@ done
 
 # 4. Move over README.md and stamp the sidecar.
 chmod 644 "$OUT" && mv -f "$OUT" README.md || exit 2
-shasum -a 256 design/readme/source.md README.md > design/readme/rendered.sha256
+shasum -a 256 design/readme/source.md README.md > design/readme/rendered.sha256 || exit 2
 echo "readme: rendered, sidecar written"

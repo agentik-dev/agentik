@@ -333,6 +333,15 @@ def test_fw1b_off_and_what_it_writes(week, monkeypatch):
     assert _rules_last() == "fill: off"
 
 
+def test_off_refuses_a_missing_overlay_destination(monkeypatch):
+    from claude_session import cli, fill, sessionconfig
+
+    monkeypatch.setattr(sessionconfig, "load_overlay", lambda sid: {fill.KEY: "reset"})
+    monkeypatch.setattr(sessionconfig, "overlay_path", lambda sid: None)
+    with pytest.raises(OSError, match="no session overlay path"):
+        cli._fill_off(SID, None)
+
+
 # T11 (R8): the docs name the verb; the rule names who may say it.
 def test_fw1b_docs():
     from claude_session import rules

@@ -16,7 +16,8 @@ import unicodedata
 
 from . import record as rec
 from . import speclog
-from .store import DRAFTS, FOLDER, Refusal, ident_key, of_view, state_of
+from .record import ident_key
+from .store_io import DRAFTS, FOLDER, Refusal, of_view, state_of
 
 
 def event_line(event, state):
@@ -123,10 +124,9 @@ def cmd_log(args, path, out, err):
         if opened is None:
             raise Refusal("log: no line of the log opens milestone %d" % number)
         # A milestone accepted twice has no one fold; the lint's line names it.
-        again = [problem for problem in speclog._milestones(state.events)
-                 if ": milestone %d is accepted again; " % number in problem]
+        again = speclog.duplicate_milestone_accepts(state.events, number)
         if again:
-            err.writelines("log: %s\n" % problem for problem in again)
+            err.writelines(f"log: {problem}\n" for problem in again)
             return 1
         lines = [event_line(e, state) for e in state.events
                  if e["event"] in speclog.MILESTONE_EVENTS and e["milestone"] == number]

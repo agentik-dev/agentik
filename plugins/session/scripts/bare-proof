@@ -36,6 +36,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
@@ -673,9 +674,10 @@ class Proof:
         # A write it must see: the audit hook fires before the call, which fails on no directory.
         probe = os.path.join(d, "probe.py")
         with open(probe, "w") as fh:
-            fh.write("try:\n    open('/nonexistent-bare-proof/x', 'w')\nexcept OSError:\n    pass\n")
+            fh.write("try:\n    with open('/nonexistent-bare-proof/x', 'w'):\n        pass\n"
+                     "except OSError:\n    pass\n")
         subprocess.run(["/usr/bin/python3", "-I", os.path.join(d, "audit.py"), probe], env=self.env, cwd=self.repo)
-        seen = os.path.exists(log) and "/nonexistent-bare-proof" in open(log).read()
+        seen = os.path.exists(log) and "/nonexistent-bare-proof" in Path(log).read_text()
         if not seen:
             self.row("live state", False, "the detector did not see its own probe")
             return
@@ -690,10 +692,10 @@ class Proof:
                            'printf %s "$HOME" > .home-seen'], extra)
         gate = r.stdout.split()[1] if r.returncode == 0 and len(r.stdout.split()) > 1 else "none"
         self.tool_run(["gate", "wait", gate, "--timeout", "150"], extra)
-        seen_job = open(job).read() if os.path.exists(job) else None
+        seen_job = Path(job).read_text() if os.path.exists(job) else None
         with open(homes) as fh:
             seen_homes = set(fh.read().split("\n")) - {""}
-        outside = open(log).read().splitlines() if os.path.exists(log) else []
+        outside = Path(log).read_text().splitlines() if os.path.exists(log) else []
         real = os.path.realpath(os.path.expanduser("~/.cache/agentik"))
         grew = os.path.exists(real) and not self.cache_there
         ok = seen_homes == {self.t} and seen_job == self.t and not outside and not wrong and not grew

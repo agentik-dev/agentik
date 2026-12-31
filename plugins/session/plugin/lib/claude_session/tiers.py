@@ -173,7 +173,7 @@ def keep(home, sid, v) -> None:
         except FileNotFoundError:
             pass
         return
-    store._write_private(p, json.dumps({"session": sid, CAP: v}) + "\n")
+    store.write_private(p, json.dumps({"session": sid, CAP: v}) + "\n")
 
 
 def hand(home, state, prev, sid, now):
@@ -197,6 +197,6 @@ def hand(home, state, prev, sid, now):
         cur = {}
     cur = cur if isinstance(cur, dict) else {}
     cur[CAP] = v
-    store._write_private(op, json.dumps(cur, indent=2))
+    store.write_private(op, json.dumps(cur, indent=2))
     keep(home, sid, v)
     return v

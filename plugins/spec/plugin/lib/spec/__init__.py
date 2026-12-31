@@ -18,7 +18,7 @@ def _version():
         try:
             with open(path, encoding="utf-8") as fh:
                 found = json.load(fh)["version"]
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, RecursionError, KeyError, TypeError):
             continue
         if isinstance(found, str) and found:
             return found
@@ -27,7 +27,9 @@ def _version():
     try:
         from importlib import metadata
         found = metadata.version("agentik-spec")
-    except Exception:
+    except (ImportError, OSError, ValueError):
+        # PackageNotFoundError inherits ImportError. Broken metadata may also
+        # fail to open or decode.
         found = None
     return found if isinstance(found, str) and found else "0.0.0-unknown"
 

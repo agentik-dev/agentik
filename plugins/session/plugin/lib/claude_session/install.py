@@ -142,7 +142,7 @@ def _source():
     return (lib, os.path.join(plugin, ".claude-plugin", MANIFEST), os.path.join(plugin, "bin", DOOR))
 
 
-def is_frozen(lib):
+def is_frozen(lib) -> bool:
     return os.path.isfile(os.path.join(lib, MANIFEST))
 
 
@@ -385,7 +385,7 @@ def install(prefix=None, env=None, force=False) -> dict:
 
 # ---- the forward refresh (design/04 §3, §5; packet sc3 ruling 5) ---------------------------
 
-def launcher_path(env):
+def launcher_path(env) -> str:
     return os.path.join(env.get("HOME") or "", ".local", "bin", NAME)
 
 
@@ -424,7 +424,7 @@ def order(version):
     return _key(parsed[0], parsed[1])
 
 
-def newer(a, b):
+def newer(a, b) -> bool:
     """Version `a` sorts above version `b` by `order`: the one comparison the refresh and
     install-cli make (row up3s-session-forward R1). Equal, absent or unreadable: False."""
     if not a or not b or a == b:

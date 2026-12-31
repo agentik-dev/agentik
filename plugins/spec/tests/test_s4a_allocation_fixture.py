@@ -94,9 +94,10 @@ class TheFixture(Checkout):
             self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
             self.assertIn(" %s appended to " % record["id"], p.stdout.decode("utf-8"))
         self.assertEqual(self.read(self.plog), records)
+        from spec import requirements
         for run in commands(lines):
             revision, date, target = run["step"]
-            if revision == 2 and len(self.allocation.intake.read_log(self.log, "loans")) == 1:
+            if revision == 2 and len(requirements.read_log(self.log, "loans")) == 1:
                 self.taken(desk(2), AGENTIK_SPEC_DATE=DATE_2)
             p = self.run_tool("allocation", "loans", *(run["ids"] + argv_of(target)),
                               AGENTIK_SPEC_DATE=date)

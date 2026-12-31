@@ -256,7 +256,7 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
         doc["launch_base"] = launch["base"]
     if predecessor:
         doc["predecessor_sha"] = predecessor[0]
-    store._write_private(target, json.dumps(doc) + "\n")
+    store.write_private(target, json.dumps(doc) + "\n")
     print(f"checkpoint recorded at {sha} in {target}")
 
 
@@ -446,7 +446,7 @@ class Chain:
 
     def _save(self, name: str, doc: dict) -> None:
         try:
-            store._write_private(self.home / name, json.dumps(doc) + "\n")
+            store.write_private(self.home / name, json.dumps(doc) + "\n")
         except (OSError, TypeError, ValueError) as e:
             self.fx.say(f"{self.name}: {name} was not written ({e})")
 
@@ -537,7 +537,7 @@ class Chain:
                 # R5: the first probe compares both stop files with the chain's first start.
                 launch_doc.update(unattended=True, launched=self.started)
             try:
-                store._write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
+                store.write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
             except OSError as e:
                 return self._cannot(f"cannot advance launch.json: {e}")
             argv = command(program, self.options, f"{text} {self.tag}")

@@ -8,6 +8,7 @@ import re
 import subprocess
 import unittest
 
+from tests.surface import surface_files
 from tests.test_s4d_status_page import doc, section
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,11 +18,8 @@ NOT_BUILT = re.compile(r"check is not built|not built in this version")
 
 class TheSurface(unittest.TestCase):
     def test_no_tracked_file_under_plugin_or_docs_says_the_check_is_not_built(self):
-        names = subprocess.run(["git", "-C", ROOT, "ls-files", "-z", "plugin", "docs"],
-                               stdout=subprocess.PIPE, check=True, timeout=30,
-                               env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
-                                    "GIT_CONFIG_GLOBAL": os.devnull}).stdout
-        files = [n for n in names.decode("utf-8").split("\0") if n]
+        files = surface_files(ROOT, {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+                                     "GIT_CONFIG_GLOBAL": os.devnull})
         self.assertTrue(files)
         for name in files:
             with open(os.path.join(ROOT, name), "rb") as fh:

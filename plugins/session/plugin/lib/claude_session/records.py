@@ -47,8 +47,15 @@ def reset() -> None:
     _ANSWERS.clear()
 
 
+def drop_failed() -> None:
+    """Retry only failed resolver calls at the next waiter poll."""
+    for path, result in list(_ANSWERS.items()):
+        if failed(result):
+            del _ANSWERS[path]
+
+
 def _one_line(text) -> str:
-    lines = [l.strip() for l in str(text).splitlines() if l.strip()]
+    lines = [line.strip() for line in str(text).splitlines() if line.strip()]
     return _CONTROL.sub("?", lines[-1] if lines else str(text))[:200] or "fault"
 
 

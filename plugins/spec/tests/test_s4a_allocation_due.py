@@ -18,7 +18,8 @@ TO = ("--to", "counter/3.1")
 class TheDueRevision(Desk):
     def due(self):
         a = self.allocation
-        history = a.intake.read_log(self.log, "desk")
+        from spec import requirements
+        history = requirements.read_log(self.log, "desk")
         return a.due_of(history, a.read_log(self.alog, "desk"))
 
     def of(self, id_):

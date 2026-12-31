@@ -188,7 +188,7 @@ def handle(event, payload, env):
         doc, lines, code = codex_chain.status(env, cwd, cp)
         if not code:
             folder = hooks._session_dir(sid, env, fallback=False)
-            store._write_private(folder / "meter.json", json.dumps(dict(doc, pct_turns=0)))
+            store.write_private(folder / "meter.json", json.dumps(dict(doc, pct_turns=0)))
         context = "\n".join(line for line in lines if line.startswith(("CHECKPOINT", "EXIT")))
     from . import codex_ready
     work = env.get("AGENTIK_CODEX_WORK")
@@ -244,7 +244,7 @@ def handle(event, payload, env):
                     if not store.write_private_if(path, stamp, lambda: _can_release_work(env, cwd)):
                         return hooks._deny(STOPPED, None)
                 else:
-                    store._write_private(path, stamp)
+                    store.write_private(path, stamp)
         except BlockingIOError:
             if probe:
                 return hooks._deny("Codex readiness is being recorded; retry the check", None)
