@@ -47,8 +47,9 @@ LOG_KIND, DRAFT_KIND = "log", "draft"
 # R3, from gatesconfirm (eg5 R1 check 1, R8, R13): an agent's variables and process names
 SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
 AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")
-# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets
-OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets;
+# s2-session-owner-tmpdir: Claude Code's temp folder, which the owner's login shell exports
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR", "CODEX_HOME")
 AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")
 PS = "/bin/ps"                              # by full path: no PATH entry chooses it
 WALL = 10.0                                 # seconds for the one ps call
@@ -577,7 +578,8 @@ def open_tty():
 
 def agent_variable(env):
     """The first variable of an agent's families set in `env`, or None; every `CLAUDE_*`
-    name counts, one a later release adds included, except `CLAUDE_CONFIG_DIR`."""
+    name counts, one a later release adds included, except the exact names of `OWNER_NAMES`
+    (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_TMPDIR`)."""
     for key in sorted(env):
         if key in OWNER_NAMES:
             continue
