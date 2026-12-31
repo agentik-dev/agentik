@@ -313,12 +313,71 @@ class Report(unittest.TestCase):
     def test_r4_a_location_in_the_uri_file_by_another_spelling_is_read(self):
         for uri, where in ((URI, "./" + URI), ("./" + URI, URI),
                            (URI, URI.replace("/", "\\")),
-                           ("file://" + ROOT + "/" + URI, URI),
                            (ROOT + "/" + URI, "file:" + ROOT + "/" + URI)):
             with self.subTest(uri=uri, location=where):
                 report = json.dumps([{"uri": uri, "elements": [
                     {"location": where + ":4", "steps": [step("passed")]}]}])
                 self.assertEqual(self.read(report), [cucumber.Result(uri, 4, True)])
+
+    def refused(self, uri, where, folder=None):
+        """The report of one element, `where` its location and no line, read from
+        `folder`, is refused for a location in another file than `uri`."""
+        report = json.dumps([{"uri": uri, "elements": [
+            {"location": where + ":3", "steps": [step("passed")]}]}])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(folder or tmp, "report.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(report)
+            with self.assertRaises(Refusal) as caught:
+                cucumber.read(path)
+        self.assertIn("in another file than the uri", str(caught.exception))
+
+    def tree(self, *names):
+        """A folder holding the feature files `names`, each with a scenario at line 3."""
+        top = os.path.realpath(tempfile.mkdtemp(prefix="sb2-"))
+        self.addCleanup(shutil.rmtree, top)
+        for name in names:
+            os.makedirs(os.path.dirname(os.path.join(top, name)), exist_ok=True)
+            with open(os.path.join(top, name), "w", encoding="utf-8") as handle:
+                handle.write("Feature: f\n\n  Scenario: s\n    Given a\n")
+        return top
+
+    def test_r4_a_relative_name_against_an_absolute_one_is_refused(self):
+        """Review 2 of pile B, finding 1: a relative name and an absolute one with
+        the same last components are never taken as one file."""
+        top = self.tree("other/b.feature", "x/b.feature")
+        for uri, where, folder in (
+                ("b.feature", os.path.join(top, "x", "b.feature"), "other"),
+                (os.path.join(top, "other", "b.feature"), "b.feature", "x"),
+                ("b.feature", "/elsewhere/b.feature", "other"),
+                ("file://" + ROOT + "/" + URI, URI, None),
+                (URI, ROOT + "/" + URI, None)):
+            with self.subTest(uri=uri, location=where):
+                self.refused(uri, where, folder and os.path.join(top, folder))
+
+    def test_r4_two_absolute_names_of_two_files_are_refused(self):
+        top = self.tree("other/b.feature", "x/b.feature")
+        self.refused(os.path.join(top, "x", "b.feature"),
+                     os.path.join(top, "other", "b.feature"), top)
+        self.refused(ROOT + "/x/b.feature", ROOT + "/other/b.feature")
+
+    def test_r4_an_absolute_name_no_file_system_can_hold_is_refused(self):
+        self.refused(ROOT + "/a\x00.feature", ROOT + "/a\x00.feature")
+
+    def test_r4_two_relative_names_with_no_components_are_refused(self):
+        self.refused(".", "./")
+
+    def test_r4_two_absolute_names_of_one_file_by_a_linked_folder_are_read(self):
+        top = self.tree("real/b.feature")
+        os.symlink(os.path.join(top, "real"), os.path.join(top, "link"))
+        uri = os.path.join(top, "link", "b.feature")
+        report = json.dumps([{"uri": uri, "elements": [
+            {"location": os.path.join(top, "real", "b.feature") + ":3",
+             "steps": [step("passed")]}]}])
+        path = os.path.join(top, "report.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(report)
+        self.assertEqual(cucumber.read(path), [cucumber.Result(uri, 3, True)])
 
     def test_r4_with_no_uri_the_location_gives_path_and_line(self):
         report = json.dumps([{"elements": [

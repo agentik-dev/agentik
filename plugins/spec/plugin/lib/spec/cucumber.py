@@ -226,7 +226,10 @@ def _file(path):
     there, its real path, or None when no path can hold it."""
     try:
         info = os.stat(path)
-    except (OSError, ValueError):
+    except ValueError:
+        # A NUL or a lone surrogate. The 3.9 floor's realpath gives such a path back.
+        return None
+    except OSError:
         return _real(path)
     return info.st_dev, info.st_ino
 
@@ -252,19 +255,19 @@ def _local(uri, report):
 
 
 def _same(uri, other, report):
-    """Whether the names `uri` and `other` of the result file `report` name one file by
-    `_named`'s rules: two absolute paths by `_file`, two relative ones by their
-    components, and a relative one an absolute one whose path ends in its components."""
-    names = sorted((_local(uri, report), _local(other, report)), key=os.path.isabs)
-    absolute = [os.path.isabs(name) for name in names]
+    """Whether the names `uri` and `other` of the result file `report` name one file:
+    two relative names when their components are equal and there are some, and two
+    absolute names when `_file` gives both one answer and gives one. A relative name
+    and an absolute one are never one file, whatever the absolute one ends in."""
+    first, second = _local(uri, report), _local(other, report)
+    absolute = os.path.isabs(first), os.path.isabs(second)
     if all(absolute):
-        return _file(names[0]) == _file(names[1])
-    parts = _parts(names[0])
-    if absolute[1]:
-        ends = [end.split(os.sep) for end in (_real(names[1]), os.path.abspath(names[1]))
-                if end is not None]
-        return bool(parts) and any(end[-len(parts):] == parts for end in ends)
-    return parts == _parts(names[1])
+        found = _file(first)
+        return found is not None and found == _file(second)
+    if any(absolute):
+        return False
+    parts = _parts(first)
+    return bool(parts) and parts == _parts(second)
 
 
 def _named(uri, report, paths, tails):
