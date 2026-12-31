@@ -109,6 +109,73 @@ def test_two_idle_sessions_one_line_wake_one(two, plain):
     assert len(first.fx.queued) == 1 and not second.fx.queued
 
 
+def _inside_the_first_offer(monkeypatch, other):
+    """Run `other` while the first supervisor is between its read of the box and its record."""
+    real, nested = codex_wake.offer, []
+
+    def offer(state_, name, *rest):
+        if name == "alpha-codex" and not nested:
+            nested.append(other())
+        return real(state_, name, *rest)
+
+    monkeypatch.setattr(codex_wake, "offer", offer)
+    return nested
+
+
+@pytest.mark.parametrize("n", [1, 3])
+def test_two_supervisors_polling_together_wake_one(two, plain, monkeypatch, n):
+    """Review 2, F4: the checkout's lock in wakes/ spans the used lines' read and their record."""
+    a, b = two
+    first, second = Sup(a, "alpha-codex", T1), Sup(a, "alpha-codex-2", T2)
+    made_up(a, T1, time.time())
+    made_up(a, T2, time.time())
+    ids = [send(b, a) for _ in range(n)]
+    nested = _inside_the_first_offer(monkeypatch, second.poll)
+    said = first.poll()
+    assert said and f"{n} waiting line" in said and nested == [None], (said, nested)
+    assert len(first.fx.queued) == 1 and not second.fx.queued
+    assert sorted(first.sent()["ids"]) == sorted(ids)
+    assert second.poll() is None and not second.fx.queued   # all of them are used now
+
+
+def test_a_claude_waiter_inside_the_offer_wakes_nothing(two, plain, monkeypatch):
+    a, b = two
+    first = Sup(a, "alpha-codex", T1)
+    made_up(a, T1, time.time())
+    made_up(a, T2, time.time())
+    send(b, a)
+    t = str(a.resolve())
+    nested = _inside_the_first_offer(
+        monkeypatch, lambda: waiter._wake(state(), t, T2, time.time() + 120, lambda: True))
+    assert first.poll() and nested == [0]
+    assert waiter._wake(state(), t, T2, time.time() + 120, lambda: True) == 0
+
+
+def test_a_held_checkout_lock_means_no_offer_at_this_poll(sup, two):
+    a, b = two
+    send(b, a)
+    t = str(a.resolve())
+    fd = waiter.hold(state(), t)
+    assert fd is not None and waiter.hold(state(), t) is None
+    try:
+        assert sup.poll() is None and not sup.fx.queued
+        assert waiter._wake(state(), t, T2, time.time() + 120, lambda: True) == 0
+    finally:
+        os.close(fd)
+    assert sup.poll() and len(sup.fx.queued) == 1
+
+
+@pytest.mark.parametrize("kind", ["link", "folder"])
+def test_a_lock_that_is_no_file_means_no_offer(sup, two, kind):
+    a, b = two
+    send(b, a)
+    d = lines.box(state(), str(a.resolve())) / waiter.WAKES
+    d.mkdir(exist_ok=True)
+    lock = d / waiter.USED
+    lock.symlink_to(d / "elsewhere") if kind == "link" else lock.mkdir()
+    assert sup.poll() is None and not sup.fx.queued
+
+
 def test_a_fifth_wake_in_an_hour_is_not_offered(sup, two):
     a, b = two
     now = time.time() + 120

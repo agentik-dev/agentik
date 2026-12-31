@@ -39,6 +39,7 @@ HOUR = 3600.0
 LOCK = "waiter.lock"
 _LOCK_MAX = 4096
 WAKES = "wakes"
+USED = "used.lock"                          # design/71 section 5: in WAKES, one for each checkout
 SHIM = "AGENTIK_SESSION_WAITER"             # the shim's process id, as the shim exports it
 _READ = 1 << 20                             # the read bound of a record of wakes
 _PID = re.compile(r"^[1-9][0-9]{0,9}\Z")
@@ -263,6 +264,29 @@ def _spent(at, now: float) -> bool:
     return len(_recent(at, now)) >= MOST
 
 
+def hold(root, t: str) -> int | None:
+    """design/71 section 5: the checkout's lock in `wakes/` over the read of the used lines and
+    their record, for every sender of a wake, the Codex supervisor's offer and this waiter alike;
+    the descriptor that holds it, or None where it cannot be had now."""
+    b = lines.box(root, t)
+    d = b / WAKES
+    try:
+        if not b.is_dir() or os.path.islink(b) or os.path.islink(d):
+            return None
+        lines._mkdir(d)
+    except OSError:
+        return None
+    fd = _open(d / USED, os.O_RDWR | os.O_CREAT)
+    if fd is None:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
 def used(root, t: str, sid: str) -> set:
     """design/71 F1: the lines a session of the box was woken for already, `sid`'s own and those
     of any other session that still stands there with its sitting open; one that ended keeps no
@@ -324,11 +348,21 @@ def _wake(root, t: str, sid: str, now: float, there) -> int:
     wake: with the first that has waited WAITED go all that could wake it."""
     if _spent(_wakes(root, t, sid)["at"], now):
         return 0
-    ready, rest, here = due(root, t, sid, now, used(root, t, sid))
+    ready, _, _ = due(root, t, sid, now, used(root, t, sid))
     if not ready or not there():
-        return 0
-    ids = ready + _takable(rest, t)
-    return len(ids) if record(root, t, sid, now, ids, here) else 0
+        return 0                            # nothing to record: no lock is taken, nothing made
+    fd = hold(root, t)
+    if fd is None:
+        return 0                            # another sender is between its read and its record
+    try:
+        # Read again under the lock, which spans this read and the record (design/71 section 5).
+        ready, rest, here = due(root, t, sid, now, used(root, t, sid))
+        if not ready:
+            return 0
+        ids = ready + _takable(rest, t)
+        return len(ids) if record(root, t, sid, now, ids, here) else 0
+    finally:
+        os.close(fd)
 
 
 def _takable(found, t: str) -> list:
@@ -350,6 +384,8 @@ def prune(b: Path, now: float) -> None:
     except OSError:
         return
     for name in names:
+        if name == USED:
+            continue                        # a lock unlinked under its holder is no lock
         try:
             if now - os.lstat(d / name).st_mtime > lines.KEEP \
                     and not os.path.lexists(b / standing.DIR / name):

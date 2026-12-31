@@ -298,30 +298,40 @@ class Offers:
             return None
         if not thread or now < self.not_before or chain._capped(now) or limited(record.limits):
             return None
+        from . import lines, waiter
         try:
             if chain.fx.input_idle() < QUIET:
                 return None
-            found = messages(chain.state, chain.cwd, thread, chain.env, now)
-            if found is None:
-                return None
-            wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued)
+            checkout = lines.own_checkout(chain.cwd)
+            held = waiter.hold(chain.state, checkout) if checkout else None
         except Exception:   # noqa: BLE001 - an offer that cannot be judged is not made
             return None
-        if wake is None or wake["thread"] != thread:
-            return None
-        from . import waiter
-        checkout, ids, here = found
-        sent = {k: wake[k] for k in ("thread", "turn", "digest")}
-        sent.update(ids=ids, at=now, checkout=checkout)
-        # The offer and its events are recorded first: one not recorded is not sent.
-        if not waiter.record(chain.state, checkout, thread, now, ids, here):
-            return None
+        if held is None:
+            return None     # section 5: another sender is between its read and its record
         try:
-            for old in (ACCEPTED, REFUSED):
-                (chain.home / old).unlink(missing_ok=True)
-            store._write_private(chain.home / OFFER, json.dumps(sent))
-        except OSError:
-            return None
+            try:
+                found = messages(chain.state, chain.cwd, thread, chain.env, now)
+                if found is None:
+                    return None
+                wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued)
+            except Exception:   # noqa: BLE001 - an offer that cannot be judged is not made
+                return None
+            if wake is None or wake["thread"] != thread:
+                return None
+            checkout, ids, here = found
+            sent = {k: wake[k] for k in ("thread", "turn", "digest")}
+            sent.update(ids=ids, at=now, checkout=checkout)
+            # The offer and its events are recorded first: one not recorded is not sent.
+            if not waiter.record(chain.state, checkout, thread, now, ids, here):
+                return None
+            try:
+                for old in (ACCEPTED, REFUSED):
+                    (chain.home / old).unlink(missing_ok=True)
+                store._write_private(chain.home / OFFER, json.dumps(sent))
+            except OSError:
+                return None
+        finally:
+            os.close(held)
         self.sent, self.quiet = sent, 0.0
         if not chain.fx.queue(thread, wake["text"]):
             self.sent = None
