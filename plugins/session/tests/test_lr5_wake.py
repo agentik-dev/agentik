@@ -114,6 +114,27 @@ def test_a4_a_named_launch_leaves_the_repo_s_word(two):
     assert key_of(alpha, "frontier") == {"wake": "on"}
 
 
+def codex_of(co, profile=None):
+    return resolver.resolve(co, "lr5-key", dict(os.environ), profile=profile).sections["session"][
+        "wake"]
+
+
+def test_a4_a_named_launch_leaves_the_repo_s_wake_codex(two):
+    """design/71 section 7: `wake` is left out of the launch's layer as `lines` is."""
+    alpha, beta = two
+    user_file("profiles:\n  frontier:\n    wake: {codex: on}\n")
+    repo_file(alpha, "session:\n  wake: {codex: off}\n")
+    assert codex_of(alpha, "frontier") == {"codex": "off"}
+
+
+def test_a4_a_named_profile_s_wake_codex_holds_where_the_repo_says_nothing(two):
+    alpha, beta = two
+    user_file("profiles:\n  frontier:\n    wake: {codex: on}\n")
+    repo_file(alpha, ON)
+    assert codex_of(alpha, "frontier") == {"codex": "on"}
+    assert codex_of(beta, "frontier") == {"codex": "on"}
+
+
 def test_a4_describe_says_the_layer_that_holds(two, monkeypatch):
     alpha, beta = two
     repo_file(alpha, "session:\n  lines: {wake: off}\n")

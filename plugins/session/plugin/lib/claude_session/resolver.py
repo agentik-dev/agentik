@@ -14,7 +14,8 @@ The invocation flag sits above all of them and belongs to whoever reads the
 file. The profile *name* is taken from the highest layer that names one
 (launch, then local, then repo, then the user file's `defaults.profile`: packet mt1 R3),
 else `starter` (DEFAULT_PROFILE, entry 10); its values form the base, and a named launch profile re-applies its own
-fields above the repo files, but `lines` (packet lr5-wake), where the repo's word stands.
+fields above the repo files, but `lines` (packet lr5-wake) and `wake` (design/71 section 7),
+where the repo's word stands.
 
 `tiers` (packet mt1) is layered apart, role by role, lowest first (mt1 round 1, F1 F2):
 the shipped `defaults`, the user's `defaults`, the shipped profile, the user's body of it,
@@ -1137,8 +1138,9 @@ def resolve(cwd, session_id: str, env, profile: str | None = None,
             ("profiles.yaml", _split(_merge(defaults, own), "profiles.yaml", unknown)),
             ("config.yaml", repo_s),
             ("config.local.yaml", local_s),
-            ("launch", _split({k: v for k, v in own.items() if k != "lines"}, "launch",
-                              unknown) if profile else {})):     # lr5 A4: `lines` is a file's
+            ("launch", _split({k: v for k, v in own.items() if k not in ("lines", "wake")},
+                              "launch", unknown) if profile else {})):  # lr5 A4: `lines` and
+                                                    # design/71 section 7: `wake` are a file's
         for s, body in secs.items():
             if s == "session":
                 _respawn_keys(body, files[layer])
