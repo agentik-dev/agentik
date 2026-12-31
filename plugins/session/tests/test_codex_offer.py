@@ -298,7 +298,7 @@ def test_a_refused_turn_is_not_an_ended_turn(tmp_path):
     refused = [dict(e, payload=dict(e["payload"], turn_id="turn-2"))
                for e in (task_started(t + 30), task_complete(t + 30))]
     r.skip = {"turn-2"}
-    write(user_message(t + 30, f"{codex_wake.PREFIX}x [agentik wake {tag}]"), *refused)
+    write(user_message(t + 30, f"{codex_wake.PREFIX}{codex_wake.TEXT} [agentik wake {tag}]"), *refused)
     r.read()
     assert r.turns_ended == 1 and r.ended_at == ended_at and not r.turn_open
     assert r.wakes_seen == {tag}

@@ -110,6 +110,28 @@ def test_off_an_owner_prompt_that_quotes_a_wake_goes_through(box):
     assert _untouched(w)
 
 
+PARTLY = {
+    "quoted after": lambda t, tag: "why did this come? " + t,
+    "followed": lambda t, tag: t + " and what now?",
+    "newline after": lambda t, tag: t + "\nplease stop these",
+    "part, tag last": lambda t, tag: codex_wake.PREFIX + "why do I get this one? " + tag,
+    "twice, a question between": lambda t, tag: t + "\nwhat is the line above? it said:\n" + t,
+    "edited in the middle": lambda t, tag: t.replace("end the turn.", "run the tests, then end the turn."),
+}
+
+
+@pytest.mark.parametrize("setting", [ON, OFF], ids=["on", "off"])
+@pytest.mark.parametrize("stop", [False, True], ids=["", "stop"])
+@pytest.mark.parametrize("shape", PARTLY)
+def test_an_owner_prompt_that_partly_copies_a_wake_goes_through(box, setting, stop, shape):
+    """Review 3, F1: a prompt is a wake only where it is one whole, key on or off."""
+    w, text = _offered_then(box, ON, stop)
+    w.submit("the owner's first prompt")           # the wake is stale now, as in a transcript
+    (box["crate"] / resolver.REPO_DIR / "config.yaml").write_text(setting)
+    out = w.submit(PARTLY[shape](text, text[text.rindex("[agentik wake "):]), turn="turn-3")
+    assert "decision" not in out and not (w.home / "wake-refused.json").exists()
+
+
 # ---- the checkpoint's lock (review 2, F2): only for a launch that opted in, before the commit --
 
 def _checkpoint_ready(box, wake):

@@ -168,7 +168,7 @@ def submitted(env, payload):
     """UserPromptSubmit, before any handler takes inbox lines: the reason a wake is refused, or
     None for a prompt that goes through. Any other prompt takes the marker."""
     text = payload.get("prompt") if isinstance(payload.get("prompt"), str) else ""
-    tag = TAG.search(text) if text.startswith(PREFIX) else None
+    tag = TAG.search(text) if WAKE.match(text) else None      # a wake is one whole, no less
     if tag is None and _helper(env, payload):
         return None                     # a helper's own prompt is not this session's turn
     if not enabled(env, payload.get("cwd") or os.getcwd(), payload.get("session_id")):
