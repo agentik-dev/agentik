@@ -30,6 +30,7 @@ process group, so the gate's memory sample and its kill reach them.
 Exits: 0 when every listed test ran once and passed, 1 otherwise, 2 on any other argument.
 """
 import collections
+from contextlib import nullcontext
 import fnmatch
 import json
 import os
@@ -69,7 +70,11 @@ def ids(suite):
 def worker(record, file):
     """Runs or lists as `python3 -m unittest discover -s tests` would, writing to record."""
     sys.path[0] = os.getcwd()   # what -m puts there, in place of scripts/
-    out = open(record, "a", buffering=1)
+    with open(record, "a", buffering=1) as out:
+        return run_worker(out, file)
+
+
+def run_worker(out, file):
 
     def note(*row):
         out.write(json.dumps(row) + "\n")
@@ -122,11 +127,14 @@ class Part(object):
     def __init__(self, folder, n, file, through=False):
         self.file, self.began, self.took = file, time.monotonic(), 0.0
         self.record = os.path.join(folder, "%d.record" % n)
-        self.out = None if through else open(os.path.join(folder, "%d.out" % n), "w+b")
-        self.proc = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--worker", self.record, file],
-            env=dict(os.environ, TMPDIR=folder), stdin=None if through else subprocess.DEVNULL,
-            stdout=self.out, stderr=self.out and subprocess.STDOUT)
+        self.out = None if through else os.path.join(folder, "%d.out" % n)
+        # Popen duplicates the output descriptor. Release the parent's copy
+        # immediately, including when the child cannot be launched.
+        with (nullcontext() if through else open(self.out, "wb")) as output:
+            self.proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--worker", self.record, file],
+                env=dict(os.environ, TMPDIR=folder), stdin=None if through else subprocess.DEVNULL,
+                stdout=output, stderr=None if through else subprocess.STDOUT)
 
     def ended(self):
         if self.proc.poll() is None:
@@ -150,8 +158,8 @@ class Part(object):
     def text(self):
         if self.out is None:
             return b""
-        self.out.seek(0)
-        return self.out.read()
+        with open(self.out, "rb") as output:
+            return output.read()
 
     def why(self):
         """Why this process alone makes the run red, a line each."""
