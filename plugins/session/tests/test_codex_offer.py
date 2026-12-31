@@ -47,7 +47,7 @@ class Sup:
         self.thread = thread
         self.idle(turn)
         self.offers = codex_wake.Offers(codex_wake.launch_id(name, self.doc))
-        self.record = SimpleNamespace(meta={"id": thread},
+        self.record = SimpleNamespace(meta={"id": thread}, wakes_seen=set(),
                                       limits={"primary": FIVE, "secondary": WEEK})
 
     def idle(self, turn):
@@ -56,8 +56,11 @@ class Sup:
     def _capped(self, now):
         return self.cap
 
-    def poll(self, after=120):
-        return self.offers.poll(self, self.record, time.time() + after)
+    def poll(self, after=120, at=None):
+        return self.offers.poll(self, self.record, time.time() + after if at is None else at)
+
+    def sent(self):
+        return json.loads((self.home / "wake-offer.json").read_text())
 
 
 @pytest.fixture
@@ -136,3 +139,93 @@ def test_the_offer_waits(sup, two, hold):
         sup.record.meta["id"] = T2
     assert sup.poll() is None and not sup.fx.queued
     assert waiter._wakes(state(), str(a.resolve()), T1)["ids"] == set()
+
+
+# ---- design/71 section 6: what an offer comes to -------------------------------------------
+
+def test_accepted_spends_the_lines(sup, two):
+    a, b = two
+    send(b, a)
+    assert sup.poll()
+    os.rename(sup.home / "idle-turn.json", sup.home / "wake-accepted.json")
+    assert sup.poll() == "the wake was accepted"
+    sup.idle("turn-2")
+    assert sup.poll() is None and len(sup.fx.queued) == 1          # its line is spent
+    send(b, a, "another word")
+    assert sup.poll() and len(sup.fx.queued) == 2
+
+
+def test_refused_keeps_the_lines_for_one_more_offer_a_minute_on(sup, two):
+    a, b = two
+    lid = send(b, a)
+    t0 = time.time() + 120
+    assert sup.poll(at=t0)
+    (sup.home / "wake-refused.json").write_text(json.dumps(
+        {"digest": sup.sent()["digest"], "reason": "a STOP file is present", "turn": "turn-9"}))
+    assert "refused" in sup.poll(at=t0 + 2)
+    assert lid not in waiter._wakes(state(), str(a.resolve()), T1)["ids"]
+    assert sup.offers.skipped(sup.home) == {"turn-9"}             # left out of the ended turns
+    assert sup.poll(at=t0 + 30) is None and len(sup.fx.queued) == 1
+    assert sup.poll(at=t0 + 63)                                    # on the marker that stands
+    assert len(sup.fx.queued) == 2 and sup.fx.queued[1] == sup.fx.queued[0]
+    assert sup.offers.skipped(sup.home) == {"turn-9"}             # kept for the launch
+
+
+def test_a_hook_that_let_the_wake_through(sup, two):
+    a, b = two
+    send(b, a)
+    assert sup.poll()
+    sup.record.wakes_seen.add(sup.sent()["digest"])
+    assert "a hook failed" in sup.poll()
+    send(b, a, "another word")
+    assert sup.poll() is None and len(sup.fx.queued) == 1          # deaf in this launch
+    sup.idle("turn-2")                                             # a Stop hook ran
+    assert sup.poll() and len(sup.fx.queued) == 2
+
+
+def test_unknown_after_two_minutes_with_no_turn_open(sup, two):
+    a, b = two
+    lid = send(b, a)
+    t0 = time.time() + 120
+    assert sup.poll(at=t0)
+    assert sup.poll(at=t0 + 100) is None
+    sup.offers.busy()                                  # a turn opened: its time is not counted
+    assert sup.poll(at=t0 + 400) is None
+    assert "unknown" in sup.poll(at=t0 + 421)
+    assert sup.poll(at=t0 + 500) is None and len(sup.fx.queued) == 1   # no resend
+    assert lid in waiter._wakes(state(), str(a.resolve()), T1)["ids"]
+    assert listed_waiting(a, lid)                      # a spent event loses no message
+
+
+def test_a_failed_send_is_spent(sup, two):
+    a, b = two
+    send(b, a)
+    sup.fx.ok = False
+    assert "not delivered" in sup.poll()
+    sup.fx.ok = True
+    assert sup.poll() is None and len(sup.fx.queued) == 1
+
+
+def test_a_refused_turn_is_not_an_ended_turn(tmp_path):
+    from claude_session import codex_record
+    from test_codex_chain import meta_line, task_complete, task_started, user_message
+    t = time.time() - 60
+    p = tmp_path / "rollout.jsonl"
+
+    def write(*events):
+        with p.open("a") as f:
+            f.write("".join(json.dumps(e) + "\n" for e in events))
+
+    write(meta_line(T1, str(tmp_path), t), user_message(t, "start"), task_started(t),
+          task_complete(t + 1))
+    r = codex_record.Reader(p).read()
+    assert r.turns_ended == 1 and r.ended_ids == ["turn-1"]
+    ended_at = r.ended_at
+    tag = "a" * 64
+    refused = [dict(e, payload=dict(e["payload"], turn_id="turn-2"))
+               for e in (task_started(t + 30), task_complete(t + 30))]
+    r.skip = {"turn-2"}
+    write(user_message(t + 30, f"{codex_wake.PREFIX}x [agentik wake {tag}]"), *refused)
+    r.read()
+    assert r.turns_ended == 1 and r.ended_at == ended_at and not r.turn_open
+    assert r.wakes_seen == {tag}

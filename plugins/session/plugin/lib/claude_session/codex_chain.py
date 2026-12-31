@@ -776,6 +776,8 @@ class Chain:
                                "in its first prompt")
                     self._once("missing", f"{missing}; still looking while Codex runs")
                     continue
+            if offers is not None:
+                record.skip = offers.skipped(self.home)
             why = self._read_record(record)
             if why is not None:
                 continue
@@ -792,6 +794,8 @@ class Chain:
             if record.partial or record.turn_open or record.turns_ended == 0:
                 self.notice.clear()
                 ended_seen = None
+                if offers is not None and (record.partial or record.turn_open):
+                    offers.busy()
                 continue
             # A resumed turn can start and finish between two reads.
             if ended_seen is None or ended_turn != record.turns_ended:
