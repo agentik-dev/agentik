@@ -71,7 +71,10 @@ class LinkedComponentKeyedToItsCloneTest(unittest.TestCase):
         bare = os.path.join(self.tmp, name + ".git")
         seed = os.path.join(self.tmp, name + "-seed")
         _git("init", "-q", "--bare", bare)
-        _git("clone", "-q", bare, seed)
+        quiet = ("maintenance.auto", "false"), ("gc.auto", "0")  # no background repack while cloned
+        for key, value in quiet:
+            _git("-C", bare, "config", key, value)
+        _git("clone", "-q", *["-c%s=%s" % kv for kv in quiet], bare, seed)
         for rel, kind, val in files:
             path = os.path.join(seed, rel)
             if kind == "link":

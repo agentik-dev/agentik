@@ -94,6 +94,8 @@ class Gate(Hermetic):
             shutil.copytree(os.path.join(REPO, rel), os.path.join(self.root, rel),
                             ignore=shutil.ignore_patterns("__pycache__"))
         self.git("init", "-q", "-b", self.BRANCH)
+        self.git("config", "maintenance.auto", "false")  # no background repack while it is removed
+        self.git("config", "gc.auto", "0")
         if self.HARNESS_LATER:
             self.commit("base")
         os.makedirs(os.path.join(self.root, "tests"))
