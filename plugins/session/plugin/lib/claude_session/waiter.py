@@ -251,7 +251,8 @@ def _wakes(root, t: str, sid: str) -> dict:
     d = d if isinstance(d, dict) else {}
     at, ids = (d.get(k) if isinstance(d.get(k), list) else [] for k in ("at", "ids"))
     return {"at": [v for v in at if standing._num(v)],
-            "ids": {v for v in ids if isinstance(v, str) and lines.ID.match(v)}}
+            "ids": {v for v in ids if isinstance(v, str)
+                    and (lines.ID.match(v) or gate.ID.match(v))}}   # a job: codex_work alone
 
 
 def _recent(at, now: float) -> list:

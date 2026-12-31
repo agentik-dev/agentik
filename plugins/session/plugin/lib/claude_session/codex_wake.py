@@ -35,8 +35,16 @@ _MAX = 4096
 TEXT = ("Messages may be waiting for this session. Before anything else, check for a STOP, a "
         "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
         "inbox`. If there is nothing to do, end the turn.")
+# By the stage of design/71 section 5. Only a launch started with --wake-work gets one past 1.
+TEXTS = {1: TEXT,
+         2: ("What this session waits for may be here. Before anything else, check for a STOP, a "
+             "handover or an owner hold, and keep it. Then read the charter's Next act, and what it "
+             "waits for: a reply with `agentik session line inbox`, a gate job's result with "
+             "`agentik session gate show` and the job's ID. If there is nothing to do, end the "
+             "turn.")}
 # A prompt that is a wake as `offer` writes it, and nothing else.
-WAKE = re.compile(re.escape(PREFIX + TEXT) + r" \[agentik wake [0-9a-f]{64}\]\Z")
+WAKE = re.compile(re.escape(PREFIX) + "(?:" + "|".join(map(re.escape, TEXTS.values()))
+                  + r") \[agentik wake [0-9a-f]{64}\]\Z")
 
 
 def enabled(env, cwd, sid=None) -> bool:
@@ -88,6 +96,16 @@ def current(folder, name, gen, cwd, state, issued):
     if codex_chain.stop_file(state, name, doc["launched"], strict=True):
         raise ValueError("a STOP file is present")
     return doc
+
+
+def wording(stage, tag) -> str:
+    return f"{PREFIX}{TEXTS[stage]} [agentik wake {tag}]"
+
+
+def _work(launch, work):
+    """Stages 2 and 3 need their own opt-in, asked at the offer and again at the acceptance."""
+    if work and launch.get("wake_work") is not True:
+        raise ValueError("this launch did not opt in to wakes for its work")
 
 
 def digest(name, launch, idle) -> str:
@@ -142,7 +160,7 @@ def ended(env, payload):
         store.write_private(folder / IDLE, json.dumps(idle))
 
 
-def offer(state, name, gen, cwd, issued):
+def offer(state, name, gen, cwd, issued, stage=1):
     """The supervisor's side: {thread, turn, digest, text} of the one wake the idle turn can
     accept, or None where no turn stands idle. Raises where the launch ends wakes."""
     folder = home(state, name)
@@ -150,11 +168,12 @@ def offer(state, name, gen, cwd, issued):
         raise ValueError("cannot identify this Codex chain")
     with codex_chain.transition(folder):
         launch = current(folder, name, gen, cwd, state, issued)
+        _work(launch, stage > 1)
         idle = idle_turn(folder)
     if idle is None:
         return None
     tag = digest(name, launch, idle)
-    return dict(idle, digest=tag, text=f"{PREFIX}{TEXT} [agentik wake {tag}]")
+    return dict(idle, digest=tag, text=wording(stage, tag))
 
 
 def _refuse(folder, tag, reason, turn):
@@ -197,6 +216,7 @@ def submitted(env, payload):
         with codex_chain.transition(folder):
             launch = current(folder, name, gen, payload.get("cwd") or os.getcwd(),
                              resolver.state_dir(env), env.get(LAUNCH_VAR))
+            _work(launch, any(text.startswith(PREFIX + t) for n, t in TEXTS.items() if n > 1))
             idle = idle_turn(folder)
             if (idle is None or idle["thread"] != payload.get("session_id")
                     or digest(name, launch, idle) != tag[1]):
@@ -256,8 +276,9 @@ class Offers:
     state, name, gen, cwd, env, home, fx (with `queue` and `input_idle`) and `_capped`. The
     offer out is judged by section 6's table, only while no turn is open."""
 
-    def __init__(self, issued):
+    def __init__(self, issued, work=False):
         self.issued = issued
+        self.work = work            # the launch opted in to stages 2 and 3
         self.sent = None            # the offer out: thread, turn, digest, ids, at
         self.quiet = 0.0            # s judged with no turn open since it was sent
         self.last = None            # the last poll with no turn open, None after an open turn
@@ -303,6 +324,8 @@ class Offers:
             if chain.fx.input_idle() < QUIET:
                 return None
             checkout = lines.own_checkout(chain.cwd)
+            if self.work and checkout:
+                lines._mkdir(lines.box(chain.state, checkout))      # its lock is in the box
             held = waiter.hold(chain.state, checkout) if checkout else None
         except Exception:   # noqa: BLE001 - an offer that cannot be judged is not made
             return None
@@ -311,9 +334,14 @@ class Offers:
         try:
             try:
                 found = messages(chain.state, chain.cwd, thread, chain.env, now)
+                stage, work = 1, None
+                if self.work:
+                    work, stage, found = self._work(chain, thread, checkout, found, now)
                 if found is None:
                     return None
-                wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued)
+                wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued, stage)
+                if stage > 1 and not work.stands():
+                    return None
             except Exception:   # noqa: BLE001 - an offer that cannot be judged is not made
                 return None
             if wake is None or wake["thread"] != thread:
@@ -336,7 +364,27 @@ class Offers:
         if not chain.fx.queue(thread, wake["text"]):
             self.sent = None
             return "the wake was not delivered; its lines are spent and it is not sent again"
+        if stage > 1:
+            return "a wake is offered for what the Next act waits for"
         return f"a wake is offered for {len(ids)} waiting line" + ("s" if len(ids) > 1 else "")
+
+    def _work(self, chain, thread, checkout, found, now):
+        """(the look at the work, the stage, what `messages` gives) with the lines it `found` put
+        first. The box's names take in every ID the thread was woken for: a named one is in no
+        box, and must stay used when a later wake is recorded."""
+        from . import codex_work, lines, waiter
+        launch = codex_chain._launch(chain.home, chain.gen, chain.cwd)
+        _work(launch, True)
+        work, stage = codex_work.Work(chain, launch, checkout, thread), 1
+        payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
+        if found is None and lines.taker(payload, chain.env) == checkout:
+            if event := work.event(now):
+                stage, ids = event
+                found = checkout, ids, set()
+        if found is not None:
+            checkout, ids, here = found
+            found = checkout, ids, here | waiter._wakes(chain.state, checkout, thread)["ids"]
+        return work, stage, found
 
     def _found(self, home, name):
         with suppress(OSError, ValueError, RecursionError):

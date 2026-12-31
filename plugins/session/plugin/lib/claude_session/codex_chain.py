@@ -756,7 +756,7 @@ class Chain:
         self._charter = None
         self._said = set()
         from . import codex_wake
-        offers = codex_wake.Offers(self._issued) if self._issued else None
+        offers = codex_wake.Offers(self._issued, self.wake_work) if self._issued else None
         while True:
             rc = self.fx.wait(proc, self.poll)
             if rc is not None or self._stopping():
