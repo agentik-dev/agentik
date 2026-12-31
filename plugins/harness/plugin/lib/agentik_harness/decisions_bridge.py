@@ -5,8 +5,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 
+from .io_util import atomic_write_text, new_file_mode
 from .yaml_lite import find_git_top, find_ledger_top
 
 __all__ = [
@@ -50,6 +52,14 @@ def _extract_block(text):
     return b_idx, e_idx, lines
 
 
+def _write_project_file(path, text):
+    try:
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        mode = new_file_mode()  # a new project file is 0666 less the umask, as open() makes it
+    atomic_write_text(path, text, mode=mode)
+
+
 def _ensure_hygiene_allow(repo_top):
     allow_path = os.path.join(repo_top, ".hygiene-allow")
     if not os.path.isfile(allow_path):
@@ -73,10 +83,7 @@ def _ensure_hygiene_allow(repo_top):
     if not lines[claude_idx].endswith("\n"):
         lines[claude_idx] = lines[claude_idx] + "\n"
     lines.insert(claude_idx + 1, "AGENTS.md: sibling\n")
-    tmp = allow_path + ".tmp.%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write("".join(lines))
-    os.replace(tmp, allow_path)
+    _write_project_file(allow_path, "".join(lines))
     return True
 
 
@@ -90,14 +97,13 @@ def _ensure_edit_gate(repo_top, rel_entry):
             return False
     body = GATES_HEAD if not existing else (existing if existing.endswith("\n") else existing + "\n")
     os.makedirs(os.path.dirname(gates_path), exist_ok=True)
-    with open(gates_path, "w", encoding="utf-8") as fh:
-        fh.write(body + rel_entry + "\n")
+    _write_project_file(gates_path, body + rel_entry + "\n")
     return True
 
 
 def is_gated_path(target_path, cwd=None):
     """Return `(True, gates_file)` if `target_path` matches a checkout's `.claude/edit-gates`."""
-    apath = os.path.abspath(target_path)
+    apath = os.path.abspath(os.path.join(cwd, target_path) if cwd else target_path)
     top = find_git_top(apath) or (find_git_top(cwd) if cwd else None)
     if not top:
         return False, None
@@ -142,6 +148,11 @@ def sync_agents_md(repo_dir, check_only=False, dry_run=False):
     if not os.path.isfile(ledger_path) or not os.path.isfile(claude_path):
         return {"ok": True, "status": "skipped", "reason": "no DECISIONS.md + CLAUDE.md pair"}
 
+    # A ledger excludes the content-only AGENTS.md link exception.
+    for path in (claude_path, agents_path, os.path.join(top, ".hygiene-allow"),
+                 os.path.join(find_git_top(top) or top, ".claude", "edit-gates")):
+        if os.path.lexists(path) and not stat.S_ISREG(os.lstat(path).st_mode):
+            return {"ok": False, "status": "error", "path": path, "reason": f"{path} must be a regular file"}
     with open(claude_path, encoding="utf-8") as fh:
         claude_text = fh.read()
     found = _extract_block(claude_text)
@@ -181,10 +192,7 @@ def sync_agents_md(repo_dir, check_only=False, dry_run=False):
             "path": agents_path,
         }
     if stale:
-        tmp = agents_path + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(new_agents)
-        os.replace(tmp, agents_path)
+        _write_project_file(agents_path, new_agents)
     git_top = find_git_top(top) or top
     rel_agents = os.path.relpath(agents_path, git_top).replace(os.sep, "/")
     gated = _ensure_edit_gate(git_top, rel_agents)
@@ -309,13 +317,15 @@ def cmd_render(args, out, err):
     repo = os.path.abspath(args.repo or os.getcwd())
     top = find_ledger_top(repo) or repo
     ledger_path = os.path.join(top, "DECISIONS.md")
-    dec_bin = shutil.which("agentik-decisions")
+    env = getattr(args, "_env", None)
+    env = os.environ if env is None else env
+    dec_bin = shutil.which("agentik-decisions", path=env.get("PATH", ""))
     rc = 0
     if dec_bin and os.path.isfile(ledger_path):
         cmd = [dec_bin, "render", "--ledger", ledger_path]
         if args.check:
             cmd.append("--check")
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
         if proc.stdout:
             out.write(proc.stdout)
         if proc.stderr:
@@ -328,7 +338,7 @@ def cmd_render(args, out, err):
     elif os.path.isfile(ledger_path):
         out.write("render: %s not linted: agentik-decisions is not on PATH\n" % ledger_path)
 
-    if args.agents_md or os.path.isfile(os.path.join(top, "AGENTS.md")):
+    if args.agents_md:
         res = sync_agents_md(top, check_only=args.check)
         if args.check:
             if not res["ok"]:
@@ -348,12 +358,14 @@ def cmd_ask(args, out, err):
     repo = os.path.abspath(args.repo or os.getcwd())
     top = find_ledger_top(repo) or repo
     if args.format == "claude":
-        dec_bin = shutil.which("agentik-decisions")
+        env = getattr(args, "_env", None)
+        env = os.environ if env is None else env
+        dec_bin = shutil.which("agentik-decisions", path=env.get("PATH", ""))
         if dec_bin:
             cmd = [dec_bin, "ask", "--ledger", os.path.join(top, "DECISIONS.md")] + [
                 str(n) for n in (args.numbers or [])
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             if proc.stdout:
                 out.write(proc.stdout)
             if proc.stderr:

@@ -3,14 +3,13 @@
 import io
 import json
 import os
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
+import stat
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from agentik_harness import VERSION
+from tests._fixtures import clean_env, init_repo, workspace
 from agentik_harness.band import (
     bucket_for_model,
     classify_band,
@@ -75,29 +74,19 @@ class HarnessBase(unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.tmp = tempfile.mkdtemp(prefix="agentik-harness-test-")
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = workspace(self, "agentik-harness-test-", "home", "config", "state")
         self.home = os.path.join(self.tmp, "home")
         self.config = os.path.join(self.tmp, "config")
         self.state = os.path.join(self.tmp, "state")
         self.plugin_dir = os.path.join(self.home, ".gemini", "config", "plugins", "agentik-agy")
-        for d in (self.home, self.config, self.state):
-            os.makedirs(d)
-        self.env = {
-            "HOME": self.home,
-            "XDG_CONFIG_HOME": self.config,
-            "XDG_STATE_HOME": self.state,
-            "AGENTIK_AGY_PLUGIN_DIR": self.plugin_dir,
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        }
+        self.env = clean_env(self.home, root=self.tmp, AGENTIK_AGY_PLUGIN_DIR=self.plugin_dir)
         patcher = mock.patch.dict(os.environ, self.env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
 
         self.repo = os.path.join(self.tmp, "workspace", "sample-repo")
         os.makedirs(self.repo)
-        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        subprocess.run(["git", "-C", self.repo, "init", "-q"], env=git_env, check=True)
+        init_repo(self.repo, self.home)
 
     def write(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -404,6 +393,23 @@ class HooksContractTest(HarnessBase):
         self.assertEqual(step["systemMessage"], "")
         self.assertIn("**Agentik**", step["metadata"]["user_markdown"])
 
+    def test_gate_names_are_relative_to_the_checkout(self):
+        # A relative path is read against the payload's cwd, never the hook process's own folder.
+        self.write(Path(self.repo, ".claude/edit-gates"), "README.md\ndocs/*.txt\n")
+        for path, decision in (("README.md", "deny"), ("docs/guide.txt", "deny"),
+                               ("docs/notes.md", "allow")):
+            with self.subTest(path=path):
+                payload = {"cwd": self.repo, "toolCall": {"name": "edit_file", "args": {"Path": path}}}
+                self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy")["decision"], decision)
+
+    def test_gate_entry_of_a_bare_file_name_covers_every_folder(self):
+        # The audited bare name match stays: an entry README.md also gates docs/README.md.
+        self.write(Path(self.repo, ".claude/edit-gates"), "README.md\n")
+        for path in ("docs/README.md", os.path.join(self.repo, "docs", "README.md")):
+            with self.subTest(path=path):
+                payload = {"cwd": self.repo, "toolCall": {"name": "edit_file", "args": {"Path": path}}}
+                self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy")["decision"], "deny")
+
     def test_pre_tool_use_denies_gated_file_with_exit_zero_json(self):
         resp = handle_hook_event(
             "PreToolUse",
@@ -626,6 +632,14 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("agentik decisions render --into AGENTS.md", agents_text)
         self.assertNotIn("\u2014", agents_text)
 
+    def test_spawn_dry_run_uses_explicit_environment(self):
+        out, err = io.StringIO(), io.StringIO()
+        env = dict(self.env, ANTIGRAVITY_PROJECT_ID="synthetic", ANTIGRAVITY_ENVIRONMENT_ID="local")
+        code = cli_main(["spawn", "--dry-run", "check"], env=env, out=out, err=err)
+        self.assertEqual(code, 0, err.getvalue())
+        request = json.loads(out.getvalue())["request"]
+        self.assertEqual((request["projectId"], request["environmentId"]), ("synthetic", "local"))
+
     def test_ask_format_agy_standalone_bridge(self):
         rc, out, err = self.run_cli("ask", "--repo", self.repo, "--format", "agy")
         self.assertEqual(rc, 0, err)
@@ -733,6 +747,29 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("helpers 1/2", line)
         self.assertIn("questions 1 open", line)
         self.assertNotIn("\u2014", line)
+
+    def test_sync_does_not_replace_an_instruction_link(self):
+        agents = Path(self.repo, "AGENTS.md")
+        agents.symlink_to("CLAUDE.md")
+        result = sync_agents_md(self.repo)
+        self.assertFalse(result["ok"])
+        self.assertTrue(agents.is_symlink())
+        self.assertFalse(Path(self.repo, ".claude/edit-gates").exists())
+
+    def test_sync_agents_md_creates_project_files_with_the_umask_mode(self):
+        # A new project file is 0666 less the umask, as before the shared writer, never 0600;
+        # an existing file keeps its own mode.
+        gates = os.path.join(self.repo, ".claude", "edit-gates")
+        self.write(gates, "CLAUDE.md\n")
+        os.chmod(gates, 0o640)
+        old = os.umask(0o022)
+        try:
+            res = sync_agents_md(self.repo)
+        finally:
+            os.umask(old)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.repo, "AGENTS.md")).st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(os.stat(gates).st_mode), 0o640)
 
     def test_sync_agents_md_updates_hygiene_allow_idempotently(self):
         allow_path = os.path.join(self.repo, ".hygiene-allow")

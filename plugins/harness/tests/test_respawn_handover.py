@@ -689,13 +689,82 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn(EXECUTE_NEXT_ACT, meter["fallback_command"])
         self.assertNotIn("successor_cid", meter)
 
+    def test_conversation_service_rejects_nonlocal_and_malformed_addresses(self):
+        with mock.patch.object(cc, "_open_local") as opened:
+            for addr in ("host.invalid:81", "http://localhost:12", "localhost:7/path",
+                         "user@localhost:8", "localhost:0", "localhost:70000", "localhost"):
+                with self.subTest(addr=addr):
+                    reply, why = cc.call_conversation_service("ListConversations", {}, env={
+                        "ANTIGRAVITY_LS_ADDRESS": addr, "ANTIGRAVITY_CSRF_TOKEN": "test"})
+                    self.assertIsNone(reply)
+                    self.assertIn("ANTIGRAVITY_LS_ADDRESS", why)
+            opened.assert_not_called()
+
+    def test_conversation_service_sends_no_token_through_a_proxy_or_redirect(self):
+        # With http_proxy set, the CSRF token must still go to the loopback service alone.
+        import http.server
+
+        seen = []
+
+        def server(answer):
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    seen.append((answer, self.headers.get("x-antigravity-csrf-token")))
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    if answer == "service-redirect":
+                        self.send_response(307)
+                        self.send_header("Location", "http://127.0.0.1:%d/x" % proxy.server_port)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = b'{"via": "proxy"}' if answer == "proxy" else b"{}"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            return httpd
+
+        proxy = server("proxy")
+        service = server("service")
+        redirect = server("service-redirect")
+        proxies = {"http_proxy": "http://127.0.0.1:%d" % proxy.server_port,
+                   "HTTP_PROXY": "http://127.0.0.1:%d" % proxy.server_port}
+        with mock.patch.dict(os.environ, proxies):
+            reply = cc.call_conversation_service("ListConversations", {}, env={
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:%d" % service.server_port,
+                "ANTIGRAVITY_CSRF_TOKEN": "secret-token"})
+            self.assertEqual(reply, ({}, None))
+            moved, why = cc.call_conversation_service("ListConversations", {}, env={
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:%d" % redirect.server_port,
+                "ANTIGRAVITY_CSRF_TOKEN": "secret-token"})
+        self.assertIsNone(moved)
+        self.assertIn("307", why)
+        self.assertEqual(seen, [("service", "secret-token"), ("service-redirect", "secret-token")])
+
+    def test_conversation_service_accepts_local_authorities(self):
+        for addr in ("localhost:9", "127.0.0.1:9", "[::1]:9"):
+            with self.subTest(addr=addr), mock.patch.object(cc, "_open_local", return_value=FakeResp(b"{}")):
+                result = cc.call_conversation_service("ListConversations", {}, env={
+                    "ANTIGRAVITY_LS_ADDRESS": addr, "ANTIGRAVITY_CSRF_TOKEN": "test"})
+                self.assertEqual(result, ({}, None))
+
     def test_http_protocol_error_is_returned_and_respawn_writes_unspawned(self):
         # R2(d)
         import http.client
         self.live_env()
         self.write_handover()
         boom = mock.Mock(side_effect=http.client.BadStatusLine("garbage"))
-        with mock.patch("urllib.request.urlopen", boom):
+        with mock.patch.object(cc, "_open_local", boom):
             res, why = cc.call_conversation_service("CreateConversation", {})
             self.assertIsNone(res)
             self.assertIsInstance(why, str)
@@ -736,7 +805,7 @@ class RespawnHandoverTest(HarnessBase):
         import socket
         for body_exc in (http.client.IncompleteRead(b"par"), OSError("reset"), socket.timeout("timed out")):
             with self.subTest(exc=type(body_exc).__name__):
-                with mock.patch("urllib.request.urlopen", fake_urlopen(raiser(bad_body_http_error(403, body_exc)))):
+                with mock.patch.object(cc, "_open_local", fake_urlopen(raiser(bad_body_http_error(403, body_exc)))):
                     res, why = cc.call_conversation_service("CreateConversation", {}, env={
                         "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9", "ANTIGRAVITY_CSRF_TOKEN": "t"})
                     self.assertIsNone(res)
@@ -763,9 +832,11 @@ class RespawnHandoverTest(HarnessBase):
         import http.client
         self.live_env()
         self.write_handover()
-        ok = lambda: FakeResp(json.dumps({"conversation": {"id": SUCC}}).encode())
+        def ok():
+            return FakeResp(json.dumps({"conversation": {"id": SUCC}}).encode())
+
         upd = raiser(bad_body_http_error(500, http.client.IncompleteRead(b"par")))
-        with mock.patch("urllib.request.urlopen", fake_urlopen(ok, upd)):
+        with mock.patch.object(cc, "_open_local", fake_urlopen(ok, upd)):
             rc, out, err = self.run_cli("respawn", "--ephemeral", "--mode", "interactive")
         self.assertEqual(rc, 0, err)
         self.assertIn("could not tag %s handed-over: HTTP 500" % PRED, err)
@@ -807,7 +878,7 @@ class RespawnHandoverTest(HarnessBase):
                     cid = "conv-f2-%d-%d" % (idx, len(extra))
                     self.live_env(cid)
                     self.write_handover(cid)
-                    with mock.patch("urllib.request.urlopen", fake_urlopen(lambda: FakeResp(body))):
+                    with mock.patch.object(cc, "_open_local", fake_urlopen(lambda: FakeResp(body))):
                         rc, out, err = self.run_cli("respawn", "--ephemeral", *extra)
                     self.assertEqual(rc, 2, err)
                     self.assertNotIn("Traceback", err)
@@ -830,19 +901,19 @@ class RespawnHandoverTest(HarnessBase):
         ]
         for exc, name in cases:
             with self.subTest(exc=name):
-                with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=exc)):
+                with mock.patch.object(cc, "_open_local", mock.Mock(side_effect=exc)):
                     res, why = cc.call_conversation_service("CreateConversation", {}, env=env)
                 self.assertIsNone(res)
                 self.assertIn(name, why)
                 self.assertNotIn(why.strip(), ("", "''", '""'))
         self.live_env()
         self.write_handover()
-        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=http.client.BadStatusLine(""))):
+        with mock.patch.object(cc, "_open_local", mock.Mock(side_effect=http.client.BadStatusLine(""))):
             rc, _, err = self.run_cli("respawn", "--ephemeral")
         self.assertEqual(rc, 2, err)
         self.assertIn("BadStatusLine", read_meter(PRED)["handover_error"])
         # a message that says something is kept as it is
-        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=OSError("Connection refused"))):
+        with mock.patch.object(cc, "_open_local", mock.Mock(side_effect=OSError("Connection refused"))):
             self.assertEqual(cc.call_conversation_service("X", {}, env=env), (None, "Connection refused"))
 
     def test_second_respawn_refuses_without_force(self):
@@ -1079,7 +1150,7 @@ class RespawnHandoverTest(HarnessBase):
     def _respawn_interrupted_at(self, step, pred, succ):
         """Run `respawn --ephemeral`, raising KeyboardInterrupt when `step` is reached."""
         real_patch = cc.patch_meter
-        real_open = os.open
+        real_open = cc.atomic_write_text
         ls = FakeLS(new_cid=succ)
 
         def patch(cid, updates, env=None, create=True):
@@ -1102,7 +1173,7 @@ class RespawnHandoverTest(HarnessBase):
 
         with mock.patch.object(cc, "patch_meter", patch), \
                 mock.patch.object(cc, "call_conversation_service", service), \
-                mock.patch("os.open", opener):
+                mock.patch.object(cc, "atomic_write_text", opener):
             with self.assertRaises(KeyboardInterrupt):
                 self.run_cli("respawn", "--ephemeral")
         return ls
