@@ -24,17 +24,37 @@ const ar17cPacket = "# Packet r: a signal row\n\n| item | value |\n|---|---|\n| 
 	"## 1. What the source says (quoted)\nQuoted.\n\n## 2. Rulings\nNone.\n\n## 3. Interfaces (signatures, not prose)\nNone.\n\n" +
 	"## 4. Findings that name this row\nNone.\n\n## 5. Forbidden reads\nNone.\n\n## 6. Report (capped)\nA table.\n"
 
+// quietPath is PATH with a quiet machine first on it: a `sysctl` that
+// reads a load of 1 and a `top` that reads the CPU 90% idle, so the relay's
+// load breaker (DefaultBreaker) never opens under the test machine's real
+// load. The breaker's wait itself, which a signal does not end, is HQ row 282's.
+func quietPath(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	fakes := map[string]string{
+		"sysctl": "#!/bin/sh\nif [ \"$*\" = \"-n vm.loadavg\" ]; then echo '{ 1.00 1.00 1.00 }'; exit 0; fi\nexec /usr/sbin/sysctl \"$@\"\n",
+		"top":    "#!/bin/sh\necho 'CPU usage: 5.00% user, 5.00% sys, 90.00% idle'\necho 'CPU usage: 5.00% user, 5.00% sys, 90.00% idle'\n",
+	}
+	for name, body := range fakes {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir + string(os.PathListSeparator) + os.Getenv("PATH")
+}
+
 // signalWorld is the built relay over a fixture repo under t.TempDir()
-// whose check line is `sleep 45`, one row r, and a scratch environment.
+// whose check line is `sleep 45`, one row r, and a scratch environment
+// whose PATH is quietPath's.
 // With branch, the fixture also holds branch r (the gate's case); without
 // it, plan reads r ready and measures it (AR58: plan refuses a row whose
 // branch exists).
-type signalWorld struct{ bin, root, state string }
+type signalWorld struct{ bin, root, state, path string }
 
 func newSignalWorld(t *testing.T, branch bool) signalWorld {
 	t.Helper()
 	tmp := t.TempDir()
-	w := signalWorld{bin: filepath.Join(tmp, "relay"), root: filepath.Join(tmp, "repo"), state: filepath.Join(tmp, "state")}
+	w := signalWorld{bin: filepath.Join(tmp, "relay"), root: filepath.Join(tmp, "repo"), state: filepath.Join(tmp, "state"), path: quietPath(t)}
 	if msg, err := exec.Command("go", "build", "-ldflags", pidHomeFlag(tmp), "-o", w.bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, msg)
 	}
@@ -79,7 +99,7 @@ func newSignalWorld(t *testing.T, branch bool) signalWorld {
 }
 
 func (w signalWorld) env(home string) []string {
-	return []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "GIT_CONFIG_NOSYSTEM=1",
+	return []string{"PATH=" + w.path, "HOME=" + home, "GIT_CONFIG_NOSYSTEM=1",
 		"XDG_STATE_HOME=" + w.state, "TMPDIR=" + os.TempDir()}
 }
 
