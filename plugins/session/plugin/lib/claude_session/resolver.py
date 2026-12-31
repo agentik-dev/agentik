@@ -65,6 +65,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .ids import SESSION_ID as _SID
 from . import SEMVER
 from . import config as cfgmod
 from . import models, rules, tiers as tiermod
@@ -229,7 +230,6 @@ OVERLAY_RENAMES = {"subagent_model": "subagents"}
 
 LOCK_WAIT = 2.0        # seconds a writer of the resolved file waits for the session's lock
 REWOUND = ("window", "ceilings", "window_source", "limits_source")     # what `rewindow` moves
-_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")      # \Z: a trailing newline never passes
 
 
 class ResolveError(ValueError):

@@ -46,6 +46,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .ids import SESSION_ID as _SID
 from . import (bashrules, budget, charter, gate, harness, install, instructionguard, instructions,
                ledger, lineguard, meter, policystore, records, resolver, rules, sessionconfig,
                shellreader, store, workflowguard)
@@ -88,7 +89,6 @@ _TOOL_MODULES = ("claude_session", "claude_session.cli", "claude_session.__main_
 # No `{ } $ ` * ? [ ~ #` and no newline in the line, no unquoted `^`, paren or `<`, and no
 # redirect but `>/dev/null` and `2>/dev/null`. Each row: the letters that stand alone or cluster
 # (`-rn`), the exact words, a pattern of glued values.
-_READ_OFF = frozenset("{}$`*?[~#\n\r")
 _GREP_WORDS = ("nilrRwvFEhHosq", frozenset({"--"}), re.compile(r"-[ABC][0-9]+|--max-count=[0-9]+"))
 _GIT_WORDS = ("", frozenset({"--oneline", "--stat", "--name-only", "--name-status", "-p",
                              "--no-color", "--no-patch"}),
@@ -162,83 +162,10 @@ class _HelperCharter:
         """Fix of review 4, S1: whether the line is one or more commands of the word table
         (`_READ_WORDS`, `sed -n '<n>[,<n>]p'`, the launcher's `charter` read), joined by `|`, `;`
         or `&&`, with no write but to /dev/null and no character the shell expands."""
-        cmds = _HelperCharter._simple(cmd)
-        return bool(cmds) and all(_HelperCharter._read(words) for words in cmds)
-
-    @staticmethod
-    def _simple(cmd: str):
-        """The line's simple commands as word lists, or None where it holds anything but words,
-        the joins `|`, `;` and `&&`, and a `>/dev/null` or `2>/dev/null`. The shell's quoting is
-        read here (a `'...'`, a `"..."`, a backslash), so a quoted `|` stays a word."""
-        if any(ch in _READ_OFF for ch in cmd):
-            return None
-        cmds, words, word, n, i, last = [], [], None, len(cmd), 0, ""
-        while i < n:
-            ch = cmd[i]
-            if ch in " \t|;&<>()":
-                start = word is None                    # no word glued before this character
-                if word is not None:
-                    words.append(word)
-                word = None
-                if ch in " \t":
-                    i += 1
-                    continue
-                j = i
-                while j < n and cmd[j] in "|;&<>()":
-                    j += 1
-                op, i = cmd[i:j], j
-                if op == ">":                           # `>/dev/null`, or `2>` glued
-                    if not start and words and words[-1].isdigit():
-                        if words[-1] != "2" or glued2 is False:
-                            return None
-                        words.pop()
-                    while i < n and cmd[i] in " \t":
-                        i += 1
-                    k = i
-                    while k < n and cmd[k] not in " \t|;&<>()":
-                        k += 1
-                    if cmd[i:k] != "/dev/null":
-                        return None
-                    i = k
-                    continue
-                if op not in ("|", ";", "&&") or not words:
-                    return None
-                cmds.append(words)
-                words, last = [], op
-                continue
-            if word is None:                            # a word starts: is it a bare `2`?
-                word, glued2 = "", cmd[i:i + 2] == "2>"
-            last = ""
-            if ch == "'":
-                k = cmd.find("'", i + 1)
-                if k < 0:
-                    return None
-                word, i = word + cmd[i + 1:k], k + 1
-                glued2 = False
-            elif ch == '"':
-                i += 1
-                while i < n and cmd[i] != '"':
-                    if cmd[i] == "\\" and i + 1 < n and cmd[i + 1] in '"\\':
-                        i += 1
-                    word, i = word + cmd[i], i + 1
-                if i >= n:
-                    return None
-                i, glued2 = i + 1, False
-            elif ch == "\\":
-                if i + 1 >= n:
-                    return None
-                word, i, glued2 = word + cmd[i + 1], i + 2, False
-            elif ch == "^":                             # zsh's EXTENDED_GLOB reads it bare
-                return None
-            else:
-                word, i = word + ch, i + 1
-        if word is not None:
-            words.append(word)
-        if words:
-            cmds.append(words)
-        elif last in ("|", "&&"):
-            return None
-        return cmds
+        cmds = shellreader.simple_commands(cmd)
+        if not cmds:
+            return False
+        return all(_HelperCharter._read(words) for words in cmds)
 
     @staticmethod
     def _read(words: list) -> bool:
@@ -340,7 +267,6 @@ LAST_CHECKPOINT = "_last_checkpoint_at"
 WAITING_OWNER = "_waiting_owner"
 
 
-_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")      # \Z: a trailing newline never passes
 MAX_OUT = 640                                   # S33 ruling 4: at most 640
 CHECKPOINT_EVERY = 10
 EXIT_RULE = ("EXIT: land the act in flight at a checkpoint, then exit; "
@@ -387,8 +313,8 @@ def used_pct(session_id=None, env=None) -> float | None:
         return None
 
 
-def _policy(cfg):
-    return budget.effective_policy(cfg.reserve_pct, policystore.load_policy())
+def _policy(cfg, env=None):
+    return budget.effective_policy(cfg.reserve_pct, policystore.load_policy(env))
 
 
 def state(session_id=None, env=None):
@@ -396,7 +322,7 @@ def state(session_id=None, env=None):
     session's resolved.json (the id from stdin, else $CLAUDE_CODE_SESSION_ID)
     when it holds them, else from the stored config. Never raises."""
     env = os.environ if env is None else env
-    cfg, _ = sessionconfig.effective()
+    cfg, _ = sessionconfig.effective(env=env)
     sdir = _session_dir(session_id, env)
     s = (_load_json(sdir / "resolved.json").get("session") or {}) if sdir else {}
     if not isinstance(s, dict):
@@ -405,38 +331,17 @@ def state(session_id=None, env=None):
         cfg = replace(cfg, posture=s["posture"], name=_token(s.get("profile") or cfg.name))
     if isinstance(s.get("checkpoint"), dict):
         cfg = replace(cfg, checkpoint=dict(s["checkpoint"]))
-    return cfg, budget.zone_for(used_pct(session_id, env), _policy(cfg))
+    return cfg, budget.zone_for(used_pct(session_id, env), _policy(cfg, env))
 
 
 # ---- every open sitting (packet su4, R3) ----------------------------------------------------
 
 OPEN_S = 1800       # open: a hook stamped `activity.json` this recently
-SMALL = 65536       # an `activity.json` past this many bytes is no stamp: its folder is passed over
+SMALL = store.SMALL
 SITTING_KEYS = ("session_id", "zone", "pct_context", "pct_turns", "profile", "at")
 
 
-def _small_json(path: Path) -> dict | None:
-    """A regular file of at most SMALL bytes holding a JSON object, else None; never blocks
-    on a FIFO and never raises."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        raw = store.read_up_to(fd, SMALL + 1)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    if len(raw) > SMALL:
-        return None
-    try:
-        d = json.loads(raw)
-    except (ValueError, RecursionError):
-        return None
-    return d if isinstance(d, dict) else None
+_small_json = store.small_json
 
 
 def _pct(v):
@@ -597,7 +502,7 @@ def _stamp_at(v) -> float | None:
 def _meter_stamp(sdir: Path | None, now: float, shown: bool) -> None:
     try:
         if sdir is not None:
-            store._write_private(sdir / METER_LINE, json.dumps({"at": now, "shown": shown}))
+            store.write_private(sdir / METER_LINE, json.dumps({"at": now, "shown": shown}))
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -622,7 +527,7 @@ def _stamp(payload: dict, env, name: str, body: dict) -> None:
         if sdir is not None:
             if name == ACTIVITY and payload.get("_agentik_host") == "codex":
                 body = dict(body, host="codex")
-            store._write_private(sdir / name, json.dumps(body))
+            store.write_private(sdir / name, json.dumps(body))
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -663,7 +568,7 @@ def _open_call(payload: dict, env) -> None:
             doc = {"at": time.time()}
             if isinstance(aid, str) and _SID.match(aid):
                 doc["agent_id"] = aid
-            store._write_private(p, json.dumps(doc))
+            store.write_private(p, json.dumps(doc))
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -1497,7 +1402,7 @@ def _helper_wait(payload: dict, env) -> dict | None:
         if tree:
             _heavy_log(tree, payload, entries, command, "told")         # hw9 H2
         if new:
-            store._write_private(sdir / HELPER_WAITS,
+            store.write_private(sdir / HELPER_WAITS,
                                  json.dumps({"waits": (waits + new)[-HELPER_WAITS_MAX:]}))
         told = ([f"agentik-session: an agent is never the wait ({clause}). " + HELPER_WAIT_RULE]
                 if clause else []) + ([HELPER_HEAVY] if heavy else [])
@@ -3163,7 +3068,7 @@ def _cache_line(payload: dict) -> str | None:
         if _load_json(own / CACHE_LINE).get("printed") == key:
             return None
         try:
-            store._write_private(own / CACHE_LINE, json.dumps({"printed": key}))
+            store.write_private(own / CACHE_LINE, json.dumps({"printed": key}))
         except Exception:                               # noqa: BLE001 - said again next time
             pass
         return line
@@ -3652,7 +3557,7 @@ def _process(payload: dict, env, end: bool = False) -> None:
             started = chain.proc_started(pid)
             for _ in range(0 if started is None else 2):
                 try:
-                    store._write_private(path, json.dumps({"pid": pid, "started": started}))
+                    store.write_private(path, json.dumps({"pid": pid, "started": started}))
                     break
                 except FileNotFoundError:   # an ending process took the empty folder away
                     continue
@@ -3864,8 +3769,8 @@ def _first_meter(sdir: Path, tp, env) -> None:
     only where no meter stands; a meter on disk is replaced only by a parse that succeeded.
     Any failure is swallowed (R2): SessionStart says what it says today."""
     try:
-        cfg, _ = sessionconfig.effective()
-        limits, policy = meter.limits_for(sdir, env), _policy(cfg)
+        cfg, _ = sessionconfig.effective(env=env)
+        limits, policy = meter.limits_for(sdir, env), _policy(cfg, env)
         st = meter.load_state(sdir)
         try:                                            # review 1 F2: a FIFO never blocks
             regular = bool(tp) and stat.S_ISREG(os.stat(tp).st_mode)
@@ -4215,10 +4120,10 @@ def _confirm(payload: dict, sdir: Path) -> None:
                     last = _load_json(sdir / CONFIRMED).get("at")
                     if _num(last) and 0 < last < written:
                         moment = last
-                store._write_private(first, json.dumps({"session": sdir.name, "at": moment}))
+                store.write_private(first, json.dumps({"session": sdir.name, "at": moment}))
         except Exception:                               # noqa: BLE001 - the confirm still
             pass
-        store._write_private(sdir / CONFIRMED, json.dumps(
+        store.write_private(sdir / CONFIRMED, json.dumps(
             {"at": time.time(), "marker_sha256": hashlib.sha256(raw).hexdigest()}))
     except Exception:                                   # noqa: BLE001
         pass
@@ -4281,7 +4186,7 @@ def _job_open(payload: dict, sdir: Path) -> None:
         rec = {"at": time.time(), "task": task}
         if isinstance(ti, dict) and gate_wait_call(ti.get("command")):
             rec["watcher"] = True                       # nw2 R6: never asked about at a close
-        store._write_private(sdir / JOBS / tid, json.dumps(rec))
+        store.write_private(sdir / JOBS / tid, json.dumps(rec))
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -4310,7 +4215,7 @@ def _monitor_open(payload: dict, sdir: Path) -> None:
         secs = (MONITOR_MAX_S if resp.get("persistent") is True or ti.get("persistent") is True
                 else MONITOR_S if ms is None else min(ms / 1000, MONITOR_MAX_S))
         now = time.time()
-        store._write_private(sdir / JOBS / tid, json.dumps(
+        store.write_private(sdir / JOBS / tid, json.dumps(
             {"at": now, "task": task, "watcher": True, "until": now + secs}))
     except Exception:                                   # noqa: BLE001
         pass
@@ -4372,7 +4277,7 @@ def _wake_open(payload: dict, sdir: Path) -> None:
         if (payload.get("agent_id") or payload.get("tool_name") != "ScheduleWakeup"
                 or not _num(delay) or not 0 < float(delay) < 1e9):
             return
-        store._write_private(sdir / WAKE, json.dumps({"until": time.time() + float(delay)}))
+        store.write_private(sdir / WAKE, json.dumps({"until": time.time() + float(delay)}))
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -4474,7 +4379,7 @@ def _jobs_out_line(payload: dict, env) -> str | None:
         now = time.time()
         for p, rec in recs:
             if "asked" not in rec:
-                store._write_private(p, json.dumps({**rec, "asked": now}))
+                store.write_private(p, json.dumps({**rec, "asked": now}))
         return line
     except Exception:                                   # noqa: BLE001
         if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
@@ -4595,10 +4500,10 @@ def _post_meter(payload: dict, env, sdir: Path | None, room: str | None = None,
     tp = payload.get("transcript_path")
     if sdir is None or not tp:
         return {}
-    cfg, _ = sessionconfig.effective()
+    cfg, _ = sessionconfig.effective(env=env)
     resolved = _load_json(sdir / "resolved.json")
     st = meter.load_state(sdir)
-    m = meter.parse(tp, st, meter.limits_for(sdir, env), _policy(cfg), sdir.name)
+    m = meter.parse(tp, st, meter.limits_for(sdir, env), _policy(cfg, env), sdir.name)
     if m is None:
         return {}
     posture = (resolved.get("session") or {}).get("posture")
@@ -4784,7 +4689,7 @@ def _latched(sdir: Path) -> bool:
 def _latch_set(sdir: Path) -> bool:
     """R13: set the latch and read it back; False where it is not kept (R10). Never raises."""
     try:
-        store._write_private(sdir / HANDOVER, json.dumps({"handover_requested": 1,
+        store.write_private(sdir / HANDOVER, json.dumps({"handover_requested": 1,
                                                           "at": time.time()}))
         return _latched(sdir)
     except Exception:                                   # noqa: BLE001
@@ -4870,12 +4775,12 @@ def _respawn_stop(payload: dict, env) -> dict:
         if due is None:
             return {}                                   # R11: the mark waits for the line
         sdir, m, line = due
-        marked = sessionconfig.load_overlay(sid).get(WAITING_OWNER) is True
+        marked = sessionconfig.load_overlay(sid, env).get(WAITING_OWNER) is True
 
         def passes(out=None):
             try:
                 if marked:
-                    sessionconfig.save_overlay({WAITING_OWNER: False}, sid)
+                    sessionconfig.save_overlay({WAITING_OWNER: False}, sid, env)
             except Exception:                           # noqa: BLE001  (the pass stands)
                 pass
             return out or {}
@@ -4957,7 +4862,7 @@ def _all_in(sdir: Path, ats=()) -> str:
     is now or the newest `ended/` `at` given, whichever is later, so no record there outruns
     it; it raises where the stamp is not written as meant."""
     at = max([time.time(), *ats])
-    store._write_private(sdir / BURST, json.dumps({"at": at}))
+    store.write_private(sdir / BURST, json.dumps({"at": at}))
     if _state_json(sdir / BURST).get("at") != at:
         raise OSError("burst.json not stamped")
     return "ALL IN: none out" + _jobs_clause(sdir)
@@ -5038,14 +4943,14 @@ def _burst_meter(payload: dict, env, sdir: Path) -> meter.Meter:
     rebased (`meter.rebase`)."""
     d = meter.load(sdir) or {}
     lim = meter.limits_for(sdir, env)
-    cfg, _ = sessionconfig.effective()
+    cfg, _ = sessionconfig.effective(env=env)
     st = meter.load_state(sdir)
     tp = payload.get("transcript_path") or (d.get("transcript") or {}).get("path")
-    m = meter.parse(tp, st, lim, _policy(cfg), sdir.name) if isinstance(tp, str) and tp else None
+    m = meter.parse(tp, st, lim, _policy(cfg, env), sdir.name) if isinstance(tp, str) and tp else None
     if m is None:
         names = {f.name for f in dataclasses.fields(meter.Meter)}
         m = meter.rebase(meter.Meter(**{k: v for k, v in d.items() if k in names}), lim,
-                         _policy(cfg))
+                         _policy(cfg, env))
     meter.save(sdir, m, st)
     return m
 
@@ -5211,7 +5116,7 @@ def _back_stamp(sdir: Path, aid: str, env) -> None:
             return
         before = _occupancy(sdir, env)
         if before is not None:
-            store._write_private(p, json.dumps({"at": time.time(), "before": before}))
+            store.write_private(p, json.dumps({"at": time.time(), "before": before}))
     except Exception:                                   # noqa: BLE001
         pass
 
@@ -5367,7 +5272,7 @@ def _helper_job(payload: dict, env) -> None:
         sdir = _session_dir(payload.get("session_id"), env, fallback=False)
         if sdir is None or not sdir.is_dir():
             return
-        store._write_private(sdir / HELPER_JOBS / aid / tid, json.dumps(
+        store.write_private(sdir / HELPER_JOBS / aid / tid, json.dumps(
             {"at": time.time(), "task": task, "command": cmd[:TASK_TEXT]}))
     except Exception:                                   # noqa: BLE001
         pass
@@ -5425,7 +5330,7 @@ def _park_end(sdir: Path, aid: str) -> None:
     """P4: a park ends: `ended/<agent_id>.json` {at} written, then the park and the helper's
     P2 records removed. Never raises."""
     try:
-        store._write_private(sdir / ENDED / f"{aid}.json", json.dumps({"at": time.time()}))
+        store.write_private(sdir / ENDED / f"{aid}.json", json.dumps({"at": time.time()}))
     except OSError:
         pass
     _forget(sdir, aid)
@@ -5505,7 +5410,7 @@ def _park_stopped(payload: dict, sdir: Path) -> None:
                 continue
             rest = [t for t in tasks if t != task]      # build 2 T6: that shell alone goes
             if rest:
-                store._write_private(d / name, json.dumps({**rec, "task": rest[0],
+                store.write_private(d / name, json.dumps({**rec, "task": rest[0],
                                                            "tasks": rest}))
             else:
                 _park_end(sdir, aid)
@@ -5539,7 +5444,7 @@ def _park(payload: dict, sdir: Path, aid: str) -> bool:
             return False
         cmd = (hits[0][1] or "").encode("utf-8", "replace")[:PARK_TEXT].decode("utf-8", "ignore")
         old = _state_json(sdir / PARKED / f"{aid}.json").get("blocked")    # hw4b K3: kept
-        store._write_private(sdir / PARKED / f"{aid}.json", json.dumps(
+        store.write_private(sdir / PARKED / f"{aid}.json", json.dumps(
             {"at": time.time(), "task": hits[0][0], "tasks": [i for i, _ in hits],
              "command": cmd, "blocked": old if isinstance(old, list) else []}))
         return True
@@ -5578,7 +5483,7 @@ def subagent_stop(payload: dict, env=None) -> dict:
             pass                                        # build 2 T3: no list, the park stands
         elif not (park := _park(payload, sdir, aid)):   # hw4 P3: a park writes no end
             try:                                        # nw6b Y1: before the calls go
-                store._write_private(sdir / ENDED / f"{aid}.json",
+                store.write_private(sdir / ENDED / f"{aid}.json",
                                      json.dumps({"at": time.time()}))
             except OSError:
                 pass
@@ -5598,7 +5503,7 @@ def subagent_stop(payload: dict, env=None) -> dict:
         new = [t for t in _park_tasks(rec) if t not in done]
         if new and payload.get("stop_hook_active") is False and _helper_wait_value(
                 payload, os.environ if env is None else env) != "allow":
-            store._write_private(sdir / PARKED / f"{aid}.json",
+            store.write_private(sdir / PARKED / f"{aid}.json",
                                  json.dumps({**rec, "blocked": done + new}))
             return {"decision": "block",
                     "reason": HELPER_PARK.format(", ".join(f"`{t}`" for t in new))}
@@ -5707,7 +5612,7 @@ def capture_mark(sdir: Path, event: str, count: int) -> Path:
     p = sdir / CAPTURES / f"{event}.mark.json"
     sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
     with _capture_lock(sdir):
-        store._write_private(p, json.dumps({"event": event, "left": count, "at": time.time()}))
+        store.write_private(p, json.dumps({"event": event, "left": count, "at": time.time()}))
     return p
 
 
@@ -5750,11 +5655,11 @@ def _capture(event: str, raw: str, payload: dict, env) -> None:
             left = min(left, CAPTURE_MAX)
             got = [int(m.group(2)) for n in os.listdir(mark.parent)
                    if (m := _CAPTURED.match(n)) and m.group(1) == name]
-            store._write_private(mark.parent / f"{name}-{max(got, default=0) + 1}.json", raw)
+            store.write_private(mark.parent / f"{name}-{max(got, default=0) + 1}.json", raw)
             if left == 1:
                 mark.unlink()
             else:
-                store._write_private(mark, json.dumps({**state, "left": left - 1}))
+                store.write_private(mark, json.dumps({**state, "left": left - 1}))
     except Exception:                                   # noqa: BLE001 - never fails a hook
         pass
 

@@ -200,7 +200,7 @@ def stored(env=None) -> dict[str, SessionConfig]:
 def save_configs(configs: dict[str, SessionConfig]) -> None:
     """The legacy file's writer, for the tests' fixtures: no verb calls it (mt1 R4)."""
     cfgmod.ensure_dirs()
-    store._write_private(
+    store.write_private(
         _path(CONFIGS_FILE),
         json.dumps({n: asdict(c) for n, c in sorted(configs.items())}, indent=2),
     )
@@ -238,7 +238,7 @@ def save_overlay(patch: dict, sid: str | None = None, env=None) -> bool:
     cur = load_overlay(sid, env)
     cur.update(patch)
     cur["_updated_at"] = time.time()
-    store._write_private(p, json.dumps(cur, indent=2))
+    store.write_private(p, json.dumps(cur, indent=2))
     return True
 
 
@@ -279,7 +279,7 @@ def set_active(name: str, sid: str | None = None) -> None:
     a breadcrumb.
     """
     cfgmod.ensure_dirs()
-    store._write_private(_path(ACTIVE_FILE), json.dumps(
+    store.write_private(_path(ACTIVE_FILE), json.dumps(
         {"name": name, "t": time.time()}, indent=2))
 
 

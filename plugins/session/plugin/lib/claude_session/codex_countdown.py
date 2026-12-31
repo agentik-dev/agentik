@@ -40,7 +40,7 @@ class Notice:
         try:
             doc = dict(thread=thread, chain=self.name, gen=gen, cwd=os.path.realpath(self.cwd),
                        started=start, at=now, deadline=deadline, hold=hold)
-            store._write_private(self.path, json.dumps(doc) + "\n")
+            store.write_private(self.path, json.dumps(doc) + "\n")
         except (OSError, ValueError):
             self.clear()
 

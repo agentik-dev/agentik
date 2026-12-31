@@ -139,7 +139,7 @@ def handle(event, payload, env):
         doc, lines, code = codex_chain.status(env, cwd, cp)
         if not code:
             folder = hooks._session_dir(sid, env, fallback=False)
-            store._write_private(folder / "meter.json", json.dumps(dict(doc, pct_turns=0)))
+            store.write_private(folder / "meter.json", json.dumps(dict(doc, pct_turns=0)))
         context = "\n".join(line for line in lines if line.startswith(("CHECKPOINT", "EXIT")))
     from . import codex_ready
     work = env.get("AGENTIK_CODEX_WORK")
@@ -181,7 +181,7 @@ def handle(event, payload, env):
             "thread_id": sid, "at": time.time(), "pre_tool": event == "PreToolUse",
             "generation": env.get("AGENTIK_CHAIN_GEN"), "chain": env.get("AGENTIK_CHAIN")})
         try:
-            store._write_private(stamp_path(env), stamp)
+            store.write_private(stamp_path(env), stamp)
         except OSError:
             # These handlers may already have consumed lines or gate results. Return
             # their context and let the next hook retry the missing observation.

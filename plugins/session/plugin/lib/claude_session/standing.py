@@ -13,20 +13,19 @@ here blocks or raises in a hook.
 from __future__ import annotations
 
 import os
-import re
 import stat
 import sys
 import time
 from pathlib import Path
 
-from . import gate, lines
+from .ids import SESSION_ID as _SID
+from . import gate, lines, store
 
 DIR = "sessions"
 LIVE = 600.0                                # a hook within ten minutes: it takes at its next
 RUNS = 3600.0                               # a turn with no hook for this long has ended unsaid
 AHEAD = 60.0                                # a stamp further ahead of now is no stamp
 NOBODY = "no session"
-_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 
 def _num(v) -> bool:
@@ -44,7 +43,7 @@ def record(root, payload: dict, env) -> None:
     """A1: this session's record, where it can take and its process is found; else none, and
     one it left is removed. The gone records beside it are swept. Never raises."""
     import json
-    from . import chain, harness, store
+    from . import chain, harness
     try:
         sid = payload.get("session_id")
         if payload.get("agent_id") or not isinstance(sid, str) or not _SID.match(sid):
@@ -59,7 +58,7 @@ def record(root, payload: dict, env) -> None:
         if os.path.islink(p.parent):
             return
         live(root, t, time.time(), but=sid)
-        store._write_private(p, json.dumps({"session": sid, "pid": pid, "started": started,
+        store.write_private(p, json.dumps({"session": sid, "pid": pid, "started": started,
                                             "at": time.time()}))
     except Exception:                                   # noqa: BLE001 - never a failed hook
         pass
@@ -89,13 +88,12 @@ def forget(root, payload: dict, env) -> None:
 
 def _read(p: Path) -> dict | None:
     """The record at `p`, or None: no regular file (a link is none), unreadable, no record."""
-    from . import hooks
     try:
         if not stat.S_ISREG(os.lstat(p).st_mode):
             return None
     except OSError:
         return None
-    d = hooks._small_json(p)                # bounded, and never blocks on a FIFO
+    d = store.small_json(p)                # bounded, and never blocks on a FIFO
     if d is None or d.get("session") != p.stem or not _num(d.get("started")) \
             or not _num(d.get("at")):
         return None
@@ -131,7 +129,7 @@ def _stamps(root, rec: dict, now: float) -> list[float]:
     sdir = resolver.session_dir(Path(root), rec["session"])
     at = [rec["at"]]
     for name in (hooks.ACTIVITY, hooks.TURN_ENDED, hooks.LIMITED):
-        d = hooks._small_json(sdir / name)
+        d = store.small_json(sdir / name)
         at.append(d.get("at") if d else None)
     return [v if _num(v) and v <= now + AHEAD else 0.0 for v in at]
 

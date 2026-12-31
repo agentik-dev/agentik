@@ -12,10 +12,10 @@ import os
 import re
 import shlex
 import signal
-import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NoReturn
 
 from . import (admission, charter, doctor, gitinfo, guardproc, harness, hooks, install, instructionguard,
                ledger, measure, meter, mod, plug, pretool, records, resolver,
@@ -74,7 +74,7 @@ def _split_ux_argv(raw: list[str], env=None) -> tuple[dict, list[str]]:
     return flags, rest_head + tail
 
 
-def _die(msg: str, code: int = 1, fix: str = ""):
+def _die(msg: str, code: int = 1, fix: str = "") -> NoReturn:
     if code == 2:
         if "\n" in msg:
             head, rest = msg.split("\n", 1)
@@ -1440,7 +1440,7 @@ def cmd_config(args) -> int:
                   f"{(c.effort or '-'):<7} sub={(c.subagent_model or '-'):<14} "
                   f"{c.posture:<7} {lane:<10} {c.description}")
         if active:
-            print(f"\n* = active in this session")
+            print("\n* = active in this session")
         return 0
 
     if args.action == "show":
@@ -1577,7 +1577,10 @@ def _fill_off(sid, home) -> None:
         fill.keep(home, sid, None)
     cur = sessionconfig.load_overlay(sid)
     if cur.pop(fill.KEY, None) is not None:
-        store._write_private(sessionconfig.overlay_path(sid), json.dumps(cur, indent=2))
+        path = sessionconfig.overlay_path(sid)
+        if path is None:
+            raise OSError("no session overlay path")
+        store.write_private(path, json.dumps(cur, indent=2))
 
 
 def _fill_failed(word, e, sid, home):
@@ -1921,7 +1924,7 @@ def _record_charter(path, section: dict, replaced: str | None = None) -> None:
     if replaced is not None and not _same(replaced, path):
         rec["replaced"] = replaced
     try:
-        store._write_private(sdir / hooks.CHARTER_REC, json.dumps(rec) + "\n")
+        store.write_private(sdir / hooks.CHARTER_REC, json.dumps(rec) + "\n")
     except OSError as e:
         print(f"note: charter open: the session's charter record was not written: {e}",
               file=sys.stderr)
@@ -2078,7 +2081,7 @@ def _respawn_mark(sid: str, path: str, sha: str) -> str:
               "written": time.time(), "chain": chain}
     sdir = resolver.session_dir(resolver.state_dir(os.environ), sid)
     try:
-        store._write_private(sdir / hooks.MARKER, json.dumps(marker) + "\n")
+        store.write_private(sdir / hooks.MARKER, json.dumps(marker) + "\n")
     except OSError as e:
         _die(f"checkpoint recorded, but the respawn marker was not written: {e}")
     if chain:

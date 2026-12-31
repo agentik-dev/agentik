@@ -22,6 +22,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from .ids import SESSION_ID as _SID
 from . import ledger, resolver
 
 LOG = "instructions.jsonl"
@@ -29,7 +30,6 @@ LOG_CAP = 256 * 1024             # past this a session's log takes no more lines
 TEXT_CAP = 4096                  # a path or a token in a line, cut to this
 FIELDS = ("file_path", "load_reason", "memory_type", "trigger_file_path", "parent_file_path",
           "cwd", "agent_id")
-_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 LEDGER_FILE = "DECISION" "S.md"  # spelled in two pieces for the hygiene scan
 TREE_HEADING = "### Every session of the tree"     # a tree's section of an hq's ledger
