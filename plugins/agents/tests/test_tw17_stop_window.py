@@ -31,8 +31,9 @@ import test_al3_fanout as al3  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import ledger as L  # noqa: E402
 from apilane import write as W  # noqa: E402
+from _timing import scaled  # noqa: E402
 
-CHILD_SEC = 90      # a bound for a child under load; the job itself takes well under a second
+CHILD_SEC = scaled(90)      # a bound for a child under load; the job itself takes well under a second
 
 
 def kinds(roots):

@@ -357,7 +357,7 @@ def env_for(root: pathlib.Path, **kw) -> dict:
     return e
 
 
-def run(args, env, timeout: float = 60) -> subprocess.CompletedProcess:
+def run(args, env, timeout: float = scaled(60)) -> subprocess.CompletedProcess:
     try:
         return subprocess.run([*COMMAND, *args], capture_output=True, text=True, env=env,
                               timeout=timeout)
@@ -608,7 +608,7 @@ def watch_rescan_checks() -> None:
         except OSError as e:
             check(False, "--watch --json runs", str(e))
             return
-        docs, deadline = [], time.time() + 20
+        docs, deadline = [], time.time() + scaled(20)
         try:
             while len(docs) < 3 and time.time() < deadline:
                 ln = proc.stdout.readline()
@@ -624,7 +624,7 @@ def watch_rescan_checks() -> None:
         finally:
             proc.send_signal(signal.SIGINT)
             try:
-                proc.communicate(timeout=10)
+                proc.communicate(timeout=scaled(10))
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.communicate()
@@ -980,7 +980,7 @@ def main() -> int:
         check(p.returncode == 1, "a sessions 'dir' that is a file exits 1", f"rc={p.returncode}")
         for args in (["frobnicate"], [], ["status", "--watch", "0"], ["status", "--since", "abc"],
                      ["status", "--since", "0"], ["status", "--bogus"], ["status", "--watch", "86401"]):
-            p = run(args, env, timeout=10)
+            p = run(args, env, timeout=scaled(10))
             check(p.returncode == 2, f"usage error {args} exits 2", f"rc={p.returncode}")
 
         aux_checks(root, w)

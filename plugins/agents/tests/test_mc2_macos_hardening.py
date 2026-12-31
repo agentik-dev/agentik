@@ -39,7 +39,7 @@ def pin_module(name):
     """The pin's `apilane/<name>.py` as a module, or None where git or the commit is not here."""
     try:
         done = subprocess.run(["git", "-C", REPO, "show", "%s:plugin/lib/apilane/%s.py" % (PIN, name)],
-                              capture_output=True, timeout=30)
+                              capture_output=True, timeout=scaled(30))
     except OSError:
         return None
     if done.returncode != 0:
@@ -211,7 +211,7 @@ class SignalTest(MacCase):
         for th in threads:
             th.start()
         for th in threads:
-            th.join(60)
+            th.join(scaled(60))
         for rec in out:
             self.assertEqual(rec["exit"], 0, rec)
             self.assertIn("other errno 1", rec["tail"], rec)

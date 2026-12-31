@@ -140,7 +140,7 @@ class World(unittest.TestCase):
     # loaded machine the fake had not written its record when the cut came (the check's red at
     # 966a3fb). Here the lane's own `communicate`, and so its timeout's clock, starts once the
     # fake has its prompt and has written its record; the cut stays the lane's.
-    RECORD_WAIT_SEC = 60
+    RECORD_WAIT_SEC = scaled(60)
 
     def run_cut(self, mode, **kw):
         """run_mode, the lane's timeout counted from the fake's record; returns the result
@@ -750,7 +750,7 @@ class OrphanTest(World):
         fan = subprocess.Popen([sys.executable, "-c", self.FANOUT, self.root], cwd=REPO / "tests")
         self.addCleanup(lambda: (fan.kill(), fan.wait()))
         run_json = self.root + "/f/home/.local/state/agentik-agents/api/runs/f1-01/run.json"
-        end = time.time() + 60
+        end = time.time() + scaled(60)
         while not os.path.exists(run_json) and time.time() < end:
             time.sleep(0.1)
         g = str(json.loads(pathlib.Path(run_json).read_text())["pid"])
@@ -817,7 +817,7 @@ class PublicationTest(World):
 
         run = mod("run")
         path = os.path.join(self.root, "last-refusal.json")
-        pending = threading.Barrier(2, timeout=5)
+        pending = threading.Barrier(2, timeout=scaled(5))
         replace = os.replace
 
         def together(source, target):
@@ -879,7 +879,7 @@ class RecordTest(World):
         target = os.path.join(self.roots.state, "last-refusal.json")
         replace = os.replace
         staged = {}
-        both = threading.Barrier(2, timeout=30)
+        both = threading.Barrier(2, timeout=scaled(30))
 
         def overlap(src, dst):
             if dst == target:
@@ -930,7 +930,7 @@ class RecordTest(World):
         self.assertTrue(mid["started"].endswith("Z"))
         self.assertTrue(mod("proc").alive(mid["pid"], mid["pid_started"]),
                         "mid-run: run.json's pid is the live child's")
-        th.join(30)
+        th.join(scaled(30))
         end = self.run_json()
         self.assertEqual(set(end), self.END)
         self.assertEqual((end["state"], end["cost_usd"]), ("timeout", 0.25))

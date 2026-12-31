@@ -24,6 +24,7 @@ LIB = os.path.join(os.path.dirname(HERE), "plugin", "lib")
 sys.path.insert(0, LIB)
 from apilane import cli as CLI  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 
 
@@ -38,7 +39,7 @@ class LineOutThreadTest(unittest.TestCase):
         with mock.patch.object(CLI.signal, "signal", spy):
             t = threading.Thread(target=CLI._line_out, args=(out, "a line"))
             t.start()
-            t.join(30)
+            t.join(scaled(30))
         self.assertEqual(out.getvalue(), "a line\n")
         self.assertEqual(calls, [])
 

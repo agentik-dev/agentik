@@ -43,6 +43,7 @@ from apilane import run as RUN  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
 from apilane import types as T  # noqa: E402
 from apilane import write as W  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 GIT = shutil.which("git", path="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
 KEY = "made-up-value-not-a-key-0123456789"
@@ -128,7 +129,7 @@ class World(unittest.TestCase):
     def git(self, *argv, cwd=None):
         p = subprocess.run([GIT, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                             "-C", cwd or self.repo] + list(argv), capture_output=True,
-                           stdin=subprocess.DEVNULL, timeout=60)
+                           stdin=subprocess.DEVNULL, timeout=scaled(60))
         if p.returncode != 0:
             raise AssertionError("git %s: %s" % (argv, p.stderr.decode()))
         return p.stdout.decode().strip()
@@ -930,7 +931,7 @@ class DoctorTest(World):
 
 def dead_pid():
     p = subprocess.Popen(["/usr/bin/true"])
-    p.wait(10)
+    p.wait(scaled(10))
     return p.pid
 
 
@@ -1311,7 +1312,7 @@ class LinuxWriteTest(World):
         self.assertTrue(os.path.exists(mark), "the sleeper never started")
         self.assertNotEqual(sleepers(claude), [], "the host's table shows no sleeper")
         os.kill(child.pid, 9)
-        child.wait(10)
+        child.wait(scaled(10))
         left = sleepers(claude)
         for _ in range(100):
             if not left:

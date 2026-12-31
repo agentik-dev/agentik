@@ -47,7 +47,7 @@ class Home(unittest.TestCase):
 
     def sh(self, *argv):
         return subprocess.run(["/bin/sh", DISPATCH] + list(argv), env=self.env, cwd=self.home,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=scaled(60))
 
     def closed(self, argv):
         """argv run with its stdout a pipe whose reader has already left: (rc, stderr)."""
@@ -55,7 +55,7 @@ class Home(unittest.TestCase):
         os.close(r)
         try:
             p = subprocess.run(argv, stdout=w, stderr=subprocess.PIPE, env=self.env,
-                               cwd=self.home, text=True, timeout=60)
+                               cwd=self.home, text=True, timeout=scaled(60))
         finally:
             os.close(w)
         return p.returncode, p.stderr
@@ -188,7 +188,7 @@ class ClosedPipe(Home):
         err = os.path.join(self.home, "err")
         cmd = " ".join("'%s'" % a for a in self.lane("fanout", "status", "--all"))
         p = subprocess.run(["/bin/sh", "-c", "%s 2>'%s' | head -1" % (cmd, err)], env=self.env,
-                           cwd=self.home, capture_output=True, text=True, timeout=100)
+                           cwd=self.home, capture_output=True, text=True, timeout=scaled(100))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(p.stdout.startswith("rv-made-up-run-"), p.stdout[:200])
         with open(err) as fh:
@@ -231,7 +231,7 @@ class ClosedFd(Home):
         """argv run with fd 1 closed: (rc, stderr)."""
         p = subprocess.run(["/bin/sh", "-c", 'exec "$@" >&-', "sh"] + list(argv),
                            stderr=subprocess.PIPE, env=self.env, cwd=self.home, text=True,
-                           timeout=60)
+                           timeout=scaled(60))
         return p.returncode, p.stderr
 
     def test_entries(self):
@@ -262,7 +262,7 @@ class ClosedFd(Home):
 class Ux15SurfaceTests(Home):
     """UX-15 conformance: global flags, refusal cards, exit codes 0/1/2/3, Visible==NO_COLOR, DEC 2026."""
 
-    def pty_run(self, argv, env_extra=None, timeout=15):
+    def pty_run(self, argv, env_extra=None, timeout=scaled(15)):
         master, slave = pty.openpty()
         env = dict(self.env, TERM="xterm-256color")
         if env_extra:
@@ -286,7 +286,7 @@ class Ux15SurfaceTests(Home):
                     chunks.append(data)
                 elif proc.poll() is not None:
                     break
-            proc.wait(timeout=5)
+            proc.wait(timeout=scaled(5))
         finally:
             try:
                 os.close(master)

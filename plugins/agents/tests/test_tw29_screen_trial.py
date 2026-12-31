@@ -30,6 +30,7 @@ import test_tw15_trial_union as U  # noqa: E402  (its throwaway repo and helpers
 import test_tw20_write_screen as V  # noqa: E402  (its configured filter)
 import test_tw11_trial_write as TW11  # noqa: E402  (al23's world, `trial.run` on its own)
 import test_tw16_resume_next as tw16  # noqa: E402  (al25's world, a job's records)
+from _timing import scaled  # noqa: E402
 
 W, T = S.W, U.T
 
@@ -254,7 +255,7 @@ class KillInCheckTest(TW11.Direct):
                               os.path.join(self.root, "run")], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: p.poll() is None and p.kill())
-        end = time.monotonic() + 30
+        end = time.monotonic() + scaled(30)
         while not os.path.exists(marker) and time.monotonic() < end and p.poll() is None:
             time.sleep(0.05)
         self.assertTrue(os.path.exists(marker), "the child never reached the check")
@@ -262,7 +263,7 @@ class KillInCheckTest(TW11.Direct):
             sleeper = int(fh.read())
         self.addCleanup(subprocess.run, ["kill", "-9", str(sleeper)], capture_output=True)
         os.kill(p.pid, signal.SIGKILL)      # a real kill, inside the trial's check
-        p.wait(10)
+        p.wait(scaled(10))
         self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")),
                          (sha, ""))         # the caller's checkout is as it was
         gitdir = os.path.join(self.repo, ".git")

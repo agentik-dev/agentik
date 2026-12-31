@@ -269,7 +269,7 @@ class DoneTest(tw16.Base):
         rc, lines, err = self.main(job.id, "--yes")     # tw55 n368: else it asks first
         self.assertEqual(rc, 0, err)
         self.assertIn("; %s-trial's check left process group %d: ended." % (job.id, kid.pid), err)
-        self.assertIsNotNone(kid.wait(5))
+        self.assertIsNotNone(kid.wait(scaled(5)))
 
     def test_f1_with_no_group_left_the_text_is_as_before(self):
         self.no_check()

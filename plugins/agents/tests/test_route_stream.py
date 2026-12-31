@@ -11,6 +11,7 @@ import unittest
 from email.message import Message
 from pathlib import Path
 from unittest import mock
+from _timing import scaled
 
 sys.dont_write_bytecode = True
 ROUTER = Path(__file__).resolve().parents[1] / "plugin" / "lib" / "agentroute"
@@ -120,7 +121,7 @@ class RelayTest(unittest.TestCase):
         self.handler._chunk.side_effect = TimeoutError()
 
         def wait_for_shutdown():
-            stopped.wait(5)
+            stopped.wait(scaled(5))
             raise ConnectionResetError()
 
         self.conn.getresponse.side_effect = wait_for_shutdown

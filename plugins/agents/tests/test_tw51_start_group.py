@@ -62,7 +62,7 @@ def run_child(code, tmp, *args):
     env = dict(os.environ, TMPDIR=tmp)
     return subprocess.run([sys.executable, "-I", "-c", code, tw42.LIB, tmp] + list(args),
                           env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          timeout=60)
+                          timeout=scaled(60))
 
 
 def read_pid(path, within=5.0):

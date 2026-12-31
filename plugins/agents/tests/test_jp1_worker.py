@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(REPO, "plugin", "lib"))
 import test_al2_wall as al2  # noqa: E402  (its real interpreter)
+from _timing import scaled  # noqa: E402
 
 
 def mod(name):
@@ -666,7 +667,7 @@ class RootsTest(unittest.TestCase):
         cmd = self.wrap([PYTHON, "-I", "-S", "-c", TRY] + list(paths), read, write, **kw)
         if late:
             late()
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd="/")
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=scaled(60), cwd="/")
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -722,7 +723,7 @@ class RootsTest(unittest.TestCase):
         # a folder made from the root down, each one on the way looked at first, as the CLI does
         deep = os.path.join(self.run_dir, "config/a/b")
         done = subprocess.run(self.wrap(["/bin/mkdir", "-p", deep], write=[self.run_dir]),
-                              capture_output=True, text=True, timeout=60, cwd=self.run_dir)
+                              capture_output=True, text=True, timeout=scaled(60), cwd=self.run_dir)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         self.assertTrue(os.path.isdir(deep))
 
@@ -856,7 +857,7 @@ class HomeRulesTest(unittest.TestCase):
             event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ti,
                      "cwd": self.home, "agent_type": "agents:local-explore"}
             done = subprocess.run(["/bin/sh", hook], input=json.dumps(event), text=True,
-                                  capture_output=True, timeout=30, env={
+                                  capture_output=True, timeout=scaled(30), env={
                                       "PATH": "/usr/bin:/bin", "HOME": home,
                                       "CLAUDE_PROJECT_DIR": self.home})
             return json.loads(done.stdout)["hookSpecificOutput"] if done.stdout else {}
@@ -954,10 +955,10 @@ class PortTest(World):
                                   ("all", ["answered"] * 3)):
                     cmd = mod("wall").wrap([PYTHON, "-I", "-S", "-c", CONNECT, json.dumps(asked)],
                                            read=[short], write=[], net=net, home=self.home)
-                    done = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd="/")
+                    done = subprocess.run(cmd, capture_output=True, text=True, timeout=scaled(60), cwd="/")
                     if net == "all":    # the control: without the rule each of the three answers
                         cmd = cmd[3:]
-                        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                        done = subprocess.run(cmd, capture_output=True, text=True, timeout=scaled(60))
                     self.assertEqual((json.loads(done.stdout or "0"), done.stderr), (want, ""),
                                      (host, net))
 
@@ -968,7 +969,7 @@ class PortTest(World):
                                write=[], net="loopback:%d" % port, home=self.home)
         # the control is the same command without the wall: the kernel lets each one try
         for argv, want in ((cmd, ["refused"] * 3), (cmd[3:], ["sent", "tried", "tried"])):
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd="/")
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=scaled(60), cwd="/")
             self.assertEqual((json.loads(done.stdout or "0"), done.stderr), (want, ""))
 
     def test_w9_run_shard_picks_the_mode_by_the_url(self):

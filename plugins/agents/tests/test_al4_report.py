@@ -127,7 +127,7 @@ class Home(unittest.TestCase):
         # as the hook and the dispatcher source it: apilane_dir set, so walled.sh is sourced too
         p = subprocess.run(["/bin/sh", "-c", 'apilane_dir=${1%/*}; . "$1"; shift; ' + call + ' "$@"',
                             "sh", PREFILTER]
-                           + list(args), env=e, capture_output=True, text=True, timeout=10)
+                           + list(args), env=e, capture_output=True, text=True, timeout=scaled(10))
         return p.returncode == 0, time.monotonic() - t
 
 
@@ -544,7 +544,7 @@ class HookTest(Home):
         p.stdin.close()
         with p.stdout, p.stderr:
             out = p.stdout.read()
-            p.wait(timeout=10)
+            p.wait(timeout=scaled(10))
         self.assertEqual(p.returncode, 0)
         ran = Path(log).read_text(encoding="utf-8").splitlines() if os.path.exists(log) else []
         if os.path.exists(log):
@@ -874,7 +874,7 @@ class PlantedTest(Home):
         e = {"HOME": home, "PATH": "/usr/bin:/bin", "CLAUDE_PLUGIN_ROOT": PLUGIN,
              "XDG_CACHE_HOME": os.path.join(self.home, "cache")}
         e.update(env)
-        p = subprocess.run([LAUNCHER, *argv], env=e, capture_output=True, timeout=60)
+        p = subprocess.run([LAUNCHER, *argv], env=e, capture_output=True, timeout=scaled(60))
         return p.returncode, p.stdout, p.stderr
 
     def test_planted(self):
@@ -945,7 +945,7 @@ class PlatformTest(Home):
             os.mkdir(home)
             p = subprocess.run([os.path.join(trees[name], "bin", "agentik-agents"), "fanout", "x"],
                                env={"HOME": home, "PATH": "/usr/bin:/bin", "CLAUDE_PLUGIN_ROOT": trees[name]},
-                               capture_output=True, timeout=60)
+                               capture_output=True, timeout=scaled(60))
             got.append((p.returncode, p.stdout, p.stderr))
         line = messages.say("wall.platform", platform=platform.system()) + "\n"
         self.assertEqual(got[0], (2, b"", line.encode()))

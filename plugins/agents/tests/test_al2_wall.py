@@ -27,6 +27,7 @@ import unittest
 import urllib.error
 import urllib.request
 from unittest import mock
+from _timing import scaled
 
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.join(REPO, "plugin", "lib"))
@@ -46,7 +47,7 @@ def fake_python():
     """A real interpreter outside any home, so a fake starts under the wall (no shim's env)."""
     try:
         run = subprocess.run(["/usr/bin/python3", "-c", "import sys; print(sys.executable)"],
-                             capture_output=True, text=True, timeout=60,
+                             capture_output=True, text=True, timeout=scaled(60),
                              env={"PATH": "/usr/bin:/bin"})
         if run.returncode == 0 and run.stdout.strip():
             return os.path.realpath(run.stdout.strip())
@@ -61,7 +62,7 @@ FAKE_PY = fake_python()
 def wall_starts():
     try:
         return subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)",
-                               "/usr/bin/true"], capture_output=True, timeout=30).returncode == 0
+                               "/usr/bin/true"], capture_output=True, timeout=scaled(30)).returncode == 0
     except OSError:
         return False
 
@@ -142,7 +143,7 @@ class WallCase(unittest.TestCase):
             cmd = profile_edit(cmd)
         base = {"PATH": "/usr/bin:/bin", "HOME": self.home.root}
         base.update(env or {})
-        return subprocess.run(cmd, capture_output=True, text=True, env=base, cwd="/", timeout=60)
+        return subprocess.run(cmd, capture_output=True, text=True, env=base, cwd="/", timeout=scaled(60))
 
     def refused(self, run, text):
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -440,7 +441,7 @@ def post(url, body, headers=None):
                                  headers=dict({"content-type": "application/json"},
                                               **(headers or {})))
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=10) as resp:
+    with opener.open(req, timeout=scaled(10)) as resp:
         return resp.headers.get("content-type", ""), resp.read().decode()
 
 
@@ -531,7 +532,7 @@ class StubTest(unittest.TestCase):
                     urllib.request.Request(self.url + "/v1/models"),
                     urllib.request.Request(self.url + "/v1/other", data=b"{}")):
             with self.assertRaises(urllib.error.HTTPError) as cm:
-                opener.open(req, timeout=10)
+                opener.open(req, timeout=scaled(10))
             self.assertEqual(cm.exception.code, 404)
         self.assertEqual(self.stub.requests, [])
 

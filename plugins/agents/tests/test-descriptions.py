@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from _timing import scaled
 
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugin"
@@ -45,7 +46,7 @@ def guard(event, base_url=None):
     if base_url is not None:
         env["ANTHROPIC_BASE_URL"] = base_url
     data = event if isinstance(event, str) else json.dumps(event)
-    p = subprocess.run([str(GUARD)], input=data, capture_output=True, text=True, env=env, timeout=30)
+    p = subprocess.run([str(GUARD)], input=data, capture_output=True, text=True, env=env, timeout=scaled(30))
     return p.returncode, p.stdout, p.stderr
 
 
@@ -143,8 +144,8 @@ class DescriptionsTest(unittest.TestCase):
             writer = threading.Thread(target=write)
             writer.start()
             out, err = p.stdout.read(), p.stderr.read()
-            code = p.wait(timeout=30)
-            writer.join(timeout=30)
+            code = p.wait(timeout=scaled(30))
+            writer.join(timeout=scaled(30))
             self.assertEqual((errors, code, out, err), ([], 0, b"", b""), name)
 
     def test_t6_the_vendored_copy_is_listed(self):
@@ -173,7 +174,7 @@ def read_hook(event, root=None, home=None, script=READ_HOOK, path="/usr/bin:/bin
         env["HOME"] = home
     data = event if isinstance(event, str) else json.dumps(event)
     p = subprocess.run(["/bin/sh", str(script)], input=data, capture_output=True, text=True,
-                       env=env, timeout=30)
+                       env=env, timeout=scaled(30))
     return p.returncode, p.stdout, p.stderr
 
 
@@ -363,7 +364,7 @@ def searched(top, tokens, word="made-up", start=None):
         argv = [RG, "--hidden", "--no-ignore", "--no-messages", "-l"]
         for t in tokens:
             argv += ["--glob", t]
-        p = subprocess.run(argv + [word, top], capture_output=True, text=True, timeout=30,
+        p = subprocess.run(argv + [word, top], capture_output=True, text=True, timeout=scaled(30),
                            cwd=start)
         real = {os.path.relpath(line, top) for line in p.stdout.splitlines()}
         assert real == found, (sorted(real), sorted(found))
@@ -461,8 +462,8 @@ class ReadHookTest(unittest.TestCase):
             writer = threading.Thread(target=write)
             writer.start()
             out, err = p.stdout.read(), p.stderr.read()
-            code = p.wait(timeout=30)
-            writer.join(timeout=30)
+            code = p.wait(timeout=scaled(30))
+            writer.join(timeout=scaled(30))
             self.assertEqual((errors, code, out, err), ([], 0, b"", b""), agent)
             self.assertFalse(os.path.exists(mark), agent)
         # the control: a local agent's event does start it

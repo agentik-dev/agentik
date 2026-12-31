@@ -50,7 +50,7 @@ def pin_wall():
     """The pin's wall.py as a module, or None where git or the commit is not here."""
     try:
         done = subprocess.run(["git", "-C", REPO, "show", PIN + ":plugin/lib/apilane/wall.py"],
-                              capture_output=True, timeout=30)
+                              capture_output=True, timeout=scaled(30))
     except OSError:
         return None
     if done.returncode != 0:
@@ -958,7 +958,7 @@ class PlantTest(Case):
         token = "al21-plant-" + os.urandom(6).hex()
         done = subprocess.run([PY, "-c", PLANT_PARENT, PLANT_GRANDCHILD, token, "0"],
                               cwd=self.wt, stdin=subprocess.DEVNULL, capture_output=True,
-                              timeout=30)
+                              timeout=scaled(30))
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"planted\n", b""))
         with open(os.path.join(self.wt, "pid"), encoding="utf-8") as fh:
             pid, sid = (int(w) for w in fh.read().split())
@@ -968,7 +968,7 @@ class PlantTest(Case):
         self.assertNotEqual(os.getsid(pid), os.getsid(0))
         self.assertFalse(self.gone(pid, 0.5), "it outlives its parent")
         line = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True,
-                              timeout=10).stdout
+                              timeout=scaled(10)).stdout
         self.assertIn(token.encode(), line, "the host sees the token in its command line")
         self.assertNotIn(b"subprocess", line)
         os.kill(pid, signal.SIGKILL)
@@ -1012,7 +1012,7 @@ class LinuxCheckTest(Case):
         pid_file = os.path.join(self.wt, "pid")
 
         def watch():
-            end = time.monotonic() + 20
+            end = time.monotonic() + scaled(20)
             while not seen and time.monotonic() < end:
                 if os.path.exists(pid_file):
                     seen.update(host_pids(token))

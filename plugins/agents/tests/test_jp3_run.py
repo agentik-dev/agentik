@@ -190,7 +190,7 @@ class Run(jp2.Made):
         """Wait for the threads of the run's shards: each writes its last event at its end."""
         for t in threading.enumerate():
             if t.name.startswith("shard-"):
-                t.join(30)
+                t.join(scaled(30))
 
     def state(self, *rel):
         return os.path.join(self.roots.state, *rel)
@@ -1632,10 +1632,10 @@ class K3Places(Places):
             missed = threading.Event()
             threads.append(threading.Thread(target=wait, args=(name, sec, missed), daemon=True))
             threads[-1].start()
-            self.assertTrue(missed.wait(10))        # it has looked, and found none free
+            self.assertTrue(missed.wait(scaled(10)))        # it has looked, and found none free
         held.free()
         for t in threads:
-            t.join(10)
+            t.join(scaled(10))
         self.assertEqual(got, ["first", "second"])
 
     def test_a_servers_port_is_its_schemes_own_where_none_is_written(self):
@@ -1672,7 +1672,7 @@ class Waits(Places):
         def end():
             if lane.poll() is None:
                 lane.terminate()
-            lane.wait(30)
+            lane.wait(scaled(30))
         self.addCleanup(end)
         return lane
 
@@ -1720,7 +1720,7 @@ class K4Lanes(Waits):
         self.until(lambda: self.noted("start", "h1.part-1"))
         two, three = self.start(self.box(id="h2", provider="same")), self.start(
             self.box(id="h3", provider="other"))
-        self.assertEqual(three.wait(20), 0)
+        self.assertEqual(three.wait(scaled(20)), 0)
         self.until(lambda: self.waits("h2"))
         self.assertIsNone(self.noted("start", "h2.part-1"))
         time.sleep(0.5)
@@ -1728,7 +1728,7 @@ class K4Lanes(Waits):
         self.assertEqual(sorted(n for n in os.listdir(self.state("places")) if name in n),
                          [name + ".1", name + ".gate"])     # a wait makes no file
         self.open("h1")
-        self.assertEqual(two.wait(20), 0)
+        self.assertEqual(two.wait(scaled(20)), 0)
         self.assertGreaterEqual(self.noted("start", "h2.part-1")[3],
                                 self.noted("end", "h1.part-1")[3])
 
@@ -1740,11 +1740,11 @@ class K4Lanes(Waits):
         two = self.start(self.box(id="k2", scripts=[[[["beside", pid], said(), result()]]]))
         self.until(lambda: self.waits("k2"))
         one.kill()
-        one.wait(10)
+        one.wait(scaled(10))
         time.sleep(1.0)
         os.killpg(pid, 0)           # it still runs, so the control below says something
         self.assertIsNone(self.noted("start", "k2.part-1"))
-        self.assertEqual(two.wait(30), 0)
+        self.assertEqual(two.wait(scaled(30)), 0)
         self.assertIsNone(self.noted("beside", "k2.part-1"))
 
     def test_a_smaller_limit_in_a_later_job_is_that_jobs(self):
@@ -1760,7 +1760,7 @@ class K4Lanes(Waits):
         time.sleep(0.6)
         self.assertIsNone(self.noted("start", "m3.part-1"))
         self.open("m2")
-        self.assertEqual(three.wait(20), 0)
+        self.assertEqual(three.wait(scaled(20)), 0)
 
     def test_a_stop_during_the_wait_ends_the_job_at_once(self):
         self.hold()
@@ -1786,7 +1786,7 @@ class K4Lanes(Waits):
             "commands": [["/bin/sh", "-c", "sleep 1; exit 1"]]}, scripts=[
                 [[["write", ["one.txt", "1\n"]], said(), result()]]]), lambda: self.waits("j-write"))
         self.assertLess(time.monotonic() - self.at, 1.5)
-        held.join(10)
+        held.join(scaled(10))
         self.assertEqual([(s.state, s.reason, s.cost_usd, s.estimated) for s in got.shards],
                          [("failed", "signal:SIGTERM", 0.0, False)])
         self.assertEqual((got.write[0]["commit"], got.write[0]["verify"]["why"]),
@@ -1993,7 +1993,7 @@ class S2Keyed(Z1Group):
         self.until(lambda: self.noted("forged", "k-gone.part-1"), 20)
         mine = self.noted("start", "k-gone.part-1")[4]
         n = mod("runs").end_groups(self.roots, "k-gone", mod("proc").alive)
-        lane.join(30)
+        lane.join(scaled(30))
         self.lives(other)
         self.assertEqual(n, 1)
         with self.assertRaises(OSError):
@@ -2089,14 +2089,14 @@ class S3Keeper(unittest.TestCase):
     def test_the_group_told_is_ended(self):
         g = self.group()
         k = self.keeper(g, mod("proc").started(g.pid))
-        self.assertEqual(g.wait(5), -signal.SIGKILL)
-        self.assertEqual(k.wait(5), 0)
+        self.assertEqual(g.wait(scaled(5)), -signal.SIGKILL)
+        self.assertEqual(k.wait(scaled(5)), 0)
 
     def test_a_number_handed_to_a_stranger_is_not_signalled(self):
         """The process now at the number told started at another time: it is another's."""
         g = self.group()
         k = self.keeper(g, "Thu Jan 1 00:00:00 1970")
-        self.assertEqual(k.wait(5), 0)          # the place is given back
+        self.assertEqual(k.wait(scaled(5)), 0)          # the place is given back
         with self.assertRaises(subprocess.TimeoutExpired, msg="the keeper ended a stranger"):
             g.wait(0.5)
 
@@ -2143,7 +2143,7 @@ class S3Keeper(unittest.TestCase):
         g = self.group()
         mark = os.path.join(self.dir, "killed")
         k = self.keeper(g, mod("proc").started(g.pid), 2.0, LATE_KILL, mark, "1.0")
-        self.assertEqual(k.wait(10), 0)
+        self.assertEqual(k.wait(scaled(10)), 0)
         with open(mark) as f:
             held = time.time() - float(f.read())
         self.assertGreater(held, 0.9)
@@ -2171,10 +2171,10 @@ class Z2Keeper(Waits):
         for lane in lanes.values():
             lane.kill()
         for lane in lanes.values():
-            lane.wait(10)
+            lane.wait(scaled(10))
         left = {fid: self.noted("start", fid + ".part-1", case[0])[4]
                 for fid, case in cases.items()}
-        ended, end = {}, time.monotonic() + 30
+        ended, end = {}, time.monotonic() + scaled(30)
         for group in left.values():
             self.assertTrue(self.alive(group))
         while left and time.monotonic() < end:
@@ -2202,7 +2202,7 @@ class Z2Keeper(Waits):
         self.assertEqual(lane.stdout.readline(), "held\n")
         time.sleep(1.5)
         lane.kill()
-        lane.wait(10)
+        lane.wait(scaled(10))
         at = time.monotonic()
         self.until(lambda: self.free(url), 15)
         took = time.monotonic() - at
@@ -2273,7 +2273,7 @@ class V1Left(Waits):
         self.assertFalse(self.free())
         self.assertIsNone(lane.poll())
         lane.send_signal(sig)
-        lane.wait(30)
+        lane.wait(scaled(30))
         return lane, pid
 
     def stopped(self, turn):
@@ -2301,7 +2301,7 @@ class V1Left(Waits):
         os.chmod(self.claude, 0o755)
         mark = os.path.join(self.tmp, "told")
         lane = self.start(self.box(), die="told", mark=mark)
-        self.assertEqual(lane.wait(30), -9)
+        self.assertEqual(lane.wait(scaled(30)), -9)
         with open(mark) as fh:
             pid = self.mine(int(fh.read()))
         self.assertTrue(self.lives(pid))
@@ -2329,7 +2329,7 @@ class V1Left(Waits):
         self.until(lambda: os.path.exists(said_) and len(looked()) >= 2)
         time.sleep(0.5)
         keeper.stdin.close()        # the lane is gone
-        self.assertEqual(keeper.wait(10), 0)
+        self.assertEqual(keeper.wait(scaled(10)), 0)
         self.assertEqual(looked(), ["4242 0"] * 2)
 
     def test_the_lane_signals_no_stranger_with_a_reaped_childs_number(self):
@@ -2358,7 +2358,7 @@ class V1Left(Waits):
         self.until(lambda: os.path.exists(os.path.join(self.tmp, "deaf")))
         pid = self.mine(self.noted("start", "d.part-1")[4])
         lane.terminate()
-        lane.wait(30)
+        lane.wait(scaled(30))
         # sooner than the watcher's KILL, which comes a grace after the lane's end
         self.until(lambda: not self.lives(pid), mod("run").GRACE_SEC - 2)
 
@@ -2419,8 +2419,8 @@ class K5Waits(Waits):
         for t in watchers:
             t.start()
         for t in watchers:
-            t.join(30)
-        self.assertEqual(lane.wait(20), 0)
+            t.join(scaled(30))
+        self.assertEqual(lane.wait(scaled(20)), 0)
         self.assertIn("- place.wait run=w1-01 label=part-1: waits for a place on box",
                       said_[()][1].splitlines())
         rows = [json.loads(x) for x in said_[("--json",)][1].splitlines()]

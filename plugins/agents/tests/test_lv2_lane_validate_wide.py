@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import test_lv1_lane_validate as T1     # noqa: E402  (lv1's fake lane, bench and runner)
 
 from lane_fixture import check_cmds  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 LV = T1.LV
 host_runner = T1.host_runner
@@ -256,7 +257,7 @@ class CheckTest(Bench):
             with open(path, "w") as fh:
                 json.dump(job, fh)
             p = subprocess.run([os.path.join(self.bin, "agentik"), "agents", "fanout", path, "--dry-run", "--json"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env(), timeout=60)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env(), timeout=scaled(60))
             self.assertEqual(p.returncode, 2, (c, p.stdout))
             self.assertEqual(LV.refusal(p.stderr.decode()), "job.shape", p.stderr)
             self.assertIn("the job's %s is wrong: %s." % (field, why), p.stderr.decode())
@@ -803,7 +804,7 @@ class ReportTest(Bench):
         rc, out, err = self.run_lv("--budget-usd", "50", "--repeat", "1")
         self.assertEqual(rc, 0, err)
         p = subprocess.run([sys.executable, script, "report", self.out], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env=self.env(), timeout=60)
+                           env=self.env(), timeout=scaled(60))
         self.assertEqual(p.returncode, 0, p.stderr.decode())
         for h in NEW_SECTIONS:
             self.assertIn(h, out)

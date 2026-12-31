@@ -29,6 +29,7 @@ from apilane import fanout as F  # noqa: E402
 from apilane import job as J  # noqa: E402
 from apilane import messages as M  # noqa: E402
 from apilane import types as T  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 
 def roots_in(tmp):
@@ -305,7 +306,7 @@ class MonthTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             roots = roots_in(tmp)
             reached = threading.Event()
-            both = threading.Barrier(2, action=reached.set, timeout=10)
+            both = threading.Barrier(2, action=reached.set, timeout=scaled(10))
             flock = fcntl.flock
 
             def together(fd, mode):
@@ -582,7 +583,7 @@ class ShardFloorTest(unittest.TestCase):
             return g
         # n300: no shard ends before every shard has reserved, so the run meets the plan's worst
         # case whatever the load; a shard that ended first gave its room back to the next
-        together = threading.Barrier(len(shards), timeout=10)
+        together = threading.Barrier(len(shards), timeout=scaled(10))
 
         def shard(*a, **k):
             together.wait()

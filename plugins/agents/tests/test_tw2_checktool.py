@@ -310,14 +310,14 @@ class CancelTest(Lane):
         go, done = self.blocking()
         request(self.dir, 1)
         self.serve.tick()
-        self.assertTrue(go.wait(5))
+        self.assertTrue(go.wait(scaled(5)))
         self.cancel(1, "other")       # a cancel without the request's nonce ends nothing
         self.serve.tick()
         self.assertFalse(done.wait(0.3))
         self.cancel(1)
         self.serve.tick()
-        self.assertTrue(done.wait(5))
-        self.serve.thread.join(5)
+        self.assertTrue(done.wait(scaled(5)))
+        self.serve.thread.join(scaled(5))
         self.assertIsNone(response(self.dir, 1))
         self.assertEqual((self.serve.expected, self.serve.calls), (2, 1))
         self.serve.work = lambda idx, stop, n, *a: (self.ran.append(idx), ("ran", False))[1]
@@ -352,10 +352,10 @@ class CancelTest(Lane):
         srv.hear()
         srv.say({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                  "params": {"name": "check", "arguments": {"commands": [0]}}})
-        self.assertTrue(go.wait(10))
+        self.assertTrue(go.wait(scaled(10)))
         srv.say({"jsonrpc": "2.0", "method": "notifications/cancelled",
                  "params": {"requestId": 5, "reason": "timed out"}})
-        self.assertTrue(done.wait(5))
+        self.assertTrue(done.wait(scaled(5)))
         self.assertTrue(wait_for(lambda: not self.serve.thread.is_alive()))
         self.assertIsNone(response(self.dir, 1))
         self.serve.work = lambda idx, stop, n, *a: (self.ran.append(idx), ("ran", False))[1]
@@ -472,14 +472,14 @@ class StepTest(Lane):
         self.serve.work = work
         request(self.dir, 1)
         self.serve.tick()
-        self.assertTrue(go.wait(5))
+        self.assertTrue(go.wait(scaled(5)))
         put(self.dir, "cancel-1.json", json.dumps({"n": 1, "nonce": "n0"}))
         self.serve.tick()
         request(self.dir, 2)
         self.serve.tick()
         self.assertEqual(response(self.dir, 2)["text"], "refused: busy: a cancelled check of "
                          "yours is being ended; call again shortly")
-        self.assertTrue(done.wait(5))
+        self.assertTrue(done.wait(scaled(5)))
 
 
 # -- n181 --------------------------------------------------------------------------------------

@@ -68,7 +68,7 @@ def read(name):
 def sandbox_applies():
     try:
         return subprocess.run(SANDBOX + ["/usr/bin/true"], capture_output=True,
-                              timeout=30).returncode == 0
+                              timeout=scaled(30)).returncode == 0
     except OSError:
         return False
 
@@ -175,7 +175,7 @@ class Plug(unittest.TestCase):
     def run_a(self, *argv, **extra):
         start, before = time.monotonic(), self.child_cpu()
         run = subprocess.run(SANDBOX + [A, *argv], cwd=self.t, env=self.env(**extra),
-                             capture_output=True, timeout=60)
+                             capture_output=True, timeout=scaled(60))
         run.seconds, run.cpu = time.monotonic() - start, self.child_cpu() - before
         return run
 
@@ -243,7 +243,7 @@ class Plug(unittest.TestCase):
         run = subprocess.run(SANDBOX + [sys.executable, "-c", R9_WRAPPER, self.home, sys.executable,
                                         os.path.join(LIB, "agents_plug.py"), "0.0.0-test",
                                         "describe", "config", "--json"],
-                             cwd=self.t, env=env, capture_output=True, timeout=60)
+                             cwd=self.t, env=env, capture_output=True, timeout=scaled(60))
         self.assertEqual(run.returncode, 0, run.stderr[-400:])
         doc = json.loads(run.stdout.decode("utf-8"))
         by = self.by_key(doc)
@@ -488,8 +488,8 @@ done < "$1/local-settings.tsv"
     # 7
     def test_7_route_check_json(self):
         argv = SANDBOX + [sys.executable, os.path.join(LIB, "agentroute"), "--check"]
-        text = subprocess.run(argv, env=self.env(), capture_output=True, timeout=60)
-        run = subprocess.run(argv + ["--json"], env=self.env(), capture_output=True, timeout=60)
+        text = subprocess.run(argv, env=self.env(), capture_output=True, timeout=scaled(60))
+        run = subprocess.run(argv + ["--json"], env=self.env(), capture_output=True, timeout=scaled(60))
         doc = self.answer(run, text.returncode)
         self.assertEqual(set(doc), {"ok", "rows"})
         self.assertIs(doc["ok"], text.returncode == 0)
@@ -706,7 +706,7 @@ done < "$1/local-settings.tsv"
                 with self.subTest(broken=broken is not None, argv=argv):
                     run = subprocess.run(SANDBOX + [os.path.join(copy, "lib", "agentik-agents")]
                                          + argv, cwd=self.t, env=self.env(), capture_output=True,
-                                         timeout=60)
+                                         timeout=scaled(60))
                     doc = self.strict(run, 2)
                     self.assertEqual((doc["schema"], doc["ok"], doc["error"]["code"]),
                                      ("agentik.%s/1" % schema, False, "unreadable"))
@@ -726,7 +726,7 @@ done < "$1/local-settings.tsv"
             handle.write('raise RuntimeError("made-up")\n' + body)
         run = subprocess.run(SANDBOX + [os.path.join(copy, "lib", "agentik-agents"), "doctor"],
                              cwd=self.t, env=self.env(AGENTROUTE_LISTEN="127.0.0.1:9"),
-                             capture_output=True, timeout=60)
+                             capture_output=True, timeout=scaled(60))
         self.assertEqual(run.returncode, 0, run.stderr)
         out = run.stdout.decode()
         self.assertNotIn("no local lane is set up here", out)
@@ -984,7 +984,7 @@ done < "$1/local-settings.tsv"
         if argv[0] == sys.executable:
             argv = [self.shim] + argv[1:]
         return subprocess.run(LOOPBACK + argv, cwd=self.t, env=self.env(**extra),
-                              capture_output=True, timeout=60)
+                              capture_output=True, timeout=scaled(60))
 
     def answering(self, status):
         """A listener on a loopback port that answers every request with `status`."""

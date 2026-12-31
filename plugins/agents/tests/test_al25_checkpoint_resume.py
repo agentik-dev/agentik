@@ -34,6 +34,7 @@ from apilane import job as J  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
 from apilane import resume as RES  # noqa: E402
 from apilane import write as W  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 sh, put, obj = al21b.sh, al21b.put, al21b.obj
 FAIL_ONCE = "test -f fixed.txt"
@@ -682,7 +683,7 @@ def bounded(test, fn, unblock, sec=1.0):
     th.join(sec)
     if th.is_alive():
         unblock()
-        th.join(5)
+        th.join(scaled(5))
         test.fail("waited past %s s on a FIFO" % sec)
     return box.get("got")
 

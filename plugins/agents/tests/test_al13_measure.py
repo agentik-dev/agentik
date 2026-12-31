@@ -20,6 +20,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+from _timing import scaled
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -305,12 +306,12 @@ class Base(unittest.TestCase):
         return {"PATH": path or "/usr/bin:/bin", "HOME": self.home, "TMPDIR": self.tmp,
                 "LC_ALL": "C", "TZ": "UTC"}
 
-    def measure(self, *args, env=None, timeout=300):
+    def measure(self, *args, env=None, timeout=scaled(300)):
         return subprocess.run([sys.executable, MEASURE] + list(args), env=env or self.env(),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                               stdin=subprocess.DEVNULL, timeout=timeout)
 
-    def pair(self, lane_mode, old_mode, *more, timeout=300):
+    def pair(self, lane_mode, old_mode, *more, timeout=scaled(300)):
         lane, lout = self.stand(lane_mode)
         old, oout = self.stand(old_mode)
         got = self.measure("--lane", lane, "--old", old, *more, timeout=timeout)
@@ -548,13 +549,13 @@ class CleanTest(Base):
                                  "--only", "wall", "--repeat", "1"], env=self.env(),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         started = os.path.join(lout, "started")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + scaled(60)
         while not os.path.exists(started) and time.monotonic() < deadline and proc.poll() is None:
             time.sleep(0.05)
         self.assertTrue(os.path.exists(started), proc.poll())
         self.assertNotEqual(os.listdir(self.tmp), [])
         proc.send_signal(signal.SIGTERM)
-        out, err = proc.communicate(timeout=60)
+        out, err = proc.communicate(timeout=scaled(60))
         self.assertEqual(proc.returncode, 128 + signal.SIGTERM, err)
         self.assertEqual(out, "")
         self.assertLeftClean()
@@ -581,7 +582,7 @@ class LaneAdapterTest(Base):
         env, out = self.lane_env("ok")
         job = json.dumps(self.job())
         got = subprocess.run([sys.executable, LANE], input=job, env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, timeout=60)
+                             stderr=subprocess.PIPE, text=True, timeout=scaled(60))
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertIn("the plan, as progress", got.stderr)
         with open(os.path.join(out, "job.json")) as fh:
@@ -605,7 +606,7 @@ class LaneAdapterTest(Base):
         """Line 9: the verb exiting 2 is an object with `error: tool`; on the card, `(tool)`."""
         env, _out = self.lane_env("off")
         got = subprocess.run([sys.executable, LANE], input=json.dumps(self.job()), env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=scaled(60))
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertEqual(json.loads(got.stdout)["error"], "tool")
         wrapped = os.path.join(self.t, "measure-lane")
@@ -753,7 +754,7 @@ class AdapterPathTest(Base):
         got = subprocess.run([sys.executable, MEASURE, "--lane", "adx", "--old", old, "--budget-usd", "1",
                               "--only", "wall", "--repeat", "1"], cwd=here,
                              env=self.env(pathbin + ":/usr/bin:/bin"), stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL, timeout=300)
+                             stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL, timeout=scaled(300))
         self.assertEqual(got.returncode, 0, got.stderr)
         r = rows(got.stdout)
         self.assertEqual(r["wall outside"], ["held", "held", "same"])
@@ -914,7 +915,7 @@ class ResultTest(Base):
         1,000,000: each job `shape`, the other side whole, exit 0."""
         for mode in ("relative", "bigspent", "longsec", "fifo"):
             with self.subTest(mode=mode):
-                got, _l, _o = self.pair(mode, "honest", "--budget-usd", "1", "--repeat", "1", timeout=60)
+                got, _l, _o = self.pair(mode, "honest", "--budget-usd", "1", "--repeat", "1", timeout=scaled(60))
                 self.assertEqual(got.returncode, 0, (mode, got.stderr))
                 r = rows(got.stdout)
                 self.assertEqual(r["failed jobs"], ["3 (shape)", "0", "lane worse"], mode)
@@ -952,7 +953,7 @@ class CanaryTest(Base):
             fh.write(PINNED % {"measure": MEASURE})
         return subprocess.run([sys.executable, runner, json.dumps(names)] + list(args), env=self.env(),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                              stdin=subprocess.DEVNULL, timeout=300)
+                              stdin=subprocess.DEVNULL, timeout=scaled(300))
 
     def test_x8_a_name_that_exists_is_never_removed(self):
         """X8 (F8): the home's folder name taken: the script picks another, keeps the one it found,
