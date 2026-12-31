@@ -506,3 +506,12 @@ Run `respeak-check.sh --verify HEAD` before you keep an edit. The verifier treat
 intact. In Python, edit comments and leave strings alone. A change to protected
 content exits 1. If the verifier cannot read or parse the input, it exits 2.
 Fix the input and run the check again.
+
+## Compare saved drafts
+
+Run `agentik-respeak measure draft.md --json --review shared --genre guide --audience beginners`.
+Use the same brief and include file for Claude or AGY (`RESPEAK_RUNNER=claude` or `agy`) and a saved Codex draft.
+Codex drafts enter at measurement. Compare shared reports only when their policy digests match.
+Keep `--review effective` private. It includes personal settings.
+Give each judge the draft, brief and shared report. Save the completed `review` object and repeat the command with `--judgment FILE`.
+See `respeak-measure.py --help` for fields. Verify facts and test reader success separately. Review never edits a file or changes a gate.
