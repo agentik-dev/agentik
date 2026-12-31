@@ -153,6 +153,14 @@ def _open(p: Path, flags: int) -> int | None:
     return None
 
 
+def _no_file(p: Path) -> bool:
+    """Whether what stands at `p` is a link, a folder or any other entry but a regular file."""
+    try:
+        return not stat.S_ISREG(os.lstat(p).st_mode)
+    except OSError:
+        return False
+
+
 def _hold(root, t: str, sid: str, sleep, env) -> int | None:
     """The box's lock, taken, its holder written in it; None where another holds it. It is tried
     three times, since `armed` holds it for a moment while it asks."""
@@ -352,7 +360,7 @@ def _wake(root, t: str, sid: str, now: float, there) -> int:
     if not ready or not there():
         return 0                            # nothing to record: no lock is taken, nothing made
     fd = hold(root, t)
-    if fd is None:
+    if fd is None and not _no_file(lines.box(root, t) / WAKES / USED):
         return 0                            # another sender is between its read and its record
     try:
         # Read again under the lock, which spans this read and the record (design/71 section 5).
@@ -362,7 +370,8 @@ def _wake(root, t: str, sid: str, now: float, there) -> int:
         ids = ready + _takable(rest, t)
         return len(ids) if record(root, t, sid, now, ids, here) else 0
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _takable(found, t: str) -> list:

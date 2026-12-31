@@ -176,6 +176,21 @@ def test_a_lock_that_is_no_file_means_no_offer(sup, two, kind):
     assert sup.poll() is None and not sup.fx.queued
 
 
+@pytest.mark.parametrize("kind", ["none", "link", "folder", "pipe"])
+def test_a_lock_that_is_no_file_does_not_end_a_claude_waiters_wakes(two, plain, kind):
+    """Review 3, F3: the waiter goes on without the lock, as before there was one."""
+    a, b = two
+    send(b, a)
+    t, now = str(a.resolve()), time.time() + 120
+    d = lines.box(state(), t) / waiter.WAKES
+    d.mkdir(exist_ok=True)
+    lock = d / waiter.USED
+    {"none": lambda: None, "link": lambda: lock.symlink_to(d / "elsewhere"),
+     "folder": lock.mkdir, "pipe": lambda: os.mkfifo(lock)}[kind]()
+    looks = [waiter._wake(state(), t, T2, now + 30 * i, lambda: True) for i in range(5)]
+    assert looks == [1, 0, 0, 0, 0] and not (d / "elsewhere").exists()
+
+
 def test_a_fifth_wake_in_an_hour_is_not_offered(sup, two):
     a, b = two
     now = time.time() + 120
