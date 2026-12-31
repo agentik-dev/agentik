@@ -56,7 +56,8 @@ PROMPT_MAX = 16384
 # R3: METER's bound. A new rule replaces an old one in METER or goes in the session rules,
 # never on the end of this text.
 METER_MAX = 700
-METER = ("Your charter gives the goal, the limits and the next act: follow it. A limit or a wait in "
+METER = ("On an inbox change, check prior replies and handle new requests promptly. "
+         "Your charter gives the goal, the limits and the next act: follow it. A limit or a wait in "
          "it covers only the item it names. When the next act cannot move, take the next item of "
          "the build order that can. End the turn only when none can, and name what each one waits "
          "for. The owner authorizes messages between their sessions, and work they ask for within "

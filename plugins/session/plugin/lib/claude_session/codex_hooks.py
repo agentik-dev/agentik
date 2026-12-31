@@ -255,6 +255,18 @@ def handle(event, payload, env):
             # their context and let the next hook retry the missing observation.
             if event not in ("SessionStart", "UserPromptSubmit"):
                 raise
+    # A failed guard stamp denies the tool. Only remember a reminder
+    # once all mandatory writes for this call have succeeded.
+    if (event == "PreToolUse" and not probe and not context and not code
+            and not raw.get("hookSpecificOutput", {}).get("permissionDecision")):
+        from . import line_inbox
+        try:
+            hint = line_inbox.active_hint(payload, env, folder)
+            if hint:
+                return output(event, raw, hint)
+        except Exception:
+            # An unavailable inbox must not change the guard or consume the request.
+            pass
     return result
 
 

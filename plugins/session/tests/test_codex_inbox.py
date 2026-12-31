@@ -133,7 +133,7 @@ def test_text_only_status_and_footer_then_reply(repos, tmp_path, monkeypatch, ca
         out = capsys.readouterr().out
         assert "CHECKPOINT: 85%" in out and "line inbox" in out and "private" not in out
         assert "1 text" in out and ("1 reply" in out) == (n == 2)
-        assert "line list" in out and "answer each request between items" in out
+        assert "line list" in out and "line list --closed --json now" in out
         assert "authorized" not in out and "receipt is optional" in out
         assert cli.main(["status", "--host", "codex", "--json"]) == 0
         status = json.loads(capsys.readouterr().out)

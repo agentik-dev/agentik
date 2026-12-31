@@ -29,17 +29,17 @@ def _entries(folder):
         return
 
 
-def _read(path):
+def _read(path, *, limit=lines._SIDE):
     """Skip invalid pointers but propagate permission failures to the caller."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return None
-            raw = store.read_up_to(fd, lines._SIDE + 1)
+            raw = store.read_up_to(fd, limit + 1)
         finally:
             os.close(fd)
-        if len(raw) <= lines._SIDE:
+        if len(raw) <= limit:
             doc = json.loads(raw)
             if isinstance(doc, dict):
                 return doc
@@ -48,14 +48,14 @@ def _read(path):
     return None
 
 
-def snapshot(root, checkout, sid):
+def snapshot(root, checkout, sid, *, waiting_only=False):
     """Return local IDs and states only. Neither claim nor open any pointer."""
     box = lines.box(root, checkout)
     if box.parent.is_symlink():
         raise lines.Refused("line inbox: unsafe inbox directory")
     rows = {}
     now = time.time()
-    for folder in lines.OPEN:
+    for folder in (("",) if waiting_only else lines.OPEN):
         for p in _entries(box / folder):
             try:
                 st = p.lstat()
@@ -77,6 +77,40 @@ def snapshot(root, checkout, sid):
                 kind = "request"
             rows[p.stem] = (state, kind, lines._sent_at(p, ptr, now) or 0)
     return rows
+
+
+def active_hint(payload, env, folder):
+    """Offer a count-free reminder on arrival. Never claim a message or grant permission."""
+    import fcntl
+
+    if env.get("AGENTIK_PRIVATE_ASSIGNMENT"):
+        return ""
+    checkout = lines.taker(payload, env)
+    if not checkout:
+        return ""
+    root = resolver.state_dir(env)
+    # Only new pointers are interesting during work. Skip the printed history.
+    if not lines.box(root, checkout).is_dir():
+        return ""
+    key = [checkout, env.get("AGENTIK_CHAIN"), env.get("AGENTIK_CHAIN_GEN")]
+    path = folder / "codex-inbox-hint.json"
+    fd = os.open(str(path) + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rows = snapshot(root, checkout, payload["session_id"], waiting_only=True)
+        current = sorted(lid for lid, row in rows.items() if row[0] == "waiting")
+        if not current:
+            return ""
+        previous = _read(path, limit=MAX_ENTRIES * 18 + 8192) or {}
+        known = previous.get("ids", []) if previous.get("key") == key else []
+        if (isinstance(known, list) and all(isinstance(v, str) for v in known)
+                and not set(current).difference(known)):
+            return ""
+        store._write_private(path, json.dumps(dict(key=key, ids=current)))
+        return ("Inbox changed. Run `agentik session line inbox` now. "
+                "Check send history before replying. Keep owner limits.")
+    finally:
+        os.close(fd)
 
 
 def cursor(checkout, rows):
@@ -145,7 +179,7 @@ def summary(env, cwd, sid, *, compact=False):
                 + (f", {aside} set aside" if aside else "")
                 + (f", {texts} text" + ("s" if texts > 1 else "") if texts else "")
                 + (f", {replies} " + ("replies" if replies > 1 else "reply") if replies else "")
-                + f". Run {lines.LIST} and answer each request between items; a receipt "
+                + f". Run {lines.LIST} --closed --json now. Check prior replies. A receipt "
                 + f"is optional. Check changes with {COMMAND}.")
     except (OSError, ValueError, TypeError, lines.Refused):
         return None if compact else "lines: inbox unavailable, check " + lines.LIST
