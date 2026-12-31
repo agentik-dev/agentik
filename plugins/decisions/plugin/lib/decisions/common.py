@@ -8,12 +8,13 @@ import json
 import os
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+from . import proc
 
 __all__ = ["Refusal", "bounded", "bounded_err", "git_top", "read_text", "write_text", "commit_texts", "held",
            "keeps_crlf", "disk_text", "on_disk", "records_of", "records_answer", "records_repo", "records_reset",
@@ -108,19 +109,7 @@ def git_memo():
 def bounded_err(argv, timeout, **kwargs):
     """(returncode, stdout, stderr) of `argv`, bounded as `bounded` is; a byte that is
     not UTF-8 reads as U+FFFD, so a child's output never raises."""
-    child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, encoding="utf-8", errors="replace",
-                             start_new_session=True, **kwargs)
-    try:
-        out, err = child.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        child.communicate()
-        raise
-    return child.returncode, out, err
+    return proc.collect(proc.start(argv, **kwargs), timeout)
 
 
 def git_top(cwd):
@@ -333,24 +322,11 @@ def records_answer(folder):
 
 def _start(argv, **kwargs):
     """A child started as `bounded_err` starts one, in its own session."""
-    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace",
-                            start_new_session=True, **kwargs)
+    return proc.start(argv, **kwargs)
 
 
 def _collect(child, timeout):
-    """(returncode, stdout) of a started child within `timeout`; past it the child is killed
-    with its group, reaped, and `subprocess.TimeoutExpired` propagates."""
-    try:
-        out, _ = child.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        child.communicate()
-        raise
-    return child.returncode, out
+    return proc.collect(child, timeout)[:2]
 
 
 def records_prime(folders):
@@ -395,11 +371,7 @@ def records_prime(folders):
             started.pop(0)
     finally:
         for _, child, _ in started:  # an interrupt leaves no child behind
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            child.communicate()
+            proc.stop(child)
 
 
 def records_repo(folder):

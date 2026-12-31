@@ -1194,20 +1194,18 @@ def _preferences_home(path, verb):
 
 
 def list_gates(path, err, verb, preferences=False):
-    """R8: [(target, list or None)] of `gate_targets`, each through `render.list_gate`, the
+    """R8: [(target, list or None)] of `gate_targets`, through `render.list_gates`, the
     folder layer's relative to the ledger's folder. b3 R1: `preferences`, for `render`,
     `accept` and `prefer`, adds the two preference files, the folder layer's relative to
     the records folder."""
     from . import render
     base = os.path.dirname(os.path.abspath(path))
-    listed = [(target, render.list_gate(target, err, verb, base=base))
-              for target in gate_targets(path)]
+    targets = [(target, base) for target in gate_targets(path)]
     home = _preferences_home(path, verb) if preferences else None
     if home is not None:
         from .format2_prefs import paths  # format2_prefs imports this module
-        listed.extend((target, render.list_gate(target, err, verb, base=home))
-                      for target in paths(home))
-    return listed
+        targets.extend((target, home) for target in paths(home))
+    return render.list_gates(targets, err, verb)
 
 
 def next_number(path):

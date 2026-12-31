@@ -63,11 +63,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 
 from . import questions
 from .ask import LOCK, NEW_WAIT
-from .common import (GIT_TIMEOUT, Refusal, bounded, commit_texts, disk_text, held, keeps_crlf,
+from .common import (GIT_TIMEOUT, Refusal, bounded, commit_texts, disk_text, flocked, held, keeps_crlf,
                      on_disk, read_text, records_of, write_text, TEMP_PREFIX)
 from .ledger import (DATE, IN_FORCE, READ_FORMAT, TREE_SESSION, amended, display,
                      final_parenthetical, folded, format_of, is_every, is_tree, lint, load,
@@ -432,28 +433,63 @@ def list_gate(target, err=None, verb="render", base=None):
     is listed in `base`'s list, relative to `base`; `target` may be a glob, written as
     spelled. Never raises: a list it cannot write is one warning on `err` (r1 F2). Returns
     the list written, or None."""
-    gates = None
-    try:
-        found = _gate_line(target, base)
-        if found is None:
-            return None
-        gates, line = found
-        old = read_text(gates) if os.path.exists(gates) else None
-        if old is not None and line in (l.strip() for l in old.splitlines()):
-            return None
-        text = GATES_HEAD if old is None else (old if old.endswith("\n") or not old
-                                               else old + "\n")
-        os.makedirs(os.path.dirname(gates), exist_ok=True)
-        write_text(gates, text + line + "\n")
-        return gates
-    except (OSError, ValueError, Refusal) as why:
-        # n81: target and list are spelled one way, by real path under the home folder's real
-        # path; a line that could not be made names the target once
+    return list_gates([(target, base)], err, verb)[0][1]
+
+
+def list_gates(targets, err=None, verb="render"):
+    """Add (target, base) pairs to their respective lists, once per file.
+    Report only newly added paths, in the same order as the input."""
+    listed, groups = [], {}
+
+    def warn_unlisted(target, gates, why):
         what = ("%s cannot be written" % _spelled(gates) if gates is not None
                 else "its line cannot be resolved")
         (err or sys.stderr).write("%s: warning: %s is not listed: %s (%s)\n"
                                   % (verb, _spelled(target), what, why))
-        return None
+
+    for index, (target, base) in enumerate(targets):
+        listed.append((target, None))
+        try:
+            found = _gate_line(target, base)
+            if found is not None:
+                gates, line = found
+                groups.setdefault(gates, []).append((index, line))
+        except (OSError, ValueError, Refusal) as exc:
+            warn_unlisted(target, None, exc)
+    for gates, entries in groups.items():
+        try:
+            for index in _extend_gates(gates, entries):
+                listed[index] = (listed[index][0], gates)
+        except (OSError, ValueError, Refusal) as exc:
+            for index, _ in entries:
+                warn_unlisted(listed[index][0], gates, exc)
+    return listed
+
+
+def _extend_gates(gates, entries):
+    """Serialize cooperating writers on the directory, which survives the rename."""
+    folder = os.path.dirname(gates)
+    os.makedirs(folder, exist_ok=True)
+    fd = os.open(os.path.dirname(os.path.realpath(gates)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = time.monotonic() + NEW_WAIT
+        while not flocked(fd):
+            if time.monotonic() >= deadline:
+                raise Refusal("another writer holds the edit-gates folder")
+            time.sleep(0.05)
+        old = read_text(gates) if os.path.exists(gates) else GATES_HEAD
+        seen = {line.strip() for line in old.splitlines()}
+        added = {}
+        for index, line in entries:
+            if line not in seen:
+                added[index] = line
+                seen.add(line)
+        if added:
+            prefix = old + "\n" if old and not old.endswith("\n") else old
+            write_text(gates, prefix + "".join(line + "\n" for line in added.values()))
+        return added.keys()
+    finally:
+        os.close(fd)
 
 
 def gate_said(out, verb, listed):
