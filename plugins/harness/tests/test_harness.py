@@ -134,6 +134,52 @@ block: |- # note
         self.assertEqual(parsed["items"], ["a # b", 'c", # still c', "d's # name", "plain"])
         self.assertEqual(parsed["block"], "# literal")
 
+    def test_guard_texts_read_as_the_base_reads_them(self):
+        # A guard or vocabulary pattern that worked keeps its meaning: regex escapes stay text,
+        # an exponent stays a string, and every key of a list item is kept.
+        cases = {
+            "F1 word boundary": ('  - id: a\n    deny_pattern: "\\bgit\\s+push\\b"\n',
+                                 [{"id": "a", "deny_pattern": r"\bgit\s+push\b"}]),
+            "F1 form feed": ('  - deny_pattern: "a\\fb"\n', [{"deny_pattern": r"a\fb"}]),
+            "F1 ascii unicode": ('  - deny_pattern: "a\\u002eb"\n', [{"deny_pattern": r"a\u002eb"}]),
+            "F1 decoded once": ('  - deny_pattern: "C:\\\\new\\ttab\\r\\u00e9\\u0007\\"q"\n',
+                                [{"deny_pattern": 'C:\\new\ttab\r\u00e9\x07"q'}]),
+            "F2 exponent": ("  - deny_pattern: 1e3\n  - deny_pattern: 2E5\n  - deny_pattern: 1.5\n",
+                            [{"deny_pattern": "1e3"}, {"deny_pattern": "2E5"}, {"deny_pattern": 1.5}]),
+            "F5 wide dash": ("  -   id: a\n      deny_pattern: foo\n",
+                             [{"id": "a", "deny_pattern": "foo"}]),
+            "F6 deep key": ("  - id: a\n      deny_pattern: foo\n",
+                            [{"id": "a", "deny_pattern": "foo"}]),
+            "F7 no space": ("  - deny_pattern:foo\n    id: a\n", [{"deny_pattern": "foo", "id": "a"}]),
+            "F8 empty item": ("  - deny_pattern: x\n    hosts: [a, , b]\n",
+                              [{"deny_pattern": "x", "hosts": ["a", "b"]}]),
+            "F9 late quote": ("  - id: a\n    deny_pattern: it 's #x\n    reason: b\n",
+                              [{"id": "a", "deny_pattern": "it 's", "reason": "b"}]),
+            "plain": ("  - id: a\n    deny_pattern: git push # note\n    reason: no\n",
+                      [{"id": "a", "deny_pattern": "git push", "reason": "no"}]),
+            "single quoted": ("  - deny_pattern: '\\bgit''s'\n", [{"deny_pattern": "\\bgit's"}]),
+            "quoted then comment": ('  - deny_pattern: "\\bgit" # note\n', [{"deny_pattern": r"\bgit"}]),
+            "block": ("  - id: a\n    deny_pattern: |-\n      \\bgit\\s+push\n", None),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                guards = parse_yaml("command_guards:\n" + text)["command_guards"]
+                if expected is None:
+                    self.assertEqual(guards[0]["deny_pattern"], r"\bgit\s+push")
+                else:
+                    self.assertEqual(guards, expected)
+        vocab = parse_yaml('retired:\n  - pattern: "\\bsitting\\b"\n    why: x\n')
+        self.assertEqual(vocab["retired"], [{"pattern": r"\bsitting\b", "why": "x"}])
+
+    def test_dump_writes_what_the_base_number_and_escape_rules_read_back(self):
+        for value in ("a\bb\fc", "\\b\\u0041", 1e16, -2.5e-07, 3.0, "1e3"):
+            with self.subTest(value=value):
+                source = {"scalar": value, "items": [value, "tail"]}
+                text = dump_yaml(source)
+                self.assertEqual(parse_yaml(text), source)
+        self.assertIn('"a\\u0008b\\u000cc"', dump_yaml({"s": "a\bb\fc"}))
+        self.assertEqual(dump_yaml({"f": 1e-05}), "f: 1.0e-05\n")
+
     def test_yaml_scalar_round_trips(self):
         for value in ("", "true", "false", "Null", "null", "~", "007", "42", "1.5", "1e-05",
                       " x", "x ", "a,b", ">", "'quoted'", r"C:\new", r"\token", "a\tb\nc",
@@ -543,6 +589,25 @@ class HooksContractTest(HarnessBase):
             },
         )
         self.assertEqual(allowed["decision"], "allow")
+
+    def test_hook_verb_denies_git_push_for_guards_the_base_read(self):
+        guards = {
+            "F1": 'command_guards:\n  - deny_pattern: "\\bgit\\s+push\\b"\n    reason: "No push."\n',
+            "F5": "command_guards:\n  -   deny_pattern: git\\s+push\n      reason: No push.\n",
+        }
+        for name, text in guards.items():
+            with self.subTest(name):
+                self.write(os.path.join(self.repo, ".agentik", "config.yaml"), text)
+                for command, decision in (("git push origin main", "deny"), ("git status", "allow")):
+                    payload = {"cwd": self.repo,
+                               "toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
+                    with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                        rc, out, err = self.run_cli("hook", "--host", "agy", "PreToolUse")
+                    self.assertEqual(rc, 0, err)
+                    reply = json.loads(out)
+                    self.assertEqual(reply["decision"], decision, command)
+                    if decision == "deny":
+                        self.assertIn("No push.", reply["reason"])
 
     def test_stop_hook_prevents_continuation_loops(self):
         resp = handle_hook_event("Stop", {"continuationActive": True, "cwd": self.repo})

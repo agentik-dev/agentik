@@ -114,40 +114,82 @@ class YamlError(ValueError):
     """An invalid preference or vocabulary file."""
 
 
-def _outside_quotes(text, delimiter):
-    """Offsets of list separators or comment starts in the supported subset."""
-    quote = None
-    i = 0
+def _quote_end(text, start):
+    """Offset of the quote that closes the one at `start`, or -1."""
+    quote = text[start]
+    i = start + 1
     while i < len(text):
         ch = text[i]
-        if quote:
-            if ch == "\\" and quote == '"':
-                i += 1
-            elif ch == quote:
-                if quote == "'" and text[i + 1:i + 2] == "'":
-                    i += 1
-                else:
-                    quote = None
-        elif ch in "'\"" and (not i or text[i - 1] in " [,:\t"):
-            quote = ch
-        elif ch == delimiter and (delimiter != "#" or not i or text[i - 1].isspace()):
+        if ch == "\\" and quote == '"':
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "'" and text[i + 1:i + 2] == "'":
+                i += 2
+                continue
+            return i
+        i += 1
+    return -1
+
+
+def _list_marks(body, delimiter):
+    """Offsets of `delimiter` in an inline list's text outside its quoted items.
+
+    A quote opens only where an item begins, so an apostrophe inside a plain item is text.
+    A comment mark is `#` after a space, as in a plain value.
+    """
+    i, item_start = 0, True
+    while i < len(body):
+        ch = body[i]
+        if item_start and ch in "'\"":
+            end = _quote_end(body, i)
+            if end < 0 and delimiter != "#":
+                return  # an unclosed quote holds the rest of the list, as before
+            if end < 0:
+                end = i
+            i, item_start = end + 1, False
+            continue
+        if ch == delimiter and (delimiter != "#" or (i and body[i - 1] == " ")):
             yield i
+        if ch in "[,":
+            item_start = True
+        elif not ch.isspace():
+            item_start = False
         i += 1
 
 
-_ESCAPES = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\nrtbf])')
+# The base reader's escapes, decoded once, plus \r and \uXXXX. A \uXXXX of a printable ASCII
+# character and every other escape (\b, \f, \s, \d) stay text, so a regex keeps its meaning.
+_ESCAPES = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\nrt])')
+
+
+def _unescape(match):
+    text = match[0]
+    if text[1] == "u" and " " <= chr(int(text[2:], 16)) <= "~":
+        return text
+    return json.loads('"' + text + '"')
 
 
 def _parse_scalar(raw):
     s = raw.strip()
     if not s:
         return None
+    if s[0] in ("'", '"'):
+        # A comment after a closing quote is not part of the value.
+        end = _quote_end(s, 0)
+        if 0 < end < len(s) - 1 and s[end + 1].isspace() and s[end + 1:].lstrip().startswith("#"):
+            s = s[:end + 1]
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
         inner = s[1:-1]
         if s[0] == "'":
             return inner.replace("''", "'")
-        # Decode supported escapes once. Keep unknown regex escapes literal.
-        return _ESCAPES.sub(lambda match: json.loads('"' + match[0] + '"'), inner)
+        return _ESCAPES.sub(_unescape, inner)
+    if s.startswith("["):
+        cut = next(_list_marks(s, "#"), None)
+        if cut is not None:
+            s = s[:cut].rstrip()
+    elif " #" in s:
+        s = s.split(" #", 1)[0].rstrip()
     if s in ("true", "True"):
         return True
     if s in ("false", "False"):
@@ -161,7 +203,7 @@ def _parse_scalar(raw):
     try:
         if s.isdigit() or (s.startswith("-") and s[1:].isdigit()):
             return int(s)
-        if "." in s or "e" in s.lower():
+        if "." in s:
             return float(s)
     except ValueError:
         pass
@@ -170,16 +212,17 @@ def _parse_scalar(raw):
 
 def _parse_inline_list(raw):
     body = raw.strip()[1:-1].strip()
-    if not body:
-        return []
-    start = 0
-    out = []
-    for end in _outside_quotes(body, ","):
-        out.append(_parse_scalar(body[start:end]))
+    out, start = [], 0
+    for end in list(_list_marks(body, ",")) + [len(body)]:
+        item = body[start:end].strip()
+        if item:
+            out.append(_parse_scalar(item))
         start = end + 1
-    if body[start:].strip():
-        out.append(_parse_scalar(body[start:]))
     return out
+
+
+# A key's block scalar header may carry a comment (`key: |- # note`).
+_BLOCK_HEADER = re.compile(r"([|>]-?)\s+#")
 
 
 def _strip_lines(text):
@@ -193,8 +236,7 @@ def _strip_lines(text):
             i += 1
             continue
         indent = len(raw) - len(raw.lstrip(" "))
-        comment = next(_outside_quotes(stripped, "#"), len(stripped))
-        out.append((indent, stripped[:comment].rstrip(), i))
+        out.append((indent, stripped, i))
         i += 1
     return out, lines
 
@@ -257,6 +299,9 @@ def _parse_map(tokens, pos, map_indent, raw_lines):
         rest = rest.strip()
         if rest and rest.startswith("#"):
             rest = ""
+        header = _BLOCK_HEADER.match(rest)
+        if header:
+            rest = header[1]
         if rest in ("|", "|-", ">", ">-"):
             val, next_raw = _collect_block_scalar(raw_lines, line_idx, indent, rest)
             result[key] = val
@@ -297,14 +342,14 @@ def _parse_seq(tokens, pos, seq_indent, raw_lines):
         # Check whether `- key: val` opens an inline mapping item.
         if ":" in after and not (after.startswith("'") or after.startswith('"')):
             k_raw, sep, v_raw = after.partition(":")
-            if sep and (not v_raw or v_raw[0].isspace()) and " " not in k_raw.strip():
+            if sep and " " not in k_raw.strip():
                 k = str(_parse_scalar(k_raw))
                 v_str = v_raw.strip()
                 if v_str and v_str.startswith("#"):
                     v_str = ""
                 item = {}
                 if v_str in ("|", "|-", ">", ">-"):
-                    val, next_raw = _collect_block_scalar(raw_lines, line_idx, seq_indent + 2, v_str)
+                    val, next_raw = _collect_block_scalar(raw_lines, line_idx, seq_indent, v_str)
                     item[k] = val
                     pos += 1
                     while pos < len(tokens) and tokens[pos][2] < next_raw:
@@ -327,7 +372,7 @@ def _parse_seq(tokens, pos, seq_indent, raw_lines):
                     item[k] = _parse_scalar(v_str)
                     pos += 1
                 if pos < len(tokens) and tokens[pos][0] > seq_indent:
-                    extra, pos = _parse_map(tokens, pos, seq_indent + 2, raw_lines)
+                    extra, pos = _parse_map(tokens, pos, tokens[pos][0], raw_lines)
                     if isinstance(extra, dict):
                         item.update(extra)
                 result.append(item)
@@ -676,6 +721,10 @@ def load_merged_preferences(cwd=None, env=None, sources=None, *, user_only=False
     return merged, layers
 
 
+_JSON_ESCAPE = re.compile(r"\\.")
+_WRITTEN = {"\\b": "\\u0008", "\\f": "\\u000c"}
+
+
 def _fmt_scalar(v):
     if v is True:
         return "true"
@@ -683,15 +732,23 @@ def _fmt_scalar(v):
         return "false"
     if v is None:
         return "null"
-    if isinstance(v, (int, float)):
+    if isinstance(v, float):
+        # The reader takes a float only with a dot, so 1e-05 is written 1.0e-05.
+        text = str(v)
+        if "e" in text and "." not in text:
+            text = text.replace("e", ".0e", 1)
+        return text
+    if isinstance(v, int):
         return str(v)
     s = str(v)
     if (not s or s != s.strip() or s.startswith(("-", "|", ">", "'"))
             or any(c in s for c in ":#[]{},\"\\")
             or any(not c.isprintable() for c in s)
             or not isinstance(_parse_scalar(s), str)):
-        return json.dumps(s, ensure_ascii=False).replace("\u0085", "\\u0085").replace(
+        # \b and \f stay text for the reader, so a backspace and a form feed are written as \uXXXX.
+        text = json.dumps(s, ensure_ascii=False).replace("\u0085", "\\u0085").replace(
             "\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        return _JSON_ESCAPE.sub(lambda m: _WRITTEN.get(m[0], m[0]), text)
     return s
 
 
