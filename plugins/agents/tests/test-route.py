@@ -638,9 +638,9 @@ def main() -> int:
     check(not (tmp / "agentroute.pid").exists(), "pidfile removed on SIGTERM")
 
     print("== the folders: the new one, else the old one while it alone exists, else the new ==")
-    # agentik-r1 6.3 c17 (state) and c19 (config), read at import; AGENTROUTE_STATE_DIR wins.
+    # agentik-r1 6.3 c17 (state) and c19 (config), read on startup; AGENTROUTE_STATE_DIR wins.
     probe = ("import runpy; g = runpy.run_path(%r, run_name='probe'); "
-             "print(g['STATE_DIR']); print('BACKENDS_FILE' in g)" % str(ROUTER))
+             "print(g['configure']().settings.state_dir); print('BACKENDS_FILE' in g)" % str(ROUTER))
     with tempfile.TemporaryDirectory() as fd:
         x = pathlib.Path(fd)
         base = {k: v for k, v in os.environ.items()
@@ -1374,12 +1374,12 @@ def stubbed_send_router(e: dict):
     """The router, loaded as a module in its own process, with a send that raises."""
     code = ("import importlib.machinery, importlib.util, sys, urllib.parse\n"
             "ld = importlib.machinery.SourceFileLoader('agentroute_stubbed', sys.argv[1])\n"
-            "m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)\n"
+            "m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m); m.configure()\n"
             "class Boom:\n"
             "    def request(self, *a, **k): raise RuntimeError('made-up failure at the send')\n"
             "    def close(self): pass\n"
             "m.connect = lambda base: (Boom(), urllib.parse.urlsplit(base))\n"
-            "h, p = m.LISTEN.rsplit(':', 1)\n"
+            "h, p = m.runtime.listen.rsplit(':', 1)\n"
             "m.Server((h, int(p)), m.Handler).serve_forever()\n")
     proc = subprocess.Popen([PY, "-c", code, str(ROUTER)], env=as_providers(e), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ROUTERS.append(proc)
@@ -1698,13 +1698,13 @@ def raising_send_router(e: dict):
     whose words hold the headers it was given."""
     code = ("import importlib.machinery, importlib.util, sys, urllib.parse\n"
             "ld = importlib.machinery.SourceFileLoader('agentroute_raising', sys.argv[1])\n"
-            "m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)\n"
+            "m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m); m.configure()\n"
             "class Boom:\n"
             "    def request(self, method, path, body=None, headers=None):\n"
             "        raise RuntimeError('made-up failure with ' + repr(headers))\n"
             "    def close(self): pass\n"
             "m.connect = lambda base: (Boom(), urllib.parse.urlsplit(base))\n"
-            "h, p = m.LISTEN.rsplit(':', 1)\n"
+            "h, p = m.runtime.listen.rsplit(':', 1)\n"
             "m.Server((h, int(p)), m.Handler).serve_forever()\n")
     proc = subprocess.Popen([PY, "-c", code, str(ROUTER)], env=as_providers(e), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ROUTERS.append(proc)
@@ -2398,7 +2398,8 @@ for n, case in enumerate(cases):
     os.environ.clear(); os.environ.update(saved); os.environ.update(case["env"])
     ld = importlib.machinery.SourceFileLoader("agentroute_fix9_%d" % n, router)
     m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)
-    got = {"faults": {k: list(p.faults) for k, p in m.PROVIDERS.items()}, "conn": {}}
+    m.configure()
+    got = {"faults": {k: list(p.faults) for k, p in m.runtime.providers.items()}, "conn": {}}
     for url in case.get("connect", []):
         try:
             c, _ = m.connect(url)
@@ -2406,8 +2407,8 @@ for n, case in enumerate(cases):
         except Exception as exc:
             got["conn"][url] = ["raised", type(exc).__name__]
     if case.get("sizes"):
-        got["servers"] = [list(m.server_of(m.PROVIDERS[k].url)) for k in case["sizes"]]
-        got["sizes"] = [m.SERVER_SIZES.get(m.server_of(m.PROVIDERS[k].url)) for k in case["sizes"]]
+        got["servers"] = [list(m.server_of(m.runtime.providers[k].url)) for k in case["sizes"]]
+        got["sizes"] = [m.runtime.sizes.get(m.server_of(m.runtime.providers[k].url)) for k in case["sizes"]]
     if case.get("claude"):
         seen, real = [], m.connect
         class Held:
@@ -2422,7 +2423,7 @@ for n, case in enumerate(cases):
             seen.append([c.host, c.port, type(c).__name__])
             return Held(), u
         m.connect = held
-        h, p = m.LISTEN.rsplit(":", 1)
+        h, p = m.runtime.listen.rsplit(":", 1)
         srv = m.Server((h, int(p)), m.Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         k = http.client.HTTPConnection(h, int(p), timeout=10)
@@ -2675,10 +2676,11 @@ for n, case in enumerate(cases):
     m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
     try:
         ld.exec_module(m)
+        m.configure()
     except Exception as exc:
         out.append(dict(got, load=repr(exc)))
         continue
-    h, p = m.LISTEN.rsplit(":", 1)
+    h, p = m.runtime.listen.rsplit(":", 1)
     srv = m.Server((h, int(p)), m.Handler)
     threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()    # its shutdown waits one poll
     del dials[:], asked[:]
@@ -3085,7 +3087,7 @@ def fix13_checks() -> None:
     reader = ("import importlib.machinery, importlib.util, json, sys; "
               "l = importlib.machinery.SourceFileLoader('r13', sys.argv[1]); "
               "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('r13', l)); l.exec_module(m); "
-              "print(json.dumps([m.read_upstream(t).fault for t in json.loads(sys.argv[2])]))")
+              "print(json.dumps([m.route_config.read_upstream(t).fault for t in json.loads(sys.argv[2])]))")
     queries = ["http://[::ffff:127.0.0.01]:8080/a?q=1", "http://[00001::]/a#f", "http://[::1]/a?q=1", "http://h.invalid/a?"]
     ends = ["http://127.0.0.1:8080\n", "http://127.0.0.1:8080/\n", "http://127.0.0.1:8080 ", "http://h.invalid/a\r\n", "https://h.invalid/ "]
     pys = [PY] + sorted({str(x) for x in [shutil.which("python3.12")] + sorted(pathlib.Path.home().glob(
