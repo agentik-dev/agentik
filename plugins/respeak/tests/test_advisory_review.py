@@ -204,3 +204,49 @@ class Review(unittest.TestCase):
         del claim["edit"]
         review["assessments"]["facts"] = claim
         self.assertIn("evidence", self.review(audience="beginners", judgment=review, rc=2))
+
+    def test_shared_report_ignores_the_launch_directory(self):
+        """F1 of the Respeak review: the shared mode takes CLAUDE_CONFIG_DIR alone from the
+        environment, so a CLAUDE_PROJECT_DIR whose folder holds other settings changes nothing."""
+        baseline = self.review()
+        other = self.home / "elsewhere"
+        self.write(other / ".claude/respeak/config.yaml", "narrative: {profile: exec, tech_level: 1}\n")
+        self.env["CLAUDE_PROJECT_DIR"] = str(other)
+        self.assertEqual(self.review(), baseline)
+
+
+class ConfigFolderAwayFromHome(unittest.TestCase):
+    """F1 of the Respeak review: CLAUDE_CONFIG_DIR is a `.claude` folder outside HOME, its
+    config file is personal, and the draft is below that folder's parent. A shared review never
+    reads that file as the project's policy."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name).resolve()
+        self.home = work / "home"
+        self.home.mkdir()
+        alt = work / "alt"
+        self.personal = alt / ".claude/respeak/config.yaml"
+        self.personal.parent.mkdir(parents=True)
+        self.personal.write_text("narrative: {profile: exec, tech_level: 1}\n", encoding="utf-8")
+        self.draft = alt / "notes/draft.md"
+        self.draft.parent.mkdir(parents=True)
+        self.draft.write_text(GUIDE, encoding="utf-8")
+        self.moved = work / "moved.yaml"
+        self.env = dict(PATH=os.defpath, HOME=str(self.home), CLAUDE_CONFIG_DIR=str(alt / ".claude"),
+                        PYTHONDONTWRITEBYTECODE="1")
+
+    def shared(self):
+        p = subprocess.run([sys.executable, "-B", str(MEASURE), "draft.md", "--json", "--review", "shared",
+                            "--genre", "first-use guide"], env=self.env, cwd=self.draft.parent,
+                           capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout[:300])
+        return json.loads(p.stdout)
+
+    def test_the_personal_file_stays_out_of_the_shared_report(self):
+        report = self.shared()
+        self.assertEqual(report["policy"]["layers"], ["plugin"])
+        self.assertNotEqual(report["policy"]["narrative"].get("profile"), "exec")
+        self.personal.rename(self.moved)
+        self.assertEqual(self.shared(), report)

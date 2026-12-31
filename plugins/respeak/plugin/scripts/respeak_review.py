@@ -50,7 +50,10 @@ def _shared(cfg, target, project):
 def _policy(scan, target, shared):
     cfg = _resolver()
     if shared:
-        project, _ = cfg.find_project(None, {}, str(target))
+        # The user-root guard needs the person's config folder, and nothing else of the
+        # environment may choose the shared project (review of the second batch, F1).
+        cfgdir = os.environ.get("CLAUDE_CONFIG_DIR")
+        project, _ = cfg.find_project(None, {"CLAUDE_CONFIG_DIR": cfgdir} if cfgdir else {}, str(target))
         root = Path(project) if project else target.parent
         res = _shared(cfg, target, root)
     else:
