@@ -13,6 +13,12 @@ from claude_session import codex_chain, codex_wake, lines, waiter
 from test_in3_line import send, state, two  # noqa: F401
 from test_lr3_standing import made_up, plain  # noqa: F401
 
+@pytest.fixture(autouse=True)
+def switched_on(monkeypatch):
+    """`wake.codex` ships off; these tests are of a launch where it is on."""
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: True)
+
+
 T1 = "01234567-89ab-cdef-0123-456789abcde1"
 T2 = "01234567-89ab-cdef-0123-456789abcde2"
 FIVE = {"window_minutes": 300, "used_percent": 20}

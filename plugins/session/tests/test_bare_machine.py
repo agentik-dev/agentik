@@ -537,7 +537,7 @@ def _modules():
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
-        "fill", "lines", "line_inbox", "waiter", "codex_record", "headroom", "recovery")}
+        "fill", "lines", "line_inbox", "waiter", "codex_record", "codex_wake", "headroom", "recovery")}
 
 
 def _state_env(d):
@@ -617,6 +617,8 @@ READERS = {
     ("recovery", "_read"): (
         "report.json", {"handoff": "h", "action": "a" * 64, "events": {"acknowledged": 1.0}},
         lambda m, d: m["recovery"]._read(d / "report.json", "h")),
+    ("codex_wake", "read_json"): ("idle-turn.json", {"thread": "t", "turn": "turn-1"},
+                                  lambda m, d: m["codex_wake"].read_json(d / "idle-turn.json")),
     ("line_inbox", "_read"): ("message.json", {"id": "0123456789ab"},
                              lambda m, d: m["line_inbox"]._read(d / "message.json")),
     ("admission", "_rows"): ("l.jsonl", {"ts": NOW_TS, "kind": "spawn"},

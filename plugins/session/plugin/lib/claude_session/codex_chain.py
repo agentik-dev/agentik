@@ -587,6 +587,9 @@ class Chain:
             if self.unattended:
                 # R5: the first probe compares both stop files with the chain's first start.
                 launch_doc.update(unattended=True, launched=self.started)
+            from . import codex_wake
+            if codex_wake.enabled(env, self.cwd):         # design/71 section 7: the opt-in
+                launch_doc.update(wake=True, launched=launch_doc.get("launched", self.started))
             self._issued = None
             if launch_doc.get("wake") is True:
                 from . import codex_wake

@@ -13,6 +13,12 @@ import pytest
 from claude_session import codex_chain, codex_hooks, codex_wake
 from test_codex_chain import box as _box
 
+@pytest.fixture(autouse=True)
+def switched_on(monkeypatch):
+    """`wake.codex` ships off; these tests are of a launch where it is on."""
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: True)
+
+
 box = _box
 SID = "01234567-89ab-cdef-0123-456789abcdef"
 NAME = "crate-none-codex"
@@ -253,6 +259,10 @@ print('blocked' if out.get('decision') == 'block' else 'started')
 
 
 def test_two_copies_start_once(writer, tmp_path):
+    from claude_session import resolver
+    d = tmp_path / "crate" / resolver.REPO_DIR       # the children read the key from the files
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.yaml").write_text("session:\n  wake: {codex: \"on\"}\n")
     for turn in ("turn-1", "turn-5"):
         writer.end(turn)
         payload = json.dumps({"session_id": SID, "cwd": writer.cwd,

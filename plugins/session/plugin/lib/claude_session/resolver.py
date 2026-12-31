@@ -169,7 +169,7 @@ SESSION_KEYS = ("profile", "description", "model", "effort", "subagents", "tools
                 "permission_mode", "posture", "ceilings", "ceilings_1m", "checkpoint_at",
                 "builders", "push", "device", "charter", "verify", "respawn", "priority",
                 "pacing", "admission", "reconcile", "tiers", "lane", "plugins", "notes", "run",
-                "helpers", "launch", "burst", "lines", "house_rules",
+                "helpers", "launch", "burst", "lines", "wake", "house_rules",
                 "allowed_tools", "disallowed_tools")
 # rs2-service-profile R1: the two lists a supervisor passes as --allowedTools and
 # --disallowedTools; a null one is left out of the resolved section.
@@ -196,6 +196,7 @@ HELPERS_KEYS += ("model",)
 # Packet lr5-wake A4: `lines` is a mapping whose one key is `wake`, one of these; the
 # waiter reads it at each look (waiter.py), and a file keeps it by hand (entry 9).
 LINES_KEYS = ("wake",)
+WAKE_KEYS = ("codex",)                 # design/71 section 7: one key for each host
 # Packet ux-answers-hooks R1 (hq entry 20): the house rules, the Workflow denial and the family
 # rule, are on unless the user file's `defaults.house_rules` is `off`; a profile whose body
 # states `keep` holds them on whatever the setting. No other layer moves them: a repo's file,
@@ -932,6 +933,11 @@ def _validate(s: dict) -> None:
         raise ResolveError("lines must be a mapping of " + ", ".join(LINES_KEYS))
     if ls["wake"] not in LINES_WAKES:
         raise ResolveError(f"lines.wake must be one of {', '.join(LINES_WAKES)}")
+    wk = s.get("wake")
+    if not isinstance(wk, dict) or set(wk) != set(WAKE_KEYS):
+        raise ResolveError("wake must be a mapping of " + ", ".join(WAKE_KEYS))
+    if wk["codex"] not in LINES_WAKES:
+        raise ResolveError(f"wake.codex must be one of {', '.join(LINES_WAKES)}")
     cp = s.get("checkpoint_at")
     if not isinstance(cp, (int, float)) or isinstance(cp, bool) or not 0 < cp <= 1:
         raise ResolveError("checkpoint_at must be in (0, 1]")

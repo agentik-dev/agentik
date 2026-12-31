@@ -36,6 +36,19 @@ TEXT = ("Messages may be waiting for this session. Before anything else, check f
         "inbox`. If there is nothing to do, end the turn.")
 
 
+def enabled(env, cwd, sid=None) -> bool:
+    """Section 7: `lines.wake` and `wake.codex` as they resolve now for this launch; what
+    cannot be resolved is off. Read again at the launch, the offer and the acceptance."""
+    from . import chain, hooks, lines
+    try:
+        t = lines.own_checkout(cwd) or os.path.realpath(cwd)
+        s = resolver.resolve(t, sid or chain._GUARD_SESSION, env, profile=hooks.launch_profile(env),
+                             chain=resolver.chained(env)).sections["session"]
+        return s["lines"]["wake"] == "on" and s["wake"]["codex"] == "on"
+    except Exception:   # noqa: BLE001 - a setting that cannot be read is off
+        return False
+
+
 def launch_id(name, doc) -> str:
     """The identity of one launch of chain `name`, from its `launch.json`."""
     raw = json.dumps([name, doc.get("gen"), doc.get("started"), doc.get("cwd")])
@@ -113,7 +126,8 @@ def _helper(env, payload) -> bool:
 
 def ended(env, payload):
     """Stop: the turn is over and nothing asked it to continue. Writes the marker."""
-    if _helper(env, payload):
+    if _helper(env, payload) or not enabled(env, payload.get("cwd") or os.getcwd(),
+                                            payload.get("session_id")):
         return
     idle = {"thread": payload.get("session_id"), "turn": payload.get("turn_id")}
     if not all(isinstance(v, str) and _ID.match(v) for v in idle.values()):
@@ -154,6 +168,8 @@ def submitted(env, payload):
     tag = TAG.search(text) if text.startswith(PREFIX) else None
     if tag is None and _helper(env, payload):
         return None                     # a helper's own prompt is not this session's turn
+    if not enabled(env, payload.get("cwd") or os.getcwd(), payload.get("session_id")):
+        return None                     # off: nothing is written or refused
     folder = None
     try:
         name, folder, gen = where(env)
@@ -265,6 +281,8 @@ class Offers:
                 return None
             self.deaf = None
         thread = (record.meta or {}).get("id")
+        if not enabled(chain.env, chain.cwd):
+            return None
         if not thread or now < self.not_before or chain._capped(now) or limited(record.limits):
             return None
         try:

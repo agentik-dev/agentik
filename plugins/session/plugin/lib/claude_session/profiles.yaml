@@ -110,6 +110,9 @@ defaults:
   # Lowest first: this, the user's `defaults`, the user's profile, the repo's file, the local one.
   # No shipped profile states it, so the user's `defaults` turn it off under each.
   lines: {wake: "on"}
+  # design/71 section 7: a wake of an idle session by a waiting line, for each host besides
+  # Claude Code; off until that host's live proof is read.
+  wake: {codex: "off"}
   # `launch` (packet nw4-launch-room) is what the PreToolUse hook counts at a main thread's
   # Agent or Task call in a session that keeps the discipline: `back`, the points of the context
   # ceiling one hand-back costs, for a kind with under ten measured in the ledger; `narrow.points`,
