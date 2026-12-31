@@ -13,6 +13,7 @@ from unittest import mock
 from observer import cli, guard, report, resources, sources, verdict, watch
 from tests import kit
 from tests.test_agy import AgyFixtureMixin, _iso_offset
+from tests._timing import scaled
 
 NOW = kit.NOW
 NOW_ISO = kit.NOW_ISO
@@ -289,7 +290,7 @@ class TestResourcesAndCpuTagging(AgyFixtureMixin, kit.FixtureCase):
 
     def join_scan(self, target):
         thread = resources._BG_STATE[os.path.realpath(target)][0]
-        thread.join(timeout=5)
+        thread.join(timeout=scaled(5))
         self.assertFalse(thread.is_alive())
 
     def test_refresh_one_worker_and_retry_interval_per_target(self):
@@ -299,13 +300,13 @@ class TestResourcesAndCpuTagging(AgyFixtureMixin, kit.FixtureCase):
 
         def scan(specs):
             entered.set()
-            release.wait(timeout=5)
+            release.wait(timeout=scaled(5))
             return []
 
         with mock.patch.object(resources, "_measure_all_caches", side_effect=scan):
             self.assertTrue(resources.refresh_caches_async([], NOW, a))
             try:
-                self.assertTrue(entered.wait(timeout=5))
+                self.assertTrue(entered.wait(timeout=scaled(5)))
                 self.assertFalse(resources.refresh_caches_async([], NOW + 30, a))
                 self.assertTrue(resources.refresh_caches_async([], NOW, b))
             finally:

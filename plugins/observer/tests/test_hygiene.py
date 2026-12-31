@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from tests._timing import scaled
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "hygiene"
 ENV = "AGENTIK_HYGIENE_PRIVATE"
@@ -750,7 +751,7 @@ class PrivateListTest(unittest.TestCase):
             Path(path).write_text("".join("%s\t%s\n" % row for row in rows))
             env = dict(os.environ, **{ENV: path})
             p = subprocess.run([str(SCRIPT), "--repo", self.repo, "--json", *args],
-                               capture_output=True, text=True, env=env, timeout=30)
+                               capture_output=True, text=True, env=env, timeout=scaled(30))
             return {(f["path"], f["group"]): f["lines"] for f in json.loads(p.stdout)["files"]}
 
     def test_h9_a_leading_dot_star_row_reads_a_binary_without_a_newline_in_linear_time(self):

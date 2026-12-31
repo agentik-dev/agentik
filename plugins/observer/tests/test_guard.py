@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from observer import guard, sources as readers
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGE = os.path.join(ROOT, "observer")
@@ -309,7 +310,7 @@ class TestRun(unittest.TestCase):
             with open(os.path.join(repo, ".git", "config"), "a", encoding="utf-8") as fh:
                 fh.write("[core]\n\tfsmonitor = %s\n" % hook)
             argv = ["git", "-C", repo, "--no-optional-locks", "status", "--porcelain"]
-            subprocess.run(argv, capture_output=True, timeout=30)
+            subprocess.run(argv, capture_output=True, timeout=scaled(30))
             self.assertTrue(os.path.exists(marker), "the hook did not run without the guard; the test proves nothing")
             os.unlink(marker)
             result = guard.run(argv)
