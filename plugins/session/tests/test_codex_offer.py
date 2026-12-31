@@ -191,6 +191,40 @@ def test_a_lock_that_is_no_file_does_not_end_a_claude_waiters_wakes(two, plain, 
     assert looks == [1, 0, 0, 0, 0] and not (d / "elsewhere").exists()
 
 
+def test_a_waiter_reads_the_used_lines_again_under_the_lock(two, plain):
+    """Review 3, F5: another sender records the line between the waiter's two reads."""
+    a, b = two
+    made_up(a, T1, time.time())
+    made_up(a, T2, time.time())
+    lid, t, now = send(b, a), str(a.resolve()), time.time() + 120
+
+    def there():
+        fd = waiter.hold(state(), t)
+        try:
+            assert waiter.record(state(), t, T1, now, [lid], {lid})
+        finally:
+            os.close(fd)
+        return True
+
+    assert waiter._wake(state(), t, T2, now, there) == 0
+    assert waiter._wakes(state(), t, T2)["ids"] == set()
+
+
+def test_a_prune_spares_the_lock(two, plain):
+    """Review 3, F5: an old lock file unlinked under its holder would let a second one in."""
+    a, b = two
+    send(b, a)
+    t = str(a.resolve())
+    box = lines.box(state(), t)
+    fd = waiter.hold(state(), t)
+    try:
+        os.utime(box / waiter.WAKES / waiter.USED, (1, 1))
+        waiter.prune(box, time.time())
+        assert (box / waiter.WAKES / waiter.USED).exists() and waiter.hold(state(), t) is None
+    finally:
+        os.close(fd)
+
+
 def test_a_fifth_wake_in_an_hour_is_not_offered(sup, two):
     a, b = two
     now = time.time() + 120

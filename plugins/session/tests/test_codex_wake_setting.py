@@ -254,3 +254,17 @@ def test_on_a_lock_that_cannot_be_had_leaves_no_commit_and_a_retry_works(box, ki
         lock.rmdir()
     rc, out, err = run()
     assert rc == 0 and handoff.exists() and _head(box), err
+
+
+def test_on_a_handoff_written_during_the_checkpoint_is_kept(box):
+    """Review 3, F5: the handoff is looked for again under the lock. A hook of the commit stands
+    for another checkpoint of this generation."""
+    c, run, handoff = _checkpoint_ready(box, wake=True)
+    hook = box["tmp"] / "commit-hooks" / "pre-commit"
+    hook.parent.mkdir()
+    hook.write_text(f"#!/bin/sh\necho first > '{handoff}'\n")
+    hook.chmod(0o755)
+    subprocess.run(["git", "config", "core.hooksPath", str(hook.parent)], cwd=box["crate"], check=True)
+    rc, out, err = run()
+    assert rc != 0 and "already has a handoff" in err, (rc, out, err)
+    assert handoff.read_text() == "first\n"
