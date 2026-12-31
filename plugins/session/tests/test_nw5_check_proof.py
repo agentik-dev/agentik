@@ -134,7 +134,8 @@ class Box:
 def box(tmp_path, monkeypatch):
     cfg = tmp_path / "gitconfig"
     cfg.write_text("[user]\n\tname = t\n\temail = t@" + "example.invalid\n"
-                   "[commit]\n\tgpgsign = false\n")
+                   "[commit]\n\tgpgsign = false\n"
+                   "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")  # no background repack while cloned
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
