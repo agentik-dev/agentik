@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/agentik-dev/cli-base/render"
 	"github.com/agentik-dev/cli-base/term"
@@ -67,7 +68,7 @@ func splitUXArgs(args []string) (term.Flags, []string) {
 		if a == "--" {
 			return f, append(rest, args[i:]...)
 		}
-		if contains(valueFlags["status"], a) && i+1 < len(args) {
+		if slices.Contains(valueFlags["status"], a) && i+1 < len(args) {
 			rest = append(rest, a, args[i+1])
 			i++
 		} else if !takeUXFlag(&f, a) {
@@ -91,7 +92,7 @@ func asksJSON(args []string) bool {
 		if args[i] == "--json" {
 			return true
 		}
-		if contains(values, args[i]) {
+		if slices.Contains(values, args[i]) {
 			i++
 		}
 	}
@@ -142,3 +143,6 @@ func writeRefusal(w io.Writer, f term.Flags, r render.Refusal) {
 		fmt.Fprintln(w, ln)
 	}
 }
+
+// doctorJSON keeps the original doctor scan, including a --json past --.
+func doctorJSON(args []string) bool { return slices.Contains(args, "--json") }
