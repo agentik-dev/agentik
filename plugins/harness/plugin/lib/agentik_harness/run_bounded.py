@@ -11,9 +11,9 @@ not executable, as a shell reports them).
 
 import os
 import re
-import shutil
 import subprocess
 import time
+from collections import deque
 
 from .band import session_dir, valid_conversation_id
 from .yaml_lite import load_merged_preferences
@@ -62,30 +62,61 @@ def _fmt_bytes(n):
     return "{:,} B".format(n)
 
 
+_LINE_BREAK = re.compile(r"[\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _log_lines(stream):
+    """Match splitlines after universal newline decoding, even for giant records."""
+    pending = ""
+    for chunk in iter(lambda: stream.read(65536), ""):
+        start = 0
+        for end in _LINE_BREAK.finditer(chunk):
+            yield pending + chunk[start:min(end.start(), start + LINE_CLIP + 1 - len(pending))]
+            pending = ""
+            start = end.end()
+        pending += chunk[start:start + LINE_CLIP + 1 - len(pending)]
+    if pending:
+        yield pending
+
+
 def summarize(lines, total_bytes, rc, elapsed, display, log_path, max_bytes=DEFAULT_MAX_BYTES,
               head=15, tail=35, fail_max=10):
     """Return the bounded summary text (always at most `max_bytes` UTF-8 bytes)."""
     max_bytes = max(MIN_MAX_BYTES, int(max_bytes))
+    if min(head, tail, fail_max) < 0:
+        raise ValueError("line counts must be non-negative")
+    head, tail = min(head, max_bytes), min(tail, max_bytes)
+    first, last, failures = [], deque(maxlen=tail), []
+    count = 0
+    for count, line in enumerate(lines, start=1):
+        clipped = _clip(line)
+        if count <= head:
+            first.append(clipped)
+        elif rc and len(failures) < fail_max and _FAIL_RE.search(clipped):
+            failures.append((count, clipped))
+        last.append(clipped)
+    last = list(last)
     header = "run-bounded: exit %d in %.1fs, %d line%s, %s: %s" % (
-        rc, elapsed, len(lines), "" if len(lines) == 1 else "s", _fmt_bytes(total_bytes), display)
+        rc, elapsed, count, "" if count == 1 else "s", _fmt_bytes(total_bytes), display)
     footer = "full log:\n    %s" % log_path
-    clipped = [_clip(ln) for ln in lines]
 
     def build(h, t, f):
         body = []
-        if len(clipped) <= h + t:
-            body.extend(clipped)
+        if count <= h + t:
+            body.extend(first[:h])
+            if count > h:
+                body.extend(last[-(count - h):])
         else:
             body.append("--- first %d lines ---" % h)
-            body.extend(clipped[:h])
-            middle = clipped[h: len(clipped) - t] if t else clipped[h:]
-            fails = [ln for ln in middle if _FAIL_RE.search(ln)][:f] if rc != 0 else []
-            note = "--- %d lines elided" % len(middle)
+            body.extend(first[:h])
+            # Failure rows are shed before either edge shrinks.
+            fails = [line for number, line in failures[:f] if number <= count - t]
+            note = "--- %d lines elided" % (count - h - t)
             body.append(note + ("; failure lines: ---" if fails else " ---"))
             body.extend(fails)
             if t:
                 body.append("--- last %d lines ---" % t)
-                body.extend(clipped[len(clipped) - t:])
+                body.extend(last[-t:])
         return "\n".join([_clip(header)] + body + [footer]) + "\n"
 
     h, t, f = head, tail, fail_max
@@ -124,33 +155,34 @@ def run_bounded(argv, env=None, cid=None, label=None, max_bytes=None, cwd=None, 
     limit = _resolve_max_bytes(max_bytes, env, cwd)
     log_path, fd = _log_path(cid, _slug(argv, label), env)
     display = " ".join(argv)
-    start = time.time()
-    proc = None
+    start = time.monotonic()
     with os.fdopen(fd, "wb") as logf:
         try:
-            if os.sep not in argv[0] and not shutil.which(argv[0], path=env.get("PATH") or os.defpath):
-                raise FileNotFoundError(argv[0])
             proc = subprocess.Popen(argv, stdout=logf, stderr=subprocess.STDOUT, cwd=cwd, env=dict(env))
-            rc = proc.wait()
         except FileNotFoundError:
             logf.write(("run-bounded: command not found: %s\n" % argv[0]).encode("utf-8"))
             rc = 127
-        except PermissionError:
-            logf.write(("run-bounded: permission denied: %s\n" % argv[0]).encode("utf-8"))
+        except OSError as exc:
+            logf.write(("run-bounded: cannot execute %s: %s\n" % (argv[0], exc)).encode("utf-8", "replace"))
             rc = 126
-        except KeyboardInterrupt:
-            if proc is not None:
+        else:
+            try:
+                rc = proc.wait()
+            except KeyboardInterrupt:
                 proc.terminate()
-                proc.wait()
-            rc = 130
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                rc = 130
     if rc < 0:
         rc = 128 + (-rc)
-    elapsed = time.time() - start
-    with open(log_path, "rb") as fh:
-        data = fh.read()
-    lines = data.decode("utf-8", "replace").splitlines()
-    text = summarize(lines, len(data), rc, elapsed, display, log_path, max_bytes=limit,
-                     head=head, tail=tail)
+    elapsed = time.monotonic() - start
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        total_bytes = os.fstat(fh.fileno()).st_size
+        text = summarize(_log_lines(fh), total_bytes, rc, elapsed, display, log_path,
+                         max_bytes=limit, head=head, tail=tail)
     return rc, text, log_path
 
 
@@ -163,6 +195,9 @@ def cmd_run_bounded(args, out, err):
     if not argv:
         err.write("run-bounded: name a command to run, for example:\n")
         err.write("    agentik harness run-bounded -- make check\n")
+        return 2
+    if args.head < 0 or args.tail < 0:
+        err.write("run-bounded: --head and --tail must be non-negative\n")
         return 2
     if args.max_bytes is not None and args.max_bytes < MIN_MAX_BYTES:
         err.write("run-bounded: --max-bytes must be at least %d\n" % MIN_MAX_BYTES)

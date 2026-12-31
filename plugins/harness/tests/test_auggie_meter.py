@@ -146,11 +146,23 @@ class MeterTest(HarnessBase):
         self.launch()
         self.auggie("SessionStart", model="sonnet")
         self.assertEqual(json.loads(self.cache.read_text())["model_id"], "sonnet")
-        # A directory at the staging path causes the real cache open to fail.
-        Path(str(self.cache) + ".tmp.%d" % os.getpid()).mkdir()
+        # The random staging name is private. Make the real replacement fail
+        # against a directory, only for this cache, leaving other writes alone.
+        replace = os.replace
+        staged = []
+
+        def fail_cache(src, dst):
+            if Path(dst) == self.cache:
+                staged.append(Path(src))
+                return replace(src, self.cache.parent)
+            return replace(src, dst)
+
         usage = {"total_tokens": 170000}
-        self.check_line(self.auggie(model="opus[1m]", usage=usage)["systemMessage"],
-                        170000, 400000, 43)
+        with mock.patch("agentik_harness.io_util.os.replace", side_effect=fail_cache):
+            self.check_line(self.auggie(model="opus[1m]", usage=usage)["systemMessage"],
+                            170000, 400000, 43)
+        self.assertTrue(staged)
+        self.assertFalse(any(path.exists() for path in staged))
         self.assertEqual(json.loads(self.cache.read_text())["model_id"], "sonnet")
         reply = self.auggie("Stop", usage=usage)
         self.assertNotIn("hookSpecificOutput", reply)

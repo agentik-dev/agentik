@@ -29,5 +29,12 @@ def atomic_write_text(path: str, text: str, *, mode: Optional[int] = None, durab
         raise
 
 
+def new_file_mode() -> int:
+    """The mode open() gives a new file: 0666 less the process umask."""
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def atomic_write_json(path: str, data, *, durable: bool = True, **options) -> None:
     atomic_write_text(path, json.dumps(data, **options), durable=durable)

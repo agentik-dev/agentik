@@ -136,6 +136,21 @@ class Unread(Base):
             self.assertIn("consult", by_file[name]["checkers"], name)
         self.assertEqual(p.returncode, 0, got["checks"])
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads a mode 000 file")
+    def test_unread_a_file_that_cannot_be_read_is_not_credited_to_consult(self):
+        # A file the check could not read gets its unknown row and no `consult` in its checkers.
+        files = dict(CLEAN, **{".claude/rules/x.md": "# Rule\n"})
+        top = self.repo(files=files)
+        locked = os.path.join(top, ".claude", "rules", "x.md")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o644)
+        p, got = self.check_json(top)
+        by_file = {f["file"]: f for f in got["files"]}
+        self.assertNotIn("consult", by_file[".claude/rules/x.md"]["checkers"])
+        self.assertIn("consult", by_file["CLAUDE.md"]["checkers"])
+        self.assertTrue([r for r in got["checks"] if r["status"] == "unknown"
+                         and "cannot be read" in r["detail"]], got["checks"])
+
     def test_unread_a_top_claude_md_with_no_ledger_is_counted_with_no_note(self):
         files = {k: v for k, v in CLEAN.items() if k != table.LEDGER}
         top = self.repo(files=files)

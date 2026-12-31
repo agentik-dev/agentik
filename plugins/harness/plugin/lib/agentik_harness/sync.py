@@ -12,9 +12,12 @@ import stat
 from agentik_term import term
 
 from .agy_assets import render_agy_plugin_files
-from .band import state_dir
+from .state import state_dir
+from .paths import (DEFAULT_LAUNCHER, default_agy_plugin_dir, default_auggie_settings_path,
+                    default_claude_settings_path, resolve_launcher_cmd)
 from .decisions_bridge import sync_agents_md
 from .drivers import _check_doc_depth, compile_auggie_settings
+from .io_util import atomic_write_text, new_file_mode
 from .term_io import refuse, term_from_args
 from .yaml_lite import find_ledger_top, load_merged_preferences
 
@@ -32,38 +35,7 @@ __all__ = [
 class SyncSettingsError(ValueError):
     """Raised when a user-level settings JSON file is malformed or structurally invalid."""
 
-DEFAULT_LAUNCHER = "~/.local/bin/agentik-harness"
 DEFAULT_REFRESH_INTERVAL = 60      # statusLine.refreshInterval, seconds (row hb1 R2)
-
-
-def default_agy_plugin_dir(env=None):
-    env = os.environ if env is None else env
-    override = env.get("AGENTIK_AGY_PLUGIN_DIR")
-    if override:
-        return os.path.abspath(os.path.expanduser(override))
-    home = env.get("HOME") or os.path.expanduser("~")
-    return os.path.join(os.path.abspath(home), ".gemini", "config", "plugins", "agentik-agy")
-
-
-def default_claude_settings_path(env=None):
-    env = os.environ if env is None else env
-    override = env.get("AGENTIK_CLAUDE_SETTINGS")
-    if override:
-        return os.path.abspath(os.path.expanduser(override))
-    cdir = env.get("CLAUDE_CONFIG_DIR")
-    if cdir:
-        return os.path.join(os.path.abspath(os.path.expanduser(cdir)), "settings.json")
-    home = env.get("HOME") or os.path.expanduser("~")
-    return os.path.join(os.path.abspath(home), ".claude", "settings.json")
-
-
-def default_auggie_settings_path(env=None):
-    env = os.environ if env is None else env
-    override = env.get("AGENTIK_AUGGIE_SETTINGS")
-    if override:
-        return os.path.abspath(os.path.expanduser(override))
-    home = env.get("HOME") or os.path.expanduser("~")
-    return os.path.join(os.path.abspath(home), ".augment", "settings.json")
 
 
 def _write_if_changed(path, content, dry_run=False):
@@ -82,21 +54,8 @@ def _write_if_changed(path, content, dry_run=False):
     try:
         mode = stat.S_IMODE(os.stat(real).st_mode)
     except FileNotFoundError:
-        mode = None
-    tmp = real + ".tmp.%d" % os.getpid()
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666 if mode is None else mode)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            if mode is not None:
-                os.fchmod(fh.fileno(), mode)
-            fh.write(content)
-        os.replace(tmp, real)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+        mode = new_file_mode()  # a new file is 0666 less the umask, never the writer's 0600
+    atomic_write_text(real, content, mode=mode)
     return "wrote"
 
 
@@ -137,36 +96,6 @@ def _settings_lock(path, dry_run=False, env=None):
                 except OSError:
                     pass
                 os.close(fd)
-
-
-_LEGACY_AGENTIK_TOKENS = (
-    "agentik",
-    "claude-" + "code-session",
-    "claude-" + "session",
-    "claude_session",
-    "statusline",
-    "hooks/band",
-    "CLAUDE_PLUGIN_ROOT",
-)
-
-
-def _resolve_launcher_cmd(launcher_cmd=DEFAULT_LAUNCHER, env=None):
-    """Expand `~` in `launcher_cmd` so `/bin/sh` (`dash`) or non-shell `exec` never fails."""
-    env = os.environ if env is None else env
-    cmd = str(launcher_cmd or DEFAULT_LAUNCHER)
-    home = env.get("HOME") or os.path.expanduser("~")
-    if home and home != "~":
-        abs_home = os.path.abspath(home)
-        if cmd == DEFAULT_LAUNCHER:
-            return os.path.join(abs_home, ".local", "bin", "agentik-harness")
-        if cmd.startswith("~/"):
-            return os.path.join(abs_home, cmd[2:])
-    expanded = os.path.expanduser(cmd)
-    return os.path.abspath(expanded) if not expanded.startswith("~") else expanded
-
-
-def _is_agentik_command(cmd_str):
-    return isinstance(cmd_str, str) and any(tok in cmd_str for tok in _LEGACY_AGENTIK_TOKENS)
 
 
 _STATUSLINE_LAUNCHERS = ("agentik-harness", "claude-" + "session", "claude-" + "code-session")
@@ -243,7 +172,7 @@ def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_ru
 
 
 def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, env):
-    resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
+    resolved_cmd = resolve_launcher_cmd(launcher_cmd, env=env)
     doc = {}
     if os.path.isfile(settings_path):
         try:
@@ -309,7 +238,7 @@ def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=
 
 
 def _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env):
-    resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
+    resolved_cmd = resolve_launcher_cmd(launcher_cmd, env=env)
     doc = None
     if os.path.lexists(settings_path):
         if os.path.isdir(settings_path):

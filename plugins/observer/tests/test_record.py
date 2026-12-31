@@ -77,6 +77,17 @@ class TestRecord(kit.FixtureCase):
         self.assertTrue(any("with no state directory" in w for w in whats), whats)
 
 
+class TestRead(unittest.TestCase):
+    def test_a_too_deeply_nested_line_is_an_unusable_line(self):
+        # F4 of review 1: a line json cannot read for its depth is skipped, as a ValueError is.
+        deep = "[" * 100000 + "]" * 100000
+        text = "\n".join([json.dumps({"kind": "session", "n": 1}), deep, "{not json",
+                          '{"kind": "tool", "n": ' + deep + "}", json.dumps({"kind": "tool", "n": 2})])
+        with mock.patch.object(record, "_text", return_value=text):
+            self.assertEqual(record.read(), [{"kind": "session", "n": 1}, {"kind": "tool", "n": 2}])
+            self.assertEqual(record.read(kind="tool"), [{"kind": "tool", "n": 2}])
+
+
 class TestAppend(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

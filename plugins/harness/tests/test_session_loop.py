@@ -12,7 +12,7 @@ import time
 
 from unittest import mock
 
-from agentik_harness import cli, conversations_client, session_loop
+from agentik_harness import cli, conversations_client, io_util, session_loop
 from agentik_harness.band import patch_meter, read_meter
 from agentik_harness.cli import HARNESS_ONLY_SUMMARIES, HARNESS_ONLY_VERBS, _insert_passthrough_separator
 from agentik_harness.hooks import handle_hook_event
@@ -470,7 +470,7 @@ class SessionLoopTest(HarnessBase):
         path = bind_launch("conv-a", env=env)
         folder = os.path.dirname(path)
         before = set(os.listdir(folder))
-        with mock.patch.object(session_loop.os, "replace", side_effect=KeyboardInterrupt):
+        with mock.patch.object(io_util.os, "replace", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 bind_launch("conv-b", env=env)
         self.assertEqual(set(os.listdir(folder)), before)
@@ -591,10 +591,16 @@ signal.pause()
         s = self.sup([], tty_fd=slave)
         main_ident = threading.get_ident()
 
+        spawned = threading.Event()
+        wait = s.wait_child
+
+        def wait_ready():
+            spawned.set()
+            return wait()
+
         def mess_then_kill():
-            deadline = time.time() + 10
-            while time.time() < deadline and not self.calls():
-                time.sleep(0.02)
+            if not spawned.wait(10):
+                return
             attrs = termios.tcgetattr(slave)
             attrs[3] &= ~(termios.ECHO | termios.ICANON)
             termios.tcsetattr(slave, termios.TCSANOW, attrs)
@@ -604,6 +610,7 @@ signal.pause()
         t = threading.Thread(target=mess_then_kill)
         got = []
         done = threading.Event()
+        reset = threading.Event()
 
         def drain():
             # A terminal reads its pty; TCSADRAIN waits on that.
@@ -611,16 +618,20 @@ signal.pause()
                 ready, _, _ = select.select([master], [], [], 0.05)
                 if ready:
                     got.append(os.read(master, 4096))
+                    if b"\033[?2004l" in b"".join(got):
+                        reset.set()
 
         reader = threading.Thread(target=drain)
         reader.start()
         t.start()
-        with self.assertRaises(SystemExit) as ctx:
-            s.run()
-        t.join()
-        time.sleep(0.2)
-        done.set()
-        reader.join()
+        try:
+            with mock.patch.object(s, "wait_child", side_effect=wait_ready), self.assertRaises(SystemExit) as ctx:
+                s.run()
+            self.assertTrue(reset.wait(5))
+        finally:
+            done.set()
+            reader.join()
+            t.join()
         self.assertEqual(ctx.exception.code, 143)
         restored = termios.tcgetattr(slave)
         # The kernel may raise PENDIN when canonical mode comes back; it is not a setting.

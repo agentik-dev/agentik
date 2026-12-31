@@ -20,7 +20,7 @@ import time
 import unittest
 from unittest import mock
 
-from agentik_harness import band, hooks
+from agentik_harness import band, hooks, meter
 from agentik_harness.band import (
     format_band_markdown,
     handover_unattached_minutes,
@@ -836,6 +836,22 @@ class FailedWriteFallbackTest(PointerBase):
     loaded, merged, under the caller's `env`. Green at the base by design; each test kills one of
     review 3's mutants of that line."""
 
+    def test_unavailable_lock_preserves_pointer(self):
+        self.write_pointer()
+        before = read_meter(CID)
+        lock = os.path.join(session_dir(CID), "meter.json.lock")
+        with mock.patch("agentik_harness.meter.os.open", side_effect=PermissionError) as denied:
+            self.assertIsNone(patch_meter(CID, {"successor_cid": None}))
+            self.assertEqual(denied.call_args.args[0], lock)
+        self.assertEqual(read_meter(CID), before)
+
+    def test_unusable_transcript_tail_keeps_last_valid_count(self):
+        with open(self.tpath, "w", encoding="utf-8") as stream:
+            stream.write('{"type":"PLANNER_RESPONSE","input_tokens":127}\n')
+            stream.write('{"type":"PLANNER_RESPONSE","input_tokens":{}}\n')
+            stream.write('["PLANNER_RESPONSE"]\n')
+        self.assertEqual(meter.estimate_transcript_tokens(self.tpath), 127)
+
     def lock(self, sdir):
         if os.geteuid() == 0:
             self.skipTest("the effective user is root: a 0500 folder is still writable")
@@ -857,7 +873,7 @@ class FailedWriteFallbackTest(PointerBase):
         self.write_pointer()
         self.lock(session_dir(CID))
         doc, _path = update_meter(CID, transcript_path=self.tpath)
-        self.assertEqual(doc["estimated_tokens"], band._estimate_transcript_tokens(self.tpath))
+        self.assertEqual(doc["estimated_tokens"], meter.estimate_transcript_tokens(self.tpath))
         self.assertNotEqual(doc["estimated_tokens"], 320000)
         self.assertGreaterEqual(doc["updated_at_epoch"], start)
         self.assertEqual((doc["successor_cid"], doc["handed_over_at"]), (SUCC, self.handed))

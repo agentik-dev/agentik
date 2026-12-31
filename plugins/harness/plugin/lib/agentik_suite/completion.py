@@ -158,7 +158,7 @@ def _text(cmd, mid):
 def _verbs(cmd, cli, include_harness=False):
     rows = [(v, _text(cmd, "verb." + v.replace("-", "_"))) for v in cli.VERBS]
     if include_harness:
-        from agentik_harness.cli import HARNESS_ONLY_SUMMARIES
+        from agentik_harness.verbs import HARNESS_ONLY_SUMMARIES
         rows += [(v, s) for v, s in HARNESS_ONLY_SUMMARIES.items() if v not in cli.VERBS]
     return rows
 
@@ -202,7 +202,7 @@ def _nouns(cmd, cli, verb, nouns):
 
 
 def _listed(cmd):
-    """Each tool of the finder's listing with a command, as `Command._tools(survey=False)` reads
+    """Each tool of the finder's listing with a command, as `Command._tools()` reads
     it, and its answer from the describe cache, or None (R3)."""
     r = config.Reader(cmd)
     entries = [e for e in r.entries() if e["name"] != r.suite and e["exe"]]

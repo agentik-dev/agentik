@@ -3,14 +3,13 @@
 import io
 import json
 import os
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
+import stat
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from agentik_harness import VERSION
+from tests._fixtures import clean_env, init_repo, workspace
 from agentik_harness.band import (
     bucket_for_model,
     classify_band,
@@ -25,9 +24,10 @@ from agentik_harness.cli import main as cli_main
 from agentik_harness.decisions_bridge import sync_agents_md
 from agentik_harness.hooks import handle_auggie_hook_event, handle_hook_event
 from agentik_harness.statusline import detect_statusline_host, render_statusline, statusline_with_state
+from agentik_harness.plug import config_object
 from agentik_harness.sync import sync_targets
 from agentik_harness.vocabulary import check_files, check_text, load_vocabulary_spec
-from agentik_harness.yaml_lite import load_merged_preferences, parse_yaml
+from agentik_harness.yaml_lite import dump_yaml, load_merged_preferences, parse_yaml
 
 
 SAMPLE_USAGE = {
@@ -75,29 +75,19 @@ class HarnessBase(unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.tmp = tempfile.mkdtemp(prefix="agentik-harness-test-")
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = workspace(self, "agentik-harness-test-", "home", "config", "state")
         self.home = os.path.join(self.tmp, "home")
         self.config = os.path.join(self.tmp, "config")
         self.state = os.path.join(self.tmp, "state")
         self.plugin_dir = os.path.join(self.home, ".gemini", "config", "plugins", "agentik-agy")
-        for d in (self.home, self.config, self.state):
-            os.makedirs(d)
-        self.env = {
-            "HOME": self.home,
-            "XDG_CONFIG_HOME": self.config,
-            "XDG_STATE_HOME": self.state,
-            "AGENTIK_AGY_PLUGIN_DIR": self.plugin_dir,
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        }
+        self.env = clean_env(self.home, root=self.tmp, AGENTIK_AGY_PLUGIN_DIR=self.plugin_dir)
         patcher = mock.patch.dict(os.environ, self.env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
 
         self.repo = os.path.join(self.tmp, "workspace", "sample-repo")
         os.makedirs(self.repo)
-        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        subprocess.run(["git", "-C", self.repo, "init", "-q"], env=git_env, check=True)
+        init_repo(self.repo, self.home)
 
     def write(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -132,6 +122,177 @@ command_guards:
         self.assertEqual(
             parsed["command_guards"][0]["reason"], "Never SSH directly to the live box."
         )
+
+    def test_yaml_escape_and_comment_boundaries(self):
+        parsed = parse_yaml(r"""
+path: "C:\\new\\token" # note
+items: ["a # b", "c\", # still c", 'd''s # name', plain] # note
+block: |- # note
+  # literal
+""")
+        self.assertEqual(parsed["path"], r"C:\new\token")
+        self.assertEqual(parsed["items"], ["a # b", 'c", # still c', "d's # name", "plain"])
+        self.assertEqual(parsed["block"], "# literal")
+
+    def test_inline_list_with_an_unclosed_quote_cuts_its_comment_as_the_base(self):
+        # Review 2's F1: a quote opens a quoted item only where its closing quote is followed by
+        # `,`, `]` or the end; any other quote is text, and a value left without its `]` is cut
+        # at the first ` #`, as the base cut it.
+        cases = {
+            "['til, tll] # don't": ["'til, tll"],
+            '[a, "b] # say "zed"': ["a", '"b'],
+            "[docs/*, 'notes/*] # it's": ["docs/*", "'notes/*"],
+            "['til, tll] # [don't]": ["'til, tll"],
+            "['til, tll] # do not": ["'til, tll"],
+            # The ruled readings stay.
+            '["a # b", "c, d", "e] # f"]': ["a # b", "c, d", "e] # f"],
+            '["a\\"b, c", d] # e\'s': ['a"b, c', "d"],
+            "[a, b] # it's": ["a", "b"],
+            "[don't, x]": ["don't", "x"],
+            "[x 'y, z]": ["x 'y", "z"],
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(parse_yaml("instead_of: " + value + "\n")["instead_of"], expected)
+
+    def test_guard_texts_read_as_the_base_reads_them(self):
+        # A guard or vocabulary pattern that worked keeps its meaning: regex escapes stay text,
+        # an exponent stays a string, and every key of a list item is kept.
+        cases = {
+            "F1 word boundary": ('  - id: a\n    deny_pattern: "\\bgit\\s+push\\b"\n',
+                                 [{"id": "a", "deny_pattern": r"\bgit\s+push\b"}]),
+            "F1 form feed": ('  - deny_pattern: "a\\fb"\n', [{"deny_pattern": r"a\fb"}]),
+            "F1 ascii unicode": ('  - deny_pattern: "a\\u002eb"\n', [{"deny_pattern": r"a\u002eb"}]),
+            "F1 decoded once": ('  - deny_pattern: "C:\\\\new\\ttab\\r\\u00e9\\u0007\\"q"\n',
+                                [{"deny_pattern": 'C:\\new\ttab\r\u00e9\x07"q'}]),
+            "F2 exponent": ("  - deny_pattern: 1e3\n  - deny_pattern: 2E5\n  - deny_pattern: 1.5\n",
+                            [{"deny_pattern": "1e3"}, {"deny_pattern": "2E5"}, {"deny_pattern": 1.5}]),
+            "F5 wide dash": ("  -   id: a\n      deny_pattern: foo\n",
+                             [{"id": "a", "deny_pattern": "foo"}]),
+            "F6 deep key": ("  - id: a\n      deny_pattern: foo\n",
+                            [{"id": "a", "deny_pattern": "foo"}]),
+            "F7 no space": ("  - deny_pattern:foo\n    id: a\n", [{"deny_pattern": "foo", "id": "a"}]),
+            "F8 empty item": ("  - deny_pattern: x\n    hosts: [a, , b]\n",
+                              [{"deny_pattern": "x", "hosts": ["a", "b"]}]),
+            "F9 late quote": ("  - id: a\n    deny_pattern: it 's #x\n    reason: b\n",
+                              [{"id": "a", "deny_pattern": "it 's", "reason": "b"}]),
+            "plain": ("  - id: a\n    deny_pattern: git push # note\n    reason: no\n",
+                      [{"id": "a", "deny_pattern": "git push", "reason": "no"}]),
+            "single quoted": ("  - deny_pattern: '\\bgit''s'\n", [{"deny_pattern": "\\bgit's"}]),
+            "quoted then comment": ('  - deny_pattern: "\\bgit" # note\n', [{"deny_pattern": r"\bgit"}]),
+            "block": ("  - id: a\n    deny_pattern: |-\n      \\bgit\\s+push\n", None),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                guards = parse_yaml("command_guards:\n" + text)["command_guards"]
+                if expected is None:
+                    self.assertEqual(guards[0]["deny_pattern"], r"\bgit\s+push")
+                else:
+                    self.assertEqual(guards, expected)
+        vocab = parse_yaml('retired:\n  - pattern: "\\bsitting\\b"\n    why: x\n')
+        self.assertEqual(vocab["retired"], [{"pattern": r"\bsitting\b", "why": "x"}])
+
+    def test_dump_writes_what_the_base_number_and_escape_rules_read_back(self):
+        for value in ("a\bb\fc", "\\b\\u0041", 1e16, -2.5e-07, 3.0, "1e3"):
+            with self.subTest(value=value):
+                source = {"scalar": value, "items": [value, "tail"]}
+                text = dump_yaml(source)
+                self.assertEqual(parse_yaml(text), source)
+        self.assertIn('"a\\u0008b\\u000cc"', dump_yaml({"s": "a\bb\fc"}))
+        self.assertEqual(dump_yaml({"f": 1e-05}), "f: 1.0e-05\n")
+
+    def test_yaml_scalar_round_trips(self):
+        for value in ("", "true", "false", "Null", "null", "~", "007", "42", "1.5", "1e-05",
+                      " x", "x ", "a,b", ">", "'quoted'", r"C:\new", r"\token", "a\tb\nc",
+                      "\x00\x1b\r", "\u2028", "a # b", "a:b", "\U0001f603", True, 1, 1e-5, None):
+            with self.subTest(value=value):
+                source = {"scalar": value, "items": [value, "tail"]}
+                result = parse_yaml(dump_yaml(source))
+                self.assertEqual(result, source)
+                self.assertIs(type(result["scalar"]), type(value))
+
+    def test_yaml_block_scalar_of_a_list_item_ends_at_its_sibling_key(self):
+        # A block scalar on a list item's first key holds only lines indented past that key; a
+        # sibling key in the key's own column is the item's next key, never the block's text.
+        raw = (
+            "command_guards:\n"
+            "  - deny_pattern: |-\n"
+            "      made-up-tool sync\n"
+            "        --force\n"
+            "    reason: no sync\n"
+            "  - deny_pattern: >-\n"
+            "      one\n"
+            "      two\n"
+            "    id: b\n"
+            "  -   deny_pattern: |\n"
+            "        wide\n"
+            "      id: c\n"
+        )
+        self.assertEqual(parse_yaml(raw)["command_guards"], [
+            {"deny_pattern": "made-up-tool sync\n  --force", "reason": "no sync"},
+            {"deny_pattern": "one two", "id": "b"},
+            {"deny_pattern": "wide\n", "id": "c"},
+        ])
+        self.assertEqual(parse_yaml("- deny_pattern: |-\n    x\n  id: a\n")["items"],
+                         [{"deny_pattern": "x", "id": "a"}])
+        self.assertEqual(parse_yaml("- deny_pattern: |-\n  id: a\n")["items"],
+                         [{"deny_pattern": "", "id": "a"}])
+        # Any other line indented past the dash reads as it did: a block indented less than the
+        # key, and a line in the key's column that is no key.
+        for text, value in (("- deny_pattern: |-\n   x\n   y\n", "x\ny"),
+                            ("- deny_pattern: |-\n x\n  y\n", "x\n y"),
+                            ("- deny_pattern: |-\n    x\n  more text\n", "x\nmore text"),
+                            ("- deny_pattern: |-\n    x\n  # note\n  - y\n", "x\n# note\n- y")):
+            with self.subTest(text=text):
+                self.assertEqual(parse_yaml(text)["items"], [{"deny_pattern": value}])
+
+    def test_yaml_ignores_a_stray_indented_line(self):
+        # Hold 1 of pile B: a stray or tab-indented line is skipped, never an error, so one bad
+        # line in the user's settings cannot deny a plain tool call or stop the status line.
+        for raw in ("a: 1\n  b: 2\nc: 3", "a: 1\n\tb: 2\nc: 3", "a: 1\nc: 3\n  - 2"):
+            with self.subTest(raw=raw):
+                parsed = parse_yaml(raw)
+                self.assertEqual((parsed.get("a"), parsed.get("c")), (1, 3))
+        self.write(os.path.join(self.config, "agentik", "preferences.yaml"),
+                   "context:\n  ceiling_tokens: 222222\n      stray: 1\n\tpacing: x\n")
+        prefs, _ = load_merged_preferences(cwd=self.repo)
+        self.assertEqual(prefs["context"]["ceiling_tokens"], 222222)
+        payload = {"cwd": self.repo, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+        self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy", env=self.env)["decision"],
+                         "allow")
+
+    def test_setting_provenance_follows_each_value_including_null_inheritance(self):
+        user = Path(self.config, "agentik", "preferences.yaml")
+        second = user.with_name("config.yaml")
+        repo = Path(self.repo, ".agentik", "config.yaml")
+        local = repo.with_name("config.local.yaml")
+        self.write(user, "context:\n  ceiling_tokens: 222222\nhost:\n  default: agy\n")
+        self.write(second, "pacing:\n  reserve_5h: 0.75\n")
+        self.write(repo, "alignment:\n  cutoff_severity: S2\ncontext:\n  ceiling_tokens: null\n")
+        self.write(local, "alignment:\n  max_parallel_workers: null\npacing:\n  steady_max_5h: null\n")
+        body = config_object(cwd=self.repo, env=self.env)
+        rows = {row["key"]: row for row in body["settings"]}
+        for key, value, layer, path in (
+            ("context.ceiling_tokens", 222222, "user", user),
+            ("defaults.host", "agy", "user", user),
+            ("pacing.reserve_5h", 0.75, "user", second),
+            ("alignment.cutoff_severity", "S2", "repo", repo),
+            ("alignment.max_parallel_workers", 1, "default", None),
+            ("pacing.steady_max_5h", 0.65, "default", None),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(rows[key]["value"], value)
+                self.assertEqual(rows[key]["source"],
+                                 {"layer": layer, "path": str(path) if path else None, "line": None})
+
+    def test_null_ceiling_keeps_default_and_host_warning_names_its_own_file(self):
+        user = Path(self.config, "agentik", "harness", "config.yaml")
+        self.write(user, "defaults:\n  host: unknown-choice\n")
+        self.write(Path(self.repo, ".agentik", "config.yaml"), "context:\n  ceiling_tokens: null\n")
+        body = config_object(key="context.ceiling_tokens", cwd=self.repo, env=self.env)
+        self.assertEqual(body["settings"][0]["value"], 350000)
+        self.assertEqual(body["settings"][0]["source"]["layer"], "default")
+        self.assertEqual(body["warnings"][0]["path"], str(user))
 
     def test_layered_preferences_merge_order(self):
         self.write(
@@ -369,6 +530,42 @@ class VocabularyScannerTest(HarnessBase):
         self.assertFalse(rep_bad["ok"])
         self.assertEqual(rep_bad["errors"], 1)
 
+    def test_an_inline_list_with_an_unclosed_quote_and_a_quoted_comment_stays_a_list(self):
+        # Review 2's F1 through the verb: the list is never read as a string, whose letters
+        # would each become a rule.
+        doc = os.path.join(self.repo, "doc.md")
+        self.write(doc, "The term starts.\nUse a, b and c.\n")
+        for line in ("instead_of: ['til, b] # don't", 'instead_of: [a, "b] # say "zed"'):
+            with self.subTest(line=line):
+                self.write(self.vpath, "preferred:\n  - term: zed\n    " + line + "\n")
+                code, out, err = self.run_cli("vocabulary", "check", doc, "--repo", self.repo, "--json")
+                report = json.loads(out)
+                expected = 1 if '"b' in line else 0
+                self.assertEqual((code, report["warnings"], report["errors"]), (0, expected, 0), out)
+
+    def test_exception_covers_only_the_matched_phrase(self):
+        hits = check_text("usage window, bad window, context window", self.spec)
+        self.assertEqual([hit["match"] for hit in hits], ["window"])
+
+    def test_invalid_vocabulary_reports_a_file_error_and_denies_questions(self):
+        self.write(self.vpath, 'retired:\n  - pattern: "["\n')
+        code, out, err = self.run_cli("vocabulary", "check", "--vocabulary", self.vpath, "--json")
+        self.assertEqual(code, 2, err)
+        self.assertIn("invalid vocabulary rule", json.loads(out)["error"])
+        payload = {"cwd": self.repo, "toolCall": {"name": "ask_question",
+                   "args": {"questions": [{"question": "Allow?"}]}}}
+        reply = handle_hook_event("PreToolUse", payload, host="agy", env=self.env)
+        self.assertEqual(reply["decision"], "deny")
+        self.assertIn("vocabulary.yaml", reply["reason"])
+        disabled = dict(self.env, AGENTIK_NO_AUTO_VOCAB="1")
+        self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy", env=disabled),
+                         {"decision": "allow"})
+
+    def test_missing_explicit_vocabulary_is_an_error(self):
+        code, out, err = self.run_cli("vocabulary", "check", "--vocabulary", self.vpath + ".missing", "--json")
+        self.assertEqual(code, 2, err)
+        self.assertIn("vocabulary.yaml.missing", json.loads(out)["error"])
+
     def test_no_auto_vocab_env_vars_disable_discovery(self):
         scoped = os.path.join(self.repo, "docs", "chores", "cleanup.md")
         self.write(scoped, "Read the source file.\n")
@@ -403,6 +600,83 @@ class HooksContractTest(HarnessBase):
         step = resp["injectSteps"][0]["systemMessage"]
         self.assertEqual(step["systemMessage"], "")
         self.assertIn("**Agentik**", step["metadata"]["user_markdown"])
+
+    def test_gate_names_are_relative_to_the_checkout(self):
+        # A relative path is read against the payload's cwd, never the hook process's own folder.
+        self.write(Path(self.repo, ".claude/edit-gates"), "README.md\ndocs/*.txt\n")
+        for path, decision in (("README.md", "deny"), ("docs/guide.txt", "deny"),
+                               ("docs/notes.md", "allow")):
+            with self.subTest(path=path):
+                payload = {"cwd": self.repo, "toolCall": {"name": "edit_file", "args": {"Path": path}}}
+                self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy")["decision"], decision)
+
+    def test_gate_entry_of_a_bare_file_name_covers_every_folder(self):
+        # The audited bare name match stays: an entry README.md also gates docs/README.md.
+        self.write(Path(self.repo, ".claude/edit-gates"), "README.md\n")
+        for path in ("docs/README.md", os.path.join(self.repo, "docs", "README.md")):
+            with self.subTest(path=path):
+                payload = {"cwd": self.repo, "toolCall": {"name": "edit_file", "args": {"Path": path}}}
+                self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy")["decision"], "deny")
+
+    def _linked_gate(self):
+        # F3 of review 1: the gate reads a path both as written and with its links resolved.
+        from agentik_harness.decisions_bridge import is_gated_path
+        self.write(Path(self.repo, ".claude/edit-gates"),
+                   "docs/GATED.md\ndocs/NEW.md\ndocs/sub/*\nout/GATED.md\n")
+        self.write(Path(self.repo, "docs/GATED.md"), "gated\n")
+        links = Path(self.tmp, "links")
+        links.mkdir()
+        os.symlink(os.path.join(self.repo, "docs"), links / "doclink")
+        return is_gated_path, links
+
+    def test_gate_resolves_a_working_folder_that_links_into_a_checkout(self):
+        gated, links = self._linked_gate()
+        os.symlink(links / "doclink", links / "doclink2")
+        for cwd in ("doclink", "doclink2"):
+            for target in ("GATED.md", "../docs/GATED.md", "./GATED.md"):
+                with self.subTest(cwd=cwd, target=target):
+                    self.assertTrue(gated(target, cwd=str(links / cwd))[0])
+        self.assertFalse(gated("OTHER.md", cwd=str(links / "doclink"))[0])
+        self.assertTrue(gated(str(links / "doclink" / "GATED.md"), cwd=self.tmp)[0])
+        payload = {"cwd": str(links / "doclink"), "toolCall": {"name": "edit_file", "args": {"Path": "GATED.md"}}}
+        self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy")["decision"], "deny")
+
+    def test_gate_keeps_a_path_gated_as_written_when_its_link_leads_out(self):
+        gated, links = self._linked_gate()
+        outside = links / "outside"
+        outside.mkdir()
+        os.symlink(outside, os.path.join(self.repo, "out"))
+        self.assertTrue(gated("out/GATED.md", cwd=self.repo)[0])
+        self.assertTrue(gated("GATED.md", cwd=os.path.join(self.repo, "out"))[0])
+        self.assertTrue(gated(os.path.join(self.repo, "out", "GATED.md"))[0])
+        self.assertFalse(gated(str(outside / "GATED.md"), cwd=self.tmp)[0])
+
+    def test_gate_resolves_a_target_that_is_a_link(self):
+        gated, links = self._linked_gate()
+        os.symlink(os.path.join(self.repo, "docs", "GATED.md"), links / "alias.md")
+        os.symlink(links / "alias.md", links / "alias2.md")
+        for target in ("alias.md", "alias2.md", str(links / "alias2.md")):
+            with self.subTest(target=target):
+                self.assertTrue(gated(target, cwd=str(links))[0])
+
+    def test_gate_resolves_a_target_that_does_not_exist_yet(self):
+        gated, links = self._linked_gate()
+        for target in ("NEW.md", "sub/new.md", "sub/deeper/../new.md"):
+            with self.subTest(target=target):
+                self.assertFalse(os.path.lexists(os.path.join(self.repo, "docs", target)))
+                self.assertTrue(gated(target, cwd=str(links / "doclink"))[0])
+        self.assertFalse(gated("LATER.md", cwd=str(links / "doclink"))[0])
+
+    def test_gate_reads_a_working_folder_that_is_gone(self):
+        gated, links = self._linked_gate()
+        gone_in, gone_out = Path(self.repo, "gone"), links / "gone"
+        for folder in (gone_in, gone_out):
+            folder.mkdir()
+            folder.rmdir()
+        self.assertTrue(gated("../docs/GATED.md", cwd=str(gone_in))[0])
+        self.assertTrue(gated(os.path.join(self.repo, "docs", "GATED.md"), cwd=str(gone_out))[0])
+        self.assertTrue(gated("../doclink/GATED.md", cwd=str(gone_out))[0])
+        self.assertFalse(gated("GATED.md", cwd=str(gone_out))[0])
 
     def test_pre_tool_use_denies_gated_file_with_exit_zero_json(self):
         resp = handle_hook_event(
@@ -458,6 +732,25 @@ class HooksContractTest(HarnessBase):
             },
         )
         self.assertEqual(allowed["decision"], "allow")
+
+    def test_hook_verb_denies_git_push_for_guards_the_base_read(self):
+        guards = {
+            "F1": 'command_guards:\n  - deny_pattern: "\\bgit\\s+push\\b"\n    reason: "No push."\n',
+            "F5": "command_guards:\n  -   deny_pattern: git\\s+push\n      reason: No push.\n",
+        }
+        for name, text in guards.items():
+            with self.subTest(name):
+                self.write(os.path.join(self.repo, ".agentik", "config.yaml"), text)
+                for command, decision in (("git push origin main", "deny"), ("git status", "allow")):
+                    payload = {"cwd": self.repo,
+                               "toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
+                    with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                        rc, out, err = self.run_cli("hook", "--host", "agy", "PreToolUse")
+                    self.assertEqual(rc, 0, err)
+                    reply = json.loads(out)
+                    self.assertEqual(reply["decision"], decision, command)
+                    if decision == "deny":
+                        self.assertIn("No push.", reply["reason"])
 
     def test_stop_hook_prevents_continuation_loops(self):
         resp = handle_hook_event("Stop", {"continuationActive": True, "cwd": self.repo})
@@ -542,6 +835,44 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             "**Your answer:**\n",
         )
 
+    def test_sync_creates_new_host_files_with_the_umask_mode(self):
+        # Hold 3 of pile B: a new target is 0666 less the umask, as the audited open() made it,
+        # never the atomic writer's private 0600; an existing file keeps its own mode.
+        hooks = os.path.join(self.plugin_dir, "hooks.json")
+        old = os.umask(0o022)
+        try:
+            sync_targets(host="agy", repos=[self.repo], env=self.env)
+            self.assertEqual(stat.S_IMODE(os.stat(hooks).st_mode), 0o644)
+            os.chmod(hooks, 0o600)
+            os.remove(os.path.join(self.plugin_dir, "plugin.json"))
+            with open(hooks, "a", encoding="utf-8") as fh:
+                fh.write("\n")
+            sync_targets(host="agy", repos=[self.repo], env=self.env)
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(hooks).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.plugin_dir, "plugin.json")).st_mode), 0o644)
+
+    def test_a_bad_settings_file_falls_back_to_the_defaults_outside_the_guards(self):
+        # Hold 1's condition: a settings file that cannot be read never stops the status line or
+        # the Stop hook, which use the defaults; a command guard still fails closed on it.
+        from agentik_harness import hooks
+        from agentik_harness.yaml_lite import YamlError
+        prefs = os.path.join(self.config, "agentik", "preferences.yaml")
+        os.makedirs(os.path.dirname(prefs))
+        with open(prefs, "wb") as fh:
+            fh.write(b"context:\n  ceiling_tokens: \xff\xfe\n")
+        line = render_statusline({"cwd": self.repo}, host="agy", color=False, env=self.env)
+        self.assertTrue(line)
+        self.assertIsInstance(handle_hook_event("Stop", {"cwd": self.repo}, host="agy", env=self.env), dict)
+        payload = {"cwd": self.repo, "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+        with self.assertRaises((YamlError, OSError, UnicodeDecodeError)):
+            handle_hook_event("PreToolUse", payload, host="agy", env=self.env)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            hooks._run_hook("PreToolUse", self.env, "agy", out, err)
+        self.assertEqual(json.loads(out.getvalue())["decision"], "deny")
+
     def test_sync_scopes_preferences_to_each_target_in_either_order(self):
         user = Path(self.config, "agentik", "preferences.yaml")
         self.write(user, "context:\n  ceiling_tokens: 333000\n")
@@ -625,6 +956,14 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             agents_text = fh.read()
         self.assertIn("agentik decisions render --into AGENTS.md", agents_text)
         self.assertNotIn("\u2014", agents_text)
+
+    def test_spawn_dry_run_uses_explicit_environment(self):
+        out, err = io.StringIO(), io.StringIO()
+        env = dict(self.env, ANTIGRAVITY_PROJECT_ID="synthetic", ANTIGRAVITY_ENVIRONMENT_ID="local")
+        code = cli_main(["spawn", "--dry-run", "check"], env=env, out=out, err=err)
+        self.assertEqual(code, 0, err.getvalue())
+        request = json.loads(out.getvalue())["request"]
+        self.assertEqual((request["projectId"], request["environmentId"]), ("synthetic", "local"))
 
     def test_ask_format_agy_standalone_bridge(self):
         rc, out, err = self.run_cli("ask", "--repo", self.repo, "--format", "agy")
@@ -734,6 +1073,44 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("questions 1 open", line)
         self.assertNotIn("\u2014", line)
 
+    def test_render_and_ask_use_supplied_decisions_and_environment(self):
+        binary = Path(self.tmp, "stub/agentik-decisions")
+        self.write(binary, '#!/bin/sh\nprintf "%s-%s\\n" "$1" "$MARKER"\n')
+        binary.chmod(0o755)
+        env = dict(self.env, PATH=str(binary.parent), MARKER="injected")
+        agents = Path(self.repo, "AGENTS.md")
+        self.write(agents, "kept\n")
+        for words in (["render", "--no-agents-md"], ["ask", "--format", "claude"]):
+            with self.subTest(words=words):
+                out, err = io.StringIO(), io.StringIO()
+                code = cli_main(words + ["--repo", self.repo], env=env, out=out, err=err)
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertIn(words[0] + "-injected", out.getvalue())
+        self.assertEqual(agents.read_bytes(), b"kept\n")
+
+    def test_sync_does_not_replace_an_instruction_link(self):
+        agents = Path(self.repo, "AGENTS.md")
+        agents.symlink_to("CLAUDE.md")
+        result = sync_agents_md(self.repo)
+        self.assertFalse(result["ok"])
+        self.assertTrue(agents.is_symlink())
+        self.assertFalse(Path(self.repo, ".claude/edit-gates").exists())
+
+    def test_sync_agents_md_creates_project_files_with_the_umask_mode(self):
+        # A new project file is 0666 less the umask, as before the shared writer, never 0600;
+        # an existing file keeps its own mode.
+        gates = os.path.join(self.repo, ".claude", "edit-gates")
+        self.write(gates, "CLAUDE.md\n")
+        os.chmod(gates, 0o640)
+        old = os.umask(0o022)
+        try:
+            res = sync_agents_md(self.repo)
+        finally:
+            os.umask(old)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.repo, "AGENTS.md")).st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(os.stat(gates).st_mode), 0o640)
+
     def test_sync_agents_md_updates_hygiene_allow_idempotently(self):
         allow_path = os.path.join(self.repo, ".hygiene-allow")
         initial = (
@@ -787,7 +1164,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertEqual({b["id"] for b in buckets}, {"gemini-5h", "gemini-weekly"})
 
         with mock.patch.dict(os.environ, {"AGENTIK_AUGGIE_BIN": ""}), mock.patch(
-            "agentik_harness.band.subprocess.run",
+            "subprocess.run",
             side_effect=AssertionError("unexpected subprocess call"),
         ):
             snap = collect_band_snapshot(cwd=self.repo)
@@ -1080,10 +1457,8 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertEqual(res_a2["actions"][0]["status"], "fresh")
 
     def test_statusline_observer_alert_glyphs_counts_regex_and_ascii_fallback(self):
-        import io
         import unicodedata
         from agentik_harness.agy_assets import render_agy_plugin_files
-        from agentik_harness.doctor import cmd_doctor
         from agentik_harness.yaml_lite import DEFAULT_PREFERENCES
 
         obs_dir = os.path.join(self.state, "agentik-observer")
@@ -1188,11 +1563,14 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("agentik observer watch", session_md)
         self.assertIn("agentik observer inspect", session_md)
 
-        doc_out, doc_err = io.StringIO(), io.StringIO()
-        doc_args = type("Args", (), {"json": False})()
-        rc_doc = cmd_doctor(doc_args, doc_out, doc_err)
-        self.assertEqual(rc_doc, 0)
-        doc_txt = doc_out.getvalue()
+    def test_doctor_prints_session_guidance_on_healthy_check(self):
+        from agentik_harness.doctor import harness_checks
+        from tests._fixtures import doctor_read
+
+        checks = harness_checks(cwd=self.repo, env=self.env)
+        with mock.patch("agentik_suite.doctor.read", return_value=doctor_read(checks)):
+            rc_doc, doc_txt, err = self.run_cli("doctor", "--plain")
+        self.assertEqual(rc_doc, 0, err)
         self.assertIn("agentik harness session", doc_txt)
         self.assertIn("agentik harness session --host claude --profile orchestrator-opus --park", doc_txt)
         self.assertIn('agentik harness exec --host claude --model opus -- "<prompt>"', doc_txt)
@@ -1249,7 +1627,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
 
         # Cached read succeeds with zero subprocess calls; band snapshot classifies paced at 72%
         with mock.patch(
-            "agentik_harness.band.subprocess.run",
+            "subprocess.run",
             side_effect=AssertionError("should use auggie-usage.json cache"),
         ):
             cached_res = read_auggie_usage(refresh=False, ttl_seconds=180, env=env, now=1796533250.0)
