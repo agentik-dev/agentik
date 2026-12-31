@@ -22,24 +22,18 @@ import time
 import unicodedata
 
 from . import argv as _argv
+from .fs import atomic_write, write_all
 from . import classify as _classify
 from . import env as _env
 from . import proc as _proc
+from . import pool
+from .results import TurnResult
 from . import runs as _runs
 from . import types as _types
 from .fs import atomic_write, write_all
 
-# al25 R8: `session_id`, the turn's own where its session was kept; `resumed`, for a turn run
-# as `--resume`, whether it read a result line of a turn that started
-ShardResult = collections.namedtuple(
-    "ShardResult", "label type state cost_usd estimated result_path reason model session_id "
-    "resumed", defaults=(None, None))
-
+ShardResult = TurnResult  # retained for callers of run.ShardResult
 SCHEMA = "agentik.api.run/1"
-
-# The CLI's ceiling is checked between requests, so the request that crosses it still
-# completes: a $0.01 cap spent $0.0117. The grant is deflated by this factor.
-OVERSHOOT_FACTOR = 1.35
 
 # A wall's own failure, before the CLI starts, is an exit in the sysexits range with
 # nothing on stdout (a profile the kernel refuses exits 65); the CLI always answers an
@@ -119,7 +113,7 @@ def _append(fd, data, truncate=None):
         raise marked(e)
 
 
-def _write_json(path, obj):
+def write_json(path, obj):
     _write(path, (json.dumps(obj, sort_keys=True) + "\n").encode())
 
 
@@ -149,7 +143,7 @@ def turn_tokens(usage, envelope):
 
 def earlier_counts(path):
     """The turns a helper's run.json counted before this one; none of it that is no count."""
-    got = (_runs._read_own(path) or {}).get("tokens_by_turn")
+    got = (_runs.read_own(path) or {}).get("tokens_by_turn")
     return [t for t in (got if isinstance(got, list) else []) if isinstance(t, dict) and all(
         isinstance(t.get(k), int) and not isinstance(t.get(k), bool)
         for k in [name for name, _ in TOKENS] + ["turn"])]
@@ -217,7 +211,7 @@ KEEP = ("started", "grant_usd", "checkpoint")
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
               stop=None, keep=None, tick=None, mcp=None, note=None, keep_session=False,
-              resume=None, provider=None, began=None, lost=False):
+              resume=None, provider=None, began=None, lost=False) -> TurnResult:
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
@@ -258,7 +252,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         _mkdir(d)
     common = dict(claude=claude, dirs=dirs, run_dir=run_dir, restricted=restricted)
     if provider is None:
-        cmd = _argv.build(shard, ceiling_usd=grant_usd / OVERSHOOT_FACTOR, lane=lane, **common)
+        cmd = _argv.build(shard, ceiling_usd=grant_usd / pool.OVERSHOOT, lane=lane, **common)
     else:
         cmd = _argv.build_endpoint(shard, provider=provider, **common)
     if mcp is not None:     # al22: the check tool's server and name, spliced as given
@@ -299,10 +293,10 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
             count(counts + [dict(turn_tokens(usage, last), turn=turn if suffix else 1)])
         if isinstance(reason, str) and reason:
             record["reason"] = reason
-        _write_json(run_json, record)
+        write_json(run_json, record)
         if state == "failed" and isinstance(reason, str) and reason:
             try:
-                _write_json(os.path.join(roots.state, "last-refusal.json"), {
+                write_json(os.path.join(roots.state, "last-refusal.json"), {
                     "schema": "agentik.api.refusal/1",
                     "reason": reason,
                     "at": ended,
@@ -316,8 +310,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
             sid = _argv.session_id(env.get("session_id"))
             if resume is not None:
                 resumed = bool(env) and "startup_failure_reason" not in env
-        return ShardResult(shard.label, t.name, state, cost_usd, estimated, result_path,
-                           reason, model, sid, resumed)
+        return TurnResult(shard.label, t.name, state, cost_usd, estimated, result_path,
+                          reason, model, sid, resumed)
 
     # an endpoint's worker opens no key file; what the scan below looks for is its own
     secret = key() if provider is None else None
@@ -355,7 +349,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         record["pid"] = child.pid
         record["pid_started"] = _proc.started(child.pid)
         if record["pid_started"]:   # R41: what a detached stop reads, never run.json
-            _write_json(_runs.turn_at(run_dir), {"pid": child.pid,
+            write_json(_runs.turn_at(run_dir), {"pid": child.pid,
                                                  "pid_started": record["pid_started"]})
         try:   # outside the wall; it gets the group id and the grace alone (O3)
             watch = subprocess.Popen(
@@ -364,7 +358,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as e:   # a soft fault (O3): the shard runs as before, said in stderr.txt
             note_text = "apilane: no watcher on the shard's group: %s\n" % e
-        _write_json(run_json, record)
+        write_json(run_json, record)
         if stop is not None and stop.is_set():
             # al21b N8: a stop that came before this process was recorded ends its group now
             _end_group(child)

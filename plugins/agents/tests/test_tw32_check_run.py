@@ -86,7 +86,7 @@ class StopTest(WalledCase):
         stop.set()
         slot = types.SimpleNamespace(check_runs=0)
         ctx = _Ctx(self)
-        recs, code = V._check_once(ctx, slot, [writes("one.txt")], self.wt, self.run_dir, 1,
+        recs, code = V.check_once(ctx, slot, [writes("one.txt")], self.wt, self.run_dir, 1,
                                    stop=stop, started=lambda n, argv: seen.append((n, argv)))
         self.assertIsNone(code)
         self.assertEqual([(r["argv"], r["exit"], r["cut"]) for r in recs],
@@ -134,11 +134,11 @@ class SignalTest(WalledCase):
 
     def test_a_signal_after_the_record_keeps_the_commands_exit(self):
         ctx = _Ctx(self)
-        started, _told = V.teller(ctx, self.run_dir, 1, lambda argv: None)
+        started, _told, raised = V.teller(ctx, self.run_dir, 1, lambda argv: None)
         with mock.patch.object(C, "_one", self.one()):
             with self.assertRaises(KeyboardInterrupt):
-                V._check_once(ctx, None, [writes("one.txt"), writes("two.txt")], self.wt,
-                              self.run_dir, 1, started=started)
+                V.check_once(ctx, None, [writes("one.txt"), writes("two.txt")], self.wt,
+                              self.run_dir, 1, started=started, raised=raised)
         self.assertEqual([(n, f["command"]) for n, f in ctx.events],
                          [("check.start", 1), ("check.end", 1)], ctx.events)
         end = ctx.events[1][1]
@@ -165,8 +165,8 @@ class KeptTest(al28.Bin, unittest.TestCase):
         patcher = mock.patch.object(C, "_placeholders", placeholders)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.addCleanup(C._drop_kept)
-        C._drop_kept()
+        self.addCleanup(C.drop_kept)
+        C.drop_kept()
 
     def start(self, text, tree):
         return C.start([SH, "-c", text], dirs=[], env={}, memory_mb=1024, home=self.fake_home,
@@ -180,7 +180,7 @@ class KeptTest(al28.Bin, unittest.TestCase):
         tree = [("100755", "scripts/check"), ("100644", "src/a.py")]
         for mark in ("chmod +a 'everyone deny write' src/a.py", "chflags uchg src/a.py"):
             with self.subTest(mark=mark):
-                C._drop_kept()
+                C.drop_kept()
                 del self.built[:]
                 one = self.start(mark + " && exit 3", tree)
                 if one["exit"] != 3:
@@ -200,7 +200,7 @@ class KeptTest(al28.Bin, unittest.TestCase):
         top = self.top_of(two)
         self.assertEqual(top, self.top_of(one))
         self.assertTrue(os.path.isdir(top))
-        C._drop_kept()
+        C.drop_kept()
         self.assertFalse(os.path.lexists(top))
 
     def test_a_start_that_changed_the_tree_is_not_kept(self):
@@ -212,7 +212,7 @@ class KeptTest(al28.Bin, unittest.TestCase):
             two = self.start("test -x scripts/check && ! test -s scripts/check && "
                              "! test -e made-up-new && exit 5", tree)
             self.assertEqual((two["exit"], two["cut"]), (5, None), text)
-            C._drop_kept()
+            C.drop_kept()
         self.assertEqual(len(self.built), 6)
 
     def test_another_tree_removes_the_kept_one(self):

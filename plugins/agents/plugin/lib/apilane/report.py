@@ -6,16 +6,17 @@ while its fan-out or any run of it lives (packet al7, R6); one whose fan-out is 
 which lives, and that left no close, is lost. Every copy of the line is drawn here.
 """
 import calendar
-import json
+import functools
 import os
 import re
+import stat
 import time
+
+from agents_common import FIELDS
+from apilane.fs import read_own as _read
 
 SESSION = re.compile(r"[A-Za-z0-9-]{1,128}\Z")
 DAY = 86400
-# the status tool's FIELDS, in its order: a row here carries exactly these keys
-FIELDS = ("id", "session_id", "agent_id", "parent", "lane", "model", "started", "elapsed_s",
-          "turns", "context", "window", "cost_usd", "last_tool", "last_tool_at", "state", "what")
 
 
 def _alive(alive):
@@ -25,16 +26,7 @@ def _alive(alive):
     return alive
 
 
-def _read(path):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            obj = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    return obj if isinstance(obj, dict) else None
-
-
-def _records(folder):
+def records(folder):
     """[(path, record)] of a session's live folder, by name; a dot file is never a record."""
     try:
         names = sorted(n for n in os.listdir(folder) if n.endswith(".json") and not n.startswith("."))
@@ -48,7 +40,7 @@ def _records(folder):
     return found
 
 
-def _epoch(v):
+def epoch(v):
     if isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
@@ -66,7 +58,7 @@ def _usd(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
 
 
-def _count(v):
+def count(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
 
 
@@ -76,11 +68,12 @@ def _run(roots, run):
     return _read(os.path.join(roots.state, "runs", run, "run.json"))
 
 
-def _running(roots, rec, alive, starting=None):
+def running_helpers(roots, rec, alive, starting=None):
     """[(run id, type, run.json)] of the record's runs whose process lives; the run `starting`
     counts while its run.json is not yet written (ab1 R3)."""
     found = []
-    for item in rec.get("running") or []:
+    items = rec.get("running")
+    for item in items if isinstance(items, list) else ():
         if not isinstance(item, dict):
             continue
         run = _run(roots, item.get("run"))
@@ -126,7 +119,8 @@ PLACE = "place"     # an endpoint's helper alone: its turn waits for a place of 
 def view(rec, run_id):
     """A writing helper's view in the live record (al24 R5), else None: a reading helper's line
     is main's (al24 R10)."""
-    for v in rec.get("shards") or [] if isinstance(rec, dict) else []:
+    shards = rec.get("shards") if isinstance(rec, dict) else None
+    for v in shards if isinstance(shards, list) else ():
         if isinstance(v, dict) and v.get("run") == run_id and v.get("branch") \
                 and v.get("phase") in PHASES + (PLACE,):
             return v
@@ -158,10 +152,10 @@ def line(session, roots, *, consume=False, alive=None, now=None, starting=None):
         return None
     now = time.time() if now is None else now
     live, closed, gone = [], [], []
-    for path, rec in _records(os.path.join(roots.state, "live", session)):
+    for path, rec in records(os.path.join(roots.state, "live", session)):
         ended = rec.get("ended")
         if ended:
-            at = _epoch(ended)
+            at = epoch(ended)
             if at is not None and now - at > DAY:
                 if consume:
                     _remove(path)
@@ -171,7 +165,7 @@ def line(session, roots, *, consume=False, alive=None, now=None, starting=None):
         alive = _alive(alive)
         if alive(rec.get("pid"), rec.get("pid_started")):
             live.append(rec)
-        elif _running(roots, rec, alive):
+        elif running_helpers(roots, rec, alive):
             live.append(rec)
             gone.append(rec)
         else:
@@ -179,13 +173,13 @@ def line(session, roots, *, consume=False, alive=None, now=None, starting=None):
     out = []
     if live:
         held = [(t, (view(rec, r) or {}).get("phase")) for rec in live
-                for r, t, _j in _running(roots, rec, alive, starting)]
+                for r, t, _j in running_helpers(roots, rec, alive, starting)]
         names = [t for t, _p in held]
         n = len(names)
         text = "api lane: %d agent%s running" % (n, "" if n == 1 else "s")
         if n:
             text += " (%s)" % _types(names, [p for _t, p in held])
-        queued = sum(_count(rec.get("queued")) for rec in live if not any(rec is g for g in gone))
+        queued = sum(count(rec.get("queued")) for rec in live if not any(rec is g for g in gone))
         if queued:
             text += ", %d queued" % queued
         waits = [w for rec in live if not any(rec is g for g in gone)
@@ -207,11 +201,11 @@ def line(session, roots, *, consume=False, alive=None, now=None, starting=None):
         name = rec.get("fanout") or os.path.basename(path)[:-len(".json")]
         if free(rec):
             out.append("%sfan-out %s %s" % (head, name, "ended: %d ok, %d failed" % (
-                _count(rec.get("ok")), _count(rec.get("failed"))) if kind == "ended" else
+                count(rec.get("ok")), count(rec.get("failed"))) if kind == "ended" else
                 "stopped without a close; its provider has no price, so nothing counts today"))
         elif kind == "ended":
             out.append("%sfan-out %s ended: %d ok, %d failed, %s of %s spent" % (
-                head, name, _count(rec.get("ok")), _count(rec.get("failed")),
+                head, name, count(rec.get("ok")), count(rec.get("failed")),
                 _money(_usd(rec.get("spent_usd"))), _money(_usd(rec.get("budget_usd")))))
         else:
             out.append("%sfan-out %s stopped without a close: its whole %s counts against today"
@@ -248,15 +242,36 @@ def _remove(path):
         pass
 
 
+def _failure(path):
+    rec = _read(path)
+    if rec is None:
+        raise ValueError("unreadable run")  # retry transient faults on the next redraw
+    if rec.get("state") != "failed":
+        return None
+    reason = rec.get("reason")
+    at = rec.get("ended") or rec.get("started")
+    run = rec.get("id") or os.path.basename(os.path.dirname(path))
+    if all(isinstance(v, str) and v for v in (reason, at, run)):
+        return (epoch(at) or 0.0, 0, at, reason, run)
+    return None
+
+
+@functools.lru_cache(maxsize=4096)
+def _cached_failure(path, stamp):
+    """Cache only the verdict of a small unchanged record, never the full run."""
+    return _failure(path)
+
+
 def last_refusal(roots):
     """Latest failed-shard refusal {"reason", "at", "run"} from `<state>/last-refusal.json`
-    or `<state>/runs/*/run.json`, or None."""
+    or `<state>/runs/*/run.json`, or None. The summary is best effort. Replacing a
+    run in place need not change the runs directory's mtime, so stat each record."""
     best = None
     rec = _read(os.path.join(roots.state, "last-refusal.json"))
     if rec:
         reason, at, run = rec.get("reason"), rec.get("at"), rec.get("run")
         if all(isinstance(v, str) and v for v in (reason, at, run)):
-            best = (_epoch(at) or 0.0, 1, at, {"reason": reason, "at": at, "run": run})
+            best = (epoch(at) or 0.0, 1, at, reason, run)
     runs_dir = os.path.join(roots.state, "runs")
     try:
         with os.scandir(runs_dir) as it:
@@ -267,20 +282,17 @@ def last_refusal(roots):
         try:
             if not e.is_dir(follow_symlinks=False):
                 continue
-        except OSError:
+            path = os.path.join(e.path, "run.json")
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                continue
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            cand = _cached_failure(path, stamp) if st.st_size <= 8192 else _failure(path)
+        except (OSError, ValueError):
             continue
-        r = _read(os.path.join(e.path, "run.json"))
-        if not r or r.get("state") != "failed":
-            continue
-        reason = r.get("reason")
-        at = r.get("ended") or r.get("started")
-        run = r.get("id") or e.name
-        if not all(isinstance(v, str) and v for v in (reason, at, run)):
-            continue
-        cand = (_epoch(at) or 0.0, 0, at, {"reason": reason, "at": at, "run": run})
-        if best is None or cand[:3] > best[:3]:
+        if cand and (best is None or cand[:3] > best[:3]):
             best = cand
-    return best[3] if best is not None else None
+    return {"reason": best[3], "at": best[2], "run": best[4]} if best else None
 
 
 def rows(roots, *, alive=None, now=None):
@@ -297,12 +309,12 @@ def rows(roots, *, alive=None, now=None):
     for session in sessions:
         if not SESSION.match(session):
             continue
-        for _path, rec in _records(os.path.join(base, session)):
+        for _path, rec in records(os.path.join(base, session)):
             alive = _alive(alive)
             gone = not alive(rec.get("pid"), rec.get("pid_started"))
             sid = None if session == "none" else session
-            for run_id, kind, run in _running(roots, rec, alive):
-                started = _epoch(run.get("started"))
+            for run_id, kind, run in running_helpers(roots, rec, alive):
+                started = epoch(run.get("started"))
                 r = dict.fromkeys(FIELDS)
                 r.update(id=run_id, session_id=sid, parent=sid, lane="api", model=run.get("model"),
                          started=run.get("started") if started is not None else None,

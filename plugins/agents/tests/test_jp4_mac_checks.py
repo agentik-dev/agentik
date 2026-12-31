@@ -819,7 +819,7 @@ class L7EndToEnd(jp3.Box):
         probe = mod("probe")
         rec = probe.check_pass(self.roots)
         os.makedirs(self.roots.state, exist_ok=True)
-        probe._write_private(os.path.join(self.roots.state, "probe.json"),
+        probe.write_private(os.path.join(self.roots.state, "probe.json"),
                              {"schema": probe.SCHEMA, "check": rec})
         self.assertEqual(mod("fanout").check_on_file(self.roots), [], rec)
 

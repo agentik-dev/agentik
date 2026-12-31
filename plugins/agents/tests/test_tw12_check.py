@@ -60,7 +60,7 @@ class TellerTest(unittest.TestCase):
 
     def test_a_slow_view_adds_nothing_to_the_commands_seconds(self):
         ctx = _Ctx()
-        started, _told = V.teller(ctx, "/nonexistent-run", 1, self.look)
+        started, _told, raised = V.teller(ctx, "/nonexistent-run", 1, self.look)
         started(1, ["a"])
         started(2, ["b"])      # command 1 ended at once, after its view's 0.6 s
         ends = [f for n, f in ctx.events if n == "check.end"]
@@ -73,10 +73,10 @@ class TellerTest(unittest.TestCase):
         def view(argv):
             self.look(argv)
             raise RuntimeError("view")
-        started, _told = V.teller(ctx, "/nonexistent-run", 1, view)
+        started, _told, raised = V.teller(ctx, "/nonexistent-run", 1, view)
         with self.assertRaises(RuntimeError):
             started(1, ["a"])
-        started.raised()
+        raised()
         ends = [f for n, f in ctx.events if n == "check.end"]
         self.assertEqual(len(ends), 1, ctx.events)
         self.assertLess(ends[0]["seconds"], 0.3, ends)

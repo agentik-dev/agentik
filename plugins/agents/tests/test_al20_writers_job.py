@@ -97,7 +97,7 @@ class Writers(al9b.World):
             self.calls.append(("shard", n))
             run_dir = os.path.join(self.roots.state, "runs", run)
             os.makedirs(run_dir, exist_ok=True)
-            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            RUN.write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
             self.trees[n] = k["write"]["worktree"]
             if writes:
                 writes(k["write"]["worktree"], n)
@@ -376,7 +376,7 @@ class LostTest(Writers):
             al9b.put(os.path.join(w["worktree"], "f%d.txt" % n), "x\n")
             run_dir = os.path.join(self.roots.state, "runs", w["branch"])
             os.makedirs(run_dir)
-            RUN._write_json(os.path.join(run_dir, "run.json"),
+            RUN.write_json(os.path.join(run_dir, "run.json"),
                             dict(w, id=w["branch"], type="implement"))
         d = os.path.join(self.roots.state, "fanouts", "w1")
         os.makedirs(d)
@@ -598,7 +598,7 @@ class Parts(CLI.Parts):
             run = "%s-%02d" % (k["fanout"], n)
             run_dir = os.path.join(world.roots.state, "runs", run)
             os.makedirs(run_dir, exist_ok=True)
-            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            RUN.write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
             al9b.put(os.path.join(k["write"]["worktree"], "f%d.txt" % n), "x\n")
             return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None, "m")
         kw.update(run_shard=run_shard, check_dirs=lambda d, home: [os.path.realpath(x) for x in d])
@@ -996,7 +996,7 @@ class RaiseInFlightTest(Writers):
         run = "%s-%02d" % (k["fanout"], n)
         run_dir = os.path.join(self.roots.state, "runs", run)
         os.makedirs(run_dir, exist_ok=True)
-        RUN._write_json(os.path.join(run_dir, "run.json"), dict(extra, id=run, type=shard.type))
+        RUN.write_json(os.path.join(run_dir, "run.json"), dict(extra, id=run, type=shard.type))
         return run_dir
 
     def test_shard_one_is_stopped_its_tree_settled_and_the_day_counts_it(self):
@@ -1089,12 +1089,12 @@ class SecondFaultTest(Writers):
             os.makedirs(rd, exist_ok=True)
             rec = {"id": "w1-%02d" % m, "type": shard.type}
             if quick is True or quick == m:
-                RUN._write_json(os.path.join(rd, "run.json"), rec)
+                RUN.write_json(os.path.join(rd, "run.json"), rec)
                 self.returned[m] = 0.01
                 return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None,
                                         "m")
             if ignore:
-                RUN._write_json(os.path.join(rd, "run.json"), rec)
+                RUN.write_json(os.path.join(rd, "run.json"), rec)
                 self.started.set()
                 self.release.wait(scaled(20))
                 return al9b.ShardResult(shard.label, shard.type, "ok", 0.01, False, None, None,
@@ -1102,7 +1102,7 @@ class SecondFaultTest(Writers):
             p = subprocess.Popen(["/bin/sleep", sleep], start_new_session=True)
             k["began"](p)       # R41: the lane knows the worker by its handle, never run.json
             self.procs[m] = p
-            RUN._write_json(os.path.join(rd, "run.json"), dict(rec, pid=p.pid))
+            RUN.write_json(os.path.join(rd, "run.json"), dict(rec, pid=p.pid))
             self.started.set()
             if m == 2:
                 self.second.set()       # its process runs and its record holds the pid

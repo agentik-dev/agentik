@@ -106,7 +106,7 @@ class FoldTest(U.Fixture):
 
     def test_n307_two_names_that_fold_alike_are_refused_as_fold(self):
         self.base({"Foo.txt": "a\n", "m.py": "x = 1\n"})
-        if not W._folds(self.repo):
+        if not W.folds_case(self.repo):
             self.skipTest("the volume does not fold case")
         self.add_blob("foo.txt", b"b\n")
         self.assertEqual(self.screen(["Foo.txt", "foo.txt"]), ("fold", ["Foo.txt", "foo.txt"]))
@@ -120,7 +120,7 @@ class FoldTest(U.Fixture):
             with self.subTest(a=a):
                 self.setUp()
                 self.base({a: "a\n", "m.py": "x = 1\n"})
-                if not W._folds(self.repo):
+                if not W.folds_case(self.repo):
                     self.skipTest("the volume does not fold case")
                 self.add_blob(b, b"b\n")
                 want = ("fold", sorted([a, b]))

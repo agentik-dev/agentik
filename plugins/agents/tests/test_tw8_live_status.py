@@ -55,7 +55,7 @@ class Base(al24.Job):
         return caps, res
 
     def run_json(self, run="c1-01"):
-        return RUNS._read_own(os.path.join(self.roots.state, "runs", run, "run.json"))
+        return RUNS.read_own(os.path.join(self.roots.state, "runs", run, "run.json"))
 
 
 class WatchReplacedTest(Base):
@@ -135,7 +135,7 @@ class HardLinkTest(Base):
             json.dump({"result": "OUTSIDE", "turns": 99}, fh)
         os.link(outside, os.path.join(run_dir, "run.json"))
         os.link(outside, os.path.join(run_dir, "events-5.jsonl"))
-        self.assertIsNone(RUNS._read_own(os.path.join(run_dir, "run.json")))
+        self.assertIsNone(RUNS.read_own(os.path.join(run_dir, "run.json")))
         h = RUNS.helper(self.roots, {"run": "c1-01"})
         self.assertIsNone(h["events_path"])
         self.assertIsNone(h["turns"])
@@ -167,6 +167,25 @@ class CheckSecTest(Base):
 
 
 class StatusTest(Base):
+    def test_named_status_reads_one_record(self):
+        self.start()
+        for args in (("status", "c1"), ("status", "c1", "--json")):
+            with self.subTest(args=args), mock.patch.object(RUNS, "read", wraps=RUNS.read) as read:
+                rc, out, err = self.main(*args)
+                self.assertEqual(rc, 0, err)
+                self.assertTrue(out)
+                read.assert_called_once_with(self.roots, "c1")
+
+    def test_recycled_pid_is_lost_even_when_its_number_is_live(self):
+        from apilane import proc
+        self.start()
+        folder = os.path.join(self.roots.state, "live", "sess-1")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "c1.json"), "w") as fh:
+            json.dump({"shards": [{"run": "c1-01", "type": "explore"}]}, fh)
+        with mock.patch.object(proc, "started", return_value="another start"):
+            self.assertEqual(RUNS.helpers_of(self.roots, "c1")[0]["state"], "lost")
+
     def test_n206_the_plain_status_of_an_ended_job_prints_its_overlap_and_trial(self):
         res = self.go(shards=2)
         end = dict(CLI.result_obj(res, "sess-1"), session="sess-1")
@@ -240,7 +259,7 @@ class RewriteLinkTest(unittest.TestCase):
         run_dir = os.path.join(root, "runs", "c1-01")
         os.makedirs(run_dir)
         path = os.path.join(run_dir, "run.json")
-        RUN._write_json(path, {"id": "c1-01"})
+        RUN.write_json(path, {"id": "c1-01"})
         outside = os.path.join(root, "outside.json")
         with open(outside, "w") as fh:
             fh.write("OUTSIDE")
@@ -251,7 +270,7 @@ class RewriteLinkTest(unittest.TestCase):
         with open(outside) as fh:
             self.assertEqual(fh.read(), "OUTSIDE")
         self.assertEqual(os.stat(path).st_nlink, 1)
-        self.assertEqual(RUNS._read_own(path), {"id": "c1-01", "turns_sum": 5})
+        self.assertEqual(RUNS.read_own(path), {"id": "c1-01", "turns_sum": 5})
 
 
 class RunningHelperTest(Base):
@@ -296,7 +315,7 @@ class TurnsSumTest(Base):
             run = "%s-%02d" % (k["fanout"], k["number"])
             run_dir = os.path.join(self.roots.state, "runs", run)
             os.makedirs(run_dir, exist_ok=True)
-            RUN._write_json(os.path.join(run_dir, "run.json"),
+            RUN.write_json(os.path.join(run_dir, "run.json"),
                             {"id": run, "type": shard.type, "turns": 2})
             before(os.path.join(run_dir, "run.json"))
             k["note"](turns=2, last="Read a.py")

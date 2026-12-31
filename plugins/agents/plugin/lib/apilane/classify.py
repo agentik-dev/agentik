@@ -12,12 +12,6 @@ nor returned.
 import pathlib
 import re
 
-# Substance thresholds the old fan-out kept beside its validators. A degenerate shard
-# produced a 4-character summary, so these sit well above that.
-MIN_SUMMARY_CHARS = 40
-MIN_PROSE_CHARS = 80
-MIN_ISSUE_CHARS = 25
-
 PLACEHOLDER_TOKENS = {
     "test", "todo", "tbd", "example", "placeholder", "foo", "bar", "n/a",
     "none", "sample", "dummy", "xxx", "lorem ipsum", "summary", "string",
@@ -74,7 +68,7 @@ def _resolve_finding_path(raw, roots):
     for c in candidates:
         try:
             rc = c.resolve()
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             continue
         if not rc.exists():
             continue

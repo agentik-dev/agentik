@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+from pathlib import Path
 import pwd
 import shutil
 import stat
@@ -541,10 +542,11 @@ class HookTest(Home):
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e)
         p.stdin.write(data.encode())     # a BrokenPipeError here is a hook that left stdin unread
         p.stdin.close()
-        out = p.stdout.read()
-        p.wait(timeout=10)
+        with p.stdout, p.stderr:
+            out = p.stdout.read()
+            p.wait(timeout=10)
         self.assertEqual(p.returncode, 0)
-        ran = open(log).read().splitlines() if os.path.exists(log) else []
+        ran = Path(log).read_text(encoding="utf-8").splitlines() if os.path.exists(log) else []
         if os.path.exists(log):
             os.unlink(log)
         return out, ran
@@ -960,6 +962,38 @@ class PlatformTest(Home):
             return
         passes, _ = self.sh("apilane_walled")
         self.assertEqual(passes, wall.backend() is not None)
+
+
+class FifoRecordTest(Home):
+    """A FIFO where a record should be (`last-refusal.json`, a run's `run.json`) is no record:
+    the reader the status line and the prompt hook share returns at once, never waiting for a
+    writer that never comes."""
+
+    def read_beside(self, call):
+        code = ("import sys, types; sys.path.insert(0, %r); from apilane import report; "
+                "r = types.SimpleNamespace(state=%r); print(repr(%s))"
+                % (LIB, self.roots.state, call))
+        return subprocess.run([sys.executable, "-I", "-c", code], capture_output=True,
+                              text=True, timeout=scaled(10))
+
+    def test_a_fifo_at_the_last_refusal_reads_as_none(self):
+        os.makedirs(self.roots.state, mode=0o700)
+        os.mkfifo(os.path.join(self.roots.state, "last-refusal.json"), 0o600)
+        try:
+            got = self.read_beside("report.last_refusal(r)")
+        except subprocess.TimeoutExpired:
+            self.fail("last_refusal waited on a FIFO")
+        self.assertEqual((got.returncode, got.stdout.strip()), (0, "None"), got.stderr)
+
+    def test_a_fifo_at_a_run_record_reads_as_none(self):
+        run = os.path.join(self.roots.state, "runs", "r1")
+        os.makedirs(run, mode=0o700)
+        os.mkfifo(os.path.join(run, "run.json"), 0o600)
+        try:
+            got = self.read_beside("report._run(r, 'r1')")
+        except subprocess.TimeoutExpired:
+            self.fail("a run's record was read through a FIFO")
+        self.assertEqual((got.returncode, got.stdout.strip()), (0, "None"), got.stderr)
 
 
 if __name__ == "__main__":

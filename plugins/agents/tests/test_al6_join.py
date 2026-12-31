@@ -72,7 +72,7 @@ def user_temp():
     if got.returncode != 0 or not root or not os.path.isdir(root):
         return None
     real = wall._canon(root)
-    if any(real == d or real.startswith(d + "/") for d in wall._DENIED):
+    if wall.denied_root(real):
         return None
     return real
 

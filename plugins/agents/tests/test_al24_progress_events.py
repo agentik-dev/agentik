@@ -9,6 +9,7 @@ turn is the suite's fake CLI or a stand-in, each key made up, each home a temp f
 import io
 import json
 import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -353,7 +354,7 @@ class PlantedTest(Lane):
             files[name] = os.path.join(outside, name + ".txt")
             with open(files[name], "wb") as fh:
                 fh.write(text)
-        before = {p: open(p, "rb").read() for p in files.values()}
+        before = {p: Path(p).read_bytes() for p in files.values()}
         r1 = self.go("plant", files["events"], files["err"], files["secret"])
         self.assertEqual(r1.state, "ok")
         st1 = self.read("stderr.txt")
@@ -362,7 +363,7 @@ class PlantedTest(Lane):
         r2 = self.go("talk", turn=2)
         self.assertEqual(r2.state, "ok")
         for p, text in before.items():
-            self.assertEqual(open(p, "rb").read(), text, p)
+            self.assertEqual(Path(p).read_bytes(), text, p)
         self.assertFalse(os.path.islink(os.path.join(self.run_dir, "events-2.jsonl")))
         self.assertIn(b"PLANTED-STREAM-TEXT", self.read("events-2.jsonl"))
         self.assertIn(b"PLANTED-STDERR-TEXT", self.read("stderr-2.txt"))
@@ -565,7 +566,7 @@ class Job(al21b.Checks):
             run = "%s-%02d" % (k["fanout"], n)
             run_dir = os.path.join(self.roots.state, "runs", run)
             os.makedirs(run_dir, exist_ok=True)
-            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            RUN.write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
             k["note"](turns=1, last="Read a.py")
             self.lives.append(self.live())
             k["note"](turns=2, last="Edit ok.txt")
@@ -588,6 +589,16 @@ class Job(al21b.Checks):
 
 
 class EventsTest(Job):
+    def test_a_plan_fault_closes_the_event_file(self):
+        from apilane import fanout
+        events = PROG.open_for(RUNS.folder(self.roots, "c1"))
+        self.addCleanup(events.close)
+        with mock.patch.object(PROG, "open_for", return_value=events), \
+                mock.patch.object(fanout, "plan", side_effect=ValueError("bad plan")):
+            with self.assertRaisesRegex(ValueError, "bad plan"):
+                self.go()
+        self.assertIsNone(events.fd)
+
     def test_the_live_record_holds_each_helpers_phase_as_its_turn_runs(self):
         self.go()
         v = [s for s in self.lives[0]["shards"] if s["run"] == "c1-01"][0]
@@ -616,7 +627,7 @@ class EventsTest(Job):
         self.assertEqual(start["argv"], end["argv"])     # review 1 B6: the command's alone
         rec = [e for e in ev if e["event"] == "shard.end"][0]["record"]
         self.assertEqual(rec["write"]["verify"]["proof"], "verified")
-        text = open(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME)).read()
+        text = Path(RUNS.folder(self.roots, "c1"), PROG.NAME).read_text(encoding="utf-8")
         self.assertNotIn("do it", text)         # no prompt
         self.assertNotIn('"tail"', text)        # no check's tail
         self.assertEqual(os.stat(os.path.join(RUNS.folder(self.roots, "c1"), PROG.NAME))
@@ -710,6 +721,15 @@ class CommandNumberTest(Job):
         self.assertNotEqual(lines[0].split(" ", 1)[1], lines[2].split(" ", 1)[1])
 
 
+class ShardEndsTest(unittest.TestCase):
+    def test_first_valid_end_survives_bad_run_id_and_duplicate(self):
+        def end(run, state):
+            return {"event": "shard.end", "run": run, "record": {"state": state}}
+
+        rows = [end([], "invalid"), end("c1-01", "ok"), end("c1-01", "failed")]
+        self.assertEqual(PROG.shard_ends(rows), {"c1-01": {"state": "ok"}})
+
+
 class ToolCallEventsTest(unittest.TestCase):
     def test_a_tool_calls_commands_are_events_with_its_call_and_the_view_names_each(self):
         from apilane import verify as VERIFY
@@ -723,7 +743,7 @@ class ToolCallEventsTest(unittest.TestCase):
             started(1, cmds[0])
             return [{"argv": cmds[0], "exit": 0, "cut": None, "seconds": 0.1,
                      "log": "/r/round-%d-1.log" % round_no}], None
-        with mock.patch.object(VERIFY, "_check_once", once), \
+        with mock.patch.object(VERIFY, "check_once", once), \
                 mock.patch.object(VERIFY, "_round", lambda slot, d: 4):
             got = VERIFY._tool_cmds(ctx, slot, al1.pytypes.SimpleNamespace(cap_sec=60),
                                     [["/bin/echo", "a"], ["/bin/echo", "b"]], {"worktree": "/w"},
@@ -796,7 +816,7 @@ class JoinTest(Job):
             seen.append(RUNS.row(self.roots, rec, lambda *a: True))
             return real(**kw)
         from apilane import verify as VERIFY
-        real_once, in_check = VERIFY._check_once, []
+        real_once, in_check = VERIFY.check_once, []
 
         def once(ctx, slot, *a, started=None, **kw):
             def st(n, argv):
@@ -804,7 +824,7 @@ class JoinTest(Job):
                 in_check.append(self.live())
             return real_once(ctx, slot, *a, started=st if slot is None and started else started,
                              **kw)
-        with mock.patch.object(TRIAL, "run", run), mock.patch.object(VERIFY, "_check_once", once):
+        with mock.patch.object(TRIAL, "run", run), mock.patch.object(VERIFY, "check_once", once):
             res = self.go()
         ev = self.job_events()
         self.assertEqual([e["n"] for e in ev], list(range(1, len(ev) + 1)))
@@ -1021,7 +1041,7 @@ class ProbeTest(al2w.ProbeCase):
             json.dump(rec, fh)
         self.assertFalse(P.passed(self.roots, al2w.VERSION))
         self.assertIsNone(P.writer_verdict(rec, al2w.VERSION))
-        self.assertTrue(P.passed(self.roots, al2w.VERSION) is False and P._passes(
+        self.assertTrue(P.passed(self.roots, al2w.VERSION) is False and P.reader_passes(
             dict(rec, format="stream-json"), al2w.VERSION))
         lane = al1.pytypes.SimpleNamespace(
             enabled=True, max_fanout_usd=2.0, max_day_usd=10.0, console_limit_usd=None,
@@ -1056,13 +1076,13 @@ class PromptLineTest(unittest.TestCase):
                                                    ("explore", "turn", None)), start=1):
             run = "f1-%02d" % n
             os.makedirs(os.path.join(self.roots.state, "runs", run))
-            RUN._write_json(os.path.join(self.roots.state, "runs", run, "run.json"),
+            RUN.write_json(os.path.join(self.roots.state, "runs", run, "run.json"),
                             {"id": run, "type": kind, "pid": 4242, "label": "s%d" % n,
                              "started": "2026-12-08T00:00:00Z"})
             shards.append({"run": run, "type": kind, "label": "s%d" % n, "phase": phase,
                            "branch": branch, "turns": 3, "cost_usd": 0.02, "last": "Edit a.py",
                            "changed": "2026-12-08T00:01:00Z"})
-        RUN._write_json(os.path.join(live, "f1.json"), {
+        RUN.write_json(os.path.join(live, "f1.json"), {
             "fanout": "f1", "pid": 4242, "pid_started": "s", "queued": 0, "ok": 0, "failed": 0,
             "spent_usd": 0.05, "budget_usd": 1.0, "ended": None, "shards": shards,
             "running": [{"run": s["run"], "type": s["type"]} for s in shards]})

@@ -9,7 +9,6 @@ Nothing here prints: it calls the `emit` it was handed, returns a value, or
 raises an error with a `code` (seams section 2). Another row's function is a
 keyword argument whose default, None, imports the real one inside the call.
 """
-import collections
 import json
 import math
 import os
@@ -24,6 +23,7 @@ from apilane import pool as pools
 from apilane import progress as _progress
 from apilane import runs as _runs
 from apilane.fs import atomic_write
+from apilane.results import FanoutResult, ProviderResult as ProviderResult, ShardResult, with_provider
 
 LIVE_SCHEMA = "agentik.api.live/1"
 BEAT_SEC = 10
@@ -34,16 +34,6 @@ STOP_GRACE_SEC = 2
 COUNTS_SEC = 4
 SESSION_RE = re.compile(r"^[A-Za-z0-9-]{1,128}\Z")
 STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
-
-FanoutResult = collections.namedtuple(
-    "FanoutResult", "id rc spent_usd budget_usd shards write overlap trial",
-    defaults=(None, None, None))
-ShardResult = collections.namedtuple(
-    "ShardResult", "label type state cost_usd estimated result_path reason model")
-# a shard's result in a job that names a provider: its name, and on an endpoint the sum of its
-# turns' tokens, by kind
-ProviderResult = collections.namedtuple(
-    "ProviderResult", ShardResult._fields + ("provider", "tokens"), defaults=(None, None))
 
 
 class FanoutError(Exception):
@@ -348,8 +338,8 @@ def check_plan(job, lane, roots, refusals=None, start=None):
         from apilane import wall as _wall
         _collect(refusals, lambda: _wall.check_dirs(list(c["read"].values()), home=roots.home),
                  None)
-    from apilane import probe as _probe
-    py = _probe._launch_python()
+    from apilane.fs import launch_python
+    py = launch_python()
     shards = []
     for n, s in enumerate(job.shards, 1):
         cmds = _job.shard_check(job, s)
@@ -374,7 +364,9 @@ def check_plan(job, lane, roots, refusals=None, start=None):
     return out
 
 
-_STARTED = {}     # n294, n335: the plan's starts that passed, each the job it was planned for
+_STARTED = {}     # n294, n335: only the latest plan may publish passes for one run
+_START_LOCK = threading.Lock()
+_START_OWNER = None
 
 
 def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
@@ -394,17 +386,24 @@ def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
     from apilane import check as _check
     if start is None:
         start = _check.start
-    if keep:
+    # Take the previous plan as a unit. Never hold the lock over git, a callback or a check.
+    global _START_OWNER
+    owner = object()
+    with _START_LOCK:
+        _START_OWNER = owner
+        passes = {} if keep else _STARTED.copy()
         _STARTED.clear()
     try:
-        _starts(job, roots, ck, refusals, start, keep)
+        _starts(job, roots, ck, refusals, start, keep, passes)
+        if keep:
+            with _START_LOCK:
+                if _START_OWNER is owner:
+                    _STARTED.update(passes)
     finally:
-        if not keep:
-            _STARTED.clear()
-        _check._drop_kept()
+        _check.drop_kept()
 
 
-def _starts(job, roots, ck, refusals, start, keep):
+def _starts(job, roots, ck, refusals, start, keep, passes):
     from apilane import check as _check
     dirs, env = _job.check_view(job)
     seen, trees = [], {}
@@ -424,7 +423,7 @@ def _starts(job, roots, ck, refusals, start, keep):
             seen.append((argv, base))
             key = (start, repr((argv, base, dirs, sorted(env.items()), ck.get("memory_mb"),
                                 roots.home)))
-            if not keep and _STARTED.pop(key, None) == job:
+            if not keep and passes.pop(key, None) == job:
                 continue
             rec = start(list(argv), dirs=dirs, env=env, memory_mb=ck.get("memory_mb") or 4096,
                         home=roots.home, tree=trees[base])
@@ -432,7 +431,7 @@ def _starts(job, roots, ck, refusals, start, keep):
                 _refuse(refusals, FanoutError("check.start", command=_check.shown_bytes(argv),
                                               exit=rec["exit"]))
             elif keep and rec is not None:
-                _STARTED[key] = job
+                passes[key] = job
 
 
 def _start_base(job, shard):
@@ -448,7 +447,7 @@ def _start_base(job, shard):
         return _write.resolve(real, ref)
     if res:
         return _write.resolve(real, res["base"])
-    return _write._local_branch(real, job.from_branch)
+    return _write.local_branch(real, job.from_branch)
 
 
 def _start_tree(job, sha):
@@ -478,7 +477,7 @@ def _command(reads, roots, a, entries, words, py):
                              reads=list(reads) + [folder])
     if size > _check.ARG_ROOM:
         raise _check.CheckError(
-            "check.command", command=_check._shown(list(a))[:200],
+            "check.command", command=_check.shown_command(list(a))[:200],
             why="%d bytes of argv and variables, past the system's limit of %d"
             % (size, _check.ARG_ROOM))
     return argv
@@ -496,7 +495,7 @@ def probes_on_file(roots, job, check):
     ours = (rec.get("schema") == probe.SCHEMA and rec.get("format") == probe.FORMAT
             and version is not None)
     out = {"cli_version": version,
-           "reader": "held" if probe._passes(rec, version)
+           "reader": "held" if probe.reader_passes(rec, version)
            else "failed" if ours and rec.get("ok") is False else "owed"}
     names = writer_types(job) if getattr(job, "repo", None) else []
     got = [probe.writer_verdict(rec, version, _types.TYPES[n]) for n in names]
@@ -538,7 +537,7 @@ def check_probe(roots, wrap):
                 # n243: a missing record, or one of another schema, keeps the pass alone
                 kept = rec if rec.get("schema") == probe.SCHEMA else {"check": rec["check"]}
                 try:
-                    probe._write_private(os.path.join(roots.state, "probe.json"), kept)
+                    probe.write_private(os.path.join(roots.state, "probe.json"), kept)
                 except OSError:
                     pass
     if probe.check_verdict(rec):
@@ -774,13 +773,13 @@ class _Run(object):
                 "cost_usd": v.get("cost_usd") or 0.0, "at": v.get("changed")}
 
     def _rewrite_run(self, run, change):
-        """n209, n224: `run.json` read as `runs._read_own` reads it (no link followed, no wait on
+        """n209, n224: `run.json` read as `runs.read_own` reads it (no link followed, no wait on
         a FIFO), `change(rec)` applied, then written by one rename through its own temporary
         file. Where `change` gives False, or on a fault, the record is untouched."""
         if not isinstance(run, str) or "/" in run:
             return
         path = os.path.join(self.roots.state, "runs", run, "run.json")
-        rec = _runs._read_own(path)
+        rec = _runs.read_own(path)
         if rec is None or change(rec) is False:
             return
         try:
@@ -794,13 +793,13 @@ class _Run(object):
         written through a new temporary file even if the turn could not create its own.
         Where nothing can be written the record stays as it was."""
         path = os.path.join(self.roots.state, "runs", slot.run, "run.json")
-        rec = _runs._read_own(path)
-        if rec is None or rec.get("state") != "running":
-            return
-        rec.update(state="failed", reason=_why(error), ended=ledger.stamp(ledger.utcnow()))
         try:
+            rec = _runs.read_own(path)
+            if rec is None or rec.get("state") != "running":
+                return
+            rec.update(state="failed", reason=_why(error), ended=ledger.stamp(ledger.utcnow()))
             atomic_write(path, (json.dumps(rec, sort_keys=True) + "\n").encode(), sync=False)
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def event(self, name, **fields):
@@ -885,10 +884,9 @@ class _Run(object):
         never what the turns before it add up to (R40)."""
         if getattr(slot, "choice", None) is None:
             return result
-        rec = _runs._read_own(os.path.join(self.roots.state, "runs", slot.run, "run.json")) or {}
-        return ProviderResult(*result[:len(ShardResult._fields)], provider=slot.choice.name,
-                              tokens=rec.get("tokens") if self.free and
-                              getattr(slot, "whole", None) is not False else None)
+        rec = _runs.read_own(os.path.join(self.roots.state, "runs", slot.run, "run.json")) or {}
+        tokens = rec.get("tokens") if self.free and getattr(slot, "whole", None) is not False else None
+        return with_provider(result, slot.choice.name, tokens)
 
     def final_counts(self, slots):
         """On an endpoint, each helper's result with the counts its record ends with. A stop gives
@@ -930,6 +928,10 @@ class _Run(object):
                              changed=ledger.stamp(ledger.utcnow()))
             slot.check_t0 = None
             self.write_live()
+            # Paid readers have no later writer or endpoint join. Record their end before
+            # the lane can observe "done" and close the events file.
+            if slot.w is None and not self.free:
+                self.shard_end(slot)
             self.cond.notify_all()
         self.emit("shard.end", run=slot.run, **result._asdict())
         if slot.thread is None:     # never started: its end is here (al24 R6)
@@ -1452,7 +1454,7 @@ def _write_end(slot, settle_one):
             rec["left"] = True
             try:
                 os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-                _run._write_json(path, dict(rec, id=slot.run, type=slot.shard.type))
+                _run.write_json(path, dict(rec, id=slot.run, type=slot.shard.type))
             except OSError:
                 pass
         if slot.held:
@@ -1482,16 +1484,31 @@ def _sent(run_shard, key):
 def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=None,
         ensure_probe=None, started=None, emit=None, now=None, check_dirs=None,
         models=None, settle_write=None, mark=True, check_probe=None, bound_sec=None,
-        check_start=None):
+        check_start=None) -> FanoutResult:
     """Plan, probe, key, reserve, then the shards; settle at the end. A job on an endpoint asks for
     no key and touches no money record: where the others reserve it refuses a used id and says
     `started`, and each turn takes a place of its provider (`places`). `mark` False leaves the
     month's notices unmarked, for a caller that marks them once it has shown them (review 1 F4)."""
-    told = emit or _quiet
     session = session_name(session)
     events = _progress.open_for(_runs.folder(roots, job.id)) if _job.ID_RE.match(
         str(getattr(job, "id", ""))) else None
+    try:
+        return _run_job(job, lane=lane, roots=roots, session=session, claude=claude,
+                        run_shard=run_shard, wrap=wrap, key=key, ensure_probe=ensure_probe,
+                        started=started, told=emit or _quiet, now=now, check_dirs=check_dirs,
+                        models=models, settle_write=settle_write, mark=mark, check_probe=check_probe,
+                        bound_sec=bound_sec, check_start=check_start, events=events)
+    finally:
+        if events is not None:
+            try:
+                events.close()
+            except OSError:
+                pass  # progress is best effort, including when the job itself failed
 
+
+def _run_job(job, *, lane, roots, session, claude, run_shard, wrap, key, ensure_probe,
+             started, told, now, check_dirs, models, settle_write, mark, check_probe,
+             bound_sec, check_start, events) -> FanoutResult:
     def emit(event, **fields):
         """al24 R6: the events a harness follows are written down, then told as before."""
         if event in ("plan", "reserved", "done"):
@@ -1622,7 +1639,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         if p.get("check") is not None:
             state.bound_sec = _runs.BOUND_SEC if bound_sec is None else bound_sec
         booked[0], halt[0] = state.floor, state.halt
-        slots =[_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
+        slots = [_Slot(n, s, "%s-%02d" % (job.id, n), p["shards"][n - 1]["model"])
                  for n, s in enumerate(job.shards, start=1)]
         kwargs = dict(session=session, roots=roots, lane=lane, claude=claude,
                       dirs=p["dirs"], timeout_sec=job.timeout_sec, restricted=restricted,
@@ -1632,133 +1649,13 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             slot.view.update(provider=choice.name, **({"waits": None} if free else {}))
         wrecs = excl = over = tried = None
         if ws is not None:
-            from apilane import run as _run, write as _write
-            if check_dirs is None:
-                from apilane import wall
-                check_dirs = wall.check_dirs
-            settle_write = settle_write or _write.settle
-            lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
-            from apilane import job as _jobmod, verify as _verify
-            ctx = _verify.Context(job=job, lane=lane, roots=roots, key=value, wrap=wrap,
-                                  lock=lock, stop=state.stop, kwargs=kwargs, free=free,
-                                  run_shard=state.mend(run_shard),
-                                  settle=settle_write, bounded=lambda: state.bound_hit, emit=emit,
-                                  progress=state.phase, events=state.event)
-            state.ctx = ctx
-            from apilane import probe as _probe
-            ctx.tool = _probe.checktool_verdict(record) is True     # al22 R7
-            ctx.resume = _probe.resume_verdict(record) is True      # al25 R8
-            for slot, w in zip(slots, ws):
-                slot.w, slot.roots_state = w, roots.state
-                slot.view.update(branch=w.get("branch"), head=w.get("from_sha"),
-                                 from_sha=w.get("from_sha"), worktree=w.get("worktree"),
-                                 repo=w.get("repo"), **{"from": w.get("from")})  # review 1 B2
-                slot.cmds = _jobmod.shard_check(job, slot.shard)
-                slot.view["rounds"] = ctx.rounds if slot.cmds else None
-                if slot.cmds:   # R4 a: the first turn's prompt names the commands
-                    slot.prompt0 = slot.shard.prompt
-                    slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
-                        slot.shard.prompt, slot.cmds, ctx.rounds, tool=ctx.tool))
-                    if ctx.tool:
-                        slot.serve = _verify.serve_for(ctx, slot)
-                if state.stop.is_set():     # n288: a stop caught at the reservation holds none
-                    continue
-                why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
-                slot.held, slot.hold_why = why is None, why
-
-            def prepare(slot):
-                if slot.hold_why:
-                    return slot.hold_why
-                before = os.path.lexists(slot.w["worktree"])
-                why = _write.make(slot.w, check_dirs, roots.home, lock=lock, held=True)
-                slot.made = not before and os.path.lexists(slot.w["worktree"])
-                slot.exclude = slot.w.pop("exclude", None)  # the done line's, never a record's (al9e)
-                return why
-
-            def settle_one(slot, shard_state):
-                """Settle the shard once; a second caller waits on the settle in flight, so a
-                record is there when this returns (review 1 B3)."""
-                with state.cond:
-                    mine = not slot.settling
-                    slot.settling = True
-                if not mine:
-                    slot.settled.wait()
-                    return
-
-                def failed(why):
-                    return dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
-                                commit="refused:git", refused=[], state=shard_state, error=why)
-                try:
-                    try:
-                        if slot.cmds:
-                            rec = _verify.steps(ctx, slot, shard_state)
-                        else:
-                            # n189: `commit` once the screen has passed, before the commit
-                            rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
-                                               run=slot.run, key=value, home=roots.home,
-                                               kind=slot.shard.type, lock=lock,
-                                               before_commit=lambda _p: state.phase(
-                                                   slot, phase="commit"))
-                    except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
-                        rec = failed("error:%s" % type(e).__name__)
-                    if not isinstance(rec, dict) or not rec.get("commit"):
-                        rec = failed("error:record")
-                    if not slot.cmds and rec.get("commit") == "refused:git" and (
-                            _write.gone_line(rec.get("error")) or _verify._gone(slot.w)):
-                        # R10, review 2 B2: a worktree or branch gone or moved under the helper
-                        rec.update(state="failed", verify={
-                            "proof": "unverified", "why": "state:failed", "rounds": 0,
-                            "commands": []})
-                    # al21b R7: every writing shard's record says what was proven
-                    rec.setdefault("verify", _verify.no_check() if not slot.cmds else {
-                        "proof": "unverified", "why": "state:failed", "rounds": 0,
-                        "commands": []})
-                    slot.wrec = rec
-                    path = os.path.join(roots.state, "runs", slot.run, "run.json")
-                    try:
-                        with open(path) as fh:
-                            run_rec = json.load(fh)
-                        run_rec.update(rec)
-                        _run._write_json(path, run_rec)
-                    except (OSError, ValueError):
-                        pass
-                finally:
-                    if slot.wrec is None:   # a BaseException in the settle: still a record
-                        slot.wrec = failed("error:interrupted")
-                    slot.settled.set()
-                state.emit("write.end", run=slot.run, write=slot.wrec)
-
-            state.prepare, state.settle_one = prepare, settle_one
+            _prepare_writers(state, slots, ws, record, kwargs, run_shard, check_dirs,
+                             settle_write, value)
         try:
             state.go(slots, run_shard, kwargs)
             if ws is not None:
-                wrecs = [_write_end(slot, settle_one) for slot in slots]
-                excl = next((s.exclude for s in slots if s.exclude), None)
-                # al23 R1: a job of two or more committed helpers, once the last has settled, on
-                # this thread: the overlap report, then the trial merge, each one call
-                done = [(s, r) for s, r in zip(slots, wrecs) if r.get("commit") == "ok"]
-                # al25 R6: a resumed job's kept helpers count toward its trial
-                if len(done) + len(_kept(job)) >= 2:
-                    try:
-                        base = _base(job, ws[0])
-                    except Exception:   # noqa: BLE001 -- n244: the trial's record says it
-                        base = None
-                    over = _overlap_of(ws[0], done, base)
-                    _progress.overlap(events, over)     # al24 R6, phase 2: each its event
-                    state.trial_phase("trial")
-                    try:
-                        tried = _trial_of(job, ws[0], done, ctx, lock, roots, value, state,
-                                          p.get("check") is not None)
-                    except Exception as e:  # noqa: BLE001 -- n244: as a raise in it (n202)
-                        try:    # n319: in `_merges`' order, as the trial takes them
-                            helpers = _merges(job, done)
-                        except Exception:   # noqa: BLE001 -- n304: the kept, then the committed
-                            helpers = [{"branch": b} for _l, b in _kept(job)] + [
-                                {"branch": r["branch"]} for _s, r in done]
-                        tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], helpers, e)
-                    finally:
-                        state.trial_phase(None)
-                    _progress.trial(events, tried)
+                wrecs, excl, over, tried = _writer_results(
+                    state, slots, ws, p.get("check") is not None)
             if free:
                 state.final_counts(slots)
             spent = round(state.pool.settled, 6)
@@ -1801,6 +1698,143 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     rc = 0 if ok == len(shards) and all(r["commit"] == "ok" for r in wrecs or []) and all(
         _verify.verified(r) for r, s in zip(wrecs or [], slots) if s.cmds) else 1
     return FanoutResult(job.id, rc, spent, job.budget_usd, shards, wrecs, over, tried)
+
+
+def _prepare_writers(state, slots, ws, record, kwargs, run_shard, check_dirs, settle_write, value):
+    """Install worktree and settlement callbacks before any shard can start."""
+    job, lane, roots = state.job, state.lane, state.roots
+    from apilane import run as _run, write as _write
+    if check_dirs is None:
+        from apilane import wall
+        check_dirs = wall.check_dirs
+    settle_write = settle_write or _write.settle
+    lock = threading.Lock()     # every git call that writes in the repo (al20 R5)
+    from apilane import job as _jobmod, verify as _verify
+    ctx = _verify.Context(job=job, lane=lane, roots=roots, key=value, wrap=kwargs["wrap"],
+                          lock=lock, stop=state.stop, kwargs=kwargs, free=state.free,
+                          run_shard=state.mend(run_shard),
+                          settle=settle_write, bounded=lambda: state.bound_hit, emit=state.emit,
+                          progress=state.phase, events=state.event)
+    state.ctx = ctx
+    from apilane import probe as _probe
+    ctx.tool = _probe.checktool_verdict(record) is True     # al22 R7
+    ctx.resume = _probe.resume_verdict(record) is True      # al25 R8
+    for slot, w in zip(slots, ws):
+        slot.w, slot.roots_state = w, roots.state
+        slot.view.update(branch=w.get("branch"), head=w.get("from_sha"),
+                         from_sha=w.get("from_sha"), worktree=w.get("worktree"),
+                         repo=w.get("repo"), **{"from": w.get("from")})  # review 1 B2
+        slot.cmds = _jobmod.shard_check(job, slot.shard)
+        slot.view["rounds"] = ctx.rounds if slot.cmds else None
+        if slot.cmds:   # R4 a: the first turn's prompt names the commands
+            slot.prompt0 = slot.shard.prompt
+            slot.shard = slot.shard._replace(prompt=_verify.first_prompt(
+                slot.shard.prompt, slot.cmds, ctx.rounds, tool=ctx.tool))
+            if ctx.tool:
+                slot.serve = _verify.serve_for(ctx, slot)
+        if state.stop.is_set():     # n288: a stop caught at the reservation holds none
+            continue
+        why = _write.hold(w, lock)      # each branch held from the reservation (al20 R4)
+        slot.held, slot.hold_why = why is None, why
+
+    def prepare(slot):
+        if slot.hold_why:
+            return slot.hold_why
+        before = os.path.lexists(slot.w["worktree"])
+        why = _write.make(slot.w, check_dirs, roots.home, lock=lock, held=True)
+        slot.made = not before and os.path.lexists(slot.w["worktree"])
+        slot.exclude = slot.w.pop("exclude", None)  # the done line's, never a record's (al9e)
+        return why
+
+    def settle_one(slot, shard_state):
+        """Settle the shard once; a second caller waits on the settle in flight, so a
+        record is there when this returns (review 1 B3)."""
+        with state.cond:
+            mine = not slot.settling
+            slot.settling = True
+        if not mine:
+            slot.settled.wait()
+            return
+
+        def failed(why):
+            return dict(slot.w, head=slot.w["from_sha"], paths=[], ignored=[],
+                        commit="refused:git", refused=[], state=shard_state, error=why)
+        try:
+            try:
+                if slot.cmds:
+                    rec = _verify.steps(ctx, slot, shard_state)
+                else:
+                    # n189: `commit` once the screen has passed, before the commit
+                    rec = settle_write(slot.w, state=shard_state, label=slot.shard.label,
+                                       run=slot.run, key=value, home=roots.home,
+                                       kind=slot.shard.type, lock=lock,
+                                       before_commit=lambda _p: state.phase(
+                                           slot, phase="commit"))
+            except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
+                rec = failed("error:%s" % type(e).__name__)
+            if not isinstance(rec, dict) or not rec.get("commit"):
+                rec = failed("error:record")
+            if not slot.cmds and rec.get("commit") == "refused:git" and (
+                    _write.gone_line(rec.get("error")) or _verify.gone(slot.w)):
+                # R10, review 2 B2: a worktree or branch gone or moved under the helper
+                rec.update(state="failed", verify={
+                    "proof": "unverified", "why": "state:failed", "rounds": 0,
+                    "commands": []})
+            # al21b R7: every writing shard's record says what was proven
+            rec.setdefault("verify", _verify.no_check() if not slot.cmds else {
+                "proof": "unverified", "why": "state:failed", "rounds": 0,
+                "commands": []})
+            slot.wrec = rec
+            path = os.path.join(roots.state, "runs", slot.run, "run.json")
+            try:
+                with open(path) as fh:
+                    run_rec = json.load(fh)
+                run_rec.update(rec)
+                _run.write_json(path, run_rec)
+            except (OSError, ValueError):
+                pass
+        finally:
+            if slot.wrec is None:   # a BaseException in the settle: still a record
+                slot.wrec = failed("error:interrupted")
+            slot.settled.set()
+        state.emit("write.end", run=slot.run, write=slot.wrec)
+
+    state.prepare, state.settle_one = prepare, settle_one
+
+
+def _writer_results(state, slots, ws, proved):
+    """Collect each writer's record before the one overlap report and trial merge."""
+    ctx = state.ctx
+    job, roots, events = state.job, state.roots, state.events
+    over = tried = None
+    wrecs = [_write_end(slot, state.settle_one) for slot in slots]
+    excl = next((s.exclude for s in slots if s.exclude), None)
+    # al23 R1: a job of two or more committed helpers, once the last has settled, on
+    # this thread: the overlap report, then the trial merge, each one call
+    done = [(s, r) for s, r in zip(slots, wrecs) if r.get("commit") == "ok"]
+    # al25 R6: a resumed job's kept helpers count toward its trial
+    if len(done) + len(_kept(job)) >= 2:
+        try:
+            base = _base(job, ws[0])
+        except Exception:   # noqa: BLE001 -- n244: the trial's record says it
+            base = None
+        over = _overlap_of(ws[0], done, base)
+        _progress.overlap(events, over)     # al24 R6, phase 2: each its event
+        state.trial_phase("trial")
+        try:
+            tried = _trial_of(job, ws[0], done, ctx, ctx.lock, roots, ctx.key, state,
+                              proved)
+        except Exception as e:  # noqa: BLE001 -- n244: as a raise in it (n202)
+            try:    # n319: in `_merges`' order, as the trial takes them
+                helpers = _merges(job, done)
+            except Exception:   # noqa: BLE001 -- n304: the kept, then the committed
+                helpers = [{"branch": b} for _l, b in _kept(job)] + [
+                    {"branch": r["branch"]} for _s, r in done]
+            tried = _trial_error(job, ws[0], base or ws[0]["from_sha"], helpers, e)
+        finally:
+            state.trial_phase(None)
+        _progress.trial(events, tried)
+    return wrecs, excl, over, tried
 
 
 def _base(job, w):

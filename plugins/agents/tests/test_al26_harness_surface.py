@@ -530,7 +530,7 @@ class ShapeTest(al24.Job):
         res = self.go(shards=1, fail_first=True)
         end = CLI.result_obj(res, "sess-1")
         path = os.path.join(self.roots.state, "runs", "c1-01", "run.json")
-        rec = RUNS._read_own(path)
+        rec = RUNS.read_own(path)
         # each turn noted 2 stream turns, so the helper's summed count is 4; run.json's own
         # `turns` keeps its meaning, the writer's 2 turns
         self.assertEqual((rec["turns"], rec["turns_sum"]), (2, 4))
@@ -538,7 +538,7 @@ class ShapeTest(al24.Job):
         self.assertEqual(RUNS.helpers(self.roots, end)[0]["turns"], 4)
         # a record made before this version reads as today
         del rec["turns_sum"]
-        al21b.RUN._write_json(path, rec)
+        al21b.RUN.write_json(path, rec)
         self.assertEqual(RUNS.helpers(self.roots, end)[0]["turns"], 2)
 
     def running_row(self, live):
@@ -586,7 +586,7 @@ class ShapeTest(al24.Job):
         def run_shard(shard, **k):
             run = "%s-%02d" % (k["fanout"], k["number"])
             os.makedirs(os.path.join(self.roots.state, "runs", run), exist_ok=True)
-            al21b.RUN._write_json(os.path.join(self.roots.state, "runs", run, "run.json"),
+            al21b.RUN.write_json(os.path.join(self.roots.state, "runs", run, "run.json"),
                                   {"id": run, "type": shard.type})
             k["note"](turns=1, last="Read a.py")
             self.lives.append(self.live())

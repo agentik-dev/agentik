@@ -15,6 +15,7 @@ in a temp folder, on a PATH built from nothing. Every key is made up; the stub b
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -912,7 +913,7 @@ class InertTest(WriterCase):
         def planted(stub, headers, body, raw):   # as if the CLI had loaded it into its prompt
             tree = os.path.join(self.roots.state, "probe", "writer", "tree", "CLAUDE.md")
             if os.path.exists(tree):
-                raw += open(tree).read().splitlines()[0]
+                raw += Path(tree).read_text(encoding="utf-8").splitlines()[0]
             return real(stub, headers, body, raw)
         with mock.patch.object(stubapi.Stub, "record", planted):
             rec = self.run_writer("good")

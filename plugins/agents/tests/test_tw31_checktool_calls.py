@@ -11,6 +11,7 @@ system twin, every folder a throwaway. Stdlib, 3.9.
 - n259: the view names a command before its `check.start` is told; a wrapper of `started`
   still ends the command it started on a raise.
 """
+import concurrent.futures
 import json
 import os
 import shutil
@@ -97,9 +98,25 @@ class _Events(object):
 
 
 class LiveLagTest(unittest.TestCase):
+    def test_a_start_reported_on_another_thread_ends_on_interrupt(self):
+        ctx = tw24._Ctx(mock.Mock(home=mock.Mock(root="/unused")))
+        started, _told, raised = V.teller(ctx, "/unused", 1, lambda argv: None)
+
+        def interrupt(commands, *, started, **kw):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(started, 1, commands[0]).result()
+            raise KeyboardInterrupt
+
+        ctx.check_run = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            V.check_once(ctx, None, [["a"]], "/unused", "/unused", 1,
+                         started=lambda n, argv: started(n, argv), raised=raised)
+        self.assertEqual([(name, fields["argv"]) for name, fields in ctx.events],
+                         [("check.start", ["a"]), ("check.end", ["a"])])
+
     def test_the_view_names_each_command_before_its_check_start(self):
         ctx, seen = _Events(), []
-        started, _told = V.teller(ctx, "/r", 1, lambda argv: seen.append(
+        started, _told, raised = V.teller(ctx, "/r", 1, lambda argv: seen.append(
             [n for n, _f in ctx.events]))
         started(1, ["a"])
         started(2, ["b"])
@@ -112,7 +129,7 @@ class LiveLagTest(unittest.TestCase):
 
         def view(argv):
             raise RuntimeError("view")
-        started, _told = V.teller(ctx, "/r", 1, view)
+        started, _told, raised = V.teller(ctx, "/r", 1, view)
         with self.assertRaises(RuntimeError):
             started(1, ["a"])
         self.assertEqual([n for n, _f in ctx.events], ["check.start"])
@@ -126,7 +143,7 @@ class WrappedStartTest(al21.Case):
 
     def test_a_wrapper_of_started_still_ends_the_first_command_on_a_raise(self):
         ctx = tw24._Ctx(self)
-        started, _told = V.teller(ctx, self.run_dir, 1, lambda argv: None)
+        started, _told, raised = V.teller(ctx, self.run_dir, 1, lambda argv: None)
 
         def wrapped(n, argv):       # a plain closure: no `.raised` of its own
             started(n, argv)
@@ -138,8 +155,8 @@ class WrappedStartTest(al21.Case):
             return real(given, worktree, check_dir, log_dir, n)
         with mock.patch.object(check, "_folders_hold", hold):
             with self.assertRaises(KeyboardInterrupt):
-                V._check_once(ctx, None, [tw24.writes("one.txt"), tw24.writes("two.txt")],
-                              self.wt, self.run_dir, 1, started=wrapped)
+                V.check_once(ctx, None, [tw24.writes("one.txt"), tw24.writes("two.txt")],
+                              self.wt, self.run_dir, 1, started=wrapped, raised=raised)
         self.assertEqual([(n, f["command"]) for n, f in ctx.events],
                          [("check.start", 1), ("check.end", 1)], ctx.events)
         self.assertEqual((ctx.events[1][1]["exit"], ctx.events[1][1]["cut"]), (0, None))
