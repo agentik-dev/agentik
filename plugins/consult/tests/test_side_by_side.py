@@ -212,8 +212,10 @@ class SideBySide(unittest.TestCase):
     def test_a_run_killed_outright_is_red(self):
         for run in ("live", "held"):
             with self.subTest(run=run):
-                self.write(self.python[run], '#!/bin/sh\n[ "$1" = -m ] || exec "%s" "$@"\n'
-                                             'kill -9 $$\n' % sys.executable)
+                # Only kill the suite. The driver uses -c and the suite may have -W before -m.
+                self.write(self.python[run], '#!/bin/sh\n'
+                                             'for arg do [ "$arg" != -m ] || kill -9 $$; done\n'
+                                             'exec "%s" "$@"\n' % sys.executable)
                 rc, log = self.run_rule()
                 self.assertEqual(rc, 2, log)
                 self.python[run] = self.launcher(run)

@@ -535,6 +535,21 @@ class Proposals(LedgerBase):
         self.assertEqual(len(lines), 1)
         self.assertIn("'Drying time'", lines[0])
 
+    def test_proposals_with_the_ledger_tool_inside_the_repo_get_the_path_remedy(self):
+        # A ledger tool refused because it is inside the repo under review is not a missing
+        # install: the remedy says to put an installed one ahead of the repo's folder on PATH.
+        top = self.repo(files=FORMAT2)
+        inner = os.path.join(top, "bin")
+        os.makedirs(inner)
+        os.rename(os.path.join(self.stubs, table.LEDGER_TOOL), os.path.join(inner, table.LEDGER_TOOL))
+        self.env["PATH"] = inner + ":" + self.env["PATH"]
+        p, got = self.review_ledger(top)
+        self.assertEqual(p.returncode, 3, got)
+        [r] = got["checks"]
+        self.assertEqual(r["status"], "unknown")
+        self.assertIn("inside the repo under review", r["detail"])
+        self.assertEqual(r["remedy"], table.inside_remedy(table.LEDGER_TOOL))
+
     def test_proposals_with_no_ledger_tool_the_row_is_unknown_and_the_page_kept(self):
         top = self.repo(files=FORMAT2)
         os.remove(os.path.join(self.stubs, table.LEDGER_TOOL))

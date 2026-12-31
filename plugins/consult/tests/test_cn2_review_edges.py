@@ -16,7 +16,7 @@ from tests.test_c1_check import CLEAN_SPEC, RECORDED
 from tests.test_c3_review import FOUR, GOOD, ReviewBase, answer, fenced
 from tests.test_c4_ledger import DIR, FORMAT2, LED, LedgerBase, MERGE
 from tests.test_c4_ledger import GOOD as LEDGER_GOOD
-from consult import check, ledger, review  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
+from consult import review_core, check, ledger, review  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
 
 
 class N19Folder(LedgerBase):
@@ -193,9 +193,9 @@ class N15PromptSize(LedgerBase):
         self.assertEqual(self.calls(), [])
 
     def test_n15_the_word_bound_counts_the_command_and_the_environment(self):
-        small = review.word_room(["x"], {})
+        small = review_core.word_room(["x"], {})
         self.assertGreater(small, 1000)
-        self.assertLess(review.word_room(["x"], {"A": "b" * 5000}), small - 5000)
+        self.assertLess(review_core.word_room(["x"], {"A": "b" * 5000}), small - 5000)
 
     def test_n15_an_audit_cut_at_the_runners_bound_is_said(self):
         top = self.repo(files=FORMAT2)
