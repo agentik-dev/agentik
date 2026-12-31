@@ -242,7 +242,15 @@ def _strip_lines(text):
     return out, lines
 
 
-def _collect_block_scalar(raw_lines, start_line_idx, parent_indent, style):
+def _is_key_line(stripped):
+    """A line that `_parse_seq` would read as a mapping key: `name:` with no space in the name."""
+    if stripped.startswith(("- ", "#", "'", '"')) or stripped == "-":
+        return False
+    key, sep, _ = stripped.partition(":")
+    return bool(sep) and bool(key.strip()) and " " not in key.strip()
+
+
+def _collect_block_scalar(raw_lines, start_line_idx, parent_indent, style, key_col=None):
     collected = []
     idx = start_line_idx + 1
     base_indent = None
@@ -254,6 +262,8 @@ def _collect_block_scalar(raw_lines, start_line_idx, parent_indent, style):
             continue
         ind = len(line) - len(line.lstrip(" "))
         if ind <= parent_indent:
+            break
+        if key_col is not None and ind <= key_col and _is_key_line(line.strip()):
             break
         if base_indent is None:
             base_indent = ind
@@ -350,7 +360,11 @@ def _parse_seq(tokens, pos, seq_indent, raw_lines):
                     v_str = ""
                 item = {}
                 if v_str in ("|", "|-", ">", ">-"):
-                    val, next_raw = _collect_block_scalar(raw_lines, line_idx, seq_indent, v_str)
+                    # A sibling key in the key's column, past the dash and its spaces, or left
+                    # of it ends the block; any other line reads as before.
+                    key_col = seq_indent + len(stripped) - len(stripped[1:].lstrip(" "))
+                    val, next_raw = _collect_block_scalar(raw_lines, line_idx, seq_indent, v_str,
+                                                          key_col=key_col)
                     item[k] = val
                     pos += 1
                     while pos < len(tokens) and tokens[pos][2] < next_raw:

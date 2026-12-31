@@ -190,6 +190,41 @@ block: |- # note
                 self.assertEqual(result, source)
                 self.assertIs(type(result["scalar"]), type(value))
 
+    def test_yaml_block_scalar_of_a_list_item_ends_at_its_sibling_key(self):
+        # A block scalar on a list item's first key holds only lines indented past that key; a
+        # sibling key in the key's own column is the item's next key, never the block's text.
+        raw = (
+            "command_guards:\n"
+            "  - deny_pattern: |-\n"
+            "      made-up-tool sync\n"
+            "        --force\n"
+            "    reason: no sync\n"
+            "  - deny_pattern: >-\n"
+            "      one\n"
+            "      two\n"
+            "    id: b\n"
+            "  -   deny_pattern: |\n"
+            "        wide\n"
+            "      id: c\n"
+        )
+        self.assertEqual(parse_yaml(raw)["command_guards"], [
+            {"deny_pattern": "made-up-tool sync\n  --force", "reason": "no sync"},
+            {"deny_pattern": "one two", "id": "b"},
+            {"deny_pattern": "wide\n", "id": "c"},
+        ])
+        self.assertEqual(parse_yaml("- deny_pattern: |-\n    x\n  id: a\n")["items"],
+                         [{"deny_pattern": "x", "id": "a"}])
+        self.assertEqual(parse_yaml("- deny_pattern: |-\n  id: a\n")["items"],
+                         [{"deny_pattern": "", "id": "a"}])
+        # Any other line indented past the dash reads as it did: a block indented less than the
+        # key, and a line in the key's column that is no key.
+        for text, value in (("- deny_pattern: |-\n   x\n   y\n", "x\ny"),
+                            ("- deny_pattern: |-\n x\n  y\n", "x\n y"),
+                            ("- deny_pattern: |-\n    x\n  more text\n", "x\nmore text"),
+                            ("- deny_pattern: |-\n    x\n  # note\n  - y\n", "x\n# note\n- y")):
+            with self.subTest(text=text):
+                self.assertEqual(parse_yaml(text)["items"], [{"deny_pattern": value}])
+
     def test_yaml_ignores_a_stray_indented_line(self):
         # Hold 1 of pile B: a stray or tab-indented line is skipped, never an error, so one bad
         # line in the user's settings cannot deny a plain tool call or stop the status line.
