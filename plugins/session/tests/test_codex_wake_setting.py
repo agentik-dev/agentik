@@ -1,5 +1,6 @@
 """design/71 section 7: `wake.codex` ships off, and is read again at the launch, the offer and
-the acceptance. With it off nothing is written, offered or refused. No Codex runs."""
+the acceptance. With it off nothing is offered; a wake that comes all the same is blocked, and
+recorded for a launch that opted in. No Codex runs."""
 import contextlib
 import json
 import os
@@ -12,7 +13,7 @@ import pytest
 
 from claude_session import codex_chain, codex_wake, plug, resolver
 from test_codex_chain import NOTE, _chain, _run, box as _box
-from test_codex_wake import SID, Writer, blocked
+from test_codex_wake import SID, Writer, blocked, whole
 
 box = _box
 ON = "session:\n  wake: {codex: \"on\"}\n"
@@ -77,9 +78,12 @@ def _offered_then(box, setting, stop=False):
     return w, text
 
 
-def _untouched(w):
+def _recorded(w, text, turn="turn-2"):
+    """The refusal alone is written: the marker stands, and the turn it began is no ended turn."""
+    doc = w.refused()
     return (w.marker.exists() and not (w.home / "wake-accepted.json").exists()
-            and not (w.home / "wake-refused.json").exists())
+            and doc["digest"] in text and doc["turn"] == turn and "off" in doc["reason"]
+            and codex_wake.Offers(None).skipped(w.home) == {turn})
 
 
 OFF = "session:\n  wake: {codex: \"off\"}\n"
@@ -87,10 +91,25 @@ OFF = "session:\n  wake: {codex: \"off\"}\n"
 
 def test_turned_on_then_off_takes_effect_at_once(box):
     """Review 2, F1: a wake queued while the key was on is blocked once it is off (design/71
-    sections 4 and 7), and nothing is written."""
+    sections 4 and 7); review 3, F4: its refusal is recorded, since the launch opted in."""
     w, text = _offered_then(box, OFF)
     out = w.submit(text)
-    assert blocked(out) and "off" in out["reason"] and _untouched(w)
+    assert blocked(out) and "off" in out["reason"] and _recorded(w, text)
+
+
+@pytest.mark.parametrize("launch", ["never opted in", "none", "torn", "another generation"])
+def test_off_a_wake_where_no_launch_opted_in_writes_nothing(box, launch):
+    w = Writer(box, wake=launch != "never opted in")
+    if launch == "none":
+        w.launch.unlink()
+    elif launch == "torn":
+        w.launch.write_text("{")
+    elif launch == "another generation":
+        w.drift(gen=2)
+    before = sorted(Path(w.state).rglob("*"))
+    assert codex_wake.submitted(w.env, {"prompt": whole("a" * 64), "session_id": SID,
+                                        "cwd": w.cwd, "turn_id": "turn-2"})
+    assert sorted(Path(w.state).rglob("*")) == before
 
 
 @pytest.mark.parametrize("setting", [OFF, "session: [\n", "session:\n  wake: {codex: \"maybe\"}\n"],
@@ -98,7 +117,7 @@ def test_turned_on_then_off_takes_effect_at_once(box):
 def test_off_or_unreadable_a_wake_after_a_stop_is_blocked(box, setting):
     w, text = _offered_then(box, setting, stop=True)
     out = w.submit(text)
-    assert blocked(out) and _untouched(w)
+    assert blocked(out) and _recorded(w, text)
 
 
 def test_off_an_owner_prompt_that_quotes_a_wake_goes_through(box):

@@ -173,9 +173,14 @@ def submitted(env, payload):
         return None                     # a helper's own prompt is not this session's turn
     on = enabled(env, payload.get("cwd") or os.getcwd(), payload.get("session_id"))
     if not on and tag is not None:
-        # Off or unreadable (sections 4 and 7): a wake queued while it was on is blocked, and
-        # nothing is written.
-        return "Stale wake skipped: wake.codex is off or cannot be read"
+        # Off or unreadable (sections 4 and 7): a wake queued while it was on is blocked. Its
+        # refusal is recorded where the launch opted in, so its turn is no ended turn (section 6).
+        reason = "wake.codex is off or cannot be read"
+        with suppress(OSError, ValueError, RecursionError):
+            _, folder, gen = where(env)
+            if codex_chain._launch(folder, gen, payload.get("cwd") or os.getcwd()).get("wake") is True:
+                _refuse(folder, tag[1], reason, payload.get("turn_id"))
+        return f"Stale wake skipped: {reason}"
     folder = None
     try:
         name, folder, gen = where(env)
