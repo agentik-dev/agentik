@@ -137,7 +137,11 @@ def _list_marks(body, delimiter):
     """Offsets of `delimiter` in an inline list's text outside its quoted items.
 
     A quote opens only where an item begins, so an apostrophe inside a plain item is text.
-    A comment mark is `#` after a space, as in a plain value.
+    A comment mark is `#` after a space, as in a plain value. In the comment scan a quote opens
+    a quoted item only where its closing quote is followed, after spaces, by `,`, `]` or the
+    end of the text. At any other quote the scan yields -1 and stops: the list is not one its
+    quotes can read, so a quote in the comment never hides the mark and the caller cuts at the
+    first ` #`, as the base cut.
     """
     i, item_start = 0, True
     while i < len(body):
@@ -146,8 +150,9 @@ def _list_marks(body, delimiter):
             end = _quote_end(body, i)
             if end < 0 and delimiter != "#":
                 return  # an unclosed quote holds the rest of the list, as before
-            if end < 0:
-                end = i
+            if delimiter == "#" and (end < 0 or body[end + 1:].lstrip(" ")[:1] not in ("", ",", "]")):
+                yield -1  # a quote that opens no item: the caller cuts as the base cut
+                return
             i, item_start = end + 1, False
             continue
         if ch == delimiter and (delimiter != "#" or (i and body[i - 1] == " ")):
@@ -187,8 +192,10 @@ def _parse_scalar(raw):
         return _ESCAPES.sub(_unescape, inner)
     if s.startswith("["):
         cut = next(_list_marks(s, "#"), None)
-        if cut is not None:
+        if cut is not None and cut >= 0:
             s = s[:cut].rstrip()
+        if (cut == -1 or not s.endswith("]")) and " #" in s:
+            s = s.split(" #", 1)[0].rstrip()  # no list the quotes can read: cut as the base cut
     elif " #" in s:
         s = s.split(" #", 1)[0].rstrip()
     if s in ("true", "True"):

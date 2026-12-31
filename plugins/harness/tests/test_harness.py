@@ -134,6 +134,27 @@ block: |- # note
         self.assertEqual(parsed["items"], ["a # b", 'c", # still c', "d's # name", "plain"])
         self.assertEqual(parsed["block"], "# literal")
 
+    def test_inline_list_with_an_unclosed_quote_cuts_its_comment_as_the_base(self):
+        # Review 2's F1: a quote opens a quoted item only where its closing quote is followed by
+        # `,`, `]` or the end; any other quote is text, and a value left without its `]` is cut
+        # at the first ` #`, as the base cut it.
+        cases = {
+            "['til, tll] # don't": ["'til, tll"],
+            '[a, "b] # say "zed"': ["a", '"b'],
+            "[docs/*, 'notes/*] # it's": ["docs/*", "'notes/*"],
+            "['til, tll] # [don't]": ["'til, tll"],
+            "['til, tll] # do not": ["'til, tll"],
+            # The ruled readings stay.
+            '["a # b", "c, d", "e] # f"]': ["a # b", "c, d", "e] # f"],
+            '["a\\"b, c", d] # e\'s': ['a"b, c', "d"],
+            "[a, b] # it's": ["a", "b"],
+            "[don't, x]": ["don't", "x"],
+            "[x 'y, z]": ["x 'y", "z"],
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(parse_yaml("instead_of: " + value + "\n")["instead_of"], expected)
+
     def test_guard_texts_read_as_the_base_reads_them(self):
         # A guard or vocabulary pattern that worked keeps its meaning: regex escapes stay text,
         # an exponent stays a string, and every key of a list item is kept.
@@ -508,6 +529,19 @@ class VocabularyScannerTest(HarnessBase):
         rep_bad = check_files([scoped], repo=self.repo)
         self.assertFalse(rep_bad["ok"])
         self.assertEqual(rep_bad["errors"], 1)
+
+    def test_an_inline_list_with_an_unclosed_quote_and_a_quoted_comment_stays_a_list(self):
+        # Review 2's F1 through the verb: the list is never read as a string, whose letters
+        # would each become a rule.
+        doc = os.path.join(self.repo, "doc.md")
+        self.write(doc, "The term starts.\nUse a, b and c.\n")
+        for line in ("instead_of: ['til, b] # don't", 'instead_of: [a, "b] # say "zed"'):
+            with self.subTest(line=line):
+                self.write(self.vpath, "preferred:\n  - term: zed\n    " + line + "\n")
+                code, out, err = self.run_cli("vocabulary", "check", doc, "--repo", self.repo, "--json")
+                report = json.loads(out)
+                expected = 1 if '"b' in line else 0
+                self.assertEqual((code, report["warnings"], report["errors"]), (0, expected, 0), out)
 
     def test_exception_covers_only_the_matched_phrase(self):
         hits = check_text("usage window, bad window, context window", self.spec)
