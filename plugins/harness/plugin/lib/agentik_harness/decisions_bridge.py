@@ -102,8 +102,28 @@ def _ensure_edit_gate(repo_top, rel_entry):
 
 
 def is_gated_path(target_path, cwd=None):
-    """Return `(True, gates_file)` if `target_path` matches a checkout's `.claude/edit-gates`."""
-    apath = os.path.abspath(os.path.join(cwd, target_path) if cwd else target_path)
+    """Return `(True, gates_file)` if `target_path` matches a checkout's `.claude/edit-gates`.
+
+    The path is read as written and again with its symbolic links resolved, the working folder's
+    and the target's, and a match of either gates it. So a link never reaches a gated file
+    ungated, and a path gated as written stays gated wherever its links lead. A `..` is read
+    both ways: after the link it follows, as the system opens the path, and as text."""
+    joined = os.path.join(cwd, target_path) if cwd else target_path
+    apath = os.path.abspath(joined)
+    found = _gate_match(apath, cwd)
+    if found[0]:
+        return found
+    real_cwd = os.path.realpath(cwd) if cwd else None
+    for real in dict.fromkeys((os.path.realpath(joined), os.path.realpath(apath))):
+        if real == apath and real_cwd == cwd:
+            continue
+        found = _gate_match(real, real_cwd)
+        if found[0]:
+            return found
+    return False, None
+
+
+def _gate_match(apath, cwd):
     top = find_git_top(apath) or (find_git_top(cwd) if cwd else None)
     if not top:
         return False, None

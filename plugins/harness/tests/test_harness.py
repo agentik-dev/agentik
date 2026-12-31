@@ -549,6 +549,66 @@ class HooksContractTest(HarnessBase):
                 payload = {"cwd": self.repo, "toolCall": {"name": "edit_file", "args": {"Path": path}}}
                 self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy")["decision"], "deny")
 
+    def _linked_gate(self):
+        # F3 of review 1: the gate reads a path both as written and with its links resolved.
+        from agentik_harness.decisions_bridge import is_gated_path
+        self.write(Path(self.repo, ".claude/edit-gates"),
+                   "docs/GATED.md\ndocs/NEW.md\ndocs/sub/*\nout/GATED.md\n")
+        self.write(Path(self.repo, "docs/GATED.md"), "gated\n")
+        links = Path(self.tmp, "links")
+        links.mkdir()
+        os.symlink(os.path.join(self.repo, "docs"), links / "doclink")
+        return is_gated_path, links
+
+    def test_gate_resolves_a_working_folder_that_links_into_a_checkout(self):
+        gated, links = self._linked_gate()
+        os.symlink(links / "doclink", links / "doclink2")
+        for cwd in ("doclink", "doclink2"):
+            for target in ("GATED.md", "../docs/GATED.md", "./GATED.md"):
+                with self.subTest(cwd=cwd, target=target):
+                    self.assertTrue(gated(target, cwd=str(links / cwd))[0])
+        self.assertFalse(gated("OTHER.md", cwd=str(links / "doclink"))[0])
+        self.assertTrue(gated(str(links / "doclink" / "GATED.md"), cwd=self.tmp)[0])
+        payload = {"cwd": str(links / "doclink"), "toolCall": {"name": "edit_file", "args": {"Path": "GATED.md"}}}
+        self.assertEqual(handle_hook_event("PreToolUse", payload, host="agy")["decision"], "deny")
+
+    def test_gate_keeps_a_path_gated_as_written_when_its_link_leads_out(self):
+        gated, links = self._linked_gate()
+        outside = links / "outside"
+        outside.mkdir()
+        os.symlink(outside, os.path.join(self.repo, "out"))
+        self.assertTrue(gated("out/GATED.md", cwd=self.repo)[0])
+        self.assertTrue(gated("GATED.md", cwd=os.path.join(self.repo, "out"))[0])
+        self.assertTrue(gated(os.path.join(self.repo, "out", "GATED.md"))[0])
+        self.assertFalse(gated(str(outside / "GATED.md"), cwd=self.tmp)[0])
+
+    def test_gate_resolves_a_target_that_is_a_link(self):
+        gated, links = self._linked_gate()
+        os.symlink(os.path.join(self.repo, "docs", "GATED.md"), links / "alias.md")
+        os.symlink(links / "alias.md", links / "alias2.md")
+        for target in ("alias.md", "alias2.md", str(links / "alias2.md")):
+            with self.subTest(target=target):
+                self.assertTrue(gated(target, cwd=str(links))[0])
+
+    def test_gate_resolves_a_target_that_does_not_exist_yet(self):
+        gated, links = self._linked_gate()
+        for target in ("NEW.md", "sub/new.md", "sub/deeper/../new.md"):
+            with self.subTest(target=target):
+                self.assertFalse(os.path.lexists(os.path.join(self.repo, "docs", target)))
+                self.assertTrue(gated(target, cwd=str(links / "doclink"))[0])
+        self.assertFalse(gated("LATER.md", cwd=str(links / "doclink"))[0])
+
+    def test_gate_reads_a_working_folder_that_is_gone(self):
+        gated, links = self._linked_gate()
+        gone_in, gone_out = Path(self.repo, "gone"), links / "gone"
+        for folder in (gone_in, gone_out):
+            folder.mkdir()
+            folder.rmdir()
+        self.assertTrue(gated("../docs/GATED.md", cwd=str(gone_in))[0])
+        self.assertTrue(gated(os.path.join(self.repo, "docs", "GATED.md"), cwd=str(gone_out))[0])
+        self.assertTrue(gated("../doclink/GATED.md", cwd=str(gone_out))[0])
+        self.assertFalse(gated("GATED.md", cwd=str(gone_out))[0])
+
     def test_pre_tool_use_denies_gated_file_with_exit_zero_json(self):
         resp = handle_hook_event(
             "PreToolUse",
