@@ -16,7 +16,7 @@ Sources, all read-only (status writes nothing anywhere):
                               CLAUDE_AGENTS_SESSIONS_DIR overrides the sessions dir
   Claude Code's transcripts   the seat's transcript (its first 4 KB, for the cwd) and each
                               helper's subagents/agent-<id>.jsonl (first 4 KB, last 64 KB;
-                              the cost scan streams it once) beside agent-<id>.meta.json
+                              the cost scan streams it) beside agent-<id>.meta.json
   agentroute's ledger         $AGENTROUTE_LOG, else ${AGENTROUTE_STATE_DIR:-…/agentik-agents/route}/requests.jsonl
                               (its last 2 MB)
                               The default folder falls back to its old name (agentroute/)
@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import io
 import json
 import math
 import os
@@ -48,11 +47,17 @@ import sys
 import time
 
 _HERE = os.path.dirname(os.path.realpath(__file__))
+if __name__ == "__main__" and not sys.pycache_prefix:
+    sys.dont_write_bytecode = True  # direct status reads must not write into this tree
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from agentik_term import term  # noqa: E402
 import agents_cli  # noqa: E402
+from route_config import migrated  # noqa: E402
+from agents_common import FIELDS  # noqa: E402
+
+
 
 HEAD_BYTES = 4 * 1024
 TAIL_BYTES = 64 * 1024
@@ -66,8 +71,6 @@ WHAT_MAX = 40
 WATCH_MAX = 86400
 EPOCH_MIN, EPOCH_MAX = 946684800.0, 4102444800.0      # 2000-01-01 .. 2100-01-01: else not a time
 COUNT_MAX = 10 ** 13                                  # a turn or token count past this is not one
-FIELDS = ("id", "session_id", "agent_id", "parent", "lane", "model", "started", "elapsed_s",
-          "turns", "context", "window", "cost_usd", "last_tool", "last_tool_at", "state", "what")
 COLS = (("id", 10), ("lane", 6), ("model", 20), ("elapsed", 7), ("turns", 5), ("context", 11),
         ("cost", 7), ("last tool", 22), ("state", 5), ("what", 0))
 
@@ -188,14 +191,6 @@ def state_home() -> pathlib.Path:
     return pathlib.Path(os.environ.get("XDG_STATE_HOME") or (pathlib.Path.home() / ".local" / "state"))
 
 
-def migrated(new: pathlib.Path, old: pathlib.Path) -> pathlib.Path:
-    """agentik-r1 6.3: the new folder when it exists, else the old one when it exists, else
-    the new. The env overrides are read before this and still win."""
-    if new.exists():
-        return new
-    return old if old.exists() else new
-
-
 def sessions_dir() -> pathlib.Path:
     """The session plugin's state folder (c1): agentik-session, else claude-code-session."""
     over = os.environ.get("CLAUDE_AGENTS_SESSIONS_DIR")
@@ -219,7 +214,7 @@ def read_json(path) -> dict:
     try:
         with open(path, "rb") as f:
             obj = json.loads(f.read(1024 * 1024))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return {}
     return obj if isinstance(obj, dict) else {}
 
@@ -228,7 +223,7 @@ def read_head(path, n: int = HEAD_BYTES) -> bytes:
     try:
         with open(path, "rb") as f:
             return f.read(n)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return b""
 
 
@@ -261,7 +256,7 @@ def read_tail(path, n: int) -> list:
             start = max(0, size - n)
             f.seek(start)
             data = f.read(n)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return []
     lines = data.split(b"\n")
     if start > 0:
@@ -274,7 +269,7 @@ def parse_lines(lines) -> list:
     for ln in lines:
         try:
             obj = json.loads(ln)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(obj, dict):
             out.append(obj)
@@ -419,7 +414,7 @@ class CostScan:
             return
         try:
             obj = json.loads(ln)
-        except ValueError:
+        except (ValueError, RecursionError):
             return
         msg = obj.get("message") if isinstance(obj, dict) and obj.get("type") == "assistant" else None
         if not isinstance(msg, dict) or not name_of(msg.get("id")):
@@ -856,14 +851,6 @@ def unpriced(agents) -> list:
 def render_lines(table: dict, args, t=None) -> list:
     if t is None:
         t = agents_cli.make_term({"plain": True})
-    buf = io.StringIO()
-    bt = term.Term(env=t.out.env, out=buf, err=io.StringIO(), messages=t.messages)
-    bt.out.tty = t.out.tty
-    bt.out.mode = t.out.mode
-    bt.out.colour = t.out.colour
-    bt.out.ascii = t.out.ascii
-    w = t.out.width()
-    bt.out.width = lambda: w
     out = []
     if table.get("api_lane"):
         ln = lane_line(table["api_lane"])
@@ -871,8 +858,7 @@ def render_lines(table: dict, args, t=None) -> list:
     rows = [(None, [(name, "hint") for name, _w in COLS], None)]
     for r in table["agents"]:
         rows.append((None, _styled_cells(r, table["_now"]), None))
-    bt.table(rows, indent=0)
-    out.extend(buf.getvalue().splitlines())
+    out.extend(t.table_lines(rows, indent=0))
     if table.get("_absent"):
         out.append(term.paint_token(ABSENT, term.TokenMuted, t.out.mode) if t.out.mode.color else ABSENT)
     elif not table["agents"]:
@@ -893,7 +879,7 @@ def render_json(table: dict, indent) -> str:
     # the plug contract §6 (packet ak7): the schema and ok first, every other key as it was
     doc = {"schema": "agentik.agents.sessions/1", "ok": True}
     doc.update((k, v) for k, v in table.items() if not k.startswith("_"))
-    return json.dumps(term._cleaned(doc), indent=indent, ensure_ascii=False, allow_nan=False)
+    return json.dumps(term.clean_json(doc), indent=indent, ensure_ascii=False, allow_nan=False)
 
 
 def positive_int(s: str, top: int = 10 ** 9) -> int:
@@ -967,9 +953,8 @@ def draw(args, scanner: CostScan, t, region=None) -> int:
     lines = render_lines(table, args, t=t)
     if region is not None:
         mode = t.out.mode
-        if mode.surface == term.SURFACE_SCREEN and mode.redraw:
-            region.draw(lines)
-        elif mode.surface == term.SURFACE_SCREEN or args.accessible or os.environ.get("CI") or term._is_accessible_env(os.environ, "AGENTIK_AGENTS_ACCESSIBLE"):
+        if (mode.surface == term.SURFACE_SCREEN or args.accessible or os.environ.get("CI")
+                or term.accessible_env_set(os.environ, "AGENTIK_AGENTS_ACCESSIBLE")):
             region.draw(lines)
         else:
             _write_lines(t, lines)
