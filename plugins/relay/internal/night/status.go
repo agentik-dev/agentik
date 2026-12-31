@@ -61,7 +61,7 @@ type RowStatus struct {
 	Acts     []Act   `json:"acts"` // [] when none
 	Resume   string  `json:"resume"`
 	// Cause is the gate's cause when the row ended red or failed (AR62
-	// act 2), gate.Cause through RedCause; "" else.
+	// act 2), relay.Gate.Cause; "" else.
 	Cause string `json:"cause"`
 	// Wait is `verify behind <row> since <hh:mm:ss>Z` (UTC) while the row's
 	// verify waits for its root's gate lock, from GateLock's waiting mark
