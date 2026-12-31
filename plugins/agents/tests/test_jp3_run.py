@@ -1479,6 +1479,7 @@ def written(r, fid, name, obj):
         os._exit(7)
 runs.write = written
 if how.get("die") == "told":        # killed as soon as the keeper knows the group: no watcher yet
+    import time
     from apilane import places
     began = places.Place.began
     def told(self, child):
@@ -1486,6 +1487,8 @@ if how.get("die") == "told":        # killed as soon as the keeper knows the gro
         with open(how["mark"], "w") as f:
             f.write(str(child.pid))
         os.kill(os.getpid(), 9)
+        while True:                 # another thread may take the kill: this one goes no step past it
+            time.sleep(1)
     places.Place.began = told
 if "last" in how:                   # a turn's last write of its run.json: late, or it fails
     import time
