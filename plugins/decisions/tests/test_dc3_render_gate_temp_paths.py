@@ -81,8 +81,8 @@ class Base(Hermetic):
     def lines(self, gates):
         if not os.path.exists(gates):
             return []
-        return [l.strip() for l in self.read(gates).splitlines()
-                if l.strip() and not l.startswith("#")]
+        return [line.strip() for line in self.read(gates).splitlines()
+                if line.strip() and not line.startswith("#")]
 
     def lists(self, *roots):
         """Every edit-gates list under `roots` (the home and the scratch by default)."""
@@ -111,7 +111,7 @@ class Base(Hermetic):
             os.makedirs(os.path.dirname(ledger))
             shutil.copy(SAMPLE, ledger)
         code, _, err = self.run_cli("render", "--lint", "--ledger", ledger)
-        return code, [l for l in err.splitlines() if "edit-gates" in l]
+        return code, [line for line in err.splitlines() if "edit-gates" in line]
 
 
 class R1Unchanged(Base):
@@ -581,7 +581,7 @@ class Links(Base):
             found = self.gate(spelled)
         self.assertEqual(found, (os.path.join(config, "edit-gates"), ""))
         lines = self.lines(found[0])
-        self.assertEqual([os.path.realpath(l) for l in lines],
+        self.assertEqual([os.path.realpath(line) for line in lines],
                          [os.path.join(config, "CLAUDE.md")])
         self.assertFalse(os.path.exists(self.owner))
 

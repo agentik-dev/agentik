@@ -125,8 +125,19 @@ class BoundedTest(unittest.TestCase):
             lock, held = tmp_path / ".check.lock", tmp_path / "held"
             lock.write_text("%d %d\n" % (dead_pid(), int(time.time()) - 5000))
             cmd = "echo $$ >> %s; sleep 2" % held
-            procs = [start("--lock", str(lock), "--", "sh", "-c", cmd) for _ in range(4)]
-            codes = sorted(p.wait(timeout=20) for p in procs)
+            procs = []
+            try:
+                for _ in range(4):
+                    procs.append(start("--lock", str(lock), "--", "sh", "-c", cmd))
+                for p in procs:
+                    p.communicate(timeout=20)
+            finally:
+                for p in procs:
+                    if p.returncode is None:
+                        if p.poll() is None:
+                            p.terminate()
+                        p.communicate(timeout=scaled(5))
+            codes = sorted(p.returncode for p in procs)
             assert codes == [0, 2, 2, 2], codes
             assert len(held.read_text().split()) == 1
             assert lock_free(lock)
@@ -144,7 +155,7 @@ class BoundedTest(unittest.TestCase):
                 assert p.returncode == 2 and "held" in p.stderr
             finally:
                 holder.terminate()
-                holder.wait(timeout=scaled(scaled(5)))
+                holder.communicate(timeout=scaled(scaled(5)))
             assert wait_for(lambda: lock_free(lock), scaled(scaled(2)))
             # a mkdir-era lock directory: a live owner refuses, a dead one is removed
             legacy = tmp_path / "legacy.lock"
@@ -164,11 +175,14 @@ class BoundedTest(unittest.TestCase):
                     tmp_path = Path(tmp)
                     # ADV10-3: a refused or walled gate says so on its last line, so it reads unrun, not red.
                     lock = tmp_path / ".check.lock"
-                    holder = None
                     if reason == "lock":
                         holder = start("--lock", str(lock), "--", "sleep", "120")
-                        assert wait_for(lambda: lock.exists() and not lock_free(lock), scaled(10))
-                        p, code = run("--lock", str(lock), "--", "true"), 2
+                        try:
+                            assert wait_for(lambda: lock.exists() and not lock_free(lock), scaled(10))
+                            p, code = run("--lock", str(lock), "--", "true"), 2
+                        finally:
+                            holder.terminate()
+                            holder.communicate(timeout=scaled(scaled(5)))
                     elif reason == "load":
                         t0 = time.monotonic()
                         p = run("--lock", str(lock), "--load", "1", "--", "true",
@@ -185,9 +199,6 @@ class BoundedTest(unittest.TestCase):
                         p, code = run("--wall", str(scaled(1)), "--", "sh", "-c", script), 124
                         assert time.monotonic() - t0 < scaled(6)
                         assert wait_for(lambda: not alive(int(pidfile.read_text())), scaled(3))
-                    if holder:
-                        holder.terminate()
-                        holder.wait(timeout=scaled(scaled(5)))
                     assert p.returncode == code, p.stderr
                     assert p.stderr.splitlines()[-1] == "bounded: stop: %s" % reason
 
@@ -275,7 +286,7 @@ class BoundedTest(unittest.TestCase):
         p = run("--", "sh", "-c", inner)
         assert p.returncode == 124, p.stderr
         assert "bounded: nested stop: wall" in p.stderr.splitlines()
-        assert not [l for l in p.stderr.splitlines() if l.startswith("bounded: stop:")]
+        assert not [line for line in p.stderr.splitlines() if line.startswith("bounded: stop:")]
 
     def test_no_survivor_check_greps_the_machine(self):
         # the review of the sibling plugin, ADV11-4: survivors by pidfile, never by a name over every process

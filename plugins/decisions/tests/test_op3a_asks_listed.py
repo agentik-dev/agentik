@@ -106,7 +106,7 @@ class Listed(Asks):
         self.assertEqual([a["level"] for a in got], ["S1", "S2", "S2", "S3", None, None])
         # review 1 Q4: two asks on one row, in A3's order
         self.assertEqual(whole["rows"][0]["asks"], [s1, early])
-        lines = [l for l in self.text().splitlines() if l.startswith("ask")]
+        lines = [line for line in self.text().splitlines() if line.startswith("ask")]
         self.assertEqual(lines, ["asks: 6 open", "ask  S1  design  p3-basket  %s" % s1,
                                  "ask  S2  refute  p3-basket  %s" % early,
                                  "ask  S2  rule  %s" % late, "ask  S3  rule  %s" % s3,
@@ -177,7 +177,7 @@ class Listed(Asks):
 
     def test_a5_clean_text_line(self):
         self.ask("DESK-2026-11-28-loud.md", kind="ru\x1b[31mle\x07")
-        line = [l for l in self.text().splitlines() if l.startswith("ask  ")][0]
+        line = [line for line in self.text().splitlines() if line.startswith("ask  ")][0]
         self.assertNotIn("\x1b", line)
         self.assertNotIn("\x07", line)
         self.assertTrue(line.startswith("ask  S2  rule  "), line)
@@ -247,7 +247,7 @@ class Keys(Asks):
         # ux13 R2: rows' detail moved from the module's docstring to its help
         for text in (decisions.cli.DETAIL["rows"], rows_module.__doc__):
             self.assertIn("open ask", " ".join(text.split()))
-            self.assertTrue(all(len(l) <= 100 for l in text.splitlines()), text)
+            self.assertTrue(all(len(line) <= 100 for line in text.splitlines()), text)
 
 
 if __name__ == "__main__":

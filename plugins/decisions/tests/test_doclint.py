@@ -1,7 +1,7 @@
 """scripts/doclint: each rule refuses its fixture, a clean repo passes.
 
 A unittest port of the session's tests/test_doclint.py at db648f3 (which imports
-pytest, not carried here): DoclintTest byte-for-byte, each module-level test a
+pytest, not carried here): DoclintTest with isolated git settings, each module-level test a
 same-named method of DoclintShapeTest, parametrize as subTest with its ids,
 tmp_path as tempfile.TemporaryDirectory.
 """
@@ -9,6 +9,11 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+if __package__:
+    from .hermetic import Hermetic
+else:
+    from hermetic import Hermetic
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "doclint"
 
@@ -62,9 +67,14 @@ def run(repo, *args):
     return p.returncode, p.stdout.splitlines()
 
 
-class DoclintTest(unittest.TestCase):
+class DoclintTest(Hermetic):
     def setUp(self):
+        super().setUp()
+        self._make_repo()
+
+    def _make_repo(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name)
         subprocess.run(["git", "-C", str(self.repo), "init", "-q"], check=True)
         self.write("history/sittings/2026-01-01-1.md", CHARTER)
@@ -74,13 +84,10 @@ class DoclintTest(unittest.TestCase):
                    "[anchor](#top) [sec](packets/x.md#1) `[code](nowhere.md)`\n"
                    "```\n[fenced](nowhere.md)\n```\n")
 
-    def tearDown(self):
-        self.tmp.cleanup()
-
     def fresh(self):
         """A new temp repo, so a folded case runs as its own test did (the count stays)."""
-        self.tearDown()
-        self.setUp()
+        self.tmp.cleanup()
+        self._make_repo()
 
     def write(self, rel, text):
         p = self.repo / rel
@@ -108,7 +115,7 @@ class DoclintTest(unittest.TestCase):
         self.write("history/sittings/2026-01-01-1.md", bad.replace("# Sitting", "# Sat"))
         code, lines = self.refusals()
         self.assertEqual(code, 2)
-        self.assertEqual([l.split(": ", 2)[2].split(":")[0] for l in lines],
+        self.assertEqual([line.split(": ", 2)[2].split(":")[0] for line in lines],
                          ["title is not `# Sitting <date>-<n>", "table row missing",
                           "part missing"])
 
@@ -137,7 +144,7 @@ class DoclintTest(unittest.TestCase):
         self.write("design/conventions.md", "x" * 9216)
         code, lines = self.refusals()
         self.assertEqual(code, 2)
-        self.assertEqual([l.split(": ")[:2] for l in lines],
+        self.assertEqual([line.split(": ")[:2] for line in lines],
                          [["design/packets/x.md", "packet"], ["design/conventions.md", "size"]])
 
     def _review_ceiling(self):
@@ -160,10 +167,10 @@ class DoclintTest(unittest.TestCase):
             "`.venv/bin/python -m pytest -q` passes; `pytest -x` too; "
             "`relay plan x.md` and `cd a && make -C . test`")
         self.assertEqual(code, 2)
-        self.assertEqual([l.rsplit(": ", 1)[1] for l in lines],
+        self.assertEqual([line.rsplit(": ", 1)[1] for line in lines],
                          ["make check", "go test ./... 2>&1", ".venv/bin/python -m pytest -q",
                           "pytest -x", "relay plan x.md", "make -C . test"])
-        self.assertTrue(all(": packet: acceptance runs a whole suite: " in l for l in lines))
+        self.assertTrue(all(": packet: acceptance runs a whole suite: " in line for line in lines))
 
     def _acceptance_targeted_passes(self):
         cell = ("`pytest -q tests/test_a.py` reads passed; `go test ./cmd/x -run TestX` ok; "
@@ -195,7 +202,7 @@ class DoclintTest(unittest.TestCase):
                    "|a|b|\n|-|-|\n|verify|make check|\n|acceptance|make check; go test ./...|\n")
         code, lines = self.refusals()
         self.assertEqual(code, 2)
-        self.assertEqual(sum("runs a whole suite" in l for l in lines), 2)
+        self.assertEqual(sum("runs a whole suite" in line for line in lines), 2)
 
     def _plugin_command_refused(self):
         self.write("plugin/commands/a.md", "---\ndescription: d\n---\nbody\n")
@@ -277,10 +284,6 @@ class DoclintTest(unittest.TestCase):
             self.assertEqual(run(notgit)[0], 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # agent-relay's internal/packet/packet.go `legacy`, the seventeen pre-AR10 stems
 RELAY_LEGACY = ("a3-machine", "a4-schemas", "a5-effects-plan", "a6-stage-gate",
                 "a7-spawn-stream", "a8-night", "a9-tmux-notify", "ap1-plugin", "ux1-review",
@@ -345,7 +348,7 @@ FAILS_CLOSED = [
     ("make skill", "packet-make-skill")]
 
 
-class DoclintShapeTest(unittest.TestCase):
+class DoclintShapeTest(Hermetic):
     def test_legacy_stems_need_no_verify(self):
         held = doclint_module().GRANDFATHERED
         assert [s for s in RELAY_LEGACY if s + ".md" not in held] == []
@@ -371,7 +374,7 @@ class DoclintShapeTest(unittest.TestCase):
                 assert lint_packets({name: (cell, True)}) == (0, [])
                 code, lines = lint_packets({"ar99-x.md": (cell, True)})
                 assert code == 2 and lines, lines
-                assert all("ar99-x.md: packet: acceptance runs a whole suite: " in l for l in lines), lines
+                assert all("ar99-x.md: packet: acceptance runs a whole suite: " in line for line in lines), lines
 
     def test_spent_runner_named_directory_takes_a_slash(self):
         # a later packet names such a directory with a trailing slash (an empty basename)
@@ -388,7 +391,7 @@ class DoclintShapeTest(unittest.TestCase):
                 code, lines = lint_packets({"x.md": ("`%s` reads 0" % line, True)})
                 # `$(echo make) check` gives two: `$S check`, and `echo make` (a runner word, no goal)
                 assert code == 2 and 1 <= len(lines) <= 2, lines
-                assert all(": packet: acceptance runs a whole suite: " in l for l in lines), lines
+                assert all(": packet: acceptance runs a whole suite: " in line for line in lines), lines
 
     def test_acceptance_shape_allowed(self):
         controls = ["make doclint hygiene", "make -n record X=y", "sh -c 'true'",
@@ -417,7 +420,7 @@ class DoclintShapeTest(unittest.TestCase):
             with self.subTest(case):
                 code, lines = lint_packets({"x.md": ("`%s` reads 0" % line, True)})
                 assert code == 2 and lines, lines
-                assert all(": packet: acceptance runs a whole suite: " in l for l in lines), lines
+                assert all(": packet: acceptance runs a whole suite: " in line for line in lines), lines
 
     def test_suite_rule_targeted_allowed(self):
         for line, case in zip([

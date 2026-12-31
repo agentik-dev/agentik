@@ -86,7 +86,7 @@ class Answer(Repo, Base):
         code, _, err = self.answer("10", "--pick", "follow", "--source", "s2", "--text",
                                    WHOLE_313, "--amends", "3", "--shorter")
         self.assertEqual(code, 0, err)
-        lines = [l for l in self.read(self.ledger).splitlines() if l.startswith("3. ")]
+        lines = [line for line in self.read(self.ledger).splitlines() if line.startswith("3. ")]
         self.assertEqual(lines, ["3. **One interpreter.** %s (2026-09-03; amended 2 times, "
                                  "2026-09-10 to 2026-09-28; amended 2026-09-28, the owner's "
                                  "answer to decision 10, s2)" % WHOLE_313])
@@ -104,7 +104,7 @@ class Answer(Repo, Base):
         code, _, err = self.answer("9", "--pick", "pin", "--source", "s1", "--text",
                                    ONLY_312, "--amends", "3", "--shorter")
         self.assertEqual(code, 0, err)
-        lines = [l for l in self.read(self.ledger).splitlines() if l.startswith("3. ")]
+        lines = [line for line in self.read(self.ledger).splitlines() if line.startswith("3. ")]
         self.assertEqual(lines, ["3. **One interpreter.** %s (2026-09-03; amended 2026-09-28, "
                                  "the owner's answer to decision 9, s1)" % ONLY_312])
         self.assertEqual(lines[0].count("("), lines[0].count(")"))
@@ -136,7 +136,7 @@ class Answer(Repo, Base):
         lines = out.splitlines()
         self.assertTrue(lines[0].startswith("answer: 9, Pin; entry 3 amended in "), out)
         self.assertEqual(lines[1], "replaced: " + OLD3)
-        self.assertEqual(sum(l.startswith("replaced: ") for l in lines), 1)
+        self.assertEqual(sum(line.startswith("replaced: ") for line in lines), 1)
         self.assertIn("3. **One interpreter.** %s (2026-09-03;" % WHOLE_313,
                       self.read(self.ledger))
         self.lint()
@@ -471,7 +471,7 @@ class Answer(Repo, Base):
                                        "--text", paragraph, "--amends", "3", "--shorter")
             self.assertEqual(code, 0, err)
             self.lint()
-        entry = next(l for l in self.read(self.ledger).splitlines() if l.startswith("3. "))
+        entry = next(line for line in self.read(self.ledger).splitlines() if line.startswith("3. "))
         # d31: form T2 keeps the count and the latest whole; each source stays in its
         # Answered line
         self.assertEqual(entry, "3. **One interpreter.** %s (2026-09-03; amended 3 times, "
@@ -750,7 +750,7 @@ class Answer(Repo, Base):
             self.assertEqual((code, out), (2, ""), err)
             self.assertIn("drops %d of its 2 sentences" % len(lost), err)
             self.assertTrue(err.rstrip().endswith(
-                "nothing written:\n" + "\n".join("              " + l for l in lost)), err)
+                "nothing written:\n" + "\n".join("              " + line for line in lost)), err)
             for part in ("--add", "--shorter"):
                 self.assertIn(part, err)
             self.assertEqual((sha(self.ledger), sha(self.questions), sha(self.claude)), before)

@@ -72,8 +72,8 @@ class Base(Hermetic):
             return handle.read()
 
     def listed(self):
-        return [l.strip() for l in self.read(self.gates).splitlines()
-                if l.strip() and not l.startswith("#")]
+        return [line.strip() for line in self.read(self.gates).splitlines()
+                if line.strip() and not line.startswith("#")]
 
 
 class Init(Base):
@@ -151,7 +151,7 @@ class Init(Base):
             self.assertIn(INIT, err, argv)
         _, out, _ = self.run_cli("doctor")
         lines = out.splitlines()
-        start = next(i for i, l in enumerate(lines) if " ledger" in l)
+        start = next(i for i, line in enumerate(lines) if " ledger" in line)
         end = next((i for i in range(start + 1, len(lines)) if " respeak" in lines[i]), len(lines))
         self.assertIn(INIT, " ".join(lines[start:end]))
 
@@ -164,7 +164,7 @@ class GateSays(Base):
             handle.write(EMPTY)
 
     def said(self, out):
-        return [l for l in out.splitlines() if INSTRUCT in l]
+        return [line for line in out.splitlines() if INSTRUCT in line]
 
     def test_7_render_then_answer_each_say_theirs_once(self):
         with open(self.claude, "w", encoding="utf-8") as handle:
@@ -199,7 +199,7 @@ class GateSays(Base):
         code, out, err = self.run_cli("answer", "1", "--pick", "Spaces", "--source", "me",
                                       "--text", "Four spaces.", "--area", "Style")
         self.assertEqual(code, 0, err)
-        line = next(l for l in err.splitlines() if "GENERATED markers" in l)
+        line = next(line for line in err.splitlines() if "GENERATED markers" in line)
         self.assertIn("`agentik decisions init` adds it", line)  # dc2 R5
         self.assertFalse(os.path.exists(self.claude))
 
@@ -466,8 +466,8 @@ def outside_closed_fences(text):
             elif not held:
                 held[mark] = i
     inside = {i for a, b in spans for i in range(a, b + 1)}
-    return ([i for i, l in enumerate(lines) if l.strip() == MARK_BEGIN and i not in inside],
-            [i for i, l in enumerate(lines) if l.strip() == MARK_END and i not in inside])
+    return ([i for i, line in enumerate(lines) if line.strip() == MARK_BEGIN and i not in inside],
+            [i for i, line in enumerate(lines) if line.strip() == MARK_END and i not in inside])
 
 
 class ReviewThree(Base):
