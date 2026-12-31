@@ -98,7 +98,7 @@ class TheFold(unittest.TestCase):
         event = adopt_line(2, IMPORTED, "import", ["2.0"])
         del event["as"]
         with self.assertRaises(speclog.Unreadable):
-            speclog._event(1, speclog.line(event))
+            speclog.parse_event(1, speclog.line(event))
 
     def test_first_number_that_is_no_number_is_a_lint_problem(self):
         self.assertEqual(speclog.first_number_problems("---\nformat: spec/1\n"

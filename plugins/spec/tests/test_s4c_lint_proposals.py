@@ -93,6 +93,29 @@ class TheOption(Fixtures):
         self.assertEqual(reqlint.lint(doc, None, lines), reqlint.lint(doc))
         self.assertEqual(reqlint.read_proposals(b""), [])
 
+    def test_both_readers_refuse_duplicate_fields(self):
+        lint = module()
+        from spec import proposals
+        raw = proposals.record_bytes("loans", "P1", 1, "2026-10-01", "remark", [],
+                                     "reader", "Clarify.", None)
+        for reader, error in ((lint.read_proposals, lint.Usage),
+                              (proposals.read_lines, proposals.Refusal)):
+            with self.subTest(reader=reader):
+                self.assertEqual(reader(raw, "loans")[0]["id"], "P1")
+                with self.assertRaisesRegex(error, "line 1 is not JSON"):
+                    reader(b'{"id":"P2",' + raw[1:], "loans")
+
+    def test_only_the_writer_needs_complete_record_history_and_dates(self):
+        lint = module()
+        from spec import proposals
+        for ident, date in (("P2", "2026-10-01"), ("P1", "2026-02-30")):
+            with self.subTest(ident=ident, date=date):
+                raw = proposals.record_bytes("loans", ident, 1, date, "remark", [],
+                                             "reader", "Clarify.", None)
+                self.assertEqual(lint.read_proposals(raw, "loans")[0]["id"], ident)
+                with self.assertRaises(proposals.Refusal):
+                    proposals.read_lines(raw, "loans")
+
     def test_the_option_given_twice_or_with_no_log_is_a_usage_error(self):
         for words in (("desk/2.md", "--proposals", "desk/proposals.jsonl", "--proposals",
                        "desk/proposals.jsonl"),
@@ -334,7 +357,7 @@ class TheAnswers(Fixtures):
                 history = reqlint.read_history(fh.read(), "kiln")
             shut = {x["id"] for x in lines if "closed" in x}
             records = {x["id"]: x for x in lines if "closed" not in x and x["id"] not in shut}
-            lint = {p: at for p, (at, _answer) in reqlint._earlier(history, records).items()}
+            lint = {p: at for p, (at, _answer) in reqlint.earlier_answers(history, records).items()}
             owed = {c["id"]: c["revision"] for c in intake.owed_closes(history, lines)
                     if c["closed"] != "removed"}
             with self.subTest(name):

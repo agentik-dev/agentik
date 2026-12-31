@@ -232,7 +232,7 @@ class R2TheCoverCheck(Base):
         for how, effect in (("exit 128", [failed]),
                             ("timeout", subprocess.TimeoutExpired(["git"], 10)),
                             ("no git", OSError(2, "No such file or directory"))):
-            with self.subTest(how=how), mock.patch.object(store.subprocess, "run",
+            with self.subTest(how=how), mock.patch.object(subprocess, "run",
                                                           side_effect=effect):
                 self.assertFalse(store.covered(here))
 
@@ -249,7 +249,7 @@ class R2TheCoverCheck(Base):
             calls.append((list(argv), dict(kwargs.get("env") or {})))
             return real(argv, *args, **kwargs)
 
-        with mock.patch.object(store.subprocess, "run", side_effect=spy):
+        with mock.patch.object(subprocess, "run", side_effect=spy):
             self.assertTrue(store.covered(here))
         attr = [(argv, env) for argv, env in calls if "check-attr" in argv]
         self.assertEqual(len(attr), 1, calls)

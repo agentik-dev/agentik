@@ -2,9 +2,9 @@
 gave, read from the file that `godog` (`--godog.format=cucumber`), Cucumber.js
 (`--format json`) and `pytest-bdd` (`--cucumberjson`) write.
 
-The reader uses each feature's URI and each element's line and type. It checks
-the element status when present and all step and hook results, including hooks
-attached to individual steps. It starts no process and writes no file.
+A report identifies scenarios by feature URI and line, or by element location.
+Steps, hooks and explicit element statuses contribute to the verdict. This reader
+starts no process and writes no file.
 
     read(path) -> [Result]
     outcomes(tests, reports, read) -> ({(path, line): "passed" | "failed"}, [note])
@@ -13,12 +13,13 @@ attached to individual steps. It starts no process and writes no file.
 import hashlib
 import json
 import os
+import re
 import stat
 from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
 from . import speclog
-from .store import Refusal, display
+from .store_io import Refusal, display
 
 # The largest report read, in bytes; a report may embed screenshots.
 MAX_BYTES = 32 * 1024 * 1024
@@ -51,6 +52,45 @@ def _invalid_number(token):
     raise ValueError("invalid number %s" % token)
 
 
+def location(text):
+    """Split path:line or path:line:column, allowing colons in the path."""
+    if type(text) is str:
+        path, _, last = text.rpartition(":")
+        head, _, first = path.rpartition(":")
+        if re.fullmatch("[0-9]+", last):
+            if re.fullmatch("[0-9]+", first):
+                path, last = head, first
+            if path and len(last) <= DIGITS:
+                return path, int(last)
+    return None, None
+
+
+def _hook(step):
+    """Cucumber.js can include hooks in the steps array."""
+    keyword = step.get("keyword")
+    return step.get("hidden") is True or (
+        isinstance(keyword, str) and keyword.strip() in ("Before", "After"))
+
+
+def _verdict(element, where, path):
+    """Return (has a real step, all reported steps and hooks passed)."""
+    steps = _list(element, "steps", where, path)
+    entries = steps + _list(element, "before", where, path) + _list(element, "after", where, path)
+    for index, step in enumerate(steps, 1):
+        inner = "%s, step %d" % (where, index)
+        for key in ("before", "after"):
+            entries.extend(_list(step, key, inner, path))
+    statuses = [element.get("status", "passed")]
+    for entry in entries:
+        result = entry.get("result")
+        if result is not None and not isinstance(result, dict):
+            raise Refusal("trace: %s: %s holds a result that is no object" % (path, where))
+        statuses.append(result.get("status") if result else None)
+    if any(status is not None and type(status) is not str for status in statuses):
+        raise Refusal("trace: %s: %s holds a status that is no string" % (path, where))
+    return any(not _hook(step) for step in steps), all(s == "passed" for s in statuses)
+
+
 def _nonblocking(path, flags):
     return os.open(path, flags | os.O_NONBLOCK)
 
@@ -79,8 +119,8 @@ def _load(path):
         raise Refusal("trace: %s: not UTF-8: byte %d" % (path, skip + exc.start + 1))
     try:
         return json.loads(text, parse_int=_integer, parse_constant=_invalid_number,
-                          object_pairs_hook=speclog._unique), raw
-    except speclog._Twice:
+                          object_pairs_hook=speclog.unique_fields), raw
+    except speclog.DuplicateKey:
         raise Refusal("trace: %s: duplicate key in report object" % path) from None
     except RecursionError:
         raise Refusal("trace: %s: nested too deep to read" % path)
@@ -96,29 +136,6 @@ def _list(element, key, where, path):
     if any(not isinstance(entry, dict) for entry in value):
         raise Refusal("trace: %s: %s holds a non-object in %s" % (path, where, key))
     return value
-
-
-def _hook(step):
-    """Cucumber.js can include hooks in the steps array."""
-    keyword = step.get("keyword")
-    return step.get("hidden") is True or (
-        isinstance(keyword, str) and keyword.strip() in ("Before", "After"))
-
-
-def _verdict(element, where, path):
-    """Return whether a step ran and whether all reported outcomes passed."""
-    steps = _list(element, "steps", where, path)
-    entries = steps + _list(element, "before", where, path) + _list(element, "after", where, path)
-    for index, step in enumerate(steps, 1):
-        inner = "%s, step %d" % (where, index)
-        for key in ("before", "after"):
-            entries.extend(_list(step, key, inner, path))
-    passed = element.get("status", "passed") == "passed"
-    for entry in entries:
-        result = entry.get("result")
-        if not isinstance(result, dict) or result.get("status") != "passed":
-            passed = False
-    return any(not _hook(step) for step in steps), passed
 
 
 def read(path):
@@ -147,7 +164,7 @@ def _results(path, value):
             raise Refusal("trace: %s: %s is no object" % (path, where))
         # Godog omits `elements` from a feature with no scenario run.
         uri, elements = feature.get("uri"), feature.get("elements", [])
-        if type(uri) is not str:  # a _Long is a number kept as text
+        if (uri is not None and type(uri) is not str) or (not uri and not elements):
             raise Refusal("trace: %s: %s holds no string uri" % (path, where))
         if not isinstance(elements, list):
             raise Refusal("trace: %s: %s holds no list elements" % (path, where))
@@ -156,7 +173,12 @@ def _results(path, value):
             here = "%s, element %d" % (where, number)
             if not isinstance(element, dict):
                 raise Refusal("trace: %s: %s is no object" % (path, here))
+            fallback, number_at = location(element.get("location"))
+            if not (uri or fallback):
+                raise Refusal("trace: %s: %s holds no string uri or location" % (path, here))
             line = element.get("line")
+            if line is None:
+                line = number_at
             if type(line) is not int or line < 1:
                 raise Refusal("trace: %s: %s holds a line that is no integer from 1"
                               % (path, here))
@@ -165,7 +187,7 @@ def _results(path, value):
             passed &= ok
             if element.get("type") == "background":
                 continue
-            results.append(Result(uri, line, has_step and passed))
+            results.append(Result(uri or fallback, line, has_step and passed))
             has_step, passed = False, True
     return results
 

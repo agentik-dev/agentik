@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 
+from tests.surface import surface_files
 from tests.test_sb1_store import LAUNCHER, ROOT, Temp
 from tests.test_sb3_adopt import NINE
 
@@ -111,10 +112,7 @@ class AdoptAfterPropose(Beside):
 
 class TheSurface(Temp):
     def test_no_page_or_help_says_propose_is_refused_beside_a_ledger(self):
-        names = subprocess.run(["git", "-C", ROOT, "ls-files", "-z", "--", "plugin", "docs",
-                                "README.md"], env=self.env, check=True, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, timeout=30).stdout.split(b"\0")
-        names = [n.decode("utf-8") for n in names if n]
+        names = surface_files(ROOT, self.env, "README.md")
         self.assertIn("README.md", names)
         for name in names:
             with open(os.path.join(ROOT, name), "rb") as fh:

@@ -58,12 +58,14 @@ class ThePage(Checkout):
         """Each `Refusal(` of the status module, its message's words between the values it
         names, is on the page, so that a later refusal cannot be left out of it."""
         import ast
-        with open(os.path.join(ROOT, "plugin", "lib", "spec", "status.py"),
-                  encoding="utf-8") as fh:
-            tree = ast.parse(fh.read())
+        trees = []
+        for name in ("status.py", "status_check.py"):
+            with open(os.path.join(ROOT, "plugin", "lib", "spec", name),
+                      encoding="utf-8") as fh:
+                trees.append(ast.parse(fh.read()))
         page = " ".join(doc("spec-status.md").split())
         found = 0
-        for node in ast.walk(tree):
+        for node in (n for tree in trees for n in ast.walk(tree)):
             if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Refusal"):
                 continue
             message = node.args[0]

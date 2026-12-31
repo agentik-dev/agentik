@@ -1,6 +1,7 @@
 """Environment isolation through the public CLI in one interpreter."""
 
 import io
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,8 @@ import tempfile
 from unittest import mock
 
 import reqlint
-from spec import cli, config, environment, proof, status, store
+import spec
+from spec import cli, config, environment, proof, status_check, store, store_io
 from tests.sb2_fixture import Hermetic, git, snapshot
 
 
@@ -43,7 +45,7 @@ class Invocation(Hermetic):
     def test_config_and_send_use_only_the_invoking_home(self):
         for repo, env, setting in self.calls:
             with self.subTest(setting=setting), mock.patch.object(
-                    status, "session_tool", return_value=None) as lookup:
+                    status_check, "session_tool", return_value=None) as lookup:
                 os.chdir(repo)
                 before = snapshot(self.root)
                 out, _ = self.invoke(env, "describe", "config", "--json")
@@ -92,7 +94,7 @@ class Invocation(Hermetic):
                 code = module.main(verb, ["--bad"], io.StringIO(), io.StringIO(),
                                    env={"HOME": "other"})
                 self.assertEqual(code, 2)
-                self.assertEqual(store._git_env().get("HOME"), os.environ["HOME"])
+                self.assertEqual(store_io._git_env().get("HOME"), os.environ["HOME"])
 
     def test_overlapping_commands_read_their_own_settings(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -180,3 +182,16 @@ class Invocation(Hermetic):
                     self.assertIn(operand, err.getvalue())
                     self.assertEqual(self.invoke(env, "lint", *argv, expected=2),
                                      ("", err.getvalue()))
+
+
+class Version(Hermetic):
+    def test_missing_manifest_and_unknown_distribution(self):
+        with mock.patch("builtins.open", side_effect=FileNotFoundError), \
+                mock.patch.object(metadata, "version", side_effect=metadata.PackageNotFoundError):
+            self.assertEqual(spec._version(), "0.0.0-unknown")
+
+    def test_unexpected_metadata_errors_surface(self):
+        with mock.patch("builtins.open", side_effect=FileNotFoundError), \
+                mock.patch.object(metadata, "version", side_effect=AttributeError):
+            with self.assertRaises(AttributeError):
+                spec._version()

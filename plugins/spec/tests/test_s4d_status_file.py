@@ -31,14 +31,14 @@ CUT = ("import os, sys\nfrom spec import status\n"
        "os.replace = cut\n"
        "sys.exit(status.main(sys.argv[1:], sys.stdout, sys.stderr))\n")
 # the second temp file of a run cannot be made
-NO_SECOND_TEMP = ("import errno, os, sys\nfrom spec import intake, status\n"
-                  "made, real = [], intake._temp\n"
+NO_SECOND_TEMP = ("import errno, os, sys\nfrom spec import fs, status\n"
+                  "made, real = [], fs.create_temp\n"
                   "def temp(folder, name):\n"
                   "    made.append(folder)\n"
                   "    if len(made) == 2:\n"
                   "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
                   "    return real(folder, name)\n"
-                  "intake._temp = temp\n"
+                  "fs.create_temp = temp\n"
                   "sys.exit(status.main(sys.argv[1:], sys.stdout, sys.stderr))\n")
 
 

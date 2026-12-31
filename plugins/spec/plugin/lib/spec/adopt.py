@@ -16,9 +16,11 @@ import json
 import os
 import re
 
+import reqlint
+
 from . import record as rec
 from . import speclog
-from . import store as st
+from . import store_io as st
 
 SCHEMA = "agentik.decisions.statements-export/1"
 MAX_BYTES = 8 * 1024 * 1024
@@ -82,9 +84,9 @@ def read(path):
     except UnicodeDecodeError as exc:
         raise _refuse("%s: not UTF-8 (byte %d); nothing written" % (shown, exc.start + 1))
     try:
-        found = json.loads(text, object_pairs_hook=speclog._unique, parse_int=_integer,
+        found = json.loads(text, object_pairs_hook=speclog.unique_fields, parse_int=_integer,
                            parse_float=_decimal)
-    except speclog._Twice as exc:
+    except speclog.DuplicateKey as exc:
         raise _refuse("%s: the key %r is given twice; nothing written"
                       % (shown, exc.args[0][:40]))
     except _Number as exc:
@@ -172,7 +174,7 @@ class Move:
                 raise _refuse("ADR %d: the spec record it makes does not parse (%s); nothing "
                               "written" % (number, exc))
         self.events, self.upto = self._replay(export["log"], sources)
-        self.state = speclog._fold(self.parsed, self.events)
+        self.state = speclog.fold_events(self.parsed, self.events)
         self.view = speclog.live_view(self._front(export, top), self.state)
 
     def _check_log(self, log):
@@ -230,9 +232,9 @@ class Move:
                 moved = dict(event)
                 if kind == "milestone-accept":
                     self.accept_logs[moved.get("milestone")] = moved.get("log")
-                    if speclog._count(moved.get("log")) and moved["log"] < index:
+                    if speclog.is_count(moved.get("log")) and moved["log"] < index:
                         moved["log"] = upto[moved["log"]]
-                    elif speclog._count(moved.get("log")):
+                    elif speclog.is_count(moved.get("log")):
                         raise _refuse("log line %d: the milestone-accept line names log %d, "
                                       "which is not below its own line; nothing written"
                                       % (index, moved["log"]))
@@ -244,7 +246,7 @@ class Move:
             upto.append(len(events))
         for at, event in enumerate(events, 1):
             try:
-                speclog._event(at, speclog.line(event))
+                speclog.parse_event(at, speclog.line(event))
             except speclog.Unreadable as exc:
                 raise _refuse("the spec log's line %d, from the export, is refused: %s; nothing "
                               "written" % (at, exc.message))
@@ -277,7 +279,7 @@ class Move:
             if item["id"] in want:
                 found.append("statement %s: in_force lists it twice" % item["id"][:40])
             want[item["id"]] = item
-        for ident in sorted(set(want) | set(state.live), key=speclog._id_order):
+        for ident in sorted(set(want) | set(state.live), key=speclog.id_order):
             if ident not in state.live:
                 found.append("statement %s: in force in the export, and not after the replay"
                              % ident[:40])
@@ -298,7 +300,7 @@ class Move:
             if item["id"] in gone:
                 found.append("statement %s: removed lists it twice" % item["id"][:40])
             gone[item["id"]] = item
-        for ident in sorted(set(gone) | set(state.removed), key=speclog._id_order):
+        for ident in sorted(set(gone) | set(state.removed), key=speclog.id_order):
             if ident not in state.removed:
                 found.append("statement %s: removed in the export, and not after the replay"
                              % ident[:40])
@@ -323,19 +325,20 @@ class Move:
                              % (number, mine, theirs))
         found += self._milestone_differences()
         texts = {number: text.encode("utf-8") for number, text in self.texts.items()}
-        found += speclog._against_the_log(self.parsed, texts, self.events, set())
-        found += speclog._removals(self.parsed, self.events)
-        found += speclog._milestones(self.events)
+        found += speclog.record_problems(self.parsed, texts, self.events, set())
+        found += speclog.removal_problems(self.parsed, self.events)
+        found += speclog.milestone_problems(self.events)
         return found
 
     def _milestone_differences(self):
+        def where(at):
+            return self.upto[at] if at is not None and 0 < at < len(self.upto) else None
+
         found, listed = [], set()
         for item in self.export["milestones"]:
             number = item["milestone"]
             listed.add(number)
             title, opened, accepted = self.state.milestones.get(number, (None, None, None))
-            where = lambda at: self.upto[at] if at is not None and 0 < at < len(self.upto) \
-                else None  # noqa: E731
             if item["title"] != title or where(item["open"]) != (opened and opened[0]):
                 found.append("milestone %d: its open line differs from the export's" % number)
             if where(item["accept"]) != (accepted and accepted[0]) or (
@@ -350,7 +353,7 @@ class Move:
         its accept line's `log`, or is null, negative or past the export's log, or where the
         accept line written does not stand at its moved position."""
         given, theirs = item["log"], self.accept_logs.get(item["milestone"])
-        if not (speclog._count(given) and speclog._count(theirs)) \
+        if not (speclog.is_count(given) and speclog.is_count(theirs)) \
                 or given >= len(self.upto) or given != theirs:
             return True
         return bool(accepted) and self.upto[given] != accepted[1]["log"]
@@ -447,7 +450,7 @@ def cmd_adopt(store, opts, out, err):
                          % (len(found), "" if len(found) == 1 else "s"), "differs", exit=1)
     if opts["preview"]:
         texts = texts_of(store, move)
-        st.reqlint.write(out, summary(move, "Adopt") + "".join(
+        reqlint.write(out, summary(move, "Adopt") + "".join(
             "would write %s (%d bytes)\n" % (store.rel(path), len(text.encode("utf-8")))
             for path, text in texts) + "adopt --preview: nothing written\n")
         return 0
@@ -461,6 +464,6 @@ def cmd_adopt(store, opts, out, err):
         except BaseException:
             st.remove_folders(made)
             raise
-    st.reqlint.write(out, summary(move, "Adopted"))
+    reqlint.write(out, summary(move, "Adopted"))
     st.list_gates(store, "adopt", out, err)
     return 0

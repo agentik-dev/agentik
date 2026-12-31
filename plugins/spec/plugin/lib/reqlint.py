@@ -704,21 +704,44 @@ def read_sentence(text):
 
 # ---- the lint ----------------------------------------------------------------------------
 
-def read_history(text, key=None):
-    """The intake log's lines as objects; a Usage error names the line that cannot be read."""
-    found = []
-    lines = text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()                # the file's final newline is no blank line
+def unique_fields(pairs):
+    fields = {}
+    for name, value in pairs:
+        if name in fields:
+            raise ValueError("duplicate field")
+        fields[name] = value
+    return fields
+
+
+def log_objects(data, *, terminated=False):
+    """Yield line numbers and unambiguous values. Store logs require a final LF."""
+    if isinstance(data, bytes):
+        try:
+            data = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise Usage("line %d is not UTF-8" % (data.count(b"\n", 0, exc.start) + 1),
+                        "bad_log")
+    lines = data.split("\n")
+    if not lines[-1]:
+        lines.pop()
+    elif terminated:
+        raise Usage("line %d has no newline at its end" % len(lines), "bad_log")
+    loads = json.JSONDecoder(object_pairs_hook=unique_fields,
+                             parse_int=lambda s: int(s) if len(s) <= 20 else None).decode
     for n, raw in enumerate(lines, 1):
         if not raw.strip():
             raise Usage("line %d is blank" % n, "bad_log")
         try:
-            # a number too long to be a revision is read as None, so no interpreter's limit
-            # on the length of a whole number decides whether the line can be read
-            obj = json.loads(raw, parse_int=lambda s: int(s) if len(s) <= 20 else None)
-        except (ValueError, RecursionError):
-            raise Usage("line %d is not JSON" % n, "bad_log")
+            obj = loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise Usage("line %d is not JSON" % n, "bad_log") from exc
+        yield n, obj
+
+
+def read_history(text, key=None):
+    """The intake log's lines as objects; a Usage error names the line that cannot be read."""
+    found = []
+    for n, obj in log_objects(text):
         if not isinstance(obj, dict) or obj.get("format") != INTAKE \
                 or not isinstance(obj.get("ids"), dict) or not isinstance(obj.get("groups"), dict) \
                 or not isinstance(obj.get("removed"), list) \
@@ -741,23 +764,8 @@ def read_proposals(data, key=None):
     error names the line that cannot be read. Of each line it reads only what the answer lines
     are checked by: `format`, `key` and `id`; a record's `revision`, `against` and `proposed`;
     a close's `closed`, `as` and `text`. A line with `closed` is a close, any other a record."""
-    if isinstance(data, bytes):
-        try:
-            data = data.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise Usage("line %d is not UTF-8" % (data.count(b"\n", 0, exc.start) + 1),
-                        "bad_log")
     found = []
-    lines = data.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()                # the file's final newline is no blank line
-    for n, raw in enumerate(lines, 1):
-        if not raw.strip():
-            raise Usage("line %d is blank" % n, "bad_log")
-        try:
-            obj = json.loads(raw, parse_int=lambda s: int(s) if len(s) <= 20 else None)
-        except (ValueError, RecursionError):
-            raise Usage("line %d is not JSON" % n, "bad_log")
+    for n, obj in log_objects(data):
         if not isinstance(obj, dict) or obj.get("format") != PROPOSAL:
             raise Usage("line %d is no %s object" % (n, PROPOSAL), "bad_log")
         if not isinstance(obj.get("key"), str):
@@ -787,7 +795,7 @@ def read_proposals(data, key=None):
     return found
 
 
-def _phrases(doc, item, findings):
+def check_phrases(item, findings):
     def hit(line, rule, words, level, message):
         if words:
             findings.append({"line": line, "level": level, "rule": rule, "id": item.id,
@@ -819,7 +827,7 @@ def lint(doc, history=None, proposals=None):
         if found:
             add(item.line, found[0], found[1], item.id)
     for item in doc.goals + doc.nongoals + doc.sentences() + doc.qualities:
-        _phrases(doc, item, findings)
+        check_phrases(item, findings)
     for item in doc.goals:
         if not re.search(r"[0-9]", item.text):
             add(item.line, "goal-number", "%s holds no number to measure it by" % item.id,
@@ -907,7 +915,7 @@ def answered_by(history, record):
     return None
 
 
-def _earlier(history, records):
+def earlier_answers(history, records):
     """Each proposal of `records` (id: record) that a line of `history` answers already, by
     `answered_by`: id: (that line's revision, its answer as the line holds it)."""
     earlier = {}
@@ -924,7 +932,7 @@ def _answers(doc, history, proposals, skip, add):
     records, closes = {}, {}
     for line in proposals:
         (closes if "closed" in line else records).setdefault(line["id"], line)
-    earlier, held = _earlier(history, records), {}     # id: the first revision
+    earlier, held = earlier_answers(history, records), {}     # id: the first revision
     for entry in history:
         for id_ in entry["ids"]:
             held.setdefault(id_, entry["revision"])

@@ -21,7 +21,9 @@ from typing import NamedTuple
 
 from . import cucumber, gherkin, speclog
 from . import record as rec
-from .store import FOLDER, Refusal, display, front_value, ident_key, read_text
+from .fs import relative
+from .record import ident_key
+from .store_io import FOLDER, Refusal, display, front_value, read_text
 
 # The key naming the folders read, and its default.
 FEATURES = "features"
@@ -222,12 +224,6 @@ def read_tests(folders, cwd=None, onlink=None, top=None, onfile=None):
         found += tests
         problems += faults
     return found, problems
-
-
-def relative(line, base):
-    """`line`, a path or a `path:line: sentence`, with `base/` cut from its start."""
-    head = base.rstrip(os.sep) + os.sep
-    return line[len(head):] if line.startswith(head) else line
 
 
 def tested(tests, base, failed=frozenset()):

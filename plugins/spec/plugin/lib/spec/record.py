@@ -16,10 +16,10 @@ file of that tool. A line ends at `\\n` and nowhere else: U+2028, U+2029 and U+0
 Standard library, Python 3.9.
 """
 
-import collections
 import datetime
 import hashlib
 import re
+from typing import NamedTuple, Optional, TypeVar, Union
 
 from . import vocab
 
@@ -33,7 +33,7 @@ SECTIONS = (STATEMENTS, COVERAGE)
 TARGETS = ("statements", "context", "preference", "dropped", "?")
 KINDS = ("adds", "rewords", "replaces", "retires", "unbuilt")
 FENCE = "---"
-BOM = "﻿"
+BOM = "\ufeff"
 BLANKS = " \t"
 MAX_DIGITS = 9
 KEY = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:[ \t]+(.*))?$")
@@ -89,10 +89,23 @@ class Malformed(ValueError):
 
 # kind: one of KINDS; adds: the id added, or None; removes: the ids removed, in line order;
 # sentence: the added statement's text, or None; line: 1-based.
-Operation = collections.namedtuple("Operation", "kind adds removes sentence line")
+class Operation(NamedTuple):
+    kind: str
+    adds: Optional[str]
+    removes: tuple[str, ...]
+    sentence: Optional[str]
+    line: int
+
+
 # target as written; kind: one of TARGETS; statements: the ids a range names, in order;
 # reason: a `dropped` row's, else None; text: every byte after `: `; line: 1-based.
-Row = collections.namedtuple("Row", "target kind statements reason text line")
+class Row(NamedTuple):
+    target: str
+    kind: str
+    statements: tuple[str, ...]
+    reason: Optional[str]
+    text: str
+    line: int
 
 
 class Record:
@@ -126,14 +139,14 @@ class Record:
         return "Record(%d, %r)" % (self.number, self.title)
 
 
-def parse(text):
+def parse(text: str) -> Record:
     """The `Record` of one file's `text`, or `Malformed` naming the first line at fault. A
     line ends at `\\n`, a `\\r` before it belonging to the ending; a byte-order mark at the
     start is malformed at line 1."""
     if text.startswith(BOM):
         raise Malformed(1, "the file starts with a UTF-8 byte-order mark, and a spec record "
                         "holds none")
-    lines = [_bare(line) for line in _lines(text)]
+    lines = [bare(line) for line in split_lines(text)]
     keys, body, _lines_of = _front_matter(lines)
     expected = "# Spec record %s: %s" % (keys["spec"], keys["title"])
     at = _next_text(lines, body)
@@ -146,9 +159,9 @@ def parse(text):
     return Record(keys, sections, operations, coverage)
 
 
-def front_keys(text):
+def front_keys(text: str) -> dict[str, str]:
     """The front matter's keys of `text` as `parse` reads them, or `Malformed`."""
-    return _front_matter([_bare(line) for line in _lines(text)])[0]
+    return _front_matter([bare(line) for line in split_lines(text)])[0]
 
 
 def _front_matter(lines):
@@ -184,7 +197,7 @@ def _front_matter(lines):
     if keys["status"] not in STATUSES:
         raise Malformed(lines_of["status"], "status %r is not one of %s"
                         % (keys["status"], ", ".join(STATUSES)))
-    if not _is_date(keys["date"]):
+    if not is_date(keys["date"]):
         raise Malformed(lines_of["date"], "date %r is not a calendar date YYYY-MM-DD"
                         % keys["date"])
     if "adr" in keys and not NUMBER.match(keys["adr"]):
@@ -198,8 +211,8 @@ def _front_matter(lines):
     return keys, close, lines_of
 
 
-def _is_date(value):
-    if not DATE.match(value):
+def is_date(value: object) -> bool:
+    if not isinstance(value, str) or not DATE.match(value):
         return False
     try:
         datetime.date(int(value[:4]), int(value[5:7]), int(value[8:]))
@@ -396,24 +409,24 @@ def ident_key(ident):
     return tuple(int(part) for part in ident.split("."))
 
 
-def digest(text):
+def digest(text: Union[str, bytes]) -> str:
     """`sha256:<hex>` of a record file's bytes (`text`, str as UTF-8, or bytes) without its
     front matter's `status:` line, that line's newline included, so the status the tool
     rewrites never moves it."""
     data = text.encode("utf-8") if isinstance(text, str) else bytes(text)
-    lines = _lines(data)
+    lines = split_lines(data)
     index = _status_index(lines)
     if index is not None:
         del lines[index]
     return "sha256:" + hashlib.sha256(b"".join(lines)).hexdigest()
 
 
-def with_status(text, status):
+def with_status(text: Union[str, bytes], status: str) -> str:
     """`text` (str, or bytes as UTF-8) with its front matter's `status:` line set to
     `status`, every other byte kept; `Malformed` where it holds no such line."""
     if status not in STATUSES:
         raise ValueError("status %r is not one of %s" % (status, ", ".join(STATUSES)))
-    lines = _lines(text.decode("utf-8") if isinstance(text, bytes) else text)
+    lines = split_lines(text.decode("utf-8") if isinstance(text, bytes) else text)
     index = _status_index(lines)
     if index is None:
         raise Malformed(1, "the front matter holds no `status:` line")
@@ -422,14 +435,17 @@ def with_status(text, status):
     return "".join(lines)
 
 
-def _lines(text):
+Text = TypeVar("Text", str, bytes)
+
+
+def split_lines(text: Text) -> list[Text]:
     """`text` (str or bytes) cut after each newline, every byte kept."""
     newline = "\n" if isinstance(text, str) else b"\n"
     parts = text.split(newline)
     return [part + newline for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
-def _bare(line):
+def bare(line: Text) -> Text:
     """`line` (str or bytes) without its `\\n`, a `\\r` before it, and trailing blanks."""
     newline, ret, blanks = ("\n", "\r", BLANKS) if isinstance(line, str) else (
         b"\n", b"\r", BLANKS.encode())
@@ -444,10 +460,10 @@ def _status_index(lines):
     """The index of the front matter's first `status:` line in `lines`, or None."""
     fence, key = (FENCE, "status:") if lines and isinstance(lines[0], str) else (b"---",
                                                                                   b"status:")
-    if not lines or _bare(lines[0]) != fence:
+    if not lines or bare(lines[0]) != fence:
         return None
     for index in range(1, len(lines)):
-        if _bare(lines[index]) == fence:
+        if bare(lines[index]) == fence:
             return None
         if lines[index].startswith(key):
             return index

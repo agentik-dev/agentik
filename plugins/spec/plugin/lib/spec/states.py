@@ -25,10 +25,13 @@ the proposal's; it changes no state.
 """
 
 import collections
+from typing import NamedTuple, Optional
 
 import reqlint
 
-from . import allocation, intake
+from . import allocation_log as allocation
+from . import requirements, statement_lists
+from .proposals import Proposal
 
 STATES = ("removed", "held", "question", "diverged", "owed", "deferred", "suspect",
           "contradicted", "specified", "proven")
@@ -38,15 +41,35 @@ DIVERGING = ("diverged",)
 # the proposal kinds that send an id to `question` where its line in force names one open
 NAMING = ("uncovered", "remark")
 
-# one id: its state, its due revision, its line in force (or, removed, its newest line),
-# the questions that hold it, the open proposals that hold it, its statements and its reason
-State = collections.namedtuple("State", "id state due line held proposals statements reason")
-# one statement a line names: `repo/N.K`, whether it is in force, its proof object or None,
-# and, where it is not in force, the check's words for it
-Statement = collections.namedtuple("Statement", "value in_force proof left")
-# the states of one key
-KeyStates = collections.namedtuple(
-    "KeyStates", "revision ids counts removed questions proposals stale closed unread")
+
+class Statement(NamedTuple):
+    value: str
+    in_force: bool
+    proof: Optional[dict]
+    left: Optional[str]
+
+
+class State(NamedTuple):
+    id: str
+    state: str
+    due: Optional[int]
+    line: Optional[dict]
+    held: list[str]
+    proposals: list[str]
+    statements: list[Statement]
+    reason: dict
+
+
+class KeyStates(NamedTuple):
+    revision: Optional[int]
+    ids: list[State]
+    counts: dict[str, int]
+    removed: list[State]
+    questions: dict
+    proposals: list[Proposal]
+    stale: set[str]
+    closed: list[Proposal]
+    unread: set[str]
 
 
 def with_proof(live):
@@ -64,7 +87,7 @@ def statement_of(value, lists, unread):
     live, removed = lists[repo]
     if ident not in live:
         return Statement(value, False, None,
-                         "not in force: " + allocation._gone_why(value, removed))
+                         "not in force: " + statement_lists.gone_why(value, removed))
     if not with_proof(live):
         unread.add(repo)
         return Statement(value, True, None, None)
@@ -86,7 +109,7 @@ def reworded_at(history):
     """Each id to the revisions at which the intake's delta classed it reworded."""
     found = collections.defaultdict(list)
     for i, line in enumerate(history):
-        _order, classes, _held = intake.delta(line, history[:i])
+        _order, classes, _held = requirements.delta(line, history[:i])
         for id_, kind in classes.items():
             if kind == "reworded":
                 found[id_].append(line["revision"])
@@ -136,7 +159,7 @@ def _rule(item, line, statements, held_open, named):
     return "proven", told
 
 
-def states_of(history, lines, known, lists):
+def states_of(history, lines, known, lists) -> KeyStates:
     """The `KeyStates` of one key: `history` its intake log's lines, `lines` its allocation
     lines, `known` its proposals (`proposals.proposals_of`), `lists` {repo: (live, removed)}
     of `allocation.read_lists`. `ids` holds each sentence and quality of the last revision
@@ -146,9 +169,9 @@ def states_of(history, lines, known, lists):
     read; `counts` {state: n} in the order of `STATES`."""
     unread = set()
     if not history:
-        return KeyStates(None, [], collections.OrderedDict((s, 0) for s in STATES), [], {},
+        return KeyStates(None, [], dict.fromkeys(STATES, 0), [], {},
                          [], set(), [], unread)
-    known = known or collections.OrderedDict()
+    known = known or {}
     opened = [p for p in known.values() if p.close is None]
     closed = [p for p in known.values() if p.close is not None]
     newest = newest_lines(lines)
@@ -177,7 +200,7 @@ def states_of(history, lines, known, lists):
                              [statement_of(v, lists, set()) for v in values],
                              {"revision": gone[id_], "statements": values}))
     ids = sorted(found + removed, key=lambda s: allocation.file_order(s.id))
-    counts = collections.OrderedDict((s, 0) for s in STATES)
+    counts = dict.fromkeys(STATES, 0)
     for s in ids:
         counts[s.state] += 1
     rewords = reworded_at(history)
