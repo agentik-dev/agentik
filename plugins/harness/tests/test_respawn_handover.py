@@ -19,6 +19,7 @@ from agentik_harness.band import (
 )
 from agentik_harness.statusline import handover_segment, render_statusline
 from tests.test_harness import SAMPLE_USAGE, HarnessBase
+from tests._timing import scaled
 
 PRED = "pred-1234abcd-0000-4000-8000-000000000001"
 SUCC = "succ-5678efgh-0000-4000-8000-000000000002"
@@ -405,7 +406,7 @@ class RespawnHandoverTest(HarnessBase):
 
     def test_charter_omission_holds_before_a_successor_is_created(self):
         def git(*args):
-            subprocess.run(["git", "-C", self.repo, *args], check=True, timeout=5)
+            subprocess.run(["git", "-C", self.repo, *args], check=True, timeout=scaled(5))
 
         os.environ.update(GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test",
                           GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test")

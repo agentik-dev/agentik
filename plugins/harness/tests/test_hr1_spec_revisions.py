@@ -106,7 +106,7 @@ class SpecRevisionsBase(unittest.TestCase):
     def run_cmd(self, *args):
         proc = subprocess.run([sys.executable, "-c", RUN, LIB] + list(args), cwd=self.work,
                               env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=60)
+                              timeout=scaled(60))
         return proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
 
     def check(self, *extra):

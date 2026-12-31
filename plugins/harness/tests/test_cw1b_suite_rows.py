@@ -15,6 +15,7 @@ from unittest import mock
 
 from agentik_suite import init as suite_init
 from agentik_suite.cli import main as suite_main
+from tests._timing import scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIB = str(REPO_ROOT / "plugin" / "lib")
@@ -76,12 +77,12 @@ class InitInterruptedTest(Base):
                              cwd=self.work, env=env, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + scaled(30)
             while not os.path.exists(mark) and time.monotonic() < deadline and p.poll() is None:
                 time.sleep(0.05)
             self.assertTrue(os.path.exists(mark), "git never started")
             p.send_signal(signal.SIGTERM)
-            p.communicate(timeout=30)
+            p.communicate(timeout=scaled(30))
         finally:
             if p.poll() is None:
                 p.kill()

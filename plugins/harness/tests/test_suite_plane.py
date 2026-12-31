@@ -15,6 +15,7 @@ from unittest import mock
 from agentik_harness import VERSION
 from agentik_harness.cli import main as cli_main
 from agentik_suite.plan import resolve_hosts
+from tests._timing import scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETUP_SH = REPO_ROOT / "setup"
@@ -202,7 +203,7 @@ class SuitePlaneBase(unittest.TestCase):
             env=self.make_env(**env_extra),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=scaled(60),
         )
         return proc.returncode, proc.stdout, proc.stderr
 

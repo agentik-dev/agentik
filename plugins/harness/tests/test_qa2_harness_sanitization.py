@@ -28,6 +28,7 @@ from agentik_term import term
 from tests.test_harness import HarnessBase
 from tests.test_hr1_spec_revisions import (CONTROL, LIB, RUN, STUB, SYSTEM_PATH, SpecRevisionsBase, answer,
                                           describe, entry)
+from tests._timing import scaled
 
 LINE_MAX = 1024
 HIDDEN = ("Cc", "Cf", "Cs")
@@ -192,7 +193,7 @@ class CheckSanitizeTest(SpecRevisionsBase):
     def check_with_path(self, path):
         env = dict(self.env(), PATH=path)
         proc = subprocess.run([sys.executable, "-c", RUN, LIB, "status", "--check"], cwd=self.work,
-                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
         return proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
 
     def log_text(self):

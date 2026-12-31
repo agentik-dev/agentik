@@ -21,6 +21,7 @@ import unittest
 from pathlib import Path
 
 from tests.test_suite_plane import CLAUDE_STUB, SuitePlaneBase
+from tests._timing import scaled
 
 LEDGER_2 = "---\nformat: 2\n---\n# Decisions\n"
 LEDGER_1 = "# Decisions\n\n## 1. A made-up first decision\n"
@@ -897,7 +898,7 @@ class UpdateAncestry(SuitePlaneBase):
                     os.makedirs(at)
                     p = subprocess.run(["/bin/sh", "-c", "rmdir '%s'; exec '%s' update --host claude --dry-run"
                                         % (at, self.launcher)], cwd=at, env=self.make_env(),
-                                       capture_output=True, text=True, timeout=60)
+                                       capture_output=True, text=True, timeout=scaled(60))
                     found.append((p.returncode, said(p.stderr)))
                 else:
                     rc, _, err = self.run_exec(self.launcher, "update", "--host", "claude", "--dry-run", cwd=at)
@@ -1099,7 +1100,7 @@ class UpdateAncestry(SuitePlaneBase):
                         os.makedirs(at)
                         p = subprocess.run(["/bin/sh", "-c", "rmdir '%s'; exec '%s' update --host claude --dry-run"
                                             % (at, self.launcher)], cwd=at, env=self.make_env(),
-                                           capture_output=True, text=True, timeout=60)
+                                           capture_output=True, text=True, timeout=scaled(60))
                         rc, err = p.returncode, p.stderr
                     else:
                         rc, _, err = self.run_exec(self.launcher, "update", "--host", "claude", "--dry-run", cwd=at)

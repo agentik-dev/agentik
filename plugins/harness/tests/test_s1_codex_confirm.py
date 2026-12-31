@@ -19,6 +19,7 @@ from unittest import mock
 
 from agentik_suite import inbox
 from tests.test_s2_inbox_answer_yes import Base
+from tests._timing import scaled
 
 COPIES = {
     "plugins/session/plugin/lib/claude_session/gatesconfirm.py":
@@ -148,7 +149,7 @@ def under_parent(test, which, shown=None, *pairs):
     else:
         argv = ["/bin/bash", "-c", "exec -a %s /bin/bash -c %s" % (shlex.quote(shown),
                                                                    shlex.quote(run))]
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=scaled(60),
                           stdin=subprocess.DEVNULL)
     test.assertEqual(done.returncode, 0, done.stderr)
     return done.stdout.strip().splitlines()[-1]
