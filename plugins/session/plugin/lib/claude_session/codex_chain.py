@@ -378,6 +378,24 @@ class Effects(ProcessEffects):
             return False
         return True
 
+    def queue(self, thread: str, text: str) -> bool:
+        """design/71 section 5: put one prompt on the client's own thread, never a resume."""
+        try:
+            return subprocess.run(["codex", "queue", "--thread", thread, "--message", text],
+                                  stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=30).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def input_idle(self) -> float:
+        """Seconds since the last keystroke at this terminal, as `w` reads it; infinity with no
+        terminal; OSError where it cannot be read."""
+        try:
+            tty = os.ttyname(sys.stdin.fileno())
+        except (OSError, ValueError, AttributeError):
+            return float("inf")
+        return max(0.0, time.time() - os.stat(tty).st_atime)
+
     def tty_restore(self, attrs) -> None:
         _restore_foreground()
         super().tty_restore(attrs)
@@ -422,6 +440,7 @@ class Chain:
         self._taken: set = set()     # the records this chain's starts made
         self.tag = tag(name)
         self.notice = Notice(self.state, name, self.cwd)
+        self._issued = None          # design/71: the launch identity of an opted-in launch
 
     # ---- the start ------------------------------------------------------------------------
 
@@ -568,9 +587,11 @@ class Chain:
             if self.unattended:
                 # R5: the first probe compares both stop files with the chain's first start.
                 launch_doc.update(unattended=True, launched=self.started)
+            self._issued = None
             if launch_doc.get("wake") is True:
                 from . import codex_wake
-                kid[codex_wake.LAUNCH_VAR] = codex_wake.launch_id(self.name, launch_doc)
+                self._issued = codex_wake.launch_id(self.name, launch_doc)
+                kid[codex_wake.LAUNCH_VAR] = self._issued
             try:
                 store._write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
                 # design/71 section 4: a new launch removes any marker it finds.
@@ -697,6 +718,8 @@ class Chain:
         ended_turn = None
         self._charter = None
         self._said = set()
+        from . import codex_wake
+        offers = codex_wake.Offers(self._issued) if self._issued else None
         while True:
             rc = self.fx.wait(proc, self.poll)
             if rc is not None or self._stopping():
@@ -782,6 +805,9 @@ class Chain:
                 continue
             if handoff is None:
                 self.notice.clear()
+                if offers is not None and self._stop_pending() is False and not self._stopping():
+                    if said := offers.poll(self, record, now):
+                        self.fx.say(f"{self.name}: {said}")
                 continue
             status = (record.meta["id"], self.gen, start, now, deadline)
             pending = self._stop_pending()

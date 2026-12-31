@@ -182,3 +182,87 @@ def submitted(env, payload):
         if folder is not None:
             _refuse(folder, tag[1], reason, payload.get("turn_id"))
         return f"Stale wake skipped: {reason}"
+
+
+# ---- the offer: design/71 section 5, stage 1 ----------------------------------------------
+
+QUIET = 300.0       # s: the offer waits this long after a keystroke at the client's terminal
+OFFER = "wake-offer.json"
+
+
+def limited(limits) -> bool:
+    """Whether the account refuses starts: a usage window of the last record is spent."""
+    from . import codex_record
+    for w in codex_record.windows(limits).values():
+        used = w.get("used_percent")
+        if isinstance(used, (int, float)) and not isinstance(used, bool) and used >= 100:
+            return True
+    return False
+
+
+def messages(state, cwd, thread, env, now):
+    """(checkout, ids, the box's names) of the lines that wake `thread` now, by the test the
+    Claude waiter uses (Session ADR 28), the lines any standing session was woken for left
+    out; None for none or where its bound of wakes in an hour is spent."""
+    from . import lines, waiter
+    checkout = lines.own_checkout(cwd)
+    payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
+    if not checkout or lines.taker(payload, env) != checkout:
+        return None
+    if waiter._spent(waiter._wakes(state, checkout, thread)["at"], now):
+        return None
+    ready, rest, here = waiter.due(state, checkout, thread, now,
+                                   waiter.used(state, checkout, thread))
+    if not ready:
+        return None
+    return checkout, ready + waiter._takable(rest, checkout), here
+
+
+class Offers:
+    """The one sender for one launch: its supervisor, from the watch (section 5). `chain` gives
+    state, name, gen, cwd, env, home, fx (with `queue` and `input_idle`) and `_capped`."""
+
+    def __init__(self, issued):
+        self.issued = issued
+        self.sent = None            # the offer out: thread, turn, digest, ids, at
+
+    def poll(self, chain, record, now):
+        """Called while no turn is open and no handoff is written. A line to log, or None."""
+        if self.sent is not None:
+            return self.judge(chain, now)
+        thread = (record.meta or {}).get("id")
+        if not thread or chain._capped(now) or limited(record.limits):
+            return None
+        try:
+            if chain.fx.input_idle() < QUIET:
+                return None
+            found = messages(chain.state, chain.cwd, thread, chain.env, now)
+            if found is None:
+                return None
+            wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued)
+        except Exception:   # noqa: BLE001 - an offer that cannot be judged is not made
+            return None
+        if wake is None or wake["thread"] != thread:
+            return None
+        from . import waiter
+        checkout, ids, here = found
+        sent = {k: wake[k] for k in ("thread", "turn", "digest")}
+        sent.update(ids=ids, at=now)
+        # The offer and its events are recorded first: one not recorded is not sent.
+        if not waiter.record(chain.state, checkout, thread, now, ids, here):
+            return None
+        try:
+            store._write_private(chain.home / OFFER, json.dumps(sent))
+        except OSError:
+            return None
+        self.sent = sent
+        chain.fx.queue(thread, wake["text"])
+        return f"a wake is offered for {len(ids)} waiting line" + ("s" if len(ids) > 1 else "")
+
+    def judge(self, chain, now):
+        """The offer out: its acceptance spends it. Until then no other offer is made."""
+        done = read_json(chain.home / ACCEPTED) if (chain.home / ACCEPTED).exists() else None
+        if done and (done.get("thread"), done.get("turn")) == (self.sent["thread"], self.sent["turn"]):
+            self.sent = None
+            return "the wake was accepted"
+        return None

@@ -559,7 +559,10 @@ def test_a1_once_a_line(on, capsys):
     capsys.readouterr()
     assert wait(alpha, looks=5) == 90 and words(capsys) == said(1)
     assert wakes(alpha)["ids"] == sorted([p.stem, "bbbbbbbbbbbb"])
-    made_up(alpha, "s-2", NOW)              # another session of the box is woken for it once too
+    # design/71 F1: one message wakes one session of a checkout, while that session stands open.
+    made_up(alpha, "s-2", NOW)
+    assert wait(alpha, session_id="s-2") is None
+    made_up(alpha, SID, NOW, pid=dead_pid())    # the woken session ended: its successor may wake
     assert wait(alpha, session_id="s-2") == 90 and wait(alpha, session_id="s-2") is None
 
 

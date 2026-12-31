@@ -263,36 +263,72 @@ def _spent(at, now: float) -> bool:
     return len(_recent(at, now)) >= MOST
 
 
-def _wake(root, t: str, sid: str, now: float, there) -> int:
-    """How many lines wake `sid` now, recorded; 0 for none. Those that came together are one
-    wake: with the first that has waited WAITED go all that could wake it."""
-    had = _wakes(root, t, sid)
-    if _spent(had["at"], now):
-        return 0
+def used(root, t: str, sid: str) -> set:
+    """design/71 F1: the lines a session of the box was woken for already, `sid`'s own and those
+    of any other session that still stands there with its sitting open; one that ended keeps no
+    line from its successor."""
+    ids = set(_wakes(root, t, sid)["ids"])
+    d = lines.box(root, t) / WAKES
+    if os.path.islink(d):
+        return ids
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return ids
+    for name in names:
+        other = name[:-5] if name.endswith(".json") else None
+        if not other or other == sid or not standing._SID.match(other):
+            continue
+        try:
+            rec = standing._read(standing._file(root, t, other))
+            if rec is None or standing._gone(rec) or _closed(root, rec):
+                continue
+        except (OSError, ValueError, RecursionError):
+            pass                            # a record that cannot be read keeps its lines used
+        ids |= _wakes(root, t, other)["ids"]
+    return ids
+
+
+def due(root, t: str, sid: str, now: float, skip) -> tuple:
+    """(the lines that have waited WAITED, by the take's own question; the others, still to be
+    asked; the names in the box): none in `skip`, a close back, a tool's or `sid`'s own."""
     ps = lines._oldest(lines.box(root, t))
-    due, rest = [], []
+    ready, rest = [], []
     for p in ps:
         ptr = lines._load(p)
-        if p.stem in had["ids"] or not isinstance(ptr, dict) or "closes" in ptr \
+        if p.stem in skip or not isinstance(ptr, dict) or "closes" in ptr \
                 or ptr.get("tool") or ptr.get("by") == sid:
             continue
         at = lines._sent_at(p, ptr, now)
-        (due if at is not None and now - at >= WAITED else rest).append((p, ptr))
-    due = _takable(due, t)
-    if not due or not there():
-        return 0
-    ids = due + _takable(rest, t)
-    here = {p.stem for p in ps}
+        (ready if at is not None and now - at >= WAITED else rest).append((p, ptr))
+    return _takable(ready, t), rest, {p.stem for p in ps}
+
+
+def record(root, t: str, sid: str, now: float, ids, here) -> bool:
+    """`sid`'s record of wakes with one more at `now` for `ids`; False where it is not written."""
+    had = _wakes(root, t, sid)
     f = _wakes_file(root, t, sid)
     try:
         if os.path.islink(f.parent):
-            return 0
+            return False
         store._write_private(f, json.dumps(
             {"session": sid, "at": _recent(had["at"], now) + [now],
              "ids": sorted((had["ids"] & here) | set(ids))}))
     except OSError:
+        return False
+    return True
+
+
+def _wake(root, t: str, sid: str, now: float, there) -> int:
+    """How many lines wake `sid` now, recorded; 0 for none. Those that came together are one
+    wake: with the first that has waited WAITED go all that could wake it."""
+    if _spent(_wakes(root, t, sid)["at"], now):
         return 0
-    return len(ids)
+    ready, rest, here = due(root, t, sid, now, used(root, t, sid))
+    if not ready or not there():
+        return 0
+    ids = ready + _takable(rest, t)
+    return len(ids) if record(root, t, sid, now, ids, here) else 0
 
 
 def _takable(found, t: str) -> list:
