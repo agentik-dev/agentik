@@ -1,5 +1,7 @@
 package relay
 
+import "slices"
+
 // The invariants' names (§15): each is one named test and a runtime guard,
 // read by Invariants at the sitting line, gate.Run and gate.Hand.
 const (
@@ -54,20 +56,11 @@ func Invariants(f Facts) []string {
 			break
 		}
 	}
-	if f.Verify != "" && !contains(VerifyStatuses, f.Verify) {
+	if f.Verify != "" && !slices.Contains(VerifyStatuses, f.Verify) {
 		out = append(out, InvVerifyStatus)
 	}
-	if f.Pass && (f.Verify == CheckUnrun || contains(f.Checks, CheckUnrun)) {
+	if f.Pass && (f.Verify == CheckUnrun || slices.Contains(f.Checks, CheckUnrun)) {
 		out = append(out, InvUnrunPasses)
 	}
 	return out
-}
-
-func contains(in []string, s string) bool {
-	for _, x := range in {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }

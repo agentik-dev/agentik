@@ -55,6 +55,24 @@ func KeepLog(log string, keep bool) string {
 	return ""
 }
 
+func ensurePrivateDir(dir, label string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	switch {
+	case err != nil:
+		return err
+	case fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir():
+		return fmt.Errorf("%s: %s is not a dir of the relay's own (%s)", label, dir, fi.Mode())
+	case fi.Mode().Perm() != 0o700:
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // logFile is a new log in dir, 0600, named by the UTC time and label. dir
 // is made 0700 and read by Lstat, TmuxSocket's rules: a link or a non-dir
 // is an error, a looser mode is set back to 0700.
@@ -62,19 +80,8 @@ func logFile(dir, label string) (*os.File, error) {
 	if dir == "" {
 		return nil, errors.New("the pin has no logs dir (effects.PinAt)")
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := ensurePrivateDir(dir, "logs"); err != nil {
 		return nil, err
-	}
-	fi, err := os.Lstat(dir)
-	switch {
-	case err != nil:
-		return nil, err
-	case fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir():
-		return nil, fmt.Errorf("logs: %s is not a dir of the relay's own (%s)", dir, fi.Mode())
-	case fi.Mode().Perm() != 0o700:
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return nil, err
-		}
 	}
 	return os.CreateTemp(dir, time.Now().UTC().Format("20060102T150405Z")+"-"+logLabel(label)+"-*.log")
 }
