@@ -57,7 +57,8 @@ resolves to deny, even though Claude Code still reports success. Read section
 3. Run `agentik session doctor`. It checks the CLI, the python it runs under
    (and the newest known release, and the launcher's interpreter), the plugin and its
    dependencies; it warns on a launcher older than the plugin or with no `VERSION=`, and
-   fails on a launcher whose tree is gone; a failing check exits 2 and names itself.
+   fails on a launcher whose tree is gone. A failed check names itself and exits 1. An
+   unknown result exits 3 if no check failed.
    Its last rows read the instruction files (section "The instruction files a session
    loaded"), and none of them fails.
 
