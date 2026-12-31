@@ -315,11 +315,13 @@ def test_the_count_over_a_new_launch(sup, incoming):
     assert had == int(incoming)
 
 
-def test_two_without_progress_are_kept_over_a_restarted_supervisor(sup):
+@pytest.mark.parametrize("seen", [True, False], ids=["accepted", "unknown"])
+def test_two_without_progress_are_kept_over_a_restarted_supervisor(sup, seen):
     """Even where the first supervisor went before it saw what the second wake came to."""
     at = sup.t0 + 30 * MIN
     assert sup.woken(at) and sup.poll(at=at + HALF)
-    os.rename(sup.home / "idle-turn.json", sup.home / "wake-accepted.json")
+    if seen:
+        os.rename(sup.home / "idle-turn.json", sup.home / "wake-accepted.json")
     restarted(sup, False)
     sup.end(at + 2 * HALF)
     sup.poll(at=at + 3 * HALF)
