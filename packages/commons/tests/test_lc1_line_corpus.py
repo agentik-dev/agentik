@@ -22,6 +22,9 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests"))
+from _timing import scaled  # noqa: E402
 SYNC = ROOT / "scripts" / "sync"
 COPY = "scripts/shell-lines.json"
 FILE = ROOT / COPY
@@ -84,7 +87,7 @@ def readings(line):
     return (line, QUOTING.sub("", line), ESCAPED.sub(lambda m: "" if m.group(1) == "\n" else "a", line))
 DEV_NULL = re.compile(r"(?:(?<=[\s<>])|^)/dev/null(?=[\s;&|)]|$)")
 
-LIMIT = 10
+LIMIT = scaled(10)  # a hang's end, no requirement: the tests of the limit itself pass their own
 GRACE = 5  # seconds that killed processes have to end
 SAID = 1 << 16  # the characters of a run's error text that are read
 # The least number of the descriptor that shows a run's processes are there. No line may name a
