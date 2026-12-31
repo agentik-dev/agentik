@@ -533,7 +533,7 @@ SETTINGS = {"model": "opus", "env": {"ANTHROPIC_MODEL": "m"}}
 
 def _modules():
     return {n: importlib.import_module("claude_session." + n) for n in (
-        "admission", "chain", "cli", "doctor", "gate", "harness", "hooks", "instructionguard",
+        "admission", "assignment", "chain", "cli", "doctor", "gate", "harness", "hooks", "instructionguard",
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
@@ -573,11 +573,44 @@ def _alerts(m, d):
     return m["headroom"]._read(path)["alerts"]
 
 
+def _accepted(m, d):
+    """What a supervisor leaves for its child: the checkout, the brief, the binding and the
+    marker whose lock it holds. `d`'s document is the binding, less what names the checkout."""
+    import fcntl
+    import hashlib
+    a, env, name = m["assignment"], _state_env(d), "a" * 32
+    repo, brief = d / "repo", b"Check the fixture.\n"
+    _written(repo / ".git" / "HEAD", "ref: refs/heads/main\n")
+    root = m["resolver"].state_dir(env)
+    own = root / "assignments" / name
+    own.mkdir(parents=True)
+    for folder in (own.parent, own):
+        folder.chmod(0o700)
+    checkout = a._identity(repo)
+    binding = dict(json.loads((d / "binding.json").read_text()), id=name, checkout=list(checkout),
+                   job_path=a._job_path(repo), revision=hashlib.sha256(brief).hexdigest())
+    marker = own.parent / ("active-%d-%d" % checkout)
+    for path, data in ((own / "brief", brief), (own / "binding.json", json.dumps(binding).encode()),
+                       (marker, name.encode())):
+        path.write_bytes(data)
+        path.chmod(0o600)
+    env.update(AGENTIK_HOST="claude", AGENTIK_CHAIN_GEN="1")
+    with open(marker) as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        accepted = a.accepts_job(root, repo, env, "private-" + name)
+    assert accepted is True                 # two refusals would be equal too
+    return accepted
+
+
 READERS = {
     ("codex_record", "_parse_meta"): (
         "meta.json", {"type": "session_meta",
                       "payload": {"id": S, "cwd": "/w", "timestamp": NOW_TS}},
         lambda m, d: m["codex_record"]._parse_meta((d / "meta.json").read_bytes())),
+    ("assignment", "accepts_job"): (
+        "binding.json", {"schema": "agentik.assignment/1", "host": "claude", "generation": 1,
+                         "on_finish": "pause", "status": "acknowledged", "progress": None},
+        _accepted),
     ("headroom", "_read"): ("alerts.json", {"schema": 1, "at": 1, "alerts": ["disk_low"]}, _alerts),
     ("ledger", "_row"): ("row.json", {"session": S, "ended": NOW_TS},
                          lambda m, d: m["ledger"]._row((d / "row.json").read_text())["session"]),
