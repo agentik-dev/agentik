@@ -119,7 +119,7 @@ class AuggieSessionTest(HarnessBase):
         self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
         self.write(str(log), "bad log")
         self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
-        self.write(str(log), _auggie_host.line(200) + _auggie_host.line(139999))
+        self.write(str(log), _auggie_host.line(200) + _auggie_host.line(179999))
         for invalid in (".hidden", "bad..id", "../escape", "sub/file", "x" * 129):
             with self.subTest(invalid=invalid), mock.patch("os.open") as opened:
                 self.assertIsNone(_auggie_log_tokens(os.getcwd(), invalid, os.environ))
@@ -139,7 +139,7 @@ class AuggieSessionTest(HarnessBase):
                      "tool_confirmation_pending", "continuationActive", "pending_tool_calls",
                      "running_tools")])
 
-        _auggie_host.write_log(self.home, self.repo, 139999, "parent")
+        _auggie_host.write_log(self.home, self.repo, 179999, "parent")
 
         def stop(**fields):
             return handle_auggie_hook_event("Stop", _auggie_host.payload(self.repo, "parent", **fields))
@@ -170,7 +170,7 @@ class AuggieSessionTest(HarnessBase):
 
     def test_interactive_opt_out_keeps_auggie_stop_manual(self):
         self.bound()
-        _auggie_host.write_log(self.home, self.repo, 139999, "parent")
+        _auggie_host.write_log(self.home, self.repo, 179999, "parent")
         payload = _auggie_host.payload(self.repo, "parent")
         for setting in ("off", "on"):
             self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
@@ -192,7 +192,7 @@ class AuggieSessionTest(HarnessBase):
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
         adapter.prepare(sup)
         env = sup.child_env()
-        _auggie_host.write_log(self.home, self.repo, 139999)
+        _auggie_host.write_log(self.home, self.repo, 179999)
         payload = _auggie_host.payload(self.repo)
 
         def stop(**kwargs):
@@ -317,7 +317,7 @@ class AuggieSessionTest(HarnessBase):
         self.assertIn("Auggie's prompt event is PromptSubmit", " ".join(out.split()))
 
     def test_a_reply_names_the_event_that_the_host_sent(self):
-        _auggie_host.write_log(self.home, self.repo, 139999)
+        _auggie_host.write_log(self.home, self.repo, 179999)
         for event, field, named in (("PromptSubmit", None, "PromptSubmit"),
                                     ("UserPromptSubmit", None, "UserPromptSubmit"),
                                     ("PromptSubmit", "PromptSubmit", "PromptSubmit"),

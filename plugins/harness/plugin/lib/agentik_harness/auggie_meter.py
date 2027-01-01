@@ -5,12 +5,15 @@ import os
 import re
 import stat
 import time
+from collections import namedtuple
 
 from ._auggie_windows import STANDARD, WIDE, WINDOWS
 from .band import valid_conversation_id
 
 
 FALLBACK = 140000
+# `path` and `mtime` are those of the one plain file that holds the conversation, else None.
+Log = namedtuple("Log", "tokens reason window path mtime")
 _MARKER = re.compile(r"\[1m\]\s*$", re.IGNORECASE)
 
 
@@ -29,17 +32,24 @@ def model_id(payload):
     return None
 
 
-def ceiling_for(model, context):
-    """Match session models.window_of and window_class, with a separate unknown default."""
+def _ceiling_of(window):
+    return WIDE if window >= 1000000 else STANDARD
+
+
+def ceiling_for(model, context, window=None):
+    """Match session models.window_of and window_class, with a separate unknown default.
+    `window` is the one that the host's log states, and comes before the model's name."""
     override = context.get("auggie_ceiling_tokens")
     if type(override) is int and override > 0:
         return override
+    if window:
+        return min(_ceiling_of(window), window * 9 // 10)
     if isinstance(model, str):
         marked = _MARKER.search(model)
         for family in re.split(r"[^a-z0-9]+", _MARKER.sub("", model.strip().lower())):
             if family in WINDOWS:
                 window = WINDOWS.get(family + "-1m", WINDOWS[family]) if marked else WINDOWS[family]
-                return WIDE if window >= 1000000 else STANDARD
+                return _ceiling_of(window)
     return FALLBACK
 
 
@@ -80,6 +90,13 @@ def _line_count(doc):
     return _count(doc.get("usage"))
 
 
+def _line_window(doc):
+    message = doc.get("message")
+    detail = message.get("detailedContextUsage") if isinstance(message, dict) else None
+    window = detail.get("maxContextTokens") if isinstance(detail, dict) else None
+    return window if type(window) is int and 1 < window <= 2**53 else None
+
+
 def _open_log(root, folder, name):
     """`name` in one folder of the open folder `root`. A folder that is a link, or whose name no file
     system takes, counts as absent; a log that is a link raises another error."""
@@ -112,13 +129,19 @@ def _folders_with(root, name):
 
 
 def log_reading(workspace, sid, env):
-    """Newest valid usage and an absence reason. Read at most 256 KiB plus a delimiter.
+    """Newest valid usage and an absence reason."""
+    return read_log(workspace, sid, env)[:2]
+
+
+def read_log(workspace, sid, env):
+    """The conversation's log: its newest valid usage or an absence reason, its newest valid window,
+    its path and the time of its last write. Read at most 256 KiB plus a delimiter.
 
     Auggie 1.3.1 names a session's folder by its workspace: `--`, the path without its first `/` and
     with `-` for each other one, `--`. How it writes any other character, and which spelling of the
     path it takes, is not known, so the one folder that holds this conversation's log is next."""
     if not workspace or not isinstance(sid, str) or not valid_conversation_id(sid):
-        return None, "session path unavailable"
+        return Log(None, "session path unavailable", None, None, None)
     folder = "--%s--" % os.path.abspath(workspace)[1:].replace(os.sep, "-")
     path = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".augment", "sessions-v2")
     name = sid + ".jsonl"
@@ -131,35 +154,39 @@ def log_reading(workspace, sid, env):
             except FileNotFoundError:
                 found = _folders_with(root, name)
                 if len(found) > 1:
-                    return None, "more than one session log"
+                    return Log(None, "more than one session log", None, None, None)
                 if not found:
                     raise
-                fd = _open_log(root, found[0], name)
+                folder = found[0]
+                fd = _open_log(root, folder, name)
         finally:
             os.close(root)
         with os.fdopen(fd, "rb") as f:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                return None, "invalid session log"
+                return Log(None, "invalid session log", None, None, None)
             if st.st_size > limit:
                 f.seek(st.st_size - limit - 1)
                 tail = f.read(limit + 1).partition(b"\n")[2]
             else:
                 tail = f.read(limit)
     except FileNotFoundError:
-        return None, "missing session log"
+        return Log(None, "missing session log", None, None, None)
     except (OSError, ValueError):
-        return None, "unreadable session log"
+        return Log(None, "unreadable session log", None, None, None)
+    tokens = window = None
     for raw in reversed(tail.split(b"\n")):
         try:
             doc = json.loads(raw)
         except (ValueError, RecursionError, OverflowError):
             continue
         if isinstance(doc, dict):
-            tokens = _line_count(doc)
-            if tokens is not None:
-                return tokens, None
-    return None, "invalid session log" if st.st_size else "empty session log"
+            tokens = _line_count(doc) if tokens is None else tokens
+            window = _line_window(doc) if window is None else window
+            if tokens is not None and window is not None:
+                break
+    reason = None if tokens is not None else "invalid session log" if st.st_size else "empty session log"
+    return Log(tokens, reason, window, os.path.join(path, folder, name), st.st_mtime)
 
 
 def read_snapshot(path):

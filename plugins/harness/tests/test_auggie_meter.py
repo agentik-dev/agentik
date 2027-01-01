@@ -24,6 +24,8 @@ USAGE = json.dumps({"command": {"data": {"groups": [
 
 
 class MeterTest(HarnessBase):
+    """The logs here state no window, so the ceiling follows the model or is the 140,000 for none."""
+
     def setUp(self):
         super().setUp()
         self.addCleanup(os.chdir, os.getcwd())
@@ -44,7 +46,7 @@ class MeterTest(HarnessBase):
 
     def auggie(self, event="PromptSubmit", total=None, **fields):
         if total is not None:
-            self.log.write_text(_auggie_host.line(total))
+            self.log.write_text(_auggie_host.line(total, None))
         return json.loads(self.command(dict(self.payload, **fields), "hook", "--host", "auggie", event))
 
     def check_line(self, line, tokens, ceiling, pct):
@@ -77,7 +79,7 @@ class MeterTest(HarnessBase):
 
     def test_log_errors_no_stale_meter_or_estimate(self):
         other = self.folder / "other.jsonl"
-        other.write_text(_auggie_host.line(130000) + " " * 600000)
+        other.write_text(_auggie_host.line(130000, None) + " " * 600000)
         for data, reason in ((None, "missing"), ("", "empty"), ("broken\n", "invalid")):
             if data is not None:
                 self.log.write_text(data)
@@ -97,7 +99,7 @@ class MeterTest(HarnessBase):
                 reply = self.auggie(usage={"input_tokens": bad, "output_tokens": 130000})
                 self.assertNotIn("[meter:", reply["systemMessage"])
                 self.assertNotIn("hookSpecificOutput", reply)
-        record = _auggie_host.line(130000).ljust(262144)
+        record = _auggie_host.line(130000, None).ljust(262144)
         self.log.write_text("junk" + record)
         self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         self.log.write_text("junk\n" + record)
@@ -105,7 +107,7 @@ class MeterTest(HarnessBase):
 
     def test_session_path_is_exact(self):
         other = self.folder / "other.jsonl"
-        other.write_text(_auggie_host.line(130000))
+        other.write_text(_auggie_host.line(130000, None))
         self.log.symlink_to(other)
         self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         self.log.unlink()
@@ -207,7 +209,7 @@ class MeterTest(HarnessBase):
                 self.assertNotIn("hookSpecificOutput", reply)
                 self.assertNotIn("RESPAWN", reply["systemMessage"])
             self.cache.write_text('{"mark":"OK"}')
-            self.log.write_text(_auggie_host.line(126000))
+            self.log.write_text(_auggie_host.line(126000, None))
             reply = handle_auggie_hook_event("Stop", self.payload, env)
             self.check_line(reply["systemMessage"], 126000, 140000, 90)
             self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
@@ -425,6 +427,60 @@ class LogCountTest(HarnessBase):
                 self.assertEqual(self.read(json.dumps({"message": message})), (None, "invalid session log"))
 
 
+class LogWindowTest(HarnessBase):
+    """The ceiling from the window that the log states (design/60, part 4, R3)."""
+
+    def read(self, *windows, tail=""):
+        path = _auggie_host.write_log(self.home, self.repo, 0)
+        path.write_text("".join(_auggie_host.line(5, window) for window in windows) + tail)
+        return auggie_meter.read_log(self.repo, _auggie_host.SID, os.environ)
+
+    def test_the_rule_for_a_window(self):
+        for window, ceiling in ((304768, 180000), (200000, 180000), (199999, 179999), (100000, 90000),
+                                (999999, 180000), (1000000, 400000), (2000000, 400000), (2, 1)):
+            with self.subTest(window=window):
+                log = self.read(window)
+                self.assertEqual(log.window, window)
+                # The window that the host states comes before the name of a model.
+                for model in (None, "opus[1m]", "haiku", "other"):
+                    self.assertEqual(auggie_meter.ceiling_for(model, {}, log.window), ceiling)
+                self.assertEqual(auggie_meter.ceiling_for(
+                    "opus", {"auggie_ceiling_tokens": 90001}, log.window), 90001)
+
+    def test_no_window_keeps_the_rule_of_before(self):
+        for model, ceiling in ((None, 140000), ("other", 140000), ("opus", 180000), ("fable", 400000)):
+            self.assertEqual(auggie_meter.ceiling_for(model, {}, None), ceiling)
+
+    def test_the_newest_valid_window(self):
+        count = json.dumps({"message": {"usage": {"totalTokens": 9}}}) + "\n"
+        self.assertEqual(self.read(1000000, 304768).window, 304768)
+        log = self.read(304768, tail=count)
+        self.assertEqual((log.tokens, log.window), (9, 304768), "the count is of a newer line")
+        for bad in (True, None, "304768", -1, 0, 1, 304768.0, 2**53 + 1, [304768]):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.read(bad).window)
+                self.assertEqual(self.read(200000, bad).window, 200000)
+        os.unlink(_auggie_host.write_log(self.home, self.repo, 0))
+        self.assertEqual(auggie_meter.read_log(self.repo, _auggie_host.SID, os.environ)[:3],
+                         (None, "missing session log", None))
+
+    def test_the_line_and_the_marks(self):
+        for window, total, text, mark in ((304768, 162000, "162000 / 180000 (90%)", "RESPAWN"),
+                                          (304768, 161999, "161999 / 180000", "CHECKPOINT"),
+                                          (1000000, 162000, "162000 / 400000", None),
+                                          (100000, 81000, "81000 / 90000 (90%)", "RESPAWN")):
+            with self.subTest(window=window, total=total):
+                path = _auggie_host.write_log(self.home, self.repo, 0)
+                path.write_text(_auggie_host.line(total, window))
+                for usage in ({}, {"usage": {"total_tokens": total}}):
+                    reply = handle_auggie_hook_event("PromptSubmit",
+                                                     _auggie_host.payload(self.repo, **usage))
+                    self.assertIn(text, reply["systemMessage"])
+                    self.assertEqual("hookSpecificOutput" in reply, mark is not None)
+                    if mark:
+                        self.assertIn(mark, reply["systemMessage"])
+
+
 class HostMeterTest(HarnessBase):
     """What follows from the log's count, through the hook command and in the host's own shapes."""
     SID = _auggie_host.SID
@@ -460,23 +516,23 @@ class HostMeterTest(HarnessBase):
                     self.launch()
                 for event in ("SessionStart", "PromptSubmit", "Stop"):
                     reply = self.hook(event, 6675)
-                    self.assertIn("[meter: 6675 / 140000 (5%)]", reply["systemMessage"])
+                    self.assertIn("[meter: 6675 / 180000 (4%)]", reply["systemMessage"])
                     self.assertNotIn("hookSpecificOutput", reply)
                     self.assertEqual(json.loads(self.cache.read_text())["estimated_tokens"], 6675)
 
     def test_the_marks_at_the_settings_percentages(self):
-        for config, steps in ((None, ((111999, None), (112000, "CHECKPOINT"), (125999, "CHECKPOINT"),
-                                      (126000, "RESPAWN"))),
+        for config, steps in ((None, ((143999, None), (144000, "CHECKPOINT"), (161999, "CHECKPOINT"),
+                                      (162000, "RESPAWN"))),
                               ("context:\n  checkpoint_pct: 0.4\n  respawn_pct: 0.6\n",
-                               ((55999, None), (56000, "CHECKPOINT"), (83999, "CHECKPOINT"),
-                                (84000, "RESPAWN")))):
+                               ((71999, None), (72000, "CHECKPOINT"), (107999, "CHECKPOINT"),
+                                (108000, "RESPAWN")))):
             if config:
                 self.write(os.path.join(self.repo, ".agentik/config.yaml"), config)
             for total, mark in steps:
                 for event in ("SessionStart", "PromptSubmit"):
                     with self.subTest(config=config, total=total, event=event):
                         reply = self.hook(event, total)
-                        self.assertIn("[meter: %d / 140000" % total, reply["systemMessage"])
+                        self.assertIn("[meter: %d / 180000" % total, reply["systemMessage"])
                         self.assertEqual(json.loads(self.cache.read_text())["mark"], mark or "OK")
                         if mark is None:
                             self.assertNotIn("hookSpecificOutput", reply)
@@ -496,7 +552,7 @@ class HostMeterTest(HarnessBase):
                     before = self.cache.read_bytes()
                     os.environ["AGENTIK_ROLE"] = role
                     for event in ("SessionStart", "PromptSubmit", "Stop"):
-                        reply = self.hook(event, 139999, **child)
+                        reply = self.hook(event, 179999, **child)
                         self.assertNotIn("[meter:", reply["systemMessage"])
                         self.assertNotIn("hookSpecificOutput", reply)
                     self.assertEqual(self.cache.read_bytes(), before)
