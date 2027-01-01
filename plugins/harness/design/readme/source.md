@@ -34,7 +34,7 @@ Session can launch Codex through `agentik session run --harness codex`. Preview 
 | --- | --- | --- | --- |
 | Claude Code (`claude`) | `claude` or `agentik session start` / `run` as before | `session@agentik`, `decisions@agentik`, `respeak@agentik`, `observer@agentik`, `agents@agentik` | Preserves your installed Claude setup, wires the unified single-line `statusLine` bar into `~/.claude/settings.json`, and shares `~/.config/agentik/preferences.yaml`, `.agentik/vocabulary.yaml`, and dual-rendered `CLAUDE.md` + `AGENTS.md` |
 | Antigravity (`agy`) | `agentik harness session` (in-tab `RESPAWN`), `agy`, or the editor | `~/.gemini/config/plugins/agentik-agy/` (`plugin.json`, root `hooks.json`, `rules/AGENTS.md`, five skills) | Hook dispatcher (`hook`), unified single-line `statusline`, live 5h/weekly quota pacing (`band`), 350K context metering, `ask --format agy`, and non-compacting charter `respawn` |
-| Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, `.augment/commands/agentik-*.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `PromptSubmit`, `Stop`) and edit guards (`PreToolUse`), and meters the 140K context ceiling |
+| Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, `.augment/commands/agentik-*.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `PromptSubmit`, `Stop`) and edit guards (`PreToolUse`), asks for the handover at `RESPAWN` (`PostToolUse`), and meters the context against a ceiling for the model's window |
 
 Nothing requires two hosts to run in the same checkout at the same time.
 Shared project files carry instructions and decisions across hosts. Check which files the target host loads and verify the next action before switching. A host conversation and its restart state belong to its launcher.
@@ -80,7 +80,7 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `spawn [PROMPT] [-p TEXT] [-f FILE] [--title T] [--model M] [--dry-run]` | creates a new Antigravity conversation in the active project via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `respawn (--charter FILE \| --ephemeral \| --handover FILE) [--mode interactive\|unattended] [--state FILE] [--archive] [--force] [--dry-run] [--json]` | starts a successor conversation via `ConversationService/CreateConversation` (a prompt that summarizes, then runs `Next act`, pausing only on an owner's decision, or the unattended `Next act` prompt), tags the predecessor `handed-over`, and links both in `meter.json`; an unreachable server keeps the handover and prints a fallback launch line | new local conversation and `sessions/<cid>/meter.json` (nothing under `--dry-run`) |
 | `run-bounded [--max-bytes N] [--head N] [--tail N] [--label L] -- CMD...` | runs a noisy command, spills its merged output to a log, and prints at most 4,096 B, keeping the command's exit code | `sessions/<cid>/logs/<step>-<slug>.log` (0600) |
-| `session [--host auto\|agy\|claude\|auggie] [--exec] [--auto-rotate] [--headless] [--quiet-seconds N] [--max-rotations N] [--agy BIN] [-- HOST-ARGS]` | launches the configured host session (`--host`, `$AGENTIK_HOST`, or `defaults.host`); on `agy`, re-attaches in the same tab to `agy -r <successor_cid>` after a `RESPAWN` handover (`/exit`, `--auto-rotate`, or `--exec`), and on `claude` delegates to `agentik-session run` or `claude` | `launches/<launch_id>.json` |
+| `session [--host auto\|agy\|claude\|auggie] [--exec] [--auto-rotate] [--headless] [--quiet-seconds N] [--max-rotations N] [--agy BIN] [--reopen CONVERSATION] [-- HOST-ARGS]` | launches the configured host session (`--host`, `$AGENTIK_HOST`, or `defaults.host`); on `agy`, re-attaches in the same tab to `agy -r <successor_cid>` after a `RESPAWN` handover (`/exit`, `--auto-rotate`, or `--exec`), and on `claude` delegates to `agentik-session run` or `claude`; `--reopen` supervises an Auggie conversation again and asks it for its handover | `launches/<launch_id>.json` |
 | `statusline [--host auto\|agy\|claude\|auggie] [--no-color]` | renders the unified single-line TUI status bar across Antigravity, Claude Code, and Auggie from `stdin` JSON | `sessions/<cid>/meter.json` (`agy`) or `statusline/` (`auggie`) |
 | `hook [--host auto\|agy\|auggie] <SessionStart\|PromptSubmit\|UserPromptSubmit\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity and Auggie lifecycle hook handler reading JSON on `stdin` and emitting JSON on `stdout`; `UserPromptSubmit` is read as Auggie's `PromptSubmit` | `sessions/<cid>/meter.json` or `statusline/` |
 | `describe --json \| describe config --json [KEY] \| describe sources --json` | emits `agentik.describe/1`, `agentik.config/1`, or `agentik.sources/1` | nothing |
@@ -145,6 +145,14 @@ or choose `--style design` for an interactive discussion. The supervisor verifie
 the selected version before each start. Keep the same `agentik` command and
 session state available on rotation. See [Session styles](../../../session/RUNBOOK.md#session-styles)
 for optional project focus and supported modes.
+
+A supervised Auggie session with automatic handover on is asked for its handover twice at most. The
+first request comes at `RESPAWN` with the end of a tool call. If the session then stands idle with no
+handover, the supervisor says so in one line, ends the client and starts it again in the same conversation with
+the same request. It does that once, and only after five minutes with no open turn or tool call, no
+growth of the session log and no key at the terminal. A draft that was not sent is lost. `context.auto_handover_interactive: off` turns both requests off. If the
+reopened session ends without an answer, the supervisor prints the line that starts one on that
+conversation again, `agentik harness session --host auggie --reopen CONVERSATION`. A handover's successor is always a new session.
 
 With pending work, record the next step in `## Next act`. Otherwise write
 `Wait for the next user request.` to keep the terminal ready. Use `agentik harness respawn --done`
@@ -219,7 +227,7 @@ On 1M Antigravity context windows, `agentik-harness` enforces a `350,000`-token 
 
 For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `CLAUDE.md` (keeping the generated block synchronized and listed in `.claude/edit-gates`) and, under `--host auggie`, writes `.augment/rules/agentik.md` and the `.augment/commands/agentik-*.md` slash commands. The harness owns these files: `sync` rewrites an edited copy. `sync` registers Auggie's hooks in `~/.augment/settings.json`, the prompt's under `PromptSubmit`, and takes out its own entry under `UserPromptSubmit`, which Auggie never runs. Entries of others stay as they are.
 
-Auggie's hook payload holds no token count. The `ctx` field takes it from the newest valid `message.usage.totalTokens` of the conversation's log in `~/.augment/sessions-v2/`. With no reading, the field names the reason, such as `missing session log` or `more than one session log`.
+Auggie's hook payload holds no token count. The `ctx` field takes it from the newest valid `message.usage.totalTokens` of the conversation's log in `~/.augment/sessions-v2/`. With no reading, the field names the reason, such as `missing session log` or `more than one session log`. The ceiling follows the log's `message.detailedContextUsage.maxContextTokens`: 180,000 tokens below a window of one million, 400,000 from there on, and never above nine tenths of the window. `context.auggie_ceiling_tokens` overrides it. Where the log states no window, the model's name gives it, and 140,000 holds for an unknown model.
 
 ## Tests
 
