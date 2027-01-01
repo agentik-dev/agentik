@@ -311,6 +311,11 @@ class AuggieSessionTest(HarnessBase):
                 self.hook("PromptSubmit", user_prompt="Name the next step.")
                 self.assertEqual(adapter.successor(os.environ)[2]["user_turns"], 1)
 
+    def test_the_help_names_the_prompt_event(self):
+        rc, out, err = self.run_cli("hook", "--help")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Auggie's prompt event is PromptSubmit", " ".join(out.split()))
+
     def test_a_reply_names_the_event_that_the_host_sent(self):
         _auggie_host.write_log(self.home, self.repo, 139999)
         for event, field, named in (("PromptSubmit", None, "PromptSubmit"),

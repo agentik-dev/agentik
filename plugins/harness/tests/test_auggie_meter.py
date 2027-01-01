@@ -260,6 +260,8 @@ class MeterTest(HarnessBase):
                 self.assertIsNone(setting["source"]["path"])
             rules = auggie_rules_markdown(load_merged_preferences(cwd=self.repo)[0])
             self.assertIn(format(value, ",") if path else "model", rules)
+            self.assertIn("session log", rules)
+            self.assertLess(len(rules.encode()), 2048)
             if source == "user":
                 reply = self.auggie(model="fable", total=84000)
                 self.check_line(reply["systemMessage"], 84000, 140000, 60)
