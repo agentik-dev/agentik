@@ -270,9 +270,11 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
 - Its charter's Next act opens `WAITING` and names exactly one ID. For a line this checkout sent,
   the reply that closes it as `done` or `declined` wakes the session. For a gate job, its result
   does, whatever the exit. Two IDs in the line register nothing.
-- Its Next act is ready work and the session has been idle for 30 minutes. A Next act that is empty,
-  or opens as a wait, a stall, a stop, a hold or pause, nothing to do or ready, or the owner's act,
-  is not ready.
+- Its Next act is ready work and the session has been idle for 30 minutes. Ready work is a Next act
+  that opens with `READY:` and some text, after its list mark, emphasis and any `RESPAWN:`. Anything
+  else is not ready. With `--wake-work`, each start's text tells the session to open the Next act
+  with `READY:` only where the work can go on with no answer, no result and no one to wait for, and
+  else with `WAITING`, as `agentik session rules` has it.
 
 A checkout's newest charter is the one read. It must be open, and the only one of its date and number.
 Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.

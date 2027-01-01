@@ -2727,8 +2727,10 @@ def _run_codex(args) -> int:
         _die(f"{RUN}: {e}", 2)
     text = codex_chain.prompt(sect["run"]["prompt"])
     # Unattended work travels in the environment. Only interactive starts
-    # append the separator and chain tag to this text.
-    length = len(text) + (0 if unattended else 1 + len(codex_chain.tag(name)))
+    # append the separator and chain tag to this text. Fix brief 5, item 2: the chain puts
+    # READY_WORK first in each generation's text with --wake-work, so it is in the count.
+    told = codex_chain.READY_WORK if wake_work else ""
+    length = len(told) + len(text) + (0 if unattended else 1 + len(codex_chain.tag(name)))
     style = getattr(args, "style", None)
     offer = False
     if style:
@@ -2761,7 +2763,7 @@ def _run_codex(args) -> int:
                 _die(str(e), 2)
             print(shlex.join(codex_chain.command(program, options, codex_ready.START)))
             return 0
-        print(codex_chain.dry_line(program, given, text, env, name))
+        print(codex_chain.dry_line(program, given, told + text, env, name))
         return 0
     original = None
     if getattr(args, "rex_driver", False) and not unattended and not args._ux_flags.get("no_input"):

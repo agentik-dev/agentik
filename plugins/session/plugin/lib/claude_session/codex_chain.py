@@ -65,6 +65,11 @@ METER = ("On an inbox change, check prior replies and handle new requests prompt
          "those limits. Run `agentik session rules` at the start for how sessions work here, and "
          "`agentik session status --host codex` after each item, in a call of its own; do what its "
          "CHECKPOINT or EXIT line says.")
+# Fix brief 5, item 2: the one sentence a launch with --wake-work puts first in the work text of
+# each generation, so the session marks ready work as codex_work reads it. In the length limit.
+READY_WORK = ("Open the charter's Next act with `READY:`, after any `RESPAWN:`, only where the work "
+              "can go on with no answer, no result and no one to wait for; else with `WAITING`, as "
+              "`agentik session rules` has it. ")
 
 
 def marks(env) -> list:
@@ -586,6 +591,10 @@ class Chain:
                 kid["AGENTIK_HANDOFF"] = str(incoming)
                 text = ("Read exactly the handoff at $AGENTIK_HANDOFF and its charter_path. "
                         "Run agentik session resume --inspect before the Next act. " + METER)
+            from . import codex_wake
+            woken = codex_wake.enabled(env, self.cwd)         # design/71 section 7: the opt-in
+            if woken and self.wake_work:
+                text = READY_WORK + text
             if self.style:
                 try:
                     styles.pinned(selected.name, selected.version, self.cwd, env)
@@ -616,8 +625,7 @@ class Chain:
             if self.unattended:
                 # R5: the first probe compares both stop files with the chain's first start.
                 launch_doc.update(unattended=True, launched=self.started)
-            from . import codex_wake
-            if codex_wake.enabled(env, self.cwd):         # design/71 section 7: the opt-in
+            if woken:
                 launch_doc.update(wake=True, launched=launch_doc.get("launched", self.started))
                 if self.wake_work:
                     launch_doc["wake_work"] = True
