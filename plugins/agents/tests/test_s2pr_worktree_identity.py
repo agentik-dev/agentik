@@ -1,0 +1,271 @@
+#!/usr/bin/python3
+"""Row s2-sandbox-parent-rename, brief 4: the lane starts git only in a worktree that is still its
+own.
+
+Run as `python3 tests/test_s2pr_worktree_identity.py [Class]`. `write.make` records the worktree's
+identity in the shard's own state (`w`); `write.same` compares it with no git and no link
+followed; `settle` and the check step's ends refuse a mismatch as `refused:worktree`. SwapTest is
+build 1's probe with the wall's move rule switched off, so the folder is another one when the
+lane comes back: each way is now refused and no marker appears. MismatchTest changes each thing
+compared, after a control that changes none. StillWorksTest holds the ordinary cases.
+
+No test starts claude, a relay or sops; every name is made up and every program is written here.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import test_s2pr_wall_rename as s2pr  # noqa: E402  (build 1's fixture and its ways)
+from _timing import scaled  # noqa: E402
+
+wall, write, Fixture, BRANCH = s2pr.wall, s2pr.write, s2pr.Fixture, s2pr.BRANCH
+
+
+def own(fix, tree=None, repo=None):
+    """The shard's `w` for the fixture's worktree, its identity recorded as `make` records it."""
+    w = {"worktree": tree or fix.tree, "repo": repo or fix.repo, "branch": BRANCH,
+         "from_sha": fix.base}
+    with mock.patch.dict(os.environ, s2pr.git_env(fix.home.root)):
+        assert write.record(w) is None, w
+    return w
+
+
+def settle(fix, w, split=True):
+    with mock.patch.dict(os.environ, s2pr.git_env(fix.home.root)):
+        return write.settle(w, state="ok", label="s2wi, round 1", run="s2wi-run", key=None,
+                            home=fix.home.root, kind="implement", split=split,
+                            expect=fix.base, check="ok")
+
+
+def sh(fix, script):
+    return subprocess.run(["/bin/sh", "-c", script], cwd=fix.home.root, capture_output=True,
+                          text=True, env={"PATH": "/usr/bin:/bin", "HOME": fix.home.root},
+                          stdin=subprocess.DEVNULL, timeout=scaled(s2pr.PROBE_SEC))
+
+
+def tip(fix, tree):
+    return fix.git("rev-parse", "refs/heads/" + BRANCH, cwd=tree).decode().strip()
+
+
+class SwapTest(s2pr.SwapProbeTest):
+    """Item 6: build 1's nine ways, the wall's move rule off; each is `refused:worktree`."""
+
+    def probe(self, fix, worker=""):
+        w = own(fix)
+        with mock.patch.object(wall, "_held_folders", lambda writes: []):
+            run = fix.swap(worker)
+        self.assertEqual(run.returncode, 0, run.stderr)     # the rule is off: the move is made
+        self.assertTrue(fix.gitdir().startswith(fix.check))
+        rec = settle(fix, w)
+        self.assertEqual(rec["commit"], "refused:worktree", rec)
+        self.assertNotIn(write.IDENT, rec)
+        self.assertFalse(os.path.exists(fix.mark), rec)
+        self.assertEqual(tip(fix, fix.repo), fix.base)
+        return run, rec
+
+
+class MismatchTest(unittest.TestCase):
+    """Item 2: each thing compared, changed alone, is a mismatch; the control changes none."""
+
+    def setUp(self):
+        if s2pr.GIT is None:
+            self.skipTest("no git here: the worktree cannot be made")
+        self.fix = Fixture(self)
+        self.w = own(self.fix)
+        self.ident = self.w[write.IDENT]
+        self.fix.home.write(os.path.relpath(os.path.join(self.fix.tree, "f.txt"),
+                                            self.fix.home.root), "changed\n")
+
+    def refused(self, script=None, w=None):
+        if script:
+            got = sh(self.fix, script)
+            self.assertEqual(got.returncode, 0, got.stderr)
+        rec = settle(self.fix, w or self.w)
+        self.assertEqual(rec["commit"], "refused:worktree", rec)
+        self.assertIn("start the shard again", rec["error"])
+        self.assertEqual(tip(self.fix, self.fix.repo), self.fix.base)
+        return rec
+
+    def q(self, *parts):
+        import shlex
+        return shlex.quote(os.path.join(*parts))
+
+    def test_control_nothing_changed_commits(self):
+        self.assertIsNone(write.same(self.w))
+        self.assertEqual(settle(self.fix, self.w)["commit"], "ok")
+
+    def test_top_folder_replaced(self):
+        t = self.q(self.fix.tree)
+        self.refused("/bin/mv %s %s.old && /bin/cp -R %s.old %s" % (t, t, t, t))
+
+    def test_dot_git_changed(self):
+        self.refused("printf 'gitdir: %%s\\n' %s >> %s" % (
+            self.q(self.fix.planted), self.q(self.fix.tree, ".git")))
+
+    def test_dot_git_a_link(self):
+        g = self.q(self.fix.tree, ".git")
+        self.refused("/bin/mv %s %s.real && /bin/ln -s .git.real %s" % (g, g, g))
+
+    def test_dot_git_missing(self):
+        self.refused("/bin/rm %s" % self.q(self.fix.tree, ".git"))
+
+    def test_dot_git_a_fifo(self):
+        g = self.q(self.fix.tree, ".git")
+        self.refused("/bin/rm %s && /usr/bin/mkfifo %s" % (g, g))
+
+    def test_registration_replaced(self):
+        r = self.q(self.ident["registration"])
+        self.refused("/bin/mv %s %s.old && /bin/cp -R %s.old %s" % (r, r, r, r))
+
+    def test_gitdir_changed(self):
+        self.refused("printf 'x\\n' >> %s" % self.q(self.ident["registration"], "gitdir"))
+
+    def test_gitdir_unreadable(self):
+        p = os.path.join(self.ident["registration"], "gitdir")
+        os.chmod(p, 0)
+        try:
+            if os.access(p, os.R_OK):
+                self.skipTest("this user reads a file of mode 0")
+            self.refused()
+        finally:
+            os.chmod(p, 0o644)
+
+    def test_commondir_changed(self):
+        self.refused("printf '../../../.git\\n' > %s" % self.q(self.ident["registration"],
+                                                              "commondir"))
+
+    def test_common_folder_replaced(self):
+        # another common folder that holds the same registration folder, moved in, not copied
+        c = self.q(self.ident["common"])
+        self.refused("/bin/mv %s %s.old && /bin/mkdir %s && /bin/mv %s.old/worktrees %s/ && "
+                     "for f in %s.old/*; do /bin/cp -R \"$f\" %s/; done" % (c, c, c, c, c, c, c))
+        self.assertEqual(write._folder_id(self.ident["registration"]),
+                         self.ident["registration_id"])
+
+    def test_no_record_on_a_check_path(self):
+        w = dict(self.w)
+        del w[write.IDENT]
+        self.refused(w=w)
+
+    def test_the_check_tools_listing_reads_nothing_after_a_mismatch(self):
+        verify = s2pr.al2.load("verify")
+        t = self.q(self.fix.tree)
+        sh(self.fix, "/bin/mv %s %s.old && /bin/cp -R %s.old %s" % (t, t, t, t))
+        self.assertIsNone(verify._made_listing(self.fix.tree, self.w))
+
+
+class StillWorksTest(unittest.TestCase):
+    """Item 5: the ordinary cases commit, and the lane's own commit changes nothing recorded."""
+
+    def setUp(self):
+        if s2pr.GIT is None:
+            self.skipTest("no git here: the worktree cannot be made")
+
+    def made(self, fix, repo, name="made"):
+        tree = os.path.join(fix.home.mkdir("trees"), name)
+        w = {"repo": repo, "worktree": tree, "branch": "s2wi-" + str(len(os.listdir(
+            os.path.dirname(tree)))), "from": fix.base}
+        with mock.patch.dict(os.environ, s2pr.git_env(fix.home.root)):
+            self.assertIsNone(write.make(w))
+        self.assertIn(write.IDENT, w)
+        return dict(w, from_sha=fix.base, branch=w["branch"])
+
+    def commit_in(self, fix, w, split=True):
+        with open(os.path.join(w["worktree"], "f.txt"), "a") as fh:
+            fh.write("more\n")
+        with mock.patch.dict(os.environ, s2pr.git_env(fix.home.root)):
+            rec = write.settle(w, state="ok", label="s2wi", run="s2wi-run", key=None,
+                               home=fix.home.root, kind="implement", split=split)
+        self.assertEqual(rec["commit"], "ok", rec)
+        self.assertNotIn(write.IDENT, rec)
+        w["from_sha"] = rec["head"]     # the next commit is made onto the lane's last one
+        return rec
+
+    def stats(self, w):
+        reg = w[write.IDENT]["registration"]
+        out = []
+        for name in ("gitdir", "commondir"):
+            st = os.lstat(os.path.join(reg, name))
+            with open(os.path.join(reg, name), "rb") as fh:
+                out.append((name, st.st_ino, st.st_mtime_ns, fh.read()))
+        return out
+
+    def test_the_lanes_own_commits_rewrite_nothing_recorded(self):
+        fix = Fixture(self)
+        w = self.made(fix, fix.repo)
+        before = self.stats(w)
+        for split in (False, True):
+            self.commit_in(fix, w, split)
+            self.assertIsNone(write.same(w))
+        after = self.stats(w)
+        if os.environ.get("S2PR_SHOW"):
+            print("\n  gitdir, commondir before %s after %s" % (before, after), file=sys.stderr)
+        self.assertEqual(before, after)
+
+    def test_the_record_is_in_the_lanes_state_never_the_worktree(self):
+        fix = Fixture(self)
+        w = self.made(fix, fix.repo)
+        got = w[write.IDENT]
+        self.assertEqual(sorted(got), sorted(
+            ["top", "top_id", "registration", "registration_id", "common", "common_id", ".git",
+             "gitdir", "commondir"]))
+        self.assertEqual(got["common"], os.path.realpath(os.path.join(fix.repo, ".git")))
+        self.assertEqual(os.path.dirname(got["registration"]), os.path.join(got["common"],
+                                                                            "worktrees"))
+        self.assertEqual(fix.git("status", "--porcelain", cwd=w["worktree"]), b"")
+
+    def test_gc_and_prune_beside_the_lane(self):
+        fix = Fixture(self)
+        w = self.made(fix, fix.repo)
+        for argv in (("gc", "-q"), ("worktree", "prune")):
+            fix.git(*argv, cwd=fix.repo)
+        self.assertIsNone(write.same(w))
+        self.commit_in(fix, w)
+
+    def test_a_linked_main_checkout(self):
+        fix = Fixture(self)
+        w = self.made(fix, fix.tree)        # the repo named is itself a linked worktree
+        self.assertEqual(w[write.IDENT]["common"], os.path.realpath(os.path.join(fix.repo,
+                                                                                 ".git")))
+        self.commit_in(fix, w)
+
+    def test_a_bare_common_folder(self):
+        fix = Fixture(self)
+        bare = os.path.join(fix.home.root, "bare.git")
+        fix.git("clone", "-q", "--bare", fix.repo, bare, cwd=fix.home.root)
+        for k, v in (("user.name", "made-up"), ("user.email", "made-up@localhost")):
+            fix.git("config", k, v, cwd=bare)
+        w = self.made(fix, bare)
+        self.assertEqual(w[write.IDENT]["common"], os.path.realpath(bare))
+        self.commit_in(fix, w)
+
+    def test_a_path_with_spaces_and_letters_beyond_ascii(self):
+        fix = Fixture(self)
+        w = self.made(fix, fix.repo, name="a tr\u00e9e \u00fcber")
+        self.commit_in(fix, w)
+
+    def test_no_record_and_no_check_is_recorded_afresh(self):
+        fix = Fixture(self)
+        w = {"worktree": fix.tree, "repo": fix.repo, "branch": BRANCH, "from_sha": fix.base}
+        with open(os.path.join(fix.tree, "f.txt"), "a") as fh:
+            fh.write("more\n")
+        self.assertEqual(settle(fix, w, split=False)["commit"], "ok")
+        self.assertIn(write.IDENT, w)
+
+    def test_a_removed_worktree_keeps_its_own_record(self):
+        fix = Fixture(self)
+        w = own(fix)
+        shutil.rmtree(fix.tree)
+        self.assertIsNone(write.same(w))
+        self.assertEqual(settle(fix, w)["commit"], "refused:git")
+
+
+if __name__ == "__main__":
+    unittest.main()
