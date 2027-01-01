@@ -348,54 +348,21 @@ def _handed(sup, rel, gen=2):
         {"gen": gen - 1, "charter_path": rel, "commit_sha": "a" * 40}))
 
 
-def test_a_handoffs_charter_then_one_opened(sup):
+def test_a_handoffs_charter_wakes_nobody_until_one_is_opened(sup):
+    """Fix brief 7, item 1: a session is woken for the charter it opened in this start alone."""
     result()
     sup.note(wait_on(JOB), record=False)
     assert sup.poll() is None                                       # gen 1: no mark, no handoff
     _handed(sup, f"{charter.DEFAULT_DIR}/{NOTE}")
-    assert sup.poll()
-    sup.fx.queued.clear()
-    sup.note("WAITING 1: the build; its line; by me; est none", "2026-12-31-9.md", record=False)
+    assert sup.act() is None and sup.poll() is None
+    sup.note(wait_on(JOB), "2026-12-31-9.md")                       # marked, as the gen 1 opened it
     _handed(sup, f"{charter.DEFAULT_DIR}/2026-12-31-9.md", gen=3)
-    assert sup.poll() is None
+    assert sup.act() is None and sup.poll() is None
     sup.note(wait_on(OTHER), "2026-12-31-7.md")             # opened, before the handoff's
     result(OTHER)
     assert sup.poll() is None
     sup.note(wait_on(OTHER), "2026-12-31-10.md")                    # opened: it wins
     assert sup.poll() and sup.sent()["ids"] == [OTHER]
-
-
-@pytest.mark.parametrize("how", ["another number", "no number", "no path", "torn", "gone", "a link",
-                                 "outside", "another folder", "no handoff came in"])
-def test_a_handoff_that_names_no_charter_of_the_folder(sup, two, tmp_path, how):
-    """None: the newest is never taken in its place."""
-    result()
-    sup.note(wait_on(JOB), record=False)
-    _handed(sup, f"{charter.DEFAULT_DIR}/{NOTE}")
-    assert sup.act() == wait_on(JOB)
-    f = codex_chain.handoff_path(sup.home, 1)
-    doc = json.loads(f.read_text())
-    if how in ("another number", "no number", "no path"):
-        doc.update({"another number": {"gen": 2}, "no number": {"gen": None},
-                    "no path": {"charter_path": None}}[how])
-        f.write_text(json.dumps(doc))
-    elif how == "torn":
-        f.write_text('{"gen": 1, ')
-    elif how == "gone":
-        f.unlink()
-    elif how == "a link":
-        os.rename(f, tmp_path / "handoff")
-        f.symlink_to(tmp_path / "handoff")
-    elif how in ("outside", "another folder"):
-        away = tmp_path / "away" if how == "outside" else sup.dir.parent / "away"
-        away.mkdir()
-        (away / NOTE).write_text((sup.dir / NOTE).read_text())
-        f.write_text(json.dumps(dict(doc, charter_path=os.path.relpath(away / NOTE, sup.cwd))))
-    else:
-        sup.doc["incoming"] = False
-        (sup.home / "launch.json").write_text(json.dumps(sup.doc))
-    assert sup.act() is None
-    assert sup.poll() is None and not sup.fx.queued
 
 
 def test_in_a_codex_thread_the_cli_writes_no_record(two, plain, monkeypatch, capsys):

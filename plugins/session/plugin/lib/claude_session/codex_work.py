@@ -54,7 +54,6 @@ class Texts:
 
     def __init__(self):
         self.held = {}
-        self.opened = False         # a charter with the launch's own mark was found at a look
 
     def __call__(self, path) -> str | None:
         """None for a link, no regular file in bounds, or no UTF-8."""
@@ -71,20 +70,15 @@ class Texts:
 
 
 def own(home, launch, thread, read=None) -> str | None:
-    """The charter this chain's session, in `thread`, reads as its own (fix brief 6, items 3 and
-    6), of those right in the launch's folder:
-
-    - the last by date and number that holds this launch's and this thread's good mark;
-    - where none does, the one of the handoff that began this generation;
-    - either only while the folder holds no later one but those with another chain's good mark:
-      a later one with no mark may be this session's own, its row lost or written anew from
-      another's text, and one with this chain's mark is another launch's or another thread's;
-    - else None, as wherever it cannot be told: two with one date and number, or one of this
-      launch that is gone.
+    """The charter this chain's session, in `thread`, reads as its own (fix brief 7, item 1): the
+    last by date and number, of those right in the launch's folder, that holds this launch's and
+    this thread's good mark; only while no later one stands but those with another chain's good
+    mark, since a later one with no mark may be this session's own, its row lost. Else None, as
+    for two with one date and number, and for one that is gone.
 
     A mark is good only in the file whose name its check holds, so a copied row is none. A
-    charter dated before the launch's first day is not read, the handoff's aside. `act` holds
-    the guards on what is found."""
+    charter dated before the launch's first day is not read. `act` holds the guards on what is
+    found."""
     read = read or Texts()
     try:
         chain, issued = _mark(home, launch, thread)
@@ -96,34 +90,15 @@ def own(home, launch, thread, read=None) -> str | None:
         at = {n: (m[1], int(m[2])) for n in os.listdir(folder) if (m := charter.NAME.match(n))}
     except (KeyError, OSError, OverflowError, TypeError, ValueError):
         return None
-    handed = _handed(home, launch, folder)
-    marks = {n: _good(read(folder / n), n) for n in at if at[n][0] >= day or n == handed}
+    marks = {n: _good(read(folder / n), n) for n in at if at[n][0] >= day}
     mine = [n for n in marks if marks[n] == (chain, issued)]
-    read.opened = read.opened or bool(mine)
-    found = max(mine, key=at.get) if mine else handed
-    if found not in at or read.opened and not mine:
+    if not mine:
         return None
-    for n in at:
-        if n != found and at[n] >= at[found] and (marks.get(n) or (chain,))[0] == chain:
+    found = max(mine, key=at.get)
+    for n in marks:
+        if n != found and at[n] >= at[found] and (marks[n] or (chain,))[0] == chain:
             return None
-    if not mine and (marks[found] or (chain,))[0] != chain:
-        return None                             # another chain has made it its own since
     return str(folder / found)
-
-
-def _handed(home, launch, folder) -> str | None:
-    """The name of the charter in `folder` that the handoff which began this generation names."""
-    gen = launch.get("gen")
-    if launch.get("incoming") is not True or type(gen) is not int or gen < 2:
-        return None
-    try:
-        doc = codex_wake.read_json(codex_chain.handoff_path(home, gen - 1)) or {}
-        if doc.get("gen") != gen - 1:
-            return None
-        path = Path(os.path.abspath(Path(launch["cwd"]) / doc["charter_path"]))
-        return path.name if Path(os.path.realpath(path.parent)) == folder else None
-    except (KeyError, OSError, TypeError, ValueError, RecursionError):
-        return None
 
 
 def _sha(*parts) -> str:

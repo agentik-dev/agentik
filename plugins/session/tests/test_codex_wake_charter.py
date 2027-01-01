@@ -502,12 +502,11 @@ def test_a_charter_of_an_earlier_launch_wakes_nobody_until_it_is_adopted(first, 
     assert looks(first, 1) == [True]
 
 
-@pytest.mark.parametrize("later, woke", [
-    (None, True), ("another chain's", True), ("no mark", False), ("an older mark", False),
-    ("two marks", False), ("a link", False), ("no text", False), ("a folder", False),
-    ("the same number", False), ("before the first day", False)])
-def test_a_successor_that_opened_none_reads_the_handoffs(two, plain, later, woke):
-    """Only while no later charter may be its own."""
+@pytest.mark.parametrize("later", [
+    None, "another chain's", "no mark", "an older mark", "two marks", "a link", "no text", "a folder",
+    "the same number", "before the first day"])
+def test_a_successor_that_opened_none_is_not_woken(two, plain, later):
+    """Fix brief 7, item 1: the handoff's charter is not read, whatever stands beside it."""
     a, b = First(two[0]), First(two[0], "beta-codex", T2)
     old = " ".join(codex_work._mark(a.home, a.doc, a.thread))
     successor(a, name="2026-12-29-9.md" if later == "before the first day" else "2026-12-31-5.md")
@@ -526,7 +525,26 @@ def test_a_successor_that_opened_none_reads_the_handoffs(two, plain, later, woke
             f.symlink_to("kept")
         elif later == "no text":
             f.write_bytes(f.read_bytes() + b"\xff")
-    assert looks(a, 1) == [woke]
+    assert a.own() is None and looks(a, 1) == [False]
+
+
+@pytest.mark.parametrize("how", ["as handed", "no mark", "another session's", "an earlier start's"])
+def test_the_file_of_the_handed_name_wakes_nobody(two, plain, how):
+    """Review 6's n1, n1b and n1c: the successor has opened none, and a switch of branch may put
+    another file under the handed name."""
+    s = First(two[0])
+    name = f"{charter.today()}-5.md"
+    successor(s, "READY: the predecessor's", name=name, mark=how != "no mark")
+    f = s.dir / name
+    if how == "another session's":
+        f.write_text(f"# Sitting {charter.today()}-5: made up, another session's\n\n| item | value |\n"
+                     "|---|---|\n| goal | the other's |\n\n## Next act\n\nREADY: theirs\n")
+    elif how == "an earlier start's":
+        chain = codex_work._mark(s.home, s.doc, s.thread)[0]
+        s.note("READY: an earlier start's", name, record=False)
+        row = f"| chain | {codex_work.value(chain + ' ' + 'e' * 16, name)} |\n"
+        f.write_text(f.read_text().replace("|---|---|\n", "|---|---|\n" + row))
+    assert s.own() is None and looks(s, 2) == [False] * 2
 
 
 def test_a_charter_written_anew_from_the_predecessors_text(first, capsys):
@@ -561,21 +579,20 @@ def test_a_handoffs_charter_that_another_chain_adopted_since(two, plain, capsys)
     a, b = First(two[0]), First(two[0], "beta-codex", T2)
     name = f"{charter.today()}-1.md"
     successor(a, name=name, mark=False)
-    assert a.act() == OLD
+    assert a.act() is None and looks(a, 1) == [False]
     b.open("--continue")
     assert os.path.basename(printed(capsys, b.cwd)[0]) == name
     assert a.act() is None and looks(a, 2) == [False] * 2 and looks(b, 1) == [True]
 
 
-def test_its_own_charter_gone_does_not_bring_back_the_handoffs(first, capsys):
-    """As by a switch of the branch."""
-    successor(first)
+def test_its_own_charter_gone_wakes_nobody(first, capsys):
+    """Review 6's n2: gone before any look, as by a switch of the branch."""
+    successor(first, "READY: the predecessor's")
     first.open()
     path = printed(capsys, first.cwd)[0]
     acts(path, WAIT)
-    assert looks(first, 1) == [False]
     os.unlink(path)
-    assert looks(first) == [False] * 4
+    assert first.own() is None and looks(first) == [False] * 4
 
 
 # ---- a mark is good for one file, one launch and one thread (item 6) ---------------------------
