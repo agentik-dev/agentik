@@ -16,7 +16,7 @@ from test_codex_wake_named import JOB, Work, result, used, wait_on
 from test_in3_line import send, state, two  # noqa: F401
 from test_lr3_standing import plain  # noqa: F401
 
-READY = "RESPAWN: build the next piece of the parser"
+READY = "RESPAWN: READY: build the next piece of the parser"
 MIN = 60.0
 
 
@@ -76,41 +76,60 @@ def test_a_next_act_that_is_not_ready_wakes_nobody(sup, line):
     assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
 
 
-# Fix brief 4, item 3: openings real charters used for a hold, each as written there.
-HOLDS = [
-    "STOP: the week is at 99%, the owner's line. Respawn: ...",
-    "RESPAWN: held by the owner, 2026-12-27. End the turn and wait for them: ...",
-    "Paused for the owner. No further quality session requested.",
-    "Nothing in the build order is ready without the owner: ...",
-    "Nothing ready in this tree: rows 2, 3, 4, 7 wait on other trees",
-    "RESPAWN: nothing is ready in this tree; read the open lines",
-    "- After owner review of design/46, cut ...",
-    "When the owner brings the plan: compare ...",
-    "stop", "Held: the owner's word", "hold the release", "On hold until Monday", "ON HOLD",
-    "paused", "Blocked on the review", "nothing ready", "Nothing is ready", "after the owner signs",
-    "ask the owner about the key", "RESPAWN: Ask The Owner first"]
+# Fix brief 5, item 1: ready work is a Next act that opens with the mark READY:, and only that.
+# Real Next acts of HQ's charters that are a wait, an owner's pause or a closed sitting (review 4, F1).
+REAL = [
+    "RESPAWN: No helper goes out until gate 20261231-014924-10298, the full check of cddc1e4dc, ends: ...",
+    "RESPAWN: 267 B's twelfth full check, gate 20261231-154033-10503, no helper beside it, about 105 min. ...",
+    "RESPAWN: read `agentik session gate status --chain`. Job 9276 still open: wait for it by a scheduled wake, ...",
+    "RESPAWN: nothing is in flight, and the owner pauses the work for a few days from 2026-11-19, so start no row. ...",
+    "RESPAWN: at the meter's 80.2% line; the owner paused this session for an overnight agy swarm ...",
+    "Done; the sitting closes. ..."]
+UNDER_MARK = ("0. Until the other tree's line says its window (from about 01:15, about 2 h) is closed, "
+              "start no test, build or `make`: ...")
 
 
-@pytest.mark.parametrize("line", HOLDS)
-def test_a_hold_that_real_charters_wrote_wakes_nobody(sup, line):
+@pytest.mark.parametrize("line", REAL)
+def test_real_next_acts_with_no_mark_wake_nobody(sup, line):
+    sup.note(line)
+    assert codex_work.ready(line) is None
+    assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
+
+
+def test_a_real_next_act_under_a_lone_mark_wakes_nobody(sup):
+    sup.note("RESPAWN:", more=f"\n{UNDER_MARK}\n")
+    assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == UNDER_MARK
+    assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
+
+
+@pytest.mark.parametrize("line", [
+    "Ready: build it", "READY build it", "READY:", "READY:  ", "- **READY:**", "ALREADY: build it",
+    "NOT READY: build it", "Build it. READY: the parser", "RESPAWN: build it, READY: the parser",
+    "ready: build it", "READY; build it", "READYING: build it"])
+def test_no_mark_at_the_opening_is_no_ready_work(sup, line):
     sup.note(line)
     assert codex_work.ready(line) is None
     assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
 
 
 @pytest.mark.parametrize("line", [
-    "RESPAWN: nothing is out. 1) Queue the check", "RESPAWN: nothing is in flight. The S1 mend first",
-    "waiter.py: mend the lock", "ownership check", "stopwatch the build", "holder of the lock: mend it",
-    "blockers first", "nothingness", "Asking the reader", "afterwards, the parser", "whence it came"])
-def test_an_opening_that_only_starts_like_a_hold_is_ready(sup, line):
-    assert codex_work.ready(line)
+    "READY: build it", "RESPAWN: READY: build it", "- **READY:** build it", "READY:build it",
+    "**RESPAWN**: READY: build it", "1. READY: build it"])
+def test_the_mark_is_ready_work(sup, line):
+    assert codex_work.ready(line) == "build it"
     sup.note(line)
-    assert sup.poll(at=sup.t0 + 30 * MIN)
+    assert sup.poll(at=sup.t0 + 30 * MIN) == "a wake is offered for ready work"
+
+
+def test_the_mark_on_the_line_after_a_lone_respawn_is_ready_work(sup):
+    sup.note("RESPAWN:", more="\nREADY: build it\n")
+    assert codex_work.ready(codex_work.act(sup.cwd, sup.doc["charter_dir"])) == "build it"
+    assert sup.poll(at=sup.t0 + 30 * MIN) == "a wake is offered for ready work"
 
 
 @pytest.mark.parametrize("line", [
-    READY, "Build the next piece", "- build it", "Notify the reader", "RESPAWN. Fix the parser",
-    "**Fix** the parser, then wait"])
+    READY, "READY: build the next piece", "- READY: build it", "READY: notify the reader",
+    "RESPAWN. READY: fix the parser", "**READY:** fix the parser, then wait"])
 def test_a_ready_next_act(sup, line):
     sup.note(line)
     assert sup.poll(at=sup.t0 + 30 * MIN)
@@ -261,7 +280,7 @@ def test_the_third_wake_after_two_without_progress_waits_for_the_owner(sup):
     had, at = wakes(sup, sup.t0 + 30 * MIN, 2, change=False)
     assert had == 2
     assert "until the owner types" in sup.poll(at=at) and sup.poll(at=at + 5) is None
-    sup.note("Something else, ready, written later")          # too late: the owner is asked for
+    sup.note("READY: something else, written later")          # too late: the owner is asked for
     assert sup.poll(at=at + 3600) is None and len(sup.fx.queued) == 2
     types(sup, at + 3700)
     assert sup.poll(at=at + 3700 + 29 * MIN) is None and sup.poll(at=at + 3700 + 30 * MIN)
@@ -274,7 +293,7 @@ def test_progress_begins_the_count_again(sup, how, after):
     for n in range(1, after + 3):
         assert sup.woken(at), n
         if n == after and how == "next act":
-            sup.note("Build the piece after it")
+            sup.note("READY: build the piece after it")
         elif n == after:
             codex_work.committed(dict(sup.env, AGENTIK_CHAIN=sup.name, AGENTIK_CHAIN_GEN="1"),
                                  "b" * 40)
@@ -289,7 +308,7 @@ def test_a_wait_or_the_same_act_is_no_progress(sup, line):
     assert sup.woken(at + HALF)
     sup.note(line)
     sup.poll(at=at + HALF + 2 * MIN)                         # its turn's end is judged as it stands
-    sup.note("Build another piece")
+    sup.note("READY: build another piece")
     sup.poll(at=at + 2 * HALF)
     assert len(sup.fx.queued) == 2
 
@@ -472,16 +491,16 @@ def test_the_chains_own_checkpoint_leaves_its_commit(box, work):
 @pytest.mark.parametrize("mark", ["RESPAWN:", "RESPAWN", "**RESPAWN**:", "- RESPAWN:", "RESPAWN.  "])
 def test_the_respawn_mark_alone_takes_the_next_line(sup, mark):
     from claude_session import charter
-    sup.note(mark, more="\n  Build the next piece of the parser\n\n- later: more\n")
+    sup.note(mark, more="\n  READY: build the next piece of the parser\n\n- later: more\n")
     text = (sup.dir / "2026-12-31-4.md").read_text()
     assert charter.next_act_line(text) == mark.rstrip()                 # unchanged for its callers
-    assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == "  Build the next piece of the parser"
+    assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == "  READY: build the next piece of the parser"
     assert sup.poll(at=sup.t0 + 30 * MIN) == "a wake is offered for ready work"
 
 
 @pytest.mark.parametrize("more", [
-    "", "\n\n", "\n## Done-ness\n\nBuild the parser\n", "\n```\nBuild the parser\n```\n",
-    "\nWait for the review\n", "\nRESPAWN:\nBuild the parser\n"],
+    "", "\n\n", "\n## Done-ness\n\nREADY: build the parser\n", "\n```\nREADY: build the parser\n```\n",
+    "\nWait for the review\n", "\nRESPAWN:\nREADY: build the parser\n"],
     ids=["nothing", "blank", "next section", "fenced", "a wait", "a second mark"])
 def test_the_respawn_mark_alone_with_no_ready_line_after_it(sup, more):
     sup.note("RESPAWN:", more=more)
@@ -489,7 +508,7 @@ def test_the_respawn_mark_alone_with_no_ready_line_after_it(sup, more):
 
 
 def test_a_respawn_mark_with_words_is_read_as_before(sup):
-    sup.note("RESPAWN: wait for the review", more="\nBuild the parser\n")
+    sup.note("RESPAWN: wait for the review", more="\nREADY: build the parser\n")
     assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == "RESPAWN: wait for the review"
     assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
 

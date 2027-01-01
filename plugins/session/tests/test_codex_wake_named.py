@@ -276,7 +276,7 @@ def test_a_next_act_changed_before_the_send_wakes_nobody(sup, two, monkeypatch):
 def test_the_newest_charter_is_the_one_read(sup):
     result()
     sup.note(wait_on(JOB))
-    sup.note("Build the next piece", "2026-12-31-10-alpha.md")      # 10 is after 4
+    sup.note("READY: build the next piece", "2026-12-31-10-alpha.md")      # 10 is after 4
     assert sup.poll() is None and not sup.fx.queued
     (sup.dir / "2026-12-31-10-alpha.md").unlink()
     assert sup.poll()
