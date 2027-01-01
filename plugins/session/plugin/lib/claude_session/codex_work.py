@@ -25,13 +25,14 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
-from . import charter, codex_chain, codex_wake, gate, lines, store, waiter
+from . import charter, codex_chain, codex_record, codex_wake, gate, lines, store, waiter
 
 ANSWERS = ("done", "declined")      # `waits` closes a request and answers nothing
 IDLE_FOR = 1800.0                   # s since the last turn ended before ready work wakes it
 NO_PROGRESS = 2
 MOST_IDLE = 8
 COUNT, TYPED, COMMITTED = "wake-work.json", "wake-typed.json", "wake-commit.json"
+KEPT = "wake-charter.json"          # {launch, thread, path}: the charter `keep` was given last
 _START = re.compile(r"\[agentik chain [A-Za-z0-9._-]+ [0-9a-f]{16}\]\Z")    # codex_chain.tag
 # Ready work is marked so (fix brief 5, item 1): the word READY in capitals and a colon, at the
 # line's opening after its markup and a leading RESPAWN mark. Anything else is no ready work.
@@ -42,22 +43,23 @@ _JOB = re.compile(r"(?<![\w-])\d{8}-\d{6}-[1-9]\d{0,11}(?![\w-])")          # as
 _LINE = re.compile(r"(?<![\w-])[0-9a-f]{12}(?![\w-])")                      # as lines.ID
 
 
-def own(state, home, launch, thread) -> str | None:
-    """The charter this chain's session reads as its own (fix brief 5, item 3): the file its
-    charter's opening recorded in the thread's session folder (`charter.json` {path}); where it
-    recorded none, the `charter_path` of the handoff that began this generation; else None. A
-    record that cannot be read, or whose path is not absolute, is "", which names no charter. The newest of the folder is never
-    taken. As written there: `act` holds the guards."""
-    from . import hooks, resolver
-    if isinstance(thread, str) and hooks._SID.fullmatch(thread):
-        rec = resolver.session_dir(state, thread) / hooks.CHARTER_REC
-        try:
-            doc = codex_wake.read_json(rec)
-        except (OSError, ValueError, RecursionError):
+def own(home, launch, thread) -> str | None:
+    """The charter this chain's session reads as its own (fix brief 5, items 3 and 6): the path
+    `keep` left for this launch and thread; where none is kept for this launch, the
+    `charter_path` of the handoff that began this generation; else None. A record that cannot be
+    read, is a link or another user's, is not whole, or is another thread's is "", which names
+    no charter. The newest of the folder is never taken. As written there: `act` holds the
+    guards."""
+    try:
+        doc = codex_wake.read_json(home / KEPT, mine=True)
+    except (OSError, ValueError, RecursionError):
+        return ""
+    if doc is not None:
+        issued, path = doc.get("launch"), doc.get("path")
+        if not (isinstance(issued, str) and isinstance(path, str) and os.path.isabs(path)):
             return ""
-        if doc is not None:
-            path = doc.get("path")
-            return path if isinstance(path, str) and os.path.isabs(path) else ""
+        if issued == codex_wake.launch_id(home.name, launch):
+            return path if doc.get("thread") == thread else ""
     gen = launch.get("gen")
     if launch.get("incoming") is True and type(gen) is int and gen > 1:
         try:
@@ -67,6 +69,34 @@ def own(state, home, launch, thread) -> str | None:
         path = doc.get("charter_path")
         return path if doc.get("gen") == gen - 1 and isinstance(path, str) else ""
     return None
+
+
+def keep(env, path):
+    """`charter open`, for the file it made or adopted (fix brief 5, item 6): KEPT names it for
+    the launch that stands. Only from the chain's own Codex thread, the one whose record begins
+    with the chain's tag, of a launch that opted in to stages 2 and 3; and only for a file right
+    in that launch's charter folder, so an open in a worktree never takes it. Anything else, and
+    what cannot be read, writes nothing. Raises OSError where the chain's home cannot be written."""
+    issued, thread = env.get(codex_wake.LAUNCH_VAR), env.get("CODEX_THREAD_ID")
+    if (not issued or not thread or env.get("CLAUDE_CODE_SESSION_ID")
+            or env.get("CLAUDE_SESSION_HELPER") == "1"):
+        return
+    try:
+        name, home, gen = codex_wake.where(env)
+        launch = codex_chain.chain._json(home / "launch.json") or {}
+        if (launch.get("gen") != gen or launch.get("wake_work") is not True
+                or codex_wake.launch_id(name, launch) != issued):
+            return
+        cwd, directory, path = launch["cwd"], launch["charter_dir"], os.path.abspath(path)
+        folder = Path(os.path.realpath(os.path.dirname(path)))
+        if not charter.codex_directory(cwd, directory) or folder != Path(cwd).resolve() / directory:
+            return
+        record = codex_record.by_thread(codex_record.sessions(env), thread)
+        if not record or codex_record.tagged(record, f"[agentik chain {name} ") is not True:
+            return
+    except (KeyError, OSError, TypeError, ValueError, RecursionError):
+        return
+    store.write_private(home / KEPT, json.dumps({"launch": issued, "thread": thread, "path": path}))
 
 
 def act(cwd, directory, path) -> str | None:
@@ -309,7 +339,7 @@ class Work:
         self.cwd, self.directory = chain.cwd, launch.get("charter_dir")
         self.state, self.checkout, self.thread = chain.state, checkout, thread
         self.unbound = launch.get("unattended") is True
-        self.own = lambda: own(chain.state, chain.home, launch, thread)
+        self.own = lambda: own(chain.home, launch, thread)
         self.line = act(self.cwd, self.directory, self.own())
         self.idle = codex_wake.idle_turn(chain.home)
         self.count = Count(chain.home, launch, issued, self.idle, self.line)

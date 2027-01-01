@@ -1110,6 +1110,7 @@ def cmd_charter(args) -> int:
                                 row=row)
         _record_charter(path, section,
                         replaced=str(holds) if holds is not None else None)
+        _keep_charter(path)
         print(path)
         return 0
     if len(args.args) > 1:
@@ -1928,6 +1929,20 @@ def _record_charter(path, section: dict, replaced: str | None = None) -> None:
     except OSError as e:
         print(f"note: charter open: the session's charter record was not written: {e}",
               file=sys.stderr)
+
+
+def _keep_charter(path) -> None:
+    """design/71 section 5: in the Codex thread of a chain started with --wake-work, `charter
+    open` also keeps the path in the chain's home, for the wakes of its work alone
+    (`codex_work.keep`). A failed write is a note, never a refusal."""
+    if not _in_codex(os.environ):
+        return
+    from . import codex_work
+    try:
+        codex_work.keep(os.environ, path)
+    except OSError as e:
+        print("note: charter open: the charter was not kept for this chain's wakes, so its work "
+              f"does not wake it: {e}", file=sys.stderr)
 
 
 def _recorded_charter(key: str = "path") -> str | None:

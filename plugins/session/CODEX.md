@@ -276,10 +276,13 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
   with `READY:` only where the work can go on with no answer, no result and no one to wait for, and
   else with `WAITING`, as `agentik session rules` has it.
 
-The charter read is the session's own: the one its `charter open` recorded, else the one named by
-the handoff that began this start, else none, and then these two cases wake nothing. The folder's
-newest is never taken for it. It must be open, a regular file right in the charter folder, and no link.
-A Codex thread's `charter open` records nothing today, so the first start of a chain reads none.
+The charter read is the session's own: the one it opened last in this start with `charter open`,
+`--continue` too, else the one named by the handoff that began this start, else none, and then these
+two cases wake nothing. The folder's newest is never taken for it. It must be open, a regular file
+right in the charter folder, and no link. Under `--wake-work`, `charter open` in the session's own
+thread keeps the path for this start in the chain's state folder; a helper's does not. A chain that
+is started again has no handoff to read, so its session opens its charter with
+`charter open --continue`. Without the flag, a Codex thread's `charter open` records nothing.
 Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
 Starting the chain again by hand at a terminal, attended, counts as typing; a restart does not.

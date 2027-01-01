@@ -232,7 +232,8 @@ def types(sup, at, text="look at the parser first"):
 
 def restarted(sup, incoming, gen=2, **more):
     """The next launch of the chain: the supervisor's own successor, or a supervisor started
-    again, its launch record's `more` fields set. Codex begins it with the chain's start prompt."""
+    again, its launch record's `more` fields set. Codex begins it with the chain's start prompt,
+    and its session goes on with the same charter (`charter open --continue`)."""
     sup.gen = gen
     for k in ("by_hand", "unattended"):
         sup.doc.pop(k, None)
@@ -240,6 +241,7 @@ def restarted(sup, incoming, gen=2, **more):
     (sup.home / "launch.json").write_text(json.dumps(sup.doc))
     (sup.home / "idle-turn.json").unlink(missing_ok=True)
     sup.offers = codex_wake.Offers(codex_wake.launch_id(sup.name, sup.doc), work=True)
+    sup.opened(sup.mine)
     assert hooked(sup, "Read the newest charter. " + codex_chain.tag(sup.name)) is None
 
 

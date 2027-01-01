@@ -1,0 +1,244 @@
+"""Fix brief 5, item 6: `charter open` in a chain's own Codex thread keeps the charter's path in the
+chain's home, so its first generation is woken for its own work too.
+
+The CLI is the real one, with the environment a chain gives its child; the launch, the Codex
+record and the sender are doubles in temporary folders. No Codex runs."""
+import json
+import os
+import stat
+import time
+
+import pytest
+
+from claude_session import (charter, cli, codex_chain, codex_record, codex_wake, codex_work, hooks,
+                            resolver)
+from test_codex_chain import Fx as ChainFx, _run, box, meta_line, user_message  # noqa: F401
+from test_codex_offer import T1, T2, switched_on  # noqa: F401
+from test_codex_wake_named import JOB, Work, _handed, result, wait_on
+from test_codex_wake_setting import on
+from test_in3_line import state, tree, two  # noqa: F401
+from test_lr3_standing import plain  # noqa: F401
+
+HALF = 31 * 60.0
+
+
+def recorded(env, cwd, thread, prompt):
+    """Codex's record of `thread`, whose first prompt is `prompt`."""
+    d = codex_record.sessions(env) / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    (d / f"rollout-{time.strftime('%Y-%m-%dT%H-%M-%S')}-{thread}.jsonl").write_text("".join(
+        json.dumps(line) + "\n" for line in (meta_line(thread, cwd, now),
+                                             user_message(now, prompt))))
+
+
+class First(Work):
+    """A chain's first generation: its thread has opened no charter yet."""
+
+    def __init__(self, co, name="alpha-codex", thread=T1, **kw):
+        super().__init__(co, name, thread, **kw)
+        recorded(os.environ, self.cwd, thread, f"made-up start prompt {codex_chain.tag(name)}")
+
+    def child(self, **more):
+        """The environment of a command that the chain's Codex runs."""
+        return {**codex_chain.child_env(os.environ, self.name, self.gen),
+                codex_wake.LAUNCH_VAR: codex_wake.launch_id(self.name, self.doc),
+                "CODEX_THREAD_ID": self.thread, **more}
+
+    def open(self, *argv, cwd=None, **more):
+        """`agentik session charter open` there, which goes through."""
+        with pytest.MonkeyPatch.context() as m:
+            env = self.child(**more)
+            for k in set(os.environ) - set(env):
+                m.delenv(k)
+            for k, v in env.items():
+                m.setenv(k, v)
+            m.chdir(cwd or self.cwd)
+            assert cli.main(["charter", "open", *argv, "made-up goal"]) in (0, None)
+
+    @property
+    def kept(self):
+        return self.home / codex_work.KEPT
+
+
+@pytest.fixture
+def first(two, plain):
+    return First(two[0])
+
+
+def printed(capsys, cwd):
+    """(the one path `charter open` printed, absolute; its stderr)."""
+    out, err = capsys.readouterr()
+    assert out.count("\n") == 1 and out.endswith("\n")
+    return os.path.join(cwd, out[:-1]), err
+
+
+def acts(path, line):
+    """The session writes its Next act in the charter it opened."""
+    with open(path, encoding="utf-8") as f:
+        head = f.read().split("## Next act")[0]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"{head}## Next act\n\n{line}\n")
+
+
+# ---- the wake ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("argv", [(), ("--continue",)], ids=["open", "continue"])
+def test_a_first_generation_is_woken_for_its_own_ready_work(first, capsys, argv):
+    if argv:
+        mine = f"{time.strftime('%Y-%m-%d')}-1.md"
+        first.note("none", mine, record=False)
+    first.open(*argv)
+    path, err = printed(capsys, first.cwd)
+    assert not err and (not argv or os.path.basename(path) == mine)
+    acts(path, "READY: build the parser")
+    assert first.poll(after=HALF) == "a wake is offered for ready work"
+    assert len(first.fx.queued) == 1
+
+
+def test_a_first_generation_is_woken_for_the_result_it_named(first, capsys):
+    first.open()
+    acts(printed(capsys, first.cwd)[0], wait_on(JOB))
+    assert first.poll() is None
+    result()
+    assert "waits for" in first.poll() and first.sent()["ids"] == [JOB]
+
+
+def test_a_first_generation_is_not_woken_for_a_second_chains(two, plain, capsys):
+    alpha, beta = First(two[0]), First(two[0], "beta-codex", T2)
+    beta.open()
+    acts(printed(capsys, beta.cwd)[0], "WAITING 1: the review; its line; by me; est none")
+    alpha.open()
+    acts(printed(capsys, alpha.cwd)[0], "READY: build the parser")
+    assert alpha.poll(after=HALF) == "a wake is offered for ready work"
+    assert beta.poll(after=HALF) is None and not beta.fx.queued
+
+
+def test_the_last_charter_opened_is_the_one_read(first, capsys):
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "WAITING 1: the review; its line; by me; est none")
+    assert first.act().startswith("WAITING")
+    assert first.poll(after=HALF) is None and not first.fx.queued
+
+
+# ---- what is kept, and for whom ---------------------------------------------------------------
+
+def test_the_path_is_kept_in_the_chains_home_alone_and_owner_only(first, capsys):
+    sdir = resolver.session_dir(state(), T1)
+    sdir.mkdir(parents=True)
+    resolver.save_request(sdir, first.cwd, None, None)
+    before = tree(state())
+    first.open()
+    path, err = printed(capsys, first.cwd)
+    assert not err and set(tree(state())) - set(before) == {str(first.kept)}
+    assert stat.S_IMODE(first.kept.stat().st_mode) == 0o600
+    assert json.loads(first.kept.read_text()) == {
+        "launch": codex_wake.launch_id(first.name, first.doc), "thread": T1, "path": path}
+
+
+@pytest.mark.parametrize("gen", [1, 2], ids=["the same number", "the next"])
+def test_a_path_kept_by_an_earlier_launch_is_not_used(first, capsys, gen):
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
+    first.gen = gen
+    first.doc.update(gen=gen, started=first.doc["started"] + 1)
+    (first.home / "launch.json").write_text(json.dumps(first.doc))
+    first.offers = codex_wake.Offers(codex_wake.launch_id(first.name, first.doc), work=True)
+    assert codex_work.own(first.home, first.doc, T1) is None
+    assert first.poll(after=HALF) is None and not first.fx.queued
+    first.open("--continue")                            # adopted by the launch that stands
+    assert first.poll(after=HALF) == "a wake is offered for ready work"
+
+
+def test_a_path_kept_by_an_earlier_generation_gives_way_to_the_handoffs(first, capsys):
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
+    first.note("WAITING 1: the review; its line; by me; est none", "2026-12-31-9.md", record=False)
+    _handed(first, f"{charter.DEFAULT_DIR}/2026-12-31-9.md")
+    assert first.act().startswith("WAITING")
+    assert first.poll(after=HALF) is None and not first.fx.queued
+
+
+OTHERS = {"a helper's mark": {"CLAUDE_SESSION_HELPER": "1"},
+          "a helper's thread": {"CODEX_THREAD_ID": T2},
+          "a thread with no record": {"CODEX_THREAD_ID": T2},
+          "no thread": {"CODEX_THREAD_ID": ""},
+          "a Claude Code session": {"CLAUDE_CODE_SESSION_ID": T2},
+          "an earlier launch": {codex_wake.LAUNCH_VAR: "0" * 64},
+          "an earlier generation": {"AGENTIK_CHAIN_GEN": "2"},
+          "no launch": {codex_wake.LAUNCH_VAR: ""}}
+
+
+@pytest.mark.parametrize("how", ["no flag", "a torn launch", *OTHERS])
+def test_any_other_command_writes_and_prints_as_before(first, capsys, how):
+    if how == "no flag":
+        del first.doc["wake_work"]
+        (first.home / "launch.json").write_text(json.dumps(first.doc))
+    elif how == "a torn launch":
+        (first.home / "launch.json").write_text("{")
+    elif how == "a helper's thread":                    # Codex's own helper: no chain's tag
+        recorded(os.environ, first.cwd, T2, "review the parser")
+    before = tree(state())
+    first.open(**OTHERS.get(how, {}))
+    path, err = printed(capsys, first.cwd)
+    assert not err and os.path.isfile(path) and tree(state()) == before
+
+
+def test_a_claude_code_session_keeps_its_own_record_as_before(first, capsys):
+    """One started from a chain's Codex inherits the chain's names."""
+    sdir = resolver.session_dir(state(), T2)
+    sdir.mkdir(parents=True)
+    resolver.save_request(sdir, first.cwd, None, None)
+    first.open(CLAUDE_CODE_SESSION_ID=T2)
+    path, err = printed(capsys, first.cwd)
+    assert not err and not first.kept.exists()
+    assert (sdir / hooks.CHARTER_REC).read_text() == json.dumps({"path": path}) + "\n"
+
+
+def test_an_open_in_another_folder_leaves_the_path_kept(first, two, capsys, tmp_path):
+    """As the Claude session's record: an open in a worktree never takes it."""
+    first.open()
+    path, _ = printed(capsys, first.cwd)
+    first.open(cwd=two[1])
+    first.open("--dir", str(tmp_path / "away"))
+    out, err = capsys.readouterr()
+    assert out.count("\n") == 2 and not err
+    assert codex_work.own(first.home, first.doc, T1) == path
+
+
+def test_a_home_that_cannot_be_written_lets_the_open_through_and_says_so_once(first, capsys):
+    os.chmod(first.home, 0o500)
+    try:
+        first.open()
+    finally:
+        os.chmod(first.home, 0o700)
+    path, err = printed(capsys, first.cwd)
+    assert os.path.isfile(path) and not first.kept.exists()
+    assert err.startswith("note: charter open: ") and err.count("\n") == 1
+
+
+# ---- over the chain itself ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
+def test_a_command_of_the_chains_own_child_keeps_it(box, monkeypatch, alone):  # noqa: F811
+    from claude_session import codex_ready
+    on(box)
+    monkeypatch.setattr(codex_ready, "doctor", lambda *a: {"prelaunch": True, "roots": []})
+    fx, seen = ChainFx(box["env"]), []
+
+    def spawn(argv, env):
+        recorded(env, c.cwd, T1, argv[-1])
+        seen.append(_run({**box, "env": dict(env, CODEX_THREAD_ID=T1)}, "charter", "open", "goal"))
+        raise OSError("stop before starting the host")
+
+    monkeypatch.setattr(fx, "spawn", spawn)
+    c = codex_chain.Chain("crate-none-codex", [], "made-up start prompt", box["state"], fx, {},
+                          cwd=box["crate"], unattended=alone, wake_work=True)
+    assert c.run() == 1
+    (rc, out, err), = seen
+    assert rc == 0 and not err, err
+    launch = json.loads((c.home / "launch.json").read_text())
+    assert codex_work.own(c.home, launch, T1) == os.path.join(
+        os.path.realpath(box["crate"]), out.strip())

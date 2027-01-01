@@ -42,16 +42,17 @@ class Work(Sup):
             self.opened(f)
 
     def opened(self, f):
-        """The session's record of the charter it opened (fix brief 5, item 3), as the CLI
-        writes it: `sessions/<thread>/charter.json`, {path} absolute."""
-        rec = resolver.session_dir(state(), self.thread) / hooks.CHARTER_REC
-        rec.parent.mkdir(parents=True, exist_ok=True)
-        rec.write_text(json.dumps({"path": os.path.abspath(f)}) + "\n")
+        """The charter it opened, as `charter open` keeps it for this launch in the chain's home
+        (fix brief 5, item 6)."""
+        self.mine = f
+        (self.home / codex_work.KEPT).write_text(json.dumps(
+            {"launch": codex_wake.launch_id(self.name, self.doc), "thread": self.thread,
+             "path": os.path.abspath(f)}) + "\n")
 
     def act(self):
         """The Next act the supervisor reads for this session now."""
         return codex_work.act(self.cwd, self.doc["charter_dir"],
-                              codex_work.own(self.state, self.home, self.doc, self.thread))
+                              codex_work.own(self.home, self.doc, self.thread))
 
     def accept(self, at=None):
         os.rename(self.home / "idle-turn.json", self.home / "wake-accepted.json")
@@ -340,13 +341,14 @@ def test_a_handoffs_charter_then_one_opened(sup):
 
 
 @pytest.mark.parametrize("how", ["outside", "a link", "gone", "relative", "not a charter's name",
-                                 "torn", "no path", "a link to the record"])
-def test_a_record_that_cannot_be_the_sessions_charter_is_none(sup, tmp_path, how):
+                                 "torn", "no path", "a link to the record", "a folder",
+                                 "another thread's", "another user's"])
+def test_a_record_that_cannot_be_the_sessions_charter_is_none(sup, tmp_path, monkeypatch, how):
     """None: never the handoff's, never the newest."""
     result()
     sup.note(wait_on(JOB), "2026-12-31-9.md", record=False)
     _handed(sup, f"{charter.DEFAULT_DIR}/2026-12-31-9.md")
-    rec = resolver.session_dir(state(), sup.thread) / hooks.CHARTER_REC
+    rec = sup.home / codex_work.KEPT
     if how == "outside":
         (tmp_path / "away").mkdir()
         f = tmp_path / "away" / NOTE
@@ -362,15 +364,28 @@ def test_a_record_that_cannot_be_the_sessions_charter_is_none(sup, tmp_path, how
     elif how in ("relative", "not a charter's name", "torn", "no path"):
         sup.note(wait_on(JOB), "notes.md" if how == "not a charter's name" else None)
         if how == "relative":
-            rec.write_text(json.dumps({"path": f"{charter.DEFAULT_DIR}/{NOTE}"}))
+            rec.write_text(json.dumps(dict(json.loads(rec.read_text()),
+                                           path=f"{charter.DEFAULT_DIR}/{NOTE}")))
         elif how == "torn":
             rec.write_text('{"path": ')
         elif how == "no path":
-            rec.write_text("{}")
+            rec.write_text(json.dumps({k: v for k, v in json.loads(rec.read_text()).items()
+                                       if k != "path"}))
     elif how == "a link to the record":
         sup.note(wait_on(JOB))
         os.rename(rec, tmp_path / "rec.json")
         rec.symlink_to(tmp_path / "rec.json")
+    elif how == "a folder":
+        rec.mkdir()
+    else:
+        sup.note(wait_on(JOB))
+        assert sup.act() == wait_on(JOB)
+        if how == "another thread's":
+            rec.write_text(json.dumps(dict(json.loads(rec.read_text()), thread=T2)))
+        else:
+            uid = os.getuid()
+            monkeypatch.setattr(os, "getuid", lambda: uid + 1)
+    assert sup.act() is None
     assert sup.poll() is None and not sup.fx.queued
 
 
