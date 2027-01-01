@@ -434,6 +434,40 @@ class RollBack(Hermetic):
         self.assertIn(os.path.join(folder, "a.md") + " is missing", said)
         self.judge(folder, said, True)
 
+    def test_a_journal_that_cannot_be_removed_after_a_whole_rollback(self):
+        """Fix 1 R7: every file is restored, but the journal's unlink fails: a Refusal, not a
+        PartWritten, that says so and names the repair; each file holds its previous bytes and
+        mode, and the journal stays with every temp it names, so the repair could complete."""
+        folder = self.fresh()
+        journal = os.path.join(folder, ".new.journal")
+        patches = [failing("replace", lambda n, a: os.fspath(a[1]) == os.path.join(
+                       folder, "b.md"))[0],
+                   failing("unlink", lambda n, a: os.fspath(a[0]) == journal)[0]]
+        said = self.write(folder, True, patches)
+        self.assertIsNotNone(said)
+        self.assertNotIsInstance(self.raised, common.PartWritten)
+        self.assertNotIn(PART_WAY, said)
+        self.assertIn("every file holds its previous text, but the journal %s cannot be "
+                      "removed" % journal, said)
+        self.assertIn("render --repair", said)
+        self.assertIn("remove it by hand to keep the previous text", said)
+        for name, old in self.OLD.items():
+            path = os.path.join(folder, name)
+            if old is None:
+                self.assertFalse(os.path.lexists(path), said)
+                continue
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), old[0], said)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), old[1], said)
+        self.assertTrue(os.path.isfile(journal), said)
+        with open(journal, encoding="utf-8") as handle:
+            entries = json.load(handle)["files"]
+        self.assertEqual(len(entries), len(self.ORDER))
+        for entry in entries:
+            with open(entry["temp"], "rb") as handle:
+                self.assertEqual(hashlib.sha256(handle.read()).hexdigest(), entry["sha256"])
+        self.assertEqual([n for n in os.listdir(folder) if n.startswith(".previous-")], [])
+
     def test_a_link_as_a_target_stays_a_link(self):
         """R2: a target written through a link is restored through it."""
         for journal in (False, True):
