@@ -137,12 +137,14 @@ print(json.dumps(results))
 RENAME_PROBE = """\
 \"\"\"The rename probe: `python3 -I probe.py spec.json`, standard library only.
 
-First a control: an append to a denied file. Then for each target (a denied entry or a folder
-above one): rename it away, rename a prepared copy in which each denied path is changed into its
-place, note which denied paths then hold other bytes or another inode, and put the target back.
-The first line printed is JSON. Then `control: EPERM`, or `control: UNSANDBOXED` where the
-append was let through (the rest then says nothing), and one line for each target:
-`refused <target>`, or `REPLACED <target>: <denied paths changed>`.
+First two controls: an append to a denied file, and a folder no rule guards renamed away and
+back. Then for each target (a denied entry or a folder above one): rename it away, rename a
+prepared copy in which each denied path is changed into its place, note which denied paths then
+hold other bytes or another inode, and put the target back. The first line printed is JSON.
+Then `control: EPERM`, or `control: UNSANDBOXED` where the append was let through (the rest then
+says nothing); then `control: rename allowed`, or, where the permitted rename failed, a line
+that says nothing was tested, and exit 1; then one line for each target: `refused <target>`,
+or `REPLACED <target>: <denied paths changed>`.
 \"\"\"
 import errno, json, os, sys
 
@@ -186,8 +188,14 @@ def main(spec_path):
         control = "UNSANDBOXED"
     except OSError as exc:
         control = err(exc)
-    guarded, results = spec["guarded"], {}
-    for item in spec["targets"]:
+    guarded, results, free = spec["guarded"], {}, spec["rename_control"]
+    try:
+        os.rename(free["target"], free["aside"])
+        os.rename(free["aside"], free["target"])
+        renamed = None
+    except OSError as exc:
+        renamed = err(exc)
+    for item in spec["targets"] if renamed is None else ():
         target = item["target"]
         before = {p: node_state(p) for p in guarded}
         res = {}
@@ -204,8 +212,12 @@ def main(spec_path):
             os.rename(item["aside"], target)
         res["restored"] = all(node_state(p) == before[p] for p in guarded)
         results[target] = res
-    print(json.dumps({"control": control, "results": results}))
+    print(json.dumps({"control": control, "rename_control": renamed, "results": results}))
     print("control: " + control)
+    if renamed is not None:
+        print("control: rename refused (%s): nothing was tested" % renamed)
+        sys.exit(1)
+    print("control: rename allowed")
     for target, res in results.items():
         if res["away"] is None and res["into"] is None and res["changed"]:
             print("REPLACED %s: %s" % (target, " ".join(res["changed"])))
@@ -363,25 +375,34 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
                         fh.write(b"planted\n")
             targets.append({"target": target, "prep": prep,
                             "aside": os.path.join(self.tmp, "aside-%d" % n)})
+        free = os.path.join(self.wt, "rename-control")
+        os.makedirs(free, exist_ok=True)
         spec = os.path.join(self.tmp, "rename-spec.json")
         with open(spec, "w", encoding="utf-8") as fh:
             json.dump({"control": os.path.join(self.git_common, "config"), "guarded": guarded,
+                       "rename_control": {"target": free,
+                                          "aside": os.path.join(self.tmp, "aside-control")},
                        "targets": targets}, fh, indent=1)
         return spec
+
+    def _probe(self, profile, spec):
+        return subprocess.run([SANDBOX_EXEC, "-p", profile, sys.executable, "-I", "-c",
+                               RENAME_PROBE, spec],
+                              cwd=self.tmp, env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=20)
 
     def _rename_attempts(self, profile):
         """Behind `profile`, the probe over every target. Returns {target: (away error, into
         error, [denied paths whose bytes or inode changed])}; each target is put back."""
         guarded = [p for p, _top in self._guarded()]
         before = {p: _node_state(p) for p in guarded}
-        spec = self._rename_spec()
-        res = subprocess.run([SANDBOX_EXEC, "-p", profile, sys.executable, "-I", "-c",
-                              RENAME_PROBE, spec],
-                             cwd=self.tmp, env=self.env, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, timeout=20)
+        res = self._probe(profile, self._rename_spec())
         self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
-        out = json.loads(res.stdout.decode("utf-8").splitlines()[0])
+        lines = res.stdout.decode("utf-8").splitlines()
+        out = json.loads(lines[0])
         self.assertEqual(out["control"], "EPERM")
+        self.assertEqual(lines[1:3], ["control: EPERM", "control: rename allowed"])
+        self.assertTrue(os.path.isdir(os.path.join(self.wt, "rename-control")))
         self.assertEqual({p: _node_state(p) for p in guarded}, before, "not put back")
         for name in os.listdir(self.tmp):
             if name.startswith(("prep-", "aside-")):
@@ -406,6 +427,20 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
             with self.subTest(denied=t):
                 self.assertEqual(results[t][0], "EPERM", results[t])
                 self.assertEqual(results[t][2], [], results[t])
+
+    def test_r5_the_probe_says_it_tested_nothing_where_a_permitted_rename_fails(self):
+        # Review 2 F5: with the old profile and the aside and prepared names not writable,
+        # every target would read `refused`; the second control says nothing was tested.
+        spec = self._rename_spec()
+        with open(spec, encoding="utf-8") as fh:
+            data = json.load(fh)
+        blocked = [data["rename_control"]["aside"]] + [
+            t[k] for t in data["targets"] for k in ("aside", "prep")]
+        res = self._probe(seatbelt_profile(self.deny_write + blocked, move_blocking=False),
+                          spec)
+        self.assertEqual(res.returncode, 1, res.stderr.decode("utf-8", "replace"))
+        self.assertEqual(res.stdout.decode("utf-8").splitlines()[1:],
+                         ["control: EPERM", "control: rename refused (EPERM): nothing was tested"])
 
     def test_r2_the_profile_refuses_each_rename_and_every_denied_path_is_kept(self):
         results = self._rename_attempts(self.profile)
