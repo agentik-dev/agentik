@@ -181,6 +181,7 @@ class TurnsTest(LaunchCase):
 
         self.say("PromptSubmit", user_prompt="interrupted")
         self.say("PromptSubmit", user_prompt="write it")
+        self.say("PreToolUse", tool_name="launch-process")
         self.now += 5
         patch_meter(self.adapter.key, {"handover_state": "completed", "handed_over_at": self.now},
                     env=self.env, create=False)
@@ -194,6 +195,15 @@ class TurnsTest(LaunchCase):
         self.say("PromptSubmit", user_prompt="one thing more")
         self.now += 301
         self.assertEqual(state(), "working")
+        self.launch()
+        self.say("PromptSubmit", user_prompt="write it")
+        patch_meter(self.adapter.key, {"handover_state": "completed", "handed_over_at": self.now},
+                    env=self.env, create=False)
+        self.now += 5
+        self.say("PreToolUse", tool_name="view")
+        self.say("Stop")
+        self.now += 301
+        self.assertEqual(state(), "working", "this call began after the handover")
 
     def test_the_lists_stay_short(self):
         for _ in range(300):
@@ -719,12 +729,14 @@ class ReopenTest(HarnessBase):
         self.assertEqual(self.run_cli("session", "--host", "auggie", "--auto-rotate")[2], "", "named once")
         os.chdir(self.repo)
         dead("one", SID)
+        dead("older", SID)
         _auggie_host.write_log(self.home, os.getcwd(), FULL)
         os.environ["TEST_PLAN"] = json.dumps([{}, {}, {"handover": True},
                                               {"sid": "fresh", "total": 5, "lives": 0}])
         code, _, err = self.run_cli("session", "--host", "auggie", "--quiet-seconds", "0", "--reopen", SID)
         self.assertEqual((code, err), (0, ""))
-        self.assertNotIn("reopening", read_meter("auggie-one", os.environ))
+        for name in ("one", "older"):
+            self.assertNotIn("reopening", read_meter("auggie-" + name, os.environ))
 
     def test_reopen_starts_a_supervisor_on_the_conversation(self):
         _auggie_host.write_log(self.home, os.getcwd(), FULL)

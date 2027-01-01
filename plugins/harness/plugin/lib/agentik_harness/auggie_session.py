@@ -122,11 +122,11 @@ def at_rest(doc):
 
 
 def _rests_after_handover(doc, now):
-    """A turn that was interrupted may send no Stop and stays open for good. Where the turn that
-    recorded the handover has ended since, five minutes without an event end the wait for it."""
+    """An interrupted turn may send no Stop, and a refused call no end. Where a Stop has come since
+    the handover, five minutes without an event end the wait for what began before it."""
     last, since = doc.get("last_stop") or {}, doc.get("handed_over_at")
-    return (since is not None and not doc.get("tools") and not doc.get("unknown")
-            and last.get("at", 0) >= since and all(turn[1] < since for turn in doc.get("turns") or ())
+    return (since is not None and not doc.get("unknown") and last.get("at", 0) >= since
+            and all(began <= since for _, began in (doc.get("turns") or []) + (doc.get("tools") or []))
             and now - doc.get("event_at", now) >= IDLE_SECONDS)
 
 
@@ -447,13 +447,13 @@ def _alive(pid):
 
 def interrupted(cwd, env, term, chosen=None):
     """Name once each conversation of this checkout whose supervisor ended between its signal and the
-    next start. Returns the record of `chosen`, which this launch takes up and so does not name."""
-    here, root, mine = os.path.realpath(cwd), os.path.join(state_dir(env), "sessions"), None
+    next start. Returns the records of `chosen`, which this launch takes up and so does not name."""
+    here, root, mine = os.path.realpath(cwd), os.path.join(state_dir(env), "sessions"), []
     here = find_git_top(here) or here
     try:
         names = sorted(name for name in os.listdir(root) if name.startswith("auggie-"))
     except OSError:
-        return None
+        return mine
     for key in names:
         doc = auggie_meter.read_snapshot(os.path.join(root, key, "meter.json"))
         mark, folder, sid = doc.get("reopening"), doc.get("workspace"), doc.get("session_id")
@@ -462,7 +462,7 @@ def interrupted(cwd, env, term, chosen=None):
                 or _alive(doc.get("supervisor_pid"))):
             continue
         if sid == chosen:
-            mine = key
+            mine.append(key)
             continue
         term.err.write("The supervisor of Auggie conversation %s ended while it was being reopened. "
                        "To go on with it, start a supervisor on it:\n%s" % (sid, reopen_line(sid)))
@@ -487,7 +487,7 @@ class AuggieAdapter:
         self.reopened = None
         self.conversation = None
         self.carried = {}
-        self.before = None
+        self.before = []
         self.log = None
         self.signalled = False
         self.told = False
@@ -514,7 +514,7 @@ class AuggieAdapter:
         """The next client's arguments: the same conversation, with the request as its first prompt."""
         self.reopened = self.conversation = conversation
         self.expected = _digest(HANDOVER_REQUEST)
-        self.before = self.key
+        self.before = [self.key] if self.key else []
         kept = dict(doc)
         self.carried = {name: kept[name] for name in (
             "workspace", "model_id", "mark", "owner_turn_ids", "user_turns", "wakes")
@@ -527,7 +527,7 @@ class AuggieAdapter:
             flags, end = flags[:-1], ["--"]
         return flags + ["--session", log, HANDOVER_REQUEST] + end
 
-    def take_up(self, conversation, cwd, env, before=None):
+    def take_up(self, conversation, cwd, env, before=()):
         """`reopen` for the first client of a supervisor that the owner started on a conversation."""
         if not valid_conversation_id(conversation):
             raise ValueError("%r is not a conversation id" % conversation)
@@ -535,14 +535,13 @@ class AuggieAdapter:
         if log.path is None:
             raise ValueError("its log cannot be used: %s" % log.reason)
         args = self.reopen(conversation, log.path)
-        self.before = before
+        self.before = list(before)
         return args
 
     def started(self, supervisor):
         """The client runs, so the record before owes nobody a reopening."""
-        if self.before:
-            patch_meter(self.before, {"reopening": None}, env=supervisor.env, create=False)
-            self.before = None
+        while self.before:
+            patch_meter(self.before.pop(), {"reopening": None}, env=supervisor.env, create=False)
 
     def _look(self, supervisor, mark, child=None):
         """One look under the record's lock. `mark` changes the record where all holds. Returns the
