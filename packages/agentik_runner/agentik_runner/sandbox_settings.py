@@ -4,7 +4,9 @@
 remotes=...)` turns what the caller read (the union of the gate patterns of main's list and the
 worktree's, the worktree's tracked paths, the machine's state folder, the worktree's git
 directory, the common git directory and the worktree's remotes) into a `Compiled`: the settings
-document and the git configuration that blocks a push. It reads no file and runs no command;
+document and the git configuration: the block on each remote's push URL, then
+`repack.updateServerInfo=false`, since `<git_common_dir>/info` is denied and the server-info
+files serve a plain HTTP fetch alone. It reads no file and runs no command;
 the calls that touch the disk are `os.path.realpath`, so the document names real paths, and one
 `os.listdir` of `<git_common_dir>/worktrees`, which names the other registrations.
 The same inputs give the same bytes of `json.dumps(settings, sort_keys=True)`.
@@ -103,6 +105,9 @@ LINEGUARD_DENY = (
 # design/57 section 5.2 rule 5: each remote's push URL is one no transport takes.
 PUSHURL_KEY = "remote.%s.pushurl"
 PUSHURL_VALUE = "agentik-denies-push"
+# After the push block: git's own maintenance would write `info/refs` in the denied `info`
+# folder and print an error; the file serves a plain HTTP fetch alone.
+MAINTENANCE_CONFIG = (("repack.updateServerInfo", "false"),)
 
 LIST_REL = ".claude/edit-gates"
 # The worktree's git entry: a pointer file in a linked worktree, a folder in a checkout. A
@@ -285,7 +290,7 @@ def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
     bash = [r for _rule, rules in LINEGUARD_DENY for r in rules]
     reads = [r for p in deny_read for r in ("Read(/%s)" % p, "Read(/%s/**)" % p)]
     _place(settings, PERMISSIONS_DENY, bash + ["Edit(/%s)" % p for p in deny_write] + reads)
-    return Compiled(settings, _push_block(remotes))
+    return Compiled(settings, _push_block(remotes) + MAINTENANCE_CONFIG)
 
 
 def _push_block(remotes):

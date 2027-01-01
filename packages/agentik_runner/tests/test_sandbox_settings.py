@@ -289,12 +289,21 @@ class R4PermissionsDeny(Base):
 class R5PushBlock(Base):
     def test_r5_origin_by_default(self):
         self.assertEqual(self.compile().git_config,
-                         (("remote.origin.pushurl", "agentik-denies-push"),))
+                         (("remote.origin.pushurl", "agentik-denies-push"),
+                          ("repack.updateServerInfo", "false")))
 
     def test_r5_every_remote_passed(self):
         c = self.compile(remotes=("origin", "fork", "origin"))
         self.assertEqual(c.git_config, (("remote.fork.pushurl", "agentik-denies-push"),
-                                         ("remote.origin.pushurl", "agentik-denies-push")))
+                                         ("remote.origin.pushurl", "agentik-denies-push"),
+                                         ("repack.updateServerInfo", "false")))
+
+    def test_r5_the_server_info_update_is_off_with_no_remote(self):
+        # HQ's ruling on brief 3 item 4: `<common>/info` is denied, so git's own maintenance
+        # is told not to write `info/refs` there.
+        self.assertEqual(self.compile(remotes=()).git_config,
+                         (("repack.updateServerInfo", "false"),))
+        self.assertIn("repack.updateServerInfo", ss.__doc__)
 
     def test_r5_a_bad_remote_name_fails_closed(self):
         for bad in ("", "a b", "a\nb", 'a"b', "a\\b"):

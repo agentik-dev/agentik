@@ -298,6 +298,7 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
             git_dir=self.git_dir, git_common_dir=self.git_common,
         )
         self.settings = compiled.settings
+        self.git_config = compiled.git_config
         self.deny_write = compiled.settings["sandbox"]["filesystem"]["denyWrite"]
         self.profile = seatbelt_profile(self.deny_write)
 
@@ -510,13 +511,18 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self.assertNotEqual(self._git(self.wt, "rev-parse", "refs/heads/work").strip(), before)
         made = sorted(f for f in os.listdir(packs) if f.endswith(".pack"))
         self.assertTrue(made, "git's own maintenance did not run")
-        # Measured, not cured here: the repack's server-info update writes `C/info/refs`,
-        # and `C/info` is denied since hq ADR 157. That one line is all it prints; the
-        # entries of brief 3 add none. With `repack.updateServerInfo=false` nothing is printed.
+        # The control, without the compiled git configuration: the repack's server-info
+        # update writes `C/info/refs`, and `C/info` is denied (hq ADR 157). That one line is
+        # all it prints; the entries of brief 3 add none.
         self.assertEqual(res.stderr.decode("utf-8", "replace"),
                          "error: unable to update %s: Operation not permitted\n"
                          % os.path.join(self.git_common, "info", "refs"))
-        self._git(self.repo, "config", "repack.updateServerInfo", "false")
+        # With the compiled git configuration in the worker's environment, as a launcher
+        # would give it, the maintenance commit prints nothing.
+        self.env["GIT_CONFIG_COUNT"] = str(len(self.git_config))
+        for n, (key, value) in enumerate(self.git_config):
+            self.env["GIT_CONFIG_KEY_%d" % n] = key
+            self.env["GIT_CONFIG_VALUE_%d" % n] = value
         self._plant_loose_objects("17", 2, "second")
         self._change("e.txt")
         self._quiet_ok(["git", "commit", "-q", "-m", "e"])
