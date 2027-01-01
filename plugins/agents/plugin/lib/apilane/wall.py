@@ -19,12 +19,20 @@ all under it where it is a folder; read once by `lstat`, never followed; where i
 ends inside a `write` folder, its end by its real path gets the same rule, by what that end is,
 and each step of its reading inside a `write` folder, each folder on the way and each link of a
 chain, gets the path alone, so no step is moved, removed, replaced or repointed),
-then denies the secret roots under the home last, so a later rule keeps a secret root inside a
+then, by the move rule, denies the unlink of each `write` folder that holds a `.git` and of each
+folder above it that lies inside a `write` folder, by the path alone: the kernel asks it of a
+rename's and a swap's (`renamex_np`) source and of an `rmdir`, so none of them is moved, swapped
+or removed and no copy with another `.git` is put in its place, while what lies in each is still
+made, renamed and removed and its own mode and times are still set (measured, row
+s2-sandbox-parent-rename; after sandbox-runtime's move-blocking rules, Apache-2.0, which deny
+`file-write-create` too: here each such folder is there when the profile is built and cannot be
+taken away, so none is needed), then denies the secret roots under the home last, so a later rule keeps a secret root inside a
 re-allowed folder denied. The suite's state folders are denied before the `.git` rule, and what
 the lane handed that lies inside one (the run folder, its check's, the probe's) is opened again
 straight after, to the read or the write it was handed, with the metadata of the folders above a
 `write` one. So a shard writes its `write` folders and nothing else, for every type, and cannot
-repoint its worktree's link at another repository. `net="loopback"` denies the network and
+repoint its worktree's link at another repository, neither through `.git` nor by moving a folder
+that holds it. `net="loopback"` denies the network and
 re-allows loopback alone, so no request can leave the machine. `net="loopback:<port>"`, for a
 worker whose endpoint is on this machine, re-allows a TCP connect to that one port of 127.0.0.1
 and ::1 and nothing else: no other port, no listener of its own and no Unix socket; the
@@ -57,7 +65,9 @@ system list below (`_BWRAP_KEEP`); it binds back read-only what a CLI needs insi
 nix store, and a trust file that `/etc/ssl` links into `/var`), the `read` folders and the
 folder of the command's own path, and read-write the `write` folders, at their own paths, the
 shallower mount first, so a deeper one wins; a `write` folder's own `.git`, where one is there,
-is bound read-only over itself after the folder (the `.git` rule); and last it covers each
+is bound read-only over itself after the folder (the `.git` rule), and a mount point is not
+renamed or removed in its own namespace, so the worktree and its `.git` stay where they are;
+and last it covers each
 secret root a shard could still see by its real path, a folder by an empty one, a file by
 `/dev/null`. The secret roots are
 the list below and the platform's keyring. `net="loopback"` gives the command a network
@@ -74,7 +84,9 @@ What it does not hide, said once: the system list's folders (`/etc`, `/usr`, `/o
 bind does not stop a connect: one under `/usr`, `/opt`, `/etc`, `/snap` or the nix store, and
 one inside a `read` or `write` folder; under `net="all"` the resolver's own sockets in its folder
 and the host's abstract sockets; a plaintext secret inside a job dir; and a hard link inside a
-job dir to a file outside it. The emptied folders are writable inside and thrown away after.
+job dir to a file outside it; and, read from the source and not measured, the move of a folder
+that lies inside a `write` folder above a worktree, which is no mount point (the macOS move rule
+has no Linux twin). The emptied folders are writable inside and thrown away after.
 `contain` changes nothing here: the process namespace already holds the check's processes.
 """
 
