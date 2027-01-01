@@ -277,6 +277,7 @@ class Work:
     def __init__(self, chain, launch, checkout, thread, issued):
         self.cwd, self.directory = chain.cwd, launch.get("charter_dir")
         self.state, self.checkout, self.thread = chain.state, checkout, thread
+        self.unbound = launch.get("unattended") is True
         self.line = act(self.cwd, self.directory)
         self.idle = codex_wake.idle_turn(chain.home)
         self.count = Count(chain.home, launch, issued, self.idle, self.line)
@@ -287,7 +288,10 @@ class Work:
         `ended_at` is the last turn's end, refused turns left out, and `asked` the idle turn
         ready work was offered for last."""
         idle = self.idle
-        if waiter._spent(waiter._wakes(self.state, self.checkout, self.thread)["at"], now):
+        # An unattended chain's are held by the count alone: four an hour over all stages
+        # where a wake for ready work is among them (Session ADR 28, design/71 section 5).
+        if not self.unbound and waiter._spent(
+                waiter._wakes(self.state, self.checkout, self.thread)["at"], now):
             return None
         name = named(self.line)
         if (name and name not in waiter.used(self.state, self.checkout, self.thread)

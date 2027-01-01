@@ -405,3 +405,22 @@ def test_a_waiting_line_under_a_respawn_mark_alone_registers(sup, two):
     result()
     said = sup.poll()
     assert said and "waits for" in said and sup.sent()["ids"] == [JOB]
+
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
+def test_the_named_result_after_four_in_an_hour(sup, two, alone):
+    """Fix brief 4, item 5: stage 2, like stage 1, has no hourly bound in an unattended chain."""
+    from test_codex_offer import unattended
+    if alone:
+        unattended(sup)
+    result()
+    sup.note(wait_on(JOB))
+    now = time.time() + 100
+    f = waiter._wakes_file(state(), str(two[0].resolve()), T1)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"session": T1, "at": [now - 40, now - 30, now - 20, now - 10],
+                             "ids": []}))
+    said = sup.poll()
+    assert (said is not None and "waits for" in said) is alone
+    assert len(sup.fx.queued) == int(alone)

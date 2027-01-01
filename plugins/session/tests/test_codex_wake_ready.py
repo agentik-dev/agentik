@@ -492,3 +492,54 @@ def test_a_respawn_mark_with_words_is_read_as_before(sup):
     sup.note("RESPAWN: wait for the review", more="\nBuild the parser\n")
     assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == "RESPAWN: wait for the review"
     assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
+
+
+
+# ---- fix brief 4, item 5: an unattended chain has no hourly bound on wakes for lines ---------
+
+def test_unattended_one_ready_wake_among_four_holds_the_fifth_line(sup, two):
+    from test_codex_offer import unattended
+    a, b = two
+    unattended(sup)
+    at = sup.t0 + 30 * MIN
+    assert sup.woken(at)
+    for n in range(3):
+        send(b, a, f"word {n}")
+        assert "waiting line" in sup.poll(at=at + (n + 2) * 3 * MIN)
+        sup.accept(at + (n + 2) * 3 * MIN + 2)
+        sup.end(at + (n + 2) * 3 * MIN + 4)
+    send(b, a, "one more word")
+    assert len(waiter._wakes(state(), str(a.resolve()), T1)["at"]) == 4
+    assert sup.poll(at=at + 40 * MIN) is None and len(sup.fx.queued) == 4
+    assert sup.poll(at=at + 61 * MIN) and len(sup.fx.queued) == 5
+
+
+def test_unattended_four_lines_hold_ready_work_and_not_the_fifth_line(sup, two):
+    from test_codex_offer import unattended
+    a, b = two
+    unattended(sup)
+    for n in range(4):
+        send(b, a, f"word {n}")
+        assert "waiting line" in sup.poll(at=sup.t0 + (n + 2) * MIN)
+        sup.accept(sup.t0 + (n + 2) * MIN + 2)
+        sup.end(sup.t0 + (n + 2) * MIN + 4)
+    assert len(waiter._wakes(state(), str(a.resolve()), T1)["at"]) == 4     # the record is whole
+    assert "four wakes" in sup.poll(at=sup.t0 + 50 * MIN)    # the fifth would be stage 3's
+    assert len(sup.fx.queued) == 4
+    send(b, a, "one more word")
+    assert "waiting line" in sup.poll(at=sup.t0 + 51 * MIN) and len(sup.fx.queued) == 5
+
+
+def test_unattended_the_fifth_named_result_in_an_hour(sup, two):
+    from test_codex_offer import unattended
+    from test_codex_wake_named import wait_on
+    a, b = two
+    unattended(sup)
+    for n in range(4):
+        send(b, a, f"word {n}")
+        assert "waiting line" in sup.poll(at=sup.t0 + (n + 2) * MIN)
+        sup.accept(sup.t0 + (n + 2) * MIN + 2)
+        sup.end(sup.t0 + (n + 2) * MIN + 4)
+    result()
+    sup.note(wait_on(JOB))
+    assert "waits for" in sup.poll(at=sup.t0 + 7 * MIN) and len(sup.fx.queued) == 5

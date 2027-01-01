@@ -111,6 +111,15 @@ def _work(launch, work):
         raise ValueError("this launch did not opt in to wakes for its work")
 
 
+def _unattended(chain) -> bool:
+    """Whether this launch's `launch.json` holds `unattended: true`; where it cannot be read,
+    the launch is held as an attended one is."""
+    try:
+        return codex_chain._launch(chain.home, chain.gen, chain.cwd).get("unattended") is True
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def digest(name, launch, idle) -> str:
     raw = json.dumps([launch_id(name, launch), idle["thread"], idle["turn"]])
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -259,16 +268,17 @@ def limited(limits) -> bool:
     return False
 
 
-def messages(state, cwd, thread, env, now):
+def messages(state, cwd, thread, env, now, unbound=False):
     """(checkout, ids, the box's names) of the lines that wake `thread` now, by the test the
     Claude waiter uses (Session ADR 28), the lines any standing session was woken for left
-    out; None for none or where its bound of wakes in an hour is spent."""
+    out; None for none or where its bound of wakes in an hour is spent. An `unbound` launch,
+    an unattended chain's, has no such bound (ADR 28, design/71 section 5)."""
     from . import lines, waiter
     checkout = lines.own_checkout(cwd)
     payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
     if not checkout or lines.taker(payload, env) != checkout:
         return None
-    if waiter._spent(waiter._wakes(state, checkout, thread)["at"], now):
+    if not unbound and waiter._spent(waiter._wakes(state, checkout, thread)["at"], now):
         return None
     ready, rest, here = waiter.due(state, checkout, thread, now,
                                    waiter.used(state, checkout, thread))
@@ -349,7 +359,8 @@ class Offers:
             return None     # section 5: another sender is between its read and its record
         try:
             try:
-                found = messages(chain.state, chain.cwd, thread, chain.env, now)
+                found = messages(chain.state, chain.cwd, thread, chain.env, now,
+                                 unbound=_unattended(chain))
                 stage, work = 1, None
                 if self.work:
                     work, stage, found = self._work(chain, record, thread, checkout, found, now)

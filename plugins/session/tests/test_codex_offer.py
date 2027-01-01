@@ -388,3 +388,29 @@ def test_a_whole_wake_with_no_acceptance_is_still_a_failed_hook(sup, two, tmp_pa
     assert sup.record.wakes_seen == {sup.sent()["digest"]}
     assert "a hook failed" in sup.poll()
     assert sup.offers.deaf is not None
+
+
+
+def unattended(s):
+    """The launch as an unattended chain writes it."""
+    s.doc["unattended"] = True
+    (s.home / "launch.json").write_text(json.dumps(s.doc))
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
+def test_the_fifth_line_in_an_hour(sup, two, alone):
+    """Fix brief 4, item 5: Session ADR 28 sets no limit on an unattended chain's wakes for lines."""
+    a, b = two
+    if alone:
+        unattended(sup)
+    now = time.time() + 120
+    f = waiter._wakes_file(state(), str(a.resolve()), T1)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"session": T1, "at": [now - 3000, now - 2000, now - 1000, now - 10],
+                             "ids": []}))
+    send(b, a)
+    said = sup.poll()
+    assert (said is not None and "1 waiting line" in said) is alone
+    assert len(sup.fx.queued) == int(alone)
+    if alone:
+        assert len(waiter._wakes(state(), str(a.resolve()), T1)["at"]) == 5
