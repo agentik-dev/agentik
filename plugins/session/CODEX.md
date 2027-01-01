@@ -253,10 +253,8 @@ Textual `agentik session status --host codex` and the configured footer count
 open file requests, including opened ones, plus waiting texts and reply notices.
 These counts never claim a message. With trusted hooks, Codex can receive
 messages and gate results on a prompt. An idle Codex session does not wake
-for new messages while `session.wake.codex` is off, as it ships. Where a wake
-starts a turn, the message that woke it is shown with the wake's prompt, already
-taken from the inbox. A missing registration cannot tell whether an unregistered
-terminal is running.
+for new messages while `session.wake.codex` is off, as it ships. A missing
+registration cannot tell whether an unregistered terminal is running.
 
 The `agentik session line show ID` receipt is optional for a reply. If the
 receipt cannot be written, the command still prints the pointer JSON on stdout,
@@ -277,6 +275,11 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
   else is not ready. With `--wake-work`, each start's text tells the session to open the Next act
   with `READY:` only where the work can go on with no answer, no result and no one to wait for, and
   else with `WAITING`, as `agentik session rules` has it.
+
+Where a wake starts a turn, the prompt hook shows the oldest waiting message with the wake's
+prompt, or the reply or gate result it waits for, and marks it taken: a text or a reply then leaves
+the inbox, and a request stays listed as taken. Any others stay in the inbox. The wake's text says
+so, and says to close each line with `agentik session line close ID --as done` once it is done.
 
 A session is woken only for the charter it opened in this start. Under `--wake-work`, `charter open`
 in the session's own thread writes one more row in the charter's table, `chain`: digests that
