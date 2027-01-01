@@ -239,3 +239,65 @@ def test_session_says_what_harness_places(host):
         assert not cli._harness_places(host, words), words
     for words in NAMES_NONE:
         assert cli._harness_places(host, words), words
+
+
+@pytest.mark.parametrize("host", ["agy", "auggie"])
+def test_the_dry_run_shows_the_start_prompt_that_goes(place, host):
+    start = ["agentik-harness", "session", "--driver", host, "--auto-rotate"]
+
+    def dry(*options):
+        rc, out, err, got = place.run(host, "-n", *options, **{START: "the caller's"})
+        assert rc == 0 and got is None
+        return shlex.split(out), err
+
+    assert dry() == ([f"{START}={PROMPT}", *start], "")
+    assert dry("--", "--model", "m") == ([f"{START}={PROMPT}", *start, "--", "--model", "m"], "")
+    for own in NAMES_WORK:
+        assert dry("--", *own)[0] == start + ["--", *own]
+    place.configure('"-x"')
+    words, err = dry()
+    assert words == start and "starts with a dash" in err
+    place.configure("null")
+    place.sittings.rmdir()
+    words, err = dry()
+    assert words == start and NOT_SENT in err
+    assert dry("--", "mine")[1] == ""
+
+
+def test_a_styled_dry_run_says_the_prompt_goes_and_keeps_its_text_out(place):
+    styled = ["-n", "--style", "design"]
+    rc, out, err, _ = place.run("agy", *styled)
+    assert rc == 0 and out.rstrip().endswith(" prompt=run.prompt") and PROMPT not in out + err
+    assert "prompt=" not in place.run("agy", *styled, "--", "-i", "mine")[1]
+    place.sittings.rmdir()
+    _, out, err, _ = place.run("agy", *styled)
+    assert "prompt=" not in out and NOT_SENT in err
+
+
+@pytest.mark.parametrize("host", ["agy", "auggie"])
+def test_preview_names_the_charter_where_the_prompt_goes(place, host):
+    def look(rc=0):
+        code, out, err, got = place.run(host, "--preview")
+        assert (code, err, got) == (rc, "", None)
+        return json.loads(out)
+
+    empty = look()
+    assert empty["source"] == "charter" and empty["charter"] is None
+    assert "No charter found" in empty["next"] and empty["blockers"] == []
+    note = place.sittings / "2026-12-01-1.md"
+    note.write_text("# Sitting 2026-12-01-1: demo, preview\n"
+                    "| goal | check |\n| budget | 1 |\n| pin | here |\n"
+                    "| window | 100 |\n| agents | one |\n"
+                    "## Done-ness\n## Handover\n## Next act\nRESPAWN: check output\n")
+    sent = look()
+    assert sent["source"] == "charter" and Path(sent["charter"]) == note.resolve()
+    assert sent["readiness"] == "unknown" and sent["rotation"] == "delegated"
+    assert sent["profile"] is None and sent["next"].startswith("Check the installed Harness driver")
+    place.configure('"-x"')
+    refused = look()
+    assert refused["source"] == "driver" and refused["charter"] is None
+    assert refused.keys() == sent.keys()
+    place.configure("null")
+    note.unlink()
+    place.sittings.rmdir()
+    assert look()["source"] == "driver"

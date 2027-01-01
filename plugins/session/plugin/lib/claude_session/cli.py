@@ -2649,14 +2649,15 @@ def cmd_style(args) -> int:
     return 0
 
 
-def _style_preview(args, env, role, mode):
+def _style_preview(args, env, role, mode, prompt=False):
     from . import styles
     try:
         selected = styles.resolve(args.style, os.getcwd(), env)
     except styles.StyleError as exc:
         _die(str(exc), 2)
     print(f"host={args.host} role={role} mode={mode} style={selected.name} "
-          f"version={selected.version} sources={','.join(selected.sources)}")
+          f"version={selected.version} sources={','.join(selected.sources)}"
+          + (" prompt=run.prompt" if prompt else ""))
     return 0
 
 
@@ -2897,8 +2898,11 @@ def _run_harness(args) -> int:
     env = dict(os.environ)
     env.pop(HARNESS_PROMPT, None)
     prompt, unsent = harness_prompt(host, os.getcwd(), env)
-    if not _harness_places(host, args.claude_args):
+    places = _harness_places(host, args.claude_args)
+    if not places:
         unsent = None
+    if unsent and args.dry_run:
+        print(unsent, file=sys.stderr)
     if style:
         from . import style_args
         try:
@@ -2906,11 +2910,12 @@ def _run_harness(args) -> int:
         except ValueError as exc:
             _die(str(exc), 2)
         if args.dry_run:
-            return _style_preview(args, env, "driver", mode)
+            return _style_preview(args, env, "driver", mode, places and prompt is not None)
     elif args.claude_args:
         argv.extend(["--", *args.claude_args])
     if args.dry_run:
-        print(shlex.join(argv))
+        sent = f"{HARNESS_PROMPT}={shlex.quote(prompt)} " if places and prompt is not None else ""
+        print(sent + shlex.join(argv))
         return 0
 
     if preview.delegated_inside_session(env):
@@ -2973,13 +2978,17 @@ def cmd_run(args, extra_env=None, writes=True) -> int:
         cwd = os.getcwd()
         try:
             starter = host == "claude" and run_starter(cwd, env)
-            section = {} if host in ("agy", "auggie") else _codex_session(cwd, env)
+            # Harness owns the other settings of its two hosts: they are read for the prompt alone.
+            delegated = host in ("agy", "auggie")
+            sends = delegated and harness_prompt(host, cwd, env)[0] is not None
+            section = _codex_session(cwd, env) if sends or not delegated else {}
         except resolver.ResolveError as exc:
             _die(f"{RUN}: {exc}", 2)
         directory = _run_charter_dir(section)
         automatic = host == "claude" and not starter and not briefs and directory is not None
-        report = preview.inspect(host, cwd, env, section.get("profile"), directory,
-                                 starter, run=section.get("run"), brief=briefs[0] if briefs else None,
+        report = preview.inspect(host, cwd, env, None if delegated else section.get("profile"),
+                                 directory, starter, run=section.get("run"),
+                                 brief=briefs[0] if briefs else None, prompt_sent=sends,
                                  prompt_withheld=automatic and not agentik_setup(cwd),
                                  no_input=args._ux_flags.get("no_input", False))
         print(plug.dumps(report))
