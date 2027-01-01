@@ -418,3 +418,80 @@ class LogCountTest(HarnessBase):
                         {"usage": {"total_tokens": 5}}, {"totalTokens": 5}):
             with self.subTest(message=message):
                 self.assertEqual(self.read(json.dumps({"message": message})), (None, "invalid session log"))
+
+
+class HostMeterTest(HarnessBase):
+    """What follows from the log's count, through the hook command and in the host's own shapes."""
+    SID = _auggie_host.SID
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        self.cache = Path(self.state) / ("agentik-harness/statusline/auggie-%s.json" % self.SID)
+
+    def hook(self, event, total=None, **fields):
+        if total is not None:
+            _auggie_host.write_log(self.home, self.repo, total)
+        if event == "PromptSubmit":
+            fields.setdefault("user_prompt", "Name the next step.")
+        sent = json.dumps(_auggie_host.payload(self.repo, **fields))
+        with mock.patch("sys.stdin", io.StringIO(sent)):
+            rc, out, err = self.run_cli("hook", "--host", "auggie", event)
+        self.assertEqual(rc, 0, err)
+        return json.loads(out)
+
+    def launch(self):
+        adapter = AuggieAdapter([])
+        supervisor = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.prepare(supervisor)
+        os.environ.update(supervisor.child_env())
+
+    def test_the_line_shows_the_numeric_meter(self):
+        self.assertIn("missing session log", self.hook("SessionStart")["systemMessage"])
+        for supervised in (False, True):
+            with self.subTest(supervised=supervised), mock.patch.dict(os.environ):
+                if supervised:
+                    self.launch()
+                for event in ("SessionStart", "PromptSubmit", "Stop"):
+                    reply = self.hook(event, 6675)
+                    self.assertIn("[meter: 6675 / 140000 (5%)]", reply["systemMessage"])
+                    self.assertNotIn("hookSpecificOutput", reply)
+                    self.assertEqual(json.loads(self.cache.read_text())["estimated_tokens"], 6675)
+
+    def test_the_marks_at_the_settings_percentages(self):
+        for config, steps in ((None, ((111999, None), (112000, "CHECKPOINT"), (125999, "CHECKPOINT"),
+                                      (126000, "RESPAWN"))),
+                              ("context:\n  checkpoint_pct: 0.4\n  respawn_pct: 0.6\n",
+                               ((55999, None), (56000, "CHECKPOINT"), (83999, "CHECKPOINT"),
+                                (84000, "RESPAWN")))):
+            if config:
+                self.write(os.path.join(self.repo, ".agentik/config.yaml"), config)
+            for total, mark in steps:
+                for event in ("SessionStart", "PromptSubmit"):
+                    with self.subTest(config=config, total=total, event=event):
+                        reply = self.hook(event, total)
+                        self.assertIn("[meter: %d / 140000" % total, reply["systemMessage"])
+                        self.assertEqual(json.loads(self.cache.read_text())["mark"], mark or "OK")
+                        if mark is None:
+                            self.assertNotIn("hookSpecificOutput", reply)
+                            continue
+                        self.assertIn(mark, reply["systemMessage"])
+                        self.assertEqual(reply["hookSpecificOutput"]["hookEventName"], event)
+                        self.assertIn("reached " + mark, reply["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_helper_writes_no_reading(self):
+        for supervised in (False, True):
+            for child, role in (({"agent_id": "helper"}, "driver"), ({"parent_session_id": self.SID}, "driver"),
+                                ({}, "worker")):
+                with self.subTest(supervised=supervised, child=child, role=role), mock.patch.dict(os.environ):
+                    if supervised:
+                        self.launch()
+                    self.hook("PromptSubmit", 6675)
+                    before = self.cache.read_bytes()
+                    os.environ["AGENTIK_ROLE"] = role
+                    for event in ("SessionStart", "PromptSubmit", "Stop"):
+                        reply = self.hook(event, 139999, **child)
+                        self.assertNotIn("[meter:", reply["systemMessage"])
+                        self.assertNotIn("hookSpecificOutput", reply)
+                    self.assertEqual(self.cache.read_bytes(), before)
