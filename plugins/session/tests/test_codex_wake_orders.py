@@ -68,7 +68,7 @@ class World:
     def tick(self):
         """One look of the supervisor's watch."""
         self.now += TICK
-        self.record.skip = self.offers.skipped(self.w.home)
+        self.record.skip = lambda: self.offers.skipped(self.w.home)
         self.record.read()
         if self.record.turn_open:
             self.offers.busy()

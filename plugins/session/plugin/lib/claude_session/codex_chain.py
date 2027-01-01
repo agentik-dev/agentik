@@ -808,7 +808,7 @@ class Chain:
                     self._once("missing", f"{missing}; still looking while Codex runs")
                     continue
             if offers is not None:
-                record.skip = offers.skipped(self.home)
+                record.skip = lambda: offers.skipped(self.home)
             why = self._read_record(record)
             if why is not None:
                 continue

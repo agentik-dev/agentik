@@ -185,11 +185,27 @@ def offer(state, name, gen, cwd, issued):
     return dict(idle, digest=tag, text=f"{PREFIX}{TEXT} [agentik wake {tag}]")
 
 
+REFUSALS = 20       # the refused turns kept on disk; the supervisor keeps each one it has read
+
+
 def _refuse(folder, tag, reason, turn):
-    doc = {"digest": tag, "reason": reason, "at": time.time(),
-           "turn": turn if isinstance(turn, str) and _ID.match(turn) else None}
+    """The last refusal, with the turns of those before it: each is no ended turn. `turn` alone is
+    what a supervisor begun before an update of these hooks reads."""
+    turns, turn = refused_turns(folder), turn if isinstance(turn, str) and _ID.match(turn) else None
+    turns = [t for t in turns if t != turn] + [turn] * (turn is not None)
+    doc = {"digest": tag, "reason": reason[:120], "at": time.time(), "turn": turn,
+           "turns": turns[-REFUSALS:]}
     with suppress(OSError, ValueError):
         store.write_private(folder / REFUSED, json.dumps(doc))
+
+
+def refused_turns(folder) -> list:
+    """The turns refused wakes began, the newest last; [] where they cannot be read."""
+    with suppress(OSError, ValueError, RecursionError):
+        turns = (read_json(folder / REFUSED) or {}).get("turns")
+        if isinstance(turns, list):
+            return [t for t in turns if isinstance(t, str) and _ID.match(t)]
+    return []
 
 
 def _offered(folder, tag) -> dict:
@@ -205,9 +221,8 @@ def _ran_since(env, folder, thread, at) -> bool:
     path = codex_record.by_thread(codex_record.sessions(env), thread)
     if path is None or type(at) not in (int, float):
         raise ValueError("this session's record cannot be found")
-    record, refused = codex_record.Reader(path), read_json(folder / REFUSED) or {}
-    if isinstance(refused.get("turn"), str):
-        record.skip = {refused["turn"]}
+    record = codex_record.Reader(path)
+    record.skip = lambda: refused_turns(folder)
     ended = record.read().ended_at
     return ended is not None and ended > at
 
@@ -332,7 +347,7 @@ class Offers:
         self.not_before = 0.0
         self.deaf = None            # the idle turn of a wake a hook let through, else None
         self.refused = set()        # the turns refused wakes began
-        self.seen = False           # the record held the offer's digest before it was sent
+        self.before = None          # the refusal on disk when the offer out was sent
         self.ended = None           # the record's last ended turn at the offer out
         self.lost = None            # a lost offer: its turn, at, ended, and whether the one more
         #                             for that idle turn is spent
@@ -343,12 +358,9 @@ class Offers:
         """The watch saw a turn open."""
         self.last = None
 
-    def skipped(self, home):
-        """The turns refused wakes began, for the record's reader to leave out."""
-        with suppress(OSError, ValueError, RecursionError):
-            doc = read_json(home / REFUSED)
-            if doc and isinstance(doc.get("turn"), str) and _ID.match(doc["turn"]):
-                self.refused.add(doc["turn"])
+    def skipped(self, home) -> set:
+        """Every turn a refused wake began, for the record's reader to leave out."""
+        self.refused.update(refused_turns(home))
         return self.refused
 
     def poll(self, chain, record, now):
@@ -411,9 +423,11 @@ class Offers:
             if not waiter.record(chain.state, checkout, thread, now, ids, here):
                 return None
             try:
-                # A late copy may be accepted just now: its record is this offer's too.
-                for old in (REFUSED,) if lost else (ACCEPTED, REFUSED):
-                    (chain.home / old).unlink(missing_ok=True)
+                # A late copy may be accepted just now: its record is this offer's too. The last
+                # refusal stays, since one written just now names a turn that did not run.
+                if not lost:
+                    (chain.home / ACCEPTED).unlink(missing_ok=True)
+                self.before = self._found(chain.home, REFUSED)
                 store.write_private(chain.home / OFFER, json.dumps(sent))
             except OSError:
                 self._give_back(chain, sent)
@@ -421,7 +435,7 @@ class Offers:
         finally:
             os.close(held)
         self.sent, self.quiet, self.late = sent, 0.0, None
-        self.seen, self.ended = sent["digest"] in record.wakes_seen, record.ended_at
+        self.ended = record.ended_at
         if lost:
             lost["spent"] = True
         if not chain.fx.queue(thread, wake["text"]):
@@ -482,7 +496,7 @@ class Offers:
             self.sent, self.took = None, sent
             return "the wake was accepted"
         refused = self._found(chain.home, REFUSED)
-        if refused and refused.get("digest") == sent["digest"]:
+        if refused and refused != self.before and refused.get("digest") == sent["digest"]:
             # The state moved first: its line stays eligible, for one more offer a minute on,
             # where this was not the second after a lost one, whose other copy may still come.
             more = ("no more offers for this idle turn" if self._last()
@@ -490,7 +504,7 @@ class Offers:
             self._give_back(chain, sent)
             self.sent, self.late, self.not_before = None, sent, now + AGAIN
             return f"the wake was refused ({str(refused.get('reason'))[:120]}); {more}"
-        if sent["digest"] in record.wakes_seen and not self.seen:
+        if any(turn["wake"] == sent["digest"] for turn in record.woke):
             # The host let the prompt through without the hook's acceptance.
             self._give_back(chain, sent)
             self.sent, self.deaf = None, sent["turn"]

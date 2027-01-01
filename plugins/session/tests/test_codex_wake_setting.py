@@ -59,7 +59,7 @@ def test_off_nothing_is_written_offered_or_refused(box):
                             home=w.home, _capped=lambda now: False,
                             fx=SimpleNamespace(input_idle=lambda: float("inf"),
                                                queue=lambda *a: 1 / 0))
-    record = SimpleNamespace(meta={"id": "t"}, limits=None, wakes_seen=set())
+    record = SimpleNamespace(meta={"id": "t"}, limits=None, woke=[])
     offers = codex_wake.Offers(w.env[codex_wake.LAUNCH_VAR])
     assert offers.poll(chain, record, time.time() + 120) is None
     assert not (w.home / "wake-offer.json").exists()
@@ -82,7 +82,7 @@ def _recorded(w, text, turn="turn-2"):
     """The refusal alone is written: the marker stands, and the turn it began is no ended turn."""
     doc = w.refused()
     return (w.marker.exists() and not (w.home / "wake-accepted.json").exists()
-            and doc["digest"] in text and doc["turn"] == turn and "off" in doc["reason"]
+            and doc["digest"] in text and doc["turns"] == [turn] and "off" in doc["reason"]
             and codex_wake.Offers(None).skipped(w.home) == {turn})
 
 

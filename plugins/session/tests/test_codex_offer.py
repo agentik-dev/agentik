@@ -53,7 +53,7 @@ class Sup:
         self.thread = thread
         self.idle(turn)
         self.offers = codex_wake.Offers(codex_wake.launch_id(name, self.doc))
-        self.record = SimpleNamespace(meta={"id": thread}, wakes_seen=set(), ended_at=None,
+        self.record = SimpleNamespace(meta={"id": thread}, woke=[], ended_at=None,
                                       limits={"primary": FIVE, "secondary": WEEK})
 
     def idle(self, turn):
@@ -358,7 +358,7 @@ def test_refused_keeps_the_lines_for_one_more_offer_a_minute_on(sup, two):
     t0 = time.time() + 120
     assert sup.poll(at=t0)
     (sup.home / "wake-refused.json").write_text(json.dumps(
-        {"digest": sup.sent()["digest"], "reason": "a STOP file is present", "turn": "turn-9"}))
+        {"digest": sup.sent()["digest"], "reason": "a STOP file is present", "turns": ["turn-9"]}))
     assert "refused" in sup.poll(at=t0 + 2)
     assert lid not in waiter._wakes(state(), str(a.resolve()), T1)["ids"]
     assert sup.offers.skipped(sup.home) == {"turn-9"}             # left out of the ended turns
@@ -372,12 +372,18 @@ def test_a_hook_that_let_the_wake_through(sup, two):
     a, b = two
     send(b, a)
     assert sup.poll()
-    sup.record.wakes_seen.add(sup.sent()["digest"])
+    let_through(sup)
     assert "a hook failed" in sup.poll()
     send(b, a, "another word")
     assert sup.poll() is None and len(sup.fx.queued) == 1          # deaf in this launch
     sup.idle("turn-2")                                             # a Stop hook ran
     assert sup.poll() and len(sup.fx.queued) == 2
+
+
+def let_through(sup, turn="turn-8", how="clean"):
+    """The record of a turn the wake out began with no word of its hook."""
+    sup.record.woke.append({"turn": turn, "at": time.time(), "how": how,
+                            "wake": sup.sent()["digest"]})
 
 
 def used(sup):
@@ -390,7 +396,8 @@ def accept(sup):
 
 def refuse(sup, turn="turn-9"):
     (sup.home / "wake-refused.json").write_text(json.dumps(
-        {"digest": sup.sent()["digest"], "reason": "the idle turn has passed", "turn": turn}))
+        {"digest": sup.sent()["digest"], "reason": "the idle turn has passed", "turns": [turn],
+         "at": time.time()}))
 
 
 def lose(sup, how, at):
@@ -549,7 +556,7 @@ def test_a_hook_that_failed_gives_the_line_back(sup, two):
     a, b = two
     send(b, a)
     assert sup.poll()
-    sup.record.wakes_seen.add(sup.sent()["digest"])
+    let_through(sup)
     said = sup.poll()
     assert "a hook failed" in said and "given back" in said and used(sup) == set()
     assert sup.poll() is None                          # deaf until a Stop hook is seen to work
@@ -557,53 +564,177 @@ def test_a_hook_that_failed_gives_the_line_back(sup, two):
     assert sup.poll() and len(sup.fx.queued) == 2
 
 
-def test_a_refused_copy_in_the_record_is_no_failed_hook(sup, two):
-    """The record holds the refused prompt's text; the next offer on that marker has its digest."""
+# The record's lines of a prompt, as Codex 0.180 writes them (live run 3) and as the versions
+# before did; every ID here is made up.
+TURN = "01a2d1c2-0000-7000-8000-{:012d}"
+
+
+def message_line(t, text, turn):
+    return {"timestamp": iso(t), "type": "event_msg", "payload": {
+        "type": "item_completed", "thread_id": T1, "turn_id": turn,
+        "item": {"type": "UserMessage", "id": "item-1", "client_id": "client-1",
+                 "content": [{"type": "text", "text": text, "text_elements": []}]}}}
+
+
+def response_line(t, text):
+    return {"timestamp": iso(t), "type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+
+
+def iso(t):
+    from test_codex_chain import _iso
+    return _iso(t)
+
+
+def old_message_line(t, text, turn):
+    from test_codex_chain import user_message
+    return user_message(t, text)
+
+
+FORMS = pytest.mark.parametrize("form", [message_line, old_message_line], ids=["0.180", "before"])
+CUT = {"message": "We're currently experiencing high demand.",
+       "codex_error_info": "internal_server_error"}
+
+
+class Record:
+    """A record on disk, turn by turn, and the product's reader of it."""
+
+    def __init__(self, tmp_path, form=message_line):
+        from claude_session import codex_record
+        from test_codex_chain import meta_line
+        self.path, self.form, self.t = tmp_path / "rollout.jsonl", form, time.time() - 4000
+        self.write(meta_line(T1, str(tmp_path), self.t))
+        self.reader, self.n = codex_record.Reader(self.path), 0
+
+    def write(self, *events):
+        with self.path.open("a") as f:
+            f.write("".join(json.dumps(e) + "\n" for e in events))
+
+    def event(self, kind, **more):
+        self.write({"timestamp": iso(self.t), "type": "event_msg", "payload": {"type": kind, **more}})
+
+    def begin(self, *texts):
+        self.n, self.t = self.n + 1, self.t + 10
+        turn = TURN.format(self.n)
+        self.event("task_started", turn_id=turn)
+        for text in texts:
+            self.write(response_line(self.t, text), self.form(self.t, text, turn))
+        return turn
+
+    def end(self, turn, how="clean"):
+        self.t += 1
+        if how == "interrupted":
+            self.event("turn_aborted", turn_id=turn, reason="interrupted")
+        else:
+            self.event("task_complete", turn_id=turn, last_agent_message=None,
+                       error=CUT if how == "error" else None)
+        return {"turn": turn, "at": pytest.approx(self.t, abs=0.002), "how": how, "wake": None}
+
+
+def wake_text(tag, text=None):
+    return f"{codex_wake.PREFIX}{text or codex_wake.TEXT} [agentik wake {tag}]"
+
+
+@FORMS
+@pytest.mark.parametrize("how", ["clean", "error", "interrupted"])
+def test_the_reader_keeps_the_last_turn_and_the_last_with_a_prompt(tmp_path, form, how):
+    """Brief 12, item 2: of each its ID, when it ended and how; a compaction holds no prompt."""
+    rec = Record(tmp_path, form)
+    assert rec.reader.read().last is None and rec.reader.asked is None
+    first = rec.end(rec.begin("start", "and one more word"), how)
+    r = rec.reader.read()
+    assert r.last == r.asked == first and r.woke == []
+    compaction = rec.end(rec.begin())
+    r = rec.reader.read()
+    assert r.last == compaction and r.asked == first and r.turns_ended == 2
+    rec.begin("lost: its end never came")
+    last = rec.end(rec.begin())
+    r = rec.reader.read()
+    assert r.last == last and r.asked == first
+
+
+@FORMS
+def test_the_reader_knows_a_turn_a_wake_began(tmp_path, form):
+    """By the wake's whole text as the turn's first prompt; the owner's word after it, or an edited
+    copy, changes nothing. Live run 3 wrote the 0.180 form alone."""
+    rec = Record(tmp_path, form)
+    one, two, three = "a" * 64, "b" * 64, "c" * 64
+    woken = dict(rec.end(rec.begin(wake_text(one), "the owner's word")), wake=one)
+    old = dict(rec.end(rec.begin(wake_text(two, BEFORE)), "error"), wake=two)
+    rec.end(rec.begin("the owner's word", wake_text(three)))
+    rec.end(rec.begin(wake_text(three).replace("end the turn.", "end the turn, and say so.")))
+    assert rec.reader.read().woke == [woken, old] and rec.reader.asked["wake"] is None
+
+
+def test_a_message_of_two_parts_is_no_wake(tmp_path):
+    rec = Record(tmp_path)
+    turn = rec.begin()
+    line = message_line(rec.t, wake_text("a" * 64), turn)
+    line["payload"]["item"]["content"].append({"type": "text", "text": "and this"})
+    rec.write(line)
+    rec.end(turn)
+    assert rec.reader.read().woke == [] and rec.reader.asked["turn"] == turn
+
+
+@FORMS
+def test_a_launchs_record_is_known_by_either_form(tmp_path, form):
+    from claude_session import codex_record
+    rec = Record(tmp_path, form)
+    rec.write(form(rec.t, "start [agentik chain x]", TURN.format(1)))
+    assert codex_record.tagged(rec.path, "[agentik chain x]") is True
+    assert codex_record.tagged(rec.path, "[agentik chain y]") is False
+
+
+def test_every_refused_turn_is_left_out(sup, tmp_path):
+    """Findings 8 and 9: two refusals between two looks, and one written after the record was last
+    read and before its turn's end."""
+    rec = Record(tmp_path)
+    rec.reader.skip = lambda: sup.offers.skipped(sup.home)
+    first = rec.end(rec.begin("start"))
+    assert rec.reader.read().turns_ended == 1
+    for tag in ("a" * 64, "b" * 64, "b" * 64):
+        turn = rec.begin(wake_text(tag))
+        codex_wake._refuse(sup.home, tag, "the idle turn has passed", turn)
+        rec.end(turn)
+    r = rec.reader.read()
+    assert r.turns_ended == 1 and r.last == r.asked == first and r.woke == [] and not r.turn_open
+    assert codex_wake.Offers(None).skipped(sup.home) == {TURN.format(n) for n in (2, 3, 4)}
+
+
+def test_a_refusal_is_read_after_the_bytes_that_end_its_turn(sup, tmp_path, monkeypatch):
+    """The refusal and the turn's end both land while the reader has the record open."""
+    rec = Record(tmp_path)
+    rec.end(rec.begin("start"))
+    rec.reader.read()
+    turn, real = rec.begin(wake_text("a" * 64)), codex_wake.refused_turns
+
+    def skip():
+        codex_wake._refuse(sup.home, "a" * 64, "a STOP file is present", turn)
+        rec.end(turn)                   # in the record only after these bytes were read
+        return set(real(sup.home))
+    rec.reader.skip = skip
+    assert rec.reader.read().turn_open and rec.reader.read().turns_ended == 1
+
+
+def test_the_refusals_on_disk_are_bounded_and_readable(sup):
+    for n in range(50):
+        codex_wake._refuse(sup.home, "a" * 64, "\u00e9" * 500, f"{n:0128d}")
+    kept = codex_wake.refused_turns(sup.home)
+    assert kept == [f"{n:0128d}" for n in range(50 - codex_wake.REFUSALS, 50)]
+
+
+def test_a_refusal_before_the_second_offer_is_not_its_own(sup, two):
+    """One digest for both offers of an idle turn: the first one's refusal stays on disk."""
     a, b = two
     send(b, a)
     t0 = time.time() + 120
     assert sup.poll(at=t0)
-    sup.record.wakes_seen.add(sup.sent()["digest"])
     refuse(sup)
     assert "refused" in sup.poll(at=t0 + 2)
     assert sup.poll(at=t0 + 63)
-    assert sup.poll(at=t0 + 65) is None and sup.offers.deaf is None
-
-
-def test_a_refused_turn_is_not_an_ended_turn(tmp_path):
-    from claude_session import codex_record
-    from test_codex_chain import meta_line, task_complete, task_started, user_message
-    t = time.time() - 60
-    p = tmp_path / "rollout.jsonl"
-
-    def write(*events):
-        with p.open("a") as f:
-            f.write("".join(json.dumps(e) + "\n" for e in events))
-
-    write(meta_line(T1, str(tmp_path), t), user_message(t, "start"), task_started(t),
-          task_complete(t + 1))
-    r = codex_record.Reader(p).read()
-    assert r.turns_ended == 1 and r.ended_ids == ["turn-1"]
-    ended_at = r.ended_at
-    tag = "a" * 64
-    refused = [dict(e, payload=dict(e["payload"], turn_id="turn-2"))
-               for e in (task_started(t + 30), task_complete(t + 30))]
-    r.skip = {"turn-2"}
-    write(user_message(t + 30, f"{codex_wake.PREFIX}{codex_wake.TEXT} [agentik wake {tag}]"), *refused)
-    r.read()
-    assert r.turns_ended == 1 and r.ended_at == ended_at and not r.turn_open
-    assert r.wakes_seen == {tag}
-
-
-def _seen(tmp_path, text):
-    """The tags a real record's reader takes from one prompt of `text`."""
-    from claude_session import codex_record
-    from test_codex_chain import meta_line, task_complete, task_started, user_message
-    t = time.time() - 60
-    p = tmp_path / "rollout.jsonl"
-    p.write_text("".join(json.dumps(e) + "\n" for e in (
-        meta_line(T1, str(tmp_path), t), user_message(t, text), task_started(t), task_complete(t + 1))))
-    return codex_record.Reader(p).read().wakes_seen
+    assert sup.poll(at=t0 + 65) is None and sup.offers.sent and sup.offers.deaf is None
+    refuse(sup, "turn-10")
+    assert "refused" in sup.poll(at=t0 + 67)
 
 
 def test_an_owner_edited_copy_of_the_wake_out_is_no_failed_hook(sup, two, tmp_path):
@@ -612,22 +743,25 @@ def test_an_owner_edited_copy_of_the_wake_out_is_no_failed_hook(sup, two, tmp_pa
     send(b, a)
     assert sup.poll()
     _, text = sup.fx.queued[0]
-    edited = text.replace("end the turn.", "end the turn, and say so.")
-    assert edited != text and codex_wake.TAG.search(edited) and not codex_wake.WAKE.match(edited)
-    sup.record.wakes_seen |= _seen(tmp_path, edited)
-    assert sup.record.wakes_seen == set()
+    rec = Record(tmp_path)
+    rec.end(rec.begin(text.replace("end the turn.", "end the turn, and say so.")))
+    sup.record.woke += rec.reader.read().woke
     said = sup.poll()
     assert said is None or "a hook failed" not in said
     assert sup.offers.deaf is None                                 # offers go on
 
 
-def test_a_whole_wake_with_no_acceptance_is_still_a_failed_hook(sup, two, tmp_path):
+@FORMS
+@pytest.mark.parametrize("version", ["now", "before"])
+def test_a_whole_wake_with_no_acceptance_is_a_failed_hook(sup, two, tmp_path, form, version):
+    """F1, item 3: a record read after the update knows the old text's wake as a wake too."""
     a, b = two
     send(b, a)
     assert sup.poll()
-    _, text = sup.fx.queued[0]
-    sup.record.wakes_seen |= _seen(tmp_path, text)
-    assert sup.record.wakes_seen == {sup.sent()["digest"]}
+    rec = Record(tmp_path, form)
+    text = wake_text(sup.sent()["digest"], BEFORE if version == "before" else None)
+    rec.end(rec.begin(text))
+    sup.record.woke += rec.reader.read().woke
     assert "a hook failed" in sup.poll()
     assert sup.offers.deaf is not None
 
@@ -636,17 +770,3 @@ def test_a_whole_wake_with_no_acceptance_is_still_a_failed_hook(sup, two, tmp_pa
 BEFORE = ("Messages may be waiting for this session. Before anything else, check for a STOP, a "
           "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
           "inbox`. If there is nothing to do, end the turn.")
-
-
-def test_a_wake_the_version_before_wrote_is_still_a_wake_in_the_record(sup, two, tmp_path):
-    """F1, item 3: a record read after the update knows the old text's wake as a wake, as the
-    version before did; an edit of it is still the owner's."""
-    a, b = two
-    send(b, a)
-    assert sup.poll()
-    old = f"{codex_wake.PREFIX}{BEFORE} [agentik wake {sup.sent()['digest']}]"
-    assert old != sup.fx.queued[0][1] and codex_wake.WAKE.match(old)
-    assert _seen(tmp_path, old.replace("end the turn.", "end the turn, and say so.")) == set()
-    sup.record.wakes_seen |= _seen(tmp_path, old)
-    assert sup.record.wakes_seen == {sup.sent()["digest"]}
-    assert "a hook failed" in sup.poll()
