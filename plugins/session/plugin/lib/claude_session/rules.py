@@ -363,17 +363,24 @@ def house_line(session) -> str:
             "runs at or below its session's model family")
 
 
-def fable_count(used, top, chain=None) -> str:
-    """`1 of 2 used`, and under a chain whose count it is (hooks.fable_used)."""
+def fable_count(used, top, chain=None, alone=None) -> str:
+    """`1 of 2 used`, and whose count it is: a chain's (hooks.fable_used), or, from a shell that
+    is not the session's own, the session `alone`'s with no chain known; "" is no session, and
+    no count (hooks.fable_seen)."""
+    if alone == "":
+        return f"at most {top}, no count shown since this shell is in no session"
+    if alone is not None:
+        return (fable_count(used, top) + ("" if used is None else f" by session {alone[:8]} alone")
+                + ", a chain's count is not shown")
     return ("count not read" if used is None else f"{used} of {top} used") + (
         f" today by chain {chain}" if chain and used is not None else "")
 
 
-def fable_line(session, used, chain=None) -> str:
+def fable_line(session, used, chain=None, alone=None) -> str:
     """Row s2-fable-reviews-under-opus: `helpers.fable` and `helpers.fable_max` as resolved,
-    the count used (None: not read) by this session, or today by the `chain` it is in, and who
-    sets them. A section with none reads as off and 2, which is what the hook holds; with the
-    house rules off neither is held, and the line says so."""
+    the count used (None: not read) by this session, or today by the `chain` it is in (`alone`:
+    fable_count's), and who sets them. A section with none reads as off and 2, which is what
+    the hook holds; with the house rules off neither is held, and the line says so."""
     s = session if isinstance(session, dict) else {}
     h = s.get("helpers") if isinstance(s.get("helpers"), dict) else {}
     state = "review" if h.get("fable") == "review" else "off"
@@ -381,7 +388,7 @@ def fable_line(session, used, chain=None) -> str:
     top = top if isinstance(top, int) and not isinstance(top, bool) and top >= 0 else 2
     why = s.get("helpers_fable_source")
     why = why if isinstance(why, str) and why else "the default"
-    n = fable_count(used, top, chain)
+    n = fable_count(used, top, chain, alone)
     if s.get("house_rules") == "off":
         return (f"fable helpers: {state}, {n} ({why}): the house rules are off, so a Fable "
                 "helper starts unchecked and uncounted, whatever helpers.fable says")

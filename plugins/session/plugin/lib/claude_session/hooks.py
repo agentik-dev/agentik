@@ -1737,6 +1737,21 @@ def fable_used(sdir, env) -> tuple:
     return (_fable_read(folder, day) if there else None), name
 
 
+def fable_seen(sdir, env) -> tuple:
+    """`fable_used` for `rules` and `status`, whose shell may not be the shown session's own, and
+    a third item: None where the count is of the session or chain in force, the shown session's
+    id where its own count alone is given since no chain is known for it, "" where the shell is
+    in no session and shows none. Only the session's own shell has its CHAIN_VAR; for another,
+    the chain is the one whose home names the session (chain.holding)."""
+    if sdir is None:
+        return (*fable_used(None, env), None) if env.get(CHAIN_VAR) else (None, None, "")
+    if env.get("CLAUDE_CODE_SESSION_ID") == sdir.name:
+        return (*fable_used(sdir, env), None)
+    from . import chain
+    name = chain.holding(resolver.state_dir(env), sdir.name)
+    return (*fable_used(sdir, {**env, CHAIN_VAR: name or ""}), None if name else sdir.name)
+
+
 def _fable_take(folder: Path, day, top: int):
     """Under the folder's lock: (True, the number this call takes, 1 to `top`), (False, the
     number used) where none is left, or a str saying why the count is not read. Two calls of

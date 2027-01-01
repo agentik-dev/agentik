@@ -576,14 +576,14 @@ def test_f2_a_repositorys_file_alone_is_said_to_set_neither(world, name):
         assert str(d / name) in note and "a repository's file cannot set it" in note, note
 
 
-def test_f2_rules_and_status_say_the_chains_count(world, monkeypatch, capsys):
-    from claude_session import cli
-    monkeypatch.chdir(world.repo)
+@pytest.mark.parametrize("verb", ["rules", "status"])
+def test_f2_rules_and_status_say_the_chains_count(world, monkeypatch, capsys, verb):
+    session(fable=None)
+    metered()
     day = time.strftime("%Y-%m-%d")
     (chained(monkeypatch) / "fable.json").write_text(json.dumps({"days": {day: 1}}))
-    cli.main(["rules"])
     assert "fable helpers: off, 1 of 2 used today by chain night (the default)" in \
-        capsys.readouterr().out
+        said(world, monkeypatch, capsys, verb)
     assert hooks._fable_day() == day and re.fullmatch(r"\d{4}-\d\d-\d\d", day)
 
 
@@ -625,6 +625,61 @@ def test_r1_the_sessions_own_count_out_of_reach_is_not_read(world):
 
 def sdir_path():
     return hooks._session_dir(SID, os.environ)
+
+
+# ---- fix 2, item 2: whose count a shell outside the session is given ------------------------
+
+def outside(monkeypatch, **env):
+    """The person's own terminal: no session id and no chain in it, but for `env`."""
+    for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_CHAIN"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+
+def sitting(name, **doc):
+    from claude_session import gate
+    d = resolver.state_dir(os.environ) / "respawn" / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / gate.SITTING).write_text(json.dumps({"at": 1, **doc}))
+
+
+@pytest.mark.parametrize("env", [{}, {"CLAUDE_SESSION_CHAIN": "other"}])
+def test_r2_status_from_outside_gives_the_shown_sessions_chains_count(
+        world, monkeypatch, capsys, env):
+    session()
+    metered()
+    agent(world, "checker")
+    chained(monkeypatch)
+    for _ in range(2):
+        assert reason(call(world, {"subagent_type": "checker"})) is None
+    sitting("night", session=SID)
+    sitting("other", session="another-session-1111", **{"from": SID})
+    outside(monkeypatch, **env)
+    line = said(world, monkeypatch, capsys, "status")
+    assert line.startswith("fable helpers: review, 2 of 2 used today by chain night ("), line
+
+
+@pytest.mark.parametrize("homes", [(), ("night",), ("night", "day")])
+def test_r2_status_from_outside_with_no_chain_known_says_so(world, monkeypatch, capsys, homes):
+    session()
+    metered()
+    for name in homes:                          # a home naming no session, or two naming this one
+        sitting(name, session=SID if len(homes) == 2 else "another-session-1111")
+    (sdir() / hooks.FABLE_COUNT).write_text('{"used": 1}')
+    outside(monkeypatch)
+    line = said(world, monkeypatch, capsys, "status")
+    assert line.startswith(f"fable helpers: review, 1 of 2 used by session {SID[:8]} alone, a "
+                           "chain's count is not shown ("), line
+
+
+def test_r2_rules_from_a_shell_in_no_session_gives_no_count(world, monkeypatch, capsys):
+    outside(monkeypatch)
+    line = said(world, monkeypatch, capsys, "rules")
+    assert line.startswith("fable helpers: off, at most 2, no count shown since this shell is "
+                           "in no session ("), line
+    chained(monkeypatch)
+    assert "0 of 2 used today by chain night (" in said(world, monkeypatch, capsys, "rules")
 
 
 # ---- 5: off, nothing set, and every other family, as at the base ----------------------------
