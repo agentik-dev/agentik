@@ -16,6 +16,7 @@ No test starts claude, a relay or sops; every name is made up and every program 
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -164,7 +165,7 @@ class MismatchTest(unittest.TestCase):
         verify = s2pr.al2.load("verify")
         t = self.q(self.fix.tree)
         sh(self.fix, "/bin/mv %s %s.old && /bin/cp -R %s.old %s" % (t, t, t, t))
-        self.assertIsNone(verify._made_listing(self.fix.tree, self.w))
+        self.assertIsNone(verify._made_listing(self.w))
 
 
 class StillWorksTest(unittest.TestCase):
@@ -320,6 +321,20 @@ class Ends:
         self.assertEqual(w["verify"]["proof"], "unverified", w)
         self.assertNotIn(write.IDENT, w)
         self.assertEqual(res.rc, 1)
+
+
+class OnePlaceTest(unittest.TestCase):
+    """Review 4 F1: a git read added to `verify.py` later cannot pass by the comparison."""
+
+    def test_verify_starts_git_in_the_worktree_through_in_tree_alone(self):
+        from apilane import verify
+        with open(verify.__file__, encoding="utf-8") as fh:
+            text = fh.read()
+        reads = r"_write\.(head|branch_paths|listing|expected_head|committed|lost|odd|gated)\("
+        self.assertEqual(re.findall(reads, text), [])
+        self.assertEqual(text.count("_write.git("), 1)      # `gone`'s, in the repository
+        self.assertIn("_write.git(w.get(\"repo\")", text)
+        self.assertGreater(text.count("in_tree(w, _write."), 5)
 
 
 class TurnEndsTest(Ends, al21b.Checks):
