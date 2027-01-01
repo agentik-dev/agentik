@@ -656,6 +656,13 @@ class AuggieAdapter:
                 "before retrying: agentik harness session --host auggie --handover %s"
                 % shlex.quote(self.source))
 
+    def unfollowed(self, doc):
+        """The words for a handover that no session follows, since its client ended with an error."""
+        path = doc.get("handover_path") if doc.get("handover_state") == "completed" else None
+        return path and ("The Auggie client recorded its handover and then ended with an error. "
+                         "To start the session that follows it:\n"
+                         "agentik harness session --host auggie --handover %s" % shlex.quote(path))
+
     def owes(self, env):
         """Whether the supervisor, as it stops, has to name what this launch was started for."""
         if self.signalled or self.reopened:

@@ -807,6 +807,9 @@ class SessionSupervisor(object):
             cid, succ, meter = self.successor()
             if self.adapter:
                 patch_meter(cid, {"closed": True}, env=self.env, create=False)
+                if rc and not by_signal and self.adapter.unfollowed(meter):
+                    self._term.err.write(self.adapter.unfollowed(meter))
+                    return 128 - rc if rc < 0 else rc
                 if meter.get("handover_state") != "completed":
                     if self.adapter.signalled and meter.get("reopening"):
                         self.args = self.adapter.reopen(meter["session_id"], self.adapter.log, meter)

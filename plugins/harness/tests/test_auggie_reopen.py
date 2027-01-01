@@ -541,6 +541,8 @@ if plan.get("handover"):
     Path("handover.md").write_text("## Next act\nRun check %d.\n" % turn)
     assert main(["respawn", "--handover", "handover.md"]) == 0
     say("PostToolUse", tool_name="launch-process")
+if plan.get("done"):
+    assert main(["respawn", "--done"]) == 0
 if plan.get("stop", True):
     say("Stop", turn_id="last")
 name = "%s.jsonl" % sid
@@ -794,6 +796,27 @@ class ReopenTest(HarnessBase):
                 code, _, err = self.run_host({})
             self.assertEqual(code, 127)
             self.assertIn("agentik harness session --host auggie --reopen " + SID, err.splitlines())
+
+    def test_a_recorded_handover_and_an_end_with_an_error(self):
+        """Review 4, F3. No session follows it, so its file is named, with the line that does."""
+        ends = {"handover": True, "lives": 0, "exit": 3}
+        first = {"sid": "first", "total": 5}
+        # After a hop, the successor's own handover is named, and not the one that it was started with.
+        for name, plan, hops in (("a first session", [dict(ends, total=5)], 0),
+                                 ("a reopened one", [{}, ends], 0),
+                                 ("a successor", [dict(first, handover=True), dict(ends, total=5)], 1)):
+            with self.subTest(name=name):
+                code, _, err = self.run_host(*plan)
+                self.assertEqual((code, len(self.starts()), len(self.sup.rotations)), (3, len(plan), hops))
+                path = os.path.join(os.getcwd(), "handover.md")
+                self.assertEqual(err.splitlines()[-1],
+                                 "agentik harness session --host auggie --handover " + path)
+                self.assertEqual(err.count("ended with an error"), 1)
+                self.assertEqual(err.count("--handover"), 1)
+                self.assertNotIn("--reopen", err)
+        with self.subTest("no pending work"):
+            code, _, err = self.run_host({"done": True, "lives": 0, "exit": 3, "total": 5})
+            self.assertEqual((code, err), (3, ""))
 
     def test_row_3_it_lives_and_nothing_is_confirmed(self):
         with mock.patch.object(auggie_session, "START_TIMEOUT", 0.4):
