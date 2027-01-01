@@ -490,6 +490,7 @@ def with_mark(how, row):
         "beside another's": title + table + row + f"| chain | {'0' * 12} {'0' * 16} |\n",
         "indented": title + "    " + (table + row).replace("\n", "\n    ").rstrip(" "),
         "with no title": table + row,
+        "under prose for a title": "words\n\n" + table + row,
         "with no rule": title + "| item | value |\n| goal | x |\n" + row,
         "with a word more": title + table + row.replace(" |\n", " x |\n"),
         "cut short": title + table + row[:-4] + " |\n",
@@ -498,8 +499,8 @@ def with_mark(how, row):
 
 @pytest.mark.parametrize("how", [
     "in the table", "in prose", "in a fence", "in a fence first", "in a second table", "after prose",
-    "twice", "beside another's", "indented", "with no title", "with no rule", "with a word more",
-    "cut short"])
+    "twice", "beside another's", "indented", "with no title", "under prose for a title",
+    "with no rule", "with a word more", "cut short"])
 def test_the_mark_counts_once_and_in_the_table_under_the_title_alone(first, how):
     (first.dir / "2026-12-31-5.md").write_text(with_mark(how, first.row))
     assert looks(first, 1) == [how == "in the table"]
