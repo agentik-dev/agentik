@@ -27,7 +27,9 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   denied path, so a worker could not make its own branch's log, and a log is a record that git
   never runs), `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: git's
   own maintenance writes `packs` there), and each registration under `worktrees/` but the
-  worker's own, as it stands when the document is compiled; and in `git_dir`, `config`,
+  worker's own, as it stands when the document is compiled (a link there whose target is the
+  worker's git folder or worktree, above one or inside one, as itself alone); and in
+  `git_dir`, `config`,
   `config.worktree`, `commondir`, `gitdir`, `hooks` (a worktree's live hooks folder where the
   worktree's configuration points `core.hooksPath` there) and `locked`. `HEAD` and `ORIG_HEAD`
   of `git_dir` stay writable (`git switch -c`, a detached commit and `git reset` write them),
@@ -244,19 +246,30 @@ def _deny_paths(root, rels):
     return out
 
 
-def _other_registrations(common, gdir):
-    """Each name under `<common>/worktrees` whose real path is not the worker's `gdir`, as a
-    path relative to `common`, sorted; none where the folder is absent. A folder that cannot be
-    listed fails closed."""
+def _other_registrations(common, gdir, root):
+    """The paths to deny under `<common>/worktrees`, the worker's own registration left out: a
+    name whose real path is `gdir` or `root`, a folder above one or a path inside one, as
+    itself alone; any other whole. None where the folder is absent; a folder that cannot be
+    listed, or a name the settings cannot carry, fails closed."""
     folder = os.path.join(common, REGISTRATIONS)
     try:
         names = os.listdir(folder)
     except (FileNotFoundError, NotADirectoryError):
-        return []
+        return set()
     except OSError as exc:
         raise SettingsError("the registrations in %r cannot be listed: %s" % (folder, exc))
-    return sorted(REGISTRATIONS + "/" + n for n in names
-                  if os.path.realpath(os.path.join(folder, n)) != gdir)
+    out = set()
+    for n in names:
+        path = os.path.join(folder, n)
+        _refuse(path, "the registration")
+        real = os.path.realpath(path)
+        if real == gdir:
+            continue
+        if any(os.path.commonpath([real, own]) in (real, own) for own in (gdir, root)):
+            out.add(os.path.join(_real(folder, "the registrations"), n))
+        else:
+            out |= _deny_paths(common, [REGISTRATIONS + "/" + n])
+    return out
 
 
 def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
@@ -279,7 +292,7 @@ def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
         | _deny_paths(common, COMMON_GIT_ENTRIES)
         | _deny_paths(common, [MAIN_LOG] if os.path.isdir(
             os.path.join(common, os.path.dirname(MAIN_LOG))) else [])
-        | _deny_paths(common, _other_registrations(common, gdir))
+        | _other_registrations(common, gdir, root)
         | _deny_paths(gdir, WORKTREE_GIT_ENTRIES)
         | {state}
     )

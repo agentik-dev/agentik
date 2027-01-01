@@ -580,6 +580,30 @@ class R10GitDirectories(Base):
         os.symlink(self.git_dir, os.path.join(regs, "alias"))
         self.assertNotIn(os.path.join(regs, "alias"), self.deny_write(self.compile(patterns=[])))
 
+    def test_r10_a_registration_linked_to_the_workers_own_folders_is_denied_as_its_name(self):
+        # Review 2 F4: a link under `worktrees/` whose target is the worker's git folder or
+        # worktree, a folder above one or a path inside one, is denied as itself alone.
+        regs = os.path.join(self.git_common, "worktrees")
+        logs = os.path.join(self.git_dir, "logs")
+        os.makedirs(logs)
+        targets = {"to-regs": regs, "to-common": self.git_common, "to-logs": logs,
+                   "to-wt": self.wt, "to-above": self.tmp, "to-root": "/"}
+        for name, target in targets.items():
+            os.symlink(target, os.path.join(regs, name))
+        dw = self.deny_write(self.compile(patterns=[]))
+        for name, target in targets.items():
+            with self.subTest(link=name):
+                self.assertIn(os.path.join(regs, name), dw)
+                self.assertNotIn(target, dw)
+        self.assertNotIn(self.git_dir, dw)
+
+    def test_r10_a_registration_named_as_a_glob_fails_closed_and_the_message_names_it(self):
+        path = os.path.join(self.git_common, "worktrees", "a[b")
+        os.makedirs(path)
+        with self.assertRaises(ss.SettingsError) as cm:
+            self.compile(patterns=[])
+        self.assertIn(repr(path), str(cm.exception))
+
     def test_r10_no_registrations_folder_gives_none_and_an_unlistable_one_fails_closed(self):
         dot_git = self.at(".git")
         os.makedirs(dot_git)

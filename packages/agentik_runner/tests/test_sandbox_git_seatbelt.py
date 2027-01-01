@@ -584,6 +584,20 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self._quiet_ok(["git", "-C", wt, "commit", "-q", "--allow-empty", "-m", "bw"])
         self.assertTrue(os.path.isdir(os.path.join(bare, "logs", "refs", "heads")))
 
+    def test_r3_links_planted_under_the_registrations_stop_no_later_worker(self):
+        # Review 2 F4: each link is made behind the profile, then the document is compiled
+        # again, as for the next worker of the repository.
+        regs = os.path.join(self.git_common, "worktrees")
+        for name, target in (("to-regs", regs), ("to-common", self.git_common),
+                             ("to-logs", os.path.join(self.git_dir, "logs")),
+                             ("to-wt", self.wt), ("to-above", self.tmp)):
+            self._quiet_ok(["/bin/ln", "-s", target, os.path.join(regs, name)])
+        c = ss.compile(self.wt, patterns=[], files=[], state_dir=self.state,
+                       git_dir=self.git_dir, git_common_dir=self.git_common)
+        self.profile = seatbelt_profile(c.settings["sandbox"]["filesystem"]["denyWrite"])
+        self._change("linked.txt")
+        self._quiet_ok(["git", "commit", "-q", "-m", "linked"])
+
     def test_r8_worker_add_and_commit_succeed_while_protected_git_entries_fail(self):
         # (a) git add and git commit on the worker's branch succeed and advance refs/heads/work.
         before_work = self._git(self.wt, "rev-parse", "refs/heads/work").strip()
