@@ -1,0 +1,182 @@
+"""Order and history are evidence for warnings only."""
+import json
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from claude_session import limit_warnings as lw
+
+
+HOLD = "- No publish; covers row 1; by owner, 2026-11-23; until standing"
+OTHER = "- Delay cleanup; covers repo pear; by worker, 2026-11-24; until review"
+STEPS = [{"n": i, "level": "S2", "state": {"word": "open"}} for i in range(1, 7)]
+
+
+def note(line="- none", act="RESPAWN: work", goal="build", ended=""):
+    return (f"| goal | {goal} |\n## Handover\n{ended}\n## Limits\n{line}\n"
+            f"## Next act\n{act}\n").encode()
+
+
+@pytest.mark.parametrize("act", ["WAITING 1: review", "STALLED: no work", "STOPPED: done"])
+def test_stopped(tmp_path, monkeypatch, act):
+    monkeypatch.setattr(lw, "order", lambda root: STEPS)
+    raw = note(HOLD + "\n" + OTHER, act)
+    result = lw.stopped(raw, tmp_path)
+    assert len(result) == 1 and "5 open" in result[0] and "2, 3, 4" in result[0]
+    assert OTHER in result[0]
+    assert not lw.stopped(note(HOLD, act, "BOUNDED: row 1"), tmp_path)
+    assert not lw.stopped(note(HOLD), tmp_path)
+    assert not lw.stopped(note(HOLD, "Hold all work"), tmp_path)
+
+
+def test_order_uses_only_plain_open(tmp_path, monkeypatch):
+    steps = STEPS[:1] + [dict(STEPS[1], level=None), dict(STEPS[2], level="S4")]
+    for word in ("**open**", "Open", "done", "waiting"):
+        steps.append(dict(STEPS[3], state={"word": word}))
+    monkeypatch.setattr(lw, "order", lambda root: steps)
+    assert not lw.stopped(note(HOLD, "STOPPED"), tmp_path)
+    assert "1 open" in lw.stopped(note("- none", "STOPPED"), tmp_path)[0]
+
+
+@pytest.mark.parametrize("other", [True, False])
+def test_order_fallback_and_budget(tmp_path, monkeypatch, other):
+    calls = []
+    def invoke(argv, **kw):
+        calls.append((argv, kw["timeout"]))
+        if len(calls) == 1:
+            data = dict(schema="agentik.work.order/1", ok=True, steps=STEPS,
+                        records_repo="elsewhere" if other else tmp_path.name)
+        else:
+            repo = dict(repo=str(tmp_path), steps=STEPS[:1], order={"open": 1})
+            data = dict(schema="agentik.decisions.backlog/1", ok=True, repos=[repo])
+        return SimpleNamespace(stdout=json.dumps(data), returncode=0)
+    monkeypatch.setattr(subprocess, "run", invoke)
+    assert lw.order(tmp_path) == (STEPS[:1] if other else STEPS)
+    assert len(calls) == (2 if other else 1)
+    assert 0 < calls[-1][1] <= calls[0][1] <= 5
+
+
+@pytest.mark.parametrize("data", [None, {}, {"repos": []}, {"repos": [{"order": None}]}])
+def test_no_order(tmp_path, monkeypatch, data):
+    def invoke(*a, **kw):
+        if data is None:
+            raise subprocess.TimeoutExpired(a, 5)
+        return SimpleNamespace(stdout=json.dumps(data), returncode=0)
+    monkeypatch.setattr(subprocess, "run", invoke)
+    assert lw.order(tmp_path) == []
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=Example",
+                                    "-c", "user.email=fixture", *args], timeout=10).decode().strip()
+
+
+def save(path, raw):
+    path.write_bytes(raw)
+    git(path.parent, "add", "--", path.name)
+    git(path.parent, "commit", "-qm", "charter")
+
+
+@pytest.fixture
+def old(tmp_path):
+    git(tmp_path, "init", "-q")
+    path = tmp_path / "2026-11-23-1.md"
+    save(path, note(HOLD))
+    return path
+
+
+def test_switching_dates_removal_and_suffix(old):
+    new = old.parent / "2026-11-24-1.md"
+    assert lw.dropped(new, note(), None)
+    assert not lw.dropped(new.with_name("2026-11-24-1-helper.md"), note(), None)
+    git(old.parent, "rm", "-q", old.name)
+    save(new, note())
+    assert lw.dropped(new, new.read_bytes(), None)
+
+
+def test_uncommitted_then_committed(old):
+    old.write_bytes(note())
+    assert lw.dropped(old, note(), None)
+    save(old, note())
+    git(old.parent, "commit", "-qm", "other", "--allow-empty")
+    assert lw.dropped(old, note(), None)
+    assert not lw.dropped(old, note(ended="- limit ended: No publish; owner message"), None)
+
+
+def test_parallel_with_and_without_pin(old):
+    repo = old.parent
+    prior = (git(repo, "rev-parse", "HEAD"), old.name, git(repo, "rev-parse", "HEAD:" + old.name))
+    save(repo / "2026-11-23-2.md", note(OTHER))
+    new = repo / "2026-11-23-3.md"
+    assert not lw.dropped(new, note(HOLD), None)
+    assert not lw.dropped(new, note(HOLD), prior)
+    assert lw.dropped(new, note(OTHER), prior)
+    save(new, note(OTHER))
+    assert lw.dropped(new, note(HOLD), prior)
+
+
+def test_owner_event_cannot_silently_replace_standing(old):
+    changed = HOLD.replace("; until standing", ", message; until review")
+    assert lw.dropped(old, note(changed), None)
+    save(old, note(changed))
+    assert lw.dropped(old, note(), None)
+
+
+def test_absent_history_and_priority(tmp_path, monkeypatch):
+    p = tmp_path / "2026-11-23-1.md"
+    assert not lw.advise(p, note(), {}, tmp_path)
+    git(tmp_path, "init", "-q")
+    assert not lw.advise(p, note(), {}, tmp_path)
+    monkeypatch.setattr(lw, "order", lambda root: pytest.fail("priority off"))
+    assert not lw.advise(p, note(act="STOPPED"), {"priority": {"enabled": False}}, tmp_path)
+
+
+def test_three_charters_warn_on_invented_owner_event(old):
+    first = note().replace(b"## Limits", b"- Owner: no publication.\n## Limits")
+    save(old, first)
+    second = old.with_name("2026-11-24-1.md")
+    invented = note(HOLD.replace("standing", "green checks"))
+    save(second, invented)
+    assert any("source" in w for w in lw.charter.warnings(invented, {}))
+    third = old.with_name("2026-11-25-1.md")
+    last = note(ended="- limit ended: No publish; checks passed")
+    assert not lw.charter.limit_shape(last)
+    assert not lw.dropped(third, last, None)
+
+
+def test_same_file_drop_with_an_older_charter(old):
+    newer = old.with_name("2026-11-24-1.md")
+    save(newer, note(OTHER))
+    assert lw.dropped(newer, note(), None) == ["Limits dropped without an ending record: " + OTHER]
+    save(newer, note())
+    assert lw.dropped(newer, note(), None) == ["Limits dropped without an ending record: " + OTHER]
+
+
+def test_predecessor_closed_yesterday(old):
+    save(old, note(HOLD).replace(b"## Limits", b"- exit taken: done\n## Limits"))
+    new = old.with_name("2026-11-24-1.md")
+    assert lw.dropped(new, note(), None)
+
+
+@pytest.mark.parametrize("case", ["no wish list", "no heading", "numbered", "no level",
+                                  "bold", "capitalized", "plain"])
+def test_backlog_shapes(tmp_path, case, monkeypatch):
+    from claude_session.schedule import ROWS_TOOL
+    provider = ROWS_TOOL.removeprefix("agentik-")
+    state = {"bold": "**open**", "capitalized": "Open"}.get(case, "open")
+    level = None if case in {"numbered", "no level"} else "S2"
+    step = dict(n=1, level=level, state={"word": state})
+    repo = dict(repo=str(tmp_path), order=None if case == "no heading" else {"open": 1},
+                steps=[step])
+    data = dict(schema=f"agentik.{provider}.backlog/1", ok=True,
+                repos=[] if case == "no wish list" else [repo])
+    monkeypatch.setattr(lw, "_answer", lambda args, deadline: data if args[0] == provider else {})
+    assert bool(lw.stopped(note(act="STOPPED"), tmp_path)) == (case == "plain")
+
+
+def test_order_uses_external_records(tmp_path, monkeypatch):
+    target = tmp_path / "records"
+    monkeypatch.setattr(lw.records, "answer", lambda root: dict(state="out", records=str(target)))
+    monkeypatch.setattr(lw, "order", lambda root: STEPS if root == str(target) else [])
+    assert lw.stopped(note(act="STALLED"), tmp_path)

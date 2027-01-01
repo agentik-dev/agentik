@@ -989,8 +989,8 @@ def _this_meter() -> dict | None:
 
 def _rules_section(cwd: str) -> dict | None:
     """The `session` section resolved from cwd for the charter's warnings (S21); None
-    when the resolve fails in any way, as SessionStart's does, so a failed resolve warns
-    nothing and the exit is unchanged (round one F1: a layer of the wrong shape)."""
+    when the resolve fails in any way, as SessionStart's does, so a failed resolve leaves only
+    the independent Limits shape check and the exit is unchanged."""
     try:
         return resolver.resolve(cwd, sessionconfig.session_id() or "unsaved", os.environ,
                                 profile=hooks.launch_profile(os.environ)).sections["session"]
@@ -998,16 +998,23 @@ def _rules_section(cwd: str) -> dict | None:
         return None
 
 
-def _warn(path, section: dict | None) -> bool:
-    """Print the charter's warnings; True when the first is the red (S40)."""
-    if section is None:
-        return False
-    try:
-        with open(path, "rb") as fh:
-            raw = fh.read()
-    except OSError:
-        return False
-    found = charter.warnings(raw, section)
+def _warn(path, section: dict | None, *, checkpoint=False, raw=None) -> bool:
+    """Print the charter's warnings; True when the first is the red (S40). Only check and
+    close use the pacing warnings and their red; a checkpoint prints the Limits advice alone
+    and is never refused for it (row 263 L4)."""
+    from . import limit_warnings
+    if raw is None:
+        try:
+            if checkpoint:
+                raw, _ = charter._read_regular(path)
+            else:
+                raw = Path(path).read_bytes()
+        except OSError:
+            return False
+    found = (charter.limit_shape(raw) if checkpoint or section is None
+             else charter.warnings(raw, section))
+    if section is not None:
+        found.extend(limit_warnings.advise(path, raw, section, Path.cwd()))
     for w in found:
         print(f"{path}: warning: {w}", file=sys.stderr)
     return bool(found) and found[0].startswith(charter.REDS)
@@ -2014,6 +2021,7 @@ def _respawn_check(args) -> tuple[str, str, str, str | None] | None:
         except ValueError as e:
             _die(f"checkpoint --respawn: {e}", 2)
     src = _state_check(args.state) if args.state else None
+    _warn(path, _rules_section(os.getcwd()), checkpoint=True, raw=raw)
     return sid, path, hashlib.sha256(raw).hexdigest(), src
 
 
@@ -2352,6 +2360,8 @@ def cmd_checkpoint(args) -> int:
             _die("Codex checkpoint needs --commit FILE --respawn --charter FILE", 2)
 
         def commit():
+            if rel:
+                _warn(rel, _rules_section(os.getcwd()), checkpoint=True)
             return _commit_named(os.getcwd(), paths, args.message or "checkpoint", args.message,
                                  checked=Path.cwd() / rel if rel else None)
 

@@ -757,6 +757,7 @@ NOT_STATE = {("codex_ready", "configured"), ("codex_ready", "policy_active"),
              ("pretool", "declared_wall"),          # s2-hook-timeout: this plugin's hooks.json, no state
              ("guardproc", "_read_note"),           # s2-hook-timeout: its own child's note, no state
              ("hooks", "_burst_stop"),              # sw11a n630: the harness's transcript lines, no state
+             ("limit_warnings", "_answer"),        # build order output, no state file
              ("cli", "_line_wait")}                 # lr5 A2: a hook's payload on stdin, no state
 
 
