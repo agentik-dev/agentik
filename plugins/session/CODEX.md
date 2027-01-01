@@ -276,7 +276,10 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
   with `READY:` only where the work can go on with no answer, no result and no one to wait for, and
   else with `WAITING`, as `agentik session rules` has it.
 
-A checkout's newest charter is the one read. It must be open, and the only one of its date and number.
+The charter read is the session's own: the one its `charter open` recorded, else the one named by
+the handoff that began this start, else none, and then these two cases wake nothing. The folder's
+newest is never taken for it. It must be open, a regular file right in the charter folder, and no link.
+A Codex thread's `charter open` records nothing today, so the first start of a chain reads none.
 Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
 Progress is a changed Next act that is ready, or a commit by `agentik session checkpoint`. With one

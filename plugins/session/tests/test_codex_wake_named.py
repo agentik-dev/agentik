@@ -9,7 +9,8 @@ import time
 
 import pytest
 
-from claude_session import charter, codex_chain, codex_wake, codex_work, gate, lines, waiter
+from claude_session import (charter, codex_chain, codex_wake, codex_work, gate, hooks, lines,
+                            resolver, waiter)
 from test_codex_offer import T1, T2, Sup, switched_on  # noqa: F401
 from test_codex_wake import SID, Writer, blocked, box  # noqa: F401
 from test_in3_line import checkout, send, state, two  # noqa: F401
@@ -22,8 +23,9 @@ JOB, OTHER = "20261231-010203-41", "20261231-010203-42"
 class Work(Sup):
     """A supervisor whose launch was started with --wake-work, and its charter."""
 
-    def __init__(self, co, name="alpha-codex", thread=T1, turn="turn-1"):
+    def __init__(self, co, name="alpha-codex", thread=T1, turn="turn-1", file=NOTE):
         super().__init__(co, name, thread, turn)
+        self.file = file
         self.dir = co / charter.DEFAULT_DIR
         self.dir.mkdir(parents=True, exist_ok=True)
         self.doc.update(wake_work=True, charter_dir=charter.DEFAULT_DIR, incoming=False)
@@ -31,9 +33,25 @@ class Work(Sup):
         self.offers = codex_wake.Offers(codex_wake.launch_id(name, self.doc), work=True)
         self.record.ended_at = time.time()
 
-    def note(self, line, name=NOTE, more=""):
-        (self.dir / name).write_text(
-            f"# Sitting 2026-12-31-4: made up\n\n## Next act\n\n{line}\n{more}")
+    def note(self, line, name=None, more="", record=True):
+        """The charter `name`, its own by default, written; and recorded as the session's own,
+        unless `record` is False."""
+        f = self.dir / (name or self.file)
+        f.write_text(f"# Sitting 2026-12-31-4: made up\n\n## Next act\n\n{line}\n{more}")
+        if record:
+            self.opened(f)
+
+    def opened(self, f):
+        """The session's record of the charter it opened (fix brief 5, item 3), as the CLI
+        writes it: `sessions/<thread>/charter.json`, {path} absolute."""
+        rec = resolver.session_dir(state(), self.thread) / hooks.CHARTER_REC
+        rec.parent.mkdir(parents=True, exist_ok=True)
+        rec.write_text(json.dumps({"path": os.path.abspath(f)}) + "\n")
+
+    def act(self):
+        """The Next act the supervisor reads for this session now."""
+        return codex_work.act(self.cwd, self.doc["charter_dir"],
+                              codex_work.own(self.state, self.home, self.doc, self.thread))
 
     def accept(self, at=None):
         os.rename(self.home / "idle-turn.json", self.home / "wake-accepted.json")
@@ -273,16 +291,113 @@ def test_a_next_act_changed_before_the_send_wakes_nobody(sup, two, monkeypatch):
 
 # ---- which charter --------------------------------------------------------------------------
 
-def test_the_newest_charter_is_the_one_read(sup):
+def test_the_newest_charter_is_never_taken_for_the_sessions_own(sup):
     result()
     sup.note(wait_on(JOB))
-    sup.note("READY: build the next piece", "2026-12-31-10-alpha.md")      # 10 is after 4
-    assert sup.poll() is None and not sup.fx.queued
-    (sup.dir / "2026-12-31-10-alpha.md").unlink()
+    sup.note("RESPAWN: WAITING 1: the build; its line; by me; est none", "2026-12-31-10-alpha.md",
+             record=False)                                          # 10 is after 4, not its own
     assert sup.poll()
 
 
-@pytest.mark.parametrize("how", ["none", "ended", "unreadable", "no text", "two", "a link",
+def test_a_session_that_opens_a_second_charter_reads_the_second(sup):
+    result()
+    sup.note("WAITING 1: the build; its line; by me; est none")
+    assert sup.poll() is None
+    sup.note(wait_on(JOB), "2026-12-31-5.md")                       # its second charter
+    assert sup.poll()
+
+
+def test_a_second_charter_is_read_even_where_it_is_not_the_newest(sup):
+    result()
+    sup.note(wait_on(JOB), "2026-12-31-2.md")
+    sup.note("WAITING 1: the build; its line; by me; est none", record=False)
+    assert sup.poll()
+
+
+def _handed(sup, rel, gen=2):
+    """A launch of generation `gen` that a handoff naming `rel` began."""
+    sup.gen = gen
+    sup.doc.update(gen=gen, started=sup.doc["started"] + gen, incoming=True)
+    (sup.home / "launch.json").write_text(json.dumps(sup.doc))
+    sup.offers = codex_wake.Offers(codex_wake.launch_id(sup.name, sup.doc), work=True)
+    codex_chain.handoff_path(sup.home, gen - 1).write_text(json.dumps(
+        {"gen": gen - 1, "charter_path": rel, "commit_sha": "a" * 40}))
+
+
+def test_a_handoffs_charter_then_one_opened(sup):
+    result()
+    sup.note(wait_on(JOB), record=False)
+    sup.note("WAITING 1: the build; its line; by me; est none", "2026-12-31-9.md", record=False)
+    assert sup.poll() is None                                       # gen 1: no record, no handoff
+    _handed(sup, f"{charter.DEFAULT_DIR}/{NOTE}")
+    assert sup.poll()
+    sup.fx.queued.clear()
+    _handed(sup, f"{charter.DEFAULT_DIR}/2026-12-31-9.md", gen=3)
+    assert sup.poll() is None
+    sup.note(wait_on(OTHER), "2026-12-31-7.md")                     # opened: it wins
+    result(OTHER)
+    assert sup.poll() and sup.sent()["ids"] == [OTHER]
+
+
+@pytest.mark.parametrize("how", ["outside", "a link", "gone", "relative", "not a charter's name",
+                                 "torn", "no path", "a link to the record"])
+def test_a_record_that_cannot_be_the_sessions_charter_is_none(sup, tmp_path, how):
+    """None: never the handoff's, never the newest."""
+    result()
+    sup.note(wait_on(JOB), "2026-12-31-9.md", record=False)
+    _handed(sup, f"{charter.DEFAULT_DIR}/2026-12-31-9.md")
+    rec = resolver.session_dir(state(), sup.thread) / hooks.CHARTER_REC
+    if how == "outside":
+        (tmp_path / "away").mkdir()
+        f = tmp_path / "away" / NOTE
+        f.write_text(f"# Sitting\n\n## Next act\n\n{wait_on(JOB)}\n")
+        sup.opened(f)
+    elif how == "a link":
+        sup.note(wait_on(JOB), "2026-12-31-8.md", record=False)
+        (sup.dir / NOTE).symlink_to("2026-12-31-8.md")
+        sup.opened(sup.dir / NOTE)
+    elif how == "gone":
+        sup.note(wait_on(JOB))
+        (sup.dir / NOTE).unlink()
+    elif how in ("relative", "not a charter's name", "torn", "no path"):
+        sup.note(wait_on(JOB), "notes.md" if how == "not a charter's name" else None)
+        if how == "relative":
+            rec.write_text(json.dumps({"path": f"{charter.DEFAULT_DIR}/{NOTE}"}))
+        elif how == "torn":
+            rec.write_text('{"path": ')
+        elif how == "no path":
+            rec.write_text("{}")
+    elif how == "a link to the record":
+        sup.note(wait_on(JOB))
+        os.rename(rec, tmp_path / "rec.json")
+        rec.symlink_to(tmp_path / "rec.json")
+    assert sup.poll() is None and not sup.fx.queued
+
+
+def test_in_a_codex_thread_the_cli_writes_no_record(two, plain, monkeypatch, capsys):
+    """Fix brief 5, item 3's first step: the record is not there for a Codex thread. The
+    chain's child has no CLAUDE_CODE_SESSION_ID, and the CLI records only under that id, so
+    the session's folder, with its request.json as SessionStart leaves it, gets no record."""
+    from claude_session import cli
+    co = two[0]
+    assert "CLAUDE_CODE_SESSION_ID" not in codex_chain.child_env(
+        dict(os.environ, CLAUDE_CODE_SESSION_ID=SID), "alpha-codex")
+    sdir = resolver.session_dir(state(), T1)
+    sdir.mkdir(parents=True)
+    resolver.save_request(sdir, co, None, None)
+    monkeypatch.chdir(co)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.delenv("CLAUDE_SESSION_HELPER", raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", T1)
+    d = os.path.join(os.path.realpath(co), charter.DEFAULT_DIR)
+    assert cli._records_here(d, {}) is None
+    assert cli.main(["charter", "open", "made-up goal"]) in (0, None)
+    made = capsys.readouterr().out.strip()
+    assert made and (co / made).is_file()
+    assert not (sdir / hooks.CHARTER_REC).exists()
+
+
+@pytest.mark.parametrize("how", ["none", "ended", "unreadable", "no text", "a link",
                                  "in a fence", "no folder", "outside"])
 def test_no_charter_no_wake(sup, how):
     result()
@@ -297,8 +412,6 @@ def test_no_charter_no_wake(sup, how):
         f.mkdir()
     elif how == "no text":
         f.write_bytes(f.read_bytes() + b"\xff")
-    elif how == "two":
-        sup.note(wait_on(JOB), "2026-12-31-4-other.md")
     elif how == "a link":
         os.rename(f, sup.dir / "kept")
         f.symlink_to("kept")

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from contextlib import suppress
@@ -41,21 +42,47 @@ _JOB = re.compile(r"(?<![\w-])\d{8}-\d{6}-[1-9]\d{0,11}(?![\w-])")          # as
 _LINE = re.compile(r"(?<![\w-])[0-9a-f]{12}(?![\w-])")                      # as lines.ID
 
 
-def act(cwd, directory) -> str | None:
-    """The first Next act line of the newest charter in the launch's `directory`, or the line
-    after it where it is the RESPAWN mark alone. None where there is none, two share the newest
-    date and number, it is closed, or it cannot be read."""
-    if not charter.codex_directory(cwd, directory):
+def own(state, home, launch, thread) -> str | None:
+    """The charter this chain's session reads as its own (fix brief 5, item 3): the file its
+    charter's opening recorded in the thread's session folder (`charter.json` {path}); where it
+    recorded none, the `charter_path` of the handoff that began this generation; else None. A
+    record that cannot be read, or whose path is not absolute, is "", which names no charter. The newest of the folder is never
+    taken. As written there: `act` holds the guards."""
+    from . import hooks, resolver
+    if isinstance(thread, str) and hooks._SID.fullmatch(thread):
+        rec = resolver.session_dir(state, thread) / hooks.CHARTER_REC
+        try:
+            doc = codex_wake.read_json(rec)
+        except (OSError, ValueError, RecursionError):
+            return ""
+        if doc is not None:
+            path = doc.get("path")
+            return path if isinstance(path, str) and os.path.isabs(path) else ""
+    gen = launch.get("gen")
+    if launch.get("incoming") is True and type(gen) is int and gen > 1:
+        try:
+            doc = codex_wake.read_json(codex_chain.handoff_path(home, gen - 1)) or {}
+        except (OSError, ValueError, RecursionError):
+            return ""
+        path = doc.get("charter_path")
+        return path if doc.get("gen") == gen - 1 and isinstance(path, str) else ""
+    return None
+
+
+def act(cwd, directory, path) -> str | None:
+    """The first Next act line of the charter at `path` (absolute, or under `cwd`), or the line
+    after it where it is the RESPAWN mark alone. None where there is no path, the file is not
+    a charter's name right inside the launch's `directory`, is a link, is not a regular file in
+    bounds, is closed, or cannot be read."""
+    if not path or not charter.codex_directory(cwd, directory):
         return None
     folder = Path(cwd).resolve() / directory
     try:
-        found = [(m[1], int(m[2]), p) for p in folder.iterdir()
-                 if (m := charter.NAME.match(p.name))]
-        top = max((f[:2] for f in found), default=None)
-        newest = [p for *number, p in found if tuple(number) == top]
-        if len(newest) != 1 or newest[0].is_symlink():
+        f = Path(os.path.abspath(Path(cwd) / path))
+        if (not charter.NAME.match(f.name) or f.is_symlink()
+                or Path(os.path.realpath(f.parent)) != folder):
             return None
-        text = charter._read_regular(newest[0])[0].decode("utf-8")
+        text = charter._read_regular(f)[0].decode("utf-8")
     except (OSError, ValueError):
         return None
     if any(line.startswith(charter.EXIT_MARK) for line in text.splitlines()):
@@ -277,7 +304,8 @@ class Work:
         self.cwd, self.directory = chain.cwd, launch.get("charter_dir")
         self.state, self.checkout, self.thread = chain.state, checkout, thread
         self.unbound = launch.get("unattended") is True
-        self.line = act(self.cwd, self.directory)
+        self.own = lambda: own(chain.state, chain.home, launch, thread)
+        self.line = act(self.cwd, self.directory, self.own())
         self.idle = codex_wake.idle_turn(chain.home)
         self.count = Count(chain.home, launch, issued, self.idle, self.line)
         self.held = None            # the limit that held ready work back at this look
@@ -304,4 +332,4 @@ class Work:
 
     def stands(self) -> bool:
         """Read again just before the wake is recorded and sent."""
-        return act(self.cwd, self.directory) == self.line
+        return act(self.cwd, self.directory, self.own()) == self.line

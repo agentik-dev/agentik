@@ -98,7 +98,7 @@ def test_real_next_acts_with_no_mark_wake_nobody(sup, line):
 
 def test_a_real_next_act_under_a_lone_mark_wakes_nobody(sup):
     sup.note("RESPAWN:", more=f"\n{UNDER_MARK}\n")
-    assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == UNDER_MARK
+    assert sup.act() == UNDER_MARK
     assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
 
 
@@ -123,7 +123,7 @@ def test_the_mark_is_ready_work(sup, line):
 
 def test_the_mark_on_the_line_after_a_lone_respawn_is_ready_work(sup):
     sup.note("RESPAWN:", more="\nREADY: build it\n")
-    assert codex_work.ready(codex_work.act(sup.cwd, sup.doc["charter_dir"])) == "build it"
+    assert codex_work.ready(sup.act()) == "build it"
     assert sup.poll(at=sup.t0 + 30 * MIN) == "a wake is offered for ready work"
 
 
@@ -494,7 +494,7 @@ def test_the_respawn_mark_alone_takes_the_next_line(sup, mark):
     sup.note(mark, more="\n  READY: build the next piece of the parser\n\n- later: more\n")
     text = (sup.dir / "2026-12-31-4.md").read_text()
     assert charter.next_act_line(text) == mark.rstrip()                 # unchanged for its callers
-    assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == "  READY: build the next piece of the parser"
+    assert sup.act() == "  READY: build the next piece of the parser"
     assert sup.poll(at=sup.t0 + 30 * MIN) == "a wake is offered for ready work"
 
 
@@ -509,7 +509,7 @@ def test_the_respawn_mark_alone_with_no_ready_line_after_it(sup, more):
 
 def test_a_respawn_mark_with_words_is_read_as_before(sup):
     sup.note("RESPAWN: wait for the review", more="\nREADY: build the parser\n")
-    assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == "RESPAWN: wait for the review"
+    assert sup.act() == "RESPAWN: wait for the review"
     assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
 
 
@@ -562,3 +562,32 @@ def test_unattended_the_fifth_named_result_in_an_hour(sup, two):
     result()
     sup.note(wait_on(JOB))
     assert "waits for" in sup.poll(at=sup.t0 + 7 * MIN) and len(sup.fx.queued) == 5
+
+
+# ---- fix brief 5, item 3: a chain reads its own charter alone (review 4, F2) -------------------
+
+def test_two_chains_in_one_checkout_neither_wakes_for_the_other(two, plain):
+    """Review 4's test_p3: alpha's charter is the folder's newest and holds ready work."""
+    from test_codex_offer import T2
+    a, _ = two
+    sb = Ready(a, name="beta-codex", thread=T2, file="2026-12-31-4.md")
+    sa = Ready(a, file="2026-12-31-5.md")
+    sb.note("WAITING 1: the review; its line; by the other session; est none")
+    t = sa.t0 + 31 * MIN
+    assert sa.poll(at=t) == "a wake is offered for ready work"
+    assert sb.poll(at=t) is None and not sb.fx.queued
+
+
+def test_the_other_chains_edit_is_no_progress(two, plain):
+    from test_codex_offer import T2
+    a, _ = two
+    sb = Ready(a, name="beta-codex", thread=T2, file="2026-12-31-4.md")
+    sa = Ready(a, file="2026-12-31-5.md")
+    had, at = wakes(sb, sb.t0 + 30 * MIN, 2, change=False)
+    assert had == 2
+    for k in range(3):
+        sa.note(f"READY: build the lexer, part {k}")             # alpha's own edits
+        assert sb.poll(at=at + k * HALF) in (None, "ready work is left: two wakes made no "
+                                             "progress; no more for ready work until the owner types")
+    assert len(sb.fx.queued) == 2
+    assert json.loads((sb.home / codex_work.COUNT).read_text())["idle"] == 2
