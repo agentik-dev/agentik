@@ -14,6 +14,19 @@ from tests.test_suite_plane import CLAUDE_STUB, SuitePlaneBase
 
 from agentik_core import activation, state_db
 
+NEWER = "9.9.9"
+# After the stand-in's own work: where `newer` stands, an update of the harness brings a copy of plugin/.
+BRINGS = r'''
+import json, os, shutil, subprocess, sys
+rc = subprocess.run([sys.executable, __file__ + "-stub", *sys.argv[1:]]).returncode
+copy = os.path.join(os.environ["HOME"], "newer")
+if rc == 0 and sys.argv[1:] == ["plugin", "update", "harness@agentik"] and os.path.isdir(copy):
+    with open(os.path.join(os.environ["HOME"], ".claude/plugins/installed_plugins.json"), encoding="utf-8") as fh:
+        entry, = json.load(fh)["plugins"]["harness@agentik"]
+    shutil.rmtree(entry["installPath"])
+    shutil.copytree(copy, entry["installPath"])
+sys.exit(rc)
+'''
 FIXTURES = Path(__file__).resolve().parents[3] / "packages" / "commons" / "tests" / "fixtures"
 
 
@@ -73,7 +86,7 @@ class UpdateStore(SuitePlaneBase):
         obj = json.loads(out)
         self.assertIn("store", obj)
         lines = text.splitlines()
-        said = [x for x in lines if x.startswith(("takeover: ", "held: ", "the store "))]
+        said = [x for x in lines if x.startswith(("takeover: ", "held: ", "the store ", "if the update of "))]
         self.assertEqual(said, [obj["store"]] if obj["store"] else [], text)
         return obj["store"], [x for x in lines if x not in said]
 
@@ -162,25 +175,79 @@ class UpdateStore(SuitePlaneBase):
         self.assertRegex(self.dry("session", host="claude")[0], "^takeover: ")     # its command is not placed
         self.assertIsNone(self.dry("decisions", host="claude")[0])                 # nor is this one's
 
-    def test_claude_lists_the_harness_and_no_install_is_planned(self):
-        Path(self.home, "versions.json").write_text(json.dumps({"harness@agentik": VERSION}), encoding="utf-8")
+        rc, out, err = self.update("--yes", "session", host="claude")
+        self.assertEqual(rc, 0, out + err)                                         # the stand-in's: no record
+        self.assertTrue((self.dry("session", host="claude")[0] or "").startswith(
+            "if the update of session brings a newer version, its install meets this: takeover: "))
+        self.assertIsNone(self.dry("decisions", host="claude")[0])
+
+    def listed(self):
+        """Claude lists the harness at this version, its command is placed, and no install is planned."""
+        self.brings(VERSION)
         self.plugins("harness")
         listed = Path(self.home, ".claude/plugins/marketplaces/agentik/.claude-plugin/marketplace.json")
         listed.write_text(json.dumps({"name": "agentik", "plugins": [
             {"name": "harness", "description": "Made up.", "source": "./plugins/harness"}]}), encoding="utf-8")
         self.place()
+        os.rename(os.path.join(self.stubs, "claude"), os.path.join(self.stubs, "claude-stub"))
+        self.make_stub("claude", "#!%s\n%s" % (sys.executable, BRINGS))
+
+    def brings(self, version):
+        """What the next update of the harness brings."""
+        Path(self.home, "versions.json").write_text(json.dumps({"harness@agentik": version}), encoding="utf-8")
+        copy = Path(self.home, "newer")
+        shutil.rmtree(copy, ignore_errors=True)
+        if version != VERSION:
+            shutil.copytree(Path(self.command).parents[1], copy)
+            for name in ("lib/agentik_harness/__init__.py", ".claude-plugin/plugin.json"):
+                text = (copy / name).read_text(encoding="utf-8")
+                self.assertIn(VERSION, text)
+                (copy / name).write_text(text.replace(VERSION, version), encoding="utf-8")
+
+    def conditional(self, make):
+        """The store's line where only the harness's update is planned: the preview's, with its condition."""
+        make()
+        line, lines = self.dry(host="claude")
+        self.assertIn("claude plugin update harness@agentik", "\n".join(lines))
+        self.assertNotIn("install-cli", "\n".join(lines))
+        met = activation.preview(self.make_env())
+        self.assertEqual(line, "if the update of harness brings a newer version, its install meets this: " + met)
+        return met
+
+    def test_an_update_that_brings_no_newer_version(self):
+        self.listed()
         for make in (self.schema3, self.schema2):
             with self.subTest(make.__name__):
-                make()
+                self.conditional(make)
                 before = snapshot(self.store.parent)
-                line, lines = self.dry(host="claude")
-                self.assertIsNone(line)
-                self.assertIn("harness@agentik", "\n".join(lines))
                 _, out, err = self.update("--yes", host="claude")
                 self.assertNotIn("activation", out + err)
                 self.assertFalse(self.journal.exists())
                 self.assertEqual(moved(before, snapshot(self.store.parent)), [])
                 shutil.rmtree(self.store.parent)
+
+    def test_an_update_that_brings_a_newer_version(self):
+        self.listed()
+        for make, said in ((self.schema2, "held: "), (self.schema3, "takeover: ")):
+            with self.subTest(make.__name__):
+                self.brings(VERSION)
+                subprocess.run([os.path.join(self.stubs, "claude"), "plugin", "update", "harness@agentik"],
+                               env=self.make_env(), check=True, timeout=30)
+                self.brings(NEWER)
+                met = self.conditional(make)
+                self.assertTrue(met.startswith(said), met)
+                before = self.store.read_bytes()
+                rc, out, err = self.update("--yes", host="claude")
+                self.assertEqual(self.store.read_bytes(), before)
+                if make == self.schema2:
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(met[len(said):], " ".join((out + err).split()))
+                    self.assertFalse(self.journal.exists())
+                    self.assertEqual(self.dry(host="claude")[0], met)      # its install is planned now
+                    shutil.rmtree(self.store.parent)
+                else:
+                    self.assertEqual(json.loads(self.journal.read_text(encoding="utf-8"))["previous"], 3, out + err)
+                    self.assertIn(NEWER, self.placed.read_text(encoding="utf-8"))
 
     def checkout(self):
         """A source checkout of the harness with a remote, named in the configuration."""
