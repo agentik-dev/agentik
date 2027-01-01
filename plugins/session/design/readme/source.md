@@ -123,7 +123,7 @@ House rules: by default the plugin denies `Workflow` and a helper above its sess
 
 ## Priority and pacing
 
-- Two session keys: `session.priority` (S1 harm, S2 blocks the goal, S3 the build order, S4 the rest) and `session.pacing` (the wakeup rides the act's last tool call; a pending helper is the wake; a wait says `WAITING <n>: <what>; <how to tell>; by <who>; est <zoned time|none>`, `STALLED` at `waiting`; fill off).
+- Two keys: `session.priority` (S1 harm, S2 blocks the goal, S3 the build order, S4 the rest) and `session.pacing` (the wakeup rides the act's last tool call; a pending helper is the wake; a wait says `WAITING <n>: <what>; <how to tell>; by <who>; est <zoned time|none>`, `STALLED` at `waiting`; fill off).
 - SessionStart's line carries both in at most 320 bytes; `agentik session rules` prints both whole, as resolved.
 - Any layer overrides them, field by field; `set` does not. A level's text is quoted, since it holds ": ". No hook enforces either.
 
