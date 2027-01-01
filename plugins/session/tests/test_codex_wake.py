@@ -453,3 +453,16 @@ def test_with_the_hooks_output_missing_the_line_is_in_the_inbox(writer, sent, ca
     kind = "text" if form == "text" else "request"
     assert rc == 0 and [lid, "waiting", kind] in [r.split() for r in listed.splitlines()], listed
 
+
+def test_a_wake_the_version_before_wrote_is_no_owner_input(writer):
+    """F1, item 3: a wake queued before the update and submitted after it is judged as a wake:
+    accepted once for its idle turn, refused after, and never spends the marker as owner input."""
+    from test_codex_offer import BEFORE
+    writer.end()
+    tag = codex_wake.TAG.search(writer.offer())[1]
+    old = f"{codex_wake.PREFIX}{BEFORE} [agentik wake {tag}]"
+    assert not blocked(writer.submit(old)) and not writer.marker.exists()
+    assert json.loads((writer.home / "wake-accepted.json").read_text())["turn"] == "turn-1"
+    assert blocked(writer.submit(old, "turn-3"))                    # a second copy finds none
+    writer.end("turn-3")
+    assert blocked(writer.submit(old, "turn-4")) and writer.marker.exists()   # stale: refused
