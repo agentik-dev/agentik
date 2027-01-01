@@ -14,7 +14,10 @@ tree is committed and run once more on the committed tree. It returns the write 
 `why` is absent when verified, else one of `WHYS`, `state:<the turn's state>`,
 `check-wrote:<the screen's refusal>`, `check-refused:<code>` (the lane refused a command) or
 `check-no-start:<exit>` (a command exited 126 or 127 before it had started, al27). A record
-with no `verify` reads `unverified`, `no-check` (`of`).
+with no `verify` reads `unverified`, `no-check` (`of`). Every end of the steps, and the check
+tool's listing after its commands, first compares the worktree with what `write.make` recorded;
+a worktree that is not the lane's own ends the record `refused:worktree`, and no git starts in
+it (row s2-sandbox-parent-rename, brief 4).
 """
 
 import json
@@ -224,11 +227,14 @@ def steps(ctx, slot, state):
         rec = dict(box["rec"] or dict(w, head=w.get("from_sha"), paths=[], ignored=[],
                                       commit="none", refused=[], state=state))
         rec.update(state="failed", error="error:%s" % type(e).__name__)
-        got = _write.head(tree)
+        moved = _write.same(w)      # brief 4: no git in a worktree that is not the lane's
+        if moved:
+            rec.update(commit="refused:worktree", error=moved, head=w.get("from_sha"))
+        got = None if moved else _write.head(tree)
         if got:
             rec["head"] = got
         try:
-            paths = _write.branch_paths(tree, w.get("from_sha"))
+            paths = None if moved else _write.branch_paths(tree, w.get("from_sha"))
         except Exception:   # noqa: BLE001
             paths = None
         if paths is not None:
@@ -276,7 +282,7 @@ def _steps(ctx, slot, state, box):
                          expect=end["head"], check=end["check"], **extra)
         if rec.get("commit") == "ok":
             end["head"] = rec.get("head")
-        if rec.get("commit") != "ok" and rec.get("commit") != "refused:git":
+        if rec.get("commit") not in ("ok", "refused:git", "refused:worktree"):
             got = _write.head(tree)
             if got:
                 rec["head"] = got
@@ -286,7 +292,15 @@ def _steps(ctx, slot, state, box):
     def done(rec, why, final=None):
         st = final or end["state"]
         branch_gone = False
-        if not why and rec.get("commit") != "refused:git":
+        # brief 4: every end passes here, after a check run or a tool call as after a turn; the
+        # worktree is compared before any git below starts in it, and a mismatch starts none
+        moved = rec.get("error") if rec.get("commit") == "refused:worktree" else _write.same(w)
+        if moved:
+            rec = dict(rec, commit="refused:worktree", error=moved,
+                       head=end["head"] or w.get("from_sha"))
+            if not (why or "").startswith(("refused", "check-wrote:")):
+                why = "refused"
+        if not moved and not why and rec.get("commit") != "refused:git":
             # al21b review 3 N1: the ref is read once more before `verified` is said
             _r, _x, line = _write.expected_head(tree, w.get("branch"),
                                             end["head"] or w.get("from_sha"))
@@ -305,7 +319,9 @@ def _steps(ctx, slot, state, box):
                     rec["head"] = got
         rec["state"] = st
         try:
-            if branch_gone:  # what the lane committed, or the last listing where it made none
+            if moved:
+                paths = None
+            elif branch_gone:  # what the lane committed, or the last listing where it made none
                 paths = _write.branch_paths(tree, w.get("from_sha"), end["head"]) \
                     if end["head"] else None
             else:
@@ -771,7 +787,7 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
             got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, n,
                              nums=[k + 1 for k in idx])
         finally:
-            post = _made_listing(w["worktree"]) if pre is not None else None
+            post = _made_listing(w["worktree"], w) if pre is not None else None
             if post is not None:     # al22 review 2 B3: kept for the turn's after-turn step
                 slot.check_made = set(getattr(slot, "check_made", ())) | (post - pre)
             note_started(slot, zip(idx, results))
@@ -783,9 +799,12 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         release_check(ctx)
 
 
-def _made_listing(tree):
-    """The set of paths `write.listing` names, changed and ignored; None where git cannot say."""
+def _made_listing(tree, w=None):
+    """The set of paths `write.listing` names, changed and ignored; None where git cannot say,
+    or where `w` is given and its worktree is not the one the lane made (brief 4)."""
     from apilane import write as _write
+    if w is not None and _write.same(w):
+        return None
     try:
         changed, ignored, _d = _write.listing(tree)
     except _write.WriteError:
