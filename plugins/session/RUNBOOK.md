@@ -670,6 +670,34 @@ model is not known (no record yet, its two records disagreeing after a switch,
 a model naming no family, or a helper's own spawn) a Fable helper alone is
 refused: it starts only under a Fable session.
 
+Fable reviews (row s2-fable-reviews-under-opus). Where the session's `helpers.fable` is
+`review`, a main thread's Fable helper under an Opus, Sonnet or Haiku session passes when its
+agent type is a reviewer and the count is not used up. A reviewer's own definition gives
+`tools:` on one line, each entry one of Read, Grep, Glob, LS, NotebookRead, Bash, BashOutput,
+KillShell, Write, TaskStop, TodoWrite, WebFetch and WebSearch in that spelling (Write and Bash,
+since a reviewer writes its report and runs tests). Any other word refuses and is named, and so
+does a form not read for certain: a comment in the list, a list over several lines, a second
+`tools:`, or frontmatter that is not plain `key: value` lines. A type that states `memory:` or
+`mcpServers:` is no reviewer either, since each gives it tools its list does not name. A
+definition is a file whose own `name:` is the type, never a file's name alone, and each one in
+the project's folders and the user's is judged, not the nearest alone; a plugin's type is found
+as below.
+
+The count is `helpers.fable_max` (2) for a session's life, in `fable.json` in the session's
+folder, so it survives a resume. In a chain (`CLAUDE_SESSION_CHAIN`) it is one count for the
+chain and the local day, in `respawn/<chain>/fable.json`; a later day on that file counts too,
+so a clock set back gives none, and a clock once set far ahead holds the count until the person
+removes that day, which the refusal names. It is taken under `.fable.lock`, so two calls cannot
+both take the last; a count or folder that cannot be read or written refuses. A call that the
+role check refuses uses none; one that the budget posture, another hook or the person refuses
+later has used one. Only the user file's defaults and the profile's body set either key, from
+the next session or the next `set`; a repository's file cannot. `agentik session rules`,
+`status` and `describe config helpers.fable --json` give both and the count, or `count not
+read` where it cannot be reached. From a shell that is not the session's own, `status` gives
+the count of the chain whose `sitting.json` names the session, else the session's alone, and
+says which; `rules` in no session gives none. A profile's pin wins, a helper's own call is
+refused as before, and `house_rules: off` turns all of it off.
+
 The type's model counts. A call that names no `model` is judged, by the family
 rule and the role check alike, on the `model:` in its agent type's frontmatter.
 A type is found as Claude Code names it: by the file's frontmatter `name:`,

@@ -694,6 +694,8 @@ def cmd_status(args) -> int:
             print(f"measure: {measure.line(sdir)}")   # the engine's figure beside it (mod-r1 S2)
             print(f"model: {mod.model_line(d, measure.load(sdir))}")   # S41: the band's facts
             print(f"mod: {mod.line(sdir)}")     # the band's module, seen or not (mod-r1 §4)
+            print(rules.fable_line(hooks._regular_json(sdir / "resolved.json").get("session"),
+                                   *hooks.fable_seen(sdir, env)))   # row s2-fable-reviews-under-opus
             held = (chain.held_words(hb, now=now) if hb    # nw6 R2: the helpers' hold
                     else chain.held_line(state, env.get(hooks.CHAIN_VAR) or "", sid))
             if held:                            # S37: a respawn hold, said while it stands
@@ -1046,7 +1048,9 @@ def cmd_rules(args) -> int:
     word = fill.line(ov, seat, os.environ, now)                  # packet FW1b R4
     words = tiers.parts(ov, now)                                 # mt1 R4: while in force
     from .config import PRIVATE_MARK
-    sys.stdout.write(rules.render(section, life, fill=word, private=bool(os.environ.get(PRIVATE_MARK)))
+    used = hooks.fable_seen(hooks._session_dir(sid, os.environ, fallback=False), os.environ)   # s2 row
+    sys.stdout.write(rules.render(section, life, fill=word, private=bool(os.environ.get(PRIVATE_MARK)),
+                                  fable_used=used)
                      + "".join(w + "\n" for w in words))
     return 0
 

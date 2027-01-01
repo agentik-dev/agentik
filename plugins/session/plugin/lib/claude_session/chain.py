@@ -368,6 +368,15 @@ def chain_names(state) -> list:
         return []
 
 
+def holding(state, sid: str) -> str | None:
+    """Row s2-fable-reviews-under-opus: the one chain whose sitting.json names the session `sid`,
+    its launcher running or gone; None where none or more than one does. Never raises."""
+    root = Path(state) / "respawn"
+    got = [n for n in chain_names(state)
+           if (store.small_json(root / n / gate.SITTING) or {}).get("session") == sid]
+    return got[0] if len(got) == 1 else None
+
+
 def left(state, sid: str) -> str | None:
     """rj1 A4: the chain whose sitting.json names the session `sid` and the launch it belongs to
     (an older install's names none: review 1, F1), and whose launcher is gone, or None. A read

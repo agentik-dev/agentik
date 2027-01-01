@@ -186,7 +186,8 @@ def test_config_empty_home(box):
     keys = [s["key"] for s in d["settings"]]
     assert len(keys) == len(set(keys))
     for s in d["settings"]:
-        assert set(s) == SETTING_KEYS, s["key"]
+        fable = s["key"] in ("helpers.fable", "helpers.fable_max")    # their count beside them
+        assert set(s) == SETTING_KEYS | ({"used"} if fable else set()), s["key"]
         assert set(s["change"]) == {"kind", "command", "path", "block", "note"}
         if s["key"] in STARTER_OFF:     # st1: the empty home runs starter, where these are off
             assert not s["value"] and s["default"], s["key"]
@@ -435,6 +436,8 @@ def test_values_are_resolves(box, fixture):
                 want = None if want is None else "(set)"
         else:
             want = _leaf(r.sections["session"], s["key"])
+            if want is None:            # left out of the section where no file states them
+                want = {"helpers.fable": "off", "helpers.fable_max": 2}.get(s["key"])
         assert s["value"] == want, s["key"]
 
 
