@@ -104,7 +104,7 @@ CLAUDE_SESSION_PROFILE=orchestrator-opus claude --model 'opus[1m]'
 
 A repo that always orchestrates names it in `.claude/agentik/config.local.yaml`: `session: {profile: orchestrator-opus}`.
 
-House rules: by default, the plugin denies `Workflow` and denies a helper that runs above its session's model family. `house_rules: off` under the user file's `defaults:` turns both off, except under a profile that states `house_rules: keep`, as the suite's six profiles do. `agentik session rules` shows which rule holds.
+House rules: by default, the plugin denies `Workflow` and denies a helper that runs above its session's model family. `house_rules: off` under the user file's `defaults:` turns both off, except under a profile that states `house_rules: keep`, as the suite's six profiles do. `agentik session rules` shows which rule holds. With `helpers.fable: review` set in the user file's `defaults:` or in a profile (a repository's file cannot set it), a session below Fable may start Fable reviewers: agent types with no Edit, no helpers of their own, and no `memory:` or `mcpServers:` key. It may start at most `helpers.fable_max` (2) in a session, or in a day for a whole chain.
 
 ## Budget
 

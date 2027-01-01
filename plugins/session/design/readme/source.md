@@ -2,11 +2,11 @@
 
 <img src="assets/icon.svg" alt="" width="56" align="left">
 
-`session` is a Claude Code plugin that gives each session a budget it can see: a meter over context and turns, a checkpoint at 80%, and a note of what is done and what is next.
+`session` is a Claude Code plugin that gives each session a budget it can see: a meter over context and turns, a checkpoint at 80%, and a note of what is done and next.
 
 Use it when a session runs long enough to lose its thread.
 
-Install it in a terminal, then type the second line in a new Claude Code session:
+Install it in a terminal, then type the second line in a new session:
 
 ```
 claude plugin marketplace add agentik-dev/agentik; claude plugin install session@agentik
@@ -18,14 +18,14 @@ Part of [agentik](https://github.com/agentik-dev): the other tools, and how to l
 
 ## Why it exists
 
-Each session gets a named profile, a budget with a stop and a written charter: what it may spend, and what happens when it runs out.
+Each session gets a named profile, a budget with a stop and a written charter.
 
 ## Install
 
 - The plugin carries its code (`plugin/lib/claude_session/`) and runs it under `/usr/bin/python3`. Hooks never use PATH: a session keeps its version until it respawns.
-- `/session:install-cli` gives the terminal the CLI a fresh Mac's relay band needs: it freezes the plugin's `lib/` under `~/.local/share/agentik-session/<hash>/` and writes `~/.local/bin/agentik-session`, run with `-I` under `/usr/bin/python3`. From a clone, `make install`; a dirty tree exits 2.
-- Then `agentik session doctor` checks the tool, plugin and hooks, notes an absent optional sibling, and lists the instruction files a repo's last session loaded; exit 2 names the failing check and the remedy.
-- Upgrade: `claude plugin update session@agentik`; new sessions pick it up, live ones at their respawn; a new session moves a launcher forward.
+- `/session:install-cli` installs the terminal's CLI: it freezes the plugin's `lib/` under `~/.local/share/agentik-session/<hash>/` and writes `~/.local/bin/agentik-session`, run with `-I` under `/usr/bin/python3`. From a clone, `make install`; a dirty tree exits 2.
+- Then `agentik session doctor` checks the tool, plugin and hooks and lists the instruction files a repo's last session loaded; exit 2 names the failing check and its remedy.
+- Upgrade: `claude plugin update session@agentik`; new sessions take it, live ones at respawn; a new session moves a launcher forward.
 - Run time: stdlib Python only.
 
 ## Commands and skills
@@ -43,7 +43,7 @@ Each session gets a named profile, a budget with a stop and a written charter: w
 
 Skills:
 
-- `session`: profiles, session-only settings, the budget (the meter, the zones, CHECKPOINT and EXIT), the charter, the priority and pacing rules.
+- `session`: profiles, session-only settings, the budget (the meter, the zones, CHECKPOINT and EXIT), the charter, priority and pacing.
 - `read` (`/session:read <file> [SPEC]`) reads a markdown record by sections, never whole: `/session:read design/overhaul-r1.md '§5'`.
 - `unattended` (`/session:unattended [report]`): the newest run's status or report; it never starts one.
 
@@ -88,8 +88,8 @@ Profiles ship in `plugin/lib/claude_session/profiles.yaml`: `defaults` carries e
 | `orchestrator` | large, complex work: Fable 5.1 on its 1M window |
 | `orchestrator-opus` | small and medium orchestrated work: Opus 5.5 on its 1M window |
 
-- `agentik session start <profile>` launches Claude Code with that profile by flags, never `settings.json`. `--max-turns N` sets `CLAUDE_SESSION_MAX_TURNS`, the turn ceiling's cap; at a terminal on the seat lane, outside any session, `start` runs under the launcher as `run` does, so a RESPAWN close restarts the sitting with `run.prompt`, never the first prompt; one `run` per checkout (a second exits 2), `start` goes on unlaunched, `security-review` takes no lock; with `--no-launcher`, or where no launcher can hold it, it sets `CLAUDE_SESSION_DEPTH` to the parent's depth + 1; a nested `start` exits 2 without `--nested`.
-- `agentik session set <knob> <value>` changes this session only; a launch-time knob prints its in-session form, if any. `set tier.<role> <model>` and `set cap <model>` (each `--until`) hold the tiers; `--save` writes a tier to a layer file; `posture` applies at once. `set fill <reset|opus> [--until <zoned time>]`, the owner's word alone: an orchestrator's 1M main thread this session, never past the week's reset; `run` hands it on; `set fill off` ends it from any seat.
+- `agentik session start <profile>` launches Claude Code with that profile by flags, not `settings.json`. `--max-turns N` sets `CLAUDE_SESSION_MAX_TURNS`, the turn ceiling's cap; outside any session, at the seat lane's terminal, `start` runs under the launcher as `run` does, so a RESPAWN close restarts with `run.prompt`, not the first prompt; one `run` per checkout (a second exits 2), `start` goes on unlaunched, `security-review` takes no lock; with `--no-launcher`, or with no launcher to hold it, it sets `CLAUDE_SESSION_DEPTH` to the parent's depth + 1; a nested `start` exits 2 without `--nested`.
+- `agentik session set <knob> <value>` changes this session only; a launch-time knob prints any in-session form. `set tier.<role> <model>` and `set cap <model>` (each `--until`) hold the tiers; `--save` writes a tier to a layer file; `posture` applies at once. `set fill <reset|opus> [--until <zoned time>]`, the owner's word alone: an orchestrator's 1M main thread this session, never past the week's reset; `run` hands it on; `set fill off` ends it from any seat.
 - A session's profile is its role; SessionStart reads it from `CLAUDE_SESSION_PROFILE` (or `CLAUDE_SESSION_CONFIG`, set by `start`), else `session.profile` in `config.local.yaml`, then `config.yaml`, then the user's `defaults.profile`, else `starter`; naming `frontier` takes up the sitting discipline. A helper (`CLAUDE_SESSION_HELPER=1`) inherits it but resolves as `builder`.
 - The measured window (`context.window`) decides: a model change moves window, ceilings and ctx % at its next measure. Before the first, `profiles.yaml`'s `models:` table does: fable and mythos 1M; a bare `opus` 200k, or 1M as `opus[1m]`; sonnet and haiku 200k.
 - The role decides the ceilings: `ceilings` on 200k, `ceilings_1m` on 1M. Every role gets 400 turns and 180000 context tokens on 200k, 400000 on 1M; `builder` keeps 180000 on both.
@@ -102,9 +102,9 @@ CLAUDE_SESSION_PROFILE=orchestrator claude --model fable
 CLAUDE_SESSION_PROFILE=orchestrator-opus claude --model 'opus[1m]'
 ```
 
-A repo that always orchestrates names it in `.claude/agentik/config.local.yaml`: `session: {profile: orchestrator-opus}`.
+A repo that always orchestrates sets it in `.claude/agentik/config.local.yaml`: `session: {profile: orchestrator-opus}`.
 
-House rules: by default the plugin denies `Workflow` and a helper above its session's model family. `house_rules: off` under the user file's `defaults:` turns both off, except under a profile stating `house_rules: keep`, as the suite's six do. `agentik session rules` says which holds. With `helpers.fable: review` under the user file's `defaults:` or a profile, a session below Fable may start a Fable reviewer, an agent type with no Edit, no helper of its own and no `memory:` or `mcpServers:` key, at most `helpers.fable_max` (2) in its life, or a day for a whole chain; a repository's file cannot set either.
+House rules: by default the plugin denies `Workflow` and a helper above its session's model family. `house_rules: off` under the user file's `defaults:` turns both off, except under a profile with `house_rules: keep`, as the suite's six are. `agentik session rules` says which holds. With `helpers.fable: review` in the user file's `defaults:` or a profile (no repository's file), a session below Fable may start Fable reviewers (no Edit, no helpers, no `memory:` or `mcpServers:` key), `helpers.fable_max` (2) a session or a chain's day.
 
 ## Budget
 
@@ -133,9 +133,9 @@ Layers, lowest first: the shipped profiles; `~/.claude/agentik/profiles.yaml`; t
 
 SessionStart writes the result to `${XDG_STATE_HOME:-~/.local/state}/agentik-session/sessions/<session_id>/resolved.json`, shaped `{"provider": {plugin, version, profile, resolved_at, inputs: [{path, sha256}]}, "<plugin>": {...}}`.
 
-A dependent plugin takes `session_id` from hook stdin or `$CLAUDE_CODE_SESSION_ID`, accepts the file only with `provider.version` in range, reads its own section, never writes it, and with no file runs alone. `agentik session config show --resolved` prints this session's file.
+A dependent plugin takes `session_id` from hook stdin or `$CLAUDE_CODE_SESSION_ID`, accepts the file only with `provider.version` in range, reads but never writes its own section, and runs alone without one. `agentik session config show --resolved` prints this session's file.
 
-The sibling plugins `decisions`, `respeak` and `relay` are optional: this plugin needs none and takes any version of each; `agentik session doctor` notes an absent one and what it adds.
+The sibling plugins `decisions`, `respeak` and `relay` are optional, in any version; `agentik session doctor` notes an absent one and what it adds.
 
 
 ## The charter
@@ -167,7 +167,7 @@ Gates queue one per repo. See RUNBOOK §5 for `gate.load_ceiling`, `gate.load_ho
 
 `agentik session unattended run <repo> [--rows a,b] [--until HH:MM] [--max-rows N] [--land PATH]` runs `relay/queue.yaml`'s rows in order, a `claude -p` builder each in its worktree, never beside a relay run.
 
-- After each turn the packet's acceptance lines run in a fresh tree; a failing line resumes the session in a continuation that names it, two at most, then the row is red `acceptance`. The builder's `--effort` is the row's `effort`, else the `builder` profile's, else `high`.
+- After each turn the packet's acceptance lines run in a fresh tree; a failing line resumes the session, naming it, twice at most, then the row is red `acceptance`. The builder's `--effort` is the row's `effort`, else the `builder` profile's, else `high`.
 - A `merge-on-green` row lands as one gate job through `--land` or `<repo>/scripts/land`; a verdict other than the log's `ok` or `red <step>` reads red `gate-unrun`.
 - Exit 0 at the queue's end, `--until` or `--max-rows`; 3 on a limit, an auth error or the run's `stop` file; `status` and `report` read its ledger.
 
@@ -187,7 +187,7 @@ See `CODEX.md` for `run --harness codex`, the meter, the start prompt, messages 
 - `make test`: the whole suite, a fake `claude` on PATH, no quota spent.
 - One file: `.venv/bin/python -m pytest -q tests/<file>.py`; `tests/test_readme.py` checks this README.
 - `make check` is the gate: test, lint, doclint, hygiene, validate (`claude plugin validate`), then README freshness by `design/readme/rendered.sha256` (`readme: stale` is exit 2).
-- `make readme` renders this README from `design/readme/source.md` (respeak, technical mode) and writes both sidecar lines; edit the source, never the README.
+- `make readme` renders this README from `design/readme/source.md` (respeak, technical mode), writing both sidecar lines; edit the source, never the README.
 
 ## Conventions shared with the sibling plugins
 
