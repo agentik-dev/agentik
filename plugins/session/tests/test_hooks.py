@@ -162,9 +162,9 @@ def test_read_only_command_spelling(command, expected):
     from claude_session import shellreader
     assert shellreader.simple_commands(command) == expected
 
-def test_dispatch_never_crashes_a_tool_call(capsys, monkeypatch):
+def test_dispatch_never_crashes_on_bad_json(capsys, monkeypatch):
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO("not json{{"))
-    assert hooks.dispatch("pre-tool-use") == 0
+    assert hooks.dispatch("post-tool-use") == 0
     assert json.loads(capsys.readouterr().out) == {}
 
 
@@ -230,11 +230,11 @@ def test_a_payload_that_is_not_utf8_is_denied_before_a_tool_call(event, text, ca
         assert got == [{}] and out == ("" if event == "Stop" else "{}\n")
 
 
-def test_bad_json_still_reaches_the_handler_as_an_empty_payload(capsys, monkeypatch):
+def test_bad_json_still_reaches_a_reporting_handler_as_an_empty_payload(capsys, monkeypatch):
     got = []
     monkeypatch.setattr("sys.stdin", io.BytesIO(b'{"tool_name": "Workflow"'))
-    monkeypatch.setitem(hooks.HANDLERS, "PreToolUse", lambda p: got.append(p) or {})
-    assert hooks.dispatch("PreToolUse") == 0
+    monkeypatch.setitem(hooks.HANDLERS, "PostToolUse", lambda p: got.append(p) or {})
+    assert hooks.dispatch("PostToolUse") == 0
     assert got == [{}] and capsys.readouterr().out == "{}\n"
 
 

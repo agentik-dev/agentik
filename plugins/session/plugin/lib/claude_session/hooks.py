@@ -6036,7 +6036,8 @@ def dispatch(event: str) -> int:
     PreCompact (QUIET_PASS) prints only a block, and nothing when it passes or fails.
     A PreToolUse handler that raises on a FAILS_CLOSED call prints its denial, the guard
     `pre_tool_use` and the exception's class named (s2-hook-fail-closed R2); any other event's
-    or tool's raise prints {} as before.
+    or tool's raise prints {} as before. A PreToolUse payload that is no JSON object, an empty one
+    among them, is denied before any handler (s2-spawn-payload-fail-closed R2).
     Every call first bounds hooks.jsonl: one lstat (S49), and notes its row's ids (hk1-hook-log).
     """
     try:
@@ -6047,8 +6048,9 @@ def dispatch(event: str) -> int:
     raw = ""
     try:
         raw = read_payload(sys.stdin)
-        payload = json.loads(raw or "{}")
+        payload = json.loads(raw)
         if not isinstance(payload, dict):
+            unread = "is no JSON object"
             payload = {}
     except PayloadTooLarge:
         unread, oversized = "exceeds the byte limit", True
@@ -6056,11 +6058,16 @@ def dispatch(event: str) -> int:
     except UnicodeError:
         unread = "is not UTF-8"
         payload = {}
-    except Exception:            # bad JSON, a payload too deep to parse
+    except RecursionError:
+        unread = "is nested too deep"
+        payload = {}
+    except Exception:            # noqa: BLE001 - bad JSON, or no stdin to read
+        unread = "is not JSON" if raw else "is empty"
         payload = {}
     harness.note_call(event, payload)   # hk1-hook-log: the row's sid, agent, trigger
     if unread and event in harness.PRE_TOOL:
-        # No tool identity is reliable in such a payload. Never pass it to a guard.
+        # No tool identity is reliable in such a payload. Never pass it to a guard. One that is
+        # no JSON object is here too (s2-spawn-payload-fail-closed R2).
         print(json.dumps(_deny(f"agentik-session: hook input {unread}", None)))
         return 0
     if oversized:
