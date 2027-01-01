@@ -1142,12 +1142,14 @@ class Chain:
     `added`, the names the caller put in the launcher's own environment for the start.
     Packet rj2-rejoin: `rejoin`, the chain's `Rejoin`, makes the first start its resume.
     Row s2-run-restart-sends-prompt R1: `unsent`, the `run.prompt` that `run` left out of
-    `args` because the repo had no charter folder, and `look`, whether it has one now."""
+    `args` because the repo had no charter folder, and `look`, whether it has one now.
+    `writes` False: the session writes nothing in the checkout, so it takes no lock on it."""
 
     def __init__(self, name, args, state, effects, guards, *, poll=2, grace=10,
                  kill_grace=30, argv=None, warnings=(), stale_call=STALE_CALL,
                  names=None, again=None, unheld=None, flags=None, added=None,
-                 rejoin=None, resolved=False, unsent=None, look=None):
+                 rejoin=None, resolved=False, unsent=None, look=None, writes=True):
+        self.writes = writes
         self.name, self.args, self.state, self.fx = name, list(args), Path(state), effects
         self.warnings = list(warnings)  # said once, after the lock and the guards hold
         self._guards = guards
@@ -1263,12 +1265,13 @@ class Chain:
 
     def run(self) -> int:
         from agentik_core import checkout_writer
+        if not self.writes:
+            return self._supervise()
         try:
             with checkout_writer.hold(os.curdir):
                 return self._supervise()
         except checkout_writer.Unavailable as exc:
-            self.fx.say(f"error: agentik-session run: {exc}")
-            return 2
+            return self._cannot(str(exc))       # `start` gives way; any other start refuses
 
     def _supervise(self) -> int:
         try:

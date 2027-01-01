@@ -1192,6 +1192,10 @@ for help.
 
 With Claude Code, the launcher starts a fresh sitting each time one closes
 on RESPAWN. Run it at a terminal outside any Claude Code session.
+One `run` holds a checkout at a time, whatever its profile or chain: a second
+`run` there exits 2 and names the folder, while `start` goes ahead with a
+warning and no launcher, and `security-review`, which writes nothing in the
+checkout, takes no lock.
 
 ```sh
 CLAUDE_SESSION_PROFILE=orchestrator-opus agentik session run --chain night -- \

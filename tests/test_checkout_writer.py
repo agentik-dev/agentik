@@ -76,13 +76,16 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 root, host, name, action = sys.argv[1:]
-lib = Path(root) / 'plugins' / ('session' if host in ('claude','codex') else 'harness') / 'plugin/lib'
+lib = Path(root) / 'plugins' / ('session' if host in ('claude','claude-start','codex') else 'harness') / 'plugin/lib'
 sys.path.insert(0, str(lib))
 fx = SimpleNamespace(say=print)
 if host == 'codex':
     from claude_session import codex_chain
     sup = codex_chain.Chain(name, [], 'fixture', name, fx, {})
 elif host == 'claude':
+    from claude_session import chain
+    sup = chain.Chain(name, [], name, fx, {})
+elif host == 'claude-start':
     from claude_session import chain
     sup = chain.Chain(name, [], name, fx, {}, unheld=lambda why: 42)
 else:
@@ -136,6 +139,7 @@ class CheckoutWriter(unittest.TestCase):
                 self.assertEqual(holder.stdout.readline(), b"acquired\n")
                 for host in ("codex", "claude", "agy", "auggie"):
                     self.attempt(host, alias, 2)
+                self.attempt("claude-start", alias, 42)     # `start` has its own answer
                 self.attempt("claude", other, 0)
                 self.assertEqual(self.git("status", "--porcelain"), b"")
             finally:
