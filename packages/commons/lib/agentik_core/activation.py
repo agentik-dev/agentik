@@ -306,6 +306,15 @@ def clients(env):
     return [client for client in found if client[2] is not None]
 
 
+def same_store(one, other):
+    """Whether two paths name one store: by the file where both stand, since a volume that ignores
+    case and a hard link each give one file two names; else by their real paths."""
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return os.path.realpath(one) == os.path.realpath(other)
+
+
 def _aside(path):
     """How a store is set aside. Without its side files it loses each row that only they hold, and
     a store put in its place would take those rows in."""
@@ -333,7 +342,7 @@ def old_store_way(env, record=None, path=None):
     path = own if path is None else os.path.abspath(str(path))
     if record and _own_backup(path, record):
         return "run scripts/activate-store --rollback, then scripts/activate-store"
-    if os.path.realpath(path) != os.path.realpath(own):
+    if not same_store(path, own):
         return ("%s stays at schema 2 beside these clients: it is not the environment's store, "
                 "and no store is to be moved for it" % path)
     ahead = [c for c in clients(env) if c[2] >= 3
