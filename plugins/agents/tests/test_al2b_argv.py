@@ -478,6 +478,60 @@ class HoldTest(ArgvCase):
         self.assertEqual(self.kind(got, tree), "rw")
         self.assertNoneOpened(got, bare)
 
+    # a `write` folder's `.git` that is a link: bwrap lands the read-only bind at the link's end
+    # (review 6, F1), so each mount is read here where it lands
+    def landed(self, **kw):
+        """`both`, each destination taken where the mount lands: a link on a folder that is no
+        longer empty when the mount is made is followed to its end."""
+        out = []
+        for got in self.both(**kw):
+            seen = []
+            for kind, dest in got:
+                if os.path.islink(dest) and seen and self.kind(seen, os.path.dirname(dest)) != "empty":
+                    dest = os.path.realpath(dest)
+                seen.append((kind, dest))
+            out.append(seen)
+        return out
+
+    def test_a_git_link_into_a_folder_between_stays_read_only(self):
+        gitdir = self.home.mkdir("wt", "a", "b", "gitdir")
+        self.home.write("wt/a/b/gitdir/config", "made-up\n")
+        for target in ("a/b/gitdir", gitdir):           # relative, and absolute
+            with self.subTest(target=target):
+                os.symlink(target, os.path.join(self.w, ".git"))
+                got, bare = self.landed(write=[self.w, self.tree])
+                os.unlink(os.path.join(self.w, ".git"))
+                self.assertEqual(self.kind(got, os.path.join(gitdir, "config")), "ro")
+                self.assertEqual(self.kind(got, self.b), "rw")
+                self.assertIn(("rw", self.b), got)
+                self.assertNoneOpened(got, bare)
+
+    def test_a_git_link_to_a_folder_above_a_folder_between_keeps_it_read_only(self):
+        os.symlink("a", os.path.join(self.w, ".git"))
+        got, bare = self.landed(write=[self.w, self.tree])
+        self.assertEqual(self.kind(got, self.a), "ro")
+        self.assertEqual(self.kind(got, self.b), "ro")
+        self.assertEqual(self.kind(got, self.tree), "rw")
+        self.assertNoneOpened(got, bare)
+
+    def test_a_git_link_whose_end_lies_outside_every_write_folder(self):
+        self.home.write("repo/gitdir/config", "made-up\n")
+        os.symlink("../repo/gitdir", os.path.join(self.w, ".git"))
+        for read in ([], [self.home.path("repo")]):
+            got, bare = self.landed(read=read, write=[self.w, self.tree])
+            self.assertEqual(self.kind(got, self.home.path("repo", "gitdir", "config")), "ro")
+            self.assertIn(("rw", self.b), got)
+            self.assertNoneOpened(got, bare)
+
+    def test_a_git_link_whose_end_is_shallower_than_its_folder(self):
+        # the end lies in another `write` folder, above the one the link is in
+        self.home.write("x/g/config", "made-up\n")
+        deep = self.home.mkdir("y", "z", "w")
+        os.symlink("../../../x/g", os.path.join(deep, ".git"))
+        got, bare = self.landed(write=[self.home.path("x"), deep])
+        self.assertEqual(self.kind(got, self.home.path("x", "g", "config")), "ro")
+        self.assertEqual(got, bare)
+
 
 class TrialTest(unittest.TestCase):
 
