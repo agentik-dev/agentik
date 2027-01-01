@@ -17,6 +17,7 @@ leaves TYPED for the owner's input. What cannot be read, or cannot be kept, is n
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -77,7 +78,8 @@ def own(home, launch, thread, read=None) -> str | None:
     for two with one date and number, and for one that is gone.
 
     A mark is good only in the file whose name its check holds, so a copied row is none. A
-    charter dated before the launch's first day is not read. `act` holds the guards on what is
+    charter dated more than a day before the launch's first day is not read: a day of margin,
+    for a child whose zone is not the supervisor's (item 5). `act` holds the guards on what is
     found."""
     read = read or Texts()
     try:
@@ -86,7 +88,7 @@ def own(home, launch, thread, read=None) -> str | None:
         if not charter.codex_directory(cwd, directory):
             return None
         folder = Path(cwd).resolve() / directory
-        day = time.strftime("%Y-%m-%d", time.localtime(launch["started"]))
+        day = str(datetime.date.fromtimestamp(launch["started"]) - datetime.timedelta(days=1))
         at = {n: (m[1], int(m[2])) for n in os.listdir(folder) if (m := charter.NAME.match(n))}
     except (KeyError, OSError, OverflowError, TypeError, ValueError):
         return None

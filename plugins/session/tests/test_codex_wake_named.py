@@ -322,6 +322,14 @@ def test_the_newest_charter_is_never_taken_for_the_sessions_own(sup):
     assert sup.poll()
 
 
+@pytest.mark.parametrize("day, read", [("2026-12-30", True), ("2026-12-29", False)])
+def test_a_charter_of_the_day_before_the_launch_is_read(sup, day, read):
+    """Fix brief 7, item 5: a day of margin, for a child whose zone is not the supervisor's."""
+    result()
+    sup.note(wait_on(JOB), f"{day}-4.md")
+    assert bool(sup.poll()) is read
+
+
 def test_a_session_that_opens_a_second_charter_reads_the_second(sup):
     result()
     sup.note("WAITING 1: the build; its line; by me; est none")

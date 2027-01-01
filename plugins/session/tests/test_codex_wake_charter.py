@@ -722,7 +722,7 @@ def test_the_mark_counts_once_and_in_the_table_under_the_title_alone(first, how)
 
 
 def test_a_charter_is_read_again_only_where_it_changed(first, capsys, monkeypatch):
-    for day in ("2026-12-28", "2026-12-30"):
+    for day in ("2026-12-28", "2026-12-29"):
         first.note(WAIT, f"{day}-3.md", record=False)
     first.note(WAIT, "2026-12-31-1.md", record=False)
     first.open()
