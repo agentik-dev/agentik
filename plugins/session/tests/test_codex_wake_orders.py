@@ -27,7 +27,7 @@ from test_codex_wake import NAME, SID, Writer, blocked, shown, switched_on  # no
 box = _box
 BOUND = 3600 + 600 + 300
 TICK = 45.0
-SEEDS = range(1, 13)
+SEEDS = (*range(1, 10), 88)         # 88: a failed hook and no Stop hook between two offers
 # What may go wrong: one line and every fault is F1's ground, many lines and none is F2's.
 WORLDS = {"one line, every fault": (1, True), "many lines, no fault": (4, False),
           "many lines, every fault": (4, True)}
