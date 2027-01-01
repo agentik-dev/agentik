@@ -163,20 +163,28 @@ class World:
             sys.stdin, os.environ["CODEX_THREAD_ID"] = was, had
         return json.loads(out.getvalue() or "{}")
 
-    def other(self):
-        """The owner opens a second thread in the same client and gives it a task. Its hooks are
-        the client's; its record is not the one the supervisor reads."""
+    def opened(self):
+        """The owner opens a second thread in the same client and gives it a task: its turn. Its
+        hooks are the client's; its record is not the one the supervisor reads."""
         self.turns += 1
         turn, self.front = f"b-{self.turns}", OTHER
         got = shown(self.dispatch("", turn, "SessionStart", OTHER))
         got += shown(self.dispatch(OWNER, turn, thread=OTHER))
         self.waiting = [lid for lid in self.waiting if lid not in got]
+        return turn
+
+    def stopped(self, turn):
+        """The second thread's turn ends clean: its Stop hook, in its own thread."""
+        env = dict(self.w.env, CODEX_THREAD_ID=OTHER)
+        codex_hooks.handle("Stop", {"session_id": OTHER, "cwd": self.w.cwd, "turn_id": turn,
+                                    "stop_hook_active": False}, env)
+
+    def other(self):
+        turn = self.opened()
         for _ in range(self.rng.randint(1, 3)):
             self.tick()
-        if not self.goes_wrong("error", 0.6):           # its Stop hook, in its own thread
-            env = dict(self.w.env, CODEX_THREAD_ID=OTHER)
-            codex_hooks.handle("Stop", {"session_id": OTHER, "cwd": self.w.cwd, "turn_id": turn,
-                                        "stop_hook_active": False}, env)
+        if not self.goes_wrong("error", 0.6):
+            self.stopped(turn)
 
     def prompt(self, text, hook="works"):
         """One prompt reaches the thread, from its hook to the turn's end."""
@@ -301,9 +309,8 @@ class World:
         assert all(turns.count(t) <= codex_wake.OFFERS for t in turns), "over two for an idle turn"
 
 
-@pytest.mark.parametrize("world, seed", [(w, n) for w, (_, _, seeds) in WORLDS.items()
-                                         for n in seeds])
-def test_a_waiting_line_is_shown_and_no_idle_turn_starts_two(box, monkeypatch, world, seed):
+def hooked(box, monkeypatch):
+    """A session whose hooks' handlers run in this process."""
     writer = Writer(box)
     for k, v in writer.env.items():     # the hook's handlers read the process's environment
         monkeypatch.setenv(k, v)
@@ -311,7 +318,93 @@ def test_a_waiting_line_is_shown_and_no_idle_turn_starts_two(box, monkeypatch, w
         monkeypatch.delenv(k, raising=False)
     monkeypatch.chdir(writer.cwd)
     monkeypatch.setattr(codex_record, "project", lambda cwd: "crate")   # the footer's name, by git
-    World(writer, seed, *WORLDS[world][:2]).run()
+    return writer
+
+
+@pytest.mark.parametrize("world, seed", [(w, n) for w, (_, _, seeds) in WORLDS.items()
+                                         for n in seeds])
+def test_a_waiting_line_is_shown_and_no_idle_turn_starts_two(box, monkeypatch, world, seed):
+    World(hooked(box, monkeypatch), seed, *WORLDS[world][:2]).run()
+
+
+def begun(box, monkeypatch):
+    """The owner's prompt has begun turn-1 of the supervisor's thread, and it is open."""
+    world = World(hooked(box, monkeypatch), 1, 1, ())
+    world.write(user_message(world.now, "start"))
+    world.end("turn-0")
+    world.turns = 1
+    world.event("task_started", "turn-1")
+    world.write(user_message(world.now, OWNER))
+    world.dispatch(OWNER, "turn-1")
+    world.tick()
+    return world
+
+
+LEFT = (codex_wake.NONE + "the last prompt was typed in another conversation of this client, and "
+        "messages show there at the next prompt")
+
+
+@pytest.mark.parametrize("other", ["open", "ended"])
+@pytest.mark.parametrize("how", ["clean", "error"])
+def test_a_turn_that_ends_after_the_owner_moved_on(box, monkeypatch, how, other):
+    """Review 11, F1, and case 7 of live run 5: the owner gives a second thread its task while a
+    turn of the first runs, which then ends, clean with its own Stop hook's marker. The first is
+    not woken, which is said once in its own words, until the next prompt typed in it has ended."""
+    world = begun(box, monkeypatch)
+    turn = world.opened()
+    world.tick()
+    if other == "ended":
+        world.stopped(turn)
+    world.end("turn-1", how)
+    assert world.marker() == ("turn-1" if how == "clean" else turn if other == "ended" else None)
+    world.line()
+    world.pass_time(3000)
+    assert world.sends == [] and world.said == [LEFT]
+    world.prompt(OWNER)                                 # back in the first, which shows the line
+    assert world.waiting == []
+    world.line()
+    world.pass_time(300)
+    assert len(world.sends) == len(world.worked) == 1 and world.waiting == []
+
+
+@pytest.mark.parametrize("when", ["before both", "between them", "after both"])
+def test_a_turn_that_ends_inside_the_other_threads_hook(box, monkeypatch, when):
+    """The second thread's hook names its turn first and spends the marker after, here without the
+    lock. Wherever the first thread's Stop hook writes its marker, with the supervisor's look right
+    behind it, there is no wake."""
+    world = begun(box, monkeypatch)
+    world.line()
+    world.now += 60                                     # it has waited long enough to wake
+    naming, real, done = codex_wake._prompted, codex_chain.transition, []
+
+    def ends(step):
+        if step == when:
+            world.end("turn-1")
+            assert world.marker() == "turn-1"
+            if step != "before both":       # a wake offered there is right, and the hook refuses it
+                world.tick()
+
+    def named(folder, payload):
+        ends("before both")
+        naming(folder, payload)
+        done.append("named")
+
+    def locked(folder, *wait):
+        if done != ["named"]:
+            return real(folder, *wait)
+        done.append("locked")
+        ends("between them")
+        raise ValueError("another holder keeps it")
+    monkeypatch.setattr(codex_wake, "_prompted", named)
+    monkeypatch.setattr(codex_chain, "transition", locked)
+    payload = {"session_id": OTHER, "cwd": world.w.cwd, "prompt": OWNER, "turn_id": "b-1"}
+    assert codex_wake.submitted(dict(world.w.env, CODEX_THREAD_ID=OTHER), payload) is None
+    world.front = OTHER
+    ends("after both")
+    assert done == ["named", "locked"]
+    assert world.marker() == ("turn-1" if when == "after both" else None)
+    world.pass_time(1500)
+    assert world.sends == [] and world.said == [LEFT]
 
 
 class Cut(World):

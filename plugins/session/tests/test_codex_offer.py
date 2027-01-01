@@ -289,7 +289,9 @@ HOLDS = {
     "stop": (lambda s: (s.home / "STOP").touch(), "STOP file"),
     "handoff": (lambda s: codex_chain.handoff_path(s.home, 1).write_text("{}"), "handoff"),
     "no marker": (lambda s: (s.home / "idle-turn.json").unlink(), "no marker"),
-    "another thread": (lambda s: s.record.meta.update(id=T2), "no marker"),
+    "another thread": (lambda s: s.record.meta.update(id=T2), "another conversation"),
+    "another thread's marker": (lambda s: s.record.meta.update(id=T2) or s.prompted("turn-1", T2),
+                                "no marker"),
     "interrupted": (lambda s: s.record.end("t-2", "interrupted"), "interrupted"),
     "error": (lambda s: s.record.end("t-2", "error", at=time.time() + 100), "ended in an error"),
     "no prompt yet": (lambda s: setattr(s.record, "asked", None), "no turn with a prompt"),
@@ -1275,11 +1277,32 @@ def test_a_prompt_turn_that_cannot_be_read_writes_no_marker(sup, two, raw):
     assert sup.poll(at=now + 601) is None and not sup.fx.queued and marker(sup) is None
 
 
-@pytest.mark.parametrize("when", ["before the marker", "after the second look"])
+@pytest.mark.parametrize("raw, woken", [
+    (None, True), ("", True), ('{"thread": "' + T3, True), ("[]", True), ("folder", True),
+    ('{"thread": 1, "turn": "b-1"}', True), (json.dumps({"thread": T3, "turn": None}), False)],
+    ids=["missing", "empty", "torn", "no object", "a folder", "no thread", "a thread and no turn"])
+def test_a_stop_hooks_marker_and_a_prompt_turn_that_cannot_be_read(sup, two, raw, woken):
+    """Brief 15, item 1: only a file that names another thread holds a marker of a Stop hook."""
+    a, b = two
+    f = sup.home / "prompt-turn.json"
+    f.unlink()
+    if raw == "folder":
+        f.mkdir()
+    elif raw is not None:
+        f.write_text(raw)
+    send(b, a)
+    assert bool(sup.poll()) == bool(sup.fx.queued) == woken and marker(sup) == "turn-1"
+    assert ["another conversation" in why for why in sup.whys] == [True] * (not woken)
+
+
+LOOKS = ["after the first look", "before the marker", "after the second look"]
+
+
+@pytest.mark.parametrize("when", LOOKS)
 def test_a_prompt_in_another_thread_while_the_marker_is_written(sup, two, monkeypatch, when):
     """The hook writes its turn first and spends the marker after, with the lock or without it;
-    the supervisor looks before it writes the marker and again after, and takes it back where the
-    turn has changed. Either order of the two ends with no marker and no wake."""
+    the supervisor looks for what holds an offer, then before it writes the marker and again after,
+    and takes it back where the turn has changed. Each order ends with no marker and no wake."""
     a, b = two
     now = fresh(sup, ("t-2", "error", True))
     send(b, a)
@@ -1288,9 +1311,10 @@ def test_a_prompt_in_another_thread_while_the_marker_is_written(sup, two, monkey
     def look(home):
         seen = real(home)
         looks.append(seen)
-        if len(looks) == (1 if when == "before the marker" else 2):
+        if len(looks) == LOOKS.index(when) + 1:
             assert prompt(sup, T3, "b-1") is None
         return seen
     monkeypatch.setattr(codex_wake, "prompted", look)
     assert sup.poll(at=now + 601) is None and not sup.fx.queued and marker(sup) is None
-    assert len(looks) == 2 and looks[0] == {"thread": T1, "turn": "t-2"}
+    assert looks[0] == {"thread": T1, "turn": "t-2"}
+    assert len(looks) == (2 if when == LOOKS[0] else 3)

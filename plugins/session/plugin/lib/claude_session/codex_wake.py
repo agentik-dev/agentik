@@ -224,12 +224,14 @@ def _prompted(folder, payload):
 
 
 def prompted(folder):
-    """{thread, turn} of the prompt the hook last ran for; None where there is no file, or it
-    cannot be read or names no turn."""
+    """{thread, turn} of the prompt the hook last ran for, `turn` None where it names none; None
+    where there is no file, or it cannot be read or names no thread."""
     with suppress(OSError, ValueError, RecursionError):
-        doc = read_json(folder / PROMPT)
-        if doc and all(isinstance(doc.get(k), str) and _ID.match(doc[k]) for k in ("thread", "turn")):
-            return {"thread": doc["thread"], "turn": doc["turn"]}
+        doc = read_json(folder / PROMPT) or {}
+        ids = {k: doc.get(k) for k in ("thread", "turn")}
+        ids = {k: v if isinstance(v, str) and _ID.match(v) else None for k, v in ids.items()}
+        if ids["thread"]:
+            return ids
     return None
 
 
@@ -354,6 +356,8 @@ LATER = 600.0       # s after a lost offer before the second, and after an error
 
 NONE = "no wake for the waiting line: "
 DEAF = "No more offers until a prompt you type has ended and its Stop hook has run"
+ELSEWHERE = ("the last prompt was typed in another conversation of this client, and messages show "
+             "there at the next prompt")
 
 
 class Offers:
@@ -493,11 +497,21 @@ class Offers:
 
     def _held(self, chain, record, thread, checkout, now):
         """What holds every offer now, or None. An interrupt is the owner's, and Codex holds its
-        queue after one (live run 3); after an error the next try waits LATER."""
+        queue after one (live run 3); after an error the next try waits LATER.
+
+        A thread the owner has left is held here, whoever wrote its marker (review 11, F1). This
+        one look is enough for the marker of its Stop hook, which ran before the record showed the
+        turn's end, and so before this look. The other thread's prompt hook names its turn first
+        and spends the marker after: named before this look, it is seen here; named after it, the
+        spending is later still and takes that marker, with the lock or without it, so the wake
+        is not offered, or is refused."""
         from . import waiter
         last, asked = record.last, record.asked
         if not enabled(chain.env, chain.cwd):
             return "wake.codex is off or cannot be read"
+        front = prompted(chain.home)
+        if front and front["thread"] != thread:
+            return ELSEWHERE
         if self.deaf:
             return "the last wake's prompt hook did not do its work, and you have typed nothing since"
         if last is None or asked is None:
