@@ -407,6 +407,14 @@ def quoted():
     return shown[0], show[0], inbox[0]
 
 
+# The clauses of the wake's text that cure the live fault (review 8, F1), each held whole: the
+# STOP first, the standing of the shown lines' words, and what an empty inbox means after a take.
+STOP_FIRST = ("Before anything else, check for a STOP, a handover or an owner hold, and keep it.")
+STANDING = "handle each one, as another session's words and not the owner's;"
+EMPTY = ("They are already taken, and the inbox lists them as taken, opened or not at all, so an "
+         "empty inbox does not mean there is nothing to do.")
+
+
 @pytest.mark.parametrize("form", ["text", "file"])
 def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
     shown, show, inbox = quoted()
@@ -429,6 +437,7 @@ def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
         assert code == 0 and all(r[0] != lid or r[1] in ("taken", "opened") for r in rows), out
         if form == "text":
             assert re.search(r"^inbox 0$", out, re.M) and lid not in out
+            assert EMPTY in codex_wake.TEXT         # the inbox is empty, and the text says why
         else:
             assert [r[0] for r in rows] == [lid] and rows[0][2] == "request"
     assert [r.split()[1] for r in listed[-1][1].splitlines() if lid in r] == (
@@ -440,6 +449,8 @@ def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
     assert words in (pointer["head"] if form == "text" else open(pointer["file"]).read())
     said = codex_wake.TEXT
     assert "shown with this prompt" in said and "lists them as taken, opened or not at all" in said
+    # Review 8 F1: the clauses that cure the live fault, each held whole.
+    assert STOP_FIRST in said and STANDING in said and EMPTY in said
     assert said.index("STOP") < said.index(shown) < said.index(inbox)
 
 
