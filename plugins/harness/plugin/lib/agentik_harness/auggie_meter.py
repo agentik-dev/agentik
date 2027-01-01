@@ -69,6 +69,17 @@ def payload_tokens(payload):
     return _count(payload.get("usage"))
 
 
+def _line_count(doc):
+    """One line's count: `message.usage.totalTokens`, as Auggie 1.3.1 writes it, else the older shapes.
+    `message.detailedContextUsage` is an estimate by part and never the count."""
+    message = doc.get("message")
+    usage = message.get("usage") if isinstance(message, dict) else None
+    total = usage.get("totalTokens") if isinstance(usage, dict) else None
+    if type(total) is int and 0 <= total <= 2**53:
+        return total
+    return _count(doc.get("usage"))
+
+
 def _open_log(root, folder, name):
     """`name` in one folder of the open folder `root`. A folder that is a link, or whose name no file
     system takes, counts as absent; a log that is a link raises another error."""
@@ -145,7 +156,7 @@ def log_reading(workspace, sid, env):
         except (ValueError, RecursionError, OverflowError):
             continue
         if isinstance(doc, dict):
-            tokens = _count(doc.get("usage"))
+            tokens = _line_count(doc)
             if tokens is not None:
                 return tokens, None
     return None, "invalid session log" if st.st_size else "empty session log"

@@ -321,7 +321,7 @@ class LogPlaceTest(HarnessBase):
     def put(self, folder, total, name=SID + ".jsonl"):
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / name
-        path.write_text(json.dumps({"usage": {"total_tokens": total}}) + "\n")
+        path.write_text(_auggie_host.line(total))
         return path
 
     def read(self, workspace=None, sid=SID):
@@ -383,3 +383,38 @@ class LogPlaceTest(HarnessBase):
         self.put(self.root / "--real--", 3)
         (self.root / "--alias--").symlink_to(self.root / "--real--")
         self.assertEqual(self.read(), (3, None))
+
+
+class LogCountTest(HarnessBase):
+    """Which line of the log gives the count, and which number of it."""
+
+    def read(self, *lines):
+        path = _auggie_host.write_log(self.home, self.repo, 0)
+        path.write_text("".join(text if text.endswith("\n") else text + "\n" for text in lines))
+        return auggie_meter.log_reading(self.repo, _auggie_host.SID, os.environ)
+
+    def test_the_newest_valid_count(self):
+        line = _auggie_host.line
+        asked = json.dumps({"message": {"role": "user", "content": "x"}})
+        detail = json.dumps({"message": {"detailedContextUsage": {"chatHistoryTokens": 12}}})
+        for lines, tokens in (((line(6675),), 6675),
+                              ((line(100), line(6675), asked, detail, "broken"), 6675),
+                              ((line(6675), line(20)), 20),
+                              ((line(6675), line(0)), 0),
+                              # The shapes read before, alone and in one file with the host's own.
+                              (('{"usage":{"total_tokens":30}}',), 30),
+                              (('{"usage":{"input_tokens":3,"output_tokens":4}}',), 7),
+                              ((line(6675), '{"usage":{"total_tokens":30}}'), 30),
+                              (('{"usage":{"total_tokens":30}}', line(6675)), 6675)):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.read(*lines), (tokens, None))
+
+    def test_an_invalid_count_is_passed_over(self):
+        for bad in (True, None, "6675", -1, 6675.0, 2**53 + 1, [6675], {"n": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.read(_auggie_host.line(bad)), (None, "invalid session log"))
+                self.assertEqual(self.read(_auggie_host.line(41), _auggie_host.line(bad)), (41, None))
+        for message in (None, "text", ["usage"], {"usage": None}, {"usage": 5}, {"usage": {}},
+                        {"usage": {"total_tokens": 5}}, {"totalTokens": 5}):
+            with self.subTest(message=message):
+                self.assertEqual(self.read(json.dumps({"message": message})), (None, "invalid session log"))
