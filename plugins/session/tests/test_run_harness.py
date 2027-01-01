@@ -213,8 +213,12 @@ def test_the_start_prompt_goes_to_the_harness_beside_its_arguments(place, host):
 @pytest.mark.parametrize("host", ["agy", "auggie"])
 def test_no_start_prompt_without_a_charter_folder(place, host):
     place.sittings.rmdir()
-    rc, _, _, got = place.run(host, **{START: "the caller's"})
-    assert rc == 0 and got == [["session", "--driver", host, "--auto-rotate"], None]
+    plain = ["session", "--driver", host, "--auto-rotate"]
+    rc, _, err, got = place.run(host, **{START: "the caller's"})
+    assert rc == 0 and got == [plain, None]
+    assert NOT_SENT in err and f"{host} starts with no first prompt" in err
+    assert err.count("\n") == 1 and "claude" not in err and "restart" not in err
+    assert place.run(host, "--", "mine") == (0, None, "", [plain + ["--", "mine"], None])
 
 
 @pytest.mark.parametrize("host", ["agy", "auggie"])

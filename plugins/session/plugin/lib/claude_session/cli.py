@@ -2499,10 +2499,10 @@ def starter_lines(env) -> list:
 
 
 # Packet ux3-starter-edges R2: what `run` says where it sends no `run.prompt`.
-RUN_NO_PROMPT = (f"{RUN}: no agentik setup here (history/sittings/ in a git repo, or in its "
-                 "records folder), so run.prompt, which reads the newest charter there, is "
-                 "not sent; claude starts with no first prompt; each restart looks again and "
-                 "sends it once the folder is there")                 # its fix round N4
+_NO_SETUP = ("no agentik setup here (history/sittings/ in a git repo, or in its records folder), "
+             "so run.prompt, which reads the newest charter there, is not sent;")
+RUN_NO_PROMPT = (f"{RUN}: {_NO_SETUP} claude starts with no first prompt; each restart "
+                 "looks again and sends it once the folder is there")                 # its fix round N4
 
 
 # Row s2-run-restart-sends-prompt R4: what `--rejoin` says of a saved start it cannot read so.
@@ -2840,7 +2840,7 @@ def harness_prompt(host, cwd, env) -> tuple:
     """For a run on agy or Auggie: (the run.prompt to send, None), or (None, why none goes).
     Neither host needed these settings to start, so a refused one costs the prompt alone."""
     if not agentik_setup(cwd):
-        return None, None
+        return None, f"session run: {_NO_SETUP} {host} starts with no first prompt"
     try:
         text = start_prompt(cwd, env)
     except resolver.ResolveError as e:
