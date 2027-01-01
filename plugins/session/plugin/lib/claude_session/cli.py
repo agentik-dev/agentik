@@ -1112,7 +1112,7 @@ def cmd_charter(args) -> int:
             path = charter.open(d, args.args[0], section,
                                 head.strip() if rc2 == 0 else None,
                                 repo=os.path.basename(top.strip()) if rc == 0 else None,
-                                row=row, chain=mark)
+                                row=row, chain=_chain_row(mark))
         _record_charter(path, section,
                         replaced=str(holds) if holds is not None else None)
         print(path)
@@ -1943,6 +1943,14 @@ def _chain_mark(d) -> str | None:
         return None
     from . import codex_work
     return codex_work.mark(os.environ, d)
+
+
+def _chain_row(mark):
+    """The `chain` row's value for a charter's name, of `mark`; None where there is no mark."""
+    if not mark:
+        return None
+    from . import codex_work
+    return lambda name: codex_work.value(mark, name)
 
 
 def _adopt_marked(path, mark) -> bool:

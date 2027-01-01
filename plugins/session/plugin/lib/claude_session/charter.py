@@ -499,11 +499,12 @@ def adoptable(dir, row: str | None = None) -> Path | None:
 
 
 def open(dir, goal: str, section: dict, head: str | None,
-         repo: str | None = None, row: str | None = None, chain: str | None = None) -> Path:
+         repo: str | None = None, row: str | None = None, chain=None) -> Path:
     """Write `<dir>/<today>-<n>.md`, or `<today>-<n>-<row>.md` when a relay row names
     it (`$RELAY_ROW`), `n` one past today's highest; the table from the resolved
-    `session` section. A row outside `[A-Za-z0-9._-]` is ignored. `chain` is the value of one
-    more row, `codex_work.mark`'s, for a Codex chain started with --wake-work. Returns the path."""
+    `session` section. A row outside `[A-Za-z0-9._-]` is ignored. `chain`, given the file's
+    name, is the value of one more row, of `codex_work.mark`, for a Codex chain started with
+    --wake-work. Returns the path."""
     dir = Path(dir)
     dir.mkdir(parents=True, exist_ok=True)
     date = today()
@@ -514,6 +515,7 @@ def open(dir, goal: str, section: dict, head: str | None,
     repo = _one_line(repo or Path.cwd().name, 60) or "?"
     # Packet b1 R4: the budget row names the profile and the meter's line, no figure.
     profile = re.sub(r"[^A-Za-z0-9_.-]", "", str(section.get("profile") or ""))[:40] or "?"
+    path = dir / f"{date}-{n}{suffix}.md"
     text = "\n".join([
         f"# Sitting {date}-{n}: {repo}, {_one_line(goal, 60)}",
         "",
@@ -524,7 +526,7 @@ def open(dir, goal: str, section: dict, head: str | None,
         f"| pin | {_one_line(head or 'no commit', 40)} |",
         f"| window | {_k(section.get('window'))} |",
         "| agents | 0 |",
-        *([f"| chain | {chain} |"] if chain else []),
+        *([f"| chain | {chain(path.name)} |"] if chain else []),
         "",
         "## Done-ness",
         "- [x] charter written at open: this file",
@@ -543,7 +545,6 @@ def open(dir, goal: str, section: dict, head: str | None,
         "wait starts or its line changes, and at close.",
         "",
     ])
-    path = dir / f"{date}-{n}{suffix}.md"
     with path.open("x") as fh:
         fh.write(text)
     return path

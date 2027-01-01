@@ -41,7 +41,9 @@ _MARKUP = re.compile(r"(?:[\s>*_`~+:.-]|\d+[.)]\s)*")
 _RESPAWN = re.compile(r"RESPAWN\b", re.IGNORECASE)
 _JOB = re.compile(r"(?<![\w-])\d{8}-\d{6}-[1-9]\d{0,11}(?![\w-])")          # as gate.ID
 _ROW = re.compile(r" {0,3}\|")
-_CHAIN = re.compile(r" {0,3}\|[ \t]*chain[ \t]*\|[ \t]*([0-9a-f]{12}) ([0-9a-f]{16})[ \t]*\|\s*\Z")
+_NAMED = re.compile(r" {0,3}\|[ \t]*chain[ \t]*\|")
+_CHAIN = re.compile(r" {0,3}\|[ \t]*chain[ \t]*\|[ \t]*([0-9a-f]{12}) ([0-9a-f]{16}) ([0-9a-f]{8})"
+                    r"[ \t]*\|\s*\Z")
 _LINE = re.compile(r"(?<![\w-])[0-9a-f]{12}(?![\w-])")                      # as lines.ID
 
 
@@ -67,22 +69,24 @@ class Texts:
             return None
 
 
-def own(home, launch, read=None) -> str | None:
-    """The charter this chain's session reads as its own (fix brief 6, item 3), of those right in
-    the launch's folder:
+def own(home, launch, thread, read=None) -> str | None:
+    """The charter this chain's session, in `thread`, reads as its own (fix brief 6, items 3 and
+    6), of those right in the launch's folder:
 
-    - the last by date and number that holds this launch's mark;
-    - where none does, the one of the handoff that began this generation, while the folder holds
-      no later one, those with another chain's mark left out: a later one with no mark may be
-      this session's own, written anew from an older one;
-    - else None, as wherever it cannot be told: two with one date and number, a later one that
-      holds an earlier launch's mark of this chain, or one of this launch that is gone.
+    - the last by date and number that holds this launch's and this thread's good mark;
+    - where none does, the one of the handoff that began this generation;
+    - either only while the folder holds no later one but those with another chain's good mark:
+      a later one with no mark may be this session's own, its row lost or written anew from
+      another's text, and one with this chain's mark is another launch's or another thread's;
+    - else None, as wherever it cannot be told: two with one date and number, or one of this
+      launch that is gone.
 
-    A charter dated before the launch's first day is not read, the handoff's aside. `act` holds
+    A mark is good only in the file whose name its check holds, so a copied row is none. A
+    charter dated before the launch's first day is not read, the handoff's aside. `act` holds
     the guards on what is found."""
     read = read or Texts()
     try:
-        chain, issued = _mark(home, launch)
+        chain, issued = _mark(home, launch, thread)
         cwd, directory = launch["cwd"], launch["charter_dir"]
         if not charter.codex_directory(cwd, directory):
             return None
@@ -92,19 +96,16 @@ def own(home, launch, read=None) -> str | None:
     except (KeyError, OSError, OverflowError, TypeError, ValueError):
         return None
     handed = _handed(home, launch, folder)
-    marks = {n: _marks(read(folder / n)) for n in at if at[n][0] >= day or n == handed}
-    mine = [n for n in marks if marks[n] == [(chain, issued)]]
+    marks = {n: _good(read(folder / n), n) for n in at if at[n][0] >= day or n == handed}
+    mine = [n for n in marks if marks[n] == (chain, issued)]
     read.opened = read.opened or bool(mine)
     found = max(mine, key=at.get) if mine else handed
     if found not in at or read.opened and not mine:
         return None
     for n in at:
-        if n == found or at[n] < at[found]:
-            continue
-        chains = [c for c, _ in marks.get(n, [])]
-        if (chain in chains and n != handed) if mine else (len(chains) != 1 or chains[0] == chain):
+        if n != found and at[n] >= at[found] and (marks.get(n) or (chain,))[0] == chain:
             return None
-    if not mine and any(c != chain for c, _ in marks[found]):
+    if not mine and (marks[found] or (chain,))[0] != chain:
         return None                             # another chain has made it its own since
     return str(folder / found)
 
@@ -124,16 +125,27 @@ def _handed(home, launch, folder) -> str | None:
         return None
 
 
-def _mark(home, launch) -> tuple:
-    """(chain, launch), the two values of a charter's `chain` row (fix brief 6): digests, so the
-    row holds no name, path or host. The first is the same at each launch of the chain."""
-    raw = json.dumps([home.name, os.path.realpath(home)])
-    return (hashlib.sha256(raw.encode()).hexdigest()[:12],
-            codex_wake.launch_id(home.name, launch)[:16])
+def _sha(*parts) -> str:
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def _mark(home, launch, thread) -> tuple:
+    """(chain, own), the first two values of a charter's `chain` row (fix brief 6, items 1 and
+    6): digests, so the row holds no name, path or host. `chain` is the same at each launch of
+    the chain; `own` stands for this launch and this thread alone."""
+    return (_sha(home.name, os.path.realpath(home))[:12],
+            _sha(codex_wake.launch_id(home.name, launch), thread)[:16])
+
+
+def value(mark, name) -> str:
+    """The `chain` row's value in the charter named `name`, for `mark` ("<chain> <own>"): the
+    two, and a check of them and the name, so the row counts in that file alone."""
+    return f"{mark} {_sha(*mark.split(), name)[:8]}"
 
 
 def mark(env, directory) -> str | None:
-    """The `chain` row's value for a charter that `charter open` writes in `directory`, or None.
+    """"<chain> <own>" for a charter that `charter open` writes in `directory`, or None; `value`
+    makes the row's value of it for the file's name.
     Only from the chain's own Codex thread, the one whose record begins with the chain's tag, of
     the launch that stands, where that launch opted in to stages 2 and 3 and `wake.codex` is on;
     and only for that launch's charter folder, so never for an open in a worktree. Anything
@@ -155,7 +167,7 @@ def mark(env, directory) -> str | None:
         record = codex_record.by_thread(codex_record.sessions(env), thread)
         if not record or codex_record.tagged(record, f"[agentik chain {name} ") is not True:
             return None
-        return " ".join(_mark(home, launch)) if codex_wake.enabled(env, cwd, thread) else None
+        return " ".join(_mark(home, launch, thread)) if codex_wake.enabled(env, cwd, thread) else None
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         return None
 
@@ -177,24 +189,36 @@ def _table(text) -> tuple:
     return lines, range(at[1] + 2, end)
 
 
-def _marks(text) -> list:
-    """The (chain, launch) of each `chain` row in that table: one for a charter that is marked."""
+def _named(text) -> list:
+    """The `chain` rows of that table, whatever they hold."""
     lines, rows = _table(text)
-    return [m.groups() for i in rows if (m := _CHAIN.match(lines[i]))]
+    return [lines[i] for i in rows if _NAMED.match(lines[i])]
 
 
-def adopt(path, value) -> bool:
-    """`charter open --continue` of the charter at `path`, for the launch whose mark is `value`
-    (fix brief 6, item 2): its `chain` row is set, and the rest keeps its bytes. False, with
-    nothing written, where it holds another chain's mark or more than one: open a new charter.
-    One with no table under its title, or that cannot be written, is adopted with no new mark."""
-    text = Texts()(path)
-    marks, chain = _marks(text), value.split()[0]
-    if len(marks) > 1 or marks and marks[0][0] != chain:
+def _good(text, name) -> tuple | None:
+    """(chain, own) of the one `chain` row in that table, where its check fits `name`; else
+    None, as for two rows or none."""
+    rows = _named(text)
+    m = _CHAIN.match(rows[0]) if len(rows) == 1 else None
+    if m and value(f"{m[1]} {m[2]}", name) == " ".join(m.groups()):
+        return m[1], m[2]
+    return None
+
+
+def adopt(path, mark) -> bool:
+    """`charter open --continue` of the charter at `path`, for the launch and thread whose mark
+    is `mark` (fix brief 6, items 2 and 6): its `chain` row is set, and the rest keeps its bytes.
+    False, with nothing written, where it holds a row that is not good, another chain's or more
+    than one: open a new charter. One with no table under its title, or that cannot be written,
+    is adopted with no new mark."""
+    text, name = Texts()(path), Path(path).name
+    rows, good = _named(text), _good(text, name)
+    if rows and (good is None or good[0] != mark.split()[0]):
         return False
     lines, rows = _table(text)
     if rows:
-        row = f"| chain | {value} |" + ("\r" if lines[rows.start - 1].endswith("\r") else "")
+        row = f"| chain | {value(mark, name)} |"
+        row += "\r" if lines[rows.start - 1].endswith("\r") else ""
         held = next((i for i in rows if _CHAIN.match(lines[i])), None)
         if held is not None:
             lines[held] = row
@@ -449,7 +473,8 @@ class Work:
         self.state, self.checkout, self.thread = chain.state, checkout, thread
         self.unbound = launch.get("unattended") is True
         read = read or Texts()
-        self.look = lambda: act(self.cwd, self.directory, own(chain.home, launch, read), read)
+        self.look = lambda: act(self.cwd, self.directory, own(chain.home, launch, thread, read),
+                                read)
         self.line = self.look()
         self.idle = codex_wake.idle_turn(chain.home)
         self.count = Count(chain.home, launch, issued, self.idle, self.line)

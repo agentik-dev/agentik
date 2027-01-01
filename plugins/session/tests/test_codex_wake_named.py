@@ -44,21 +44,25 @@ class Work(Sup):
         if record:
             self.opened(f)
 
-    @property
-    def row(self):
-        """The `chain` row of a charter this launch opens (fix brief 6)."""
-        return f"| chain | {' '.join(codex_work._mark(self.home, self.doc))} |\n"
+    def row(self, name=None):
+        """The `chain` row of the charter `name`, its own by default, as this launch's thread
+        opens it (fix brief 6, item 6)."""
+        mark = " ".join(codex_work._mark(self.home, self.doc, self.thread))
+        return f"| chain | {codex_work.value(mark, name or self.file)} |\n"
 
     def opened(self, f):
         """The charter it opened, as `charter open` marks it for this launch."""
         self.mine = f
         text = re.sub(r"\| chain \|.*\n", "", f.read_text())
-        f.write_text(text.replace("|---|---|\n", "|---|---|\n" + self.row))
+        f.write_text(text.replace("|---|---|\n", "|---|---|\n" + self.row(f.name)))
+
+    def own(self):
+        """The charter the supervisor reads as this session's own."""
+        return codex_work.own(self.home, self.doc, self.thread)
 
     def act(self):
         """The Next act the supervisor reads for this session now."""
-        return codex_work.act(self.cwd, self.doc["charter_dir"],
-                              codex_work.own(self.home, self.doc))
+        return codex_work.act(self.cwd, self.doc["charter_dir"], self.own())
 
     def accept(self, at=None):
         os.rename(self.home / "idle-turn.json", self.home / "wake-accepted.json")
@@ -298,11 +302,21 @@ def test_a_next_act_changed_before_the_send_wakes_nobody(sup, two, monkeypatch):
 
 # ---- which charter --------------------------------------------------------------------------
 
+def anothers(f):
+    """`f` marked, well, by a chain that is not this one."""
+    row = f"| chain | {codex_work.value('0' * 12 + ' ' + '0' * 16, f.name)} |\n"
+    f.write_text(f.read_text().replace("|---|---|\n", "|---|---|\n" + row))
+
+
 def test_the_newest_charter_is_never_taken_for_the_sessions_own(sup):
+    """A later one with no mark may be its own, so none is read (fix brief 6, item 6); one with
+    another chain's is not."""
     result()
     sup.note(wait_on(JOB))
-    sup.note("RESPAWN: WAITING 1: the build; its line; by me; est none", "2026-12-31-10-alpha.md",
-             record=False)                                          # 10 is after 4, not its own
+    later = "2026-12-31-10-alpha.md"                                # 10 is after 4, not its own
+    sup.note("RESPAWN: WAITING 1: the build; its line; by me; est none", later, record=False)
+    assert sup.poll() is None
+    anothers(sup.dir / later)
     assert sup.poll()
 
 
@@ -315,9 +329,12 @@ def test_a_session_that_opens_a_second_charter_reads_the_second(sup):
 
 
 def test_a_second_charter_is_read_even_where_it_is_not_the_newest(sup):
+    """Where the newest is another chain's."""
     result()
     sup.note(wait_on(JOB), "2026-12-31-2.md")
     sup.note("WAITING 1: the build; its line; by me; est none", record=False)
+    assert sup.poll() is None
+    anothers(sup.dir / NOTE)
     assert sup.poll()
 
 
@@ -341,8 +358,10 @@ def test_a_handoffs_charter_then_one_opened(sup):
     sup.note("WAITING 1: the build; its line; by me; est none", "2026-12-31-9.md", record=False)
     _handed(sup, f"{charter.DEFAULT_DIR}/2026-12-31-9.md", gen=3)
     assert sup.poll() is None
-    sup.note(wait_on(OTHER), "2026-12-31-7.md")                     # opened: it wins
+    sup.note(wait_on(OTHER), "2026-12-31-7.md")             # opened, before the handoff's
     result(OTHER)
+    assert sup.poll() is None
+    sup.note(wait_on(OTHER), "2026-12-31-10.md")                    # opened: it wins
     assert sup.poll() and sup.sent()["ids"] == [OTHER]
 
 

@@ -133,7 +133,7 @@ def test_the_last_charter_opened_is_the_one_read(first, capsys):
 
 # ---- the mark: which launch of which chain opened the charter (fix brief 6, item 1) ------------
 
-ROW = re.compile(r"\| chain \| ([0-9a-f]{12}) ([0-9a-f]{16}) \|\n")
+ROW = re.compile(r"\| chain \| ([0-9a-f]{12}) ([0-9a-f]{16}) ([0-9a-f]{8}) \|\n")
 
 
 def text(path):
@@ -152,14 +152,19 @@ def relaunched(s, gen=2, **more):
 def test_the_charter_says_which_launch_opened_it(first, capsys):
     """One more row, in the chain's own table, and nothing else."""
     first.open()
-    one = text(printed(capsys, first.cwd)[0])
+    f1 = printed(capsys, first.cwd)[0]
+    one = text(f1)
     relaunched(first)
     first.open()
-    two_ = text(printed(capsys, first.cwd)[0])
+    f2 = printed(capsys, first.cwd)[0]
+    two_ = text(f2)
     first.open(CODEX_THREAD_ID="")
     plain_ = text(printed(capsys, first.cwd)[0])
-    (a, b), (c, d) = ROW.search(one).groups(), ROW.search(two_).groups()
-    assert a == c and b != d and d == codex_wake.launch_id(first.name, first.doc)[:16]
+    (a, b, x), (c, d, y) = ROW.search(one).groups(), ROW.search(two_).groups()
+    assert a == c and b != d and (c, d) == codex_work._mark(first.home, first.doc, T1)
+    assert x == codex_work.value(f"{a} {b}", os.path.basename(f1)).split()[2] != y
+    assert y == codex_work.value(f"{c} {d}", os.path.basename(f2)).split()[2]
+    assert d not in codex_wake.launch_id(first.name, first.doc) and T1 not in two_
     assert "| agents | 0 |\n| chain | " in one and len(ROW.findall(one)) == 1
     assert ROW.sub("", one) == plain_.replace("-3:", "-1:") and "chain" not in plain_
 
@@ -169,7 +174,7 @@ def test_two_chains_and_two_homes_have_marks_of_their_own(two, plain, tmp_path):
     marks = [codex_work.mark(s.child(), s.dir).split()[0] for s in (a, b)]
     away = tmp_path / "away" / a.home.name
     away.mkdir(parents=True)
-    assert len({*marks, codex_work._mark(away, a.doc)[0]}) == 3
+    assert len({*marks, codex_work._mark(away, a.doc, T1)[0]}) == 3
 
 
 def test_a_marked_charter_checks_as_a_plain_one(first, capsys):
@@ -213,7 +218,8 @@ def test_continue_sets_the_row_of_this_chains_charter_to_this_launch(first, caps
     acts(f, "READY: build the parser")
     relaunched(first)
     same, before, after, err = adopts(first, capsys)
-    row = f"| chain | {codex_work.mark(first.child(), first.dir)} |\n"
+    value = codex_work.value(codex_work.mark(first.child(), first.dir), os.path.basename(f))
+    row = f"| chain | {value} |\n"
     assert same and not err and before != after
     assert after == ROW.sub(row, before) and len(os.listdir(first.dir)) == 1
     was = os.stat(f).st_mtime_ns
@@ -232,7 +238,7 @@ def test_continue_gives_a_charter_with_no_mark_one_row(first, capsys, end, rest)
     os.chmod(f, 0o640)
     same, _, after, err = adopts(first, capsys)
     assert same and not err and stat.S_IMODE(f.stat().st_mode) == 0o640
-    row = f"| chain | {codex_work.mark(first.child(), first.dir)} |"
+    row = f"| chain | {codex_work.value(codex_work.mark(first.child(), first.dir), f.name)} |"
     if rest is None:
         assert after == was + end + row
     else:
@@ -240,21 +246,32 @@ def test_continue_gives_a_charter_with_no_mark_one_row(first, capsys, end, rest)
         assert after == was.replace(goal, goal + row + end)
 
 
-@pytest.mark.parametrize("how", ["another chain's", "two marks"])
+@pytest.mark.parametrize("how", ["another chain's", "two marks", "its own row copied",
+                                 "a check that does not fit", "a row cut short"])
 def test_continue_leaves_another_chains_charter_and_opens_its_own(two, plain, capsys, how):
+    """And where the newest holds a row that is not good, this chain's own among them."""
     a, b = First(two[0]), First(two[0], "beta-codex", T2)
     b.open(goal="the lexer")
     hers, _ = printed(capsys, b.cwd)
-    mark = f"| chain | {codex_work.mark(a.child(), a.dir)} |\n"
-    if how == "two marks":
-        both = text(hers).replace("| agents | 0 |\n", "| agents | 0 |\n" + mark)
+    value = codex_work.mark(a.child(), a.dir)
+    mark = f"| chain | {codex_work.value(value, os.path.basename(hers))} |\n"
+    if how != "another chain's":
+        ours = {"two marks": mark,
+                "its own row copied": f"| chain | {codex_work.value(value, '2026-12-31-9.md')} |\n",
+                "a check that does not fit": f"| chain | {value} {'0' * 8} |\n",
+                "a row cut short": f"| chain | {value} |\n"}[how]
+        lines = text(hers).split("\n")
+        if how != "two marks":
+            lines = [x for x in lines if not x.startswith("| chain |")]
+        both = "\n".join(lines).replace("| agents | 0 |\n", "| agents | 0 |\n" + ours)
         with open(hers, "w", encoding="utf-8") as f:
             f.write(both)
     was = text(hers)
     a.open("--continue")
     mine, err = printed(capsys, a.cwd)
     assert mine != hers and not err and text(hers) == was and len(os.listdir(a.dir)) == 2
-    assert ROW.search(text(mine)).group() == mark
+    assert ROW.search(text(mine)).group() == (
+        f"| chain | {codex_work.value(value, os.path.basename(mine))} |\n")
 
 
 @pytest.mark.parametrize("how", ["no table", "prose before the table", "a link", "no write"])
@@ -361,10 +378,10 @@ def test_continue_after_another_chains_open_wakes_for_its_own_alone(two, plain, 
     acts(hers, "READY: build the lexer")
     a.open("--continue")
     mine = printed(capsys, a.cwd)[0]
-    assert mine != hers and codex_work.own(a.home, a.doc) == mine
+    assert mine != hers and a.own() == mine
     assert looks(a) == [False] * 4
     acts(hers, "READY: build the lexer, part 2")                # beta's own progress
-    assert looks(a) == [False] * 4 and codex_work.own(b.home, b.doc) == hers
+    assert looks(a) == [False] * 4 and b.own() == hers
     assert looks(b, 1) == [True]
 
 
@@ -387,8 +404,7 @@ def test_continue_after_midnight_opens_one_and_that_is_read(first, capsys, monke
     monkeypatch.setattr(charter, "today", lambda: "2099-01-01")
     first.open("--continue")
     path = printed(capsys, first.cwd)[0]
-    assert os.path.basename(path) == "2099-01-01-1.md" == os.path.basename(
-        codex_work.own(first.home, first.doc))
+    assert os.path.basename(path) == "2099-01-01-1.md" == os.path.basename(first.own())
     acts(path, WAIT)
     assert looks(first) == [False] * 4
 
@@ -399,7 +415,7 @@ def test_a_charter_of_an_earlier_launch_wakes_nobody_until_it_is_adopted(first, 
     first.open()
     acts(printed(capsys, first.cwd)[0], "READY: build the parser")
     relaunched(first, gen)
-    assert codex_work.own(first.home, first.doc) is None and looks(first) == [False] * 4
+    assert first.own() is None and looks(first) == [False] * 4
     first.open("--continue")
     assert looks(first, 1) == [True]
 
@@ -411,7 +427,7 @@ def test_a_charter_of_an_earlier_launch_wakes_nobody_until_it_is_adopted(first, 
 def test_a_successor_that_opened_none_reads_the_handoffs(two, plain, later, woke):
     """Only while no later charter may be its own."""
     a, b = First(two[0]), First(two[0], "beta-codex", T2)
-    old = a.row
+    old = " ".join(codex_work._mark(a.home, a.doc, a.thread))
     successor(a, name="2026-12-29-9.md" if later == "before the first day" else "2026-12-31-5.md")
     f = a.dir / {"the same number": "2026-12-31-5-row.md",
                  "before the first day": "2026-12-30-1.md"}.get(later, "2026-12-31-6.md")
@@ -420,7 +436,8 @@ def test_a_successor_that_opened_none_reads_the_handoffs(two, plain, later, woke
     elif later:
         (b if later == "another chain's" else a).note(WAIT, f.name, record=later == "another chain's")
         if later in ("an older mark", "two marks"):
-            row = old + (b.row if later == "two marks" else "")
+            row = f"| chain | {codex_work.value(old, f.name)} |\n" + (
+                b.row(f.name) if later == "two marks" else "")
             f.write_text(f.read_text().replace("|---|---|\n", "|---|---|\n" + row))
         elif later == "a link":
             os.rename(f, a.dir / "kept")
@@ -439,8 +456,11 @@ def test_a_charter_written_anew_from_the_predecessors_text(first, capsys):
     with open(path, "w", encoding="utf-8") as f:
         f.write(old)
     assert ROW.search(old) and first.act() is None and looks(first) == [False] * 4
-    first.open("--continue")                                    # the way back
-    assert printed(capsys, first.cwd)[0] == path and looks(first, 1) == [True]
+    first.open("--continue")                # the way back: its row is not good, so a new one
+    new = printed(capsys, first.cwd)[0]
+    assert new != path and first.own() == new and text(path) == old
+    acts(new, "READY: build the lexer")
+    assert looks(first, 1) == [True]
 
 
 def test_an_older_mark_in_a_later_charter_hides_the_launchs_first(first, capsys):
@@ -476,6 +496,76 @@ def test_its_own_charter_gone_does_not_bring_back_the_handoffs(first, capsys):
     assert looks(first) == [False] * 4
 
 
+# ---- a mark is good for one file, one launch and one thread (item 6) ---------------------------
+
+def test_a_thread_whose_record_begins_with_the_chains_prompt(first, capsys):
+    """Build 9's L1: a forked helper's thread gets a row, but not this thread's."""
+    first.open()
+    acts(printed(capsys, first.cwd)[0], WAIT)
+    recorded(os.environ, first.cwd, T2, f"made-up start prompt {codex_chain.tag(first.name)}")
+    first.open(CODEX_THREAD_ID=T2)
+    helper = printed(capsys, first.cwd)[0]
+    acts(helper, "READY: the helper's")
+    assert ROW.search(text(helper)) and first.act() is None and looks(first) == [False] * 4
+
+
+def test_another_sessions_charter_with_this_launchs_row_copied_in(first, capsys):
+    """Build 9's L2: a copied row is none, so it is a later charter with no mark."""
+    first.open()
+    mine = printed(capsys, first.cwd)[0]
+    acts(mine, WAIT)
+    first.open(CODEX_THREAD_ID="")
+    other = printed(capsys, first.cwd)[0]
+    with open(other, "w", encoding="utf-8") as f:
+        f.write(text(mine))
+    acts(other, "READY: another session's")
+    assert first.act() is None and looks(first) == [False] * 4
+
+
+def test_two_opened_in_one_start_the_seconds_row_lost(first, capsys):
+    """Build 9's L3: the first is not read while a later one may be this start's own."""
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "READY: the first's")
+    first.open()
+    b = printed(capsys, first.cwd)[0]
+    with open(b, "w", encoding="utf-8") as f:
+        f.write("\n".join(x for x in text(b).split("\n") if "| chain |" not in x))
+    acts(b, WAIT)
+    assert first.act() is None and looks(first) == [False] * 4
+
+
+def test_its_own_written_anew_from_another_chains_text(two, plain, capsys):
+    """Build 9's L4: that chain's row in it is none, so the handoff's is not read."""
+    a, b = First(two[0]), First(two[0], "beta-codex", T2)
+    successor(a)
+    b.open()
+    hers = printed(capsys, b.cwd)[0]
+    a.open()
+    mine = printed(capsys, a.cwd)[0]
+    with open(mine, "w", encoding="utf-8") as f:
+        f.write(text(hers))
+    acts(mine, WAIT)
+    assert a.act() is None and looks(a) == [False] * 4
+    acts(hers, "READY: build the lexer")
+    assert looks(b, 1) == [False]                   # for beta too, a later one with no mark
+    b.open()
+    acts(printed(capsys, b.cwd)[0], "READY: build the lexer")
+    assert looks(b, 1) == [True] and looks(a) == [False] * 4
+
+
+@pytest.mark.parametrize("to", ["-7.md", "-1-row.md"], ids=["later", "a row's"])
+def test_a_renamed_charter_holds_no_mark(first, capsys, to):
+    to = charter.today() + to
+    first.open()
+    path = printed(capsys, first.cwd)[0]
+    acts(path, "READY: build the parser")
+    os.rename(path, first.dir / to)
+    assert first.act() is None and looks(first) == [False] * 4
+    first.open("--continue")
+    new = printed(capsys, first.cwd)[0]
+    assert os.path.basename(new) != to and first.own() == new
+
+
 def with_mark(how, row):
     """A charter's text with `row` where `how` says, and ready work."""
     title, table = "# Sitting 2026-12-31-5: made up\n\n", "| item | value |\n|---|---|\n| goal | x |\n"
@@ -487,7 +577,7 @@ def with_mark(how, row):
         "in a second table": title + table + "\n" + table + row,
         "after prose": title + "words\n\n" + table + row,
         "twice": title + table + row + row,
-        "beside another's": title + table + row + f"| chain | {'0' * 12} {'0' * 16} |\n",
+        "beside another's": title + table + row + f"| chain | {'0' * 12} {'0' * 16} {'0' * 8} |\n",
         "indented": title + "    " + (table + row).replace("\n", "\n    ").rstrip(" "),
         "with no title": table + row,
         "under prose for a title": "words\n\n" + table + row,
@@ -502,7 +592,7 @@ def with_mark(how, row):
     "twice", "beside another's", "indented", "with no title", "under prose for a title",
     "with no rule", "with a word more", "cut short"])
 def test_the_mark_counts_once_and_in_the_table_under_the_title_alone(first, how):
-    (first.dir / "2026-12-31-5.md").write_text(with_mark(how, first.row))
+    (first.dir / "2026-12-31-5.md").write_text(with_mark(how, first.row("2026-12-31-5.md")))
     assert looks(first, 1) == [how == "in the table"]
 
 
@@ -600,7 +690,7 @@ def test_an_open_in_another_folder_is_not_read(first, two, capsys, tmp_path):
     assert "| chain |" not in text(printed(capsys, two[1])[0])
     first.open("--dir", str(tmp_path / "away"))
     assert "| chain |" not in text(printed(capsys, first.cwd)[0])
-    assert codex_work.own(first.home, first.doc) == path
+    assert first.own() == path
 
 
 # ---- over the chain itself ----------------------------------------------------------------------
@@ -624,5 +714,5 @@ def test_a_command_of_the_chains_own_child_marks_it(box, monkeypatch, alone):  #
     (rc, out, err), = seen
     assert rc == 0 and not err, err
     launch = json.loads((c.home / "launch.json").read_text())
-    assert codex_work.own(c.home, launch) == os.path.join(
+    assert codex_work.own(c.home, launch, T1) == os.path.join(
         os.path.realpath(box["crate"]), out.strip())
