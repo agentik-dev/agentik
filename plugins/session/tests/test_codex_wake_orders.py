@@ -1,18 +1,18 @@
-"""Audit 1, section 8: over random orders of what can happen to a Codex wake, with no STOP, each
-line that waits while a marker stands is shown in a turn within BOUND, and no idle turn starts two.
+"""Audit 1, section 8, and brief 12: over random orders of what can happen to a Codex wake, with
+no STOP, three things hold. No idle turn starts two turns with an acceptance, and a turn with none
+is no work. After a wake whose prompt hook did not do its work, none is offered until the owner has
+typed and that turn's Stop hook has run. Each line that waits is shown in a turn within BOUND once
+the hooks work again.
 
 The supervisor's `Offers`, the prompt and Stop hooks, the record's reader and the box of lines are
 the real ones, on a made-up clock; only Codex's queue and its record are made here. Each order is
 drawn from a fixed seed, ends its faults, and is then given BOUND to show what still waits.
 
-BOUND counts from the last fault, on a marker that may still take an offer: an hour for the four
-wakes an hour to come free, ten minutes for the second offer after a lost one, and five for the
-wait of a line, the judgement of a lost offer and the turns. It holds for up to four lines; a turn
-shows one, and an hour has four wakes. Where the marker may take no more, both its offers lost or
-its turn let through with no Stop hook after it, the owner's next prompt begins the count.
-
-One thing is the host's alone and is left out: two copies of one wake that two failed hooks let
-through. No hook has then run for either."""
+BOUND counts from the last fault, on an idle turn that may still take an offer: an hour for the
+four wakes an hour to come free, ten minutes for the second offer after a lost one or the first
+after an error, and five for the wait of a line, the judgement of a lost offer and the turns. It
+holds for up to four lines; a turn shows one, and an hour has four wakes. Where the idle turn may
+take no more (`World.may`), the owner's next prompt begins the count."""
 import contextlib
 import json
 import random
@@ -22,15 +22,24 @@ import pytest
 
 from claude_session import codex_chain, codex_hooks, codex_record, codex_wake, lines
 from test_codex_chain import _iso, box as _box, meta_line, user_message
+from test_codex_offer import message_line, unshow_stand_in
 from test_codex_wake import NAME, SID, Writer, blocked, shown, switched_on  # noqa: F401
 
 box = _box
 BOUND = 3600 + 600 + 300
 TICK = 45.0
-SEEDS = (*range(1, 10), 88)         # 88: a failed hook and no Stop hook between two offers
-# What may go wrong: one line and every fault is F1's ground, many lines and none is F2's.
-WORLDS = {"one line, every fault": (1, True), "many lines, no fault": (4, False),
-          "many lines, every fault": (4, True)}
+OWNER = "the owner's words"
+ALL = {"sends", "hooks", "interrupt", "error", "compaction", "refusal", "hour", "new form"}
+# What may go wrong, in how many lines, over which seeds. The first two are audit 1's F2 and F1;
+# the five after them hold one fault of brief 12 each, over seeds that were red before it.
+WORLDS = {"many lines, no fault": (4, set(), (1, 2, 3)),
+          "the faults of audit 1": (1, {"sends", "hooks", "interrupt"}, (1, 2, 9, 88)),
+          "turns ended by an error": (2, {"error"}, (4, 5, 6, 7)),
+          "a compaction": (2, {"compaction", "each first offer is lost"}, (1, 2, 4)),
+          "a refusal just before its turn's end": (1, {"refusal"}, (0, 1, 3)),
+          "an hour with no prompt hook": (2, {"hour"}, (0, 1, 2)),
+          "two copies, two failed hooks": (1, {"both copies fail"}, (0, 1, 3)),
+          "every fault": (4, ALL, range(1, 13))}
 SENDS = ("prompt", "late", "never", "failed", "failed but late")
 HOOKS = ("works", "works", "busy lock", "fails", "dies after its acceptance")
 
@@ -39,14 +48,16 @@ class World:
     """One idle Codex session, its supervisor and its host, from one seed."""
 
     def __init__(self, writer, seed, most, faults):
-        self.w, self.rng, self.most, self.faults = writer, random.Random(seed), most, faults
+        self.w, self.rng, self.most, self.faults = writer, random.Random(seed), most, set(faults)
         self.now = self.t0 = json.loads(writer.launch.read_text())["started"] + 10
-        self.turns = 0
+        self.turns = self.ended = self.accepted = 0
         self.copies = []                # the wakes that will reach the thread: (when, text)
         self.sends = []                 # each offer made: (when, its idle turn, its text)
-        self.began = {}                 # the turns each wake's text began
-        self.waiting, self.seen, self.accepted, self.said = [], [], 0, []
-        self.ran = False                # a turn ran since the marker that stands was written
+        self.worked = []                # the wakes' texts that began a turn which did their work
+        self.waiting, self.said = [], []
+        self.last = self.asked = ("turn-0", "clean")    # as the product's reader keeps them
+        self.broken = False             # the last wake's prompt hook did not do its work
+        self.dead_until = 0             # no prompt hook runs before this time
         path = codex_record.sessions(writer.env) / f"2027/01/01/rollout-x-{SID}.jsonl"
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(meta_line(SID, writer.cwd, self.now)) + "\n")
@@ -57,26 +68,36 @@ class World:
             _capped=lambda now: False,
             fx=SimpleNamespace(queue=self.queue, input_idle=lambda: float("inf")))
 
-    def event(self, kind, turn):
+    def goes_wrong(self, fault, odds):
+        return fault in self.faults and self.rng.random() < odds
+
+    def event(self, kind, turn, **more):
         self.write({"timestamp": _iso(self.now), "type": "event_msg",
-                    "payload": {"type": kind, "turn_id": turn}})
+                    "payload": {"type": kind, "turn_id": turn, **more}})
 
     def write(self, line):
         with self.path.open("a") as f:
             f.write(json.dumps(line) + "\n")
 
-    def tick(self):
-        """One look of the supervisor's watch."""
+    def tick(self, meanwhile=None):
+        """One look of the supervisor's watch; `meanwhile` happens as it begins to read."""
         self.now += TICK
         self.record.skip = lambda: self.offers.skipped(self.w.home)
+        if meanwhile:
+            meanwhile()
         self.record.read()
+        assert self.record.turns_ended == self.ended, "a refused turn was counted as ended"
         if self.record.turn_open:
             self.offers.busy()
         elif said := self.offers.poll(self.chain, self.record, self.now):
             self.said.append(said)
 
     def queue(self, thread, text):
-        how = self.rng.choice(SENDS) if self.faults else "prompt"
+        assert not self.broken, "offered with no prompt typed since a hook failed"
+        first = all(turn != self.marker() for _, turn, _ in self.sends)
+        how = ("late" if "both copies fail" in self.faults else
+               "never" if "each first offer is lost" in self.faults and first else
+               self.rng.choice(SENDS) if "sends" in self.faults else "prompt")
         self.sends.append((self.now, self.marker(), text))
         if "late" in how or how == "prompt":
             self.copies.append((self.now + (self.rng.uniform(150, 2500) if "late" in how else 1), text))
@@ -86,63 +107,100 @@ class World:
         found = codex_wake.idle_turn(self.w.home)
         return found and found["turn"]
 
+    def may(self):
+        """Whether the idle turn that stands may still have an offer."""
+        turn, how = self.asked
+        return (not self.broken and "interrupted" not in (how, self.last[1])
+                and (self.marker() == turn or how == "error")
+                and sum(t == turn for _, t, _ in self.sends) < codex_wake.OFFERS)
+
     def line(self):
         self.waiting.append(lines.send_text(str(self.w.state), self.w.cwd, "do it", now=self.now))
+
+    def submit(self, text, turn, hook):
+        """What the prompt hook gives Codex for one prompt: {} where it gives nothing."""
+        if hook == "fails" or self.now < self.dead_until:
+            return {}
+        if hook == "dies after its acceptance":
+            reason = codex_wake.submitted(self.w.env, {
+                "prompt": text, "session_id": SID, "cwd": self.w.cwd, "turn_id": turn})
+            return {"decision": "block", "reason": reason} if reason else {}
+        with codex_chain.transition(self.w.home) if hook == "busy lock" else contextlib.nullcontext():
+            return self.w.submit(text, turn)
 
     def prompt(self, text, hook="works"):
         """One prompt reaches the thread, from its hook to the turn's end."""
         self.turns += 1
-        turn, wake = f"turn-{self.turns}", text != "the owner's words"
+        turn, wake = f"turn-{self.turns}", text != OWNER
         named = self.w.home / "wake-offer.json"
-        named = json.loads(named.read_text())["ids"][:1] if wake and named.exists() else []
-        before = list(self.waiting)
+        named = json.loads(named.read_text())["ids"][0] if wake and named.exists() else None
+        before, stood = list(self.waiting), self.marker()
         self.event("task_started", turn)
-        if hook != "fails" or self.rng.random() < 0.5:      # F6: the record may not show it
-            self.write(user_message(self.now, text))
-        out = {}
-        if hook == "dies after its acceptance":
-            if reason := codex_wake.submitted(self.w.env, {
-                    "prompt": text, "session_id": SID, "cwd": self.w.cwd, "turn_id": turn}):
-                out = {"decision": "block", "reason": reason}
-        elif hook != "fails":
-            held = codex_chain.transition(self.w.home) if hook == "busy lock" else contextlib.nullcontext()
-            with held:
-                out = self.w.submit(text, turn)
+        self.write(message_line(self.now, text, turn) if "new form" in self.faults
+                   else user_message(self.now, text))
+        out = self.submit(text, turn, hook)
         if blocked(out):
             self.event("task_complete", turn)               # no model call, and no Stop hook
             return
         got = shown(out)
         for lid in got:
             self.waiting.remove(lid)
-            self.seen.append(lid)
         if wake:
-            self.began[text] = self.began.get(text, 0) + 1
-            assert self.began[text] == 1, "one idle turn started two"
-            self.accepted += hook != "fails"
-            if hook == "works" and named[0] in before:
-                assert got == named, "the woken turn showed another line than its own"
-        self.ran = True
+            self.woken(text, out, stood, named, before, got)
         for _ in range(self.rng.randint(1, 3)):
             self.tick()
-        if self.faults and self.rng.random() < 0.3:
-            self.event("turn_aborted", turn)                # an interrupt: no Stop hook
-        else:
-            self.stop(turn)
+        how = ("error" if self.goes_wrong("error", 0.6) else
+               "interrupted" if self.goes_wrong("interrupt", 0.3) else "clean")
+        if how == "error" and wake and named in got:
+            self.waiting.append(named)                      # nothing was done with it
+        self.end(turn, how)
+        if not wake and how == "clean":
+            self.broken = False
 
-    def stop(self, turn):
-        self.w.end(turn)
+    def woken(self, text, out, stood, named, before, got):
+        """A wake began a turn: it does its work only where its hook said the acceptance, and a
+        text that asks for none always does."""
+        took = stood is not None and self.marker() is None
+        self.accepted += took
+        said = f"agentik wake accepted {codex_wake.TAG.search(text)[1]}"
+        works = said in out.get("hookSpecificOutput", {}).get("additionalContext", "").splitlines()
+        if works or "agentik wake accepted" not in text:
+            assert text not in self.worked, "one idle turn started two"
+            self.worked.append(text)
+        if works and named in before:
+            assert got == [named], "the woken turn showed another line than its own"
+        self.broken = not took or named in self.waiting
+
+    def end(self, turn, how="clean"):
+        if how == "clean":
+            self.w.end(turn)                                # its Stop hook, before the turn's end
+        self.event("turn_aborted" if how == "interrupted" else "task_complete", turn,
+                   **({"error": {"codex_error_info": "internal_server_error"}} if how == "error" else {}))
+        self.ended, self.last = self.ended + 1, (turn, how)
+        self.asked = self.last
+
+    def compaction(self):
+        """A turn of its own, with no prompt and no hook."""
+        self.turns += 1
+        turn = f"turn-{self.turns}"
+        self.event("task_started", turn)
         self.event("task_complete", turn)
-        self.ran = False
+        self.ended, self.last = self.ended + 1, (turn, "clean")
 
     def deliver(self):
         """Codex takes the next queued prompt, where one has arrived and no turn is open."""
         for copy in sorted(self.copies):
-            if copy[0] <= self.now:
-                self.copies.remove(copy)
-                hook = self.rng.choice(HOOKS) if self.faults else "works"
-                if hook == "fails" and self.began.get(copy[1]):
-                    hook = "works"                          # the docstring's last paragraph
-                self.prompt(copy[1], hook)
+            if copy[0] > self.now:
+                continue
+            self.copies.remove(copy)
+            if self.goes_wrong("refusal", 0.7):             # and Codex plays it a second time
+                def both():
+                    self.prompt(copy[1], "busy lock")
+                    self.prompt(copy[1], "busy lock")
+                self.tick(both)
+            else:
+                self.prompt(copy[1], "fails" if "both copies fail" in self.faults else
+                            self.rng.choice(HOOKS) if "hooks" in self.faults else "works")
 
     def pass_time(self, seconds):
         end = self.now + seconds
@@ -150,23 +208,26 @@ class World:
             self.tick()
             self.deliver()
 
-    def owner(self):
-        self.prompt("the owner's words")
-
     def run(self):
-        self.stop("turn-0")
-        for _ in range(12):
-            act = self.rng.choice(("line", "line", "time", "time", "time", "owner"))
+        self.write(user_message(self.now, "start"))
+        self.end("turn-0")
+        for _ in range(10):
+            act = self.rng.choice(("line", "line", "time", "time", "time", "owner", "fault"))
             if act == "line" and len(self.waiting) < self.most:
                 self.line()
             elif act == "owner" and self.faults:
-                self.owner()
+                self.prompt(OWNER)
+            elif act == "fault" and "compaction" in self.faults:
+                self.compaction()
+            elif act == "fault" and "hour" in self.faults and self.now >= self.dead_until:
+                self.dead_until = self.now + 3600
             else:
                 self.pass_time(self.rng.choice((60, 200, 700, 1500)))
-        self.faults = False             # what was sent before may still arrive, and now works
-        turn = self.marker()
-        if turn is None or self.ran or sum(t == turn for _, t, _ in self.sends) > 1:
-            self.owner()
+        if "compaction" in self.faults:
+            self.compaction()
+        self.faults, self.dead_until = self.faults & {"new form"}, 0    # late copies may still come
+        if not self.may():
+            self.prompt(OWNER)
         since = self.now
         while self.waiting and self.now - since < BOUND:
             self.pass_time(TICK)
@@ -175,10 +236,12 @@ class World:
         at = [t for t, _, _ in self.sends]
         assert all(sum(t - 3600 < u <= t for u in at) <= 4 for t in at), "over four an hour"
         assert sum("accepted" in s for s in self.said) == self.accepted, self.said
+        turns = [t for _, t, _ in self.sends]
+        assert all(turns.count(t) <= codex_wake.OFFERS for t in turns), "over two for an idle turn"
 
 
-@pytest.mark.parametrize("seed", SEEDS)
-@pytest.mark.parametrize("world", WORLDS)
+@pytest.mark.parametrize("world, seed", [(w, n) for w, (_, _, seeds) in WORLDS.items()
+                                         for n in seeds])
 def test_a_waiting_line_is_shown_and_no_idle_turn_starts_two(box, monkeypatch, world, seed):
     writer = Writer(box)
     for k, v in writer.env.items():     # the hook's handlers read the process's environment
@@ -187,4 +250,6 @@ def test_a_waiting_line_is_shown_and_no_idle_turn_starts_two(box, monkeypatch, w
         monkeypatch.delenv(k, raising=False)
     monkeypatch.chdir(writer.cwd)
     monkeypatch.setattr(codex_record, "project", lambda cwd: "crate")   # the footer's name, by git
-    World(writer, seed, *WORLDS[world]).run()
+    if not hasattr(lines, "unshow"):    # brief 13 builds it
+        monkeypatch.setattr(lines, "unshow", unshow_stand_in, raising=False)
+    World(writer, seed, *WORLDS[world][:2]).run()

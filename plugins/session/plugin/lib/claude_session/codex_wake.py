@@ -409,7 +409,8 @@ class Offers:
                 return self._none(record, str(exc))
             except Exception as exc:   # noqa: BLE001
                 return self._none(record, f"it cannot be judged ({type(exc).__name__})")
-            if not wake or wake["thread"] != thread:
+            if not wake or wake["thread"] != thread \
+                    or wake["turn"] not in (record.last["turn"], record.asked["turn"]):
                 return self._none(record, "no marker names the last turn: its Stop hook did not "
                                           "run, or a turn has just begun")
             tried = (self.tried if self.tried and self.tried["turn"] == wake["turn"]
