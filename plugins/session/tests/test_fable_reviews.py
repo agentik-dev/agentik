@@ -736,6 +736,36 @@ def test_r3_a_plugins_type_is_found_as_before(world):
     assert reason(call(world, {"subagent_type": "kit:checker"})) is None
 
 
+# ---- fix 2, item 4: TodoWrite, and the later day that holds a chain's count -----------------
+
+def test_r4_todowrite_is_a_reviewers_tool_and_its_look_alikes_are_not(world):
+    session()
+    agent(world, "checker", tools="Read, TodoWrite")
+    assert reason(call(world, {"subagent_type": "checker"})) is None
+    agent(world, "checker", tools="Read, TodoWrites")
+    assert "lists TodoWrites among its tools" in reason(call(world, {"subagent_type": "checker"}))
+
+
+def test_r4_the_refusal_names_the_later_day_that_holds_the_count(world, monkeypatch):
+    agent(world, "checker")
+    home = chained(monkeypatch)
+    monkeypatch.setattr(hooks, "_fable_day", lambda: "2027-03-04")
+    held = "held by the later day 2057-01-01"
+
+    def refusal(**days):
+        doc = {"days": {k[1:].replace("_", "-"): n for k, n in days.items()}}
+        (home / hooks.FABLE_COUNT).write_text(json.dumps(doc))
+        r = start(world, monkeypatch, "chain-ahead-1111")
+        assert r is None or "has used 2 of its 2 Fable reviews for 2027-03-04" in r, r
+        return r
+    r = refusal(d2057_01_01=2)
+    assert held in r and f"until the person removes that day from {hooks.FABLE_COUNT}" in r, r
+    assert held in refusal(d2027_03_04=1, d2030_01_01=1, d2057_01_01=2)
+    assert "later day" not in refusal(d2027_03_04=2)
+    assert "later day" not in refusal(d2027_03_04=2, d2057_01_01=2)     # today is used up itself
+    assert refusal(d2027_03_04=1, d2057_01_01=1) is None
+
+
 # ---- 5: off, nothing set, and every other family, as at the base ----------------------------
 
 BASE_TYPE = ("agentik-session: a Fable helper starts only under a Fable session: this one runs "

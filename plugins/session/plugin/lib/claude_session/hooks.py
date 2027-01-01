@@ -1658,7 +1658,7 @@ def _spawn_rule(payload: dict, env, later: list | None = None) -> str | None:
 # type to be a reviewer (fix 1 item 1: any other word, whatever it does, refuses); the state file
 # that keeps the count and its lock, and how long a call waits for the lock.
 FABLE_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "Bash", "BashOutput", "KillShell",
-               "Write", "TaskStop", "WebFetch", "WebSearch")
+               "Write", "TaskStop", "TodoWrite", "WebFetch", "WebSearch")
 # the keys that give a type tools beyond that list: Claude Code adds Read, Write and Edit for
 # `memory`, and `mcpServers` brings a server's own
 FABLE_KEYS = ("memory", "mcpServers")
@@ -1752,9 +1752,18 @@ def fable_seen(sdir, env) -> tuple:
     return (*fable_used(sdir, {**env, CHAIN_VAR: name or ""}), None if name else sdir.name)
 
 
+def _fable_later(folder: Path, day, used: int) -> str | None:
+    """The day after `day` whose count, `used`, is the one in force, a clock once set ahead
+    having put it there; None where `day` itself has used as many, or it is a session's count."""
+    days = _regular_json(folder / FABLE_COUNT).get("days") if day is not None else None
+    if not isinstance(days, dict) or days.get(day, 0) >= used:
+        return None
+    return max((k for k, n in days.items() if k > day and n == used), default=None)
+
+
 def _fable_take(folder: Path, day, top: int):
-    """Under the folder's lock: (True, the number this call takes, 1 to `top`), (False, the
-    number used) where none is left, or a str saying why the count is not read. Two calls of
+    """Under the folder's lock: (True, the number this call takes, 1 to `top`, None), (False, the
+    number used, `_fable_later`'s day) where none is left, or a str saying why the count is not read. Two calls of
     one turn, or two sessions of one chain, run their hooks at once; the lock makes one of them
     read the other's write, so they cannot both take the last one."""
     fd = os.open(folder / FABLE_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -1773,7 +1782,7 @@ def _fable_take(folder: Path, day, top: int):
             whose = "session" if day is None else "chain"
             return f"its count, {FABLE_COUNT} in the {whose}'s folder, cannot be read"
         if used >= top:
-            return False, used
+            return False, used, _fable_later(folder, day, used)
         doc = {"used": used + 1}
         if day is not None:
             doc = {"days": {**(_regular_json(folder / FABLE_COUNT).get("days") or {}),
@@ -1786,7 +1795,7 @@ def _fable_take(folder: Path, day, top: int):
             with contextlib.suppress(OSError):
                 tmp.unlink()
             raise
-        return True, used + 1
+        return True, used + 1, None
     finally:
         os.close(fd)
 
@@ -1944,11 +1953,14 @@ def _fable_count(sdir, env, top: int, parent: str) -> tuple:
     if isinstance(got, str):
         return (f"agentik-session: no Fable review starts: {got}, and a count not read "
                 f"refuses. Name model: '{parent}' on the call."), None
-    taken, n = got
+    taken, n, later = got
     if taken:
         by = "" if name is None else f"; chain {_token(name)} today"
         return None, f"agentik-session: Fable review {n} of {top} (helpers.fable: review{by})."
     who, when = ("this session", "") if name is None else (f"chain {_token(name)}", f" for {day}")
+    if later:
+        when += (f", held by the later day {later}, which a clock once set ahead counted on, until "
+                 f"the person removes that day from {FABLE_COUNT} in the chain's folder")
     return (f"agentik-session: {who} has used {n} of its {top} Fable reviews{when} "
             f"(helpers.fable_max: {top}). Name model: '{parent}' on the call; "
             f"{FABLE_SETTING}."), None
