@@ -271,8 +271,9 @@ after the first was refused, or ten minutes after it was lost, with its message
 waiting again. However late a wake arrives, the trusted hooks accept one at most
 for each idle turn. A turn you interrupted is not woken from. A turn that ended
 in an error is, ten minutes later; a spent usage window holds wakes until its
-reset. Where the woken turn itself ended in an error, its message is given back.
-No wake is offered within five minutes of a key pressed, or where the terminal
+reset. Where the woken turn itself ended in an error, its message is given back,
+so work that turn had begun may be done again. A new thread opened in the same
+client gets no wake: its messages show at its next prompt. No wake is offered within five minutes of a key pressed, or where the terminal
 cannot be asked. The chain's `chain.log` says once for each idle turn why a
 waiting message gets no wake.
 
