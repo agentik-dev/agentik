@@ -22,8 +22,8 @@ START = ("Readiness check only. Run exactly the following shell command in its o
          "After success follow the work instructions from the PreToolUse guard. "
          "If none arrive, end the turn immediately.")
 # The owner checks: gatesbatch.py as reviewed at dfdc4547a, send.py at d759f9a53, gatesconfirm.py
-# and inbox.py at bd74ffe1f, and Decisions' batchaccept.py as merged from bd74ffe1f and c8a18da66,
-# each reviewed.
+# and inbox.py at bd74ffe1f, each reviewed, and Decisions' batchaccept.py as changed by row 283's
+# fix round, which row 283's review 2 reviews.
 # Verify the files used by each installed launcher, since an adjacent checkout or a version
 # alone proves nothing. A digest changes only with a review of the file it names.
 OWNER_FILES = {
@@ -39,7 +39,7 @@ OWNER_FILES = {
             "9b88df18e4ef9bc59cd36eee80eb5d885712d2eb85f860a0ec37f09e7e62539e"},
     "decisions": {
         "decisions/batchaccept.py":
-            "b90380485546ba5d0edcef9adcb356a025a3eeed651076ee7b785b117d9ee3b1"},
+            "0603fddd3cf5aef73aac3d3e0a46a67563323836323043ef2e2391cc3336c240"},
 }
 
 
