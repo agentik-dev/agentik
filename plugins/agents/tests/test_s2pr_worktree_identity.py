@@ -7,7 +7,10 @@ identity in the shard's own state (`w`); `write.same` compares it with no git an
 followed; `settle` and the check step's ends refuse a mismatch as `refused:worktree`. SwapTest is
 build 1's probe with the wall's move rule switched off, so the folder is another one when the
 lane comes back: each way is now refused and no marker appears. MismatchTest changes each thing
-compared, after a control that changes none. StillWorksTest holds the ordinary cases.
+compared, after a control that changes none. StillWorksTest holds the ordinary cases. TurnEndsTest,
+CheckEndsTest and ToolEndsTest run the whole fan-out (al21b's and al22's worlds) with a spy on
+`write.git`: the worktree is swapped at each place where a worker's code ran, and at each end of
+`verify.steps` no git has started in it.
 
 No test starts claude, a relay or sops; every name is made up and every program is written here.
 """
@@ -22,10 +25,13 @@ from unittest import mock
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+import test_al21b_check_step as al21b  # noqa: E402  (the fan-out's world with a check)
+import test_al22_check_tool as al22  # noqa: E402  (the same with the check tool)
 import test_s2pr_wall_rename as s2pr  # noqa: E402  (build 1's fixture and its ways)
 from _timing import scaled  # noqa: E402
 
 wall, write, Fixture, BRANCH = s2pr.wall, s2pr.write, s2pr.Fixture, s2pr.BRANCH
+put = al21b.put
 
 
 def own(fix, tree=None, repo=None):
@@ -265,6 +271,173 @@ class StillWorksTest(unittest.TestCase):
         shutil.rmtree(fix.tree)
         self.assertIsNone(write.same(w))
         self.assertEqual(settle(fix, w)["commit"], "refused:git")
+
+
+# The worktree moved away and a copy of it put at its path: the same bytes, another folder.
+SWAP = 't=$(pwd) && mv "$t" "$t.old" && cp -R "$t.old" "$t"'
+
+
+def swap(tree):
+    """The same swap by a turn of the helper."""
+    shutil.move(tree, tree + ".old")
+    shutil.copytree(tree + ".old", tree, symlinks=True)
+
+
+class Spy:
+    """Each `write.git` started in a folder that is no longer the one `write.make` made."""
+
+    def __init__(self):
+        self.git0, self.make0, self.made, self.bad = al21b.W.git, al21b.W.make, {}, []
+
+    def make(self, w, *a, **k):
+        why = self.make0(w, *a, **k)
+        if os.path.isdir(w["worktree"]):
+            self.made[os.path.realpath(w["worktree"])] = os.lstat(w["worktree"]).st_ino
+        return why
+
+    def swapped(self, path):
+        want = self.made.get(os.path.realpath(path))
+        return want is not None and os.path.lexists(path) and os.lstat(path).st_ino != want
+
+    def git(self, path, *args, **k):
+        if self.swapped(path):
+            f = sys._getframe(1)
+            self.bad.append("git %s: %s < %s" % (" ".join(args[:2]), f.f_code.co_name,
+                                                 f.f_back.f_code.co_name))
+        return self.git0(path, *args, **k)
+
+    def on(self):
+        return mock.patch.multiple(al21b.W, git=self.git, make=self.make)
+
+
+class Ends:
+    """What every end of `verify.steps` holds once the worktree is another one."""
+
+    def ended(self, spy, w, res):
+        self.assertTrue(spy.swapped(w["worktree"]), "the worktree was not swapped: no case")
+        self.assertEqual(spy.bad, [], "git was started in the swapped worktree")
+        self.assertEqual(w["commit"], "refused:worktree", w)
+        self.assertEqual(w["verify"]["proof"], "unverified", w)
+        self.assertNotIn(write.IDENT, w)
+        self.assertEqual(res.rc, 1)
+
+
+class TurnEndsTest(Ends, al21b.Checks):
+    """A turn of the helper swaps the worktree, whatever state the turn ends in."""
+
+    def first(self, state):
+        spy = Spy()
+
+        def writes(tree, _n, _turn):
+            put(tree, "ok.txt")
+            swap(tree)
+        with spy.on():
+            w, _v, res = self.one({"commands": [["true"]]}, writes, state=state)
+        self.ended(spy, w, res)
+        return w
+
+    def mend(self, state):
+        spy = Spy()
+
+        def writes(tree, _n, turn):
+            put(tree, "ok%d.txt" % turn)
+            if turn == 2:
+                swap(tree)
+        with spy.on():
+            w, _v, res = self.one({"commands": [["false"]]}, writes,
+                                  state=lambda _n, turn: "ok" if turn == 1 else state)
+        self.ended(spy, w, res)
+        return w
+
+    def test_the_first_turn_ok(self):
+        self.first("ok")
+
+    def test_the_first_turn_failed(self):
+        self.first("failed")
+
+    def test_the_first_turn_wall(self):
+        self.first("wall")
+
+    def test_the_first_turn_leak(self):
+        self.first("leak")
+
+    def test_a_mend_turn_ok(self):
+        self.mend("ok")
+
+    def test_a_mend_turn_wall(self):
+        self.mend("wall")
+
+    def test_a_mend_turn_leak(self):
+        self.mend("leak")
+
+
+class CheckEndsTest(Ends, al21b.Checks):
+    """The after-turn check's command swaps the worktree; the lane's commit of round 1 stands."""
+
+    def check(self, script, **kw):
+        spy = Spy()
+        with spy.on():
+            w, _v, res = self.one({"commands": [al21b.sh(script)]},
+                                  lambda tree, _n, turn: put(tree, "ok%d.txt" % turn), **kw)
+        self.ended(spy, w, res)
+        return w
+
+    def test_a_passing_check(self):
+        self.check(SWAP)
+
+    def test_a_failing_check(self):
+        self.check(SWAP + "; exit 1")
+
+    def test_a_check_that_could_not_start(self):
+        self.check(SWAP + "; exit 127")
+
+    def test_a_check_that_prints_the_key(self):
+        self.check("echo %s; %s" % (al21b.al9b.KEY, SWAP))
+
+    def test_the_check_after_a_mend_turn(self):
+        self.check("test -f ok2.txt || exit 1; " + SWAP)
+
+    def test_a_step_that_raises_after_the_check(self):
+        real, calls = al21b.W._settle, []
+
+        def second(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("made-up")
+            return real(*a, **k)
+        with mock.patch.object(al21b.W, "_settle", second):
+            self.check(SWAP)
+        self.assertEqual(len(calls), 2)
+
+
+class ToolEndsTest(Ends, al22.Tool):
+    """A call of the check tool swaps the worktree inside the turn, whatever state it ends in."""
+
+    def call(self, state):
+        spy, said = Spy(), []
+
+        def script(h, _n, _turn):
+            put(h.k["write"]["worktree"], "ok.txt")
+            said.extend([h.ask(), h.ask()])
+        with spy.on():
+            ws, res = self.tool({"commands": [al21b.sh(SWAP)]}, script, state=state)
+        self.ended(spy, ws[0], res)
+        self.assertFalse(said[0]["error"], said)        # the call that swapped ran
+        self.assertTrue(said[1]["error"], said)         # the next one did not
+        self.assertIn("nothing ran", said[1]["text"])
+        return ws[0], said[1]["text"]
+
+    def test_the_turn_ends_ok(self):
+        self.call("ok")
+
+    def test_the_turn_ends_failed(self):
+        self.call("failed")
+
+    def test_the_turn_ends_wall(self):
+        self.call("wall")
+
+    def test_the_turn_ends_leak(self):
+        self.call("leak")
 
 
 if __name__ == "__main__":
