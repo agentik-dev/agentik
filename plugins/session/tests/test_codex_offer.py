@@ -924,6 +924,15 @@ def test_the_supervisor_writes_a_turns_marker_once(sup, two, monkeypatch):
     assert sup.poll(at=now + 603) is None and marker(sup) is None and not sup.fx.queued
 
 
+def test_a_marker_that_changes_under_the_offer(sup, two, monkeypatch):
+    """The owner's turn began and ended since the record was read: its marker names neither turn."""
+    a, b = two
+    send(b, a)
+    real = codex_wake.offer
+    monkeypatch.setattr(codex_wake, "offer", lambda *r: sup.mark("t-9") or real(*r))
+    assert sup.poll() is None and not sup.fx.queued and used(sup) == set()
+
+
 @pytest.mark.parametrize("hold", ["STOP", "handoff", "lock"])
 def test_no_marker_is_written_where_the_launch_takes_no_wake(sup, two, hold):
     a, b = two
@@ -1029,7 +1038,11 @@ def test_the_reader_keeps_the_last_turn_and_the_last_with_a_prompt(tmp_path, for
     first = rec.end(rec.begin("start", "and one more word"), how)
     r = rec.reader.read()
     assert r.last == r.asked == first and r.woke == []
-    compaction = rec.end(rec.begin())
+    turn = rec.begin()
+    other = message_line(rec.t, "the session's own words", turn)       # no user's message
+    other["payload"]["item"]["type"] = "AgentMessage"
+    rec.write(other)
+    compaction = rec.end(turn)
     r = rec.reader.read()
     assert r.last == compaction and r.asked == first and r.turns_ended == 2
     rec.begin("lost: its end never came")
