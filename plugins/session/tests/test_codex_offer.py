@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -1097,6 +1098,31 @@ def test_every_refused_turn_is_left_out(sup, tmp_path):
     r = rec.reader.read()
     assert r.turns_ended == 1 and r.last == r.asked == first and r.woke == [] and not r.turn_open
     assert codex_wake.Offers(None).skipped(sup.home) == {TURN.format(n) for n in (2, 3, 4)}
+
+
+def test_the_supervisors_watch_leaves_refused_turns_out(sup, two, tmp_path, monkeypatch):
+    """Through `Chain._watch` itself: a turn refused between two looks does not end the idle one."""
+    a, b = two
+    send(b, a)
+    rec, looks, said = Record(tmp_path), [], []
+    idle = rec.end(rec.begin("start"))
+
+    def wait(proc, poll):
+        looks.append(rec.reader.turns_ended)
+        if len(looks) == 3:
+            turn = rec.begin(wake_text("a" * 64))
+            codex_wake._refuse(sup.home, "a" * 64, "a STOP file is present", turn)
+            rec.end(turn)
+        return 0 if len(looks) == 6 else None
+    fx = SimpleNamespace(wait=wait, now=lambda: time.time() + 120, say=said.append,
+                         environ=lambda: sup.env, input_idle=lambda: 0)
+    chain = codex_chain.Chain(sup.name, [], "start", sup.state, fx, {}, cwd=sup.cwd)
+    chain.env, chain.gen = sup.env, 1
+    chain._issued = codex_wake.launch_id(sup.name, sup.doc)
+    monkeypatch.setattr(chain, "_find", lambda start: (rec.reader, False))
+    assert chain._watch(None, time.time())[0] == 0
+    assert looks == [0, 1, 1, 1, 1, 1] and rec.reader.last == idle
+    assert [codex_wake.NONE in line for line in said] == [True], said         # and it says why once
 
 
 def test_a_refusal_is_read_after_the_bytes_that_end_its_turn(sup, tmp_path, monkeypatch):
