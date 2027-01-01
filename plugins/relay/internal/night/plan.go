@@ -879,6 +879,13 @@ func probeAnswer(exit int, last string) (line string, ok bool) {
 	return "", false
 }
 
+// probeAnswered reports whether verifyProbe's exit and last line are one
+// of its two answers, the only ones the memo keeps.
+func probeAnswered(exit int, last string) bool {
+	_, ok := probeAnswer(exit, last)
+	return ok
+}
+
 // unfinished reports an exit that is no answer from verifyProbe: cut at its
 // limit, or ended by a signal, its own (-1) or a child's (over 128).
 func unfinished(exit int) bool { return exit < 0 || exit == effects.CutExit || exit > 128 }
