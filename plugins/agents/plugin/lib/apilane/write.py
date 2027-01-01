@@ -591,11 +591,15 @@ def _ours(got):
     return isinstance(got, dict) and _folder_id(got.get("common") or "") == got.get("common_id")
 
 
-def refusal(w, why, last=None):
+AGAIN = ". Then start the shard again with `agentik agents fanout resume` and the job's id"
+
+
+def refusal(w, why, last=None, then=AGAIN):
     """The record's keys for a worktree that is no longer the lane's (`why`, from `same`): `last`,
     the lane's last commit on the branch (None: it made none), as the head, and that commit's
     paths, read with git in the repository and never in the worktree; where the repository's own
-    git folder is not the one recorded either, no git starts there and the words say so."""
+    git folder is not the one recorded either, no git starts there and the words say so. `then`,
+    the words' end: what a person does next (the trial's has none)."""
     base, got, paths = w.get("from_sha"), w.get(IDENT), None
     last = last or base
     ours = _ours(got)
@@ -607,9 +611,8 @@ def refusal(w, why, last=None):
         stands += ", its paths were not read" if paths is None else ", %d path%s" % (
             len(paths), "" if len(paths) == 1 else "s")
     paths = paths or []
-    words = ("%s; %s, and the folder is left as it is. %s. Then start the shard again with "
-             "`agentik agents fanout resume` and the job's id" % (
-                 why, stands, hands_off(w, ours)))
+    words = "%s; %s, and the folder is left as it is. %s%s" % (why, stands, hands_off(w, ours),
+                                                               then)
     return {"commit": "refused:worktree", "error": words, "head": last, "refused": [],
             "paths": sorted(shown(p) for p in paths), "ignored": [],
             "check": check_paths(paths, [])}

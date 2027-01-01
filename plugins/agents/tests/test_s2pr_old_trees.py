@@ -235,6 +235,48 @@ class TrialTest(Planted, al23.Several):
         self.assertTrue(os.path.exists(os.path.join(tree, "planted.txt")), "no swap: no case")
         self.unmarked(tree)
 
+    def test_a_planted_repository_the_merged_code_left_starts_nothing(self):
+        plant = self.planted()
+        seen, real = [], W.git
+
+        def git(path, *args, **k):
+            if os.path.exists(os.path.join(path, "planted.txt")) and path != plant:
+                seen.append((path, args[:2]))
+            return real(path, *args, **k)
+        with mock.patch.object(W, "git", git):
+            obj = self.two('t=$(pwd) && mv "$t" "$t.old" && cp -R %s "$t"' % shlex.quote(plant))
+        t = obj["trial"]
+        tree = t["worktree"]
+        self.assertEqual(t["merged"], ["c1-01", "c1-02"], t)
+        self.assertTrue(os.path.exists(os.path.join(tree, "planted.txt")), "no swap: no case")
+        self.assertEqual((t["verify"]["proof"], t["verify"]["why"]),
+                         ("unverified", "refused:worktree"), t)
+        self.assertEqual(t["head"], self.git("rev-parse", "c1-trial"))
+        self.assertIn("the worktree's top folder %s was moved, replaced or removed" % tree,
+                      t["error"])
+        self.assertIn("its last commit is %s, 1 path," % t["head"][:7], t["error"])
+        self.assertIn("Run no git in that folder", t["error"])
+        self.assertNotIn("registration_id", json.dumps(obj))
+        text = "\n".join(M.trial_lines(obj))
+        self.assertIn("the worktree's top folder %s was moved" % tree, text)
+        self.assertIn("git reads the configuration", text)
+        self.assertEqual(seen, [], "git was started in the planted repository")
+        self.unmarked(tree)
+
+    def test_the_trials_own_worktree_is_read_as_before(self):
+        obj = self.two("echo made > made.txt")
+        self.assertEqual(obj["trial"]["verify"]["proof"], "verified", obj["trial"])
+        self.assertNotIn("error", obj["trial"])
+
+    def test_a_worktree_that_cannot_be_recorded_is_skipped(self):
+        real = W.record
+
+        def record(w):
+            return "made-up" if w["worktree"].endswith("-trial") else real(w)
+        with mock.patch.object(W, "record", record):
+            t = self.two("true")["trial"]
+        self.assertEqual((t["skipped"], t["error"], t["merged"]), ("worktree", "made-up", []))
+
 
 # -- item 2: the record -------------------------------------------------------------------------------
 
