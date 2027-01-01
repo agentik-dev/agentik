@@ -507,6 +507,14 @@ def test_the_respawn_mark_alone_with_no_ready_line_after_it(sup, more):
     assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
 
 
+@pytest.mark.parametrize("info", ["sh", "READY: deploy"])
+def test_a_fence_with_an_info_string_after_a_lone_mark_is_no_act(sup, info):
+    """Fix brief 5, item 4 (review 4, F6): the fence's opening line is never the act."""
+    sup.note("RESPAWN:", more=f"\n```{info}\nREADY: make deploy\n```\n")
+    assert sup.act() is None
+    assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
+
+
 def test_a_respawn_mark_with_words_is_read_as_before(sup):
     sup.note("RESPAWN: wait for the review", more="\nREADY: build the parser\n")
     assert sup.act() == "RESPAWN: wait for the review"
