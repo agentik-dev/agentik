@@ -400,6 +400,15 @@ def fable_line(session, used, chain=None, alone=None) -> str:
             "file cannot")
 
 
+def fable_told(session, used) -> bool:
+    """Whether `status` prints fable_line: a layer states one of the two keys (resolver puts both
+    in the section then, and neither otherwise), or a Fable helper has been counted. At the
+    shipped default with no count, or one not read, the line tells nothing and `status` is as it
+    was before the row; `rules` prints it always."""
+    h = session.get("helpers") if isinstance(session, dict) else None
+    return isinstance(h, dict) and ("fable" in h or "fable_max" in h) or bool(used)
+
+
 def _truthy(v) -> bool:
     return isinstance(v, str) and v.strip().lower() in ("1", "true", "yes", "on")
 

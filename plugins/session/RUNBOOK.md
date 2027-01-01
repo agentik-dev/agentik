@@ -693,7 +693,8 @@ role check refuses uses none; one that the budget posture, another hook or the p
 later has used one. Only the user file's defaults and the profile's body set either key, from
 the next session or the next `set`; a repository's file cannot. `agentik session rules`,
 `status` and `describe config helpers.fable --json` give both and the count, or `count not
-read` where it cannot be reached. From a shell that is not the session's own, `status` gives
+read` where it cannot be reached; `status` prints its line only where one of the two is set or
+a Fable helper has been counted. From a shell that is not the session's own, `status` gives
 the count of the chain whose `sitting.json` names the session, else the session's alone, and
 says which; `rules` in no session gives none. A profile's pin wins, a helper's own call is
 refused as before, and `house_rules: off` turns all of it off.

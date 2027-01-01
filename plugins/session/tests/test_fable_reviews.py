@@ -151,21 +151,40 @@ def metered():
     (sdir() / "meter.json").write_text(json.dumps({**m, "model": OPUS}))
 
 
-def said(w, monkeypatch, capsys, verb):
-    """The `fable helpers:` line that `rules` or `status` prints; a traceback fails the test."""
+def printed(w, monkeypatch, capsys, verb):
+    """The lines that `rules` or `status` prints; a traceback fails the test."""
     from claude_session import cli
     monkeypatch.chdir(w.repo)
     capsys.readouterr()
     assert cli.main([verb]) == 0
-    line, = [x for x in capsys.readouterr().out.splitlines() if x.startswith("fable helpers: ")]
+    return capsys.readouterr().out.splitlines()
+
+
+def said(w, monkeypatch, capsys, verb):
+    """The one `fable helpers:` line among them."""
+    line, = [x for x in printed(w, monkeypatch, capsys, verb) if x.startswith("fable helpers: ")]
     return line
 
 
 def test_1_status_prints_the_line(world, monkeypatch, capsys):
-    session(fable="review", top=2, helpers_fable_source="the user file's defaults")
-    (sdir() / hooks.FABLE_COUNT).write_text('{"used": 1}\n')
+    """Silent at the shipped default with nothing counted; where it prints, right after `mod:`."""
+    session(fable=None)
     metered()
+    out = printed(world, monkeypatch, capsys, "status")
+    assert "fable" not in "\n".join(out[1:]), out
+    at = [x.split(":")[0] for x in out].index("mod")
+    said(world, monkeypatch, capsys, "rules")                       # which says it always
+    (sdir() / hooks.FABLE_COUNT).write_text('{"used": 1}\n')        # counted under a setting since gone
+    assert "off, 1 of 2 used (the default)" in said(world, monkeypatch, capsys, "status")
+    (sdir() / hooks.FABLE_COUNT).unlink()
+    for fable, top in (("off", 2), ("review", 2)):                  # set, to the default's words too
+        session(fable=fable, top=top, helpers_fable_source="the user file's defaults")
+        metered()
+        assert f"{fable}, 0 of {top} used (the user" in said(world, monkeypatch, capsys, "status")
+    (sdir() / hooks.FABLE_COUNT).write_text('{"used": 1}\n')
     assert "fable helpers: review, 1 of 2 used (the user" in said(world, monkeypatch, capsys, "status")
+    after = printed(world, monkeypatch, capsys, "status")
+    assert after[at].startswith("mod:") and after[at + 1].startswith("fable helpers:"), after
 
 
 # ---- 2: the rule ----------------------------------------------------------------------------
@@ -601,8 +620,12 @@ def test_r1_a_chains_count_out_of_reach_is_not_read_and_no_traceback(
     shut = home.parent if where == "parent" else home
     shut.chmod(mode)
     try:
-        for verb in ("rules", "status"):
-            assert ", count not read (" in said(world, monkeypatch, capsys, verb), verb
+        assert ", count not read (" in said(world, monkeypatch, capsys, "rules")
+        if fable == "review":
+            assert ", count not read (" in said(world, monkeypatch, capsys, "status")
+        else:                                   # at the default an unread count tells nothing
+            out = printed(world, monkeypatch, capsys, "status")
+            assert not [x for x in out if x.startswith("fable helpers")], out
         for row in _rows(world):
             assert row["used"] is None and "count not read" in row["change"]["note"], row
         r = reason(call(world, {"subagent_type": "checker"}))
