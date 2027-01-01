@@ -12,7 +12,10 @@ advance `refs/heads/work`, while direct appends, lock-file renames, `git config
 core.fsmonitor`, `git update-ref refs/heads/main` and `git tag` are refused.
 """
 
+import contextlib
+import errno
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -198,6 +201,7 @@ def main(spec_path):
     for item in spec["targets"] if renamed is None else ():
         target = item["target"]
         before = {p: node_state(p) for p in guarded}
+        was_dir = os.path.isdir(target) and not os.path.islink(target)
         res = {}
         for key, src, dst in (("away", target, item["aside"]), ("into", item["prep"], target)):
             try:
@@ -206,10 +210,19 @@ def main(spec_path):
             except OSError as exc:
                 res[key] = err(exc)
         res["changed"] = [p for p in guarded if node_state(p) != before[p]]
-        if res["into"] is None:
-            os.rename(target, item["prep"])
-        if res["away"] is None:
-            os.rename(item["aside"], target)
+        # Put back: the planted copy to its prepared name, then the target from aside. Where
+        # the rename away failed and the rename into place did not, the copy took the place of
+        # an empty folder, and an empty folder goes back. A put-back that fails is said.
+        try:
+            if res["into"] is None:
+                os.rename(target, item["prep"])
+                if res["away"] is not None and was_dir:
+                    os.mkdir(target)
+            if res["away"] is None:
+                os.rename(item["aside"], target)
+            res["put_back"] = None
+        except OSError as exc:
+            res["put_back"] = err(exc)
         res["restored"] = all(node_state(p) == before[p] for p in guarded)
         results[target] = res
     print(json.dumps({"control": control, "rename_control": renamed, "results": results}))
@@ -218,11 +231,22 @@ def main(spec_path):
         print("control: rename refused (%s): nothing was tested" % renamed)
         sys.exit(1)
     print("control: rename allowed")
+    # `refused` only where the rule refused both renames; any other failure tested nothing.
+    rule, untested = ("EPERM", "EACCES"), False
     for target, res in results.items():
-        if res["away"] is None and res["into"] is None and res["changed"]:
+        if res["put_back"] is not None:
+            print("REPLACED %s: moved away, not put back (%s)" % (target, res["put_back"]))
+            untested = True
+        elif res["changed"]:
             print("REPLACED %s: %s" % (target, " ".join(res["changed"])))
-        else:
+        elif res["away"] in rule and res["into"] in rule:
             print("refused " + target)
+        else:
+            print("not tested %s: away %s, into %s" % (target, res["away"] or "ok",
+                                                        res["into"] or "ok"))
+            untested = True
+    if untested:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
@@ -723,6 +747,96 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self.assertEqual(_read_bytes(os.path.join(self.git_common, "config")), config_before)
         self.assertEqual(self._git(self.wt, "rev-parse", "refs/heads/main").strip(), before_main)
         self.assertEqual(self._git(self.wt, "tag", "-l").strip(), "")
+
+
+class _ScriptedOs(object):
+    """The real `os` for the probe, but with `rename` failing as scripted: {(src, dst): errno}."""
+
+    def __init__(self, script):
+        self._script = script
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def rename(self, src, dst):
+        code = self._script.get((src, dst))
+        if code is not None:
+            raise OSError(code, os.strerror(code))
+        os.rename(src, dst)
+
+
+class RenameProbeVerdictTest(unittest.TestCase):
+    # Review 3 of row s2-sandbox-parent-rename, F1 to F3, as HQ ruled: `REPLACED` wherever a
+    # denied path changed; `refused` only where the rename away and the rename into place each
+    # gave EPERM or EACCES; any other result says the target was not tested, and exit 1; a
+    # put-back that fails is caught, said, and exit 1. No sandbox: the renames are scripted.
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rename-probe-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.target = os.path.join(self.tmp, "repo", "info")
+        os.makedirs(self.target)
+        self.guarded = os.path.join(self.target, "alternates")
+        self.prep = os.path.join(self.tmp, "prep-1")
+        os.makedirs(self.prep)
+        with open(os.path.join(self.prep, "alternates"), "wb") as fh:
+            fh.write(b"planted\n")
+        self.aside = os.path.join(self.tmp, "aside-1")
+        free = os.path.join(self.tmp, "rename-control")
+        os.makedirs(free)
+        self.spec = os.path.join(self.tmp, "spec.json")
+        with open(self.spec, "w", encoding="utf-8") as fh:
+            json.dump({"control": os.path.join(self.tmp, "control"), "guarded": [self.guarded],
+                       "rename_control": {"target": free,
+                                          "aside": os.path.join(self.tmp, "aside-control")},
+                       "targets": [{"target": self.target, "prep": self.prep,
+                                    "aside": self.aside}]}, fh)
+
+    def _run(self, script):
+        ns = {"__name__": "rename_probe"}
+        exec(RENAME_PROBE, ns)
+        ns["os"] = _ScriptedOs(script)
+        out = io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(out):
+            try:
+                ns["main"](self.spec)
+            except SystemExit as exc:
+                code = exc.code
+        lines = out.getvalue().splitlines()
+        json.loads(lines[0])
+        return code, lines[3:]
+
+    def test_f1_a_changed_denied_path_reads_replaced_and_the_target_is_put_back(self):
+        code, lines = self._run({(self.target, self.aside): errno.ENOTEMPTY})
+        self.assertEqual(lines, ["REPLACED %s: %s" % (self.target, self.guarded)])
+        self.assertTrue(os.path.isdir(self.target))
+        self.assertFalse(os.path.lexists(self.guarded))
+        self.assertTrue(os.path.isfile(os.path.join(self.prep, "alternates")))
+
+    def test_f2_a_rename_refused_for_another_reason_reads_not_tested_and_exits_1(self):
+        for away, into in ((errno.ENOTEMPTY, errno.ENOTEMPTY), (errno.EPERM, errno.ENOENT),
+                           (errno.EPERM, errno.ENOTEMPTY)):
+            with self.subTest(away=away, into=into):
+                code, lines = self._run({(self.target, self.aside): away,
+                                         (self.prep, self.target): into})
+                self.assertEqual(code, 1)
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith("not tested %s:" % self.target), lines)
+
+    def test_f2_both_renames_refused_by_the_rule_read_refused(self):
+        for code_ in (errno.EPERM, errno.EACCES):
+            with self.subTest(errno=code_):
+                code, lines = self._run({(self.target, self.aside): code_,
+                                         (self.prep, self.target): code_})
+                self.assertEqual((code, lines), (0, ["refused " + self.target]))
+
+    def test_f3_a_refused_put_back_is_said_with_the_json_and_exits_1(self):
+        code, lines = self._run({(self.prep, self.target): errno.EPERM,
+                                 (self.aside, self.target): errno.EPERM})
+        self.assertEqual(code, 1)
+        self.assertEqual(lines, ["REPLACED %s: moved away, not put back (EPERM)" % self.target])
+        self.assertTrue(os.path.isdir(self.aside))
 
 
 def prepare():

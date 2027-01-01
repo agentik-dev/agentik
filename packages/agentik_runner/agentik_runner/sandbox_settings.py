@@ -22,10 +22,11 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   entry, the pointer file or the folder, so a worker cannot point the worktree at another git
   folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `commondir`, `info`,
   `packed-refs`, `HEAD`, `index`, `shallow`, `refs/heads/main`, `refs/tags`, `refs/replace`,
-  `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: git's
-  own maintenance writes `packs` there), `logs/refs/heads/main` where `logs/refs/heads` stands
-  (the move-blocking rules refuse the creation of each folder above a denied path, so a worker
-  could not make its own branch's log; a log is a record that git never runs), and each
+  `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: a
+  `gc` or `repack` run by hand writes `packs` there; the worker's git starts no maintenance),
+  `logs/refs/heads/main` where `logs/refs/heads` stands (the move-blocking rules refuse the
+  creation of each folder above a denied path, so a worker could not make its own branch's
+  log; a log is a record that git never runs), and each
   registration under `worktrees/` but the worker's own, as it stands when the document is
   compiled, a link whose target is the worker's git folder or worktree, above one or inside
   one, as itself alone; and in `git_dir`, `config`, `config.worktree`, `commondir`, `gitdir`,
@@ -33,7 +34,8 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   `core.hooksPath` there) and `locked`. `HEAD` and `ORIG_HEAD`
   of `git_dir` stay writable (`git switch -c`, a detached commit and `git reset` write them),
   and so does a new registration under `worktrees/`, which a list of paths cannot deny without
-  denying the worker's own. A denied path that is a link is denied as itself and as its target;
+  denying the worker's own. A denied path that is a link is denied as itself and as its
+  target, except the registration links above;
 - `sandbox.filesystem.denyRead` (row qa4-terminal-challenge-hardening): the one-time code
   records, `<state folder>/code-records` (`CODE_RECORDS`), so a worker can neither read a
   record (its hash gives a six-character code back in minutes) nor write one; the state
@@ -118,8 +120,8 @@ LIST_REL = ".claude/edit-gates"
 # configuration runs in the next unsandboxed git call there.
 GIT_ENTRY = ".git"
 # hq ADR 157: git control entries denied in the common directory and the worktree's own git
-# directory while leaving objects, the worktree's own index and the worker's branch ref
-# writable.
+# directory while leaving objects, the worker's branch ref and a linked worktree's own index
+# writable (a main checkout's index is the common directory's `index`, denied).
 COMMON_GIT_ENTRIES = (
     "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD", "index",
     "shallow", "refs/heads/main", "refs/tags", "refs/replace", "objects/info/alternates",
@@ -128,7 +130,7 @@ COMMON_GIT_ENTRIES = (
 MAIN_LOG = "logs/refs/heads/main"
 WORKTREE_GIT_ENTRIES = ("config", "config.worktree", "commondir", "gitdir", "hooks", "locked")
 # The common directory's folder of worktree registrations; each one but the worker's own is
-# denied whole.
+# denied.
 REGISTRATIONS = "worktrees"
 _GLOB = frozenset("*?[")
 _FORBIDDEN = frozenset('"\\') | frozenset(chr(c) for c in range(32)) | {"\x7f"}
