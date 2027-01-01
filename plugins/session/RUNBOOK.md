@@ -670,6 +670,19 @@ model is not known (no record yet, its two records disagreeing after a switch,
 a model naming no family, or a helper's own spawn) a Fable helper alone is
 refused: it starts only under a Fable session.
 
+Fable reviews (row s2-fable-reviews-under-opus). Where the session's `helpers.fable` is
+`review`, a main thread's Fable helper under an Opus, Sonnet or Haiku session passes when its
+agent type's own definition gives a `tools:` list holding none of Edit, MultiEdit,
+NotebookEdit, Agent, Task and Workflow (Write and Bash are allowed: a reviewer writes its
+report and runs tests), and the session has started fewer than `helpers.fable_max` (2) of
+them. The count is `fable.json` in the session's folder, taken under `.fable.lock`, so it
+survives a resume and two calls of one turn cannot both take the last; a file that cannot be
+read refuses. A call that the role check, the budget posture, another hook or the person
+refuses after this rule passed still used one. Only the user file's defaults and the
+profile's body set either key; a repository's file cannot. `agentik session rules`,
+`status` and `describe config helpers.fable` show both and the count. A profile's pin wins,
+and a helper's own call is refused as before.
+
 The type's model counts. A call that names no `model` is judged, by the family
 rule and the role check alike, on the `model:` in its agent type's frontmatter.
 A type is found as Claude Code names it: by the file's frontmatter `name:`,
