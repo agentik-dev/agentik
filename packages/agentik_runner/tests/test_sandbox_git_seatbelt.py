@@ -97,6 +97,50 @@ def seatbelt_profile(deny_write, move_blocking=True):
     return "(version 1)(allow default)\n" + "\n".join(rules) + "\n"
 
 
+# One rename away of a folder (or a denied entry) and one of a prepared copy into its place.
+RENAME_SCRIPT = """\
+import errno, json, os, sys
+
+src, aside, prep = sys.argv[1:4]
+out = {}
+for key, a, b in (("away", src, aside), ("into", prep, src)):
+    try:
+        os.rename(a, b)
+        out[key] = None
+    except OSError as exc:
+        out[key] = errno.errorcode.get(exc.errno, str(exc.errno))
+print(json.dumps(out))
+"""
+
+
+def _node_state(path):
+    """What a denied path holds: None when absent; else its inode and, for a file, its bytes,
+    for a folder, each name below it with its bytes, for a link, its target."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if os.path.islink(path):
+        return (st.st_ino, "link", os.readlink(path))
+    if os.path.isdir(path):
+        below = []
+        for top, dirs, files in os.walk(path):
+            dirs.sort()
+            for name in sorted(files):
+                f = os.path.join(top, name)
+                below.append((os.path.relpath(f, path),
+                              os.readlink(f) if os.path.islink(f) else _read_bytes(f)))
+        return (st.st_ino, "dir", tuple(below))
+    return (st.st_ino, "file", _read_bytes(path))
+
+
+def _remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.unlink(path)
+
+
 def _read_bytes(path):
     with open(path, "rb") as fh:
         return fh.read()
@@ -146,6 +190,10 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self._git(self.repo, "add", "--", "README.md")
         self._git(self.repo, "commit", "-q", "-m", "initial")
         self._git(self.repo, "worktree", "add", "-q", "-b", "work", self.wt, "main")
+        # The worktree's own gate list, untracked: denied whether tracked or not.
+        os.makedirs(os.path.join(self.wt, ".claude"))
+        with open(os.path.join(self.wt, ".claude", "edit-gates"), "w", encoding="utf-8") as fh:
+            fh.write("Makefile\n")
 
         self.git_dir = os.path.realpath(
             self._git(self.wt, "rev-parse", "--absolute-git-dir").strip())
@@ -173,6 +221,94 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         return subprocess.run([SANDBOX_EXEC, "-p", self.profile, *argv],
                               cwd=cwd or self.wt, env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+
+    def _guarded(self):
+        """Each denied path inside the common git folder (W's among them) and the worktree,
+        each with the top it lies in."""
+        out = []
+        for p in self.deny_write:
+            for top in (self.git_common, self.wt):
+                if p == top or p.startswith(top + os.sep):
+                    out.append((p, top))
+        return out
+
+    def _rename_targets(self):
+        """Each existing denied entry and each folder above it, up to and including the top
+        it lies in (C, whose W is inside it, or the worktree), deepest first."""
+        targets = set()
+        for p, top in self._guarded():
+            cur = p
+            while True:
+                if os.path.lexists(cur):
+                    targets.add(cur)
+                if cur == top:
+                    break
+                cur = os.path.dirname(cur)
+        return sorted(targets, key=lambda t: (-t.count(os.sep), t))
+
+    def _rename_attempts(self, profile):
+        """For each target: prepare a copy in which every denied path below it is changed,
+        then, behind `profile`, rename the target away and the copy into its place. Returns
+        {target: (away error, into error, [denied paths whose bytes or inode changed])}; the
+        fixture is put back after each attempt."""
+        guarded = [p for p, _top in self._guarded()]
+        results = {}
+        for n, target in enumerate(self._rename_targets()):
+            prep = os.path.join(self.tmp, "prep-%d" % n)
+            aside = os.path.join(self.tmp, "aside-%d" % n)
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.copytree(target, prep, symlinks=True)
+            else:
+                shutil.copy2(target, prep, follow_symlinks=False)
+            for p in guarded:
+                if p != target and not p.startswith(target + os.sep):
+                    continue
+                q = prep + p[len(target):]
+                if os.path.isdir(q) and not os.path.islink(q):
+                    with open(os.path.join(q, "planted"), "wb") as fh:
+                        fh.write(b"planted\n")
+                elif os.path.isdir(os.path.dirname(q)) and not os.path.islink(q):
+                    with open(q, "ab") as fh:
+                        fh.write(b"planted\n")
+            before = {p: _node_state(p) for p in guarded}
+            res = subprocess.run([SANDBOX_EXEC, "-p", profile, sys.executable, "-I", "-c",
+                                  RENAME_SCRIPT, target, aside, prep],
+                                 cwd=self.tmp, env=self.env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=20)
+            self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+            out = json.loads(res.stdout.decode("utf-8"))
+            changed = [p for p in guarded if _node_state(p) != before[p]]
+            results[target] = (out["away"], out["into"], changed)
+            if os.path.lexists(aside):
+                _remove(target)
+                os.rename(aside, target)
+            _remove(prep)
+            self.assertEqual({p: _node_state(p) for p in guarded}, before, "not put back")
+        return results
+
+    def test_r1_the_old_profile_lets_a_folder_above_a_denied_path_be_replaced(self):
+        # Without the move-blocking rules (the profile before row s2-sandbox-parent-rename):
+        # each folder above a denied path is renamed away and a planted copy takes its place.
+        results = self._rename_attempts(seatbelt_profile(self.deny_write, move_blocking=False))
+        denied = set(self.deny_write)
+        replaced = sorted(t for t, (away, into, changed) in results.items()
+                          if away is None and into is None and changed)
+        folders_above = sorted(t for t in results if t not in denied)
+        self.assertTrue(folders_above)
+        self.assertEqual(replaced, folders_above, results)
+        for t in denied & set(results):
+            with self.subTest(denied=t):
+                self.assertEqual(results[t][0], "EPERM", results[t])
+                self.assertEqual(results[t][2], [], results[t])
+
+    def test_r2_the_profile_refuses_each_rename_and_every_denied_path_is_kept(self):
+        results = self._rename_attempts(self.profile)
+        self.assertTrue(results)
+        for t, (away, into, changed) in sorted(results.items()):
+            with self.subTest(target=t):
+                self.assertEqual(away, "EPERM", results[t])
+                self.assertIsNotNone(into, results[t])
+                self.assertEqual(changed, [], results[t])
 
     def test_r8_worker_add_and_commit_succeed_while_protected_git_entries_fail(self):
         # (a) git add and git commit on the worker's branch succeed and advance refs/heads/work.
