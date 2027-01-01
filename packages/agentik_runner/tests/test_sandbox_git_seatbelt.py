@@ -1,9 +1,14 @@
 """Empirical macOS Seatbelt test for a worker's git `denyWrite` list (hq ADR 157).
 
-Raw Seatbelt (`(version 1)(allow default)` plus one `(deny file-write* (subpath "<p>"))` rule
-for each `denyWrite` entry) stands in here for Claude Code's own compile of `denyWrite`, which
-is row I5's test. In a linked worktree on branch `work`, `git add` and `git commit` must still
-exit 0 and advance `refs/heads/work`, while direct appends, lock-file renames, `git config
+The profile here is a stand-in written for this test, and Claude Code itself was not run. It is
+`(version 1)(allow default)`, one `(deny file-write* (subpath "<p>"))` rule for each
+`denyWrite` entry, and the move-blocking rules of Anthropic's sandbox-runtime (Apache-2.0),
+`src/sandbox/macos-sandbox-utils.ts` at commit 47408b199, `generateMoveBlockingRules`,
+written anew here: for each denied path, `(deny file-write-unlink file-write-create ...)` on
+the path and on the literal path of each folder above it. That the installed Claude Code
+compiles `denyWrite` with that code is likely and not measured (row I5, one run by the owner's
+hand). In a linked worktree on branch `work`, `git add` and `git commit` must still exit 0 and
+advance `refs/heads/work`, while direct appends, lock-file renames, `git config
 core.fsmonitor`, `git update-ref refs/heads/main` and `git tag` are refused.
 """
 
@@ -59,6 +64,37 @@ for item in spec:
     results[name] = {"append": append_err, "rename": rename_err}
 print(json.dumps(results))
 """
+
+
+# The source of the move-blocking rules below (the module's text names what they hold).
+MOVE_BLOCKING_SOURCE = ("sandbox-runtime src/sandbox/macos-sandbox-utils.ts at 47408b199, "
+                        "generateMoveBlockingRules")
+
+
+def _ancestors(path):
+    """Each folder above `path`, nearest first, up to and not including `/`."""
+    out = []
+    cur = os.path.dirname(path)
+    while cur not in ("/", ""):
+        out.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return out
+
+
+def seatbelt_profile(deny_write, move_blocking=True):
+    """The stand-in profile: allow all, deny writes under each path, and with `move_blocking`
+    the rules of MOVE_BLOCKING_SOURCE, so that neither a denied path nor a folder above it can
+    be renamed away, unlinked or made anew."""
+    rules = ['(deny file-write* (subpath "%s"))' % p for p in deny_write]
+    if move_blocking:
+        for p in deny_write:
+            rules.append('(deny file-write-unlink file-write-create (subpath "%s"))' % p)
+            for a in _ancestors(p):
+                rules.append('(deny file-write-unlink file-write-create (literal "%s"))' % a)
+    return "(version 1)(allow default)\n" + "\n".join(rules) + "\n"
 
 
 def _read_bytes(path):
@@ -123,8 +159,7 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
             git_dir=self.git_dir, git_common_dir=self.git_common,
         )
         self.deny_write = compiled.settings["sandbox"]["filesystem"]["denyWrite"]
-        rules = ['(deny file-write* (subpath "%s"))' % p for p in self.deny_write]
-        self.profile = "(version 1)(allow default)\n" + "\n".join(rules) + "\n"
+        self.profile = seatbelt_profile(self.deny_write)
 
     def _git(self, cwd, *args):
         out = subprocess.run(["git", "-C", cwd, *args], env=self.env,
