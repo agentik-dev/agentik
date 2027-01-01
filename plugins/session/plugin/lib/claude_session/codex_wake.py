@@ -18,7 +18,7 @@ import stat
 import time
 from contextlib import suppress
 
-from . import codex_chain, resolver, store
+from . import codex_chain, codex_record, resolver, store
 from .resume import home
 
 PREFIX = "agentik wake: "
@@ -214,19 +214,6 @@ def _offered(folder, tag) -> dict:
     return doc if doc and doc.get("digest") == tag else {}
 
 
-def _ran_since(env, folder, thread, at) -> bool:
-    """Whether a turn of `thread` ended after `at`, a refused wake's left out. Asked where two
-    copies of a wake may be out: one that a failed hook let through leaves the marker standing."""
-    from . import codex_record
-    path = codex_record.by_thread(codex_record.sessions(env), thread)
-    if path is None or type(at) not in (int, float):
-        raise ValueError("this session's record cannot be found")
-    record = codex_record.Reader(path)
-    record.skip = lambda: refused_turns(folder)
-    ended = record.read().ended_at
-    return ended is not None and ended > at
-
-
 def submitted(env, payload):
     """UserPromptSubmit, before any handler takes inbox lines: the reason a wake is refused, or
     None for a prompt that goes through. Any other prompt takes the marker. An accepted wake puts
@@ -265,9 +252,6 @@ def submitted(env, payload):
         if _helper(env, payload):
             raise ValueError("a helper cannot take a wake")
         offered = _offered(folder, tag[1])
-        if offered.get("again") is True and _ran_since(env, folder, payload.get("session_id"),
-                                                       offered.get("at")):
-            raise ValueError("a turn has ended since it was offered")
         ids = offered.get("ids")
         named = ids[0] if isinstance(ids, list) and ids else None
         with codex_chain.transition(folder):
@@ -299,7 +283,6 @@ OFFER = "wake-offer.json"
 def limited(limits, now) -> bool:
     """Whether the account refuses starts: a usage window of the last record is spent and its
     reset, where the record names one, is still to come. An idle session gets no newer count."""
-    from . import codex_record
     for w in codex_record.windows(limits).values():
         used, resets = w.get("used_percent"), w.get("resets_at")
         if isinstance(used, (int, float)) and not isinstance(used, bool) and used >= 100 \
@@ -350,9 +333,9 @@ class Offers:
         self.deaf = None            # the idle turn of a wake a hook let through, else None
         self.refused = set()        # the turns refused wakes began
         self.before = None          # the refusal on disk when the offer out was sent
-        self.ended = None           # the record's last ended turn at the offer out
-        self.lost = None            # a lost offer: its turn, at, ended, and whether the one more
-        #                             for that idle turn is spent
+        self.lost = None            # a lost offer: its turn, at, and whether the one more for
+        #                             that idle turn is spent
+        self.marked = None          # the turn ended by an error whose marker was written here
         self.took = None            # the offer accepted last, until its turn has ended
         self.late = None            # an offer no longer out, of which a copy may still arrive
 
@@ -391,6 +374,8 @@ class Offers:
             return None
         if not thread or now < self.not_before or chain._capped(now) or limited(record.limits, now):
             return None
+        if self._passed(record, now):
+            return None
         from . import lines, waiter
         try:
             if chain.fx.input_idle() < QUIET:
@@ -404,7 +389,7 @@ class Offers:
         try:
             try:
                 found = messages(chain.state, chain.cwd, thread, chain.env, now)
-                if found is None:
+                if found is None or not self._named(chain, record):
                     return None
                 wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued)
             except Exception:   # noqa: BLE001 - an offer that cannot be judged is not made
@@ -412,15 +397,11 @@ class Offers:
             if wake is None or wake["thread"] != thread:
                 return None
             lost = self.lost if self.lost and self.lost["turn"] == wake["turn"] else None
-            # A turn that ended since with the marker still there ran with no hook.
-            if lost and (lost["spent"] or now < lost["at"] + LATER
-                         or record.ended_at != lost["ended"]):
+            if lost and (lost["spent"] or now < lost["at"] + LATER):
                 return None
             checkout, ids, here = found
             sent = {k: wake[k] for k in ("thread", "turn", "digest")}
             sent.update(ids=ids, at=now, checkout=checkout)
-            if lost:
-                sent["again"] = True
             # The offer and its events are recorded first: one not recorded is not sent.
             if not waiter.record(chain.state, checkout, thread, now, ids, here):
                 return None
@@ -437,12 +418,46 @@ class Offers:
         finally:
             os.close(held)
         self.sent, self.quiet, self.late = sent, 0.0, None
-        self.ended = record.ended_at
         if lost:
             lost["spent"] = True
         if not chain.fx.queue(thread, wake["text"]):
-            return "the wake was not delivered; " + self._lost(chain, record, now)
+            return "the wake was not delivered; " + self._lost(chain, now)
         return "a wake is offered for 1 waiting line"
+
+    def _passed(self, record, now) -> bool:
+        """Whether the last turn that ended, or the last that held a prompt, leaves none that may
+        be woken now: an interrupt is the owner's, and Codex holds its queue after one (live run
+        3); after an error the next try waits LATER."""
+        last, asked = record.last, record.asked
+        return (last is None or asked is None or "interrupted" in (last["how"], asked["how"])
+                or last["how"] == "error" and now < last["at"] + LATER)
+
+    def _named(self, chain, record) -> bool:
+        """Whether the marker names the turn to be woken: the last that held a prompt, or the last
+        that ended, where a Stop hook ran in one with none. A compaction is a turn of its own, with
+        no prompt and no hook. A turn that an error ended ran no Stop hook: its marker is written
+        here, once, and taken back where a turn has begun by then."""
+        turns, asked = (record.last["turn"], record.asked["turn"]), record.asked
+        idle = idle_turn(chain.home)
+        if idle is not None and idle["turn"] in turns:
+            return True
+        if asked["how"] != "error" or asked["turn"] in (None, self.marked):
+            return False
+        with codex_chain.transition(chain.home):
+            # The hook that takes this marker takes the lock too, or moves the marker without it.
+            current(chain.home, chain.name, chain.gen, chain.cwd, chain.state, self.issued)
+            store.write_private(chain.home / IDLE, json.dumps(
+                {"thread": record.meta["id"], "turn": asked["turn"]}))
+            try:
+                record.read()
+                begun = record.turn_open or record.partial or record.last["turn"] != turns[0]
+            except codex_record.Unread:
+                begun = True
+            if begun:
+                (chain.home / IDLE).unlink(missing_ok=True)
+            else:
+                self.marked = asked["turn"]
+        return not begun
 
     def _found(self, home, name):
         with suppress(OSError, ValueError, RecursionError):
@@ -480,15 +495,15 @@ class Offers:
         """Whether the offer out is the last its idle turn may have."""
         return bool(self.lost and self.lost["turn"] == self.sent["turn"] and self.lost["spent"])
 
-    def _lost(self, chain, record, now) -> str:
+    def _lost(self, chain, now) -> str:
         """The offer out may have arrived, may still, or never will: nobody can tell."""
         sent, last = self.sent, self._last()
         self._give_back(chain, sent)
         if not last:
-            self.lost = {"turn": sent["turn"], "at": now, "ended": self.ended, "spent": False}
+            self.lost = {"turn": sent["turn"], "at": now, "spent": False}
         self.sent, self.late = None, sent
         return "its line is given back, with " + (
-            "no more offers for this idle turn" if last or record.ended_at != self.ended else
+            "no more offers for this idle turn" if last else
             "one more offer for this idle turn in ten minutes at the soonest")
 
     def judge(self, chain, record, now):
@@ -513,5 +528,5 @@ class Offers:
             return ("the wake reached Codex with no acceptance: a hook failed. Its line is given "
                     "back. No more offers in this launch until a hook run is seen to work")
         if self.quiet >= DELIVERY:
-            return "the wake's delivery is unknown; " + self._lost(chain, record, now)
+            return "the wake's delivery is unknown; " + self._lost(chain, now)
         return None

@@ -2,10 +2,10 @@
 
 Every sender is a double: the supervisor is a made-up object over a temporary state folder and
 inbox, `queue` records its calls, and no Codex runs."""
+import contextlib
 import json
 import os
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -39,6 +39,25 @@ class Fx:
         return self.idle
 
 
+class Said:
+    """What the reader of the session's record says, set by hand. `grows` is what the next read
+    finds in it."""
+
+    def __init__(self, thread):
+        self.meta, self.limits = {"id": thread}, {"primary": FIVE, "secondary": WEEK}
+        self.woke, self.last, self.asked, self.grows = [], None, None, None
+        self.turn_open = self.partial = False
+
+    def end(self, turn, how="clean", wake=None, prompt=True, at=None):
+        self.last = {"turn": turn, "at": time.time() if at is None else at, "how": how, "wake": wake}
+        self.asked = self.last if prompt else self.asked
+        self.woke += [self.last] * (wake is not None)
+
+    def read(self):
+        if self.grows:
+            self.grows()
+
+
 class Sup:
     """One supervisor of one idle Codex session at `co`, its launch opted in."""
 
@@ -50,13 +69,16 @@ class Sup:
         now = time.time() - 5
         self.doc = {"gen": 1, "cwd": self.cwd, "started": now, "launched": now, "wake": True}
         (self.home / "launch.json").write_text(json.dumps(self.doc))
-        self.thread = thread
+        self.thread, self.record = thread, Said(thread)
         self.idle(turn)
         self.offers = codex_wake.Offers(codex_wake.launch_id(name, self.doc))
-        self.record = SimpleNamespace(meta={"id": thread}, woke=[], ended_at=None,
-                                      limits={"primary": FIVE, "secondary": WEEK})
 
     def idle(self, turn):
+        """A turn with a prompt ended, and its Stop hook ran."""
+        self.record.end(turn)
+        self.mark(turn)
+
+    def mark(self, turn):
         (self.home / "idle-turn.json").write_text(json.dumps({"thread": self.thread, "turn": turn}))
 
     def _capped(self, now):
@@ -423,8 +445,7 @@ def test_a_hook_that_let_the_wake_through(sup, two):
 
 def let_through(sup, turn="turn-8", how="clean"):
     """The record of a turn the wake out began with no word of its hook."""
-    sup.record.woke.append({"turn": turn, "at": time.time(), "how": how,
-                            "wake": sup.sent()["digest"]})
+    sup.record.end(turn, how, sup.sent()["digest"])
 
 
 def used(sup):
@@ -572,25 +593,125 @@ def test_one_copy_refused_while_the_other_is_out(sup, two, how):
 
 @LOSSES
 def test_no_second_offer_where_a_turn_ran_since(sup, two, how):
-    """A hook let the first copy through and no Stop hook ran: the marker stands, its idle turn
-    has passed. A second offer would start a second turn from it."""
+    """A hook let the first copy through and no Stop hook ran: the marker stands and names neither
+    turn of the record."""
     a, b = two
     send(b, a)
     t, _ = lose(sup, how, time.time() + 120)
-    sup.record.ended_at = t + 60
+    sup.record.end("turn-8")
     assert sup.poll(at=t + 601) is None and len(sup.fx.queued) == 1
     sup.idle("turn-2")
     assert sup.poll(at=t + 603) and len(sup.fx.queued) == 2
 
 
-def test_a_loss_after_a_turn_ran_promises_no_second_offer(sup, two):
+# ---- brief 12, item 3: which idle turn may be woken ------------------------------------------
+
+def marker(sup):
+    f = sup.home / "idle-turn.json"
+    return json.loads(f.read_text())["turn"] if f.exists() else None
+
+
+def fresh(sup, *ended, mark=None):
+    """The record's last turns, each (ID, how, whether it held a prompt), and the marker."""
+    now = time.time()
+    for turn, how, prompt in ended:
+        sup.record.end(turn, how, prompt=prompt, at=now)
+    sup.mark(mark) if mark else (sup.home / "idle-turn.json").unlink()
+    return now
+
+
+WOKEN = {
+    "a clean turn": ([("t-2", "clean", True)], "t-2", "t-2"),
+    "a compaction after it": ([("t-2", "clean", True), ("t-3", "clean", False)], "t-2", "t-2"),
+    "a turn with no prompt, its Stop hook run": ([("t-2", "clean", False)], "t-2", "t-2"),
+    "no Stop hook ran": ([("t-2", "clean", True)], "turn-1", None),
+    "no Stop hook, no marker": ([("t-2", "clean", True)], None, None),
+    "interrupted": ([("t-2", "interrupted", True)], None, None),
+    "interrupted after its Stop hook": ([("t-2", "interrupted", True)], "t-2", None),
+    "a compaction after an interrupt": ([("t-2", "interrupted", True), ("t-3", "clean", False)],
+                                        "t-2", None),
+    "an interrupted compaction": ([("t-2", "clean", True), ("t-3", "interrupted", False)], "t-2", None),
+}
+
+
+@pytest.mark.parametrize("case", WOKEN)
+def test_which_idle_turn_is_woken(sup, two, case):
+    """Finding 5 and live run 3: by what the record says of its last turn and its last prompt's."""
     a, b = two
     send(b, a)
-    t0 = time.time() + 120
-    assert sup.poll(at=t0)
-    sup.record.ended_at = t0 + 30                      # no hook said anything, and a turn ran
-    said = sup.poll(at=t0 + 121)
-    assert "unknown" in said and "given back" in said and "no more offers" in said
+    ended, mark, woken = WOKEN[case]
+    now = fresh(sup, *ended, mark=mark)
+    assert bool(sup.poll(at=now + 3000)) == bool(woken) == bool(sup.fx.queued)
+    assert marker(sup) == mark and (not woken or sup.sent()["turn"] == woken)
+
+
+@pytest.mark.parametrize("ended, mark, waits", [
+    ([("t-2", "error", True)], None, True), ([("t-2", "error", True)], "turn-1", True),
+    ([("t-2", "error", True)], "t-2", True),
+    ([("t-2", "error", True), ("t-3", "clean", False)], None, False),
+    ([("t-2", "clean", True), ("t-3", "error", False)], "t-2", True)],
+    ids=["no marker", "a stale marker", "its own marker", "a compaction after it",
+         "a compaction that failed"])
+def test_a_turn_ended_by_an_error_is_woken_ten_minutes_on(sup, two, ended, mark, waits):
+    """Live run 3: no Stop hook runs after an error, so the supervisor writes the turn's marker."""
+    a, b = two
+    send(b, a)
+    now = fresh(sup, *ended, mark=mark)
+    if waits:
+        assert sup.poll(at=now + 599) is None and not sup.fx.queued and marker(sup) == mark
+    assert sup.poll(at=now + 601) and len(sup.fx.queued) == 1
+    assert marker(sup) == sup.sent()["turn"] == "t-2"
+
+
+def begins(record):
+    record.turn_open = True
+
+
+def torn(record):
+    record.partial = True
+
+
+def unread(record):
+    from claude_session import codex_record
+    raise codex_record.Unread("the record was replaced")
+
+
+@pytest.mark.parametrize("grows", [begins, torn, unread, lambda r: r.end("t-3", "interrupted")],
+                         ids=["begun", "half a line", "unread", "begun and over"])
+def test_a_marker_is_taken_back_where_a_turn_has_begun(sup, two, grows):
+    a, b = two
+    send(b, a)
+    now = fresh(sup, ("t-2", "error", True))
+    sup.record.grows = lambda: grows(sup.record)
+    assert sup.poll(at=now + 601) is None and not sup.fx.queued and marker(sup) is None
+    sup.record.grows, sup.record.turn_open, sup.record.partial = None, False, False
+    sup.record.end("t-2", "error", at=now)             # nothing came of it: its marker may come yet
+    assert sup.poll(at=now + 603) and sup.sent()["turn"] == "t-2"
+
+
+def test_the_supervisor_writes_a_turns_marker_once(sup, two, monkeypatch):
+    """One that has gone was taken by a prompt, whether the record shows that turn yet or not."""
+    a, b = two
+    lid = send(b, a)
+    now = fresh(sup, ("t-2", "error", True))
+    monkeypatch.setattr(codex_wake, "offer", lambda *r: (sup.home / "idle-turn.json").unlink())
+    assert sup.poll(at=now + 601) is None and marker(sup) is None
+    monkeypatch.undo()
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: True)
+    assert sup.poll(at=now + 603) is None and marker(sup) is None and not sup.fx.queued
+
+
+@pytest.mark.parametrize("hold", ["STOP", "handoff", "lock"])
+def test_no_marker_is_written_where_the_launch_takes_no_wake(sup, two, hold):
+    a, b = two
+    send(b, a)
+    now = fresh(sup, ("t-2", "error", True))
+    if hold == "STOP":
+        (sup.home / "STOP").touch()
+    elif hold == "handoff":
+        codex_chain.handoff_path(sup.home, 1).write_text("{}")
+    with codex_chain.transition(sup.home) if hold == "lock" else contextlib.nullcontext():
+        assert sup.poll(at=now + 601) is None and marker(sup) is None and not sup.fx.queued
 
 
 def test_a_hook_that_failed_gives_the_line_back(sup, two):
