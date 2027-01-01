@@ -118,7 +118,7 @@ Two lines arrive as hook context; act on them, do not argue with them:
   the context is past `burst.line` (50% by default) and no background call of the
   last 90 minutes, a `gate wait` aside, is still out, where it opens `CHECKPOINT
   at a burst's end (ALL IN past burst.line 50% context): ...`, a planned line and
-  no fault. In Codex the line gives every step: follow it, since the steps here
+  no fault. In Codex each line gives every step: follow it, since the steps here
   are Claude Code's. In Claude Code bring the charter current, commit, and run
   `agentik-session checkpoint`. Tell the owner you are winding down at the meter's
   line, with the percent. The session must be handed off at any moment
@@ -142,7 +142,8 @@ Two lines arrive as hook context; act on them, do not argue with them:
 ```
 
 - **`EXIT: ...`** at or past 100%: land the act in flight at a checkpoint, then
-  exit; respawn, never compact. A RESPAWN close (the charter's Next act opens on
+  exit; respawn, never compact. In Codex this line too gives every step: follow
+  it, since the command below is Claude Code's. A RESPAWN close (the charter's Next act opens on
   `RESPAWN`) is marked as the session's last act: once the charter is current and
   committed, the loop is deleted, and every helper and background job has finished,
   run `agentik-session checkpoint --respawn --charter <file>` with optional
@@ -253,6 +254,16 @@ The shape, and nothing else:
    `- none` before While waiting; else one ``- hand: <what>; `<command>` ``
    line for each step on the owner's hand, ending in its command's code span.
    `check` and `close` warn on another shape, never refuse.
+8. `## Limits` is optional. Write `- none` or one line per limit.
+   `- <restriction>; covers <scope>; by <author>, <date>[, <source>]; until <event>`
+   Keep the line word for word until its event. Only the owner can set
+   a standing limit. Use `standing` for an owner limit without a sourced
+   event. When it ends, record in Handover
+   `- limit ended: <restriction>; <evidence>`, which ends a limit only
+   where no other limit shares its restriction; else name the one that ended:
+   `- limit ended: <restriction>; covers <scope>; <evidence>`.
+   A fenced example is no limit and no ending. Other work continues.
+   Ending a limit grants no permission.
 
 A wait is legal when no S1 to S3 row is ready and nothing is owed: with a
 ready row of S1 to S3 or an owed item there, the Next act is that item, and,
