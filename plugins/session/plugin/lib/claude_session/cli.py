@@ -4152,11 +4152,46 @@ def _wall_or_timeout(parser, text: str) -> None:
                      help="the same as --wall", action=_SpelledSeconds)
 
 
+_FIRST_RUN = (
+    ("./plugins/harness/setup --host claude --dry-run", "Preview setup from the suite checkout"),
+    ("agentik session run --harness claude --preview", "Check launch inputs in your project"),
+    ("agentik session resume --inspect", "Inspect the handoff inside a successor"),
+)
+_ADVANCED = "agentik session help advanced"
+_INTRO = "Preview a supervised session and inspect its handoff.\n\n" + "\n".join(
+    f"{label}\n  {command}" for command, label in _FIRST_RUN
+) + (
+    "\n\nRead readiness and next. A preview cannot verify runtime behavior."
+    "\nResolve blockers and check host permissions before launching."
+    "\nFor launch options and other hosts, see agentik session help run."
+    "\nFor compatibility commands and unattended work, see\n  " + _ADVANCED
+)
+_ADVANCED_HELP = """Advanced Session commands
+
+Named Claude configurations
+  agentik session start --help
+Use start for an existing named configuration. The --no-launcher option
+runs Claude directly and disables automatic restarts.
+
+Compatibility
+  agentik session run --help
+The --host option is another spelling of --harness. The installed akt
+shortcut forwards arguments to Claude. Only an initial --dry-run belongs
+to Session. Use the full run command for --preview and host selection.
+
+Host drivers and unattended work
+  agentik harness session --help
+Harness manages the agy and Auggie driver. Use Session run for a supervised
+launch. Check unattended prerequisites before starting any queue.
+  agentik session run --harness codex --unattended --diagnose
+  agentik session unattended --help
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _Parser(
         prog="agentik session",
-        description="Launch Claude Code with a named configuration, and keep "
-                    "the session handoff-ready.",
+        description=_INTRO, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--version", action="version", version=f"agentik-session {SEMVER}")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="<command>")
@@ -5086,11 +5121,14 @@ def _run_help(rest: list[str], parser: argparse.ArgumentParser, t: term.Term) ->
     if not topic:
         t.help_page(parser.format_help(), version=SEMVER, tool_name="agentik session")
         return 0
+    if topic == "advanced":
+        t.help_page(_ADVANCED_HELP, version=SEMVER, tool_name="agentik session")
+        return 0
     if topic == "flags":
         t.help_page(_HELP_FLAGS_TEXT, version=SEMVER, tool_name="agentik session")
         return 0
     if topic == "all":
-        chunks = [parser.format_help().rstrip()]
+        chunks = [parser.format_help().rstrip(), _ADVANCED_HELP.rstrip()]
         for name, sp in _verbs(parser).items():
             if name not in HIDDEN_VERBS:
                 chunks.append(sp.format_help().rstrip())
@@ -5134,13 +5172,11 @@ def main(argv: list[str] | None = None) -> int:
                 name="agentik session",
                 version=SEMVER,
                 state="ok",
-                summary="session profiles, meter, and gate CLI",
-                commands=[
-                    ("1. ", "agentik session status", "current session meter and mode"),
-                    ("2. ", "agentik session doctor", "check plugin, hooks, and siblings"),
-                    ("3. ", "agentik session profile", "list resolved profiles"),
-                ],
-                footers=[("Every command", "agentik session help")],
+                summary="Preview setup from the suite checkout, check launch inputs in your project, "
+                        "then inspect the handoff inside a successor.",
+                commands=[(f"{n}. ", command, label) for n, (command, label) in enumerate(_FIRST_RUN, 1)],
+                footers=[("Other hosts", "agentik session help run"), ("Advanced", _ADVANCED),
+                         ("Every command", "agentik session help")],
                 err=True,
             )
             raise SystemExit(2)
