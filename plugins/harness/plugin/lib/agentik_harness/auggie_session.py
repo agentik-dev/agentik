@@ -425,15 +425,18 @@ def record(args, env, out, err):
 
 def _at_respawn(doc, log, env):
     """Whether this conversation is at RESPAWN with automatic handover on. The log says it, and where
-    it cannot be read, the last event that read it."""
+    it cannot be read, the last event that read it. Settings that cannot be read say no."""
     from .hooks import _handover_opted_out
-    context = preferences_or_defaults(cwd=doc.get("workspace"), env=env)[0].get("context") or {}
-    if _handover_opted_out(context, "auto_handover_interactive"):
+    try:
+        context = preferences_or_defaults(cwd=doc.get("workspace"), env=env)[0].get("context") or {}
+        if _handover_opted_out(context, "auto_handover_interactive"):
+            return False
+        if log.tokens is None:
+            return doc.get("mark") == "RESPAWN"
+        ceiling = auggie_meter.ceiling_for(doc.get("model_id"), context, log.window)
+        return log.tokens / ceiling >= float(context.get("respawn_pct", 0.90))
+    except (ValueError, TypeError, AttributeError):
         return False
-    if log.tokens is None:
-        return doc.get("mark") == "RESPAWN"
-    ceiling = auggie_meter.ceiling_for(doc.get("model_id"), context, log.window)
-    return log.tokens / ceiling >= float(context.get("respawn_pct", 0.90))
 
 
 def reopen_line(conversation):

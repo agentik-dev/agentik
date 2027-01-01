@@ -548,6 +548,18 @@ class ReopenTest(HarnessBase):
                 code, _, err = self.run_host(dict(plan, lives=0.6))
                 self.assertEqual((code, err, len(self.starts())), (0, "", 1))
 
+    def test_settings_that_cannot_be_read_end_no_supervisor(self):
+        path = Path(self.repo) / ".agentik" / "config.yaml"
+        path.parent.mkdir()
+        doc, log = {"workspace": self.repo}, auggie_meter.Log(FULL, None, None, "/log", 0)
+        self.assertTrue(auggie_session._at_respawn(doc, log, os.environ))
+        # A file that is no settings file leaves the defaults, as for the hooks.
+        for raw, asked in ((b"context:\n  respawn_pct: none of it\n", False), (b"context: text\n", True),
+                           (b"context:\n  a: \xff\n", True)):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertEqual(auggie_session._at_respawn(doc, log, os.environ), asked)
+
     def test_a_launchs_own_flags(self):
         for flags, before, after in (
                 (["--session", "/old.jsonl", "--model", "m"], ["--model", "m"], []),
