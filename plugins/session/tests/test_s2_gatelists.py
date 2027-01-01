@@ -258,8 +258,9 @@ def _refused_by_name(out, tool):
                              "failed (Planted) and fails closed."), reason
 
 
-def test_q5_fails_closed_is_the_hooks_four_tools():
-    assert gatelists.FAILS_CLOSED == hooks.FAIL_CLOSED_TOOLS == {*FILE_TOOLS, "Bash"}
+def test_q5_fails_closed_is_the_hooks_one_set():
+    assert gatelists.FAILS_CLOSED is hooks.FAILS_CLOSED
+    assert gatelists.FAILS_CLOSED == {*gatelists.TOOLS, *gatelists.SPAWNING_TOOLS}
 
 
 @pytest.mark.parametrize("tool,name,n", [(t, *s) for t in FILE_TOOLS for s in FILE_STEPS]
@@ -299,11 +300,11 @@ def test_q5_a_fault_in_the_reason_the_log_or_the_delegate_denies_named(box, monk
 
 
 @pytest.mark.parametrize("name,n", FILE_STEPS)
-def test_q5_notebookedit_keeps_todays_answer(box, monkeypatch, name, n):
+def test_q5_a_fault_on_notebookedit_denies_named(box, monkeypatch, name, n):
     pay = _payload("NotebookEdit", box.repo / "CLAUDE.md")
     assert "is gated" in _decision(hooks.pre_tool_use(pay, box.env))[1]
     monkeypatch.setattr(gatelists, name, _nth(getattr(gatelists, name), n))
-    assert hooks.pre_tool_use(pay, box.env) == {}
+    _refused_by_name(hooks.pre_tool_use(pay, box.env), "NotebookEdit")
     assert _log(box)[-1]["decision"] == "open" and _log(box)[-1]["why"] == "Planted"
 
 

@@ -53,8 +53,7 @@ from . import (bashrules, budget, charter, gate, harness, install, instructiongu
 from .config import PRIVATE_MARK
 from .state import ADVICE as STATE_ADVICE
 from .budget import CLEAR, EXHAUSTED, RESERVE, UNKNOWN, WINDDOWN
-
-SPAWNING_TOOLS = {"Agent", "Task", "Workflow"}
+from .gatelists import FAILS_CLOSED, SPAWNING_TOOLS
 
 # Packet n33 R6, as the review folded it (fail-closed, linear): the rule reads no flags. In a
 # helper's command, a launcher name (a path to bin/agentik-session and `-m claude_session` too)
@@ -1413,7 +1412,7 @@ def _helper_wait(payload: dict, env) -> dict | None:
                 out["systemMessage"] = HELPER_WAIT_SAY
             return out
     except Exception:                                   # noqa: BLE001  (R8: a fault passes)
-        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+        if _fails_closed(payload.get("tool_name")):     # Q5: a FAILS_CLOSED call, to _gated
             raise
         return None
     return None
@@ -1427,7 +1426,7 @@ MAIN_WAIT = ("agentik-session: a foreground wait holds this session's turn, so t
 def _main_wait(payload: dict, env) -> dict | None:
     """mw1: the main thread's foreground Bash under `say` or `refuse`, judged by three of
     `_helper_wait`'s clauses: denied, or told as context; None otherwise. A fault raises on to
-    `_gated` (Q5) on the four tools, and gives None on another."""
+    `_gated` (Q5) on a FAILS_CLOSED call, and gives None on another."""
     ti = payload.get("tool_input")
     ti = ti if isinstance(ti, dict) else {}     # no tool_input, or no dict: no command to judge
     try:
@@ -1451,7 +1450,7 @@ def _main_wait(payload: dict, env) -> dict | None:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
                                        MAIN_WAIT.format(clause)}} if clause else None
     except Exception:                                   # noqa: BLE001  (a fault passes)
-        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+        if _fails_closed(payload.get("tool_name")):     # Q5: a FAILS_CLOSED call, to _gated
             raise
         return None
 
@@ -2196,14 +2195,14 @@ def _deny(reason: str, note: str | None) -> dict:
 
 # s2-hook-fail-closed-on-error R1 (the owner's Q5 on update 19): on these tools' calls a gating
 # rule that raises denies the call, named, in the spawn gate's wording (wfg r1); this overturns
-# rc1 R1's and g2b R4's fail-open there. A stamp, a heartbeat or a log write is no gate.
-FAIL_CLOSED_TOOLS = frozenset({"Bash", "Edit", "Write", "MultiEdit"})
+# rc1 R1's and g2b R4's fail-open there. A stamp, a heartbeat or a log write is no gate. The tools
+# are gatelists.FAILS_CLOSED, the one set (s2-spawn-payload-fail-closed R1).
 GUARD_FAILED = ("agentik-session: {tool} denied: the guard {rule} failed ({cls}) and fails "
                 "closed. Retry once; if it repeats, report this line.")
 
 
 class _GuardFailed(Exception):
-    """R1: a gating rule raised on a FAIL_CLOSED_TOOLS call; `out` is the call's denial."""
+    """R1: a gating rule raised on a FAILS_CLOSED call; `out` is the call's denial."""
 
     def __init__(self, out: dict):
         super().__init__("a gating rule failed")
@@ -2211,7 +2210,7 @@ class _GuardFailed(Exception):
 
 
 def _fails_closed(tool) -> bool:
-    return isinstance(tool, str) and tool in FAIL_CLOSED_TOOLS
+    return isinstance(tool, str) and tool in FAILS_CLOSED
 
 
 def _guard_failed(tool: str, rule: str, exc: BaseException) -> dict:
@@ -2221,7 +2220,7 @@ def _guard_failed(tool: str, rule: str, exc: BaseException) -> dict:
 
 
 def _gated(tool, rule: str, fn, *args, failed=None):
-    """R1's one wrapper: `fn(*args)`. Where it raises on a FAIL_CLOSED_TOOLS call, _GuardFailed
+    """R1's one wrapper: `fn(*args)`. Where it raises on a FAILS_CLOSED call, _GuardFailed
     carries the call's denial: the rule's own refusal of its error where `failed(e)` gives one
     (lineguard's R14, its mark and log), the rule and the class added to its reason; else
     GUARD_FAILED. On another tool the exception goes on as before."""
@@ -2255,7 +2254,7 @@ def _fail_open(fn, *args) -> None:
 
 
 def _dispatch_failed(event: str, payload: dict, exc: BaseException) -> dict:
-    """R2: the dispatcher's answer when a handler raised: for PreToolUse on a FAIL_CLOSED_TOOLS
+    """R2: the dispatcher's answer when a handler raised: for PreToolUse on a FAILS_CLOSED
     call, R1's denial naming `pre_tool_use`; for any other event or tool, {} as before."""
     try:
         tool = payload.get("tool_name") if isinstance(payload, dict) else None
@@ -3038,7 +3037,7 @@ def pre_tool_use(payload: dict, env=None) -> dict:
     narrow launch that does not fit and one with no room are refused, after the zone gate's
     own refusal. A helper's call, the `off` posture and a waived discipline are told nothing,
     and a fault in its reads gives no line.
-    (s2-hook-fail-closed R1) On a FAIL_CLOSED_TOOLS call each gating rule runs through
+    (s2-hook-fail-closed R1) On a FAILS_CLOSED call each gating rule runs through
     `_gated`: one that raises denies the call with GUARD_FAILED, the rule and the exception's
     class named; on another tool its exception goes on as before."""
     try:
@@ -3079,7 +3078,7 @@ def _pre_tool_use(payload: dict, env) -> dict:
             return _deny(line, None)
         if line:
             return _deny(line, f"agentik-session: denied a {_token(tool)} spawn before launch.")
-        posture, warn = _role_rule(payload, os.environ if env is None else env)   # mt1 R6
+        posture, warn = _gated(tool, "_role_rule", _role_rule, payload, _env)     # mt1 R6
         if warn and posture == "deny":
             return _deny(warn, f"agentik-session: denied a {_token(tool)} spawn before launch.")
         if posture not in ("signal", "ask"):
@@ -3108,7 +3107,7 @@ def _pre_tool_use(payload: dict, env) -> dict:
             return _deny(line, "agentik-session: denied a Bash line before it ran.")
     if tool in instructionguard.TOOLS:   # g2b: an edit or a Bash write of a gated file is refused
         guard = _gated(tool, "instructionguard.check", instructionguard.check, payload, _env)
-        if guard:                    # Q5 overturns g2b R4's fail-open on the four tools
+        if guard:                    # Q5 overturns g2b R4's fail-open
             return guard             # a refused call opens none
     if tool == "Bash":               # rc2 R4: any posture, the main thread's alone, no call opened
         line = _gated(tool, "_jobs_out_line", _jobs_out_line, payload, _env)
@@ -3126,18 +3125,27 @@ def _pre_tool_use(payload: dict, env) -> dict:
         return said                  # say: the call passes, and the rule is said
     if tool not in SPAWNING_TOOLS:
         return {}
+    out = _gated(tool, "_launch_check", _launch_check, payload, tool, warn, env)
+    try:
+        return _apply_local_spillover(payload, out, env)
+    except Exception:                                   # noqa: BLE001 - advice, no gate
+        return out
+
+
+def _launch_check(payload: dict, tool: str, warn, env) -> dict:
+    """A spawn's last gate: the zone under the posture, then the room left (nw4), `warn` the role
+    check's warning to say with the launch. A raise here denies the call, through `_gated`."""
+    _env = os.environ if env is None else env
     if payload.get("agent_id"):
-        return _apply_local_spillover(payload, _warned({}, warn), env)
+        return _warned({}, warn)
     cfg, zone = state(payload.get("session_id"), env)
     from . import room               # nw4: the launch line; never raises, None outside the rule
-    parts = room.told_parts(payload, os.environ if env is None else env, cfg.posture)
+    parts = room.told_parts(payload, _env, cfg.posture)
     if cfg.posture in ("off", "signal"):         # signalling happens on the prompt, not here
-        out = _launch_out(lambda told: _told(_warned({}, warn), told), parts)
-        return _apply_local_spillover(payload, out, env)
+        return _launch_out(lambda told: _told(_warned({}, warn), told), parts)
     if zone not in (WINDDOWN, RESERVE, EXHAUSTED):
-        out = _launch_out(lambda told: _held(tool, told, cfg.posture)
-                          or _told(_warned({}, warn), told), parts)
-        return _apply_local_spillover(payload, out, env)
+        return _launch_out(lambda told: _held(tool, told, cfg.posture)
+                           or _told(_warned({}, warn), told), parts)
     plain = (_budget_line(zone) + " " + PRIVATE_CHECKPOINT if _env.get(PRIVATE_MARK) else
              None if discipline(_session_section(payload.get("session_id"), env))
              else _plain_budget(zone, used_pct(payload.get("session_id"), env)))   # st1 C2
@@ -3154,7 +3162,7 @@ def _pre_tool_use(payload: dict, env) -> dict:
                 "the rest is reserved for wrapping up."),
         }
 
-    out = _launch_out(lambda told: _held(tool, told, cfg.posture) or _told(_warned({
+    return _launch_out(lambda told: _held(tool, told, cfg.posture) or _told(_warned({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "ask",
@@ -3166,7 +3174,6 @@ def _pre_tool_use(payload: dict, env) -> dict:
                 "smaller fan-out."),
         }
     }, warn), told), parts)
-    return _apply_local_spillover(payload, out, env)
 
 
 _SPILLOVER_FIVE_CONSERVE = 82.0
@@ -4720,7 +4727,7 @@ def _jobs_out_line(payload: dict, env) -> str | None:
                 store.write_private(p, json.dumps({**rec, "asked": now}))
         return line
     except Exception:                                   # noqa: BLE001
-        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+        if _fails_closed(payload.get("tool_name")):     # Q5: a FAILS_CLOSED call, to _gated
             raise
         return None
 
@@ -6027,7 +6034,7 @@ def dispatch(event: str) -> int:
     tool call it was inspecting, and a budget advisor is never worth breaking a
     session over. Stop (SILENT) exits 0 with nothing on stdout but its block, even when it fails;
     PreCompact (QUIET_PASS) prints only a block, and nothing when it passes or fails.
-    A PreToolUse handler that raises on a FAIL_CLOSED_TOOLS call prints its denial, the guard
+    A PreToolUse handler that raises on a FAILS_CLOSED call prints its denial, the guard
     `pre_tool_use` and the exception's class named (s2-hook-fail-closed R2); any other event's
     or tool's raise prints {} as before.
     Every call first bounds hooks.jsonl: one lstat (S49), and notes its row's ids (hk1-hook-log).
