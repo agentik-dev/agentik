@@ -678,7 +678,10 @@ KillShell, Write, TaskStop, WebFetch and WebSearch in that spelling (Write and B
 reviewer writes its report and runs tests). Any other word refuses and is named, and so does
 a form not read for certain: a comment in the list, a list over several lines, a second
 `tools:`, or frontmatter that is not plain `key: value` lines. A type that states `memory:` or
-`mcpServers:` is no reviewer either, since each gives it tools its list does not name.
+`mcpServers:` is no reviewer either, since each gives it tools its list does not name. A
+definition is a file whose own `name:` is the type, never a file's name alone, and each one in
+the project's folders and the user's is judged, not the nearest alone; a plugin's type is found
+as below.
 
 The count is `helpers.fable_max` (2) for a session's life, in `fable.json` in the session's
 folder, so it survives a resume. In a chain (`CLAUDE_SESSION_CHAIN`) it is one count for the

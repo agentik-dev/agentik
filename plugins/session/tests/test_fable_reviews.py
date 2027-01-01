@@ -682,6 +682,60 @@ def test_r2_rules_from_a_shell_in_no_session_gives_no_count(world, monkeypatch, 
     assert "0 of 2 used today by chain night (" in said(world, monkeypatch, capsys, "rules")
 
 
+# ---- fix 2, item 3: the type's own `name:`, and every folder's file of it --------------------
+
+def put(folder, stem, front):
+    d = folder / "agents"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{stem}.md").write_text(f"---\n{front}\n---\nbody\n")
+
+
+@pytest.mark.parametrize("front,says", [
+    ("name: notes-reader\ntools: Read", "no definition"),      # the call starts the built-in
+    ("tools: Read", "states no `name:` of its own"),
+    ("name:\ntools: Read", "states no `name:` of its own"),
+    ("name: general-purpose\nname: notes-reader\ntools: Read", "states name twice")])
+def test_r3_a_files_stem_makes_no_type_a_reviewer(world, front, says):
+    session()
+    put(world.repo / ".claude", "general-purpose", front)
+    r = reason(call(world, {"subagent_type": "general-purpose", "model": "fable"}))
+    assert r and "starts only as a reviewer" in r and says in r, r
+    assert not (sdir() / hooks.FABLE_COUNT).exists()
+
+
+@pytest.mark.parametrize("name", ["checker", "'checker'", '"checker"', "checker # the one"])
+def test_r3_a_name_in_any_plain_form_is_the_types(world, name):
+    session()
+    put(world.repo / ".claude", "another-stem", f"name: {name}\ntools: Read")
+    assert reason(call(world, {"subagent_type": "checker", "model": "fable"})) is None
+
+
+@pytest.mark.parametrize("far", ["repo", "user", "project"])
+def test_r3_each_folders_file_of_the_name_is_judged_not_the_nearest_alone(
+        world, monkeypatch, far):
+    session()
+    near = world.repo / "pkg"
+    put(near / ".claude", "checker", "name: checker\nmodel: fable\ntools: Read")
+    other = {"repo": world.repo / ".claude", "user": world.cfg,
+             "project": world.tmp / "project" / ".claude"}[far]
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(world.tmp / "project"))
+    put(other, "x", "name: checker\ntools: Read, Edit")
+    r = reason(call(world, {"subagent_type": "checker"}, cwd=str(near)))
+    assert r and "lists Edit among its tools" in r, r
+    put(other, "x", "name: checker\ntools: Read, Grep")
+    put(other, "checker", "name: another\ntools: Edit")         # of the stem, not of the name
+    assert reason(call(world, {"subagent_type": "checker"}, cwd=str(near))) is None
+
+
+def test_r3_a_plugins_type_is_found_as_before(world):
+    put(world.tmp / "plug", "checker", "model: fable\ntools: Read")      # by its stem
+    (world.cfg / "plugins").mkdir()
+    (world.cfg / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {
+        "kit@m": [{"installPath": str(world.tmp / "plug")}]}}))
+    session()
+    assert reason(call(world, {"subagent_type": "kit:checker"})) is None
+
+
 # ---- 5: off, nothing set, and every other family, as at the base ----------------------------
 
 BASE_TYPE = ("agentik-session: a Fable helper starts only under a Fable session: this one runs "

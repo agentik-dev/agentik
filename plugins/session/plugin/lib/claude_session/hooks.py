@@ -1799,13 +1799,14 @@ _FT_VALUE = re.compile(r"""[^"'\[{&!*%@`].*|(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'"
 _FT_ENTRY = re.compile(r"""([^()]*)(?:\([^()\[\]{}"'#]*\))?""")
 
 
-def _fable_tools(path: str) -> str | None:
+def _fable_tools(path: str, want: str | None = None) -> str | None:
     """None where the agent file at `path` states one `tools:` line that is read for certain and
     each entry, `Tool` or `Tool(...)`, is one of FABLE_TOOLS; else the words for what is wrong.
     Its own reader, stricter than `_front`, whose answer its other callers keep: the frontmatter
     is a run of `key: value` lines, and a form that another reader might take further (a comment
     in the list, a block or folded form, a value that goes on, a second list) refuses, and so
-    does a key of FABLE_KEYS, whatever its value."""
+    does a key of FABLE_KEYS, whatever its value. With `want`, its one `name:` is that type's:
+    a file found by its stem alone names another type, or none."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as fh:
@@ -1823,7 +1824,7 @@ def _fable_tools(path: str) -> str | None:
     body = text[m.end():end.start()]
     if "---" in body or _FT_ODD.search(body):
         return unsure + "it holds `---` or a control character"
-    value, last = None, None                    # the `tools:` value, and the key read last
+    value, name, last = None, None, None        # `tools:`, `name:`, and the key read last
     for line in body.split("\n"):
         line = line.rstrip(" \t")
         if not line or line[0] == "#":
@@ -1838,6 +1839,10 @@ def _fable_tools(path: str) -> str | None:
         last, v = k.group(1), k.group(2) or ""
         if last in FABLE_KEYS:
             return f"states {last}, which gives it tools its list does not name"
+        if last == "name" and want is not None:
+            if name is not None:
+                return "has a definition that states name twice"
+            name = v
         if last == "tools":
             if value is not None:
                 return "has a definition that states tools twice"
@@ -1861,6 +1866,9 @@ def _fable_tools(path: str) -> str | None:
         if e is None or e.group(1) not in FABLE_TOOLS:
             w = re.sub(r"[^A-Za-z0-9_.:*() -]", "", e.group(1) if e else w)[:64]
             return f"lists {w or 'an empty entry'} among its tools"
+    if want is not None and _fable_unquoted(re.sub(r"[ \t]+#.*", "", name or "")) != want:
+        return ("has a definition that states no `name:` of its own" if not name else
+                "has a definition whose `name:` is not read for certain as the type's")
     return None
 
 
@@ -1871,20 +1879,23 @@ def _fable_unquoted(v: str) -> str:
 
 
 def _fable_reviewer(ti: dict, payload: dict, env) -> str | None:
-    """None where the call's agent type is a reviewer: each definition that claims it passes
-    `_fable_tools`. Else the words for what it is not."""
+    """None where the call's agent type is a reviewer: each definition of it in every folder
+    passes `_fable_tools`, since the payload's folder may not be the one the session loaded its
+    types from, and a definition is a file whose `name:` is the type, never its stem alone (the
+    call then starts a built-in type). A plugin's type is found as `_agent_model` finds it.
+    Else the words for what it is not."""
     typ = ti.get("subagent_type")
     if not isinstance(typ, str) or not typ:
         return "the call names no agent type, and a built-in type has no tools list to read"
     t = _token(typ)
     try:
-        hits = _agent_hits(typ, payload, env)
+        hits = _agent_hits(typ, payload, env, every=True)
     except Exception:                                   # noqa: BLE001  (no reviewer)
         hits = []
     if not hits:
-        return f"agent type {t} has no definition that can be read"
+        return f"agent type {t} has no definition that can be read, a file whose `name:` is it"
     for g in hits:
-        why = _fable_tools(g[4])
+        why = _fable_tools(g[4], None if ":" in typ else typ)
         if why is not None:
             return f"agent type {t} {why}"
     return None
@@ -2081,9 +2092,10 @@ def _agent_model(ti: dict, payload: dict, env) -> str | None:
     return min(models, key=_rank) if models else None
 
 
-def _agent_hits(name, payload: dict, env) -> list:
+def _agent_hits(name, payload: dict, env, every: bool = False) -> list:
     """The agent files that claim the type `name`, found as `_agent_model` says: the scan's
-    tuples of the first group and column that hold one, [] where none does."""
+    tuples of the first group and column that hold one, [] where none does. `every`, for a type
+    that is no plugin's: those of each group by the first column, the nearest not alone."""
     if not isinstance(name, str):
         return []
     parts = name.split(":")
@@ -2105,6 +2117,8 @@ def _agent_hits(name, payload: dict, env) -> list:
         groups = [_scan(f, False, name) for f in _project_folders(payload, env)
                   + [user / "agents"]]
         want = name
+        if every:
+            return [g for group in groups for g in group if g[0] == want]
     for col in (0, 1):                                  # by the type's name, then the file's
         for group in groups:
             hits = [g for g in group if (g[0] == want if col == 0 else
