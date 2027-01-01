@@ -22,6 +22,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -210,8 +211,9 @@ def adopt(path, mark) -> bool:
     is `mark` (fix brief 6, items 2 and 6): its `chain` row is set, and the rest keeps its bytes.
     False, with nothing written, where it holds a row that is not good, another chain's or more
     than one: open a new charter. One with no table under its title, or that cannot be written,
-    is adopted with no new mark."""
-    text, name = Texts()(path), Path(path).name
+    is adopted with no new mark, and so is one that changed since it was read."""
+    read, name = Texts(), Path(path).name
+    text = read(path)
     rows, good = _named(text), _good(text, name)
     if rows and (good is None or good[0] != mark.split()[0]):
         return False
@@ -227,9 +229,39 @@ def adopt(path, mark) -> bool:
                 lines[-1], row = lines[-1] + row[len(row.rstrip("\r")):], row.rstrip("\r")
             lines.insert(rows.stop, row)
         if (new := "\n".join(lines)) != text:
-            with suppress(OSError):
-                Path(path).write_bytes(new.encode("utf-8"))
+            _swap(Path(path), read.held[path][0], new.encode("utf-8"))
     return True
+
+
+def _swap(path, was, data) -> None:
+    """`data` in place of the charter at `path`, by one rename of a file in the same folder,
+    flushed and synced, with the charter's mode; only while the charter is still as it was read
+    (`was`, as `Texts` holds it) and its owner may write it. On any failure the charter keeps its
+    bytes and no other file is left; the temporary's name is never a charter's (`charter.NAME`)."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or not os.access(path, os.W_OK):
+            return
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    except OSError:
+        return
+    done = False
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        now = os.lstat(path)
+        if (now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns) == was:
+            os.replace(tmp, path)
+            done = True
+    except OSError:
+        pass
+    finally:
+        if not done:
+            with suppress(OSError):
+                os.unlink(tmp)
 
 
 def act(cwd, directory, path, read=None) -> str | None:

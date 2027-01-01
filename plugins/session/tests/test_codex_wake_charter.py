@@ -290,6 +290,88 @@ def test_continue_adopts_as_before_where_the_row_has_no_place(first, capsys, how
     assert same and after == was and not err
 
 
+class Full:
+    """A file open for writing whose second write fails, as on a full disk."""
+
+    def __init__(self, f):
+        self.f, self.n = f, 0
+
+    def write(self, data):
+        self.n += 1
+        if self.n > 1 or len(data) > 8:
+            self.f.write(data[:len(data) // 2])
+            self.f.flush()
+            raise OSError(28, "No space left on device")
+        return self.f.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self.f, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+@pytest.mark.parametrize("how", ["a write cut short", "a rename that fails", "changed in between"])
+def test_continue_that_cannot_set_the_row_keeps_the_charter_as_it_was(first, capsys, monkeypatch,
+                                                                     how):
+    """HQ's addition to item 6: a new text goes in by one rename, or not at all."""
+    import io
+    f = first.dir / f"{charter.today()}-1.md"
+    f.write_text(f"# Sitting {charter.today()}-1: made up\n\n| item | value |\n|---|---|\n"
+                 "| goal | made up |\n\n## Next act\n\nREADY: build the parser\n")
+    os.chmod(f, 0o640)
+    was, names, other = f.read_bytes(), sorted(os.listdir(first.dir)), b"| agents | 1 |\n"
+    real = io.open
+
+    def opened(file, mode="r", *a, **k):
+        fh = real(file, mode, *a, **k)
+        return Full(fh) if how == "a write cut short" and "w" in mode and "b" in mode else fh
+
+    def replace(a, b):
+        raise OSError(18, "Cross-device link")
+
+    def changed(fd):                        # another writer, between the read and the rename
+        with real(f, "ab") as fh:
+            fh.write(other)
+        return os.fsync.__wrapped__(fd)
+
+    if how == "a write cut short":
+        monkeypatch.setattr(io, "open", opened)
+    elif how == "a rename that fails":
+        monkeypatch.setattr(os, "replace", replace)
+        monkeypatch.setattr(os, "rename", replace)
+    else:
+        changed.__wrapped__ = os.fsync
+        monkeypatch.setattr(os, "fsync", changed)
+    first.open("--continue")
+    monkeypatch.undo()
+    path, err = printed(capsys, first.cwd)
+    assert path == str(f) and not err and sorted(os.listdir(first.dir)) == names
+    assert f.read_bytes() == was + (other if how == "changed in between" else b"")
+    assert stat.S_IMODE(f.stat().st_mode) == 0o640 and first.own() is None
+
+
+def test_continue_sets_the_row_by_one_rename_keeping_the_mode(first, capsys, monkeypatch):
+    first.open()
+    f = printed(capsys, first.cwd)[0]
+    os.chmod(f, 0o604)
+    relaunched(first)
+    ino, real, seen = os.stat(f).st_ino, os.replace, []
+    monkeypatch.setattr(os, "replace", lambda a, b: (seen.append((a, b)), real(a, b))[1])
+    same, before, after, err = adopts(first, capsys)
+    monkeypatch.undo()
+    (tmp, to), = seen
+    name, tmp = os.path.basename(tmp), os.path.join(first.cwd, tmp)
+    assert same and before != after and os.path.join(first.cwd, to) == f
+    assert os.path.dirname(tmp) == str(first.dir)
+    assert not charter.NAME.match(name) and name.startswith(".") and os.stat(f).st_ino != ino
+    assert stat.S_IMODE(os.stat(f).st_mode) == 0o604 and os.listdir(first.dir) == [
+        os.path.basename(f)]
+
+
 @pytest.mark.parametrize("how", ["no flag", "wake.codex off", *OTHERS])
 def test_continue_elsewhere_writes_nothing_to_the_file(first, capsys, monkeypatch, how):
     first.open()
