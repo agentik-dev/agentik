@@ -11,9 +11,9 @@ The limits, kept in the chain's folder in COUNT before each send, so that a supe
 again goes on counting: with a wake for ready work among them, four wakes an hour over all stages;
 none for ready work after NO_PROGRESS accepted ones in a row without progress, until the owner
 types; and at most MOST_IDLE in a launch without owner input. A `run` the owner typed is their
-input. The successor of a handoff is another launch. Progress is a changed Next act that is ready, or a commit by the chain's own
-checkpoint, which leaves COMMITTED; a handoff is one. The prompt hook leaves TYPED for the owner's
-input. What cannot be read, or cannot be kept, is no wake.
+input. The successor of a handoff is another launch. Progress is a changed Next act that is ready,
+or a commit by the chain's own checkpoint, which leaves COMMITTED; a handoff is one. The prompt hook
+leaves TYPED for the owner's input. What cannot be read, or cannot be kept, is no wake.
 """
 from __future__ import annotations
 

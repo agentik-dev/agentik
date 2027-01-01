@@ -282,7 +282,11 @@ two cases wake nothing. The folder's newest is never taken for it. It must be op
 right in the charter folder, and no link. Under `--wake-work`, `charter open` in the session's own
 thread keeps the path for this start in the chain's state folder; a helper's does not. A chain that
 is started again has no handoff to read, so its session opens its charter with
-`charter open --continue`. Without the flag, a Codex thread's `charter open` records nothing.
+`charter open --continue`. That adopts the day's newest charter of the folder, whoever wrote it:
+where another session's charter may be the newest, open a new one. In an attended chain started with
+the flag, request approval for that command when it runs, since it writes the state folder, as
+`line send` and `line close` do. Without approval the charter is made, a note names the command to
+run again, and nothing is kept. Without the flag, opening a charter in a Codex thread records nothing.
 Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
 Starting the chain again by hand at a terminal, attended, counts as typing; a restart does not.

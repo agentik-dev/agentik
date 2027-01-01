@@ -5,6 +5,7 @@ The CLI is the real one, with the environment a chain gives its child; the launc
 record and the sender are doubles in temporary folders. No Codex runs."""
 import json
 import os
+import shlex
 import stat
 import time
 
@@ -45,8 +46,11 @@ class First(Work):
                 codex_wake.LAUNCH_VAR: codex_wake.launch_id(self.name, self.doc),
                 "CODEX_THREAD_ID": self.thread, **more}
 
-    def open(self, *argv, cwd=None, **more):
+    def open(self, *argv, goal="made-up goal", **more):
         """`agentik session charter open` there, which goes through."""
+        self.run("charter", "open", *argv, goal, **more)
+
+    def run(self, *argv, cwd=None, **more):
         with pytest.MonkeyPatch.context() as m:
             env = self.child(**more)
             for k in set(os.environ) - set(env):
@@ -54,7 +58,7 @@ class First(Work):
             for k, v in env.items():
                 m.setenv(k, v)
             m.chdir(cwd or self.cwd)
-            assert cli.main(["charter", "open", *argv, "made-up goal"]) in (0, None)
+            assert cli.main(list(argv)) in (0, None)
 
     @property
     def kept(self):
@@ -217,6 +221,29 @@ def test_a_home_that_cannot_be_written_lets_the_open_through_and_says_so_once(fi
     path, err = printed(capsys, first.cwd)
     assert os.path.isfile(path) and not first.kept.exists()
     assert err.startswith("note: charter open: ") and err.count("\n") == 1
+
+
+@pytest.mark.parametrize("argv", [(), ("--dir", charter.DEFAULT_DIR)], ids=["plain", "dir"])
+def test_the_act_the_note_names_keeps_the_charter_just_opened(first, capsys, argv):
+    """An attended chain's shell cannot write the state folder until the session asks."""
+    os.chmod(first.home, 0o500)
+    try:
+        first.open(*argv, goal="build the parser's\nlexer")
+    finally:
+        os.chmod(first.home, 0o700)
+    path, err = printed(capsys, first.cwd)
+    assert err.count("\n") == 1 and "request approval" in err and "state folder" in err
+    act = shlex.split(err[err.index("agentik session charter open"):])
+    assert act == ["agentik", "session", "charter", "open", "--continue", *argv,
+                   "build the parser's lexer"]
+    acts(path, "READY: build the parser")
+    assert first.poll(after=HALF) is None and not first.fx.queued
+    held = open(path, "rb").read()
+    first.run(*act[2:])
+    assert printed(capsys, first.cwd) == (path, "")
+    assert os.listdir(first.dir) == [os.path.basename(path)] and open(path, "rb").read() == held
+    assert json.loads(first.kept.read_text())["path"] == path
+    assert first.poll(after=HALF) == "a wake is offered for ready work"
 
 
 # ---- over the chain itself ----------------------------------------------------------------------
