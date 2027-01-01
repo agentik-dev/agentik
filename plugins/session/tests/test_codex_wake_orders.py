@@ -12,10 +12,16 @@ BOUND counts from the last fault, on an idle turn that may still take an offer: 
 four wakes an hour to come free, ten minutes for the second offer after a lost one or the first
 after an error, and five for the wait of a line, the judgement of a lost offer and the turns. It
 holds for up to four lines; a turn shows one, and an hour has four wakes. Where the idle turn may
-take no more (`World.may`), the owner's next prompt begins the count."""
+take no more (`World.may`), the owner's next prompt begins the count.
+
+Brief 14 grows them by a second thread in the client, whose prompts the supervisor of the first
+never reads, and by a compaction whose next turn runs its SessionStart hook before the prompt's, as
+Codex does. What holds besides: no wake is queued to a thread once another thread of the client
+has had a prompt, until the owner types in it again."""
 import contextlib
 import io
 import json
+import os
 import random
 import signal
 import subprocess
@@ -35,6 +41,10 @@ box = _box
 BOUND = 3600 + 600 + 300
 TICK = 45.0
 OWNER = "the owner's words"
+OTHER = "01234567-89ab-cdef-0123-456789abcdee"     # a second thread of the same client
+# Brief 14's seeds, red before its items 1 and 2 in turn, of 200 tried
+SECOND = (27, 29, 37, 44, 53, 54, 93, 99, 108, 115)
+BEFORE = (0, 6, 7, 11, 19, 23, 24, 25)
 ALL = {"sends", "hooks", "interrupt", "error", "compaction", "refusal", "hour", "new form"}
 # What may go wrong, in how many lines, over which seeds. The first two are audit 1's F2 and F1;
 # the five after them hold one fault of brief 12 each, over seeds that were red before it.
@@ -45,7 +55,10 @@ WORLDS = {"many lines, no fault": (4, set(), (1, 2, 3)),
           "a refusal just before its turn's end": (1, {"refusal"}, (0, 1, 3)),
           "an hour with no prompt hook": (2, {"hour"}, (0, 1, 2)),
           "two copies, two failed hooks": (1, {"both copies fail"}, (0, 1, 3)),
-          "every fault": (4, ALL, (*range(1, 13), 224))}
+          "every fault": (4, ALL, (*range(1, 13), 224)),
+          # brief 14: items 1 and 2, over seeds that were red before them
+          "a second thread": (2, {"thread", "error"}, SECOND),
+          "a compaction before a wake": (2, {"compaction", "refusal", "hooks"}, BEFORE)}
 SENDS = ("prompt", "late", "never", "failed", "failed but late")
 HOOKS = ("works", "works", "busy lock", "fails", "dies after its acceptance")
 
@@ -63,6 +76,8 @@ class World:
         self.waiting, self.said = [], []
         self.last = self.asked = ("turn-0", "clean")    # as the product's reader keeps them
         self.broken = False             # the last wake's prompt hook did not do its work
+        self.front = SID                # the thread of the client's last prompt of the owner's
+        self.compacted = False          # the next turn runs SessionStart before its prompt hook
         self.dead_until = 0             # no prompt hook runs before this time
         path = codex_record.sessions(writer.env) / f"2027/01/01/rollout-x-{SID}.jsonl"
         path.parent.mkdir(parents=True)
@@ -100,6 +115,7 @@ class World:
 
     def queue(self, thread, text):
         assert not self.broken, "offered with no prompt typed since a hook failed"
+        assert thread == self.front == SID, "a wake queued to a thread the owner has left"
         first = all(turn != self.marker() for _, turn, _ in self.sends)
         how = ("late" if "both copies fail" in self.faults else
                "never" if "each first offer is lost" in self.faults and first else
@@ -116,7 +132,7 @@ class World:
     def may(self):
         """Whether the idle turn that stands may still have an offer."""
         turn, how = self.asked
-        return (not self.broken and "interrupted" not in (how, self.last[1])
+        return (not self.broken and self.front == SID and "interrupted" not in (how, self.last[1])
                 and (self.marker() == turn or how == "error")
                 and sum(t == turn for _, t, _ in self.sends) < codex_wake.OFFERS)
 
@@ -134,18 +150,33 @@ class World:
         with codex_chain.transition(self.w.home) if hook == "busy lock" else contextlib.nullcontext():
             return self.dispatch(text, turn)
 
-    def dispatch(self, text, turn):
-        """The prompt hook from its entry point, which takes off the mark of the line it shows."""
-        payload = {"session_id": SID, "cwd": self.w.cwd, "hook_event_name": "UserPromptSubmit",
-                   "prompt": text, "turn_id": turn}
-        was, out = sys.stdin, io.StringIO()
-        sys.stdin = io.StringIO(json.dumps(payload))
+    def dispatch(self, text, turn, event="UserPromptSubmit", thread=SID):
+        """A hook of `thread` from its entry point, which takes off the mark of the line it shows."""
+        payload = {"session_id": thread, "cwd": self.w.cwd, "hook_event_name": event,
+                   "prompt": text, "turn_id": turn, "source": "compact" if thread == SID else "startup"}
+        was, out, had = sys.stdin, io.StringIO(), os.environ["CODEX_THREAD_ID"]
+        sys.stdin, os.environ["CODEX_THREAD_ID"] = io.StringIO(json.dumps(payload)), thread
         try:
             with contextlib.redirect_stdout(out):
-                assert codex_hooks.dispatch("UserPromptSubmit") == 0
+                assert codex_hooks.dispatch(event) == 0
         finally:
-            sys.stdin = was
+            sys.stdin, os.environ["CODEX_THREAD_ID"] = was, had
         return json.loads(out.getvalue() or "{}")
+
+    def other(self):
+        """The owner opens a second thread in the same client and gives it a task. Its hooks are
+        the client's; its record is not the one the supervisor reads."""
+        self.turns += 1
+        turn, self.front = f"b-{self.turns}", OTHER
+        got = shown(self.dispatch("", turn, "SessionStart", OTHER))
+        got += shown(self.dispatch(OWNER, turn, thread=OTHER))
+        self.waiting = [lid for lid in self.waiting if lid not in got]
+        for _ in range(self.rng.randint(1, 3)):
+            self.tick()
+        if not self.goes_wrong("error", 0.6):           # its Stop hook, in its own thread
+            env = dict(self.w.env, CODEX_THREAD_ID=OTHER)
+            codex_hooks.handle("Stop", {"session_id": OTHER, "cwd": self.w.cwd, "turn_id": turn,
+                                        "stop_hook_active": False}, env)
 
     def prompt(self, text, hook="works"):
         """One prompt reaches the thread, from its hook to the turn's end."""
@@ -154,18 +185,26 @@ class World:
         named = self.w.home / "wake-offer.json"
         named = json.loads(named.read_text())["ids"][0] if wake and named.exists() else None
         before, stood = list(self.waiting), self.marker()
+        if not wake:
+            self.front = SID
         self.event("task_started", turn)
         self.write(message_line(self.now, text, turn) if "new form" in self.faults
                    else user_message(self.now, text))
+        started = []
+        if self.compacted:          # Codex: SessionStart first, in the turn after a compaction
+            self.compacted, started = False, shown(self.dispatch("", turn, "SessionStart"))
         out = self.submit(text, turn, hook)
         if blocked(out):
             self.event("task_complete", turn)               # no model call, and no Stop hook
-            return
+            return                  # a line SessionStart showed is done by nobody: it waits
         got = shown(out)
-        for lid in got:
-            self.waiting.remove(lid)
+        # A line another thread's start showed a second time, then given back by the supervisor
+        # of this one, is shown here again: a message may be shown twice.
+        self.waiting = [lid for lid in self.waiting if lid not in got]
         if wake:
             self.woken(text, out, stood, named, before, got)
+        if not wake or self.worked[-1:] == [text]:
+            self.waiting = [lid for lid in self.waiting if lid not in started]
         for _ in range(self.rng.randint(1, 3)):
             self.tick()
         how = ("error" if self.goes_wrong("error", 0.6) else
@@ -205,6 +244,7 @@ class World:
         self.event("task_started", turn)
         self.event("task_complete", turn)
         self.ended, self.last = self.ended + 1, (turn, "clean")
+        self.compacted = True
 
     def deliver(self):
         """Codex takes the next queued prompt, where one has arrived and no turn is open."""
@@ -236,6 +276,8 @@ class World:
                 self.line()
             elif act == "owner" and self.faults:
                 self.prompt(OWNER)
+            elif act == "fault" and "thread" in self.faults:
+                self.other()
             elif act == "fault" and "compaction" in self.faults:
                 self.compaction()
             elif act == "fault" and "hour" in self.faults and self.now >= self.dead_until:
