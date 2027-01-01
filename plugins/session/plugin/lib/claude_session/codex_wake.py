@@ -296,12 +296,14 @@ QUIET = 300.0       # s: the offer waits this long after a keystroke at the clie
 OFFER = "wake-offer.json"
 
 
-def limited(limits) -> bool:
-    """Whether the account refuses starts: a usage window of the last record is spent."""
+def limited(limits, now) -> bool:
+    """Whether the account refuses starts: a usage window of the last record is spent and its
+    reset, where the record names one, is still to come. An idle session gets no newer count."""
     from . import codex_record
     for w in codex_record.windows(limits).values():
-        used = w.get("used_percent")
-        if isinstance(used, (int, float)) and not isinstance(used, bool) and used >= 100:
+        used, resets = w.get("used_percent"), w.get("resets_at")
+        if isinstance(used, (int, float)) and not isinstance(used, bool) and used >= 100 \
+                and (codex_record.reset_time(resets) is None or now < resets):
             return True
     return False
 
@@ -387,7 +389,7 @@ class Offers:
         thread = (record.meta or {}).get("id")
         if not enabled(chain.env, chain.cwd):
             return None
-        if not thread or now < self.not_before or chain._capped(now) or limited(record.limits):
+        if not thread or now < self.not_before or chain._capped(now) or limited(record.limits, now):
             return None
         from . import lines, waiter
         try:

@@ -417,12 +417,14 @@ class Effects(ProcessEffects):
 
     def input_idle(self) -> float:
         """Seconds since the last keystroke at this terminal, as `w` reads it; infinity with no
-        terminal; OSError where it cannot be read."""
+        terminal; OSError where there is one and it cannot be asked."""
         try:
-            tty = os.ttyname(sys.stdin.fileno())
+            fd = sys.stdin.fileno()
         except (OSError, ValueError, AttributeError):
             return float("inf")
-        return max(0.0, time.time() - os.stat(tty).st_atime)
+        if not os.isatty(fd):
+            return float("inf")
+        return max(0.0, time.time() - os.stat(os.ttyname(fd)).st_atime)
 
     def tty_restore(self, attrs) -> None:
         _restore_foreground()

@@ -272,6 +272,47 @@ def test_the_offer_waits(sup, two, hold):
     assert waiter._wakes(state(), str(a.resolve()), T1)["ids"] == set()
 
 
+@pytest.mark.parametrize("window", ["primary", "secondary"])
+@pytest.mark.parametrize("resets, held", [(60, True), (-1, False), (None, True), ("soon", True),
+                                          (float("nan"), True)])
+def test_a_spent_window_holds_until_its_reset(sup, two, window, resets, held):
+    """n923: an idle session's record gets no newer count, so the reset is read from the last."""
+    a, b = two
+    send(b, a)
+    now = time.time() + 120
+    spent = dict({"primary": FIVE, "secondary": WEEK}[window], used_percent=100.0)
+    spent["resets_at"] = now + resets if isinstance(resets, int) else resets
+    sup.record.limits = {"primary": FIVE, "secondary": WEEK, window: spent}
+    assert (sup.poll(at=now) is None) == held and len(sup.fx.queued) == (not held)
+
+
+@pytest.mark.parametrize("stdin", ["terminal", "unnamed", "gone", "pipe", "closed", "none"])
+def test_a_terminal_that_cannot_be_asked_is_not_idle(monkeypatch, stdin):
+    """n923: no terminal at all is idle; one that is there and gives no time is an error, which the
+    offer waits for."""
+    import pty
+    import sys
+    ends = os.pipe() if stdin in ("pipe", "closed") else pty.openpty()
+    f = os.fdopen(ends[1] if stdin not in ("pipe", "closed") else ends[0], "rb", buffering=0)
+    monkeypatch.setattr(sys, "stdin", None if stdin == "none" else f)
+    try:
+        ask = codex_chain.Effects().input_idle
+        if stdin == "closed":
+            f.close()
+        if stdin in ("unnamed", "gone"):
+            def fails(*a):
+                raise FileNotFoundError(2, "gone")
+            monkeypatch.setattr(os, "ttyname", fails if stdin == "unnamed" else lambda fd: "/no/tty")
+            with pytest.raises(OSError):
+                ask()
+        else:
+            assert (ask() == float("inf")) == (stdin != "terminal")
+    finally:
+        monkeypatch.undo()
+        f.close()
+        os.close(ends[0] if stdin not in ("pipe", "closed") else ends[1])
+
+
 # ---- design/71 section 6: what an offer comes to -------------------------------------------
 
 def test_accepted_spends_the_lines(sup, two):
