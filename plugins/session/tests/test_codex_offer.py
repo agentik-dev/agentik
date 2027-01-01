@@ -432,6 +432,11 @@ SHIPPED = ("Messages woke this session. Before anything else, check for a STOP, 
 OLD = {"before": BEFORE, "shipped": SHIPPED}
 
 
+def test_only_the_texts_a_release_wrote_are_kept():
+    """Fix brief 10, item 3: a text that stood on a branch alone wrote no wake."""
+    assert codex_wake.TEXTS_BEFORE == tuple(OLD.values())
+
+
 @pytest.mark.parametrize("was", list(OLD))
 def test_a_wake_the_version_before_wrote_is_still_a_wake_in_the_record(sup, two, tmp_path, was):
     """F1, item 3: a record read after the update knows the old text's wake as a wake, as the

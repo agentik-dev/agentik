@@ -46,7 +46,7 @@ TEXT = ("Messages woke this session. Before anything else, check for a STOP, a h
         "nothing in either place, end the turn.")
 # The texts stage 1 wrote before, oldest first: before F1's mend, and as batch 0101 shipped it.
 # A wake one wrote, queued before an update or in a record read after one, is still a wake,
-# never the owner's typing.
+# never the owner's typing. A text that no release wrote is not kept here.
 TEXTS_BEFORE = (
     "Messages may be waiting for this session. Before anything else, check for a STOP, a "
     "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
