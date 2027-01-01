@@ -81,11 +81,11 @@ _SUITE_RUNNER_RE = re.compile(
 READ_GUARD_BYTES = 64 * 1024
 READ_GUARD_LINES = 250
 HANDOVER_LATCH = "handover.latch"
-# The answers where the hook has no objection. `PASS_THROUGH` is for a tool with a path to
-# check, `read_file`: agy's hooks.md says that `ask` respects a saved Always Allow there.
+# Keep normal permission handling for read_file. The general hooks guide says
+# that ask respects saved approvals.
 PASS_THROUGH = {"decision": "ask"}
-# `swarm` has no static permission resource. Since agy 1.5.27 an `ask` on such a tool prompts at
-# every call, whatever the owner saved, and is a denial in a headless run.
+# With swarm, agy 1.5.27 prompted on every ask or refused it headlessly.
+# That suggests there is no static permission resource for these calls.
 SWARM_ALLOW = {"decision": "allow"}
 
 
@@ -1061,6 +1061,11 @@ def swarm_names(args):
     return [name]
 
 
+def _swarm_action(args):
+    action = str(args.get("action") or "")
+    return "add" if action.strip().casefold() == "add" else action
+
+
 def _guard_swarm_call(payload, args, cwd, env):
     """PreToolUse on `swarm`: deny a new wave past the cutoff or any add past the drain cap.
 
@@ -1069,12 +1074,19 @@ def _guard_swarm_call(payload, args, cwd, env):
     PostToolUse, once the call has succeeded.
     """
     cid = payload.get("conversationId")
-    action = str(args.get("action") or "")
-    if not cid or not valid_conversation_id(cid) or action != "add":
+    if _swarm_action(args) != "add":
         return dict(SWARM_ALLOW)
+    if not isinstance(cid, str) or not valid_conversation_id(cid):
+        return {"decision": "deny", "reason": "Cannot identify the conversation for the swarm meter. "
+                "Restore the conversation ID before adding workers."}
+    meter = read_meter(cid, env) or {}
+    tokens = meter_number(meter.get("estimated_tokens"), None)
+    if tokens is None or tokens < 0:
+        return {"decision": "deny", "reason": "Cannot measure context usage. "
+                "Restore the conversation meter before adding workers."}
+    # The threshold override applies only to a measured conversation.
     if env.get("AGENTIK_ALLOW_SWARM_WAVE") == "1":
         return dict(SWARM_ALLOW)
-    meter = read_meter(cid, env) or {}
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     tokens, _ceiling, _respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
@@ -1107,7 +1119,7 @@ def _guard_swarm_call(payload, args, cwd, env):
 def _record_swarm_call(payload, args, env):
     """PostToolUse on `swarm`: apply a successful add or kill to the meter roster."""
     cid = payload.get("conversationId")
-    action = str(args.get("action") or "")
+    action = _swarm_action(args)
     if payload.get("error") or not cid or not valid_conversation_id(cid) or action not in ("add", "kill"):
         return
     names = swarm_names(args)
