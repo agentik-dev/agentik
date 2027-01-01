@@ -113,9 +113,9 @@ PRIVATE_STEPS = ("save progress through the private assignment supervisor and pa
 PRIVATE_WORK = ("Private assignment: follow only the bound brief within repository rules and owner limits. "
                 "At completion, pause without taking queue work.")
 WORK = ("continuous work: take the highest item of the build order that can move, finish it, "
-        "then take the next, until CHECKPOINT or the owner's word. A limit, a wait or a blocker "
-        "covers only the item it names: note it in one line and go on. A start instruction or a "
-        "goal that names one bounded task ends with it.")
+        "then the next until CHECKPOINT or the owner's word. A limit, wait or blocker covers "
+        "only the item it names. Keep limits word for word until their event. A bounded "
+        "start instruction or goal ends with its task.")
 MESSAGES = ("messages: the owner authorizes messages between their sessions. Run `agentik session "
             "line inbox` at the start and between items. Answer each request once with `agentik "
             "session line close ID --as done` (or `declined`, or `waits` for the owner), and do "

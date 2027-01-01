@@ -269,12 +269,12 @@ def test_in2_7_open_writes_the_part(box, monkeypatch):
     assert rc == 0, err
     p = Path(out.strip())
     text = p.read_text()
-    assert ("\n## Handover\n- open by level: none yet\n\n## Waits on the owner\n- none\n\n"
+    assert ("\n## Handover\n- open by level: none yet\n\n## Limits\n- none\n\n## Waits on the owner\n- none\n\n"
             "## While waiting\n- none\n\n## Next act\n") in text
     assert run("charter", "check", str(p)) == (0, "", "")
     rc, out, err = run("charter", "show", str(pear), "--dir", "fresh", "--json")
     r = json.loads(out)["repos"][0]
-    assert r["waits"] == [] and r["parts"][4] == "Waits on the owner" and len(r["parts"]) == 7
+    assert r["waits"] == [] and r["parts"][5] == "Waits on the owner" and len(r["parts"]) == 8
     rc, out, err = run("charter", "show", str(pear), "--dir", "fresh")
     assert out.splitlines()[0].endswith("  0 for the owner's hand")
 
@@ -336,7 +336,8 @@ def test_in2_docs_say_the_part_and_show():
     for rel in ("RUNBOOK.md", "plugin/skills/session/SKILL.md"):
         text = (root / rel).read_text()
         assert "## Waits on the owner" in text and "charter show" in text, rel
-    assert "seven parts" in " ".join(charter.__doc__.split())
+        assert "## Limits" in text, rel
+    assert "eight parts" in " ".join(charter.__doc__.split())
 
 
 # ---- Review 1 (build 2): F1, F2, L2 and the hook's chained payloads ----------------------

@@ -253,6 +253,12 @@ The shape, and nothing else:
    `- none` before While waiting; else one ``- hand: <what>; `<command>` ``
    line for each step on the owner's hand, ending in its command's code span.
    `check` and `close` warn on another shape, never refuse.
+8. `## Limits` is optional. Write `- none` or one line per limit.
+   `- <restriction>; covers <scope>; by <author>, <date>[, <source>]; until <event>`
+   Keep the line word for word until its event. Only the owner can set
+   a standing limit. Use `standing` for an owner limit without a sourced
+   event. When it ends, record `- limit ended: <restriction>; <evidence>`
+   in Handover. Other work continues. Ending a limit grants no permission.
 
 A wait is legal when no S1 to S3 row is ready and nothing is owed: with a
 ready row of S1 to S3 or an owed item there, the Next act is that item, and,
