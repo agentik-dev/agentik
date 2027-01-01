@@ -459,7 +459,8 @@ class Reader:
         elif k == "user_message" and isinstance(p.get("message"), str):
             from . import codex_wake
             text = p["message"]
-            if text.startswith(codex_wake.PREFIX) and (m := codex_wake.TAG.search(text)):
+            # A wake is one whole, as the prompt hook knows it: an edited copy is the owner's.
+            if codex_wake.WAKE.match(text) and (m := codex_wake.TAG.search(text)):
                 self.wakes_seen.add(m[1])
         elif k == "token_count":
             info = p.get("info")

@@ -351,3 +351,40 @@ def test_a_refused_turn_is_not_an_ended_turn(tmp_path):
     r.read()
     assert r.turns_ended == 1 and r.ended_at == ended_at and not r.turn_open
     assert r.wakes_seen == {tag}
+
+
+def _seen(tmp_path, text):
+    """The tags a real record's reader takes from one prompt of `text`."""
+    from claude_session import codex_record
+    from test_codex_chain import meta_line, task_complete, task_started, user_message
+    t = time.time() - 60
+    p = tmp_path / "rollout.jsonl"
+    p.write_text("".join(json.dumps(e) + "\n" for e in (
+        meta_line(T1, str(tmp_path), t), user_message(t, text), task_started(t), task_complete(t + 1))))
+    return codex_record.Reader(p).read().wakes_seen
+
+
+def test_an_owner_edited_copy_of_the_wake_out_is_no_failed_hook(sup, two, tmp_path):
+    """Fix brief 4, item 2: the record knows a wake where `WAKE` matches it whole, as the hook does."""
+    a, b = two
+    send(b, a)
+    assert sup.poll()
+    _, text = sup.fx.queued[0]
+    edited = text.replace("end the turn.", "end the turn, and say so.")
+    assert edited != text and codex_wake.TAG.search(edited) and not codex_wake.WAKE.match(edited)
+    sup.record.wakes_seen |= _seen(tmp_path, edited)
+    assert sup.record.wakes_seen == set()
+    said = sup.poll()
+    assert said is None or "a hook failed" not in said
+    assert sup.offers.deaf is None                                 # offers go on
+
+
+def test_a_whole_wake_with_no_acceptance_is_still_a_failed_hook(sup, two, tmp_path):
+    a, b = two
+    send(b, a)
+    assert sup.poll()
+    _, text = sup.fx.queued[0]
+    sup.record.wakes_seen |= _seen(tmp_path, text)
+    assert sup.record.wakes_seen == {sup.sent()["digest"]}
+    assert "a hook failed" in sup.poll()
+    assert sup.offers.deaf is not None
