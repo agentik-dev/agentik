@@ -3,6 +3,7 @@
 A handover's successor is a new session. An idle session at RESPAWN may also be ended and started
 again in the same conversation, once, with the request for its handover (design/73, part A)."""
 
+import calendar
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import shlex
 import signal
 import stat
+import subprocess
 import time
 import uuid
 
@@ -25,6 +27,9 @@ IDLE_SECONDS = 300
 # The host ends a hook after 8 seconds, so two runs of one event land within that time.
 REPEAT_SECONDS = 8
 MAX_OPEN = 100
+# Beside the five conditions of design/73, section 5: another session of this conversation lives.
+HELD = 6
+_PS = next((path for path in ("/bin/ps", "/usr/bin/ps") if os.access(path, os.X_OK)), "ps")
 # The one wording of the request: as context of a tool call, and as the prompt of a reopened session.
 HANDOVER_REQUEST = ("RESPAWN: write a concise handover with a ## Next act section. "
                     "Run agentik harness respawn --handover FILE with its path, "
@@ -458,6 +463,58 @@ def _alive(pid):
                                              "AGENTIK_SUPERVISOR_PID": pid})
 
 
+def _began(pid):
+    """When this process started, in whole seconds, or None where `ps` does not say."""
+    try:
+        out = subprocess.run([_PS, "-o", "lstart=", "-p", str(pid).strip()], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10,
+                             env={"PATH": "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC"}).stdout
+        return calendar.timegm(time.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _lives(doc, who, path):
+    """Whether the `supervisor` or the `client` of this record lives, and its process id is not by now
+    another program's. Where `ps` does not say, it counts as alive."""
+    pid, recorded = doc.get(who + "_pid"), doc.get(who + "_began")
+    if not _alive(pid):
+        return False
+    began = _began(pid)
+    if began is None:
+        return True
+    if type(recorded) in (int, float):
+        # Linux reckons the time from its clock at each read, so one process may be a second off.
+        return abs(began - recorded) <= 2
+    try:
+        return began <= os.stat(path).st_mtime + 2
+    except OSError:
+        return True
+
+
+def _held(conversation, env, own=None):
+    """(folder, whether its client alone still lives) of another open session of this conversation,
+    in whatever checkout, or None. `own` is the record of the caller's client."""
+    root = os.path.join(state_dir(env), "sessions")
+    try:
+        names = sorted(name for name in os.listdir(root) if name.startswith("auggie-") and name != own)
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(root, name, "meter.json")
+        doc = auggie_meter.read_snapshot(path)
+        if doc.get("session_id") != conversation or doc.get("closed"):
+            continue
+        supervised = doc.get("supervisor_pid") != str(os.getpid()) and _lives(doc, "supervisor", path)
+        if supervised or _lives(doc, "client", path):
+            return doc.get("workspace") or doc.get("folder") or "another folder", not supervised
+    return None
+
+
+def _held_words(held):
+    return ("its client in %s is still ending" if held[1] else "another session of it lives in %s") % held[0]
+
+
 def interrupted(cwd, env, term, chosen=None):
     """Name once each conversation of this checkout whose supervisor ended between its signal and the
     next start. Returns the records of `chosen`, which this launch takes up and so does not name."""
@@ -468,11 +525,12 @@ def interrupted(cwd, env, term, chosen=None):
     except OSError:
         return mine
     for key in names:
-        doc = auggie_meter.read_snapshot(os.path.join(root, key, "meter.json"))
+        path = os.path.join(root, key, "meter.json")
+        doc = auggie_meter.read_snapshot(path)
         mark, folder, sid = doc.get("reopening"), doc.get("workspace"), doc.get("session_id")
         if (not isinstance(mark, dict) or not mark.get("signalled_at") or not isinstance(folder, str)
                 or not valid_conversation_id(sid) or (find_git_top(folder) or folder) != here
-                or _alive(doc.get("supervisor_pid"))):
+                or _lives(doc, "supervisor", path)):
             continue
         if sid == chosen:
             mine.append(key)
@@ -495,15 +553,15 @@ class AuggieAdapter:
         self.key = None
         self.source = source
         # Of a reopening: its conversation while its client runs, what the next record takes over,
-        # the record before, the log, whether this client got the signal, and whether the owner was
-        # told that the log is missing.
+        # the record before, the log, whether this client got the signal, and the conditions that the
+        # owner was told of.
         self.reopened = None
         self.conversation = None
         self.carried = {}
         self.before = []
         self.log = None
         self.signalled = False
-        self.told = False
+        self.told = set()
 
     def seed(self, path, digest=None):
         got, act = _read(path, supervised=True)
@@ -547,12 +605,21 @@ class AuggieAdapter:
         log = auggie_meter.read_log(cwd, conversation, env)
         if log.path is None:
             raise ValueError("its log cannot be used: %s" % log.reason)
+        held = _held(conversation, env)
+        if held:
+            raise ValueError(_held_words(held) + (
+                ". The same line may be typed again later" if held[1] else ""))
         args = self.reopen(conversation, log.path)
+        # Until its first event binds the workspace, this names the folder of the record.
+        self.carried["folder"] = os.path.realpath(cwd)
         self.before = list(before)
         return args
 
     def started(self, supervisor):
-        """The client runs, so the record before owes nobody a reopening."""
+        """The client runs, so the record before owes nobody a reopening. This one names the client."""
+        pid = supervisor.child.pid
+        patch_meter(self.key, {"client_pid": pid, "client_began": _began(pid)}, env=supervisor.env,
+                    create=False)
         while self.before:
             patch_meter(self.before.pop(), {"reopening": None}, env=supervisor.env, create=False)
 
@@ -574,6 +641,9 @@ class AuggieAdapter:
             if not _at_respawn(doc, log, supervisor.env):
                 return None
             found[0] = reopen_refusal(doc, log, _now(), last_key(supervisor.tty_fd), child)
+            held = None if found[0] else _held(sid, supervisor.env, self.key)
+            if held:
+                found[0] = HELD, _held_words(held)
             if found[0]:
                 return None
             self.log = log.path
@@ -602,8 +672,8 @@ class AuggieAdapter:
 
         refusal = self._look(supervisor, announce, child=child.poll() is None)
         if refusal is not None:
-            if refusal and refusal[0] == 4 and not self.told:
-                self.told = True
+            if refusal and refusal[0] in (4, HELD) and refusal[0] not in self.told:
+                self.told.add(refusal[0])
                 supervisor.say("The context is full, and the session is not reopened to ask for its "
                                "handover: %s." % refusal[1])
             return False
@@ -632,9 +702,17 @@ class AuggieAdapter:
         self.key = "auggie-" + supervisor.launch_id
         self.signalled = False
         if not patch_meter(self.key, dict(self.carried, supervisor_pid=str(os.getpid()),
+                                          supervisor_began=_began(os.getpid()),
                                           expected=self.expected, agent_state="starting"),
                            env=supervisor.env):
             raise ValueError("cannot create Auggie launch state")
+        # Asked again with this record written, so that of two supervisors at once neither misses the
+        # other, and since the client before may have taken long to end.
+        held = self.reopened and _held(self.reopened, supervisor.env, self.key)
+        if held:
+            patch_meter(self.key, {"closed": True}, env=supervisor.env, create=False)
+            conversation, self.reopened, self.source = self.reopened, None, None
+            raise ValueError("Auggie conversation %s is not reopened: %s" % (conversation, _held_words(held)))
 
     def child_env(self, env):
         for name in ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID", "AGENTIK_SESSION_ID"):

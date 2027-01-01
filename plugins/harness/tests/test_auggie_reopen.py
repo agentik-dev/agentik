@@ -773,7 +773,8 @@ class ReopenTest(HarnessBase):
     def test_the_two_clocks(self):
         now = [10000.0]
         sup = SessionSupervisor([], adapter=AuggieAdapter([]), auto_rotate=True, clock=lambda: now[0])
-        with mock.patch("subprocess.Popen"):
+        with mock.patch("subprocess.Popen") as client:
+            client.return_value.pid = 999999999
             sup.spawn()
             now[0] += 590
             sup.adapter.reopen(SID, "/log")
@@ -967,6 +968,111 @@ class ReopenTest(HarnessBase):
         code, _, err = self.run_cli("session", "--host", "auggie", "--reopen", SID)
         self.assertEqual(code, 2)
         self.assertIn("--reopen " + SID, err)
+
+    # Review 4, F1 and F5: one client for one conversation, in whatever folder.
+
+    def process(self):
+        """A process of this test alone, which lives until the test ends, and its start."""
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.stdin.close)
+        return child.pid, auggie_session._began(child.pid)
+
+    def holds(self, name="other", **fields):
+        """The record of another supervisor of this conversation, in another checkout."""
+        doc = dict(session_id=SID, workspace="/made/up/checkout", supervisor_pid="999999999")
+        patch_meter("auggie-" + name, dict(doc, **fields), env=os.environ)
+        return os.path.join(self.state, "agentik-harness", "sessions", "auggie-" + name, "meter.json")
+
+    def reopen(self):
+        code, out, err = self.run_cli("session", "--host", "auggie", "--quiet-seconds", "0", "--reopen", SID)
+        return code, " ".join((out + err).split())
+
+    def test_reopen_while_another_session_of_the_conversation_lives(self):
+        _auggie_host.write_log(self.home, os.getcwd(), FULL)
+        os.environ["TEST_PLAN"] = json.dumps([{"lives": 0, "total": 5}] * 9)
+        pid, began = self.process()
+        self.assertAlmostEqual(began, time.time(), delta=60)
+        mark = {"purpose": "handover", "conversation": SID, "signalled_at": 5}
+        here = os.path.realpath(self.repo)
+        for name, fields, words in (
+                ("its supervisor lives", dict(supervisor_pid=str(pid), supervisor_began=began),
+                 "another session of it lives in /made/up/checkout"),
+                ("a record of before the start times", dict(supervisor_pid=str(pid)), "another session of it"),
+                ("its client alone", dict(client_pid=pid, client_began=began, workspace=here, reopening=mark),
+                 "is still ending. The same line may be typed again later")):
+            with self.subTest(name=name):
+                path = self.holds(**fields)
+                code, said = self.reopen()
+                self.assertEqual(code, 2)
+                self.assertIn(words, said)
+                self.assertNotIn(str(pid), said)
+                self.assertFalse(self.calls.exists())
+                self.assertEqual(read_meter("auggie-other", os.environ).get("reopening"),
+                                 fields.get("reopening"), "the conversation is still to be named")
+                os.unlink(path)
+
+    def test_reopen_where_no_other_session_of_the_conversation_lives(self):
+        _auggie_host.write_log(self.home, os.getcwd(), FULL)
+        os.environ["TEST_PLAN"] = json.dumps([{"lives": 0, "total": 5}] * 9)
+        pid, began = self.process()
+        both = dict(supervisor_pid=str(pid), supervisor_began=began, client_pid=pid, client_began=began)
+        for name, fields, written in (
+                ("closed", dict(both, closed=True), 0),
+                ("another conversation", dict(both, session_id="another"), 0),
+                ("both have ended", dict(client_pid=999999999), 0),
+                ("the ids are other programs'", dict(both, supervisor_began=began - 60,
+                                                     client_began=began - 60), 0),
+                ("a record of before the start times", dict(supervisor_pid=str(pid)), began - 60)):
+            with self.subTest(name=name):
+                path = self.holds(**fields)
+                if written:
+                    os.utime(path, (written, written))
+                self.assertEqual(self.reopen(), (0, ""))
+                os.unlink(path)
+
+    def test_a_conversation_is_named_though_the_supervisors_id_is_another_programs(self):
+        pid, began = self.process()
+        self.holds(supervisor_pid=str(pid), supervisor_began=began - 60,
+                   workspace=os.path.realpath(self.repo), reopening={"signalled_at": 5})
+        os.environ["TEST_PLAN"] = json.dumps([{"lives": 0, "total": 5}])
+        self.line_to_type(self.run_cli("session", "--host", "auggie", "--auto-rotate")[2])
+
+    def test_a_supervisor_reopens_no_conversation_that_another_holds(self):
+        pid, _ = self.process()
+        for fields, words in ((dict(supervisor_pid=str(pid)), "another session of it lives in /made/up"),
+                              (dict(client_pid=pid), "its client in /made/up/checkout is still ending")):
+            with self.subTest(words=words):
+                path = self.holds(**fields)
+                code, _, err = self.run_host({"lives": 1}, {"lives": 0})
+                self.assertEqual((code, len(self.starts())), (0, 1))
+                self.assertEqual((len(err.splitlines()), err.count(words)), (1, 1), err)
+                self.assertNotIn(str(pid), err)
+                self.assertNotIn("reopening", self.records()[0])
+                os.unlink(path)
+
+    def test_another_takes_the_conversation_while_the_client_ends(self):
+        pid, _ = self.process()
+        wait = SessionSupervisor._wait_for_the_end
+
+        def taken(supervisor, child):
+            self.holds(supervisor_pid=str(pid))
+            return wait(supervisor, child)
+
+        with mock.patch.object(SessionSupervisor, "_wait_for_the_end", taken):
+            code, _, err = self.run_host({}, {"lives": 0})
+        self.assertEqual((code, len(self.starts())), (2, 1))
+        self.assertIn("another session of it lives in /made/up/checkout", " ".join(err.split()))
+        self.assertNotIn("--reopen", err)
+        self.assertTrue(read_meter(self.adapter.key, os.environ)["closed"])
+
+    def test_the_record_names_the_client(self):
+        self.run_host({"total": 5, "lives": 1})
+        doc = self.records()[0]
+        self.assertEqual(doc["client_pid"], self.sup.child.pid)
+        self.assertEqual(doc["supervisor_began"], auggie_session._began(os.getpid()))
+        self.assertAlmostEqual(doc["client_began"], self.starts()[0]["at"], delta=30)
 
     def test_reopen_is_refused(self):
         def refused(words, *args):
