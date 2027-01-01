@@ -811,9 +811,10 @@ class SessionSupervisor(object):
                     if self.adapter.signalled and meter.get("reopening"):
                         self.args = self.adapter.reopen(meter["session_id"], self.adapter.log, meter)
                         continue
-                    if self.adapter.signalled or (self.adapter.reopened and rc):
+                    lost = self.adapter.reopened and (rc or self.adapter.unconfirmed(meter))
+                    if self.adapter.signalled or lost:
                         self._term.err.write(self.adapter.failure())
-                        return rc if rc >= 0 else 128 - rc
+                        return 128 - rc if rc < 0 else rc or (2 if lost else 0)
                 if self.adapter.unconfirmed(meter):
                     if rc and not by_signal:
                         self._recovery()
@@ -1032,6 +1033,11 @@ def cmd_session(args, out, err):
     source = getattr(args, "handover", None)
     if source and resolved_host != "auggie":
         return refuse(t, "session", "--handover requires --host auggie")
+    reopen = getattr(args, "reopen", None)
+    if reopen is not None and resolved_host != "auggie":
+        return refuse(t, "session", "--reopen requires --host auggie")
+    if reopen is not None and (prompt or source or exec_mode or args.headless):
+        return refuse(t, "session", "--reopen takes no prompt, --handover, --exec or --headless")
     if resolved_host == "claude":
         sess_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
         claude_bin = env.get("CLAUDE_BIN") or shutil.which("claude", path=spath) or "claude"
@@ -1053,19 +1059,25 @@ def cmd_session(args, out, err):
             auggie_args.extend(["--model", model])
         auggie_args.extend(host_args)
         from .hooks import has_charter
-        if not (args.auto_rotate or source or has_charter(resolve_clean_workspace([cwd], env))):
+        from .auggie_session import AuggieAdapter, interrupted
+        before = interrupted(cwd, env, t, reopen)
+        if not (args.auto_rotate or source or reopen is not None or has_charter(resolve_clean_workspace([cwd], env))):
             if prompt:
                 auggie_args.append(prompt)
             return _run_host_passthrough([auggie_bin] + auggie_args, env=env,
                                          exec_reattach=exec_mode, err=err, term_obj=t)
-        from .auggie_session import AuggieAdapter
         if exec_mode or args.headless or (source and prompt):
             return refuse(t, "session", "supervised Auggie needs one interactive prompt and no --exec")
         try:
-            adapter = AuggieAdapter(auggie_args, allow_prompt=not (source or prompt))
+            adapter = AuggieAdapter(auggie_args, allow_prompt=not (source or prompt or reopen is not None))
         except ValueError as exc:
             return refuse(t, "session", str(exc))
-        if source:
+        if reopen is not None:
+            try:
+                auggie_args = adapter.take_up(reopen, cwd, env, before)
+            except ValueError as exc:
+                return refuse(t, "session", "Auggie conversation refused: %s" % exc)
+        elif source:
             try:
                 auggie_args = adapter.seed(os.path.abspath(source))
             except (OSError, ValueError) as exc:

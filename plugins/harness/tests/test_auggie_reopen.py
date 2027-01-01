@@ -435,6 +435,15 @@ if plan.get("handover"):
     say("PostToolUse", tool_name="launch-process")
 if plan.get("stop", True):
     say("Stop", turn_id="last")
+name = "%s.jsonl" % sid
+for other in plan.get("logs_in", ()):
+    host.write_log(os.environ["HOME"], other, 179999, sid)
+if "logs_in" in plan:
+    (host.folder(os.environ["HOME"], here) / name).unlink()
+if plan.get("late_prompt"):
+    time.sleep(plan["late_prompt"])
+    say("PromptSubmit", user_prompt=sys.argv[-1])
+    say("Stop", turn_id="late")
 end = time.time() + plan.get("lives", 20)
 while time.time() < end:
     time.sleep(0.02)
@@ -628,3 +637,133 @@ class ReopenTest(HarnessBase):
         note = Path(self.repo) / "note.md"
         note.write_text("## Next act\nx\n")
         return note
+
+    # design/73, section 7, row by row.
+
+    def test_row_1_the_log_is_not_found_or_two_are(self):
+        for logs, words in ([], "missing session log"), (["/a", "/b"], "more than one session log"):
+            with self.subTest(words=words):
+                code, _, err = self.run_host({"logs_in": logs, "lives": 0.8})
+                self.assertEqual((code, len(self.starts())), (0, 1))
+                self.assertEqual(err.count(words), 1)
+                self.assertEqual(len(err.splitlines()), 1)
+                for folder in logs:
+                    (_auggie_host.folder(self.home, folder) / (SID + ".jsonl")).unlink()
+
+    def line_to_type(self, err):
+        self.assertEqual(err.splitlines()[-1], "agentik harness session --host auggie --reopen " + SID)
+        self.assertEqual(err.count("--reopen"), 1)
+        self.assertNotIn("auggie --session", err)
+
+    def test_row_2_the_reopened_client_ends_with_an_error_or_unconfirmed(self):
+        for name, plan, want in (
+                ("an error", {"lives": 0.3, "exit": 3}, 3), ("unconfirmed", {"prompt": False, "lives": 0.3}, 2),
+                ("an error and unconfirmed", {"prompt": False, "lives": 0.3, "exit": 3}, 3),
+                ("another text", {"added": " ", "lives": 0.3}, 2),
+                ("another conversation", {"sid": "another", "lives": 0.3}, 2)):
+            with self.subTest(name=name):
+                code, _, err = self.run_host({}, plan)
+                self.assertEqual(code, want, err)
+                self.assertEqual(len(self.starts()), 2, "no second try")
+                self.line_to_type(err)
+        with self.subTest("it does not start"):
+            spawn = subprocess.Popen
+
+            def once(argv, **kwargs):
+                if "--session" in argv:
+                    raise OSError("no such program")
+                return spawn(argv, **kwargs)
+
+            with mock.patch.object(subprocess, "Popen", once):
+                code, _, err = self.run_host({})
+            self.assertEqual(code, 127)
+            self.assertIn("agentik harness session --host auggie --reopen " + SID, err.splitlines())
+
+    def test_row_3_it_lives_and_nothing_is_confirmed(self):
+        with mock.patch.object(auggie_session, "START_TIMEOUT", 0.4):
+            code, _, err = self.run_host({}, {"prompt": False, "lives": 1.5})
+            words = [line for line in err.splitlines() if "is not confirmed" in line]
+            self.assertEqual(len(words), 1)
+            self.assertNotIn("agentik harness", words[0])
+            self.assertLess(err.index(words[0]), err.index("--reopen"), "the line comes at its end alone")
+            with self.subTest("the text comes late, and the session goes on as one that was confirmed"):
+                code, _, err = self.run_host({}, {"prompt": False, "late_prompt": 1, "handover": True},
+                                             {"sid": "fresh", "total": 5, "lives": 0})
+                self.assertEqual((code, len(self.starts())), (0, 3), err)
+                self.assertNotIn("--reopen", err)
+
+    def test_row_5_the_reopened_turn_ends_with_no_handover(self):
+        code, _, err = self.run_host({}, {"lives": 1, "turns": ["more"]})
+        self.assertEqual((code, len(self.starts())), (0, 2))
+        self.assertEqual(len(err.splitlines()), 1)
+
+    def test_row_7_the_supervisor_dies_between_the_signal_and_the_start(self):
+        def dead(name, sid, **fields):
+            doc = dict(session_id=sid, workspace=os.path.realpath(self.repo), supervisor_pid="999999999",
+                       reopening={"purpose": "handover", "conversation": sid, "signalled_at": 5})
+            patch_meter("auggie-" + name, dict(doc, **fields), env=os.environ)
+
+        dead("one", SID)
+        dead("two", "elsewhere", workspace=self.tmp)
+        dead("three", "lives", supervisor_pid=str(os.getpid()))
+        dead("four", "unsignalled", reopening={"purpose": "handover", "conversation": "unsignalled"})
+        os.environ["TEST_PLAN"] = json.dumps([{"lives": 0, "total": 5}] * 3)
+        sub = os.path.join(self.repo, "sub")
+        os.makedirs(sub)
+        os.chdir(sub)
+        code, _, err = self.run_cli("session", "--host", "auggie", "--auto-rotate")
+        self.assertEqual(code, 0)
+        self.line_to_type(err)
+        for name in ("elsewhere", "lives", "unsignalled"):
+            self.assertNotIn(name, err)
+        self.assertEqual(self.run_cli("session", "--host", "auggie", "--auto-rotate")[2], "", "named once")
+        os.chdir(self.repo)
+        dead("one", SID)
+        _auggie_host.write_log(self.home, os.getcwd(), FULL)
+        os.environ["TEST_PLAN"] = json.dumps([{}, {}, {"handover": True},
+                                              {"sid": "fresh", "total": 5, "lives": 0}])
+        code, _, err = self.run_cli("session", "--host", "auggie", "--quiet-seconds", "0", "--reopen", SID)
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("reopening", read_meter("auggie-one", os.environ))
+
+    def test_reopen_starts_a_supervisor_on_the_conversation(self):
+        _auggie_host.write_log(self.home, os.getcwd(), FULL)
+        os.environ["TEST_PLAN"] = json.dumps([{"tools": 1, "handover": True},
+                                              {"sid": "fresh", "total": 5, "lives": 0}])
+        code, _, err = self.run_cli("session", "--host", "auggie", "--quiet-seconds", "0", "-m", "m",
+                                    "--reopen", SID)
+        self.assertEqual((code, err), (0, ""))
+        first, second = self.starts()
+        self.assertEqual(first["args"], ["--model", "m", "--session", self.log_path(),
+                                         auggie_session.HANDOVER_REQUEST])
+        self.assertIn("Run check 0.", second["args"][-1])
+        self.assertNotIn("--session", second["args"])
+        self.assertEqual(json.loads(self.contexts.read_text()), None, "the request is made once")
+        doc = self.records()[0]
+        self.assertEqual((doc["session_id"], doc["submitted"]), (SID, True))
+
+    def test_reopen_that_is_not_confirmed(self):
+        _auggie_host.write_log(self.home, os.getcwd(), FULL)
+        os.environ["TEST_PLAN"] = json.dumps([{"prompt": False, "lives": 0}])
+        code, _, err = self.run_cli("session", "--host", "auggie", "--reopen", SID)
+        self.assertEqual(code, 2)
+        self.assertIn("--reopen " + SID, err)
+
+    def test_reopen_is_refused(self):
+        def refused(words, *args):
+            code, out, err = self.run_cli("session", *args)
+            self.assertEqual(code, 2, (out, err))
+            self.assertIn(words, " ".join((out + err).split()))
+            self.assertFalse(self.calls.exists())
+
+        mine = ("--host", "auggie", "--reopen", SID)
+        refused("missing session log", *mine)
+        _auggie_host.write_log(self.home, os.getcwd(), FULL)
+        refused("requires --host auggie", "--host", "agy", "--reopen", SID)
+        refused("requires --host auggie", "--host", "claude", "--reopen", SID)
+        refused("not a conversation id", "--host", "auggie", "--reopen", "../x")
+        for more in (["-i", "x"], ["--handover", "x"], ["--exec"], ["--headless"]):
+            refused("--reopen takes no", *(mine + tuple(more)))
+        from agentik_core import checkout_writer
+        with checkout_writer.hold(os.curdir):
+            refused("already locked", *mine)

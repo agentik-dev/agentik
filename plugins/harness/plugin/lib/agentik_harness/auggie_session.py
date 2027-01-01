@@ -17,7 +17,7 @@ from . import auggie_meter, drivers
 from .band import modify_meter, patch_meter, read_meter, session_dir, state_dir, valid_conversation_id
 from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt, waiting_act
 from .session_loop import MIN_USER_TURNS, rotation_arguments
-from .yaml_lite import preferences_or_defaults
+from .yaml_lite import find_git_top, preferences_or_defaults
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
 START_TIMEOUT = 30
@@ -440,6 +440,36 @@ def reopen_line(conversation):
     return "agentik harness session --host auggie --reopen %s" % shlex.quote(conversation)
 
 
+def _alive(pid):
+    return _has_live_interactive_supervisor({"AGENTIK_INTERACTIVE_WRAPPER": "1",
+                                             "AGENTIK_SUPERVISOR_PID": pid})
+
+
+def interrupted(cwd, env, term, chosen=None):
+    """Name once each conversation of this checkout whose supervisor ended between its signal and the
+    next start. Returns the record of `chosen`, which this launch takes up and so does not name."""
+    here, root, mine = os.path.realpath(cwd), os.path.join(state_dir(env), "sessions"), None
+    here = find_git_top(here) or here
+    try:
+        names = sorted(name for name in os.listdir(root) if name.startswith("auggie-"))
+    except OSError:
+        return None
+    for key in names:
+        doc = auggie_meter.read_snapshot(os.path.join(root, key, "meter.json"))
+        mark, folder, sid = doc.get("reopening"), doc.get("workspace"), doc.get("session_id")
+        if (not isinstance(mark, dict) or not mark.get("signalled_at") or not isinstance(folder, str)
+                or not valid_conversation_id(sid) or (find_git_top(folder) or folder) != here
+                or _alive(doc.get("supervisor_pid"))):
+            continue
+        if sid == chosen:
+            mine = key
+            continue
+        term.err.write("The supervisor of Auggie conversation %s ended while it was being reopened. "
+                       "To go on with it, start a supervisor on it:\n%s" % (sid, reopen_line(sid)))
+        patch_meter(key, {"reopening": None}, env=env, create=False)
+    return mine
+
+
 class AuggieAdapter:
     """A successor starts with a positional instruction, never a resume or continuation token.
     Only a reopening names the conversation, and then the client's own, by its log."""
@@ -496,6 +526,17 @@ class AuggieAdapter:
         if flags[-1:] == ["--"]:
             flags, end = flags[:-1], ["--"]
         return flags + ["--session", log, HANDOVER_REQUEST] + end
+
+    def take_up(self, conversation, cwd, env, before=None):
+        """`reopen` for the first client of a supervisor that the owner started on a conversation."""
+        if not valid_conversation_id(conversation):
+            raise ValueError("%r is not a conversation id" % conversation)
+        log = auggie_meter.read_log(cwd, conversation, env)
+        if log.path is None:
+            raise ValueError("its log cannot be used: %s" % log.reason)
+        args = self.reopen(conversation, log.path)
+        self.before = before
+        return args
 
     def started(self, supervisor):
         """The client runs, so the record before owes nobody a reopening."""
