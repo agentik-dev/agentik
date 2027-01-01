@@ -766,6 +766,38 @@ def test_r4_the_refusal_names_the_later_day_that_holds_the_count(world, monkeypa
     assert refusal(d2027_03_04=1, d2057_01_01=1) is None
 
 
+# ---- fix 2, item 5: a test for each guard that had none ------------------------------------
+
+def test_r5_a_definition_with_no_closing_line_is_no_reviewer(world):
+    session()
+    p = world.repo / ".claude" / "agents" / "checker.md"
+    p.parent.mkdir(parents=True)
+    p.write_text("---\nname: checker\nmodel: fable\ntools: Read\n")
+    r = reason(call(world, {"subagent_type": "checker", "model": "fable"}))
+    assert r and "it has no opening or no closing line" in r, r
+    assert not (sdir() / hooks.FABLE_COUNT).exists()
+
+
+def test_r5_a_count_that_raises_refuses_the_launch(world, monkeypatch):
+    session()
+    agent(world, "checker")
+
+    def broken(*a):
+        raise RuntimeError("x")
+    monkeypatch.setattr(hooks, "_fable_count", broken)
+    r = reason(call(world, {"subagent_type": "checker"}))
+    assert r and "the count failed (RuntimeError) and fails closed" in r, r
+
+
+def test_r5_a_lock_that_is_a_link_refuses_and_is_not_followed(world):
+    session()
+    agent(world, "checker")
+    (sdir() / hooks.FABLE_LOCK).symlink_to(world.tmp / "elsewhere")
+    r = reason(call(world, {"subagent_type": "checker"}))
+    assert r and "its count could not be kept" in r, r
+    assert not (world.tmp / "elsewhere").exists() and not (sdir() / hooks.FABLE_COUNT).exists()
+
+
 # ---- 5: off, nothing set, and every other family, as at the base ----------------------------
 
 BASE_TYPE = ("agentik-session: a Fable helper starts only under a Fable session: this one runs "
