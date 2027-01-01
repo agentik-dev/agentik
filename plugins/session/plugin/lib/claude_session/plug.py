@@ -382,9 +382,9 @@ class _Files:
         file that states the key and so sets nothing, who sets it, and from when."""
         h = _dict(self.session.get("helpers"))
         sdir = resolver.session_dir(resolver.state_dir(self.env), self.sid) if self.sid else None
-        used, name = hooks.fable_used(sdir, self.env)
-        words = rules.fable_count(used, h.get("fable_max", resolver.FABLE_MAX), name)
-        if used is not None and name is None:
+        used, name, alone = hooks.fable_seen(sdir, self.env)   # as `rules` and `status` give it
+        words = rules.fable_count(used, h.get("fable_max", resolver.FABLE_MAX), name, alone)
+        if used is not None and name is None and alone is None:
             words += " by this session"
         for p in (self.repo, self.local_file):
             pre = ("session",) + key

@@ -824,3 +824,17 @@ def test_5_under_review_another_familys_answer_is_the_base_one(world, ti):
         session(model="claude-sonnet-5", fable=fable)
         outs.append(call(world, ti))
     assert outs[0] == outs[1], outs
+
+
+# ---- the batch's integration: describe config's count as `rules` and `status` give it ---------
+
+def test_describe_from_a_shell_in_no_session_gives_no_count(world, monkeypatch):
+    # Build 3's decide, as HQ read it: `fable_note` takes `fable_seen`, the same fault as F2.
+    outside(monkeypatch)
+    for row in _rows(world):
+        note = row["change"]["note"]
+        assert "by this session" not in note, note
+        assert note.startswith("at most 2, no count shown since this shell is in no session"), note
+    chained(monkeypatch)
+    for row in _rows(world):
+        assert "0 of 2 used today by chain night" in row["change"]["note"], row
