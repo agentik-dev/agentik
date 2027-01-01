@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -847,18 +848,49 @@ func verifyRowProblem(r queue.Row) string {
 	return fmt.Sprintf("%s: packet verify row `%s` differs from the gate line `%s`", VerifyRowProblem, r.Packet.Verify, gate)
 }
 
-// verifyProbe is the line that asks a repo for its `check` target.
-const verifyProbe = "make -n check >/dev/null 2>&1"
+// verifyProbe is the line that asks a repo for its `check` target (§15.3):
+// the first makefile make reads, in its order; make's stderr, in the C
+// locale, is its last line. Its own words: `relay: no makefile`, or that
+// the makefile cannot be read (make 3.81 reads an unreadable one as none).
+const verifyProbe = `for f in GNUmakefile makefile Makefile; do if [ -e "$f" ] || [ -L "$f" ]; then ` +
+	`[ -r "$f" ] || { echo "relay: $f cannot be read"; exit 3; }; ` +
+	`LC_ALL=C make -n check 2>&1 >/dev/null; exit $?; fi; done; echo "` + noMakefile + `"; exit 3`
+
+// noMakefile is verifyProbe's last line, exit 3, where the root holds no
+// makefile by the names make reads.
+const noMakefile = "relay: no makefile"
+
+// noCheckRule is make's last line where it has no rule for the target
+// `check` itself, exit 2, in GNU make 3.81's quoting and in make 4's. A
+// prerequisite of check ("needed by") or an include is another target.
+var noCheckRule = regexp.MustCompile("^[^ ]*make(\\[[0-9]+\\])?: \\*\\*\\* No rule to make target [`']check'\\.  Stop\\.$")
+
+// probeAnswer is verifyProbe's answer for its exit and last line: `make
+// check` on exit 0, none ("") where no makefile or no rule for check was
+// shown; ok false for every other end, which is no answer.
+func probeAnswer(exit int, last string) (line string, ok bool) {
+	last = strings.TrimSpace(last)
+	switch {
+	case exit == 0:
+		return "make check", true
+	case exit == 3 && last == noMakefile, exit == 2 && noCheckRule.MatchString(last):
+		return "", true
+	}
+	return "", false
+}
 
 // unfinished reports an exit that is no answer from verifyProbe: cut at its
 // limit, or ended by a signal, its own (-1) or a child's (over 128).
 func unfinished(exit int) bool { return exit < 0 || exit == effects.CutExit || exit > 128 }
 
 // ResolveVerify is the repo's verify line for a queue's `verify`: `auto` is
-// `make check` when verifyProbe exits 0 in the root, and none when it ran
-// to its end and did not. A probe that did not run, or did not finish, is
-// an error, never a repo without a line (§6, ADV6-10): the gate is then
-// unrun and the merge refused.
+// `make check` when verifyProbe exits 0 in the root, and none only where
+// the probe showed it: no makefile, or make's words that it has no rule
+// for check. Any other end, a probe that did not run, did not finish, or
+// ended another way (make missing, a makefile make cannot read, a
+// missing prerequisite), is an error naming the exit and make's last line,
+// never a repo without a line (§6, ADV6-10): the gate is then unrun and
+// the merge refused.
 func ResolveVerify(sh effects.Shell, root, verify string) (string, error) {
 	return verifyLine(sh, root, verify)
 }
@@ -868,16 +900,20 @@ func verifyLine(sh effects.Shell, root, verify string) (string, error) {
 	if verify != "auto" {
 		return verify, nil
 	}
-	exit, _, err := sh.Run(root, verifyProbe, time.Minute)
-	switch {
-	case err != nil:
+	exit, last, err := sh.Run(root, verifyProbe, time.Minute)
+	if err != nil {
 		return "", err
-	case exit == 0:
-		return "make check", nil
-	case unfinished(exit):
+	}
+	if line, ok := probeAnswer(exit, last); ok {
+		return line, nil
+	}
+	if unfinished(exit) {
 		return "", fmt.Errorf("`make -n check` did not finish: exit %d", exit)
 	}
-	return "", nil
+	if last = strings.TrimSpace(last); last == "" {
+		last = "no output"
+	}
+	return "", fmt.Errorf("`make -n check` gave no answer: exit %d: %s", exit, last)
 }
 
 // VerifyName is the plan's verify line (AR61 act 1): its check's name,
