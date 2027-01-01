@@ -477,6 +477,42 @@ class MayReopenTest(LaunchCase):
         self.say("PostToolUse", tool_name="launch-process")
         self.refused(1, "in the background")
 
+    def test_what_needs_no_file_is_asked_first(self):
+        """The look comes once a second for as long as the client lives."""
+        reads, words = [], []
+        self.sup.child = mock.Mock(poll=lambda: None)
+        real = dict(log=auggie_meter.read_log, settings=auggie_session.preferences_or_defaults)
+
+        def count(name):
+            return lambda *args, **kwargs: reads.append(name) or real[name](*args, **kwargs)
+
+        for target, name, value in (
+                (auggie_meter, "read_log", count("log")),
+                (auggie_session, "preferences_or_defaults", count("settings")),
+                (auggie_session, "last_key", lambda fd: self.key),
+                (self.sup, "say", words.append)):
+            patched = mock.patch.object(target, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+        before = self.doc()
+        for name, changes, key in (
+                ("a turn", {"turns": [[None, 1]]}, 300), ("a call", {"tools": [["x", 1]]}, 300),
+                ("unknown", {"unknown": 1}, 300), ("a background process", {"background": True}, 300),
+                ("a handover", {"handover_state": "completed"}, 300),
+                ("done", {"handover_reopened": True}, 300),
+                ("a key", {}, 299), ("no terminal", {}, None)):
+            with self.subTest(name=name):
+                self.key = key and self.now - key
+                patch_meter(self.adapter.key, changes, env=self.env)
+                for _ in range(3):
+                    self.assertFalse(self.adapter.signal(self.sup))
+                self.assertEqual(reads, [])
+                patch_meter(self.adapter.key, {name: before.get(name) for name in changes}, env=self.env)
+        self.key = self.now - 300
+        self.assertTrue(self.adapter.signal(self.sup))
+        self.assertEqual(sorted(reads), ["log", "log", "settings", "settings"], "two looks")
+        self.assertEqual(len(words), 1)
+
     def test_the_last_key_is_the_terminals_access_time(self):
         self.assertIsNone(auggie_session.last_key(None))
         r, w = os.pipe()

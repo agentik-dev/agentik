@@ -150,7 +150,8 @@ def _confirmed(doc):
 def reopen_refusal(doc, log, now, key_at, child=None):
     """Why this session may not be reopened now, as the number of the condition of design/73, section
     5, and its reason in words, or None. `child` says whether the client is the supervisor's own
-    child; the look just before the signal leaves that one out with None."""
+    child; the look just before the signal leaves that one out with None. Without a `log`, only the
+    conditions that need no file are asked."""
     if doc.get("unknown") or doc.get("busy"):
         return 1, "it is not known whether a turn is open"
     if doc.get("turns"):
@@ -169,6 +170,8 @@ def reopen_refusal(doc, log, now, key_at, child=None):
         return 3, "a rotation is under way"
     if child is False or child and doc.get("supervisor_pid") != str(os.getpid()):
         return 5, "the client is not this supervisor's own"
+    if log is None:
+        return None
     if log.path is None:
         return 4, "its log cannot be used: %s" % log.reason
     if now - log.mtime < IDLE_SECONDS:
@@ -562,6 +565,11 @@ class AuggieAdapter:
             sid = doc.get("session_id")
             if not sid or doc.get("handover_reopened"):
                 return None
+            # This runs once a second, so what needs no file is asked before the files are read.
+            found[0] = reopen_refusal(doc, None, _now(), last_key(supervisor.tty_fd), child)
+            if found[0]:
+                return None
+            found[0] = False
             log = auggie_meter.read_log(doc.get("workspace"), sid, supervisor.env)
             if not _at_respawn(doc, log, supervisor.env):
                 return None
