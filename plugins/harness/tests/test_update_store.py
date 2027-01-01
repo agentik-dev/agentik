@@ -1,0 +1,180 @@
+"""`agentik update --dry-run` says what the run's installs would meet at the store: a takeover, a
+hold, or nothing. Each run has a temporary home and a copy of plugin/ that is no git checkout."""
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from tests.test_suite_plane import CLAUDE_STUB, SuitePlaneBase
+
+from agentik_core import activation, state_db
+
+FIXTURES = Path(__file__).resolve().parents[3] / "packages" / "commons" / "tests" / "fixtures"
+
+
+def snapshot(*folders):
+    """Every path of `folders` with its kind, inode, time and bytes."""
+    out = {}
+    for path in [p for folder in folders for p in (Path(folder), *Path(folder).rglob("*"))]:
+        info = path.lstat()
+        out[str(path)] = (info.st_mode, info.st_ino, info.st_mtime_ns,
+                          os.readlink(path) if path.is_symlink() else
+                          path.read_bytes() if path.is_file() else None)
+    return out
+
+
+def moved(before, after):
+    """The paths that differ: the two whole would make a diff of every byte of plugin/."""
+    return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+
+
+class UpdateStore(SuitePlaneBase):
+
+    def setUp(self):
+        super().setUp()
+        self.make_stub("agy")
+        self.make_stub("ps", "#!/bin/sh\necho \"1 ps AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n")
+        self.command = self.plugin_copy()
+        self.store = Path(self.state, "agentik", "state.db")
+        self.journal = Path(self.state, "agentik-activation", "journal.json")
+        self.placed = Path(self.bindir, "agentik-harness")
+
+    def make_env(self, **extra):
+        return super().make_env(**dict({"PYTHONDONTWRITEBYTECODE": "1", "AGENTIK_PYTHON": sys.executable},
+                                       **extra))
+
+    def update(self, *args, host="agy"):
+        return self.run_exec(self.command, "update", "--host", host, *args)
+
+    def dry(self, *args, **kw):
+        """The dry run's store line, the same in text and in --json, and its lines without it. No
+        path, inode, time or byte moved in the home, the state, the configuration or the folder it
+        runs in; the cache holds the runner's own bytecode, which every command writes."""
+        folders = (self.home, self.state, self.config, self.work)
+        before = snapshot(*folders)
+        rc, text, err = self.update("--dry-run", *args, **kw)
+        self.assertEqual(rc, 0, text + err)
+        rc, out, err = self.update("--dry-run", "--json", *args, **kw)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(moved(before, snapshot(*folders)), [])
+        obj = json.loads(out)
+        self.assertIn("store", obj)
+        lines = text.splitlines()
+        said = [x for x in lines if x.startswith(("takeover: ", "held: ", "the store "))]
+        self.assertEqual(said, [obj["store"]] if obj["store"] else [], text)
+        return obj["store"], [x for x in lines if x not in said]
+
+    def schema3(self):
+        self.store.parent.mkdir(parents=True)
+        state_db.open(self.store, create=True).close()
+
+    def schema2(self):
+        self.store.parent.mkdir(parents=True)
+        subprocess.run([sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "import state_db_schema2 as two; two.open(sys.argv[2]).close()",
+                        str(FIXTURES), str(self.store)], check=True, timeout=30)
+
+    def breaks(self, text):
+        """The command's own copy of the activation code ends with `text`."""
+        path, = Path(self.tmp, "plugin").rglob("agentik_core/activation.py")
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(text)
+
+    # ---- the four states, and the run after the first two
+
+    def test_schema_three_with_no_record(self):
+        self.schema3()
+        line, _ = self.dry()
+        self.assertRegex(line, "^takeover: .*schema 3")
+        self.assertEqual(line, activation.preview(self.make_env()))
+        before = self.store.read_bytes()
+        rc, out, err = self.update("--yes")
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(self.placed.is_file())
+        record = json.loads(self.journal.read_text(encoding="utf-8"))
+        self.assertEqual((record["status"], record["previous"], record["db"]),
+                         ("closed", 3, str(self.store)))
+        self.assertEqual(self.store.read_bytes(), before)
+        self.placed.unlink()                                  # an install to come, and its record made
+        self.assertIsNone(self.dry()[0])
+
+    def test_schema_two(self):
+        self.schema2()
+        line, _ = self.dry()
+        self.assertRegex(line, "^held: .*schema 3.*schema 2 or below")
+        self.assertEqual(line, activation.preview(self.make_env()))
+        before = snapshot(self.store.parent)
+        rc, out, err = self.update("--yes")
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn(line[len("held: "):], " ".join((out + err).split()))
+        self.assertFalse(self.placed.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(snapshot(self.store.parent), before)
+
+    def test_an_open_record(self):
+        self.schema3()
+        self.journal.parent.mkdir()
+        self.journal.write_text('{"status": "open"}', encoding="utf-8")
+        self.assertEqual(self.dry()[0],
+                         "held: activation is open, run scripts/activate-store --rollback")
+
+    def test_no_store(self):
+        self.assertIsNone(self.dry()[0])
+
+    # ---- where no install of the run reads the store
+
+    def test_nothing_to_install(self):
+        rc, out, err = self.update("--yes")
+        self.assertEqual(rc, 0, out + err)
+        self.schema3()
+        self.assertIsNone(self.dry()[0])
+        rc, out, err = self.update("--yes")
+        self.assertEqual(rc, 0, out + err)
+        self.assertFalse(self.journal.exists())
+
+    def test_the_tools_named(self):
+        """A plugin's update can bring its command's install, which the plan cannot hold yet."""
+        self.make_stub("claude", CLAUDE_STUB)
+        for args in (("marketplace", "add", "agentik-dev/agentik"), ("install", "session@agentik"),
+                     ("install", "decisions@agentik")):
+            subprocess.run([os.path.join(self.stubs, "claude"), "plugin", *args], env=self.make_env(),
+                           check=True, timeout=30)
+        for name in ("session", "decisions"):
+            exe = Path(self.home, ".claude/plugins/cache/agentik", name, "1.0.0/bin/agentik-" + name)
+            subprocess.run([str(exe), "install-cli"], env=self.make_env(), check=True, timeout=30)
+        self.schema3()
+        self.assertRegex(self.dry("decisions", host="claude")[0], "^takeover: ")   # it places harness
+        self.store.rename(self.store.with_suffix(".aside"))
+        rc, out, _ = self.run_exec(self.command, "install-cli")
+        self.assertEqual(rc, 0, out)
+        self.store.with_suffix(".aside").rename(self.store)
+        self.assertRegex(self.dry("session", host="claude")[0], "^takeover: ")
+        self.assertIsNone(self.dry("decisions", host="claude")[0])
+
+    def test_a_blocked_run(self):
+        self.schema3()
+        line, lines = self.dry(host="claude")                  # no `claude` on PATH: it installs nothing
+        self.assertIsNone(line)
+        self.assertIn("claude", "\n".join(lines))
+        self.assertEqual(self.update("--yes", host="claude")[0], 2)
+        self.assertFalse(self.journal.exists())
+
+    # ---- a preview that raises
+
+    def test_a_preview_that_raises(self):
+        self.schema3()
+        _, lines = self.dry()
+        for name, text in (("the call", "\n\ndef preview(env):\n    raise RuntimeError('made-up')\n"),
+                           ("the import", "\n\nraise RuntimeError('made-up')\n")):
+            with self.subTest(name):
+                self.breaks(text)
+                line, rest = self.dry()
+                self.assertEqual(line, "the store could not be read (RuntimeError: made-up)")
+                self.assertEqual(rest, lines)
+
+
+if __name__ == "__main__":
+    unittest.main()
