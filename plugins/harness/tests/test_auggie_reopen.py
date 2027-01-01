@@ -1,7 +1,13 @@
 """An Auggie session asked for its handover at a tool call, then by reopening (design/73, part A).
 Local fake hosts only. No account, service or real session is used."""
+import io
+import json
 import os
+from pathlib import Path
 import pty
+import signal
+import subprocess
+import sys
 import time
 from unittest import mock
 
@@ -378,3 +384,247 @@ class MayReopenTest(LaunchCase):
         os.write(master, b"k\n")
         os.read(tty, 2)
         self.assertGreater(auggie_session.last_key(tty), time.time() - 60)
+
+
+# A client in the shape of design/73, section 2. TEST_PLAN names what each start of it does.
+CLIENT = r"""#!{python}
+import json, os, signal, sys, time
+from pathlib import Path
+sys.path.insert(0, os.environ["TEST_ROOT"])
+from agentik_harness.cli import main
+from agentik_harness.hooks import handle_auggie_hook_event as hook
+from tests import _auggie_host as host
+calls = Path(os.environ["TEST_CALLS"])
+turn = len(calls.read_text().splitlines()) if calls.exists() else 0
+plan = json.loads(os.environ["TEST_PLAN"])[turn]
+with calls.open("a") as f:
+    f.write(json.dumps(dict(args=sys.argv[1:], at=time.time(), launch=os.environ["AGENTIK_LAUNCH_ID"])) + "\n")
+sid, here = plan.get("sid", host.SID), os.getcwd()
+def say(event, **fields):
+    return hook(event, host.payload(here, sid, **fields))
+def tool(name="view"):
+    say("PreToolUse", tool_name=name)
+    return say("PostToolUse", tool_name=name)
+def ended(*_):
+    if plan.get("prompt_at_the_end"):
+        say("PromptSubmit", user_prompt="typed just before")
+    if plan.get("stays"):
+        say("PromptSubmit", user_prompt="still here")
+        say("Stop")
+        return
+    time.sleep(plan.get("slow", 0))
+    os._exit(plan.get("signal_exit", 0))
+signal.signal(signal.SIGTERM, ended)
+say("SessionStart")
+if plan.get("prompt", True):
+    last = [arg for arg in sys.argv[1:] if arg != "--"][-1:] or ["the owner's first"]
+    say("PromptSubmit", user_prompt=last[0] + plan.get("added", ""))
+for text in plan.get("turns", ()):
+    say("Stop", turn_id=text)
+    say("PromptSubmit", user_prompt=text, turn_id=text)
+if plan.get("log", True):
+    host.write_log(os.environ["HOME"], here, plan.get("total", 179999), sid)
+for _ in range(plan.get("tools", 0)):
+    reply = tool()
+    with open(os.environ["TEST_CONTEXT"], "a") as f:
+        f.write(json.dumps(reply.get("hookSpecificOutput")) + "\n")
+if plan.get("handover"):
+    say("PreToolUse", tool_name="launch-process")
+    Path("handover.md").write_text("## Next act\nRun check %d.\n" % turn)
+    assert main(["respawn", "--handover", "handover.md"]) == 0
+    say("PostToolUse", tool_name="launch-process")
+if plan.get("stop", True):
+    say("Stop", turn_id="last")
+end = time.time() + plan.get("lives", 20)
+while time.time() < end:
+    time.sleep(0.02)
+sys.exit(plan.get("exit", 0))
+"""
+
+
+class ReopenTest(HarnessBase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        self.calls = Path(self.tmp) / "calls"
+        self.contexts = Path(self.tmp) / "contexts"
+        host = Path(self.tmp) / "auggie"
+        host.write_text(CLIENT.replace("{python}", sys.executable))
+        host.chmod(0o755)
+        root = str(Path(__file__).resolve().parents[1])
+        os.environ.update(AUGGIE_BIN=str(host), TEST_CALLS=str(self.calls), TEST_ROOT=root,
+                          TEST_CONTEXT=str(self.contexts), PYTHONPATH=root + "/plugin/lib")
+        for name, value in (("IDLE_SECONDS", 0), ("last_key", lambda fd: 1000.0)):
+            patched = mock.patch.object(auggie_session, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def run_host(self, *plan, flags=(), **kwargs):
+        """One supervisor over clients that do as `plan` says. Returns its exit and its two outputs."""
+        if self.calls.exists():
+            self.calls.unlink()
+        os.environ["TEST_PLAN"] = json.dumps(plan)
+        out, err = io.StringIO(), io.StringIO()
+        self.adapter = kwargs.pop("adapter", None) or AuggieAdapter(list(flags))
+        self.sup = SessionSupervisor(kwargs.pop("args", list(flags)), agy_bin=os.environ["AUGGIE_BIN"],
+                                     adapter=self.adapter, auto_rotate=True, out=out, err=err,
+                                     **dict(dict(poll_interval=0.05, quiet_seconds=0), **kwargs))
+        self.restored, restore = [], self.sup.restore_tty
+
+        def count():
+            self.restored.append(self.sup.child.returncode)
+            restore()
+
+        self.sup.restore_tty = count
+        code = self.sup.run()
+        return code, out.getvalue(), err.getvalue()
+
+    def starts(self):
+        return [json.loads(line) for line in self.calls.read_text().splitlines()]
+
+    def records(self):
+        return [read_meter("auggie-" + call["launch"], os.environ) for call in self.starts()]
+
+    def log_path(self):
+        return str(_auggie_host.folder(self.home, os.getcwd()) / (SID + ".jsonl"))
+
+    def test_from_idle_to_a_new_session(self):
+        code, _, err = self.run_host({"turns": ["a", "b"]}, {"handover": True},
+                                     {"sid": "fresh", "total": 5, "lives": 0},
+                                     flags=["--model", "m"])
+        self.assertEqual(code, 0, err)
+        first, second, third = self.starts()
+        self.assertEqual(second["args"], ["--model", "m", "--session", self.log_path(),
+                                          auggie_session.HANDOVER_REQUEST])
+        self.assertEqual(third["args"][:2], ["--model", "m"])
+        self.assertEqual(len(third["args"]), 3)
+        self.assertIn("Run check 1.", third["args"][2])
+        self.assertEqual(len({call["launch"] for call in self.starts()}), 3)
+        self.assertEqual(err.count("reopened in the same conversation, to ask for its handover"), 1)
+        self.assertEqual(len(self.sup.rotations), 1, "a reopening is no rotation")
+        self.assertEqual(self.restored[:3], [0, 0, 0])
+        old, new, _ = self.records()
+        self.assertTrue(old["closed"])
+        self.assertNotIn("reopening", old)
+        self.assertEqual((new["session_id"], new["handover_requested"], new["handover_reopened"],
+                          new["submitted"]), (SID, 1, True, True))
+        self.assertEqual(new["owner_turn_ids"], old["owner_turn_ids"])
+        self.assertEqual(new["user_turns"], 3)
+        self.assertNotIn("turns", {k: v for k, v in new.items() if v})
+
+    def test_asked_at_a_tool_call_then_by_reopening_and_never_again(self):
+        code, _, err = self.run_host({"tools": 2}, {"tools": 2, "lives": 1})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.starts()), 2)
+        said = [json.loads(line) for line in self.contexts.read_text().splitlines()]
+        self.assertEqual([bool(one) for one in said], [True, False, False, False])
+
+    def test_only_at_respawn_and_with_the_setting_on(self):
+        for name, plan, setting in (("below", {"total": 161999}, "on"), ("off", {}, "off"),
+                                    ("a turn is open", {"stop": False}, "on")):
+            with self.subTest(name=name):
+                self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
+                           "context:\n  auto_handover_interactive: %s\n" % setting)
+                code, _, err = self.run_host(dict(plan, lives=0.6))
+                self.assertEqual((code, err, len(self.starts())), (0, "", 1))
+
+    def test_a_launchs_own_flags(self):
+        for flags, before, after in (
+                (["--session", "/old.jsonl", "--model", "m"], ["--model", "m"], []),
+                (["--session=/old.jsonl"], [], []), (["--resume", "old", "-c"], [], []),
+                (["--model", "m", "--", "--do it"], ["--model", "m"], ["--"]), (["do it"], [], [])):
+            with self.subTest(flags=flags):
+                adapter = AuggieAdapter(flags, allow_prompt=True)
+                self.assertEqual(adapter.reopen(SID, "/new.jsonl"), before + [
+                    "--session", "/new.jsonl", auggie_session.HANDOVER_REQUEST] + after)
+                note = Path(self.repo) / "note.md"
+                note.write_text("## Next act\nx\n")
+                args = adapter.seed(note)
+                self.assertEqual(args[:-1], before + after)
+        with self.assertRaisesRegex(ValueError, "requires a value"):
+            AuggieAdapter(["--session"])
+
+    def test_a_client_that_ends_long_after_the_signal(self):
+        code, _, err = self.run_host({"slow": 1.5}, {"handover": True},
+                                     {"sid": "fresh", "total": 5, "lives": 0}, kill_grace=0.1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.starts()), 3)
+        first, second, _ = self.starts()
+        self.assertGreater(second["at"] - first["at"], 1.5)
+
+    def test_sigterm_alone(self):
+        sent = []
+        real = subprocess.Popen.send_signal
+
+        def note(child, number):
+            sent.append(number)
+            real(child, number)
+
+        with mock.patch.object(subprocess.Popen, "send_signal", note):
+            self.run_host({"slow": 1}, {"lives": 0.3}, kill_grace=0.1)
+        self.assertEqual(sent, [signal.SIGTERM])
+
+    def test_a_client_that_goes_on_gets_no_second_signal(self):
+        code, _, err = self.run_host({"stays": True, "lives": 2})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertEqual(err.count("went on after the signal"), 1)
+        self.assertEqual(err.count("is now reopened"), 1)
+        self.assertIn("--reopen " + SID, err)
+
+    def test_a_prompt_just_before_the_signal(self):
+        """Its event takes the mark away, and the client still ends: the conversation is named."""
+        code, _, err = self.run_host({"prompt_at_the_end": True, "slow": 0.3})
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertIn("agentik harness session --host auggie --reopen " + SID, err)
+
+    def test_an_event_between_the_two_looks(self):
+        self.sup = None
+        said = []
+
+        def event(supervisor, words):
+            said.append(words)
+            if "is now reopened" in words and len(said) == 1:
+                handle_auggie_hook_event("PromptSubmit", _auggie_host.payload(os.getcwd(), user_prompt="x"),
+                                         supervisor.child_env())
+
+        with mock.patch.object(SessionSupervisor, "say", event):
+            code, _, err = self.run_host({"lives": 1.2})
+        self.assertEqual((code, len(self.starts())), (0, 1))
+        self.assertEqual(said[1:], ["It is not reopened: a turn is open."])
+        self.assertNotIn("handover_reopened", self.records()[0])
+
+    def test_the_text_confirms_and_nothing_else(self):
+        def doc(**fields):
+            return dict(dict(session_id=SID), **fields)
+
+        adapter = AuggieAdapter([])
+        adapter.reopen(SID, "/log")
+        for fields, unconfirmed in (({}, True), ({"tool_observed": True}, True), ({"submitted": False}, True),
+                                    ({"submitted": True}, False), ({"handover_state": "completed"}, False)):
+            with self.subTest(fields=fields):
+                self.assertEqual(adapter.unconfirmed(doc(**fields)), unconfirmed)
+
+    def test_the_two_clocks(self):
+        now = [10000.0]
+        sup = SessionSupervisor([], adapter=AuggieAdapter([]), auto_rotate=True, clock=lambda: now[0])
+        with mock.patch("subprocess.Popen"):
+            sup.spawn()
+            now[0] += 590
+            sup.adapter.reopen(SID, "/log")
+            sup.spawn()
+            self.assertEqual((sup.hop_started, sup.confirm_started), (10000.0, 10590.0))
+            sup.rotations = [10000.0]
+            self.assertFalse(sup.may_rotate(True, {"user_turns": 1})[0])
+            now[0] += 10
+            self.assertTrue(sup.may_rotate(True, {"user_turns": 1})[0])
+            sup.adapter.seed(self.note())
+            sup.spawn()
+            self.assertEqual(sup.hop_started, 10600.0)
+
+    def note(self):
+        note = Path(self.repo) / "note.md"
+        note.write_text("## Next act\nx\n")
+        return note

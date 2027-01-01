@@ -1,10 +1,14 @@
-"""Auggie handovers for the terminal supervisor. Each spawn gets a new private meter."""
+"""Auggie handovers for the terminal supervisor. Each spawn gets a new private meter.
+
+A handover's successor is a new session. An idle session at RESPAWN may also be ended and started
+again in the same conversation, once, with the request for its handover (design/73, part A)."""
 
 import hashlib
 import json
 import os
 import re
 import shlex
+import signal
 import stat
 import time
 import uuid
@@ -13,6 +17,7 @@ from . import auggie_meter, drivers
 from .band import modify_meter, patch_meter, read_meter, session_dir, state_dir, valid_conversation_id
 from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt, waiting_act
 from .session_loop import MIN_USER_TURNS, rotation_arguments
+from .yaml_lite import preferences_or_defaults
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
 START_TIMEOUT = 30
@@ -251,6 +256,9 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
         now = round(_now(), 3)
         if doc.get("supervisor_pid") != env.get("AGENTIK_SUPERVISOR_PID"):
             return None
+        if event in ("PromptSubmit", "PreToolUse"):
+            # The client lives on. Its supervisor sees the mark gone and sends no second signal.
+            doc.pop("reopening", None)
         if not _owns(doc, key, sid, workspace, env):
             # From another folder, or another conversation of the same client, or too late. What
             # this client does now is not known.
@@ -259,6 +267,8 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
         doc["session_id"] = sid
         doc["workspace"] = workspace
         doc["event_at"] = now
+        if mark:
+            doc["mark"] = mark
         if model:
             doc["model_id"] = model
         if event in ("PromptSubmit", "PreToolUse"):
@@ -272,7 +282,11 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
                     doc["background"] = True
             # The first explicit prompt supersedes any provisional tool evidence.
             if doc.get("expected") and prompt is not None:
-                doc.setdefault("submitted", _digest(prompt) == doc["expected"])
+                same = _digest(prompt) == doc["expected"]
+                if same and doc.get("reopened"):
+                    # Nothing but this text confirms a reopening, however late it comes.
+                    doc["submitted"] = True
+                doc.setdefault("submitted", same)
             elif event == "PreToolUse" and doc.get("expected"):
                 doc["tool_observed"] = True
         elif event == "PostToolUse":
@@ -409,8 +423,26 @@ def record(args, env, out, err):
         return 2
 
 
+def _at_respawn(doc, log, env):
+    """Whether this conversation is at RESPAWN with automatic handover on. The log says it, and where
+    it cannot be read, the last event that read it."""
+    from .hooks import _handover_opted_out
+    context = preferences_or_defaults(cwd=doc.get("workspace"), env=env)[0].get("context") or {}
+    if _handover_opted_out(context, "auto_handover_interactive"):
+        return False
+    if log.tokens is None:
+        return doc.get("mark") == "RESPAWN"
+    ceiling = auggie_meter.ceiling_for(doc.get("model_id"), context, log.window)
+    return log.tokens / ceiling >= float(context.get("respawn_pct", 0.90))
+
+
+def reopen_line(conversation):
+    return "agentik harness session --host auggie --reopen %s" % shlex.quote(conversation)
+
+
 class AuggieAdapter:
-    """Use a positional initial instruction, never a resume or continuation token."""
+    """A successor starts with a positional instruction, never a resume or continuation token.
+    Only a reopening names the conversation, and then the client's own, by its log."""
 
     def __init__(self, flags, source=None, allow_prompt=False):
         self.flags, _ = rotation_arguments(flags, host="auggie", allow_prompt=allow_prompt)
@@ -419,6 +451,16 @@ class AuggieAdapter:
         self.expected = None
         self.key = None
         self.source = source
+        # Of a reopening: its conversation while its client runs, what the next record takes over,
+        # the record before, the log, whether this client got the signal, and whether the owner was
+        # told that the log is missing.
+        self.reopened = None
+        self.conversation = None
+        self.carried = {}
+        self.before = None
+        self.log = None
+        self.signalled = False
+        self.told = False
 
     def seed(self, path, digest=None):
         got, act = _read(path, supervised=True)
@@ -434,13 +476,106 @@ class AuggieAdapter:
             prompt += "\nNext act (execute once):\n" + act
         self.expected = _digest(prompt)
         self.source = path
+        self.reopened = None
+        self.carried = {}
         return self.flags + [prompt]
+
+    def reopen(self, conversation, log, doc=()):
+        """The next client's arguments: the same conversation, with the request as its first prompt."""
+        self.reopened = self.conversation = conversation
+        self.expected = _digest(HANDOVER_REQUEST)
+        self.before = self.key
+        kept = dict(doc)
+        self.carried = {name: kept[name] for name in (
+            "workspace", "model_id", "mark", "owner_turn_ids", "user_turns", "wakes")
+            if name in kept}
+        # Both requests of this conversation are made, so neither comes again.
+        self.carried.update(session_id=conversation, reopened=True, handover_requested=1,
+                            handover_reopened=True)
+        flags, end = self.flags, []
+        if flags[-1:] == ["--"]:
+            flags, end = flags[:-1], ["--"]
+        return flags + ["--session", log, HANDOVER_REQUEST] + end
+
+    def started(self, supervisor):
+        """The client runs, so the record before owes nobody a reopening."""
+        if self.before:
+            patch_meter(self.before, {"reopening": None}, env=supervisor.env, create=False)
+            self.before = None
+
+    def _look(self, supervisor, mark, child=None):
+        """One look under the record's lock. `mark` changes the record where all holds. Returns the
+        refusal, None where all holds, or False where this session is not to be asked at all."""
+        found = [False]
+
+        def look(doc):
+            sid = doc.get("session_id")
+            if not sid or doc.get("handover_reopened"):
+                return None
+            log = auggie_meter.read_log(doc.get("workspace"), sid, supervisor.env)
+            if not _at_respawn(doc, log, supervisor.env):
+                return None
+            found[0] = reopen_refusal(doc, log, _now(), last_key(supervisor.tty_fd), child)
+            if found[0]:
+                return None
+            self.log = log.path
+            return mark(doc)
+
+        saved = modify_meter(self.key, look, supervisor.env, create=False)
+        # A record that cannot be written allows nothing.
+        return False if found[0] is None and not saved else found[0]
+
+    def signal(self, supervisor):
+        """Ask an idle session for its handover by ending its client. True once the signal is out."""
+        child, told = supervisor.child, {}
+
+        def announce(doc):
+            doc["reopening"] = {"purpose": "handover", "conversation": doc["session_id"],
+                                "digest": _digest(HANDOVER_REQUEST)}
+            return doc
+
+        def last_look(doc):
+            if "reopening" not in doc:
+                return None
+            doc["reopening"]["signalled_at"] = round(_now(), 3)
+            doc["handover_reopened"] = True
+            told.update(doc["reopening"])
+            return doc
+
+        refusal = self._look(supervisor, announce, child=child.poll() is None)
+        if refusal is not None:
+            if refusal and refusal[0] == 4 and not self.told:
+                self.told = True
+                supervisor.say("The context is full, and the session is not reopened to ask for its "
+                               "handover: %s." % refusal[1])
+            return False
+        supervisor.say("The idle session is now reopened in the same conversation, to ask for its "
+                       "handover: its context is full.")
+        refusal = self._look(supervisor, last_look)
+        if refusal is not None:
+            patch_meter(self.key, {"reopening": None}, env=supervisor.env, create=False)
+            supervisor.say("It is not reopened: %s." % (refusal[1] if refusal else "it has changed since"))
+            return False
+        self.signalled = True
+        self.conversation = told["conversation"]
+        try:
+            child.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+        return True
+
+    def lives_on(self, env):
+        """Whether an event since the signal shows that the client goes on."""
+        doc = read_meter(self.key, env)
+        return doc is not None and "reopening" not in doc
 
     def prepare(self, supervisor):
         supervisor.launch_id = str(uuid.uuid4())
         self.key = "auggie-" + supervisor.launch_id
-        if not patch_meter(self.key, {"supervisor_pid": str(os.getpid()), "expected": self.expected,
-                                      "agent_state": "starting"}, env=supervisor.env):
+        self.signalled = False
+        if not patch_meter(self.key, dict(self.carried, supervisor_pid=str(os.getpid()),
+                                          expected=self.expected, agent_state="starting"),
+                           env=supervisor.env):
             raise ValueError("cannot create Auggie launch state")
 
     def child_env(self, env):
@@ -457,9 +592,22 @@ class AuggieAdapter:
         return self.key, path, doc
 
     def unconfirmed(self, doc):
+        if self.reopened:
+            # The text under the same conversation, or the handover that it asked for. No tool call.
+            return doc.get("submitted") is not True and doc.get("handover_state") != "completed"
         return self.expected and (not _confirmed(doc) or doc.get("session_id") == self.previous)
 
     def failure(self):
+        if self.reopened or self.signalled:
+            return ("Auggie conversation %s was asked for its handover, and none is recorded. "
+                    "To ask it again, start a supervisor on it:\n%s"
+                    % (self.conversation, reopen_line(self.conversation)))
         return ("Auggie successor did not confirm the initial prompt. Check its work and hooks "
                 "before retrying: agentik harness session --host auggie --handover %s"
                 % shlex.quote(self.source))
+
+    def owes(self, env):
+        """Whether the supervisor, as it stops, has to name what this launch was started for."""
+        if self.signalled or self.reopened:
+            return self.signalled or self.unconfirmed(read_meter(self.key, env) or {})
+        return bool(self.source)
