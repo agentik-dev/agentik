@@ -311,6 +311,7 @@ class RollBack(Hermetic):
                 # temp holds the new bytes, which the repair puts in place
                 self.assertFalse(os.path.lexists(path), said)
                 temp, kept = missing[path]
+                self.assertIn("`cp -p %s %s`" % (temp, path), said)  # fix 1 R6
                 with open(temp, "rb") as handle:
                     self.assertEqual(handle.read(), self.NEW[name].encode(), said)
                 with open(kept, "rb") as handle:

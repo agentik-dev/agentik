@@ -10,6 +10,7 @@ import json
 import os
 import re
 import selectors
+import shlex
 import shutil
 import stat
 import subprocess
@@ -839,6 +840,15 @@ def _rolled_back(said, targets, temps, replaced, backups, journaled=None):
     tail = ""
     if journaled is None:
         _gone(*temps)
+    elif missing:
+        # fix 1 R6: every verb, `render --repair` too, refuses while the ledger is missing, so
+        # its new text is copied into place first; the repair then finds that file done
+        copies = " and ".join("`cp -p %s %s`" % (shlex.quote(temps[index]),
+                                                 shlex.quote(targets[index][1]))
+                              for index in sorted(missing))
+        tail = ("; %s names the write: put each missing file back from its new text first, "
+                "by %s, then `%s` completes the write, and every other write is refused until "
+                "then" % (journaled[0], copies, _repair()))
     else:
         tail = ("; %s names the write, `%s` completes it, and every other write is refused "
                 "until then" % (journaled[0], _repair()))

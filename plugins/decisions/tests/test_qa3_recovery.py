@@ -335,6 +335,52 @@ class R1Journal(Fixture):
                 self.assertEqual(files_of(repo), want)
                 self.assertEqual(temps_in(repo), [])
 
+    def test_row283_a_missing_ledger_is_copied_back_then_repaired(self):
+        """Row 283 fix 1 R6: the replacement after the ledger's fails, then the ledger's
+        restoring rename and its rename back, so the ledger itself is missing and every verb,
+        `render --repair` among them, refuses with no ledger. The Refusal names the copy that
+        puts its new text in place; that command line, then `render --repair`, completes the
+        write."""
+        argv = ["accept", "9", "10", "--source", "s"]
+        want = self.whole(*argv)
+        repo = self.ledger("missing-ledger")
+        ledger = os.path.realpath(os.path.join(repo, "DECISIONS.md"))
+        real, seen, published = os.replace, {}, []
+
+        def replace(src, dst, *args, **kwargs):
+            seen[dst] = seen.get(dst, 0) + 1
+            if os.path.basename(src).startswith(PREFIX) and seen[dst] == 1 and \
+                    not dst.endswith(JOURNAL):
+                published.append(dst)
+                if len(published) > 1 and published[-2] == ledger:
+                    raise OSError(28, "No space left on device")
+            if dst == ledger and seen[dst] in (2, 3):
+                raise OSError(28, "No space left on device")
+            return real(src, dst, *args, **kwargs)
+        with mock.patch.object(os, "replace", replace):
+            code, out, err = self.run_cli(*argv)
+        said = flat(out + err)
+        self.assertEqual(code, 2, said)
+        self.assertIn(ledger + " is missing", said)
+        self.assertFalse(os.path.lexists(ledger))
+        code, out, err = self.run_cli("render", "--repair")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("no ledger at", flat(out + err))
+        copy = re.search(r"`(cp -p \S+ \S+)`", said)
+        self.assertIsNotNone(copy, said)
+        self.assertEqual(copy.group(1).split()[-1], ledger, said)
+        run = subprocess.run(copy.group(1), shell=True, capture_output=True, text=True,
+                             timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = self.ok("render", "--repair")
+        self.assertIn("render --repair: completed", out)
+        for kept in re.findall(r"its previous text (?:is )?in ([^\s;]+)", said):
+            self.assertTrue(os.path.isfile(kept), said)
+            os.remove(kept)
+        self.assertEqual(files_of(repo), want)
+        self.assertEqual(temps_in(repo), [])
+        self.assertFalse(os.path.exists(self.journal(repo)))
+
     def test_r2_a_stop_before_the_draft_goes(self):
         """R2: a stop after the last replacement and before the draft is removed; the repair
         removes it."""
