@@ -954,9 +954,33 @@ def _run_host_passthrough(cmd_argv, env, exec_reattach=False, err=None, term_obj
     return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 
 
+# The first prompt of a run that names none, set by `agentik session run`. An older session
+# sets none, and an older harness ignores it.
+START_PROMPT = "AGENTIK_START_PROMPT"
+
+
+def _names_no_work(args, host):
+    """Whether the host's own arguments hold no prompt, resume no conversation and ask for no
+    help or version text, so that the host would wait at an empty session."""
+    told = PROMPT_OPTIONS | CONVERSATION_OPTIONS | PIN_BARE | {"--help", "-h", "--version"}
+    words = iter(args)
+    for arg in words:
+        name, inline, _ = arg.partition("=")
+        if arg == "--":
+            return next(words, None) is None
+        # A short option can carry its value, as in -rID.
+        if not arg.startswith("-") or name in told or arg[:2] in told:
+            return False
+        if name in HOST_VALUED[host] and not inline:
+            next(words, None)
+    return True
+
+
 def cmd_session(args, out, err):
     env = getattr(args, "_env", None)
-    env = os.environ if env is None else env
+    # No host sees the start prompt, and no successor: a handover has its own text.
+    env = dict(os.environ if env is None else env)
+    start = env.pop(START_PROMPT, None)
     t = term_from_args(args, out=out, err=err, env=env)
     host_args = list(args.agy_args or [])
     if host_args and host_args[0] == "--":
@@ -993,6 +1017,9 @@ def cmd_session(args, out, err):
     source = getattr(args, "handover", None)
     if source and resolved_host != "auggie":
         return refuse(t, "session", "--handover requires --host auggie")
+    if not (start and start.strip() and resolved_host in HOST_VALUED and not source and not args.headless
+            and getattr(args, "prompt", None) is None and _names_no_work(host_args, resolved_host)):
+        start = None
     if resolved_host == "claude":
         sess_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
         claude_bin = env.get("CLAUDE_BIN") or shutil.which("claude", path=spath) or "claude"
@@ -1019,6 +1046,7 @@ def cmd_session(args, out, err):
                 auggie_args.append(prompt)
             return _run_host_passthrough([auggie_bin] + auggie_args, env=env,
                                          exec_reattach=exec_mode, err=err, term_obj=t)
+        prompt = prompt or start
         from .auggie_session import AuggieAdapter
         if exec_mode or args.headless or (source and prompt):
             return refuse(t, "session", "supervised Auggie needs one interactive prompt and no --exec")
@@ -1040,6 +1068,10 @@ def cmd_session(args, out, err):
     if model and not _has_flag(host_args, "--model"):
         agy_host_args.extend(["--model", model])
     agy_host_args.extend(host_args)
+    if start:
+        prompt = start
+        if host_args[-1:] == ["--"]:        # -i is no option after the host's own delimiter
+            agy_host_args.pop()
     if prompt:
         agy_host_args.extend(["-i", prompt])
     return _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, session_style=style)
