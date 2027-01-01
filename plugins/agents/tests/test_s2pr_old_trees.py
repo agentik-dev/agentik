@@ -74,6 +74,64 @@ class ResumeTest(Planted, al25.Resume):
         self.plan()
         self.unmarked(self.trees[2])
 
+    def resumed(self):
+        new, info = self.plan()
+        (note,) = info["notes"]
+        text = [x for x in CLI._resume_lines(info) if x.startswith("  s2: ")]
+        self.assertEqual(len(text), 1, text)
+        return new, note, text[0]
+
+    def unread(self, tree, why):
+        new, note, line = self.resumed()
+        self.assertEqual(note["cut"], [])
+        self.assertIn("; its old worktree %s was not read: %s" % (tree, why), note["note"])
+        self.assertNotIn("\n", line)
+        self.assertIn(tree, line)
+        self.assertEqual(new["shards"][0]["from"], self.sha("c1-02"))    # goes on from the branch
+        self.assertNotIn("old worktree", new["shards"][0]["prompt"])
+        return new
+
+    def test_a_planted_repository_at_the_old_worktrees_path_starts_nothing(self):
+        self.first()
+        self.cut()
+        tree = self.trees[2]
+        self.swap(tree)
+        self.unread(tree, "the worktree's top folder")
+        self.unmarked(tree)
+
+    def test_a_link_at_the_old_worktrees_path_is_not_read(self):
+        self.first()
+        tree = self.trees[2]
+        shutil.move(tree, tree + ".old")
+        os.symlink(self.planted(), tree)
+        self.unread(tree, "the worktree's top folder")
+        self.unmarked(tree)
+
+    def test_a_run_of_an_older_lane_has_no_record_and_goes_on(self):
+        self.first()
+        tree = self.trees[2]
+        put(tree, "cut.txt")
+        read = self.plan()
+        os.remove(RUNS.tree_at(self.roots, "c1-02"))
+        new = self.unread(tree, W.NO_RECORD)
+        for key in set(new) - {"shards"}:       # nothing but the line and the paths changes
+            self.assertEqual(new[key], read[0][key], key)
+        self.assertEqual(new["shards"][0]["from"], read[0]["shards"][0]["from"])
+
+    def test_the_lanes_own_worktree_is_read_as_before(self):
+        self.first()
+        put(self.trees[2], "left.txt")
+        _new, note, _line = self.resumed()
+        self.assertEqual(note["cut"], ["left.txt"])
+        self.assertNotIn("not read", note["note"])
+
+    def test_a_removed_worktree_says_nothing(self):
+        self.first()
+        self.git("worktree", "remove", "--force", self.trees[2])
+        _new, note, _line = self.resumed()
+        self.assertEqual(note["cut"], [])
+        self.assertNotIn("not read", note["note"])
+
 
 # -- item 4: what a run left ------------------------------------------------------------------------
 

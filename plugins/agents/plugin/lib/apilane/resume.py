@@ -6,7 +6,8 @@ left out; every other helper is a shard with the same label, type, prompt and ch
 old branch where that branch holds a commit past its `from_sha`, else the job's base. The new job
 is `<first id>-rN`, the next free suffix, and its `resume` key names the job it came from, the
 first job and the first job's base (ruling 6). Nothing here writes but `mark`, which gives the old
-job's record `resumed_as` by one rename; the lane commits nothing in the old job's worktrees.
+job's record `resumed_as` by one rename; the lane commits nothing in the old job's worktrees, and
+starts git in one only where it is still the one the lane made (`_cut`).
 
 Every file of the old job is read as `runs.read_own` reads (review 1 B3): no link followed, no
 wait on a FIFO, a regular file under a cap. A helper is kept only on the word of the job's own
@@ -264,17 +265,23 @@ def section(old_id, repo, since, tip, cut, rounds, bad, turn=True):
     return text
 
 
-def _cut(tree, rec):
-    """The paths a kill left uncommitted in the old worktree (the job's own, `write.names`), by
-    name, whatever `rec`'s state; nothing is read."""
+def _cut(roots, run_id, tree, repo):
+    """(the paths a kill left uncommitted in the old worktree, the note's words where it was not
+    read): the worktree is the job's own (`write.names`), its paths are by name, whatever the
+    record's state, and no file of it is read. A worker's code may have run there, so it is first
+    compared with what the lane kept of it (`runs.known`); where it is another one, or a run of
+    an older lane kept nothing, no git starts in it and the resume goes on from the branch."""
     from apilane import write as _write
-    if not os.path.isdir(tree) or os.path.islink(tree):     # review 1 note 2: any state
-        return []
+    if not os.path.lexists(tree):
+        return [], ""
+    why = _write.same(_runs.known(roots, run_id, {"worktree": tree, "repo": repo}))
+    if why:
+        return [], "; its old worktree %s was not read: %s" % (_write.shown(tree), why)
     try:
         changed, ignored, _d = _write.listing(tree)
     except Exception:   # noqa: BLE001
-        return []
-    return sorted(_write.shown(p) for p in list(changed) + list(ignored))
+        return [], ""
+    return sorted(_write.shown(p) for p in list(changed) + list(ignored)), ""
 
 
 def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
@@ -339,7 +346,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
             continue
         since = _sha(w.get("from_sha")) or _sha(planned[i].get("from_sha")) or base
         tip, note = _start(repo, names[i], since, old.from_branch, _sha(w.get("head")), base)
-        cut = _cut(os.path.join(trees, names[i]), rec)
+        cut, unread = _cut(roots, run_id, os.path.join(trees, names[i]), repo)
         turn = rec.get("state") == "running"
         v = w.get("verify") if isinstance(w.get("verify"), dict) else {}
         rounds = made(rec, v)
@@ -357,7 +364,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
             shard["from"] = tip
         shards.append(shard)
         was.append(shown[i])
-        notes.append({"label": s.label, "from": tip or base, "note": note, "cut": cut})
+        notes.append({"label": s.label, "from": tip or base, "note": note + unread, "cut": cut})
     gone = None
     if only is not None and not shards:     # adv-cli B7: a label an earlier job kept
         gone, shard, note, one = earlier(roots, res, only, repo, base, prompt)
