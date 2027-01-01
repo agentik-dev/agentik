@@ -480,13 +480,21 @@ def admit(run_id: str, model: str, env) -> dict:
 
 # ---- the stage (ruling 4) --------------------------------------------------------------
 
+LATE = 124                              # `_git`'s code where git did not answer in time
+SLOW_VERBS = ("worktree", "status", "rev-list")     # minutes, in a large or a cold checkout
+
+
+class GitLate(Exception):
+    """A read git did not answer in time: nothing is known of the tree, neither way."""
+
+
 def _git(cwd, *args) -> subprocess.CompletedProcess:
     argv = ["git", "-C", str(cwd), *args]
-    limit = gitinfo.WRITE_TIMEOUT if args[:1] == ("worktree",) else gitinfo._TIMEOUT
+    limit = gitinfo.WRITE_TIMEOUT if args[0] in SLOW_VERBS else gitinfo._TIMEOUT
     try:
         return gitinfo.run_git(argv, capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(argv, 124, "", "git timed out")
+        return subprocess.CompletedProcess(argv, LATE, "", "git timed out")
 
 
 def _out(cwd, *args) -> str | None:
@@ -494,10 +502,18 @@ def _out(cwd, *args) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def _read(cwd, *args) -> str | None:
+    """`_out`, but GitLate where git did not answer in time."""
+    r = _git(cwd, *args)
+    if r.returncode == LATE:
+        raise GitLate(f"git {args[0]} did not answer in time")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
 def _status(wt: Path) -> str | None:
     """The tree's porcelain status, untracked files counted, less an untracked `.venv` link
-    at its top, as hq's `land` reads it (design/07 §9 risk 4)."""
-    out = _out(wt, "status", "--porcelain", "--untracked-files=all")
+    at its top, as hq's `land` reads it (design/07 §9 risk 4). GitLate where git is too slow."""
+    out = _read(wt, "status", "--porcelain", "--untracked-files=all")
     return None if out is None else "\n".join(ln for ln in out.splitlines() if ln != "?? .venv")
 
 
@@ -536,10 +552,13 @@ def stage(repo: Path, rid: str, base: str, note: Callable | None = None
     (worktree, head) or (None, why)."""
     wt = repo / ".claude" / "worktrees" / rid
     if wt.exists():
-        if _out(wt, "rev-parse", "--abbrev-ref", "HEAD") != rid:
-            return None, f"{wt} is not on branch {rid}"
-        if _status(wt) != "":
-            return None, f"{wt} is not clean"
+        try:
+            if _read(wt, "rev-parse", "--abbrev-ref", "HEAD") != rid:
+                return None, f"{wt} is not on branch {rid}"
+            if _status(wt) != "":
+                return None, f"{wt} is not clean"
+        except GitLate as e:
+            return None, f"{e} in {wt}"
     else:
         r = _git(repo, "worktree", "add", str(Path(".claude") / "worktrees" / rid), "-b", rid, base)
         if r.returncode != 0:
@@ -551,6 +570,21 @@ def stage(repo: Path, rid: str, base: str, note: Callable | None = None
 
 def dirty(wt: Path) -> bool:
     return _status(wt) != ""
+
+
+def judge_tree(wt: Path, head) -> tuple:
+    """(sha, reason): the row's head, and why it is no finished work: `no-commit` over the
+    staged `head`, else `dirty-tree`; None for neither. GitLate carries the sha it has."""
+    sha = None
+    try:
+        sha = _read(wt, "rev-parse", "HEAD")
+        if not sha or sha == head \
+                or _read(wt, "rev-list", "--count", f"{head}..{sha}") in (None, "0"):
+            return None, "no-commit"
+        return sha, "dirty-tree" if dirty(wt) else None
+    except GitLate as e:
+        e.sha = sha
+        raise
 
 
 # ---- the acceptance lines (packet u2 R2) ---------------------------------------
@@ -1741,11 +1775,14 @@ class _Run:
             return "auth"
         if part.limit:
             return self.limited(p, wt, head, part, sid, n)
-        sha = _out(wt, "rev-parse", "HEAD")
-        if not sha or sha == head or _out(wt, "rev-list", "--count", f"{head}..{sha}") in (None, "0"):
-            self.row(p, "red", "no-commit", wt=wt, sid=sid)
-        elif dirty(wt):
-            self.row(p, "red", "dirty-tree", sha=sha, wt=wt, sid=sid)
+        try:
+            sha, why = judge_tree(wt, head)
+        except GitLate as e:            # neither no-commit nor dirty-tree is known
+            self.fx.say(f"{p['id']}: {e}, so the row is not judged; its work is on branch {p['id']}")
+            self.row(p, "red", "git-timeout", sha=e.sha, wt=wt, sid=sid, branch=p["id"])
+            return None
+        if why:
+            self.row(p, "red", why, sha=sha, wt=wt, sid=sid)
         elif part.result.get("is_error"):
             self.row(p, "red", "stream-error", sha=sha, wt=wt, sid=sid)
         else:

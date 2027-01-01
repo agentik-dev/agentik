@@ -17,12 +17,40 @@ from . import config
 
 # Hooks are killed by the harness at 10s; git must give up well before that.
 _TIMEOUT = 5
-WRITE_TIMEOUT = 300  # worktree creation, staging and commit hooks can take longer than reads
+WRITE_TIMEOUT = 300  # worktree creation and staging can take longer than reads
+END_GRACE = 10       # seconds git has after SIGTERM to remove its own lock files
 
 
-def run_git(argv, *, timeout=None, **kwargs) -> subprocess.CompletedProcess:
-    """Bound a git child. The caller owns its cwd, environment and failure policy."""
-    return subprocess.run(argv, timeout=_TIMEOUT if timeout is None else timeout, **kwargs)
+def run_git(argv, *, timeout=None, grace=None, **kwargs) -> subprocess.CompletedProcess:
+    """Bound a git child. The caller owns its cwd, environment and failure policy.
+
+    With a `grace`, git gets SIGTERM at the limit, which has it remove its own lock files, and
+    SIGKILL once the grace is over. The TimeoutExpired then carries `ended`: whether git ended
+    by itself. git stays in the caller's process group, since a signing prompt needs the
+    terminal; a hook it started may outlive it."""
+    limit = _TIMEOUT if timeout is None else timeout
+    if grace is None:
+        return subprocess.run(argv, timeout=limit, **kwargs)
+    data = kwargs.pop("input", None)
+    if data is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    with subprocess.Popen(argv, **kwargs) as p:
+        try:
+            out, err = p.communicate(data, timeout=limit)
+        except subprocess.TimeoutExpired as late:
+            p.terminate()
+            try:
+                p.wait(timeout=grace)       # never for its pipes: a hook may hold them on
+                late.ended = True
+            except subprocess.TimeoutExpired:
+                late.ended = False
+            finally:
+                p.kill()                    # nothing where git has ended
+            raise
+        except BaseException:               # as subprocess.run does
+            p.kill()
+            raise
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 
 def _git(workdir: str, *args: str) -> tuple[int, str]:

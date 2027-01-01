@@ -5672,7 +5672,8 @@ class PayloadTooLarge(ValueError):
 
 
 def read_payload(stream) -> str:
-    """Bound the read before decoding. Embedded callers may have only a text stream."""
+    """Bound the read before decoding, which is UTF-8 whatever the locale and raises
+    UnicodeError on anything else. Embedded callers may have only a text stream."""
     data = getattr(stream, "buffer", stream).read(MAX_PAYLOAD_BYTES + 1)
     if isinstance(data, str):
         data = data.encode("utf-8")
@@ -5697,7 +5698,7 @@ def dispatch(event: str) -> int:
         harness.rotate(resolver.state_dir(os.environ))
     except Exception:            # noqa: BLE001 - a measure never fails a hook
         pass
-    oversized = False
+    unread, oversized = None, False
     raw = ""
     try:
         raw = read_payload(sys.stdin)
@@ -5705,16 +5706,20 @@ def dispatch(event: str) -> int:
         if not isinstance(payload, dict):
             payload = {}
     except PayloadTooLarge:
-        oversized = True
+        unread, oversized = "exceeds the byte limit", True
         payload = {}
-    except Exception:            # a bad encoding, bad JSON, a payload too deep to parse
+    except UnicodeError:
+        unread = "is not UTF-8"
+        payload = {}
+    except Exception:            # bad JSON, a payload too deep to parse
         payload = {}
     harness.note_call(event, payload)   # hk1-hook-log: the row's sid, agent, trigger
+    if unread and event in harness.PRE_TOOL:
+        # No tool identity is reliable in such a payload. Never pass it to a guard.
+        print(json.dumps(_deny(f"agentik-session: hook input {unread}", None)))
+        return 0
     if oversized:
-        # No tool identity is reliable in a truncated payload. Never pass it to a guard.
-        if event in harness.PRE_TOOL:
-            print(json.dumps(_deny("agentik-session: hook input exceeds the byte limit", None)))
-        elif event not in SILENT and event not in QUIET_PASS:
+        if event not in SILENT and event not in QUIET_PASS:
             print("{}")
         return 0
     if event in CAPTURE_EVENTS:  # hw4 P6: never raises, changes nothing printed

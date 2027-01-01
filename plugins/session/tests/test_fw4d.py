@@ -464,6 +464,133 @@ def test_timeout_after_git_committed_does_not_recommend_replacing_index(repo, mo
     assert "mv " not in err and repo.index() == saved
 
 
+def hook(repo, name, body):
+    path = repo.path / GITDIR / "hooks" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return path
+
+
+def limit(monkeypatch, seconds, reached=None):
+    """The call's wall; with `reached`, a file, `git commit` meets it once its hook made that
+    file, however loaded the machine is."""
+    monkeypatch.setattr(gate, "_config", lambda env: {"wall": seconds})
+    communicate = subprocess.Popen.communicate
+
+    def at_the_limit(self, input=None, timeout=None):
+        if reached is not None and "commit" in self.args:
+            assert timeout == seconds
+            end = time.monotonic() + 60
+            while not reached.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            timeout = 0.2
+        return communicate(self, input, timeout=timeout)
+    monkeypatch.setattr(subprocess.Popen, "communicate", at_the_limit)
+
+
+def test_the_commit_has_the_calls_wall_and_git_add_the_write_limit(repo, monkeypatch):
+    """`git commit` runs the user's hooks, so its limit is `gate.wall`; `git add` runs none."""
+    run_git, limits = verb.gitinfo.run_git, {}
+
+    def spy(argv, **kwargs):
+        limits.setdefault(argv[1], set()).add(kwargs["timeout"])
+        return run_git(argv, **kwargs)
+
+    limit(monkeypatch, 4321)
+    monkeypatch.setattr(verb.gitinfo, "run_git", spy)
+    repo.write("new.txt", "mine\n")
+    rc, _, err = repo.commit("new.txt")
+    assert rc == 0, err
+    assert limits["commit"] == {4321} and limits["add"] == {300}
+
+
+def test_a_hook_past_the_limit_is_a_red_and_leaves_the_repository_usable(repo, monkeypatch):
+    """git ends by SIGTERM and takes its lock files with it, so the index goes back, and the next
+    `git add` and the next call work. git stays in the caller's process group."""
+    repo.write("b.txt", "theirs\n")
+    git(repo.path, "add", "b.txt")
+    repo.write("a.txt", "mine\n")
+    repo.write("new.txt", "new\n")
+    group = repo.path.parent / "group"
+    slow = hook(repo, "pre-commit", f"ps -o pgid= -p $PPID > '{group}.1'\n"
+                                    f"mv '{group}.1' '{group}'\nsleep 6\n")
+    before, head, gd = repo.index(), repo.head(), repo.path / GITDIR
+    with monkeypatch.context() as m:
+        limit(m, 77, group)
+        rc, out, err = repo.commit("a.txt", "new.txt")
+    assert (rc, out) == (124, "commit scratch: red commit exit 124\n"), err
+    assert "77 s" in err and "hook" in err
+    assert int(group.read_text()) == os.getpgrp()
+    assert repo.head() == head and repo.index() == before
+    assert [n for n in os.listdir(gd) if n.endswith(".lock")] == ["agentik-commit.lock"]
+    assert not snapshot(gd).exists()
+    git(repo.path, "add", "a.txt")
+    slow.unlink()
+    rc, out, err = repo.commit("a.txt", "new.txt")
+    assert (rc, out) == (0, f"commit scratch: ok {repo.head()}\n"), err
+
+
+def test_a_hook_past_the_limit_after_the_commit_says_the_commit_stands(repo, monkeypatch):
+    repo.write("a.txt", "mine\n")
+    reached = repo.path.parent / "reached"
+    hook(repo, "post-commit", f"touch '{reached}'\nsleep 6\n")
+    head = repo.head()
+    limit(monkeypatch, 77, reached)
+    rc, out, err = repo.commit("a.txt")
+    assert repo.head() != head and rc == 124, err
+    assert out == f"commit scratch: red commit exit 124, the commit stands: {repo.head()}\n"
+    assert not snapshot(repo.path / GITDIR).exists()
+    assert git(repo.path, "status", "--porcelain") == ""
+
+
+def test_a_git_that_had_to_be_killed_keeps_the_index_and_names_its_lock(repo, monkeypatch):
+    """A stopped git never sees the SIGTERM: what it did is not known, and its lock stays."""
+    monkeypatch.setattr(verb.gitinfo, "END_GRACE", 0.5, raising=False)
+    monkeypatch.setattr(verb, "RESTORE_WAIT", 0.2)
+    repo.write("a.txt", "mine\n")
+    reached = repo.path.parent / "reached"
+    hook(repo, "pre-commit", f"kill -STOP $PPID\ntouch '{reached}'\nsleep 6\nkill -CONT $PPID\n")
+    before, head, gd = repo.index(), repo.head(), repo.path / GITDIR
+    limit(monkeypatch, 77, reached)
+    rc, out, err = repo.commit("a.txt")
+    lock = os.path.realpath(gd / "index.lock")
+    assert rc == 1 and out.count("\n") == 1, err
+    assert out.startswith("commit scratch: red restore exit 1, the index as found is kept at "
+                          f"{snapshot(gd)}; ")
+    assert lock in out and "no git" in out and "remove" in out
+    assert os.path.exists(lock) and repo.head() == head
+    os.unlink(lock)
+    os.replace(snapshot(gd), gd / "index")
+    assert repo.index() == before
+
+
+@pytest.mark.parametrize("left", [False, True])
+def test_an_add_ended_at_its_limit_is_restored_unless_a_lock_is_left(repo, monkeypatch, left):
+    run_git, gd = verb.gitinfo.run_git, repo.path / GITDIR
+
+    def slow(argv, **kwargs):
+        result = run_git(argv, **kwargs)
+        if argv[1:3] == ("add", "-N"):
+            if left:
+                (gd / "index.lock").touch()
+            exc = subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            exc.ended = True
+            raise exc
+        return result
+
+    monkeypatch.setattr(verb.gitinfo, "run_git", slow)
+    repo.write("new.txt", "mine\n")
+    before = repo.index()
+    rc, out, err = repo.commit("new.txt")
+    if left:
+        assert rc == 1 and "red restore" in out and "index.lock" in out, err
+        assert snapshot(gd).exists() and (gd / "index.lock").exists()
+    else:
+        assert (rc, out) == (124, "commit scratch: red add exit 124\n"), err
+        assert repo.index() == before and not snapshot(gd).exists()
+
+
 def lock_at_commit(monkeypatch, gd):
     """fw5 R2: the restore guards the span from the `add -N` to the commit alone, so a red
     commit that leaves index.lock behind stands for another git holding the index then."""

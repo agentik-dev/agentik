@@ -115,6 +115,56 @@ if pytest is not None:
             dump({"a": [[1]]})
 
 
+# A quote opens only where a scalar starts. Each text with what the fallback reader gives, which is
+# what PyYAML gives; None stands for a refusal.
+QUOTES = [
+    ('k: Answer \\"done\\" at the end  # the closing word\n',
+     {"k": 'Answer \\"done\\" at the end'}),
+    ('k: [Bash(echo \\"x\\"), Read]\n', {"k": ['Bash(echo \\"x\\")', "Read"]}),
+    ("k: it's a # comment\n", {"k": "it's a"}),
+    ("k: [it's, b]\n", {"k": ["it's", "b"]}),
+    ("k:\n  - it's # c\n", {"k": ["it's"]}),
+    ('k: say "a # b"\n', {"k": 'say "a'}),
+    ("k: a, 'b # c'\n", {"k": "a, 'b"}),
+    ('k: "say \\"hi\\" # now"  # c\n', {"k": 'say "hi" # now'}),
+    ('k: "a\\\\" # c\n', {"k": "a\\"}),
+    ("k: 'it''s # in'  # c\n", {"k": "it's # in"}),
+    ("k: [a, \"b, c\", 'd, e']  # c\n", {"k": ["a", "b, c", "d, e"]}),
+    ("k: {x: \"a, b\", y: it's, z: 'c # d'}  # c\n",
+     {"k": {"x": "a, b", "y": "it's", "z": "c # d"}}),
+    ('k:\n  - "a # b"  # c\n', {"k": ["a # b"]}),
+    ('k: "open # c\n', None),
+    ("k: 'open # c\n", None),
+    ('k: [a, "b, c]\n', None),
+    ("k: {x: 'a, y: b}\n", None),
+    ('k: "open\\"\n', None),
+]
+
+
+class TestAQuoteOpensWhereAScalarStarts(unittest.TestCase):
+    def test_the_fallback_reader(self):
+        for text, want in QUOTES:
+            with self.subTest(text=text), _reader("fallback"):
+                if want is None:
+                    with self.assertRaises(YAMLSubsetError):
+                        load(text)
+                else:
+                    self.assertEqual(load(text), want)
+
+    def test_the_written_results_are_pyyamls(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("no PyYAML here")
+        for text, want in QUOTES:
+            with self.subTest(text=text):
+                if want is None:
+                    with self.assertRaises(yaml.YAMLError):
+                        yaml.safe_load(text)
+                else:
+                    self.assertEqual(yaml.safe_load(text), want)
+
+
 class _UnittestYAMLSubset(unittest.TestCase):
     __test__ = False
 

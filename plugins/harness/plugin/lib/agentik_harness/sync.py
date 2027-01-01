@@ -283,14 +283,18 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
     # working directory. Never choose its settings from a repository layer.
     try:
         prefs, layers = load_merged_preferences(env=env, user_only=True)
-        repo_layers = {}
-        for repo in repos:
-            _, local = load_merged_preferences(cwd=repo, env=env)
-            repo_layers[repo] = _present_paths(local)
     except (OSError, ValueError, RecursionError) as exc:
         raise SyncSettingsError(str(exc)) from exc
     hosts = ("agy", "claude", "auggie") if eff_host == "all" else (eff_host,)
-    actions = []
+    actions, repo_layers = [], {}
+    # A repository's settings are only listed, so one that cannot be read stops no other target.
+    for repo in repos:
+        try:
+            _, local = load_merged_preferences(cwd=repo, env=env)
+            repo_layers[repo] = _present_paths(local)
+        except (OSError, ValueError, RecursionError) as exc:
+            actions.append({"host": eff_host, "target": repo, "status": "unreadable",
+                            "error": str(exc)})
 
     if "agy" in hosts:
         pdir = os.path.abspath(os.path.expanduser(plugin_dir)) if plugin_dir else default_agy_plugin_dir(env)
@@ -337,7 +341,7 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
         })
 
     return {
-        "ok": True,
+        "ok": len(repo_layers) == len(set(repos)),
         "host": eff_host,
         "dry_run": bool(dry_run),
         "layers": _present_paths(layers),
@@ -384,22 +388,24 @@ def cmd_sync(args, out, err):
         return refuse(t, "sync", str(exc))
     actions = res["actions"]
     states = [_sync_state(a["status"], check) for a in actions]
+    code = 2 if any("error" in a for a in actions) else term.grade_exit(states)   # one not read
     if as_json:
         t.json(res)
-        return term.grade_exit(states)  # review 1 F2: --json never changes the exit code
+        return code     # review 1 F2: --json never changes the exit code
     if not actions:
         t.empty_section("sync")
         return 0
     rows = []
     for act, st in zip(actions, states):
-        rows.append((st, [term.name(act["host"]), term.path(act["target"]), act["status"]], None))
+        rows.append((st, [term.name(act["host"]), term.path(act["target"]), act["status"]],
+                     act.get("error")))
     t.table(rows)
     if target_host == "codex":
         for action in actions:
             if action.get("diff"):
                 out.write(action["diff"])
         out.write(res["sandbox"] + "\n")
-    return term.grade_exit(states)
+    return code
 
 
 def _sync_state(status, check=False):
