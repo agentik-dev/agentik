@@ -125,5 +125,138 @@ class TrialTest(Planted, al23.Several):
         self.unmarked(tree)
 
 
+# -- item 2: the record -------------------------------------------------------------------------------
+
+class KeptTest(al25.Resume):
+    def test_each_worktrees_record_is_there_before_its_turn(self):
+        job = al25.J.from_obj(al25.obj({"commands": [al25.sh("true")]}, shards=2, repo=self.repo))
+        RUNS.make(self.roots, job.id)
+        seen = {}
+
+        def writes(tree, n, _turn):
+            path = RUNS.tree_at(self.roots, "c1-%02d" % n)
+            with open(path) as fh:
+                seen[n] = (json.load(fh), stat.S_IMODE(os.stat(path).st_mode),
+                           os.path.dirname(path), os.path.realpath(tree))
+            put(tree, "f%d.txt" % n)
+        self.fan(job, writes=writes)
+        self.assertEqual(sorted(seen), [1, 2])
+        for got, mode, folder, tree in seen.values():
+            self.assertEqual((mode, folder), (0o600, RUNS.folder(self.roots, "c1")))
+            self.assertEqual((got["ident"]["top"], got["repo"]), (tree, self.repo))
+
+    def test_it_is_in_no_other_file_and_no_output(self):
+        self.first(ended=True)
+        out = io.StringIO()
+        for words in ([], ["--json"]):
+            CLI.main(["fanout", "status", "c1"] + words, roots=self.roots, stdout=out, stderr=out)
+        for text in (out.getvalue(), json.dumps(self.plan()), json.dumps(self.events),
+                     repr(self.res)):
+            self.assertNotIn("registration_id", text)
+        held = []
+        for folder, _dirs, files in os.walk(self.roots.state):
+            for name in files:
+                with open(os.path.join(folder, name), "rb") as fh:
+                    if b"registration_id" in fh.read():
+                        held.append(os.path.join(folder, name))
+        self.assertEqual(sorted(held), [RUNS.tree_at(self.roots, "c1-%02d" % n) for n in (1, 2)])
+
+    def known(self):
+        w = self.run_json("c1-02")
+        w.update(worktree=self.trees[2], repo=self.repo)
+        return RUNS.known(self.roots, "c1-02", w)
+
+    def edited(self, fn):
+        path = RUNS.tree_at(self.roots, "c1-02")
+        with open(path) as fh:
+            got = json.load(fh)
+        fn(got)
+        os.remove(path)
+        with open(path, "w") as fh:
+            json.dump(got, fh)
+        return self.known()
+
+    def test_a_device_number_another_start_of_the_machine_gave_is_no_change(self):
+        """A volume's device number is not kept over a restart; the folder's inode is."""
+        self.first()
+
+        def renumber(got):
+            for key, _what in W.IDENT_FOLDERS:
+                got["ident"][key + "_id"][0] += 7
+        self.assertIsNone(W.same(self.edited(renumber)))
+
+        def other(got):
+            got["ident"]["top_id"][1] += 1
+        self.assertIn("top folder", W.same(self.edited(other)))
+
+    def test_a_record_that_is_not_this_worktrees_or_not_whole_is_none(self):
+        self.first()
+        self.assertIsNone(W.same(self.known()))
+        for fn in (lambda g: g.update(repo="/made/up"), lambda g: g["ident"].update(top="/made/up"),
+                   lambda g: g.update(ident=None), lambda g: g["ident"].update(top_id=None),
+                   lambda g: g["ident"].update(common_id=[1]), lambda g: g["ident"].clear()):
+            with open(RUNS.tree_at(self.roots, "c1-02"), "rb") as fh:
+                whole = fh.read()
+            self.assertEqual(W.same(self.edited(fn)), W.NO_RECORD)
+            with open(RUNS.tree_at(self.roots, "c1-02"), "wb") as fh:
+                fh.write(whole)
+        path = RUNS.tree_at(self.roots, "c1-02")
+        os.rename(path, path + ".real")
+        os.symlink(path + ".real", path)        # a link is no file of the lane's
+        self.assertEqual(W.same(self.known()), W.NO_RECORD)
+
+
+class WallTest(al21.Case):
+    """Who may write the record: neither the check step nor a helper's turn. The check step runs
+    as the product runs it, behind the real wall; the turn's profile is `run.shard`'s."""
+
+    def setUp(self):
+        super().setUp()
+        if s2pr.wall.backend() != "sandbox-exec" or not s2pr.al2.wall_starts():
+            self.skipTest("sandbox-exec cannot start a wall here: the measurement stays unrun")
+        # the lane's own shape: the record in the job's folder, the run's folder beside it
+        self.job = self.home.mkdir("state", "fanouts", "c1")
+        self.run_dir = self.home.mkdir("state", "runs", "c1-01")
+        self.kept = os.path.join(self.job, os.path.basename(
+            RUNS.tree_at(types.SimpleNamespace(state=self.home.path("state")), "c1-01")))
+        with open(self.kept, "w") as fh:
+            fh.write("the lane's\n")
+
+    def script(self):
+        k, j, r = (shlex.quote(x) for x in (self.kept, self.job, self.run_dir))
+        tries = ["echo no > %s" % k, "rm -f %s" % k, "mv %s %s.old" % (k, k),
+                 "mv %s %s.old" % (j, j), "echo no > %s/new" % j, "ln -f %s %s/new" % (k, j)]
+        return tries, r
+
+    def held(self, text):
+        self.assertNotIn("DID", text)
+        self.assertIn("control", text)
+        with open(self.kept) as fh:
+            self.assertEqual(fh.read(), "the lane's\n")
+        self.assertEqual(os.listdir(self.job), [os.path.basename(self.kept)])
+
+    def test_the_check_step_writes_neither_the_jobs_folder_nor_the_runs(self):
+        tries, r = self.script()
+        tries += ["echo no > %s/new" % r, "mv %s %s.old" % (r, r)]
+        cmd = "echo x > \"$TMPDIR/c\" && echo control; " + "; ".join(
+            "(%s) 2>/dev/null && echo DID-%d" % (t, i) for i, t in enumerate(tries)) + "; true"
+        (rec,) = self.check_run([["/bin/sh", "-c", cmd]], wrap=s2pr.wall.wrap)
+        self.assertEqual(rec["exit"], 0, rec)
+        self.held(rec["tail"])
+        self.assertFalse(os.path.lexists(os.path.join(self.run_dir, "new")))
+
+    def test_a_helpers_turn_writes_its_runs_folder_and_never_the_jobs(self):
+        tries, r = self.script()
+        cmd = "echo x > %s/c && echo control; " % r + "; ".join(
+            "(%s) 2>/dev/null && echo DID-%d" % (t, i) for i, t in enumerate(tries)) + "; true"
+        argv = s2pr.wall.wrap(["/bin/sh", "-c", cmd], read=[], write=[self.run_dir, self.wt],
+                              net="none", home=self.home.root)
+        got = s2pr.subprocess.run(argv, capture_output=True, text=True, cwd="/", timeout=20,
+                                  stdin=s2pr.subprocess.DEVNULL,
+                                  env={"PATH": "/usr/bin:/bin", "HOME": self.home.root})
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.held(got.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

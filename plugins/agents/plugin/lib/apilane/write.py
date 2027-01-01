@@ -520,6 +520,35 @@ def bare(w):
     return {k: v for k, v in w.items() if k != IDENT}
 
 
+def kept(w):
+    """What outlives the run of `w`'s identity (brief 6), for a file of the lane's own folder
+    (`runs.keep_tree`): the repository and the identity; None where nothing was recorded."""
+    return {"repo": w["repo"], IDENT: w[IDENT]} if isinstance(w.get(IDENT), dict) else None
+
+
+def known(rec, got):
+    """An old run's record `rec` (its `worktree` and `repo`) with the identity `got`, `kept`'s
+    object as read back, where that is this worktree's; else with none, so `same` refuses it. An
+    identity `rec` itself names is never taken: a helper's turn writes its `run.json`. A volume's
+    device number is the machine's own start's and not kept over a restart, so each folder is held
+    by its inode alone: a folder of another device at the same path would need a mount."""
+    rec = bare(rec)
+    try:
+        ident, tree = dict(got[IDENT]), rec["worktree"]
+        at = os.path.join(os.path.realpath(os.path.dirname(tree)), os.path.basename(tree))
+        if got["repo"] != rec["repo"] or ident["top"] != at:
+            return rec
+        for key, _what in IDENT_FOLDERS:
+            _dev, ino = ident[key + "_id"]
+            now = _folder_id(ident[key])
+            if now is not None:
+                ident[key + "_id"] = [now[0], ino]
+    except (KeyError, TypeError, ValueError):
+        return rec
+    rec[IDENT] = ident
+    return rec
+
+
 def same(w):
     """None where the worktree is still the one `record` saw, else the reason, for a person.
     It starts no git and follows no link: `lstat` and capped plain reads alone. A thing that is

@@ -3,7 +3,8 @@
 `<state>/fanouts/<id>/`, 0700: `start.json`, written by the verb at the reservation; `fanout.json`,
 the object `--json` prints plus `tag` and `ended`, written when the run returns; and a detached
 run's `log.txt`; and `child.json`, the pid and start time of the process that will write
-`start.json`, written by the detached parent and by that process itself. Each file
+`start.json`, written by the detached parent and by that process itself; and a writing run's
+`worktree-<nn>.json`, the identity of each worktree the lane made (`tree_at`). Each file
 is 0600 and written by one rename. Every run, foreground or detached, takes its folder by one
 exclusive mkdir under the folder's lock, so no run starts in a folder that holds another's record. `wait`, `status` and `stop` match an
 ID against the job's id pattern before they join it to a path. The sweep prunes old folders and
@@ -277,6 +278,38 @@ def write(roots, fid, name, obj):
     except OSError as e:
         raise RunError("run.record", id=fid, path=target, why=e.strerror or type(e).__name__) from e
     return target
+
+
+def tree_at(roots, run):
+    """Where the identity of the worktree of `run` (`<id>-<nn>`) is kept past the run: a file of
+    its own in the job's folder, which neither a helper's turn nor its check can write. A turn does
+    write its own folder under `runs`, and the `run.json` there."""
+    fid, _dash, number = run.rpartition("-")
+    return os.path.join(folder(roots, fid), "worktree-%s.json" % number)
+
+
+def keep_tree(roots, run, w):
+    """The identity `write.make` recorded in `w`, written to `tree_at` before any worker's code
+    starts. Where there is no folder or it cannot be written the job runs, and a later reader finds
+    no record and does not read the worktree."""
+    from apilane import write as _write
+    got, path = _write.kept(w), tree_at(roots, run)
+    if got is None or not os.path.isdir(os.path.dirname(path)):
+        return
+    try:
+        write(roots, run.rpartition("-")[0], os.path.basename(path), got)
+    except RunError:
+        pass
+
+
+def known(roots, run, rec):
+    """`rec`, the record of `run`, with the identity the lane kept of its worktree and no other,
+    for `write.same` (`write.known`)."""
+    from apilane import write as _write
+    try:
+        return _write.known(rec, read_own(tree_at(roots, run)))
+    except RunError:        # the run's name holds no job's id
+        return _write.bare(rec)
 
 
 def _read(path):
