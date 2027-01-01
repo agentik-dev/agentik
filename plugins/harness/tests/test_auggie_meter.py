@@ -1,4 +1,5 @@
-"""Synthetic measurements through the same commands the three hosts use."""
+"""Synthetic measurements through the same commands the three hosts use. Auggie's event, ids and log are
+as Auggie 1.3.1 has them; a model or a count in its payload guards a reader that stays."""
 import io
 import json
 import os
@@ -28,8 +29,8 @@ class MeterTest(HarnessBase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.repo)
         self.sid = "work.1"
-        self.payload = dict(session_id=self.sid, cwd=self.repo)
-        self.folder = Path(self.home) / ".augment/sessions-v2" / self.repo.replace("/", "-")
+        self.payload = _auggie_host.payload(self.repo, self.sid)
+        self.folder = _auggie_host.folder(self.home, self.repo)
         self.folder.mkdir(parents=True)
         self.log = self.folder / (self.sid + ".jsonl")
         self.cache = Path(self.state) / "agentik-harness/statusline/auggie-work.1.json"
@@ -41,7 +42,9 @@ class MeterTest(HarnessBase):
         self.assertEqual(len(out.splitlines()), 1)
         return out.rstrip()
 
-    def auggie(self, event="UserPromptSubmit", **fields):
+    def auggie(self, event="PromptSubmit", total=None, **fields):
+        if total is not None:
+            self.log.write_text(_auggie_host.line(total))
         return json.loads(self.command(dict(self.payload, **fields), "hook", "--host", "auggie", event))
 
     def check_line(self, line, tokens, ceiling, pct):
@@ -68,14 +71,13 @@ class MeterTest(HarnessBase):
     def test_percent_is_not_a_count_and_legacy_display_is_not_a_model_id(self):
         self.write(str(self.cache), json.dumps(dict(self.payload, workspace=self.repo,
                    model="Claude Sonnet [1m]", estimated_tokens=139999, mark="RESPAWN")))
-        self.log.write_text('{"usage":{"total_tokens":1400}}')
-        reply = self.auggie(context_window={"used_percentage": 99, "context_window_size": 200000})
+        reply = self.auggie(total=1400, context_window={"used_percentage": 99, "context_window_size": 200000})
         self.check_line(reply["systemMessage"], 1400, 140000, 1)
         self.assertNotIn("hookSpecificOutput", reply)
 
     def test_log_errors_no_stale_meter_or_estimate(self):
         other = self.folder / "other.jsonl"
-        other.write_text('{"usage":{"total_tokens":130000}}\n' + " " * 600000)
+        other.write_text(_auggie_host.line(130000) + " " * 600000)
         for data, reason in ((None, "missing"), ("", "empty"), ("broken\n", "invalid")):
             if data is not None:
                 self.log.write_text(data)
@@ -95,7 +97,7 @@ class MeterTest(HarnessBase):
                 reply = self.auggie(usage={"input_tokens": bad, "output_tokens": 130000})
                 self.assertNotIn("[meter:", reply["systemMessage"])
                 self.assertNotIn("hookSpecificOutput", reply)
-        record = '{"usage":{"total_tokens":130000}}\n'.ljust(262144)
+        record = _auggie_host.line(130000).ljust(262144)
         self.log.write_text("junk" + record)
         self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         self.log.write_text("junk\n" + record)
@@ -103,17 +105,17 @@ class MeterTest(HarnessBase):
 
     def test_session_path_is_exact(self):
         other = self.folder / "other.jsonl"
-        other.write_text('{"usage":{"total_tokens":130000}}\n')
+        other.write_text(_auggie_host.line(130000))
         self.log.symlink_to(other)
         self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         self.log.unlink()
         with mock.patch.dict(os.environ, AUGMENT_SESSION_ID="other"):
-            self.check_line(self.auggie(session_id=None)["systemMessage"], 130000, 140000, 93)
+            self.check_line(self.auggie(conversation_id=None)["systemMessage"], 130000, 140000, 93)
             self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         os.mkfifo(self.log)
         self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         for sid in ("../other", ".other", None, 123):
-            self.assertNotIn("[meter:", self.auggie(session_id=sid)["systemMessage"])
+            self.assertNotIn("[meter:", self.auggie(conversation_id=sid)["systemMessage"])
 
     def launch(self):
         adapter = AuggieAdapter([])
@@ -173,16 +175,16 @@ class MeterTest(HarnessBase):
     def test_launch_model_requires_matching_workspace_generation_and_session(self):
         adapter = self.launch()
         self.auggie("SessionStart", model="sonnet")
-        for fields, env in (({"session_id": "other"}, {}), ({"cwd": self.tmp}, {}),
+        for fields, env in (({"conversation_id": "other"}, {}), ({"cwd": self.tmp}, {}),
                             ({}, {"AGENTIK_LAUNCH_ID": "other"})):
             with self.subTest(fields=fields, env=env), mock.patch.dict(os.environ, env):
                 self.auggie(model="opus[1m]", **fields)
-        reply = self.auggie("Stop", usage={"total_tokens": 170000})
+        reply = self.auggie("Stop", total=170000)
         self.check_line(reply["systemMessage"], 170000, 180000, 94)
         self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
         self.assertEqual(adapter.successor(os.environ)[2]["model_id"], "sonnet")
         self.launch()
-        fresh = self.auggie("SessionStart", usage={"total_tokens": 14000})
+        fresh = self.auggie("SessionStart", total=14000)
         self.check_line(fresh["systemMessage"], 14000, 140000, 10)
 
     def test_cache_failure_never_drives_supervised_stop(self):
@@ -190,7 +192,8 @@ class MeterTest(HarnessBase):
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
         adapter.prepare(sup)
         env = sup.child_env()
-        self.auggie(usage={"total_tokens": 130000})
+        self.auggie(total=130000)
+        self.log.unlink()
         replace = os.replace
 
         def fail_cache(src, dst):
@@ -204,7 +207,7 @@ class MeterTest(HarnessBase):
                 self.assertNotIn("hookSpecificOutput", reply)
                 self.assertNotIn("RESPAWN", reply["systemMessage"])
             self.cache.write_text('{"mark":"OK"}')
-            self.log.write_text('{"usage":{"total_tokens":126000}}\n')
+            self.log.write_text(_auggie_host.line(126000))
             reply = handle_auggie_hook_event("Stop", self.payload, env)
             self.check_line(reply["systemMessage"], 126000, 140000, 90)
             self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
@@ -227,7 +230,7 @@ class MeterTest(HarnessBase):
             fields = {"model": model} if model else {}
             self.check_line(self.auggie(usage=usage, **fields)["systemMessage"], 90000, ceiling, pct)
         self.auggie(modelName="sonnet[1m]")
-        self.check_line(self.auggie(session_id="auggie-" + self.sid, usage=usage)["systemMessage"],
+        self.check_line(self.auggie(conversation_id="auggie-" + self.sid, usage=usage)["systemMessage"],
                         90000, 140000, 64)
         self.check_line(self.auggie(usage=usage)["systemMessage"], 90000, 400000, 23)
 
@@ -258,7 +261,7 @@ class MeterTest(HarnessBase):
             rules = auggie_rules_markdown(load_merged_preferences(cwd=self.repo)[0])
             self.assertIn(format(value, ",") if path else "model", rules)
             if source == "user":
-                reply = self.auggie(model="fable", usage={"total_tokens": 84000})
+                reply = self.auggie(model="fable", total=84000)
                 self.check_line(reply["systemMessage"], 84000, 140000, 60)
                 self.assertIn("RESPAWN", reply["hookSpecificOutput"]["additionalContext"])
 
@@ -266,7 +269,7 @@ class MeterTest(HarnessBase):
         for bad in ("0", "-1", "true", "1.2", '"123"', "null"):
             self.write(os.path.join(self.repo, ".agentik/config.yaml"),
                        "context:\n  auggie_ceiling_tokens: %s\n" % bad)
-            reply = self.auggie(model="sonnet", usage={"total_tokens": 90000})
+            reply = self.auggie(model="sonnet", total=90000)
             self.check_line(reply["systemMessage"], 90000, 180000, 50)
 
     def test_status_commands_near_checkpoint(self):
