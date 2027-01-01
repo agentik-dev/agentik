@@ -1,13 +1,15 @@
-"""`agentik update --dry-run` says what the run's installs would meet at the store: a takeover, a
+"""`agentik update --dry-run` says what the installs it plans would meet at the store: a takeover, a
 hold, or nothing. Each run has a temporary home and a copy of plugin/ that is no git checkout."""
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
+from agentik_harness import VERSION
 from tests.test_suite_plane import CLAUDE_STUB, SuitePlaneBase
 
 from agentik_core import activation, state_db
@@ -34,6 +36,7 @@ def moved(before, after):
 
 
 class UpdateStore(SuitePlaneBase):
+    pulls = "1"  # no source checkout is read
 
     def setUp(self):
         super().setUp()
@@ -45,8 +48,13 @@ class UpdateStore(SuitePlaneBase):
         self.placed = Path(self.bindir, "agentik-harness")
 
     def make_env(self, **extra):
-        return super().make_env(**dict({"PYTHONDONTWRITEBYTECODE": "1", "AGENTIK_PYTHON": sys.executable},
-                                       **extra))
+        return super().make_env(**dict({"PYTHONDONTWRITEBYTECODE": "1", "AGENTIK_PYTHON": sys.executable,
+                                        "AGENTIK_SKIP_SOURCE_PULL": self.pulls}, **extra))
+
+    def place(self):
+        """This version's harness command, placed while no store stands."""
+        rc, out, _ = self.run_exec(self.command, "install-cli")
+        self.assertEqual(rc, 0, out)
 
     def update(self, *args, host="agy"):
         return self.run_exec(self.command, "update", "--host", host, *args)
@@ -144,19 +152,68 @@ class UpdateStore(SuitePlaneBase):
         self.assertFalse(self.journal.exists())
 
     def test_the_tools_named(self):
-        """A plugin's update can bring its command's install, which the plan cannot hold yet."""
+        """Only the session's and the harness's installs read the store."""
         self.plugins("session", "decisions")
-        for name in ("session", "decisions"):
-            exe = Path(self.home, ".claude/plugins/cache/agentik", name, "1.0.0/bin/agentik-" + name)
-            subprocess.run([str(exe), "install-cli"], env=self.make_env(), check=True, timeout=30)
         self.schema3()
         self.assertRegex(self.dry("decisions", host="claude")[0], "^takeover: ")   # it places harness
-        self.store.rename(self.store.with_suffix(".aside"))
-        rc, out, _ = self.run_exec(self.command, "install-cli")
-        self.assertEqual(rc, 0, out)
-        self.store.with_suffix(".aside").rename(self.store)
-        self.assertRegex(self.dry("session", host="claude")[0], "^takeover: ")
-        self.assertIsNone(self.dry("decisions", host="claude")[0])
+        aside = self.store.parent.rename(self.store.parent.with_suffix(".aside"))
+        self.place()
+        aside.rename(self.store.parent)
+        self.assertRegex(self.dry("session", host="claude")[0], "^takeover: ")     # its command is not placed
+        self.assertIsNone(self.dry("decisions", host="claude")[0])                 # nor is this one's
+
+    def test_claude_lists_the_harness_and_no_install_is_planned(self):
+        Path(self.home, "versions.json").write_text(json.dumps({"harness@agentik": VERSION}), encoding="utf-8")
+        self.plugins("harness")
+        listed = Path(self.home, ".claude/plugins/marketplaces/agentik/.claude-plugin/marketplace.json")
+        listed.write_text(json.dumps({"name": "agentik", "plugins": [
+            {"name": "harness", "description": "Made up.", "source": "./plugins/harness"}]}), encoding="utf-8")
+        self.place()
+        for make in (self.schema3, self.schema2):
+            with self.subTest(make.__name__):
+                make()
+                before = snapshot(self.store.parent)
+                line, lines = self.dry(host="claude")
+                self.assertIsNone(line)
+                self.assertIn("harness@agentik", "\n".join(lines))
+                _, out, err = self.update("--yes", host="claude")
+                self.assertNotIn("activation", out + err)
+                self.assertFalse(self.journal.exists())
+                self.assertEqual(moved(before, snapshot(self.store.parent)), [])
+                shutil.rmtree(self.store.parent)
+
+    def checkout(self):
+        """A source checkout of the harness with a remote, named in the configuration."""
+        first, bare, top = (os.path.join(self.tmp, n) for n in ("first", "origin.git", "checkout"))
+        shutil.copytree(os.path.dirname(os.path.dirname(self.command)), os.path.join(first, "plugin"))
+        env = {"PATH": "/usr/bin:/bin", "HOME": self.tmp, "GIT_CONFIG_GLOBAL": "/dev/null",
+               "GIT_CONFIG_NOSYSTEM": "1"}
+        for args in (("init", "-q", "-b", "main", first), ("-C", first, "add", "-f", "--", "plugin"),
+                     ("-C", first, "-c", "user.name=Test", "-c", "user.email=test" + "@example.invalid",
+                      "commit", "-q", "-m", "a made-up start"),
+                     ("clone", "-q", "--bare", first, bare), ("clone", "-q", bare, top)):
+            subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args], env=env,
+                           check=True, timeout=30)
+        path = Path(self.config, "agentik", "config.yaml")
+        path.parent.mkdir(parents=True)
+        path.write_text("sources:\n  agentik-harness: %s\n" % top, encoding="utf-8")
+
+    def test_a_source_checkout_of_the_harness_with_no_claude(self):
+        """No name is typed and no plugin is listed, and the checkout's installer is planned."""
+        self.place()
+        self.checkout()
+        self.pulls = ""
+        for make, said in ((self.schema2, "held: "), (self.schema3, "takeover: ")):
+            with self.subTest(make.__name__):
+                make()
+                line, lines = self.dry()
+                self.assertTrue((line or "").startswith(said), line)
+                self.assertEqual(len([x for x in lines if x.endswith("agentik-harness install-cli")]), 1, lines)
+                _, out, err = self.update("--yes")
+                self.assertEqual(self.journal.exists(), make == self.schema3, out + err)
+                if make == self.schema2:
+                    self.assertIn(line[len(said):][:60], " ".join((out + err).split()))
+                    shutil.rmtree(self.store.parent)
 
     def test_a_blocked_run(self):
         """With no `claude` on PATH the run installs nothing, though it has a plugin to update."""

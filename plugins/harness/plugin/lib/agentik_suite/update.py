@@ -1455,13 +1455,10 @@ class Update:
         return 2
 
     def store_line(self, steps):
-        """What an install of this run would meet at the store, a takeover or a hold, else None.
-        Only the session's and the harness's installs read it: one the plan holds, or one that
-        their plugin's update can bring. A blocked run installs nothing."""
-        if any(s["state"] == "blocked" for s in self.prereqs):
-            return None
+        """What a planned install would meet at the store, a takeover or a hold; None for neither,
+        and where the plan installs neither the session nor the harness: no other reads the store."""
         programs = [os.path.basename(a) for s in self.runnable(steps) if s["command"].endswith(" install-cli")
-                    for a in shlex.split(s["command"])] + ["agentik-" + e["name"] for e in self.order]
+                    for a in shlex.split(s["command"])]
         try:
             from agentik_core import activation
             return activation.preview(self.env) if set(programs) & set(activation.CLIENTS) else None
