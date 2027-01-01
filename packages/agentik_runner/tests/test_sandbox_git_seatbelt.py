@@ -12,6 +12,7 @@ advance `refs/heads/work`, while direct appends, lock-file renames, `git config
 core.fsmonitor`, `git update-ref refs/heads/main` and `git tag` are refused.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -385,6 +386,77 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
                 self.assertEqual(res[first], "EPERM", res)
                 self.assertEqual(res["rename"], "EPERM", res)
                 self.assertEqual(_node_state(path), before[label])
+
+    def _quiet_ok(self, argv):
+        res = self._sandboxed(argv)
+        self.assertEqual((res.returncode, res.stderr.decode("utf-8", "replace")), (0, ""),
+                         " ".join(argv))
+        return res
+
+    def _change(self, name):
+        with open(os.path.join(self.wt, name), "w", encoding="utf-8") as fh:
+            fh.write(name + "\n")
+        self._quiet_ok(["git", "add", "--", name])
+
+    def _plant_loose_objects(self, prefix, count, salt):
+        """`count` loose blobs whose names start with `prefix`, written outside the profile,
+        so that `gc.auto=1` finds the store due (git counts the loose objects in one folder)."""
+        found, n = 0, 0
+        while found < count:
+            n += 1
+            body = ("due %s %d\n" % (salt, n)).encode()
+            if hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest().startswith(prefix):
+                out = subprocess.run(["git", "-C", self.wt, "hash-object", "-w", "--stdin"],
+                                     input=body, env=self.env, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, timeout=20, check=True)
+                self.assertTrue(out.stdout.decode().startswith(prefix))
+                found += 1
+
+    def test_r3_the_worker_still_works_behind_the_profile(self):
+        # Row s2-sandbox-parent-rename, brief 3 item 4: each at exit 0, nothing on stderr.
+        work = self._git(self.wt, "rev-parse", "refs/heads/work").strip()
+        self._change("a.txt")
+        self._quiet_ok(["git", "commit", "-q", "-m", "a"])
+        self.assertNotEqual(self._git(self.wt, "rev-parse", "refs/heads/work").strip(), work)
+
+        self._quiet_ok(["git", "switch", "-q", "-c", "topic"])
+        self._change("b.txt")
+        self._quiet_ok(["git", "commit", "-q", "-m", "b"])
+        self.assertEqual(self._git(self.wt, "rev-parse", "--abbrev-ref", "HEAD").strip(), "topic")
+
+        self._quiet_ok(["git", "switch", "-q", "--detach"])
+        detached = self._git(self.wt, "rev-parse", "HEAD").strip()
+        self._change("c.txt")
+        self._quiet_ok(["git", "commit", "-q", "-m", "c"])
+        self.assertNotEqual(self._git(self.wt, "rev-parse", "HEAD").strip(), detached)
+        self._quiet_ok(["git", "switch", "-q", "work"])
+
+        # Git's own maintenance, due and run in the foreground so that all it says is seen.
+        for key, value in (("gc.auto", "1"), ("gc.autoDetach", "false"),
+                           ("maintenance.autoDetach", "false")):
+            self._git(self.repo, "config", key, value)
+        packs = os.path.join(self.git_common, "objects", "pack")
+        self.assertFalse([f for f in os.listdir(packs) if f.endswith(".pack")])
+        self._plant_loose_objects("17", 2, "first")
+        before = self._git(self.wt, "rev-parse", "refs/heads/work").strip()
+        self._change("d.txt")
+        res = self._sandboxed(["git", "commit", "-q", "-m", "d"])
+        self.assertEqual(res.returncode, 0)
+        self.assertNotEqual(self._git(self.wt, "rev-parse", "refs/heads/work").strip(), before)
+        made = sorted(f for f in os.listdir(packs) if f.endswith(".pack"))
+        self.assertTrue(made, "git's own maintenance did not run")
+        # Measured, not cured here: the repack's server-info update writes `C/info/refs`,
+        # and `C/info` is denied since hq ADR 157. That one line is all it prints; the
+        # entries of brief 3 add none. With `repack.updateServerInfo=false` nothing is printed.
+        self.assertEqual(res.stderr.decode("utf-8", "replace"),
+                         "error: unable to update %s: Operation not permitted\n"
+                         % os.path.join(self.git_common, "info", "refs"))
+        self._git(self.repo, "config", "repack.updateServerInfo", "false")
+        self._plant_loose_objects("17", 2, "second")
+        self._change("e.txt")
+        self._quiet_ok(["git", "commit", "-q", "-m", "e"])
+        self.assertNotEqual(sorted(f for f in os.listdir(packs) if f.endswith(".pack")), made,
+                            "git's own maintenance did not run a second time")
 
     def test_r8_worker_add_and_commit_succeed_while_protected_git_entries_fail(self):
         # (a) git add and git commit on the worker's branch succeed and advance refs/heads/work.
