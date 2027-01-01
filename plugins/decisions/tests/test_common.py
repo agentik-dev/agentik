@@ -242,9 +242,11 @@ class RollBack(Hermetic):
         with contextlib.ExitStack() as stack:
             for patch in patches:
                 stack.enter_context(patch)
+            self.raised = None
             try:
                 common.commit_texts(texts, journal=journal_path)
-            except Refusal as exc:
+            except Refusal as exc:  # fix 1 R1: a PartWritten is caught as a Refusal
+                self.raised = exc
                 return str(exc)
         return None
 
@@ -261,6 +263,8 @@ class RollBack(Hermetic):
         mode, and with a journal leaves it naming a write the repair can complete."""
         self.assertIsNotNone(said)
         self.assertIn(": unwritable: ", said)
+        # fix 1 R1: a PartWritten where a file holds the new text or is missing, only there
+        self.assertEqual(isinstance(self.raised, common.PartWritten), PART_WAY in said, said)
         listing = set(os.listdir(folder))
         for name, old in self.OLD.items():
             path = os.path.join(folder, name)

@@ -52,6 +52,11 @@ class Refusal(Exception):
     """A usage error, an unreadable file or a verb's refusal: exit 2."""
 
 
+class PartWritten(Refusal):
+    """Row 283 fix 1 R1: a write refused after its rollback left a file holding the new text,
+    or missing; its words say which. A caller says no "nothing written" after it."""
+
+
 def bounded(argv, timeout, **kwargs) -> tuple[int, str]:
     """(returncode, stdout) of `argv`, killed as a process group past `timeout`.
 
@@ -836,7 +841,7 @@ def _rolled_back(said, targets, temps, replaced, backups, journaled=None):
     else:
         tail = ("; %s names the write, `%s` completes it, and every other write is refused "
                 "until then" % (journaled[0], _repair()))
-    raise Refusal("%s; the rollback failed part-way: %s; remove each kept copy by hand once it "
+    raise PartWritten("%s; the rollback failed part-way: %s; remove each kept copy by hand once it "
                   "is not needed%s" % (said, "; ".join(held), tail))
 
 
