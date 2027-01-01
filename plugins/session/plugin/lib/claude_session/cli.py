@@ -1101,7 +1101,11 @@ def cmd_charter(args) -> int:
             _die(f"charter open: this session's record names {holds}, still open (no exit "
                  f"line); close it first (charter close {holds}), open in a worktree of your "
                  "own, or take the record on purpose with charter open --replace", 2)
+        # design/71 section 5: under --wake-work the file says which launch of which chain
+        # opened it last, and another chain's is not adopted.
         mark = _chain_mark(d)
+        if mark and path is not None and not _adopt_marked(path, mark):
+            path = None
         if path is None:
             rc, top = gitinfo._git(cwd, "rev-parse", "--show-toplevel")
             rc2, head = gitinfo._git(cwd, "rev-parse", "--short", "HEAD")
@@ -1940,6 +1944,11 @@ def _chain_mark(d) -> str | None:
         return None
     from . import codex_work
     return codex_work.mark(os.environ, d)
+
+
+def _adopt_marked(path, mark) -> bool:
+    from . import codex_work
+    return codex_work.adopt(path, mark)
 
 
 def _keep_charter(path, args) -> None:

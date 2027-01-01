@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -40,6 +41,8 @@ _READY = re.compile(r"READY:")
 _MARKUP = re.compile(r"(?:[\s>*_`~+:.-]|\d+[.)]\s)*")
 _RESPAWN = re.compile(r"RESPAWN\b", re.IGNORECASE)
 _JOB = re.compile(r"(?<![\w-])\d{8}-\d{6}-[1-9]\d{0,11}(?![\w-])")          # as gate.ID
+_ROW = re.compile(r" {0,3}\|")
+_CHAIN = re.compile(r" {0,3}\|[ \t]*chain[ \t]*\|[ \t]*([0-9a-f]{12}) ([0-9a-f]{16})[ \t]*\|\s*\Z")
 _LINE = re.compile(r"(?<![\w-])[0-9a-f]{12}(?![\w-])")                      # as lines.ID
 
 
@@ -105,6 +108,64 @@ def mark(env, directory) -> str | None:
         return " ".join(_mark(home, launch)) if codex_wake.enabled(env, cwd, thread) else None
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
         return None
+
+
+def _table(text) -> tuple:
+    """(the lines of `text`, the numbers of the rows of the table right under its title). No
+    rows where the first line that is not blank is no charter's title, or the next one begins no
+    table; so none from prose, a fence or a second table."""
+    lines = (text or "").split("\n")
+    at = [i for i, line in enumerate(lines) if line.strip()][:2]
+    if len(at) < 2 or not charter.TITLE_RE.match(lines[at[0]].rstrip()):
+        return lines, range(0)
+    end = at[1]
+    while end < len(lines) and _ROW.match(lines[end]):
+        end += 1
+    rule = lines[at[1] + 1] if end - at[1] > 1 else ""
+    if "-" not in rule or set(rule.strip()) - set("| :-"):
+        return lines, range(0)
+    return lines, range(at[1] + 2, end)
+
+
+def _marks(text) -> list:
+    """The (chain, launch) of each `chain` row in that table: one for a charter that is marked."""
+    lines, rows = _table(text)
+    return [m.groups() for i in rows if (m := _CHAIN.match(lines[i]))]
+
+
+def _text(path) -> str | None:
+    """A charter's text; None where it is a link, no regular file in bounds, or no UTF-8."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        return charter._read_regular(path)[0].decode("utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def adopt(path, value) -> bool:
+    """`charter open --continue` of the charter at `path`, for the launch whose mark is `value`
+    (fix brief 6, item 2): its `chain` row is set, and the rest keeps its bytes. False, with
+    nothing written, where it holds another chain's mark or more than one: open a new charter.
+    One with no table under its title, or that cannot be written, is adopted with no new mark."""
+    text = _text(path)
+    marks, chain = _marks(text), value.split()[0]
+    if len(marks) > 1 or marks and marks[0][0] != chain:
+        return False
+    lines, rows = _table(text)
+    if rows:
+        row = f"| chain | {value} |" + ("\r" if lines[rows.start - 1].endswith("\r") else "")
+        held = next((i for i in rows if _CHAIN.match(lines[i])), None)
+        if held is not None:
+            lines[held] = row
+        else:
+            if rows.stop == len(lines):             # the table ends the file, with no newline
+                lines[-1], row = lines[-1] + row[len(row.rstrip("\r")):], row.rstrip("\r")
+            lines.insert(rows.stop, row)
+        if (new := "\n".join(lines)) != text:
+            with suppress(OSError):
+                Path(path).write_bytes(new.encode("utf-8"))
+    return True
 
 
 def keep(env, path):

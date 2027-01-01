@@ -182,6 +182,112 @@ def test_a_marked_charter_checks_as_a_plain_one(first, capsys):
     assert "chain" not in "".join(capsys.readouterr())
 
 
+OTHERS = {"a helper's mark": {"CLAUDE_SESSION_HELPER": "1"},
+          "a helper's thread": {"CODEX_THREAD_ID": T2},
+          "a thread with no record": {"CODEX_THREAD_ID": T2},
+          "no thread": {"CODEX_THREAD_ID": ""},
+          "a Claude Code session": {"CLAUDE_CODE_SESSION_ID": T2},
+          "an earlier launch": {codex_wake.LAUNCH_VAR: "0" * 64},
+          "an earlier generation": {"AGENTIK_CHAIN_GEN": "2"},
+          "no launch": {codex_wake.LAUNCH_VAR: ""}}
+
+
+# ---- `--continue` (item 2) ---------------------------------------------------------------------
+
+def adopts(s, capsys, **more):
+    """`charter open --continue`: (whether it took the day's newest, that one's text before and
+    after, its error stream)."""
+    newest = charter.newest_today(s.dir)
+    before = text(newest)
+    s.open("--continue", **more)
+    path, err = printed(capsys, s.cwd)
+    return path == os.path.join(s.cwd, charter.DEFAULT_DIR, newest.name), before, text(newest), err
+
+
+def test_continue_sets_the_row_of_this_chains_charter_to_this_launch(first, capsys):
+    first.open()
+    f = printed(capsys, first.cwd)[0]
+    acts(f, "READY: build the parser")
+    relaunched(first)
+    same, before, after, err = adopts(first, capsys)
+    row = f"| chain | {codex_work.mark(first.child(), first.dir)} |\n"
+    assert same and not err and before != after
+    assert after == ROW.sub(row, before) and len(os.listdir(first.dir)) == 1
+    was = os.stat(f).st_mtime_ns
+    same, _, again, _ = adopts(first, capsys)               # a second time writes nothing
+    assert same and again == after and os.stat(f).st_mtime_ns == was
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("rest", ["\n## Next act\n\nREADY: a\x0cb\u2028c  \n\n\n", "", None],
+                         ids=["more", "table last", "no last newline"])
+def test_continue_gives_a_charter_with_no_mark_one_row(first, capsys, end, rest):
+    head = "# Sitting {d}-1: made up\n\n| item | value |\n|---|---|\n| goal | made up |"
+    was = (head.format(d=charter.today()) + ("" if rest is None else "\n" + rest)).replace("\n", end)
+    f = first.dir / f"{charter.today()}-1.md"
+    f.write_bytes(was.encode())
+    os.chmod(f, 0o640)
+    same, _, after, err = adopts(first, capsys)
+    assert same and not err and stat.S_IMODE(f.stat().st_mode) == 0o640
+    row = f"| chain | {codex_work.mark(first.child(), first.dir)} |"
+    if rest is None:
+        assert after == was + end + row
+    else:
+        goal = f"| goal | made up |{end}"
+        assert after == was.replace(goal, goal + row + end)
+
+
+@pytest.mark.parametrize("how", ["another chain's", "two marks"])
+def test_continue_leaves_another_chains_charter_and_opens_its_own(two, plain, capsys, how):
+    a, b = First(two[0]), First(two[0], "beta-codex", T2)
+    b.open(goal="the lexer")
+    hers, _ = printed(capsys, b.cwd)
+    mark = f"| chain | {codex_work.mark(a.child(), a.dir)} |\n"
+    if how == "two marks":
+        both = text(hers).replace("| agents | 0 |\n", "| agents | 0 |\n" + mark)
+        with open(hers, "w", encoding="utf-8") as f:
+            f.write(both)
+    was = text(hers)
+    a.open("--continue")
+    mine, err = printed(capsys, a.cwd)
+    assert mine != hers and not err and text(hers) == was and len(os.listdir(a.dir)) == 2
+    assert ROW.search(text(mine)).group() == mark
+
+
+@pytest.mark.parametrize("how", ["no table", "prose before the table", "a link", "no write"])
+def test_continue_adopts_as_before_where_the_row_has_no_place(first, capsys, how):
+    table = "| item | value |\n|---|---|\n| goal | x |\n"
+    was = f"# Sitting {charter.today()}-1: made up\n\n" + {
+        "no table": "words\n", "prose before the table": "words\n\n" + table}.get(how, table)
+    f = first.dir / f"{charter.today()}-1.md"
+    f.write_text(was)
+    if how == "a link":
+        os.rename(f, first.dir / "kept")
+        f.symlink_to("kept")
+    elif how == "no write":
+        os.chmod(f, 0o400)
+    same, _, after, err = adopts(first, capsys)
+    assert same and after == was and not err
+
+
+@pytest.mark.parametrize("how", ["no flag", "wake.codex off", *OTHERS])
+def test_continue_elsewhere_writes_nothing_to_the_file(first, capsys, monkeypatch, how):
+    first.open()
+    f = printed(capsys, first.cwd)[0]
+    relaunched(first)
+    more = dict(OTHERS.get(how, {}))
+    if how == "no flag":
+        del first.doc["wake_work"]
+        (first.home / "launch.json").write_text(json.dumps(first.doc))
+    elif how == "wake.codex off":
+        monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
+    elif how == "an earlier generation":
+        more["AGENTIK_CHAIN_GEN"] = "1"
+    at = os.stat(f).st_mtime_ns
+    same, was, after, err = adopts(first, capsys, **more)
+    assert same and after == was and os.stat(f).st_mtime_ns == at and not err
+
+
 # ---- what is kept, and for whom ---------------------------------------------------------------
 
 def test_the_path_is_kept_in_the_chains_home_alone_and_owner_only(first, capsys):
@@ -218,16 +324,6 @@ def test_a_path_kept_by_an_earlier_generation_gives_way_to_the_handoffs(first, c
     _handed(first, f"{charter.DEFAULT_DIR}/2026-12-31-9.md")
     assert first.act().startswith("WAITING")
     assert first.poll(after=HALF) is None and not first.fx.queued
-
-
-OTHERS = {"a helper's mark": {"CLAUDE_SESSION_HELPER": "1"},
-          "a helper's thread": {"CODEX_THREAD_ID": T2},
-          "a thread with no record": {"CODEX_THREAD_ID": T2},
-          "no thread": {"CODEX_THREAD_ID": ""},
-          "a Claude Code session": {"CLAUDE_CODE_SESSION_ID": T2},
-          "an earlier launch": {codex_wake.LAUNCH_VAR: "0" * 64},
-          "an earlier generation": {"AGENTIK_CHAIN_GEN": "2"},
-          "no launch": {codex_wake.LAUNCH_VAR: ""}}
 
 
 @pytest.mark.parametrize("how", ["no flag", "a torn launch", "wake.codex off", *OTHERS])
