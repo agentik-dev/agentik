@@ -510,6 +510,40 @@ def test_a_second_copy_with_no_hook_after_an_accepted_one(sup, two):
     assert sup.poll(at=t + 700) is None and len(sup.fx.queued) == 2
 
 
+def unshow_stand_in(root, checkout, lid):
+    """`lines.unshow` as brief 13 words it, for a line taken and not opened."""
+    b = lines.box(root, checkout)
+    return bool((b / lines.TAKEN / f"{lid}.json").exists()
+                and lines._move(b / lines.TAKEN / f"{lid}.json", b))
+
+
+@pytest.mark.parametrize("unshow", ["the product's", "a stand-in"])
+@pytest.mark.parametrize("then", ["nothing", "closed"])
+def test_an_accepted_wake_whose_turn_ended_in_an_error(sup, two, monkeypatch, unshow, then):
+    """Item 6, live run 3: nothing was done with its line, so the same idle session is woken for it
+    again, ten minutes on, by the marker the supervisor writes."""
+    if unshow == "a stand-in":
+        monkeypatch.setattr(lines, "unshow", unshow_stand_in, raising=False)
+    elif not hasattr(lines, "unshow"):
+        pytest.skip("lines.unshow is brief 13's, in another branch")
+    a, b = two
+    lid = send(b, a)
+    assert sup.poll()
+    accept(sup, "w-1")
+    take(a, lid)
+    if then == "closed":
+        assert lines.close(state(), str(a.resolve()), lid, "done")[1] is None
+    woken(sup, "w-1", "error")
+    assert sup.poll() == "the wake was accepted"
+    now = sup.record.last["at"]
+    if then == "closed":
+        assert sup.poll(at=now + 601) is None and used(sup) == {lid} and not sup.offers.deaf
+        return
+    assert "error" in sup.poll(at=now + 1) and used(sup) == set() and not sup.offers.deaf
+    assert sup.poll(at=now + 599) is None and len(sup.fx.queued) == 1
+    assert sup.poll(at=now + 601) and sup.sent()["ids"] == [lid] and sup.sent()["turn"] == "w-1"
+
+
 def let_through(sup, turn="turn-8", how="clean"):
     """The record of a turn the wake out began with no word of its hook."""
     sup.record.end(turn, how, sup.sent()["digest"])

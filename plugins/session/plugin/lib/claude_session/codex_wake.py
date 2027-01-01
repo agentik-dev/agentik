@@ -508,6 +508,9 @@ class Offers:
             took, done = self.took, self._found(chain.home, ACCEPTED) or {}
             if took and took["digest"] == turn["wake"] and done.get("began") in (None, turn["turn"]):
                 took["over"] = True
+                if turn["how"] == "error" and self._undone(chain, took):
+                    self.took = None
+                    return "the woken turn ended in an error; its line is given back"
                 continue
             self.deaf, said = True, "the wake reached Codex with no acceptance: a hook failed. "
             if self.sent is not None and self.sent["digest"] == turn["wake"]:
@@ -520,6 +523,18 @@ class Offers:
             self.took, self.deaf = None, True
             return "the woken turn was not shown its line; the line is given back. " + DEAF
         return None
+
+    def _undone(self, chain, sent) -> bool:
+        """An accepted wake whose turn ended in an error did nothing with the line it was shown
+        (live run 3): the line waits again, where nobody opened or closed it since."""
+        from . import lines
+        unshow, back = getattr(lines, "unshow", None), False
+        with suppress(OSError, ValueError, RecursionError):
+            for lid in sent["ids"] if unshow else ():
+                back = unshow(chain.state, sent["checkout"], lid) or back
+        if back:
+            self._give_back(chain, sent)
+        return back
 
     def _waits(self, chain, sent, now) -> bool:
         """Whether the line of the offer `sent` waits to be shown, asked as a wake asks."""
