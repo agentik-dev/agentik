@@ -360,6 +360,17 @@ def old_store_way(env, record=None, path=None):
             "then run install-cli again" % _aside(path))
 
 
+def record_fault(env, record, path):
+    """Why an activation record is not a closed and good one for the store `path` in this home, or
+    None where it is: the one test, for an install and for activate-store alike."""
+    home = str(Path(env["HOME"]).resolve())
+    return ("is %s" % record.get("status") if record.get("status") != "closed" else
+            "is for the store %s" % record.get("db") if record.get("db") != path else
+            "is for the home %s" % record.get("home") if record.get("home") != home else
+            "is incomplete" if (record.get("marks") or [None])[-1] not in (
+                ["activate", 7, "after"], TAKEN) else None)
+
+
 def _judge(env, explicit):
     """None where nothing holds an install, else the store it may take over. Writes nothing."""
     if not env.get("HOME"):
@@ -391,11 +402,7 @@ def _judge(env, explicit):
         raise Held("activation needs a store, and %s is no regular file; move %s aside, %s"
                    % (path, path, again))
     if record:
-        home = str(Path(env["HOME"]).resolve())
-        wrong = ("is for the store %s" % record.get("db") if record.get("db") != path else
-                 "is for the home %s" % record.get("home") if record.get("home") != home else
-                 "is incomplete" if (record.get("marks") or [None])[-1] not in (
-                     ["activate", 7, "after"], TAKEN) else None)
+        wrong = record_fault(env, record, path)
         if wrong:
             raise Held("the activation record %s %s, and the store in use is %s; move %s aside, %s"
                        % (where, wrong, path, where, again))

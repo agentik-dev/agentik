@@ -766,11 +766,123 @@ class Store(unittest.TestCase):
                 self.assertEqual(self.m.db.version(other), 2)
                 self.assertFalse(self.journal.exists())
 
-    def test_a_schema_three_store_is_an_installs_to_take_over(self):
+    TAKES_OVER = "run install-cli, which takes a schema 3 store over"
+
+    def words_at_three(self, db):
+        """`activate-store --db db` as the owner runs it: its exit code and what it prints."""
+        with mock.patch.object(self.m.Activation, "ancestry_check", return_value=self.new), \
+                mock.patch.object(self.m.Activation, "idle"), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = self.m.main(["--db", str(db), "--market", "example"])
+        return rc, err.getvalue()
+
+    def standing(self, *stores):
+        """The record, each store's folder and the launchers, to the byte. A WAL store's `-shm` is
+        SQLite's shared index of it, which any reader writes, and is left out."""
+        return ([{k: v for k, v in files(Path(p).parent).items() if not k.name.endswith("-shm")}
+                 for p in stores],
+                self.journal.read_bytes() if self.journal.exists() else None, self.clients())
+
+    def at_three(self):
+        """The environment's store made at schema 3 beside clients at schema 3."""
         self.db.parent.mkdir(parents=True)
         self.m.db.open(self.db, create=True).close()
-        with self.assertRaisesRegex(ValueError, "at schema 3; run install-cli.*%s aside" % self.journal):
+        for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
+            write(lib / self.m.LIBRARY, "SCHEMA_VERSION = 3\n")
+
+    def test_another_store_at_schema_three_has_nothing_to_do(self):
+        """Review 1 of batch 0101-2, F1, row 1: `--db` on another store at schema 3, beside the
+        environment's activated store, names no record and no install, and changes nothing."""
+        self.make_store()
+        before = self.clients()
+        self.a.forward()
+        other = self.home / "elsewhere/other.db"
+        other.parent.mkdir(parents=True)
+        self.m.db.open(other, create=True).close()
+        kept = self.standing(self.db, other)
+        rc, words = self.words_at_three(other)
+        self.assertEqual(rc, 1, words)
+        self.assertIn("%s is at schema 3 already and is not the environment's store, so this script "
+                      "has nothing to do for it" % other, words)
+        for told in ("install", "journal", "aside", "--rollback"):
+            self.assertNotIn(told, words)
+        self.assertEqual(self.standing(self.db, other), kept)
+        self.a.record = {"marks": []}
+        self.a.rollback()                                   # the activation is still its own
+        self.assertEqual(self.data()["status"], "rolled-back")
+        self.assertEqual(self.m.db.version(self.db), 2)
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            self.assertEqual(self.m.db.digest(c), self.before)
+        self.assertEqual(self.clients(), before)
+
+    def test_a_completed_activation_has_nothing_to_do(self):
+        """Row 3, by an activation: run again after it closed, its backup beside the store."""
+        self.make_store()
+        before = self.clients()
+        self.a.forward()
+        kept = self.standing(self.db)
+        for db in (self.db, self.db.parent / "../agentik/state.db"):
+            with self.subTest(db=db):
+                rc, words = self.words_at_three(db)
+                self.assertEqual(rc, 1, words)
+                self.assertIn("%s is at schema 3 and its activation is complete, there is nothing "
+                              "to do" % Path(db).absolute(), words)
+                for told in ("install", "journal", "aside", "--rollback"):
+                    self.assertNotIn(told, words)
+                self.assertEqual(self.standing(self.db), kept)
+        self.a.record = {"marks": []}
+        self.a.rollback()
+        self.assertEqual(self.m.db.version(self.db), 2)
+        self.assertEqual(self.clients(), before)
+
+    def test_a_taken_over_store_has_nothing_to_do(self):
+        """Row 3, by an install's takeover; the same store by a hard link is the same store."""
+        self.at_three()
+        self.m.activation.require(os.environ, explicit=True)
+        self.assertEqual(self.data()["marks"], [self.m.activation.TAKEN])
+        link = self.home / "elsewhere/state.db"
+        link.parent.mkdir(parents=True)
+        os.link(self.db, link)
+        kept = self.standing(self.db)
+        for db in (self.db, link):
+            with self.subTest(db=db):
+                rc, words = self.words_at_three(db)
+                self.assertEqual(rc, 1, words)
+                self.assertIn("%s is at schema 3 and its activation is complete, there is nothing "
+                              "to do" % db, words)
+                for told in ("install", "journal", "aside", "--rollback"):
+                    self.assertNotIn(told, words)
+                self.assertEqual(self.standing(self.db), kept)
+        with self.assertRaisesRegex(ValueError, "no activation to roll back"):
+            self.a.rollback()
+        self.assertEqual(self.standing(self.db), kept)
+
+    def test_any_other_record_is_moved_aside_for_the_install(self):
+        """Row 4: a record that install-cli holds on is named, as before this round."""
+        self.at_three()
+        self.m.activation.require(os.environ, explicit=True)
+        good = self.data()
+        for name, change in (("rolled back", dict(status="rolled-back")),
+                             ("another store", dict(db=str(self.home / "elsewhere/other.db"))),
+                             ("another home", dict(home=str(self.root))),
+                             ("incomplete", dict(marks=[["activate", 6, "after"]]))):
+            with self.subTest(name):
+                self.journal.write_text(json.dumps(dict(good, **change)))
+                self.assertIsNotNone(self.m.activation.hold(os.environ, explicit=True))
+                rc, words = self.words_at_three(self.db)
+                self.assertEqual(rc, 1, words)
+                self.assertIn("at schema 3; %s, after moving any activation record at %s aside"
+                              % (self.TAKES_OVER, self.journal), words)
+
+    def test_a_schema_three_store_is_an_installs_to_take_over(self):
+        """Row 2: the environment's store at schema 3 with no record names the install alone."""
+        self.db.parent.mkdir(parents=True)
+        self.m.db.open(self.db, create=True).close()
+        with self.assertRaisesRegex(ValueError, "at schema 3; %s$" % self.TAKES_OVER):
             self.a.forward()
+        rc, words = self.words_at_three(self.db)
+        self.assertEqual(rc, 1, words)
+        self.assertNotIn("journal", words)
         self.assertFalse(self.journal.exists())
         for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
             write(lib / self.m.LIBRARY, "SCHEMA_VERSION = 3\n")

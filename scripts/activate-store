@@ -217,7 +217,8 @@ class Activation:
         if market["name"] != self.market:
             raise ValueError("use the checked marketplace " + market["name"])
         self.idle()
-        if (activation.read(os.environ) or {}).get("status") == "open":
+        record = activation.read(os.environ)
+        if (record or {}).get("status") == "open":
             raise ValueError("open activation, run scripts/activate-store --rollback")
         if not self.path:
             # A checkout must never infer the default. Only the matching staged
@@ -234,22 +235,37 @@ class Activation:
             raise ValueError("store overlaps activation journal")
         if self.path.is_symlink():
             raise ValueError("use the real store path")
+        # Before the backup's folder is checked: a store past schema 2 is given no backup, and a
+        # completed activation leaves its own beside the store.
+        previous = db.version(self.path) if self.path.exists() else None
+        if previous == 3:
+            raise ValueError(self.at_three(record))
+        if previous not in (None, 2):
+            raise ValueError("expected schema 2 or absent store, and %s is at schema %d; %s, or use "
+                             "the release that wrote it"
+                             % (self.path, previous, activation._aside(self.path)))
         self.backup = Path(str(self.path) + ".pre-schema3.bak")
         if self.path.parent.exists():
             db._backup_folder(self.backup)
         else:
             parent = next(p for p in self.path.parents if p.exists())
             db._backup_folder(parent / self.backup.name)
-        previous = db.version(self.path) if self.path.exists() else None
-        if previous not in (None, 2):
-            raise ValueError(
-                "expected schema 2 or absent store, and %s is at schema %d; " % (self.path, previous)
-                + ("run install-cli, which takes a schema 3 store over, after moving any activation "
-                   "record at %s aside" % activation.journal(os.environ) if previous == 3 else
-                   activation._aside(self.path) + ", or use the release that wrote it"))
         self.record.update(db=str(self.path), previous=previous, commit=commit,
                            id=secrets.token_hex(12), home=str(self.home))
         self.clients()
+
+    def at_three(self, record):
+        """The one way on for a store at schema 3, by whose store it is and the record beside it."""
+        own = activation.store_path(os.environ)
+        if not activation.same_store(self.path, own):
+            return ("%s is at schema 3 already and is not the environment's store, so this script "
+                    "has nothing to do for it" % self.path)
+        if record and not activation.record_fault(os.environ, record, own):
+            return "%s is at schema 3 and its activation is complete, there is nothing to do" % self.path
+        return ("expected schema 2 or absent store, and %s is at schema 3; run install-cli, which "
+                "takes a schema 3 store over" % self.path
+                + (", after moving any activation record at %s aside" % activation.journal(os.environ)
+                   if record else ""))
 
     def verify_sources(self):
         commit = self.record["commit"]
