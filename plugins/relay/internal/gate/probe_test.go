@@ -30,7 +30,7 @@ func (s prefixShell) Run(dir, line string, timeout time.Duration) (int, string, 
 	return s.Shell.Run(dir, line, timeout)
 }
 
-func isProbe(line string) bool { return strings.Contains(line, "make -n check") }
+func isProbe(line string) bool { return strings.Contains(line, "make -n MAKEFLAGS=n check") }
 
 // probes counts the verify probes in lines.
 func probes(lines []string) int {
@@ -133,6 +133,11 @@ func TestProbe_EveryErrorRefused(t *testing.T) {
 		{name: "a missing prerequisite of check", makefile: "check: gen.txt ; @exit 3\n", want: []string{"exit 2: ", "gen.txt", "needed by"}},
 		{name: "a missing prerequisite of check under -k", makefile: keepGoing + "check: gen.txt ; @exit 3\n", want: []string{"exit 2: ", "gen.txt", "needed by"}},
 		{name: "a missing include under -k", makefile: keepGoing + "include local.mk\n" + redCheck, want: []string{"exit 2: ", "local.mk"}},
+		{name: "a missing include and no check under -k", makefile: keepGoing + "include local.mk\nall: ; @true\n", want: []string{"exit 2: ", "local.mk"}},
+		{name: "a missing include and no check under --keep-going", makefile: "MAKEFLAGS += --keep-going\ninclude local.mk\nall: ; @true\n", want: []string{"exit 2: ", "local.mk"}},
+		{name: "an include whose rule fails, no check, under -k", makefile: keepGoing + "include gen.mk\ngen.mk: ; @exit 4\n", want: []string{"exit 2: ", "[gen.mk] Error 4"}},
+		{name: "an include whose rule fails, no check, under --keep-going", makefile: "MAKEFLAGS += --keep-going\ninclude gen.mk\ngen.mk: ; @exit 4\n", want: []string{"exit 2: ", "[gen.mk] Error 4"}},
+		{name: "a missing include and no check under -k from an include", makefile: "include common.mk\ninclude local.mk\nall: ; @true\n", main: func(root string) { write(t, root, "common.mk", keepGoing) }, want: []string{"exit 2: ", "local.mk"}},
 		{name: "no make on the PATH", makefile: redCheck, prefix: "PATH=/nonexistent; ", want: []string{"exit 127: ", "make"}},
 		{name: "126", makefile: redCheck, prefix: "make() { return 126; }; ", want: []string{"exit 126: no output"}},
 		{name: "128", makefile: redCheck, prefix: "make() { return 128; }; ", want: []string{"exit 128: no output"}},
@@ -194,7 +199,8 @@ const keepGoing = "MAKEFLAGS += -k\n"
 // TestProbe_NoneMergesAsMain: no makefile, one with no `check` (3.81's
 // words, the machine's make), no makefile and no make, `verify` empty, and
 // no `check` under a makefile's -k or --keep-going, its own or from an
-// include, each merge as main merges them, their ledger line what it was.
+// include, and no `check` beside an absent `-include`, with and without
+// -k, each merge as main merges them, their ledger line what it was.
 func TestProbe_NoneMergesAsMain(t *testing.T) {
 	if _, err := exec.LookPath("make"); err != nil {
 		t.Skip("no make")
@@ -211,6 +217,8 @@ func TestProbe_NoneMergesAsMain(t *testing.T) {
 		{"no check target, MAKEFLAGS += -k", keepGoing + "all: ; @true\n", "", "auto", nil},
 		{"no check target, MAKEFLAGS += --keep-going", "MAKEFLAGS += --keep-going\nall: ; @true\n", "", "auto", nil},
 		{"no check target, -k from an include", "include common.mk\nall: ; @true\n", "", "auto", common},
+		{"no check target, an optional include absent", "-include gen.mk\nall: ; @true\n", "", "auto", nil},
+		{"no check target, an optional include absent, under -k", keepGoing + "-include gen.mk\nall: ; @true\n", "", "auto", nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newProbeWorld(t, c.makefile, c.prefix, c.main)
@@ -238,6 +246,26 @@ func TestProbe_KeepGoingRedCheckRefused(t *testing.T) {
 	}
 	sha, err := MergeIfGreen(w.fx, w.root, w.g, "a1", "auto")
 	w.untouched(t, sha, err, "aborted", `verify exit 2, last "make: *** [check] Error 3"`)
+}
+
+// TestProbe_MakeflagsAnswersKept: other flags in a makefile's MAKEFLAGS
+// give the answers they gave before the probe's command-line MAKEFLAGS:
+// none with no `check`, and `make check`, red, with one whose recipe fails.
+func TestProbe_MakeflagsAnswersKept(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("no make")
+	}
+	for _, f := range []string{"-rR", "-s", "-j4", "--warn-undefined-variables"} {
+		t.Run(f, func(t *testing.T) {
+			mf := "MAKEFLAGS += " + f + "\n"
+			if v := newProbeWorld(t, mf+"all: ; @true\n", "", nil).gateVerify(); v.Status != relay.CheckSkipped {
+				t.Errorf("no check: the gate's verify %s %q; want skipped", v.Status, v.BranchLast)
+			}
+			if v := newProbeWorld(t, mf+redCheck, "", nil).gateVerify(); v.Status != relay.CheckRed || v.Name != "make check" {
+				t.Errorf("a red check: the gate's verify %s %q %q; want make check red", v.Status, v.Name, v.BranchLast)
+			}
+		})
+	}
 }
 
 // TestProbe_PlanKnowsTheLine (review 1's TestRev1_PlanKnowsTheLine, as it

@@ -851,20 +851,25 @@ func verifyRowProblem(r queue.Row) string {
 // the first makefile make reads, in its order; make's stderr, in the C
 // locale, is its last line. Its own words: `relay: no makefile`, or that
 // the makefile cannot be read (make 3.81 reads an unreadable one as none).
+// MAKEFLAGS=n on make's command line keeps a makefile's own `MAKEFLAGS +=
+// -k` from taking effect, so make stops at a missing include and names it
+// rather than going on to say it has no rule for check (review 2's F1).
 const verifyProbe = `for f in GNUmakefile makefile Makefile; do if [ -e "$f" ] || [ -L "$f" ]; then ` +
 	`[ -r "$f" ] || { echo "relay: $f cannot be read"; exit 3; }; ` +
-	`LC_ALL=C make -n check 2>&1 >/dev/null; exit $?; fi; done; echo "` + noMakefile + `"; exit 3`
+	`LC_ALL=C make -n MAKEFLAGS=n check 2>&1 >/dev/null; exit $?; fi; done; echo "` + noMakefile + `"; exit 3`
 
 // noMakefile is verifyProbe's last line, exit 3, where the root holds no
 // makefile by the names make reads.
 const noMakefile = "relay: no makefile"
 
 // noCheckRule is make's last line where it has no rule for the target
-// `check` itself, exit 2, in GNU make 3.81's quoting and in make 4's, with
-// `  Stop.` or, where a makefile sets -k or --keep-going, ending at check's
-// full stop. A prerequisite of check ("needed by") or an include is
-// another target.
-var noCheckRule = regexp.MustCompile("^[^ ]*make(\\[[0-9]+\\])?: \\*\\*\\* No rule to make target [`']check'\\.(  Stop\\.)?$")
+// `check` itself, exit 2, in GNU make 3.81's quoting and in make 4's. A
+// prerequisite of check ("needed by") or an include is another target. It
+// ends in `  Stop.`: a make that kept -k in spite of verifyProbe's
+// MAKEFLAGS ends the line at check's full stop, perhaps past a missing
+// include that holds check, so that line is no answer and the merge is
+// refused, never let through unverified.
+var noCheckRule = regexp.MustCompile("^[^ ]*make(\\[[0-9]+\\])?: \\*\\*\\* No rule to make target [`']check'\\.  Stop\\.$")
 
 // probeAnswer is verifyProbe's answer for its exit and last line: `make
 // check` on exit 0, none ("") where no makefile or no rule for check was

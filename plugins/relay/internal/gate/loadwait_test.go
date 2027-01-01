@@ -205,7 +205,7 @@ type probeExits struct {
 }
 
 func (s probeExits) Run(dir, line string, timeout time.Duration) (int, string, error) {
-	if strings.Contains(line, "make -n check") {
+	if isProbe(line) {
 		return s.exit, "", nil
 	}
 	return s.Shell.Run(dir, line, timeout)

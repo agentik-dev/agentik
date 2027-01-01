@@ -18,9 +18,10 @@ const (
 // TestProbe_NoneIsShown (row 282, fix 1 item 1): `verify: auto` has three
 // answers. `make check` where the probe exits 0; none where the root holds
 // no makefile or make says it has no rule for `check` itself, in either
-// quoting, with `  Stop.` or without it (make's words under -k); every
-// other end is an error naming the exit and make's last
-// line, never a repository without a verify line.
+// quoting; every other end is an error naming the exit and make's last
+// line, never a repository without a verify line. The line with no
+// `  Stop.` is a make that kept a makefile's -k (review 2's F1) and
+// may have gone on past a missing include: no answer.
 func TestProbe_NoneIsShown(t *testing.T) {
 	for _, c := range []struct {
 		name, last string
@@ -33,8 +34,8 @@ func TestProbe_NoneIsShown(t *testing.T) {
 		{name: "no rule for check, make 3.81", exit: 2, last: noRule381},
 		{name: "no rule for check, make 4", exit: 2, last: noRule4},
 		{name: "no rule for check, gmake", exit: 2, last: "gmake: *** No rule to make target 'check'.  Stop."},
-		{name: "no rule for check under -k, make 3.81", exit: 2, last: "make: *** No rule to make target `check'."},
-		{name: "no rule for check under -k, make 4", exit: 2, last: "make: *** No rule to make target 'check'."},
+		{name: "no rule for check with no Stop., make 3.81", exit: 2, last: "make: *** No rule to make target `check'.", want: "exit 2: make: *** No rule to make target `check'."},
+		{name: "no rule for check with no Stop., make 4", exit: 2, last: "make: *** No rule to make target 'check'.", want: "exit 2: make: *** No rule to make target 'check'."},
 		{name: "more words after check's full stop", exit: 2, last: "make: *** No rule to make target 'check'. Remade.", want: "exit 2"},
 		{name: "more words after Stop", exit: 2, last: "make: *** No rule to make target `check'.  Stop.  Again.", want: "exit 2"},
 		{name: "a prerequisite of check under -k", exit: 2, last: "make: *** No rule to make target `gen.txt', needed by `check'.", want: "exit 2: make: *** No rule to make target `gen.txt', needed by `check'."},
@@ -79,7 +80,7 @@ func TestProbe_TheLine(t *testing.T) {
 	if verifyProbe == "make -n check >/dev/null 2>&1" {
 		t.Fatal("the probe is the old line, so the memo's old answers are answers to it")
 	}
-	if !strings.Contains(verifyProbe, "LC_ALL=C make -n check") {
-		t.Errorf("the probe %q does not run make in the C locale", verifyProbe)
+	if !strings.Contains(verifyProbe, "LC_ALL=C make -n MAKEFLAGS=n check") {
+		t.Errorf("the probe %q does not run make in the C locale with a command-line MAKEFLAGS", verifyProbe)
 	}
 }
