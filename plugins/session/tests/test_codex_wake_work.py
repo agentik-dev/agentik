@@ -14,8 +14,10 @@ import pytest
 
 from _timing import scaled
 
-from claude_session import codex_chain, codex_wake, resolver
+from claude_session import codex_chain, codex_wake, codex_work, resolver
 from test_codex_chain import Fx as ChainFx, _run, box as _box
+from test_codex_offer import T2
+from test_codex_wake import NAME, SID, Writer
 from test_codex_wake_setting import OFF, ON, on
 
 box = _box
@@ -275,3 +277,69 @@ def test_charter_check_takes_a_ready_next_act_with_no_new_warning(act):
     session = {"priority": {"enabled": True}, "pacing": {"enabled": True, "waiting": 3}}
     assert charter.check_text(marked) == charter.check_text(plain)
     assert charter.warnings(marked, session) == charter.warnings(plain, session)
+
+
+# ---- fix brief 8: the start text's command, then the handoff's steps ------------------------
+
+def _opened(box, w, env, goal="made-up goal", argv=()):
+    """`charter open` in the chain's thread, which goes through: the file it printed, absolute."""
+    rc, out, err = _run(box, "charter", "open", *argv, goal, env=env)
+    assert rc == 0 and not err, err
+    return os.path.join(w.cwd, out.strip())
+
+
+def _step(box, env, *argv):
+    rc, out, err = _run(box, *argv, env=env)
+    assert rc == 0, (argv, err)
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
+@pytest.mark.parametrize("how", ["the start text's order", "the other order", "started again by hand"])
+def test_a_successor_that_follows_its_start_text_keeps_the_handed_charter(box, how, alone):
+    """Review 7's F1: gen 2 runs its text's command, the handoff's inspection, its reports, its
+    work and its own respawn, each with exit 0; the handed charter keeps its bytes, and gen 2 is
+    woken for its own charter's act alone. Run twice in one start, the command gives one charter."""
+    from test_codex_wake_charter import acts, recorded, text
+    on(box)
+    w = Writer(box)
+    key, more = "c" * 64, {"unattended": True} if alone else {}
+    w.issue(dict(json.loads(w.launch.read_text()), wake_work=True, chain_key=key, **more))
+    recorded(w.env, w.cwd, SID, f"made-up start prompt {codex_chain.tag(NAME)}")
+    env1 = {k: w.env[k] for k in ("AGENTIK_HOST", "AGENTIK_CHAIN", "AGENTIK_CHAIN_GEN",
+                                  codex_chain.CHAIN_VAR, codex_wake.LAUNCH_VAR, "CODEX_THREAD_ID")}
+    handed = _opened(box, w, env1)
+    rel = os.path.relpath(handed, w.cwd)
+    acts(handed, "RESPAWN: READY: build the parser")
+    env2 = dict(env1, CODEX_THREAD_ID=T2, AGENTIK_CHAIN_GEN="2")
+    if how == "started again by hand":
+        _step(box, env1, "checkpoint", "--commit", rel)
+        more.update(by_hand=True, incoming=False)
+    else:
+        _step(box, env1, "checkpoint", "--commit", rel, "--respawn", "--charter", rel)
+        more.update(incoming=True, base=json.loads(w.handoff.read_text())["commit_sha"])
+        env2["AGENTIK_HANDOFF"] = str(w.handoff)
+    was = json.loads(w.launch.read_text())
+    doc = dict(was, gen=2, started=was["started"] + 1, **more)
+    w.launch.write_text(json.dumps(doc))
+    env2[codex_wake.LAUNCH_VAR] = codex_wake.launch_id(NAME, doc)
+    recorded(w.env, w.cwd, T2, f"made-up start prompt {codex_chain.tag(NAME)}")
+    before = text(handed)
+    steps = [("resume", "--inspect"), ("resume", "--record", "acknowledged"),
+             ("resume", "--record", "first_action")] if doc["incoming"] else []
+    if how == "the start text's order":
+        mine = _opened(box, w, env2, argv=("--continue",))
+    for argv in steps:
+        _step(box, env2, *argv)
+    if how != "the start text's order":
+        mine = _opened(box, w, env2, argv=("--continue",))
+    assert _opened(box, w, env2, argv=("--continue",)) == mine != handed
+    assert codex_work.own(w.home, doc, T2) == os.path.realpath(mine)
+    found = codex_work.act(w.cwd, doc["charter_dir"], codex_work.own(w.home, doc, T2))
+    assert found and codex_work.ready(found) is None            # not the handed one's ready work
+    acts(mine, "RESPAWN: READY: the successor's work")
+    found = codex_work.act(w.cwd, doc["charter_dir"], codex_work.own(w.home, doc, T2))
+    assert codex_work.ready(found) == "the successor's work"
+    own = os.path.relpath(mine, w.cwd)
+    _step(box, env2, "checkpoint", "--commit", own, "--respawn", "--charter", own)
+    assert text(handed) == before
+
