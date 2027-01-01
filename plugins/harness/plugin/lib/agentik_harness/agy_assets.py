@@ -417,7 +417,7 @@ def auggie_rules_markdown(prefs):
     limit = (
         "Use the configured limit of {:,} tokens.".format(ctx)
         if type(ctx) is int and ctx > 0 else
-        "The window in the session log sets the token limit "
+        "The model's window, as the session log states it, sets the token limit "
         "({:,} below 1M, {:,} from 1M, {:,} where it is unknown).".format(STANDARD, WIDE, FALLBACK)
     )
     return """# Agentik Work Profile (`auggie_work`, $%d/month cap)
