@@ -153,6 +153,9 @@ def test_every_generation_is_told_what_ready_work_is(box):
     assert texts[1].startswith(codex_chain.READY_WORK + "Read exactly the handoff")
     for word in ("`READY:`", "WAITING", "agentik session rules"):
         assert word in codex_chain.READY_WORK, word
+    # Fix brief 7, item 3: first, the one command that is right at each start.
+    assert codex_chain.READY_WORK.startswith(
+        'Run `agentik session charter open --continue "<goal>"` first')
 
 
 @pytest.mark.parametrize("setting", ["on", "off"])

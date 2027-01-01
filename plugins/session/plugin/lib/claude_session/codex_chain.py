@@ -65,9 +65,12 @@ METER = ("On an inbox change, check prior replies and handle new requests prompt
          "those limits. Run `agentik session rules` at the start for how sessions work here, and "
          "`agentik session status --host codex` after each item, in a call of its own; do what its "
          "CHECKPOINT or EXIT line says.")
-# Fix brief 5, item 2: the one sentence a launch with --wake-work puts first in the work text of
-# each generation, so the session marks ready work as codex_work reads it. In the length limit.
-READY_WORK = ("Open the charter's Next act with `READY:`, after any `RESPAWN:`, only where the work "
+# Fix brief 5, item 2, and fix brief 7, item 3: the sentences a launch with --wake-work puts
+# first in the work text of each generation, so the session opens the charter that codex_work
+# reads and marks ready work as it reads it. In the length limit.
+READY_WORK = ('Run `agentik session charter open --continue "<goal>"` first, since only that '
+              "charter's Next act can wake this session. "
+              "Open the charter's Next act with `READY:`, after any `RESPAWN:`, only where the work "
               "can go on with no answer, no result and no one to wait for; else with `WAITING`, as "
               "`agentik session rules` has it. ")
 
