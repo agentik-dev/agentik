@@ -306,6 +306,12 @@ def clients(env):
     return [client for client in found if client[2] is not None]
 
 
+def _aside(path):
+    """How a store is set aside. Without its side files it loses each row that only they hold, and
+    a store put in its place would take those rows in."""
+    return "move %s aside with its -wal and -shm" % path
+
+
 def old_store_way(env, record=None):
     """How a schema 2 store moves, by what is installed beside it."""
     if record and record.get("previous") == 2:
@@ -319,8 +325,8 @@ def old_store_way(env, record=None):
         if (os.path.basename(name) == "agentik-harness"
                 and not (Path(lib) / "_vendor/agentik_core/activation.py").exists()):
             return "run `agentik work import-rows`, which moves it, then run install-cli again"
-    return ("the installed clients are past it, so put the schema 3 store back or move %s aside, "
-            "then run install-cli again" % store_path(env))
+    return ("the installed clients are past it, so %s, put the schema 3 store back if you have it, "
+            "then run install-cli again" % _aside(store_path(env)))
 
 
 def _judge(env, explicit):
@@ -384,14 +390,14 @@ def _judge(env, explicit):
                    % (path, old_store_way(env, record))) from None
     except state_db.TooNew as err:
         raise Held("the store %s is at schema %s, newer than this version reads; install the release "
-                   "that wrote it, or move %s aside, %s"
-                   % (path, str(err).split()[2], path, again)) from None
+                   "that wrote it, or %s, %s"
+                   % (path, str(err).split()[2], _aside(path), again)) from None
     except state_db.StateError as err:
         way = ("make it readable: chmod u+rw %s" % path if not os.access(path, os.R_OK) else
                "stop its writer" if "locked" in str(err) or "changed" in str(err) else
                "run `agentik work status`, which takes it in" if isinstance(
                    err, state_db.WritePending) else
-               "put a good backup in its place, or move %s aside with its -wal and -shm" % path)
+               _aside(path) + ", put a good backup in its place if you have one")
         raise Held("cannot verify current activation store %s: %s; %s, %s"
                    % (path, err, way, again)) from None
     for name, lib, version in clients(env):

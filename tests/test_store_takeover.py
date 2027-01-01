@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import sqlite3
@@ -25,6 +26,16 @@ from agentik_core import activation, state_db as db  # noqa: E402
 
 PUBLISHED = "e5fefd36f"
 TOOLS = ("harness", "session")
+# A writer that is killed while its row is not yet in the store's own file.
+WRITER = """
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+for line in sys.argv[2:]:
+    c.execute(line)
+print("up", flush=True)
+time.sleep(30)
+"""
+ROW = "INSERT INTO gate_jobs(job_id,state) VALUES ('last','exit')"
 
 
 class Killed(BaseException):
@@ -53,6 +64,27 @@ class Home(unittest.TestCase):
 
     def record(self):
         return json.loads(self.journal.read_text())
+
+    def aside(self, path, ends=("", "-wal", "-shm")):
+        """What the words "move ... aside" ask for, side files included."""
+        for end in ends:
+            if os.path.lexists(str(path) + end):
+                os.replace(str(path) + end, str(path) + ".aside" + end)
+
+    def aside_as_told(self, text):
+        """Move the store as the words say, and no other file; where it then is."""
+        said = re.search("move %s aside( with its -wal and -shm)?" % re.escape(str(self.store)),
+                         " ".join(text.split()))
+        self.assertIsNotNone(said, text)
+        self.aside(self.store, ("", "-wal", "-shm") if said[1] else ("",))
+        return str(self.store) + ".aside"
+
+    def killed(self, *lines):
+        """A writer of these lines, killed."""
+        with subprocess.Popen([sys.executable, "-c", WRITER, str(self.store), *lines],
+                              stdout=subprocess.PIPE, text=True) as writer:
+            self.assertEqual(writer.stdout.readline().strip(), "up")
+            writer.kill()
 
 
 class Histories(Home):
@@ -129,6 +161,29 @@ class Histories(Home):
         self.rows()
         self.taken()
 
+    def test_a_store_set_aside_as_told_keeps_its_last_rows(self):
+        """A killed writer's committed row is in the -wal: a store moved without it loses the row
+        at the next import."""
+        later = "INSERT INTO schema_version VALUES (4, 'later', 'later')"
+        self.both(ROOT)
+        for make, lines, versions in ((two.open, (ROW,), [1, 2]),
+                                      (lambda p: db.open(p, create=True), (ROW, later), [1, 2, 3, 4])):
+            with self.subTest(versions=versions):
+                self.store.parent.mkdir(parents=True, exist_ok=True)
+                make(self.store).close()
+                self.killed(*lines)
+                self.assertGreater(Path(str(self.store) + "-wal").stat().st_size, 0)
+                rc, text = self.install(ROOT, "harness")
+                self.assertEqual(rc, 1, text)
+                moved = self.aside_as_told(text)
+                self.both(ROOT)
+                self.rows()
+                with contextlib.closing(sqlite3.connect(moved)) as c:
+                    self.assertEqual([v for v, in c.execute(
+                        "SELECT version FROM schema_version ORDER BY version")], versions)
+                    self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("last",)])
+                shutil.rmtree(self.store.parent)
+
 
 class Takeover(Home):
     def setUp(self):
@@ -166,12 +221,6 @@ class Takeover(Home):
         self.require()
         self.assertEqual(self.record()["status"], "closed")
         self.require()
-
-    def aside(self, path):
-        """What the words "move ... aside" ask for, side files included."""
-        for end in ("", "-wal", "-shm"):
-            if os.path.lexists(str(path) + end):
-                os.replace(str(path) + end, str(path) + ".aside" + end)
 
     def launcher(self, tool, schema=3, text=None):
         tree = self.home / ".local/share" / tool / ("v%s" % schema)
