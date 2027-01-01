@@ -146,8 +146,15 @@ class NetNoneTest(unittest.TestCase):
             patched = mock.patch.object(wall, name, getattr(pin, name))
             patched.start()
             self.addCleanup(patched.stop)
+        # row s2-sandbox-parent-rename added one line since the pin, the move rule of the
+        # worktree that holds a `.git`: with it taken out every other line is the pin's
+        move = "\n(deny file-write-unlink %s)" % " ".join(
+            '(literal "%s")' % p for p in (self.w, "/System/Volumes/Data" + self.w))
         for net in ("all", "loopback"):
-            self.assertEqual(self.both(wall, net), self.both(pin, net), net)
+            mac, linux = self.both(wall, net)
+            self.assertEqual(mac[2].count(move), 1, net)
+            mac = mac[:2] + [mac[2].replace(move, "")] + mac[3:]
+            self.assertEqual((mac, linux), self.both(pin, net), net)
 
     def test_module_text_says_both(self):
         doc = wall.__doc__
@@ -446,6 +453,12 @@ class SwapTest(Case):
                 c = os.path.join(self.run_dir, "check")
                 rec = self.check_run([["/bin/sh", "-c", self.SWAP_WT, "x", self.wt, c,
                                        self.outside]])
+                if git:
+                    # row s2-sandbox-parent-rename: a worktree that holds a `.git` is not moved
+                    self.assertNotEqual(rec[0]["exit"], 0, rec)
+                    self.assertTrue(os.path.isdir(os.path.join(self.wt, ".git")))
+                    self.assertFalse(os.path.islink(self.wt))
+                    continue
                 self.assertEqual((rec[0]["exit"], rec[0]["tail"]), (0, "swapped\n"), rec)
                 self.assertTrue(os.path.islink(self.wt))
                 f = self.folder_refused([["/bin/sh", "-c", 'echo pwned > "$PWD/pwned.txt"']],
@@ -531,7 +544,7 @@ class SpellingTest(Case):
             with self.subTest(tail=tail):
                 self.wt = self.home.mkdir("state", "wt-%d" % len(tail))
                 self.run_dir = self.home.mkdir("state", "run-%d" % len(tail))
-                self.home.mkdir("state", "wt-%d" % len(tail), ".git")
+                # no `.git`: the wall moves no worktree that holds one (s2-sandbox-parent-rename)
                 c = os.path.join(self.run_dir, "check")
                 rec = self.check_run([["/bin/sh", "-c", self.SWAP_WT, "x", self.wt, c,
                                        self.outside]])

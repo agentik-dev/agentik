@@ -214,9 +214,8 @@ SWAP_PY = ("import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); "
            "else 1)")
 
 
-class RefusalTest(unittest.TestCase):
-    """Item 2: behind the check's profile, no move, swap or removal of the worktree or of a folder
-    above it inside a `write` folder, and no write through a hard link, reaches its `.git`."""
+class WalledCase(unittest.TestCase):
+    """A fixture's worktree and the check's profile around a shell line; no test of its own."""
 
     def setUp(self):
         if GIT is None:
@@ -258,6 +257,11 @@ class RefusalTest(unittest.TestCase):
     def removed(self, folder, fix):
         (t,) = self.q(folder)
         return fix.walled("cd %s && /bin/rm -rf -- * .[!.]* ; cd / && /bin/rmdir %s" % (t, t))
+
+
+class RefusalTest(WalledCase):
+    """Item 2: behind the check's profile, no move, swap or removal of the worktree or of a folder
+    above it inside a `write` folder, and no write through a hard link, reaches its `.git`."""
 
     def test_the_worktree_moved_by_rename(self):
         fix = self.fixture()
@@ -301,6 +305,82 @@ class RefusalTest(unittest.TestCase):
         g, c = self.q(os.path.join(fix.tree, ".git"), fix.check)
         self.assertHeld(fix.walled("/bin/ln %s %s/h && printf 'gitdir: /made/up\\n' > %s/h"
                                    % (g, c, c)))
+
+
+class StillWorksTest(WalledCase):
+    """Item 4: behind the cured profile, what a check does inside the worktree and inside a
+    `write` folder above it still lands."""
+
+    def ok(self, run):
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr).strip()[-300:])
+
+    def test_files_and_folders_made_renamed_and_removed_inside_the_worktree(self):
+        fix = self.fixture()
+        (t,) = self.q(fix.tree)
+        self.ok(fix.walled(
+            "set -e; cd %s; /bin/mkdir -p d/e; printf x > d/e/f; /bin/mv d/e/f d/g;"
+            " /bin/mv d/e d/h; /bin/mv d k; /bin/rm k/g; /bin/rmdir k/h; /bin/mkdir k/n;"
+            " /bin/rm -r k; printf y > f.txt; /bin/mv f.txt f2.txt; /bin/mv f2.txt f.txt" % t))
+        self.assertFalse(os.path.lexists(os.path.join(fix.tree, "k")))
+        with open(os.path.join(fix.tree, "f.txt")) as fh:
+            self.assertEqual(fh.read(), "y")
+
+    def test_the_worktrees_top_folder_touched_and_its_mode_set(self):
+        fix = self.fixture()
+        (t,) = self.q(fix.tree)
+        os.utime(fix.tree, (1000000000, 1000000000))
+        self.ok(fix.walled("/usr/bin/touch %s && /bin/chmod 0750 %s" % (t, t)))
+        self.assertGreater(os.stat(fix.tree).st_mtime, 1000000000)
+        self.assertEqual(os.stat(fix.tree).st_mode & 0o777, 0o750)
+
+    def test_a_make_target_writes_in_the_worktree(self):
+        fix = self.fixture()
+        fix.home.write(os.path.relpath(os.path.join(fix.tree, "Makefile"), fix.home.root),
+                       "out/made:\n\t/bin/mkdir -p out && printf made > out/made\n")
+        (t,) = self.q(fix.tree)
+        self.ok(fix.walled("cd %s && /usr/bin/make out/made" % t))
+        with open(os.path.join(fix.tree, "out", "made")) as fh:
+            self.assertEqual(fh.read(), "made")
+
+    def test_inside_a_write_folder_above_a_worktree_all_but_the_folders_on_the_way_move(self):
+        fix = self.fixture(nest=True)
+        w, a = self.q(fix.home.path("wt"), fix.home.path("wt", "a"))
+        self.ok(fix.walled(
+            "set -e; /bin/mkdir %s/b %s/c; printf x > %s/b/f; /bin/mv %s/b %s/b2;"
+            " /bin/mv %s/c %s/c2; /bin/rm -r %s/b2 %s/c2; /usr/bin/touch %s %s"
+            % (w, a, w, w, w, a, a, w, a, w, a)))
+        self.assertEqual(sorted(os.listdir(fix.home.path("wt"))), ["a"])
+        self.assertEqual(sorted(os.listdir(fix.home.path("wt", "a"))), ["tree"])
+
+
+class MoveRuleTest(unittest.TestCase):
+    """Item 4: the profile, the backend forced, on any platform."""
+
+    def setUp(self):
+        self.home = al2.Home(self)
+        self.fake = self.home.write("tools/fake", "#!/bin/sh\nexec \"$@\"\n", 0o755)
+        p = mock.patch.object(wall, "backend", lambda: "sandbox-exec")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def unlinks(self, *write):
+        cmd = wall.wrap([self.fake], read=[], write=list(write), net="none", home=self.home.root)
+        return [r for r in cmd[cmd.index("-p") + 1].splitlines()
+                if r.startswith("(deny file-write-unlink ")]
+
+    def test_a_write_folder_with_no_git_gets_no_new_rule(self):
+        self.assertEqual(self.unlinks(self.home.mkdir("run"), self.home.mkdir("wt", "a")), [])
+
+    def test_the_folders_on_the_way_inside_a_write_folder_and_no_other(self):
+        w = self.home.mkdir("wt", "a", "tree")
+        self.home.write("wt/a/tree/.git", "gitdir: /made/up\n")
+        run = self.home.mkdir("run")
+        want = []
+        for p in (w, self.home.path("wt", "a"), self.home.path("wt")):
+            want += ['(literal "%s")' % p, '(literal "%s")' % ("/System/Volumes/Data" + p)]
+        self.assertEqual(self.unlinks(w, self.home.path("wt"), run),
+                         ["(deny file-write-unlink %s)" % " ".join(want)])
+        self.assertEqual(self.unlinks(w, run), ["(deny file-write-unlink %s)" % " ".join(want[:2])])
 
 
 if __name__ == "__main__":
