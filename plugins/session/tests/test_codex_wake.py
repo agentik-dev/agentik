@@ -72,6 +72,10 @@ def writer(box):
     return Writer(box)
 
 
+def whole(tag):
+    return f"{codex_wake.PREFIX}{codex_wake.TEXT} [agentik wake {tag}]"
+
+
 def blocked(out):
     return out.get("decision") == "block" and out["reason"].startswith("Stale wake skipped: ")
 
@@ -96,7 +100,7 @@ def test_one_turn_then_spent(writer):
 def test_a_stale_digest_is_refused(writer):
     writer.end()
     text = writer.offer()
-    assert blocked(writer.submit(text[:-66] + "[agentik wake " + "0" * 64 + "]"))
+    assert blocked(writer.submit(whole("0" * 64)))
     assert writer.marker.exists() and not blocked(writer.submit(text))
 
 
@@ -277,8 +281,7 @@ def test_owner_input_goes_through_where_the_chain_cannot_be_named(writer, unknow
     with pytest.raises(ValueError):
         codex_wake.where(env)
     assert codex_wake.submitted(env, dict(base, prompt="owner words")) is None
-    assert codex_wake.submitted(env, dict(base, prompt=codex_wake.PREFIX + "x [agentik wake "
-                                          + "a" * 64 + "]")).startswith("Stale wake skipped: ")
+    assert codex_wake.submitted(env, dict(base, prompt=whole("a" * 64))).startswith("Stale wake skipped: ")
 
 
 def test_no_opt_in_records_nothing(box):
@@ -287,7 +290,7 @@ def test_no_opt_in_records_nothing(box):
     assert not writer.marker.exists()
     with pytest.raises(ValueError, match="opt in"):
         writer.offer()
-    assert blocked(writer.submit(codex_wake.PREFIX + "go [agentik wake " + "a" * 64 + "]"))
+    assert blocked(writer.submit(whole("a" * 64)))
 
 
 def test_a_helper_turn_end_is_not_idle(writer):

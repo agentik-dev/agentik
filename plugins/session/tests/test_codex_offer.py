@@ -176,6 +176,55 @@ def test_a_lock_that_is_no_file_means_no_offer(sup, two, kind):
     assert sup.poll() is None and not sup.fx.queued
 
 
+@pytest.mark.parametrize("kind", ["none", "link", "folder", "pipe"])
+def test_a_lock_that_is_no_file_does_not_end_a_claude_waiters_wakes(two, plain, kind):
+    """Review 3, F3: the waiter goes on without the lock, as before there was one."""
+    a, b = two
+    send(b, a)
+    t, now = str(a.resolve()), time.time() + 120
+    d = lines.box(state(), t) / waiter.WAKES
+    d.mkdir(exist_ok=True)
+    lock = d / waiter.USED
+    {"none": lambda: None, "link": lambda: lock.symlink_to(d / "elsewhere"),
+     "folder": lock.mkdir, "pipe": lambda: os.mkfifo(lock)}[kind]()
+    looks = [waiter._wake(state(), t, T2, now + 30 * i, lambda: True) for i in range(5)]
+    assert looks == [1, 0, 0, 0, 0] and not (d / "elsewhere").exists()
+
+
+def test_a_waiter_reads_the_used_lines_again_under_the_lock(two, plain):
+    """Review 3, F5: another sender records the line between the waiter's two reads."""
+    a, b = two
+    made_up(a, T1, time.time())
+    made_up(a, T2, time.time())
+    lid, t, now = send(b, a), str(a.resolve()), time.time() + 120
+
+    def there():
+        fd = waiter.hold(state(), t)
+        try:
+            assert waiter.record(state(), t, T1, now, [lid], {lid})
+        finally:
+            os.close(fd)
+        return True
+
+    assert waiter._wake(state(), t, T2, now, there) == 0
+    assert waiter._wakes(state(), t, T2)["ids"] == set()
+
+
+def test_a_prune_spares_the_lock(two, plain):
+    """Review 3, F5: an old lock file unlinked under its holder would let a second one in."""
+    a, b = two
+    send(b, a)
+    t = str(a.resolve())
+    box = lines.box(state(), t)
+    fd = waiter.hold(state(), t)
+    try:
+        os.utime(box / waiter.WAKES / waiter.USED, (1, 1))
+        waiter.prune(box, time.time())
+        assert (box / waiter.WAKES / waiter.USED).exists() and waiter.hold(state(), t) is None
+    finally:
+        os.close(fd)
+
+
 def test_a_fifth_wake_in_an_hour_is_not_offered(sup, two):
     a, b = two
     now = time.time() + 120
@@ -298,7 +347,7 @@ def test_a_refused_turn_is_not_an_ended_turn(tmp_path):
     refused = [dict(e, payload=dict(e["payload"], turn_id="turn-2"))
                for e in (task_started(t + 30), task_complete(t + 30))]
     r.skip = {"turn-2"}
-    write(user_message(t + 30, f"{codex_wake.PREFIX}x [agentik wake {tag}]"), *refused)
+    write(user_message(t + 30, f"{codex_wake.PREFIX}{codex_wake.TEXT} [agentik wake {tag}]"), *refused)
     r.read()
     assert r.turns_ended == 1 and r.ended_at == ended_at and not r.turn_open
     assert r.wakes_seen == {tag}

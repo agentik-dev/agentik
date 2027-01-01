@@ -190,23 +190,28 @@ def submitted(env, payload):
     """UserPromptSubmit, before any handler takes inbox lines: the reason a wake is refused, or
     None for a prompt that goes through. Any other prompt takes the marker."""
     text = payload.get("prompt") if isinstance(payload.get("prompt"), str) else ""
-    tag = TAG.search(text) if text.startswith(PREFIX) else None
+    tag = TAG.search(text) if WAKE.match(text) else None      # a wake is one whole, no less
     if tag is None and _helper(env, payload):
         return None                     # a helper's own prompt is not this session's turn
-    if not enabled(env, payload.get("cwd") or os.getcwd(), payload.get("session_id")):
-        # Off or unreadable (sections 4 and 7): a wake queued while it was on is blocked, and
-        # nothing is written; every other prompt goes through untouched.
-        if WAKE.match(text):
-            return "Stale wake skipped: wake.codex is off or cannot be read"
-        return None
+    on = enabled(env, payload.get("cwd") or os.getcwd(), payload.get("session_id"))
+    if not on and tag is not None:
+        # Off or unreadable (sections 4 and 7): a wake queued while it was on is blocked. Its
+        # refusal is recorded where the launch opted in, so its turn is no ended turn (section 6).
+        reason = "wake.codex is off or cannot be read"
+        with suppress(OSError, ValueError, RecursionError):
+            _, folder, gen = where(env)
+            if codex_chain._launch(folder, gen, payload.get("cwd") or os.getcwd()).get("wake") is True:
+                _refuse(folder, tag[1], reason, payload.get("turn_id"))
+        return f"Stale wake skipped: {reason}"
     folder = None
     try:
         name, folder, gen = where(env)
         if tag is None:
             # Owner input: wait up to LOCK_WAIT for the lock, then go through regardless. A lock
             # that cannot be had still spends the marker, by one rename without it, so no wake
-            # queued behind this turn is accepted for the idle turn that has passed.
-            if folder.is_dir():
+            # queued behind this turn is accepted for the idle turn that has passed. With the key
+            # off, only a marker that is there: a chain with none gets no lock file.
+            if folder.is_dir() if on else os.path.lexists(folder / IDLE):
                 try:
                     with codex_chain.transition(folder, LOCK_WAIT):
                         (folder / IDLE).unlink(missing_ok=True)
