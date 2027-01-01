@@ -356,8 +356,7 @@ LATER = 600.0       # s after a lost offer before the second, and after an error
 
 NONE = "no wake for the waiting line: "
 DEAF = "No more offers until a prompt you type has ended and its Stop hook has run"
-ELSEWHERE = ("the last prompt was typed in another conversation of this client, and messages show "
-             "there at the next prompt")
+ELSEWHERE = "the last prompt was typed in another conversation of this client"
 
 
 class Offers:

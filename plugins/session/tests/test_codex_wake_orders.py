@@ -347,8 +347,7 @@ def begun(box, monkeypatch):
     return world
 
 
-LEFT = (codex_wake.NONE + "the last prompt was typed in another conversation of this client, and "
-        "messages show there at the next prompt")
+LEFT = codex_wake.NONE + "the last prompt was typed in another conversation of this client"
 
 
 @pytest.mark.parametrize("other", ["open", "ended"])

@@ -297,6 +297,10 @@ HOLDS = {
     "no prompt yet": (lambda s: setattr(s.record, "asked", None), "no turn with a prompt"),
     "deaf": (lambda s: setattr(s.offers, "deaf", True) or s.record.end("t-2"),
              "typed nothing since"),
+    # Named first: after a prompt in the other thread, "you have typed nothing since" is not true.
+    "deaf, and another thread's prompt": (
+        lambda s: setattr(s.offers, "deaf", True) or s.record.end("t-2") or s.prompted("b-1", T2),
+        "typed in another conversation of this client"),
     "off": (None, "wake.codex is off"), "another sender": (None, "another sender"),
     "four an hour": (None, "four wakes")}
 
