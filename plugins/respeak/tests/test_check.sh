@@ -168,6 +168,45 @@ out="$(cd "$gf" && bash "$CHECK" sub/bad.md 2>&1)"; rc=$?
 check "healthy git: an untracked project file still drops (exit 1)" 1 "$rc"
 check_out "...and the drop is named" 'sub/.claude/respeak/config.yaml untracked project file (committed)' "$out"
 
+# n907: a git that cannot list the files gives no empty list. The shim fails for `ls-files` with
+# the pathspec it names, so each of the two reads is failed alone.
+lf="$work/listfail"; mkdir -p "$lf/.claude/respeak" "$work/shim-md" "$work/shim-gen"
+printf 'version: 3\ngate: {enabled: true, include: ["**/*.md"]}\neditorial_pass: {verify: {paths: ["gen/*.py"]}}\n' > "$lf/.claude/respeak/config.yaml"
+printf '# Good\n\nThe build takes two minutes.\n' > "$lf/good.md"
+( cd "$lf" && git init -q && git add -A && gitc commit -q -m init )
+for w in md gen; do
+  spec='*.md'; [ "$w" = gen ] && spec='gen/*.py'
+  printf '#!/bin/bash\nif [ "$1" = ls-files ]; then for a in "$@"; do [ "$a" = "%s" ] && { echo "fatal: index file corrupt" >&2; exit 128; }; done; fi\nexec "%s" "$@"\n' "$spec" "$real_git" > "$work/shim-$w/git"
+  chmod +x "$work/shim-$w/git"
+done
+for mode in "" --json; do
+  out="$(cd "$lf" && PATH="$work/shim-md:$PATH" bash "$CHECK" $mode 2>"$work/err")"; rc=$?
+  check "n907: git cannot list the Markdown${mode:+ ($mode)}: exit 2" 2 "$rc"
+  check_out "...with git's own line" '^fatal: index file corrupt$' "$(cat "$work/err")"
+  check_eq "...and no result on stdout" "" "$out"
+  out="$(cd "$lf" && PATH="$work/shim-gen:$PATH" bash "$CHECK" --verify HEAD $mode 2>"$work/err")"; rc=$?
+  check "n907: git cannot list verify.paths${mode:+ ($mode)}: exit 2" 2 "$rc"
+  check_out "...with git's own line" '^fatal: index file corrupt$' "$(cat "$work/err")"
+  check_eq "...and no result on stdout" "" "$out"
+done
+( cd "$lf" && PATH="$work/shim-gen:$PATH" bash "$CHECK" >/dev/null 2>&1 ); rc=$?
+check "n907: without --verify the second list is not read (exit 0)" 0 "$rc"
+( cd "$lf" && cp .git/index "$work/index" && printf 'no index' > .git/index )
+out="$(cd "$lf" && bash "$CHECK" 2>&1)"; rc=$?
+check "n907: a broken .git/index: exit 2" 2 "$rc"
+if printf '%s' "$out" | grep -q 'nothing to check'; then fail=$((fail + 1)); echo "FAIL - ...and never 'nothing to check': $out"; else pass=$((pass + 1)); echo "ok   - ...and never 'nothing to check'"; fi
+cp "$work/index" "$lf/.git/index"
+nomd="$work/nomd"; mkdir -p "$nomd" "$work/norepo"; ( cd "$nomd" && git init -q && echo x > a.txt && git add a.txt )
+out="$(cd "$nomd" && bash "$CHECK" 2>&1)"; rc=$?
+check "n907: a repository with no Markdown, as before: exit 0" 0 "$rc"
+check_eq "...and its line" "respeak-check: nothing to check" "$out"
+out="$(cd "$nomd" && bash "$CHECK" --json 2>&1)"; rc=$?
+check "...and with --json" 0 "$rc"
+check_out "...its empty result" '"ok": true, "passed": 0' "$out"
+out="$(cd "$work/norepo" && bash "$CHECK" 2>&1)"; rc=$?
+check "n907: a folder that is no repository, as before: exit 2" 2 "$rc"
+check_eq "...and its line" "respeak-check: not in a git repository; name the files to check" "$out"
+
 # A file the gate cannot judge is an error, never a pass.
 cp "$proj/docs/guide.md" "$proj/docs/locked.md"; chmod 000 "$proj/docs/locked.md"
 out="$(cd "$proj" && bash "$CHECK" docs/locked.md 2>&1)"; rc=$?
