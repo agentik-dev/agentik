@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_session import charter, cli, limit_warnings, schedule
+from claude_session import charter, cli, limit_warnings, rules, schedule
 from test_handoff_continuity import CHECK, NOTE, _run, box, git, launch  # noqa: F401
 
 HOLD = "- Delay release; covers row 1; by owner, 2026-12-01; until standing"
@@ -86,6 +86,22 @@ def test_respawn_still_records(box, host, profile):
     assert "Limits line" in err
     assert (HOLD in err) == (profile == "frontier")
     assert not git("status", "--porcelain")
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_checkpoint_prints_the_shape_not_the_pacing(box, host):
+    """Review 2 O3: a checkpoint prints the Limits shape, never check's other warnings."""
+    base = draft() + "RESPAWN: work\n"
+    assert rules.SEED in base
+    commit(base)
+    env = launch(box)[1] if host == "codex" else {"CLAUDE_CODE_SESSION_ID": "test-session"}
+    Path(NOTE).write_text(base.replace(rules.SEED, "- moved on")
+                          .replace("## Limits\n- none", "## Limits\n- malformed"))
+    rc, out, err = _run(box, "charter", "check", NOTE, env=PROFILE)
+    assert "Limits line" in err and rules.HANDOVER in err                 # the control
+    rc, out, err = _run(box, *CHECK, env=dict(env, **PROFILE))
+    assert rc == 0 and "checkpoint recorded" in out, (out, err)
+    assert "Limits line" in err and rules.HANDOVER not in err, err
 
 
 def test_chain_uses_exact_predecessor(box):

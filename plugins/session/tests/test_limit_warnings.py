@@ -234,6 +234,16 @@ def test_launch_blob_and_last_commit_both_count(tmp_path, name):
     assert not lw.dropped(path, note(HOLD + "\n" + OTHER), pin)       # the control
 
 
+def test_a_pin_whose_blob_differs_warns_nothing(tmp_path):
+    """Review 2 O2: the pinned commit's blob must be the one the pin names."""
+    git(tmp_path, "init", "-q")
+    path = tmp_path / "2026-11-23-1.md"
+    save(path, note(HOLD))
+    pin = lw._launch_pin(launched(tmp_path, path.name), 1, tmp_path, path)
+    assert pin and lw.dropped(path, note(), pin)                      # the control
+    assert lw.dropped(path, note(), (pin[0], pin[1], "0" * 40)) == []
+
+
 def test_launch_pin_never_takes_a_sibling(tmp_path):
     git(tmp_path, "init", "-q")
     save(tmp_path / "2026-11-23-1.md", note(HOLD))
