@@ -301,13 +301,11 @@ def messages(state, cwd, thread, env, now):
     """(checkout, ids, the box's names): in `ids` the one line that wakes `thread` now, the oldest
     that is ready by the test the Claude waiter uses (Session ADR 28), the lines any standing
     session was woken for left out. A prompt's hook shows one line, so a wake is for one. None
-    for none or where its bound of wakes in an hour is spent."""
+    for none."""
     from . import lines, waiter
     checkout = lines.own_checkout(cwd)
     payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
     if not checkout or lines.taker(payload, env) != checkout:
-        return None
-    if waiter._spent(waiter._wakes(state, checkout, thread)["at"], now):
         return None
     ready, _, here = waiter.due(state, checkout, thread, now,
                                    waiter.used(state, checkout, thread))
@@ -322,6 +320,7 @@ AGAIN = 60.0        # s after a refusal before the second
 LATER = 600.0       # s after a lost offer before the second, and after an error before the first
 
 
+NONE = "no wake for the waiting line: "
 DEAF = "No more offers until a prompt you type has ended and its Stop hook has run"
 
 
@@ -350,6 +349,7 @@ class Offers:
         self.before = None          # the refusal on disk when the offer out was sent
         self.tried = None           # the idle turn offered for last: turn, its offers so far, and
         #                             the time before which no second follows
+        self.told = (None, set())   # the record's last turn, and the reasons given while it was
         self.marked = None          # the turn ended by an error whose marker was written here
         self.took = None            # the offer accepted last, `over` once its turn has ended
         self.late = None            # an offer no longer out, of which a copy may still arrive
@@ -378,36 +378,40 @@ class Offers:
             return said
         if self.sent is not None:
             return self.judge(chain, now)
-        if self.deaf and not self._typed(chain, record):
-            return None
-        self.deaf = False
+        if self.deaf and self._typed(chain, record):
+            self.deaf = False
+        return self._offer(chain, record, now)
+
+    def _offer(self, chain, record, now):
+        """One offer where a line waits and nothing holds it, else why not, once for each reason
+        and idle turn. Silent where a wait was said already: after a refusal or a loss."""
+        from . import waiter
         thread = (record.meta or {}).get("id")
-        if not enabled(chain.env, chain.cwd):
-            return None
-        if not thread or chain._capped(now) or limited(record.limits, now):
-            return None
-        if self._passed(record, now):
-            return None
-        from . import lines, waiter
         try:
-            if chain.fx.input_idle() < QUIET:
+            found = thread and messages(chain.state, chain.cwd, thread, chain.env, now)
+            if not found:
                 return None
-            checkout = lines.own_checkout(chain.cwd)
-            held = waiter.hold(chain.state, checkout) if checkout else None
-        except Exception:   # noqa: BLE001 - an offer that cannot be judged is not made
-            return None
-        if held is None:
-            return None     # section 5: another sender is between its read and its record
+            if why := self._held(chain, record, thread, found[0], now):
+                return self._none(record, why)
+            held = waiter.hold(chain.state, found[0])
+        except Exception as exc:   # noqa: BLE001 - an offer that cannot be judged is not made
+            return self._none(record, f"it cannot be judged ({type(exc).__name__})")
+        if held is None:            # section 5: another sender is between its read and its record
+            return self._none(record, "another sender holds this checkout's wakes")
         try:
             try:
                 found = messages(chain.state, chain.cwd, thread, chain.env, now)
-                if found is None or not self._named(chain, record):
+                if found is None:
                     return None
-                wake = offer(chain.state, chain.name, chain.gen, chain.cwd, self.issued)
-            except Exception:   # noqa: BLE001 - an offer that cannot be judged is not made
-                return None
-            if wake is None or wake["thread"] != thread:
-                return None
+                wake = self._named(chain, record) and offer(
+                    chain.state, chain.name, chain.gen, chain.cwd, self.issued)
+            except ValueError as exc:       # a STOP, a handoff, a launch that is over
+                return self._none(record, str(exc))
+            except Exception as exc:   # noqa: BLE001
+                return self._none(record, f"it cannot be judged ({type(exc).__name__})")
+            if not wake or wake["thread"] != thread:
+                return self._none(record, "no marker names the last turn: its Stop hook did not "
+                                          "run, or a turn has just begun")
             tried = (self.tried if self.tried and self.tried["turn"] == wake["turn"]
                      else {"turn": wake["turn"], "offers": 0, "after": now})
             if tried["offers"] >= OFFERS or now < tried["after"]:
@@ -417,7 +421,7 @@ class Offers:
             sent.update(ids=ids, at=now, checkout=checkout)
             # The offer and its events are recorded first: one not recorded is not sent.
             if not waiter.record(chain.state, checkout, thread, now, ids, here):
-                return None
+                return self._none(record, "it cannot be recorded")
             try:
                 # A late copy may be accepted just now: its record is this offer's too. The last
                 # refusal stays, since one written just now names a turn that did not run.
@@ -427,7 +431,7 @@ class Offers:
                 store.write_private(chain.home / OFFER, json.dumps(sent))
             except OSError:
                 self._give_back(chain, sent)
-                return None
+                return self._none(record, "it cannot be recorded")
         finally:
             os.close(held)
         self.sent, self.quiet, self.late = sent, 0.0, None
@@ -444,13 +448,44 @@ class Offers:
             store.write_private(chain.home / OFFER, json.dumps(dict(sent, queued=queued)))
         return "a wake is offered for 1 waiting line"
 
-    def _passed(self, record, now) -> bool:
-        """Whether the last turn that ended, or the last that held a prompt, leaves none that may
-        be woken now: an interrupt is the owner's, and Codex holds its queue after one (live run
-        3); after an error the next try waits LATER."""
+    def _none(self, record, why):
+        """`why` no offer is made, where it was not said since the record's last turn ended."""
+        turn = (record.last or {}).get("turn")
+        if self.told[0] != turn:
+            self.told = (turn, set())
+        if why in self.told[1]:
+            return None
+        self.told[1].add(why)
+        return NONE + why
+
+    def _held(self, chain, record, thread, checkout, now):
+        """What holds every offer now, or None. An interrupt is the owner's, and Codex holds its
+        queue after one (live run 3); after an error the next try waits LATER."""
+        from . import waiter
         last, asked = record.last, record.asked
-        return (last is None or asked is None or "interrupted" in (last["how"], asked["how"])
-                or last["how"] == "error" and now < last["at"] + LATER)
+        if not enabled(chain.env, chain.cwd):
+            return "wake.codex is off or cannot be read"
+        if self.deaf:
+            return "the last wake's prompt hook did not do its work, and you have typed nothing since"
+        if last is None or asked is None:
+            return "no turn with a prompt has ended"
+        if "interrupted" in (last["how"], asked["how"]):
+            return "the last turn was interrupted"
+        if last["how"] == "error" and now < last["at"] + LATER:
+            return "the last turn ended in an error less than ten minutes ago"
+        if limited(record.limits, now):
+            return "a usage window is spent until its reset"
+        if chain._capped(now):
+            return "the restart cap is reached, or its ledger cannot be read"
+        try:
+            quiet = chain.fx.input_idle()
+        except OSError:
+            return "the terminal cannot be asked when a key was last pressed"
+        if quiet < QUIET:
+            return "a key was pressed in the last five minutes"
+        if waiter._spent(waiter._wakes(chain.state, checkout, thread)["at"], now):
+            return "this session had its four wakes of the last hour"
+        return None
 
     def _named(self, chain, record) -> bool:
         """Whether the marker names the turn to be woken: the last that held a prompt, or the last

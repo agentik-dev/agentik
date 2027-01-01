@@ -69,7 +69,7 @@ class Sup:
         now = time.time() - 5
         self.doc = {"gen": 1, "cwd": self.cwd, "started": now, "launched": now, "wake": True}
         (self.home / "launch.json").write_text(json.dumps(self.doc))
-        self.thread, self.record = thread, Said(thread)
+        self.thread, self.record, self.whys = thread, Said(thread), []
         self.idle(turn)
         self.offers = codex_wake.Offers(codex_wake.launch_id(name, self.doc))
 
@@ -85,7 +85,12 @@ class Sup:
         return self.cap
 
     def poll(self, after=120, at=None):
-        return self.offers.poll(self, self.record, time.time() + after if at is None else at)
+        """What the supervisor says, but for why no wake is offered: that goes to `whys`."""
+        said = self.offers.poll(self, self.record, time.time() + after if at is None else at)
+        if said and said.startswith(codex_wake.NONE):
+            self.whys.append(said[len(codex_wake.NONE):])
+            return None
+        return said
 
     def sent(self):
         return json.loads((self.home / "wake-offer.json").read_text())
@@ -269,29 +274,65 @@ def test_a_fifth_wake_in_an_hour_is_not_offered(sup, two):
     assert sup.poll() and len(sup.fx.queued) == 1
 
 
-@pytest.mark.parametrize("hold", ["cap", "limit", "keystroke", "terminal unread", "stop",
-                                  "handoff", "no marker", "another thread"])
-def test_the_offer_waits(sup, two, hold):
+HOLDS = {
+    "cap": (lambda s: setattr(s, "cap", True), "restart cap"),
+    "limit": (lambda s: s.record.limits["primary"].update(used_percent=100), "usage window"),
+    "keystroke": (lambda s: setattr(s.fx, "idle", codex_wake.QUIET - 1), "key was pressed"),
+    "terminal unread": (lambda s: setattr(s.fx, "idle", PermissionError()), "terminal cannot"),
+    "stop": (lambda s: (s.home / "STOP").touch(), "STOP file"),
+    "handoff": (lambda s: codex_chain.handoff_path(s.home, 1).write_text("{}"), "handoff"),
+    "no marker": (lambda s: (s.home / "idle-turn.json").unlink(), "no marker"),
+    "another thread": (lambda s: s.record.meta.update(id=T2), "no marker"),
+    "interrupted": (lambda s: s.record.end("t-2", "interrupted"), "interrupted"),
+    "error": (lambda s: s.record.end("t-2", "error", at=time.time() + 100), "ended in an error"),
+    "no prompt yet": (lambda s: setattr(s.record, "asked", None), "no turn with a prompt"),
+    "deaf": (lambda s: setattr(s.offers, "deaf", True) or s.record.end("t-2"),
+             "typed nothing since"),
+    "off": (None, "wake.codex is off"), "another sender": (None, "another sender"),
+    "four an hour": (None, "four wakes")}
+
+
+@pytest.mark.parametrize("hold", HOLDS)
+def test_the_offer_waits_and_says_why_once(sup, two, monkeypatch, hold):
+    """Live run 3: an idle session with a waiting line got no wake for 14 minutes and nothing was
+    said. Once for each reason and idle turn, and only where a line waits."""
+    a, b = two
+    t, held = str(a.resolve()), None
+    sup.record.limits = {"primary": dict(FIVE), "secondary": WEEK}
+    act, why = HOLDS[hold]
+    if act:
+        act(sup)
+    elif hold == "off":
+        monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
+    elif hold == "another sender":
+        send(b, a)                                     # the box is made with its first line
+        held = waiter.hold(state(), t)
+    else:
+        f = waiter._wakes_file(state(), t, T1)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"session": T1, "at": [time.time() + 100] * 4, "ids": []}))
+    assert hold == "another sender" or sup.poll() is None and sup.whys == []     # no line waits
+    send(b, a)
+    for _ in range(3):
+        assert sup.poll() is None
+    assert not sup.fx.queued and len(sup.whys) == 1 and why in sup.whys[0], sup.whys
+    assert waiter._wakes(state(), t, T1)["ids"] == set()
+    sup.record.last = dict(sup.record.last, turn="t-3")                # another idle turn
+    assert sup.poll() is None and sup.whys == sup.whys[:1] * 2
+    if held is not None:
+        os.close(held)
+
+
+def test_two_reasons_in_one_idle_turn_are_each_said_once(sup, two):
     a, b = two
     send(b, a)
-    if hold == "cap":
+    for _ in range(2):
+        sup.fx.idle = 1
+        assert sup.poll() is None
         sup.cap = True
-    elif hold == "limit":
-        sup.record.limits = {"primary": dict(FIVE, used_percent=100), "secondary": WEEK}
-    elif hold == "keystroke":
-        sup.fx.idle = codex_wake.QUIET - 1
-    elif hold == "terminal unread":
-        sup.fx.idle = PermissionError()
-    elif hold == "stop":
-        (sup.home / "STOP").touch()
-    elif hold == "handoff":
-        codex_chain.handoff_path(sup.home, 1).write_text("{}")
-    elif hold == "no marker":
-        (sup.home / "idle-turn.json").unlink()
-    elif hold == "another thread":
-        sup.record.meta["id"] = T2
-    assert sup.poll() is None and not sup.fx.queued
-    assert waiter._wakes(state(), str(a.resolve()), T1)["ids"] == set()
+        assert sup.poll() is None
+        sup.cap = False
+    assert ["key" in w for w in sup.whys] == [True, False]
 
 
 @pytest.mark.parametrize("window", ["primary", "secondary"])
