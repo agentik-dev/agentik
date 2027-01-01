@@ -6,10 +6,12 @@ wrote twice (n297). The fixture is d48's: temp git repos made by `git init` and 
 `BaseException` raised from a wrapped call at its k-th call, as a signal or a killed process
 ends a write. Rows R1 to R9 are the row's."""
 
+import contextlib
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -257,6 +259,77 @@ class R1Journal(Fixture):
         self.assertEqual(files_of(repo), before)
         self.assertEqual(temps_in(repo), [])
         self.ok("render", "--check")
+
+    def failing_restore(self, then):
+        """Row 283: `os.replace` with the second target's replacement failing for a full disk,
+        and each restoring rename after it doing `then()`."""
+        real, seen = os.replace, {}
+
+        def replace(src, dst, *args, **kwargs):
+            seen[dst] = seen.get(dst, 0) + 1
+            if len([d for d in seen if not d.endswith(JOURNAL)]) == 2 and seen[dst] == 1:
+                raise OSError(28, "No space left on device")
+            if seen[dst] == 2:
+                then()
+            return real(src, dst, *args, **kwargs)
+        return mock.patch.object(os, "replace", replace)
+
+    def test_row283_a_rollback_that_is_not_whole_keeps_the_journal(self):
+        """Row 283 R3, R4: the second replacement of an accept fails, then the restoring rename
+        of the first: that file holds the new text and its previous text is kept; the journal
+        and the new texts stay, every write is held off, and the repair completes the write."""
+        argv = ["accept", "9", "10", "--source", "s"]
+        want = self.whole(*argv)
+        repo = self.ledger("in-part")
+
+        def full():
+            raise OSError(28, "No space left on device")
+        with self.failing_restore(full):
+            code, out, err = self.run_cli(*argv)
+        said = flat(out + err)
+        self.assertEqual(code, 2, said)
+        self.assertIn("the rollback failed part-way", said)
+        held = re.findall(r"(\S+) holds the new text, its previous text is in (\S+)", said)
+        self.assertEqual(len(held), 1, said)
+        kept = held[0][1]
+        self.assertTrue(os.path.isfile(kept), said)
+        self.assertFalse(os.path.basename(kept).startswith(PREFIX), said)
+        self.assertIn("remove each kept copy", said)
+        self.assertIn(REPAIR, said)
+        self.assertTrue(os.path.isfile(self.journal(repo)))
+        self.held_off(repo)
+        out = self.ok("render", "--repair")
+        self.assertIn("render --repair: completed", out)
+        self.assertTrue(os.path.isfile(kept), "the repair sweeps no kept copy")
+        os.remove(kept)
+        self.assertEqual(files_of(repo), want)
+        self.assertEqual(temps_in(repo), [])
+
+    def test_row283_a_stop_during_the_rollback_then_the_repair(self):
+        """Row 283 R4: a stop after a failed replacement, as the rollback keeps the new text or
+        restores a file; the journal stays and the repair completes the write."""
+        argv = ["accept", "9", "10", "--source", "s"]
+        want = self.whole(*argv)
+        for at in ("link", "replace"):
+            with self.subTest(at=at):
+                repo = self.ledger("stop-in-rollback-" + at)
+
+                def stop():
+                    raise Stop("replace")
+                patches = [self.failing_restore(stop if at == "replace" else lambda: None)]
+                if at == "link":
+                    patches.append(stopping("link", 1)[0])
+                with patches[0], contextlib.ExitStack() as stack:
+                    for patch in patches[1:]:
+                        stack.enter_context(patch)
+                    with self.assertRaises(Stop):
+                        self.run_cli(*argv)
+                self.assertTrue(os.path.isfile(self.journal(repo)))
+                self.held_off(repo)
+                out = self.ok("render", "--repair")
+                self.assertIn("render --repair: completed", out)
+                self.assertEqual(files_of(repo), want)
+                self.assertEqual(temps_in(repo), [])
 
     def test_r2_a_stop_before_the_draft_goes(self):
         """R2: a stop after the last replacement and before the draft is removed; the repair
