@@ -110,7 +110,7 @@ House rules: by default the plugin denies `Workflow` and a helper above its sess
 
 - After each tool PostToolUse reads new transcript lines, writes `meter.json` (each ceiling's used share), re-picks the window (engine's first) and records `window_source` and `limits_source`.
 - Zones by the larger share: clear 0%, notice 80%, wind-down 90%, reserve 92%, exhausted 100%.
-- `CHECKPOINT: ...` at the profile's `checkpoint_at` (80%), then every tenth tool: bring the charter current, commit, run `agentik session checkpoint`. Under `agentik session run`, `ALL IN` past `burst.line` (50%; alias `burst.threshold`, one per layer) brings it too, with no background call of its own.
+- `CHECKPOINT: ...` at the profile's `checkpoint_at` (80%), then every tenth tool: bring the charter current, commit, run `agentik session checkpoint`. Under `agentik session run`, `ALL IN` past `burst.line` (50%; alias `burst.threshold`, one per layer) brings it too, with no background call of its own out.
 - `EXIT: ...` at 100%: land the act in flight, exit.
 - A RESPAWN close is the sitting's last act, by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act`, which must open on `RESPAWN` (else exit 2, no write), checkpoints and writes `sessions/<session_id>/respawn.json`; then end the turn. Claude Code can hand off a checked file with `--state <s>`. See `agentik session checkpoint --help`. Codex omits it. PostToolUse confirms the mark only for the main thread's own Bash.
 - `respawn` (`cap: 40`, `floor: 600`, `settle: 60`) holds a chain's guards and layers like any session key.
@@ -118,7 +118,7 @@ House rules: by default the plugin denies `Workflow` and a helper above its sess
 - `run --harness` (alias `--host`) takes `claude` (default), `codex`, `agy` or `auggie`. Native args follow `--`.
 - Claude Code gets a new `--session-id` after confirmed RESPAWN, idle `settle` and 10 s. Cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` sets `run.model` and `run.prompt` defaults. `draft.json` delays exit for recovery.
 - `run --harness agy` and `run --harness auggie` use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
-- The spawn gate (PreToolUse hook), by posture: `off` is silent; `signal` (default) speaks, never blocks; `ask` asks first from wind-down on; `deny` also refuses a spawn in the reserve.
+- The spawn gate (PreToolUse hook), by posture: `off` is silent; `signal` (default) speaks, never blocks; `ask` asks from wind-down on; `deny` also refuses a spawn in the reserve.
 - `agentik session status` prints the one-line meter. `report` reads the SessionEnd ledger, `<state>/ledger.jsonl`, a row per ended session (if resumed, its last); `--chains` prints a chain's restart and stop lines. `report --hooks` prints only this plugin's hooks, per event: count, p50, p95, nonzero exits (`hooks.jsonl`), then `claude_md_bytes`.
 
 ## Priority and pacing
