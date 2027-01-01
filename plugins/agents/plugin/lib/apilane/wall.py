@@ -70,8 +70,11 @@ is bound read-only over itself after the folder (the `.git` rule), and a mount p
 renamed or removed in its own namespace, so the worktree and its `.git` stay where they are. A
 folder above one is no mount point and would move with the worktree in it (measured on Linux), so
 each folder the macOS move rule holds (`_held_folders`) that is no mount yet is bound on itself
-too, writable, where it lies on a writable bind; inside a read-only one no rename is allowed, and
-inside an empty one the disk's folder is out of reach, so neither gets a bind, which would open it.
+too, writable, where the last mount over its path is a writable bind, directly after that bind and
+before any other mount: the folder is open already then, and each later mount, a read-only `.git`
+whose link lands above it among them, covers it as it did before. Inside a read-only bind no
+rename is allowed, and inside an empty folder the disk's folder is out of reach, so neither gets a
+bind, which would open it.
 The price: a rename between such a folder and the one above it crosses two mounts and answers
 "cross-device link"; no list the lane hands has one `write` folder inside another, so none of its
 commands meets it. Last it covers each
@@ -627,16 +630,23 @@ def _bwrap_order(op):
 
 
 def _bwrap_holds(ops, folders):
-    """The binds that hold `folders` (`_held_folders`) among the mounts `ops`, each (path, rank,
-    option) in the order they are made: a folder is bound on itself, writable, where the last
-    mount over it is a writable bind of a folder above it. None for a folder that is a mount
-    itself; none below a read-only bind, where no rename is allowed and a writable bind would open
-    it; and none below an empty folder, whose inside is not the disk's: a bind would show it."""
-    out = []
+    """`ops` (path, rank, option), in their order, with the binds that hold `folders`
+    (`_held_folders`) put in: a folder is bound on itself, writable, where the last mount over it
+    is a writable bind of a folder above it, directly after that bind and before any other mount,
+    several on one bind the shallower first. The folder is open already when it is held, so the
+    hold changes no path's kind, and each later mount lands on top of it as it did without it,
+    wherever a link takes it. None for a folder that is a mount itself; none below a read-only
+    bind, where no rename is allowed and a writable bind would open it; and none below an empty
+    folder, whose inside is not the disk's: a bind would show it."""
+    after = {}
     for folder in folders:
-        over = [op for op in ops if _within(folder, op[0])]
-        if over and over[-1][0] != folder and over[-1][2] == "--bind":
-            out.append((folder, 2, "--bind"))
+        over = [i for i, op in enumerate(ops) if _within(folder, op[0])]
+        if over and ops[over[-1]][0] != folder and ops[over[-1]][2] == "--bind":
+            after.setdefault(over[-1], []).append((folder, 2, "--bind"))
+    out = []
+    for i, op in enumerate(ops):
+        out.append(op)
+        out += sorted(after.get(i, ()), key=lambda hold: _depth(hold[0]))
     return out
 
 
@@ -666,13 +676,13 @@ def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 
     # each folder above a worktree that lies inside a `write` folder: Linux refuses the move of a
     # mount point alone, and the folder above one would take the worktree with it
     held = _held_folders(writes)
-    ops = sorted(ops + _bwrap_holds(ops, held), key=_bwrap_order)
+    held_ops = _bwrap_holds(ops, held)
     out = [_BWRAP] + list(_BWRAP_FLAGS)
     if net in ("loopback", "none"):
         out.append("--unshare-net")
     out += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     seen = set()
-    for path, _, flag in ops:
+    for path, _, flag in held_ops:
         if (path, flag) in seen:
             continue
         seen.add((path, flag))
@@ -697,10 +707,9 @@ def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 
         handed = [_canon(p) for p in read] + writes + [os.path.join(d, ".git") for d in writes]
         back = [op for op in dict.fromkeys(ops) if op[2] != "--tmpfs" and op[0] in handed
                 and any(op[0] != c and _within(op[0], c) for c in covered)]
-        # the held folders are found again among the mounts as they are now: one that the cover
-        # hides stays hidden
-        holds = _bwrap_holds([(c, 0, "--tmpfs") for c in covered] + back, held)
-        for path, _, flag in sorted(back + holds, key=_bwrap_order):
+        # the held folders are found again among these binds, each inside a cover: one that no
+        # bind lies over stays on the cover, hidden
+        for path, _, flag in _bwrap_holds(back, held):
             out += [flag, path, path]
         covered = []
     cover([r for r in _BWRAP_SECRET_ROOTS if r not in state])
