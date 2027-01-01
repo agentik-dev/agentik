@@ -144,6 +144,18 @@ def test_c1_key_defaults_a_layer_and_the_refusals(tmp_path, monkeypatch):
         assert words in str(e.value), (body, str(e.value))
 
 
+def test_threshold_and_line_trigger_the_same_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv(hooks.CHAIN_VAR, CHAIN)
+    for key in ("threshold", "line"):
+        section = _resolve(tmp_path, f"session:\n  burst: {{{key}: 0.4}}\n")
+        assert section["burst"] == {"line": 0.4}
+        _state(39.0, burst=section["burst"])
+        assert _ctx(_prompt()).endswith("ALL IN: none out")
+        sdir, meter = _state(40.0, burst=section["burst"])
+        want = _said(sdir, meter, {"session_id": SID}, "40")
+        assert _ctx(_prompt()).endswith("ALL IN: none out\n\n" + want)
+
+
 def test_c1_key_in_defaults_frontier_and_plug():
     from claude_session import plug
     defaults, profiles = resolver.load_profiles({"HOME": "/nonexistent"})    # the shipped file alone

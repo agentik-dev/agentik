@@ -250,6 +250,13 @@ def _line(text, path) -> int | None:
     return None
 
 
+def _burst_path(doc, key):
+    """Point source lines and edit suggestions at the spelling in this file."""
+    if key == ("burst", "line") and "threshold" in _dict(doc.get("burst")):
+        return ("burst", "threshold")
+    return key
+
+
 def _get(doc, path):
     """(found, value) of `path` in nested mappings."""
     for k in path:
@@ -346,14 +353,15 @@ class _Files:
             return self._house_rows(docs[:4])
         out = []
         for layer, doc, path, pre in docs:
-            found, v = _get(doc, key)
+            spelling = _burst_path(doc, key)
+            found, v = _get(doc, spelling)
             if found:
-                out.append(self._row(layer, v, path, pre + key))
+                out.append(self._row(layer, v, path, pre + spelling))
         if self.launch and key[0] not in resolver.FILE_KEYS:  # `lines` and `wake` are the files'
-            found, v = _get(resolver._merge(self.sp, self.up), key)
+            found, v = _get(resolver._merge(self.sp, resolver._burst_alias(self.up)), key)
             if found:
                 out.append(("launch", v, None, None))
-        found, v = _get(self.ov, key)
+        found, v = _get(self.ov, _burst_path(self.ov, key))
         if found:
             out.append(("session", v, self.overlay, None))
         return out
@@ -555,7 +563,10 @@ def _change(f, key, path, layer, value) -> tuple[dict, bool]:
     else:
         if path[0] == "ceilings":
             path = (f.ckey,) + path[1:]
-        where = (("session",) if file in (f.repo, f.local_file) else ("profiles", f.name)) + path
+        if file in (f.repo, f.local_file):
+            where = ("session",) + _burst_path(_dict(f.doc[file].get("session")), path)
+        else:
+            where = ("profiles", f.name) + _burst_path(f.up, path)
     note = None
     if key in sessionconfig.IN_SESSION_EQUIVALENT:
         cmd = sessionconfig.IN_SESSION_EQUIVALENT[key].format(value="VALUE")
@@ -754,6 +765,7 @@ def config_read(cwd, env, key: str | None = None) -> tuple[dict, int]:
         code = None if isinstance(e, resolver.ResolveError) else "bad_file"
         return _error(_failure(e, deep), files, code), 2
     if key is not None:
-        settings = [s for s in settings if s["key"] == key.lower()]
+        selected = "burst.line" if key.lower() == "burst.threshold" else key.lower()
+        settings = [s for s in settings if s["key"] == selected]
     return {"schema": "agentik.config/1", "ok": True, "tool": TOOL, "layers": f.layers(),
             "settings": settings, "warnings": warnings}, 0

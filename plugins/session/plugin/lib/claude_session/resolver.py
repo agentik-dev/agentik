@@ -446,11 +446,20 @@ def _user_relay_keys(user: dict, renamed: list) -> dict:
     return out
 
 
+def _burst_alias(body: dict) -> dict:
+    """Normalize each layer before merging with a lower layer's burst.line."""
+    burst = body.get("burst") if isinstance(body, dict) else None
+    if isinstance(burst, dict) and set(burst) == {"threshold"}:
+        return {**body, "burst": {"line": burst["threshold"]}}
+    # Keep malformed or ambiguous mappings for the usual validation.
+    return body
+
+
 def _profiles(shipped: dict, user: dict) -> tuple[dict, dict]:
-    defaults = _merge(shipped.get("defaults") or {}, user.get("defaults") or {})
+    defaults = _merge(shipped.get("defaults") or {}, _burst_alias(user.get("defaults") or {}))
     profiles = copy.deepcopy(shipped.get("profiles") or {})
     for name, body in (user.get("profiles") or {}).items():
-        profiles[name] = _merge(profiles.get(name) or {}, body or {})
+        profiles[name] = _merge(profiles.get(name) or {}, _burst_alias(body or {}))
     return defaults, profiles
 
 
@@ -946,7 +955,7 @@ def _validate(s: dict) -> None:
         raise ResolveError("checkpoint_at must be in (0, 1]")
     bu = s.get("burst")                   # bs4b C1: the context's share past which ALL IN checkpoints
     if not isinstance(bu, dict) or set(bu) != {"line"}:
-        raise ResolveError("burst must be a mapping of line")
+        raise ResolveError("burst must be a mapping of line or threshold, with one spelling per layer")
     bl = bu["line"]
     if not isinstance(bl, (int, float)) or isinstance(bl, bool) or not 0 < bl <= 1:
         raise ResolveError("burst.line must be in (0, 1]")
@@ -1014,7 +1023,7 @@ def _validate_launch(ln) -> None:
 def _normalized(body: dict, unknown: list, layer: str) -> dict:
     """One layer's session keys, priority and pacing checked as that layer's (S21)."""
     try:
-        return rules.normalize(body, unknown, layer)
+        return rules.normalize(_burst_alias(body), unknown, layer)
     except ValueError as e:
         raise ResolveError(str(e)) from None
 

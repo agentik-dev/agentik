@@ -88,7 +88,7 @@ Profiles ship in `plugin/lib/claude_session/profiles.yaml`: `defaults` carries e
 | `orchestrator` | large, complex work: Fable 5.1 on its 1M window |
 | `orchestrator-opus` | small and medium orchestrated work: Opus 5.5 on its 1M window |
 
-- `agentik session start <profile>` launches Claude Code with that profile by flags, never `settings.json`. `--max-turns N` sets `CLAUDE_SESSION_MAX_TURNS`, the turn ceiling's cap; at a terminal on the seat lane, outside any session, `start` runs under the launcher as `run` does, so a RESPAWN close restarts the sitting with `run.prompt`, never the first prompt; one `run` per checkout (a second exits 2), `start` goes on unlaunched, `security-review` takes no lock; with `--no-launcher`, or where no launcher can hold it, it sets `CLAUDE_SESSION_DEPTH` to the parent's depth + 1; a `start` nested in such a start exits 2 without `--nested`.
+- `agentik session start <profile>` launches Claude Code with that profile by flags, never `settings.json`. `--max-turns N` sets `CLAUDE_SESSION_MAX_TURNS`, the turn ceiling's cap; at a terminal on the seat lane, outside any session, `start` runs under the launcher as `run` does, so a RESPAWN close restarts the sitting with `run.prompt`, never the first prompt; one `run` per checkout (a second exits 2), `start` goes on unlaunched, `security-review` takes no lock; with `--no-launcher`, or where no launcher can hold it, it sets `CLAUDE_SESSION_DEPTH` to the parent's depth + 1; a nested `start` exits 2 without `--nested`.
 - `agentik session set <knob> <value>` changes this session only; a launch-time knob prints its in-session form, if any. `set tier.<role> <model>` and `set cap <model>` (each `--until`) hold the tiers; `--save` writes a tier to a layer file; `posture` applies at once. `set fill <reset|opus> [--until <zoned time>]`, the owner's word alone: an orchestrator's 1M main thread this session, never past the week's reset; `run` hands it on; `set fill off` ends it from any seat.
 - A session's profile is its role; SessionStart reads it from `CLAUDE_SESSION_PROFILE` (or `CLAUDE_SESSION_CONFIG`, set by `start`), else `session.profile` in `config.local.yaml`, then `config.yaml`, then the user's `defaults.profile`, else `starter`; naming `frontier` takes up the sitting discipline. A helper (`CLAUDE_SESSION_HELPER=1`) inherits it but resolves as `builder`.
 - The measured window (`context.window`) decides: a model change moves window, ceilings and ctx % at its next measure. Before the first, `profiles.yaml`'s `models:` table does: fable and mythos 1M; a bare `opus` 200k, or 1M as `opus[1m]`; sonnet and haiku 200k.
@@ -108,17 +108,17 @@ House rules: by default the plugin denies `Workflow` and a helper above its sess
 
 ## Budget
 
-- After each tool PostToolUse reads the transcript's new lines, writes `meter.json` (each ceiling's used share), re-picks the window (engine's first) and records `window_source` and `limits_source`.
-- Zones, by the larger share: clear from 0%, notice 80%, wind-down 90%, reserve 92%, exhausted 100%.
-- `CHECKPOINT: ...` at the profile's `checkpoint_at` (80%), then every tenth tool: bring the charter current, commit, run `agentik session checkpoint`. Under `agentik session run`, `ALL IN` past `burst.line` (50%) brings it too, with no background call of its own out.
-- `EXIT: ...`, at 100%: land the act in flight, exit.
-- A RESPAWN close is the sitting's last act, by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act`, which must open on `RESPAWN` (else exit 2, no write), checkpoints and writes `sessions/<session_id>/respawn.json`; then end the turn. Claude Code can hand off a checked file with `--state <s>`. Example: `agentik session checkpoint --help`. Codex omits it. PostToolUse confirms the mark only for the main thread's own Bash.
+- After each tool PostToolUse reads new transcript lines, writes `meter.json` (each ceiling's used share), re-picks the window (engine's first) and records `window_source` and `limits_source`.
+- Zones by the larger share: clear 0%, notice 80%, wind-down 90%, reserve 92%, exhausted 100%.
+- `CHECKPOINT: ...` at the profile's `checkpoint_at` (80%), then every tenth tool: bring the charter current, commit, run `agentik session checkpoint`. Under `agentik session run`, `ALL IN` past `burst.line` (50%; alias `burst.threshold`, one per layer) brings it too, with no background call of its own out.
+- `EXIT: ...` at 100%: land the act in flight, exit.
+- A RESPAWN close is the sitting's last act, by Bash: `agentik-session checkpoint --respawn --charter <file>` reads only its `## Next act`, which must open on `RESPAWN` (else exit 2, no write), checkpoints and writes `sessions/<session_id>/respawn.json`; then end the turn. Claude Code can hand off a checked file with `--state <s>`. See `agentik session checkpoint --help`. Codex omits it. PostToolUse confirms the mark only for the main thread's own Bash.
 - `respawn` (`cap: 40`, `floor: 600`, `settle: 60`) holds a chain's guards and layers like any session key.
 - Codex and agy [session styles](../../RUNBOOK.md#session-styles) use `--style`.
 - `run --harness` (alias `--host`) takes `claude` (default), `codex`, `agy` or `auggie`. Native args follow `--`.
 - Claude Code gets a new `--session-id` after confirmed RESPAWN, idle `settle` and 10 s. Cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` sets `run.model` and `run.prompt` defaults. `draft.json` delays exit for recovery.
 - `run --harness agy` and `run --harness auggie` use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
-- The spawn gate (PreToolUse hook), by posture: `off` is silent; `signal` (default) speaks, never blocks; `ask` asks first from wind-down on; `deny` also refuses a spawn in the reserve.
+- The spawn gate (PreToolUse hook), by posture: `off` is silent; `signal` (default) speaks, never blocks; `ask` asks from wind-down on; `deny` also refuses a spawn in the reserve.
 - `agentik session status` prints the one-line meter. `report` reads the SessionEnd ledger, `<state>/ledger.jsonl`, a row per ended session (if resumed, its last); `--chains` prints a chain's restart and stop lines. `report --hooks` prints only this plugin's hooks, per event: count, p50, p95, nonzero exits (`hooks.jsonl`), then `claude_md_bytes`.
 
 ## Priority and pacing
