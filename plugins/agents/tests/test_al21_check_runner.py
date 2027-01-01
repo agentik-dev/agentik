@@ -425,8 +425,9 @@ ls "$c"
 class SwapTest(Case):
     """Review 1's B1: the worktree and the check's folder are read by `lstat`, as given and as
     their real paths, before any real path is taken and before every command, so a check that
-    swaps either for a link (the wall lets it rename both, measured under `sandbox-exec`) gets
-    the next command refused, never run in the link's target."""
+    swaps either for a link gets the next command refused, never run in the link's target. Under
+    `sandbox-exec` the wall's move rule refuses the rename of either where it holds a `.git`, and
+    lets it rename one that holds none (measured)."""
 
     SWAP_WT = 'cd /; mv "$1" "$2/moved" && ln -s "$3" "$1" && echo swapped'
     SWAP_CHECK = 'cd /; mv "$2" "$1/cmoved" && ln -s "$3" "$2" && echo swapped'

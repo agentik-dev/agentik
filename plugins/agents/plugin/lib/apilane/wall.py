@@ -26,7 +26,8 @@ or removed and no copy with another `.git` is put in its place, while what lies 
 made, renamed and removed and its own mode and times are still set (measured, row
 s2-sandbox-parent-rename; after sandbox-runtime's move-blocking rules, Apache-2.0, which deny
 `file-write-create` too: here each such folder is there when the profile is built and cannot be
-taken away, so none is needed), then denies the secret roots under the home last, so a later rule keeps a secret root inside a
+taken away, so none is needed); a `write` folder that holds no `.git` when the profile is built
+gets no such rule and is still moved, swapped and removed, then denies the secret roots under the home last, so a later rule keeps a secret root inside a
 re-allowed folder denied. The suite's state folders are denied before the `.git` rule, and what
 the lane handed that lies inside one (the run folder, its check's, the probe's) is opened again
 straight after, to the read or the write it was handed, with the metadata of the folders above a
@@ -66,8 +67,8 @@ nix store, and a trust file that `/etc/ssl` links into `/var`), the `read` folde
 folder of the command's own path, and read-write the `write` folders, at their own paths, the
 shallower mount first, so a deeper one wins; a `write` folder's own `.git`, where one is there,
 is bound read-only over itself after the folder (the `.git` rule), and a mount point is not
-renamed or removed in its own namespace, so the worktree and its `.git` stay where they are;
-and last it covers each
+renamed or removed in its own namespace, so the worktree and its `.git` stay where they are,
+unless a folder above it moves (below); and last it covers each
 secret root a shard could still see by its real path, a folder by an empty one, a file by
 `/dev/null`. The secret roots are
 the list below and the platform's keyring. `net="loopback"` gives the command a network
