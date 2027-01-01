@@ -180,3 +180,61 @@ def test_order_uses_external_records(tmp_path, monkeypatch):
     monkeypatch.setattr(lw.records, "answer", lambda root: dict(state="out", records=str(target)))
     monkeypatch.setattr(lw, "order", lambda root: STEPS if root == str(target) else [])
     assert lw.stopped(note(act="STALLED"), tmp_path)
+
+
+# ---- Review 3's B1: the fixed root files, and the launch's own commit ----------------------
+
+@pytest.mark.parametrize("fixed", ["UNATTENDED.md", "OVERNIGHT.md"])
+def test_fixed_name_reads_its_own_history(tmp_path, fixed):
+    git(tmp_path, "init", "-q")
+    other = "OVERNIGHT.md" if fixed == "UNATTENDED.md" else "UNATTENDED.md"
+    save(tmp_path / fixed, note(HOLD))
+    path = tmp_path / fixed
+    assert lw.dropped(path, note(), None) == ["Limits dropped without an ending record: " + HOLD]
+    save(path, note())
+    git(tmp_path, "commit", "-qm", "other", "--allow-empty")
+    assert lw.dropped(path, note(), None)                   # the last change of its own path
+    save(tmp_path / other, note(OTHER))
+    assert not any(OTHER in w for w in lw.dropped(path, note(), None))   # never the other root
+
+
+def launched(repo, name, directory="."):
+    folder = repo / "state"
+    folder.mkdir()
+    doc = dict(gen=1, cwd=str(repo.resolve()), base=git(repo, "rev-parse", "HEAD"),
+               incoming=False, charter_dir=directory)
+    if not lw.continuity._NAME.fullmatch(name):
+        doc["charter_file"] = name
+    (folder / "launch.json").write_text(json.dumps(doc))
+    return folder
+
+
+@pytest.mark.parametrize("name", ["2026-11-23-1.md", "UNATTENDED.md"])
+def test_launch_blob_and_last_commit_both_count(tmp_path, name):
+    git(tmp_path, "init", "-q")
+    path = tmp_path / name
+    save(path, note(HOLD))
+    folder = launched(tmp_path, name)
+    save(path, note(OTHER))                                  # an intermediate commit
+    pin = lw._launch_pin(folder, 1, tmp_path, path)
+    assert pin and pin[1] == name
+    found = lw.dropped(path, note(), pin)
+    assert [w.split(": ", 1)[1] for w in found] == [HOLD, OTHER]
+    assert lw.dropped(path, note(HOLD), pin) == ["Limits dropped without an ending record: " + OTHER]
+    assert not lw.dropped(path, note(HOLD + "\n" + OTHER), pin)       # the control
+
+
+def test_launch_pin_never_takes_a_sibling(tmp_path):
+    git(tmp_path, "init", "-q")
+    save(tmp_path / "2026-11-23-1.md", note(HOLD))
+    save(tmp_path / "OVERNIGHT.md", note(HOLD))
+    save(tmp_path / "UNATTENDED.md", note(OTHER))
+    folder = launched(tmp_path, "2026-11-23-2.md")
+    fresh = tmp_path / "2026-11-23-2.md"
+    assert lw._launch_pin(folder, 1, tmp_path, fresh) is None         # absent at the launch
+    fixed = tmp_path / "UNATTENDED.md"
+    (folder / "launch.json").write_text(json.dumps(dict(json.loads(
+        (folder / "launch.json").read_text()), charter_file="OVERNIGHT.md")))
+    assert lw._launch_pin(folder, 1, tmp_path, fixed) is None          # not the selected name
+    assert lw._launch_pin(folder, 2, tmp_path, fixed) is None          # another generation
+    assert not lw.dropped(fixed, note(), ("0" * 40, "OVERNIGHT.md", "0" * 40))

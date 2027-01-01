@@ -84,6 +84,9 @@ def stopped(raw, root):
 
 
 def _previous(folder, name, rev, latest, raw):
+    """The ordinary history lookup, where no chain pins the predecessor. A fixed name (not
+    `<date>-<n>.md`) reads its own path alone, never another root document."""
+    dated = continuity._NAME.fullmatch(name)
     if latest and latest[2] != raw:
         return latest
     if latest:
@@ -93,9 +96,11 @@ def _previous(folder, name, rev, latest, raw):
         prior = continuity._snapshot(folder, rev, name)
         if prior:
             return prior
-        removed = continuity._rolled_from(folder, rev, change, name)
+        removed = continuity._rolled_from(folder, rev, change, name) if dated else None
         if removed:
             return continuity._snapshot(folder, rev, removed)
+    if not dated:
+        return None
     candidate = continuity._snapshot(folder, rev, name, fallback=True)
     if not candidate:
         return None
@@ -116,10 +121,19 @@ def _previous(folder, name, rev, latest, raw):
     return candidate
 
 
+def _same_charter(name, selected):
+    """A pin names the selected charter: the same fixed name, or a dated one of its group."""
+    if not continuity._NAME.fullmatch(selected):
+        return name == selected
+    return (bool(continuity._NAME.fullmatch(name))
+            and continuity._key(Path(name))[0] == continuity._key(Path(selected))[0])
+
+
 def dropped(path, raw, pin):
+    """Row 263 L3.2: each predecessor limit that is neither held nor ended. With a pin (the
+    chain's predecessor handoff, or the launch's own commit on a first generation) both the
+    pinned blob and the last commit of the selected file count; else the ordinary history."""
     path = Path(path).absolute()
-    if not continuity._NAME.fullmatch(path.name):
-        return []
     folder = path.parent
     rev = continuity.head(folder)
     if not rev:
@@ -127,8 +141,7 @@ def dropped(path, raw, pin):
     latest = continuity._snapshot(folder, rev, path.name)
     if pin:
         sha, name, blob = pin
-        if (not continuity._SHA.fullmatch(sha) or not continuity._NAME.fullmatch(name)
-                or continuity._key(Path(name))[0] != continuity._key(Path(path.name))[0]):
+        if not continuity._SHA.fullmatch(sha) or not _same_charter(name, path.name):
             return []
         source = continuity._snapshot(folder, sha, name)
         if not source or source[1] != blob:
@@ -153,12 +166,36 @@ def dropped(path, raw, pin):
     return result
 
 
-def _pin(root, path):
-    if not os.environ.get("AGENTIK_HANDOFF"):
+def _launch_pin(folder, gen, root, path):
+    """B1: before the first handoff, the launch's own commit of the selected file, or None
+    where the launch names no commit or the file was not there at it."""
+    from . import codex_chain
+    try:
+        launch = codex_chain._launch(folder, gen, root)
+    except (OSError, ValueError):
         return None
+    path = Path(path).absolute()
+    base, directory = launch.get("base"), launch.get("charter_dir")
+    selected = launch.get("charter_file")
+    if (not isinstance(base, str) or not continuity._SHA.fullmatch(base)
+            or not isinstance(directory, str)
+            or path.resolve().parent != (Path(root) / directory).resolve()
+            or (selected is not None and (not isinstance(selected, str)
+                                          or Path(selected).name != path.name))):
+        return None
+    source = continuity._snapshot(path.parent, base, path.name)
+    return (base, path.name, source[1]) if source else None
+
+
+def _pin(root, path):
     from . import codex_chain, resolver, resume
     env = os.environ
     name = env.get("AGENTIK_CHAIN") or env.get(codex_chain.CHAIN_VAR)
+    if not env.get("AGENTIK_HANDOFF"):
+        if not name or not (env.get("AGENTIK_CHAIN_GEN") or "").isdigit():
+            return None
+        folder = resume.home(resolver.state_dir(env), name)
+        return _launch_pin(folder, int(env["AGENTIK_CHAIN_GEN"]), root, path) if folder else None
     folder = resume.home(resolver.state_dir(env), name)
     gen = int(env["AGENTIK_CHAIN_GEN"])
     launch = codex_chain._launch(folder, gen, root)
