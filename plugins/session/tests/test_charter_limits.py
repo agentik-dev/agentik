@@ -68,3 +68,15 @@ def test_fenced_examples_are_no_limits(label):
     raw = (body + "\n## Next act\nRESPAWN: work\n").encode()
     assert charter.limits(raw) == expected
     assert charter.limit_shape(raw) == []
+
+
+def test_the_three_guides_give_both_endings_and_codex_each_line():
+    from pathlib import Path
+    root = Path(charter.__file__).resolve().parents[3]
+    for rel in ("RUNBOOK.md", "CODEX.md", "plugin/skills/session/SKILL.md"):
+        text = (root / rel).read_text()
+        assert "`- limit ended: <restriction>; <evidence>`" in text, rel
+        assert "`- limit ended: <restriction>; covers <scope>; <evidence>`" in text, rel
+    skill = " ".join((root / "plugin/skills/session/SKILL.md").read_text().split())
+    assert "In Codex each line gives every step" in skill                     # N3: CHECKPOINT
+    assert "In Codex this line too gives every step" in skill                  # N3: EXIT

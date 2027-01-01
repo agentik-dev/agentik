@@ -36,7 +36,7 @@ def test_order_uses_only_plain_open(tmp_path, monkeypatch):
         steps.append(dict(STEPS[3], state={"word": word}))
     monkeypatch.setattr(lw, "order", lambda root: steps)
     assert not lw.stopped(note(HOLD, "STOPPED"), tmp_path)
-    assert "1 open" in lw.stopped(note("- none", "STOPPED"), tmp_path)[0]
+    assert "1 open row including 1" in lw.stopped(note("- none", "STOPPED"), tmp_path)[0]
 
 
 @pytest.mark.parametrize("other", [True, False])

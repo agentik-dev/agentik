@@ -979,8 +979,12 @@ line names no number.
   `- <restriction>; covers <scope>; by <author>, <date>[, <source>]; until <event>`
   Keep the line word for word until its event. Only the owner can set
   a standing limit. Use `standing` for an owner limit without a sourced
-  event. When it ends, record `- limit ended: <restriction>; <evidence>`
-  in Handover. Other work continues. Ending a limit grants no permission.
+  event. When it ends, record in Handover
+  `- limit ended: <restriction>; <evidence>`, which ends a limit only
+  where no other limit shares its restriction; else name the one that ended:
+  `- limit ended: <restriction>; covers <scope>; <evidence>`.
+  A fenced example is no limit and no ending. Other work continues.
+  Ending a limit grants no permission.
   `agentik-session charter show [REPO...] [--json]` reads each REPO's
   newest charter (the greatest date, then n, any suffix) under `--dir`, else
   the REPO's own `session.charter.dir`; the default REPO is the git top of

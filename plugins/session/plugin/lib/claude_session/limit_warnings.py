@@ -97,7 +97,8 @@ def stopped(raw, root):
             ready.append(str(number))
     if not ready:
         return []
-    warning = f"Next act stops beside {len(ready)} open rows including " + ", ".join(ready[:3])
+    noun = "row" if len(ready) == 1 else "rows"                 # n862: one row, one noun
+    warning = f"Next act stops beside {len(ready)} open {noun} including " + ", ".join(ready[:3])
     return [" ".join([warning, *broad])]
 
 
