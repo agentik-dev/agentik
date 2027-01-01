@@ -3,7 +3,7 @@
 import os
 import sys
 
-VERSION = "0.5.69"
+VERSION = "0.5.70"
 
 __all__ = ["VERSION"]
 
