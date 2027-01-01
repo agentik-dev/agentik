@@ -531,6 +531,19 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self.assertNotEqual(sorted(f for f in os.listdir(packs) if f.endswith(".pack")), made,
                             "git's own maintenance did not run a second time")
 
+    def test_r3_a_bare_common_folder_with_no_logs_still_commits(self):
+        # Review 2 F2: a bare common folder has no `logs` until a worktree's first commit.
+        bare, wt = os.path.join(self.tmp, "bare.git"), os.path.join(self.tmp, "bare-wt")
+        self._git(self.tmp, "clone", "-q", "--bare", self.repo, bare)
+        self._git(bare, "worktree", "add", "-q", "-b", "bw", wt, "main")
+        self.assertFalse(os.path.lexists(os.path.join(bare, "logs")))
+        gd = os.path.realpath(self._git(wt, "rev-parse", "--absolute-git-dir").strip())
+        c = ss.compile(wt, patterns=[], files=[], state_dir=self.state, git_dir=gd,
+                       git_common_dir=bare)
+        self.profile = seatbelt_profile(c.settings["sandbox"]["filesystem"]["denyWrite"])
+        self._quiet_ok(["git", "-C", wt, "commit", "-q", "--allow-empty", "-m", "bw"])
+        self.assertTrue(os.path.isdir(os.path.join(bare, "logs", "refs", "heads")))
+
     def test_r8_worker_add_and_commit_succeed_while_protected_git_entries_fail(self):
         # (a) git add and git commit on the worker's branch succeed and advance refs/heads/work.
         before_work = self._git(self.wt, "rev-parse", "refs/heads/work").strip()

@@ -481,8 +481,7 @@ class R10GitDirectories(Base):
 
     COMMON_ENTRIES = (
         "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD",
-        "refs/heads/main", "refs/tags", "logs/refs/heads/main", "objects/info/alternates",
-        "objects/info/http-alternates",
+        "refs/heads/main", "refs/tags", "objects/info/alternates", "objects/info/http-alternates",
     )
     WORKTREE_ENTRIES = ("config", "config.worktree", "commondir", "gitdir", "hooks", "locked")
 
@@ -546,6 +545,16 @@ class R10GitDirectories(Base):
             self.git_dir,
         ):
             self.assertNotIn(writable, dw)
+
+    def test_r10_main_log_is_denied_where_its_folder_stands(self):
+        # Review 2 F2: the move-blocking rules refuse the creation of each folder above a
+        # denied path, so where `<common>/logs/refs/heads` is absent main's log is left out.
+        log = os.path.join(self.git_common, "logs", "refs", "heads", "main")
+        dw = self.deny_write(self.compile(patterns=[]))
+        self.assertNotIn(log, dw)
+        self.assertFalse([p for p in dw if "/logs" in p], dw)
+        os.makedirs(os.path.dirname(log))
+        self.assertIn(log, self.deny_write(self.compile(patterns=[])))
 
     def test_r10_each_other_registration_is_denied_whole_and_the_own_is_not(self):
         # Brief 3 item 3 (read A2 finding 2): each registration that stands under

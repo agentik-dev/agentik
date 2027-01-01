@@ -7,8 +7,9 @@ directory, the common git directory and the worktree's remotes) into a `Compiled
 document and the git configuration: the block on each remote's push URL, then
 `repack.updateServerInfo=false`, since `<git_common_dir>/info` is denied and the server-info
 files serve a plain HTTP fetch alone. It reads no file and runs no command;
-the calls that touch the disk are `os.path.realpath`, so the document names real paths, and one
-`os.listdir` of `<git_common_dir>/worktrees`, which names the other registrations.
+the calls that touch the disk are `os.path.realpath`, so the document names real paths, one
+`os.listdir` of `<git_common_dir>/worktrees`, which names the other registrations, and one
+`os.path.isdir` of `<git_common_dir>/logs/refs/heads`.
 The same inputs give the same bytes of `json.dumps(settings, sort_keys=True)`.
 
 The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
@@ -21,8 +22,10 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   entry, the pointer file or the folder, so a worker cannot point the worktree at another git
   folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `commondir` (git reads it
   in main's git folder too), `info`, `packed-refs`,
-  `HEAD`, `refs/heads/main`, `refs/tags`, `logs/refs/heads/main` (main's log),
-  `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: git's
+  `HEAD`, `refs/heads/main`, `refs/tags`, `logs/refs/heads/main` (main's log, where
+  `logs/refs/heads` stands: the move-blocking rules refuse the creation of each folder above a
+  denied path, so a worker could not make its own branch's log, and a log is a record that git
+  never runs), `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: git's
   own maintenance writes `packs` there), and each registration under `worktrees/` but the
   worker's own, as it stands when the document is compiled; and in `git_dir`, `config`,
   `config.worktree`, `commondir`, `gitdir`, `hooks` (a worktree's live hooks folder where the
@@ -119,9 +122,9 @@ GIT_ENTRY = ".git"
 # directory while leaving objects, index and the worker's branch ref writable.
 COMMON_GIT_ENTRIES = (
     "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD",
-    "refs/heads/main", "refs/tags", "logs/refs/heads/main", "objects/info/alternates",
-    "objects/info/http-alternates",
+    "refs/heads/main", "refs/tags", "objects/info/alternates", "objects/info/http-alternates",
 )
+MAIN_LOG = "logs/refs/heads/main"
 WORKTREE_GIT_ENTRIES = ("config", "config.worktree", "commondir", "gitdir", "hooks", "locked")
 # The common directory's folder of worktree registrations; each one but the worker's own is
 # denied whole.
@@ -276,6 +279,8 @@ def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
     deny_write = sorted(
         _deny_paths(root, gated)
         | _deny_paths(common, COMMON_GIT_ENTRIES)
+        | _deny_paths(common, [MAIN_LOG] if os.path.isdir(
+            os.path.join(common, os.path.dirname(MAIN_LOG))) else [])
         | _deny_paths(common, _other_registrations(common, gdir))
         | _deny_paths(gdir, WORKTREE_GIT_ENTRIES)
         | {state}
