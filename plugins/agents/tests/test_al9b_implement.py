@@ -894,6 +894,8 @@ class DoctorTest(World):
         run_dir = os.path.join(self.roots.state, "runs", "w1-01")
         os.makedirs(run_dir)
         RUN.write_json(os.path.join(run_dir, "run.json"), dict(w, id="w1-01", state="running"))
+        RUNS.write(self.roots, "w1", "start.json", {"pid": dead_pid(), "pid_started": "t"})
+        RUNS.keep_tree(self.roots, "w1-01", w)      # as the lane keeps it before the turn
         return w
 
     def test_lost(self):
@@ -904,7 +906,8 @@ class DoctorTest(World):
         self.assertIn(" add -- new.txt && git ", found["lines"][0])
         self.assertIn("worktree remove --force", found["lines"][1])
         left = RUNS.left(self.roots, home=self.home)
-        self.assertEqual([x["worktree"] for x in left], [w["worktree"]])
+        self.assertEqual([(x["worktree"], x["paths"]) for x in left],
+                         [(w["worktree"], ["new.txt"])])
         self.assertIn("worktree left: %s" % w["worktree"],
                       "\n".join(CLI.write_check(self.roots, self.lane())))
         self.assertEqual(self.git("rev-parse", "w1"), w["from_sha"])
@@ -957,11 +960,13 @@ class LeftTest(World):
         RUN.write_json(os.path.join(run_dir, "run.json"), dict(rec, id=id + "-01"))
         pid = dead_pid() if pid is None else pid
         RUNS.write(self.roots, id, "start.json", {"pid": pid, "pid_started": started_of(pid)})
+        RUNS.keep_tree(self.roots, id + "-01", rec)
 
     def removal_alone(self, w):
         left = [x for x in RUNS.left(self.roots, home=self.home) if x["worktree"] == w["worktree"]]
         self.assertEqual(len(left), 1)
         self.assertTrue(left[0]["refused"])
+        self.assertNotIn("unread", left[0])
         self.assertEqual(len(left[0]["lines"]), 1, left[0]["lines"])
         self.assertIn("worktree remove --force", left[0]["lines"][0])
         text = "\n".join(CLI.write_check(self.roots, self.lane()))
@@ -979,7 +984,7 @@ class LeftTest(World):
         put(os.path.join(w["worktree"], "notes.txt"), "x " + KEY)
         rec = self.settle(w)
         self.assertEqual(rec["state"], "leak")
-        self.record("lk8", rec)
+        self.record("lk8", dict(rec, **{W.IDENT: w[W.IDENT]}))
         self.removal_alone(w)
 
     def test_lost_scans_for_the_key_where_given(self):

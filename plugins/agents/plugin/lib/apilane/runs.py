@@ -508,8 +508,9 @@ def row(roots, run, alive, *, detailed=False):
         out.update(phase="trial", check=live.get("check"), check_sec=live.get("check_sec"))
     if st == "lost":
         from apilane import write as _write
-        found = [f for f in (_write.lost(rec, home=roots.home)
-                             for rec in _write_recs(roots, run["id"])) if f]
+        found = [f for f in (_write.lost(known(roots, name, rec), home=roots.home)
+                             for name, rec in _run_named(roots, run["id"])
+                             if rec.get("worktree")) if f]
         if found:   # al20 R6: the one record as it was, a list for several writers
             out["write"] = found[0] if len(found) == 1 else found
     if detailed:
@@ -531,6 +532,11 @@ def _write_recs(roots, fid):
 
 def _run_recs(roots, fid):
     """Each shard's run.json of a fan-out, in shard order."""
+    return [rec for _name, rec in _run_named(roots, fid)]
+
+
+def _run_named(roots, fid):
+    """(the run folder's own name, its run.json) of each shard of a fan-out, in shard order."""
     out = []
     try:
         names = sorted(n for n in os.listdir(os.path.join(roots.state, "runs"))
@@ -540,7 +546,7 @@ def _run_recs(roots, fid):
     for name in names:
         rec = _read(os.path.join(roots.state, "runs", name, "run.json"))
         if isinstance(rec, dict):
-            out.append(rec)
+            out.append((name, rec))
     return out
 
 
@@ -549,7 +555,8 @@ def left(roots, home=None, alive=None):
     records while the state folder holds them: a `commit` that is not `ok`, or none at all. A
     run whose fan-out reads `running` or `starting`, by `row`'s liveness, is skipped: only an
     ended or a lost run has left its worktree. A record whose fan-out folder is gone is read as
-    ended."""
+    ended. A worktree that is no longer the one the lane made, or that an older lane kept no
+    identity of, is named with `unread` and never read as clean (`write.lost`)."""
     from apilane import write as _write
     alive = _alive(alive)
     out = []
@@ -565,8 +572,8 @@ def left(roots, home=None, alive=None):
         run = read(roots, fid) if _job.ID_RE.match(fid) else None
         if run is not None and state(run, alive) in ("running", "starting"):
             continue
-        found = _write.lost(rec, home=home)
-        if found and found["paths"]:
+        found = _write.lost(known(roots, name, rec), home=home)
+        if found and (found["paths"] or found.get("unread")):
             out.append(dict(found, run=name))
     return out
 

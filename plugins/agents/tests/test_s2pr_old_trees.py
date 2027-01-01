@@ -163,6 +163,59 @@ class LeftTest(Planted, al25.Resume):
         CLI.main(["fanout", "status", "c1", *words], roots=self.roots, stdout=out, stderr=err)
         return out.getvalue() + err.getvalue()
 
+    def unread(self, tree, why):
+        (found,) = self.left()
+        self.assertEqual((found["run"], found["worktree"], found["paths"], found["refused"]),
+                         ("c1-02", tree, [], True))
+        self.assertIn(why, found["unread"])
+        self.assertIn("Run no git in that folder", found["unread"])
+        self.assertEqual(len(found["lines"]), 1)
+        self.assertIn("worktree remove --force", found["lines"][0])
+        for text in (self.status(), "\n".join(CLI.write_check(self.roots, self.lane()))):
+            self.assertIn("worktree left: %s; not read: " % tree, text)
+            self.assertNotIn("worktree left: %s; changed: " % tree, text)
+        rows = json.loads(self.status("--json"))
+        self.assertIn(why, json.dumps(rows))
+        self.assertNotIn("registration_id", json.dumps(rows))
+        return found
+
+    def test_a_planted_repository_at_a_left_worktrees_path_starts_nothing(self):
+        tree = self.lost_run()
+        self.swap(tree)
+        self.unread(tree, "the worktree's top folder")
+        self.unmarked(tree)
+
+    def test_a_run_of_an_older_lane_is_named_as_not_read_even_where_clean(self):
+        tree = self.lost_run()
+        self.assertEqual(self.left(), [])       # compared, read and clean
+        os.remove(RUNS.tree_at(self.roots, "c1-02"))
+        self.unread(tree, W.NO_RECORD)
+
+    def test_the_lanes_own_worktree_is_read_as_before(self):
+        tree = self.lost_run()
+        put(tree, "half.txt")
+        (found,) = self.left()
+        self.assertEqual((found["worktree"], found["paths"], found["refused"]),
+                         (tree, ["half.txt"], False))
+        self.assertNotIn("unread", found)
+        self.assertIn("worktree left: %s; changed: half.txt" % tree, self.status())
+
+    def test_a_run_json_that_names_another_folder_or_a_record_of_its_own(self):
+        """A helper's turn writes its own `run.json`: neither a worktree nor an identity it names
+        there is taken for the lane's."""
+        self.lost_run()
+        plant = self.planted()
+        path = os.path.join(self.roots.state, "runs", "c1-02", "run.json")
+        rec = dict(self.run_json("c1-02"), worktree=plant)
+        with open(RUNS.tree_at(self.roots, "c1-02")) as fh:
+            own = json.load(fh)["ident"]
+        for more in ({}, {W.IDENT: own}, {W.IDENT: dict(own, top=plant)}):
+            al25.al21b.RUN.write_json(path, dict(rec, **more))
+            (found,) = self.left()
+            self.assertIn(W.NO_RECORD, found["unread"])
+            self.unmarked(plant, control=False)
+        self.unmarked(plant)
+
 
 # -- item 5: the trial --------------------------------------------------------------------------------
 

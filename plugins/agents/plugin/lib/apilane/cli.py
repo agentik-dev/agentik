@@ -1169,12 +1169,14 @@ def _shard(s):
 
 
 def _write_lost_lines(found):
-    """A lost writing run's worktrees, each one's changed paths and the lines a person runs
-    (F19), for each writing shard (al20 R6)."""
+    """A lost writing run's worktrees, each one's changed paths, or why it was not read, and the
+    lines a person runs (F19), for each writing shard (al20 R6)."""
     from apilane import messages
     out = []
     for f in _founds(found):
-        out += [messages.say("write.left", worktree=f["worktree"],
+        out += [messages.say("write.unread", worktree=f["worktree"], why=f["unread"])
+                if f.get("unread") else
+                messages.say("write.left", worktree=f["worktree"],
                              paths=", ".join(f["paths"]) or "none")] + [
             "  " + line for line in f["lines"]]
     return out

@@ -121,6 +121,7 @@ TEXTS = {
     "write.taken": "%s: {path} is taken for the fan-out id {id}. Nothing ran; give another id." % DOOR,
     "write.list": "%s: git could not list {path}: {why}." % DOOR,
     "write.left": "worktree left: {worktree}; changed: {paths}",
+    "write.unread": "worktree left: {worktree}; not read: {why}",
     "step.writer": "  - agentik agents api probe: the writer's pass, owed while api.write_repos "
                    "lists a repo",
     "budget.fanout": "%s: a budget of {budget_usd_text} is past the fan-out's hard bound of "

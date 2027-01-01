@@ -383,6 +383,8 @@ class LostTest(Writers):
         with open(os.path.join(d, "start.json"), "w") as fh:
             json.dump({"schema": RUNS.START_SCHEMA, "id": "w1", "pid": 999999, "session": SESSION,
                        "pid_started": "t", "budget_usd": 3.0}, fh)
+        for w in ws:        # as the lane keeps each worktree's identity, before its turn
+            RUNS.keep_tree(self.roots, w["branch"], w)
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": SESSION}):
             CLI.main(["fanout", "status", "w1"], roots=self.roots, stdout=out, stderr=err)
