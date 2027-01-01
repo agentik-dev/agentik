@@ -306,6 +306,15 @@ def clients(env):
     return [client for client in found if client[2] is not None]
 
 
+def same_store(one, other):
+    """Whether two paths name one store: by the file where both stand, since a volume that ignores
+    case and a hard link each give one file two names; else by their real paths."""
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return os.path.realpath(one) == os.path.realpath(other)
+
+
 def _aside(path):
     """How a store is set aside. Without its side files it loses each row that only they hold, and
     a store put in its place would take those rows in."""
@@ -333,7 +342,7 @@ def old_store_way(env, record=None, path=None):
     path = own if path is None else os.path.abspath(str(path))
     if record and _own_backup(path, record):
         return "run scripts/activate-store --rollback, then scripts/activate-store"
-    if os.path.realpath(path) != os.path.realpath(own):
+    if not same_store(path, own):
         return ("%s stays at schema 2 beside these clients: it is not the environment's store, "
                 "and no store is to be moved for it" % path)
     ahead = [c for c in clients(env) if c[2] >= 3
@@ -349,6 +358,17 @@ def old_store_way(env, record=None, path=None):
             return "run `agentik work import-rows`, which moves it, then run install-cli again"
     return ("the installed clients are past it, so %s, put the schema 3 store back if you have it, "
             "then run install-cli again" % _aside(path))
+
+
+def record_fault(env, record, path):
+    """Why an activation record is not a closed and good one for the store `path` in this home, or
+    None where it is: the one test, for an install and for activate-store alike."""
+    home = str(Path(env["HOME"]).resolve())
+    return ("is %s" % record.get("status") if record.get("status") != "closed" else
+            "is for the store %s" % record.get("db") if record.get("db") != path else
+            "is for the home %s" % record.get("home") if record.get("home") != home else
+            "is incomplete" if (record.get("marks") or [None])[-1] not in (
+                ["activate", 7, "after"], TAKEN) else None)
 
 
 def _judge(env, explicit):
@@ -382,11 +402,7 @@ def _judge(env, explicit):
         raise Held("activation needs a store, and %s is no regular file; move %s aside, %s"
                    % (path, path, again))
     if record:
-        home = str(Path(env["HOME"]).resolve())
-        wrong = ("is for the store %s" % record.get("db") if record.get("db") != path else
-                 "is for the home %s" % record.get("home") if record.get("home") != home else
-                 "is incomplete" if (record.get("marks") or [None])[-1] not in (
-                     ["activate", 7, "after"], TAKEN) else None)
+        wrong = record_fault(env, record, path)
         if wrong:
             raise Held("the activation record %s %s, and the store in use is %s; move %s aside, %s"
                        % (where, wrong, path, where, again))
