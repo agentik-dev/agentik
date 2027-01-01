@@ -41,13 +41,14 @@ TEXT = ("Messages woke this session. Before anything else, check for a STOP, a h
         "They are already taken, and the inbox lists them as taken, opened or not at all, so an "
         "empty inbox does not mean there is nothing to do. Then read `agentik session line "
         "inbox` for any others. With no message in either place, end the turn.")
-# The text before F1's mend. A wake it wrote, queued before an update or in a record read after
-# one, is still a wake, never the owner's typing.
-TEXT_BEFORE = ("Messages may be waiting for this session. Before anything else, check for a STOP, "
-               "a handover or an owner hold, and keep it. Then read the inbox with `agentik "
-               "session line inbox`. If there is nothing to do, end the turn.")
-# A prompt that is a wake as `offer` writes it, or as the version before wrote it, and nothing else.
-WAKE = re.compile("(?:" + "|".join(re.escape(PREFIX + t) for t in (TEXT, TEXT_BEFORE))
+# The texts shipped before, oldest first: before F1's mend. A wake one of them wrote, queued before
+# an update or in a record read after one, is still a wake, never the owner's typing.
+TEXTS_BEFORE = (
+    "Messages may be waiting for this session. Before anything else, check for a STOP, a "
+    "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
+    "inbox`. If there is nothing to do, end the turn.",)
+# A prompt that is a wake as `offer` writes it, or as a version before wrote it, and nothing else.
+WAKE = re.compile("(?:" + "|".join(re.escape(PREFIX + t) for t in (TEXT, *TEXTS_BEFORE))
                   + r") \[agentik wake [0-9a-f]{64}\]\Z")
 
 

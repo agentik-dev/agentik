@@ -2,6 +2,7 @@
 
 Every launch here is a hand-written `launch.json` in a temporary state folder; no Codex runs."""
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -573,6 +574,23 @@ def test_with_the_hooks_output_missing_the_line_is_in_the_inbox(writer, sent, ca
     rc, listed = run(capsys, inbox)
     kind = "text" if form == "text" else "request"
     assert rc == 0 and [lid, "waiting", kind] in [r.split() for r in listed.splitlines()], listed
+
+
+# Every text a wake was ever shipped with, by its sha256, oldest first: a digest is added here
+# with each edit of TEXT and never taken out. Stage 1 before F1's mend, then batch 0101.
+SHIPPED = ("be459da67ed99bf4e59fc2e9db05366f872a12d1a048604c8e191552a44cba9b",
+           "69c4f4997565e6c5092ee45dcea2c2e38b99728abfb680414b69b23ad7f87f60")
+
+
+def test_every_text_ever_shipped_is_still_a_wake():
+    """Audit 1, F8: a hook that does not know a queued wake's text takes it for the owner's typing.
+    An edit of TEXT puts the text it replaces in TEXTS_BEFORE, and the new one's digest here."""
+    known = {hashlib.sha256(t.encode()).hexdigest(): t
+             for t in (*codex_wake.TEXTS_BEFORE, codex_wake.TEXT)}
+    assert set(SHIPPED) == set(known), "TEXT was edited: see this test's docstring"
+    assert hashlib.sha256(codex_wake.TEXT.encode()).hexdigest() == SHIPPED[-1]
+    for text in known.values():
+        assert codex_wake.WAKE.match(f"{codex_wake.PREFIX}{text} [agentik wake {'a' * 64}]")
 
 
 def test_a_wake_the_version_before_wrote_is_no_owner_input(writer):
