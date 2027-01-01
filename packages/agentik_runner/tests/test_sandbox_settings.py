@@ -480,7 +480,7 @@ class R10GitDirectories(Base):
     entries join `denyWrite` and `permissions.deny` alongside `<worktree>/.git`."""
 
     COMMON_ENTRIES = (
-        "hooks", "config", "config.worktree", "info", "packed-refs", "HEAD",
+        "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD",
         "refs/heads/main", "refs/tags", "logs/refs/heads/main", "objects/info/alternates",
         "objects/info/http-alternates",
     )

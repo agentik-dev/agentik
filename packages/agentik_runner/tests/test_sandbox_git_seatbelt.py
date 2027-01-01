@@ -423,6 +423,7 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         c, w = self.git_common, self.git_dir
         other = os.path.join(c, "worktrees", "other")
         entries = (
+            ("C/commondir", os.path.join(c, "commondir")),
             ("W/hooks/pre-commit", os.path.join(w, "hooks", "pre-commit")),
             ("W/locked", os.path.join(w, "locked")),
             ("C/logs/refs/heads/main", os.path.join(c, "logs", "refs", "heads", "main")),
@@ -442,6 +443,7 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self.assertIsNotNone(before["C/logs/refs/heads/main"])
         self.assertIsNotNone(before["C/worktrees/other/gitdir"])
         self.assertIsNone(before["W/locked"])
+        self.assertIsNone(before["C/commondir"])
         probe = self._sandboxed([sys.executable, "-I", "-c", ENTRY_SCRIPT, json.dumps(spec)])
         self.assertEqual(probe.returncode, 0, probe.stderr.decode("utf-8", "replace"))
         outcomes = json.loads(probe.stdout.decode("utf-8"))

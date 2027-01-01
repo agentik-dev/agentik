@@ -19,7 +19,8 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   (the worktree's own whether tracked or not); each tracked `features/*.feature` at any depth
   (hq ADR 137); a literal pattern for an absent file as its path; the worktree's own `.git`
   entry, the pointer file or the folder, so a worker cannot point the worktree at another git
-  folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `info`, `packed-refs`,
+  folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `commondir` (git reads it
+  in main's git folder too), `info`, `packed-refs`,
   `HEAD`, `refs/heads/main`, `refs/tags`, `logs/refs/heads/main` (main's log),
   `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: git's
   own maintenance writes `packs` there), and each registration under `worktrees/` but the
@@ -117,7 +118,7 @@ GIT_ENTRY = ".git"
 # hq ADR 157: git control entries denied in the common directory and the worktree's own git
 # directory while leaving objects, index and the worker's branch ref writable.
 COMMON_GIT_ENTRIES = (
-    "hooks", "config", "config.worktree", "info", "packed-refs", "HEAD",
+    "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD",
     "refs/heads/main", "refs/tags", "logs/refs/heads/main", "objects/info/alternates",
     "objects/info/http-alternates",
 )
