@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from claude_session import codex_chain, codex_wake, codex_work, waiter
+from claude_session import charter, codex_chain, codex_wake, codex_work, waiter
 from test_codex_offer import FIVE, T1, WEEK, switched_on  # noqa: F401
 from test_codex_chain import _run, box  # noqa: F401
 from test_codex_wake_named import JOB, Work, result, used, wait_on
@@ -233,7 +233,8 @@ def types(sup, at, text="look at the parser first"):
 def restarted(sup, incoming, gen=2, **more):
     """The next launch of the chain: the supervisor's own successor, or a supervisor started
     again, its launch record's `more` fields set. Codex begins it with the chain's start prompt,
-    and its session goes on with the same charter (`charter open --continue`)."""
+    and its session opens a charter of its own (`charter open --continue`, fix brief 8) and
+    writes the act it had in it."""
     sup.gen = gen
     for k in ("by_hand", "unattended"):
         sup.doc.pop(k, None)
@@ -241,7 +242,11 @@ def restarted(sup, incoming, gen=2, **more):
     (sup.home / "launch.json").write_text(json.dumps(sup.doc))
     (sup.home / "idle-turn.json").unlink(missing_ok=True)
     sup.offers = codex_wake.Offers(codex_wake.launch_id(sup.name, sup.doc), work=True)
-    sup.opened(sup.mine)
+    m = charter.NAME.match(sup.mine.name)
+    f = sup.mine.with_name(f"{m[1]}-{int(m[2]) + 1}.md")
+    f.write_text(sup.mine.read_text())
+    sup.file = f.name
+    sup.opened(f)
     assert hooked(sup, "Read the newest charter. " + codex_chain.tag(sup.name)) is None
 
 

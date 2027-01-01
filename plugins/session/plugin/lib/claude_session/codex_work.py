@@ -23,7 +23,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -187,54 +186,10 @@ def _good(text, name) -> tuple | None:
 
 
 def adopt(path, mark) -> bool:
-    """`charter open --continue` of the charter at `path`, for the launch and thread whose mark
-    is `mark` (fix brief 7, item 2): only where it holds a good mark of this chain, whose row is
-    then set to `mark`'s, the rest keeping its bytes; one that cannot be written, or that changed
-    since it was read, is adopted as it is. False, with nothing written, in every other case:
-    open a new charter."""
-    read, name = Texts(), Path(path).name
-    text = read(path)
-    good = _good(text, name)
-    if good is None or good[0] != mark.split()[0]:
-        return False
-    lines, rows = _table(text)
-    held = next(i for i in rows if _NAMED.match(lines[i]))
-    row = f"| chain | {value(mark, name)} |" + ("\r" if lines[held].endswith("\r") else "")
-    if lines[held] != row:
-        lines[held] = row
-        _swap(Path(path), read.held[path][0], "\n".join(lines).encode("utf-8"))
-    return True
-
-
-def _swap(path, was, data) -> None:
-    """`data` in place of the charter at `path`, by one rename of a file in the same folder,
-    flushed and synced, with the charter's mode; only while the charter is still as it was read
-    (`was`, as `Texts` holds it) and its owner may write it. On any failure the charter keeps its
-    bytes and no other file is left; the temporary's name is never a charter's (`charter.NAME`)."""
-    try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or not os.access(path, os.W_OK):
-            return
-        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    except OSError:
-        return
-    done = False
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, stat.S_IMODE(st.st_mode))
-        now = os.lstat(path)
-        if (now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns) == was:
-            os.replace(tmp, path)
-            done = True
-    except OSError:
-        pass
-    finally:
-        if not done:
-            with suppress(OSError):
-                os.unlink(tmp)
+    """`charter open --continue` takes up the charter at `path` only where it holds the good mark
+    `mark` of this launch and this thread, that is, where this start opened it (fix brief 8,
+    item 1). Nothing is written; False in every other case: open a new charter."""
+    return _good(Texts()(path), Path(path).name) == tuple(mark.split())
 
 
 def act(cwd, directory, path, read=None) -> str | None:

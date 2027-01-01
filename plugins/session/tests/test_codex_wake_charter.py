@@ -6,7 +6,6 @@ record and the sender are doubles in temporary folders. No Codex runs."""
 import json
 import os
 import re
-import stat
 import time
 
 import pytest
@@ -215,19 +214,19 @@ def adopts(s, capsys, **more):
     return path == os.path.join(s.cwd, charter.DEFAULT_DIR, newest.name), before, text(newest), err
 
 
-def test_continue_sets_the_row_of_this_chains_charter_to_this_launch(first, capsys):
+def test_continue_takes_up_the_charter_this_start_opened_and_no_other(first, capsys):
+    """Fix brief 8, item 1: run twice in one start, it gives the one charter and writes nothing;
+    after a new launch it opens a new one, and the earlier launch's keeps its bytes."""
     first.open()
     f = printed(capsys, first.cwd)[0]
     acts(f, "READY: build the parser")
+    was, at = text(f), os.stat(f).st_mtime_ns
+    same, _, again, err = adopts(first, capsys)
+    assert same and not err and again == was and os.stat(f).st_mtime_ns == at
     relaunched(first)
-    same, before, after, err = adopts(first, capsys)
-    value = codex_work.value(codex_work.mark(first.child(), first.dir), os.path.basename(f))
-    row = f"| chain | {value} |\n"
-    assert same and not err and before != after
-    assert after == ROW.sub(row, before) and len(os.listdir(first.dir)) == 1
-    was = os.stat(f).st_mtime_ns
-    same, _, again, _ = adopts(first, capsys)               # a second time writes nothing
-    assert same and again == after and os.stat(f).st_mtime_ns == was
+    same, _, after, err = adopts(first, capsys)
+    assert not same and not err and after == was and os.stat(f).st_mtime_ns == at
+    assert len(os.listdir(first.dir)) == 2
 
 
 @pytest.mark.parametrize("end", ["\n", "\r\n"], ids=["lf", "crlf"])
@@ -299,101 +298,16 @@ def test_continue_opens_its_own_where_the_row_has_no_place(first, capsys, how):
 
 
 @pytest.mark.parametrize("end", ["\n", "\r\n"], ids=["lf", "crlf"])
-def test_continue_sets_an_earlier_launchs_row_and_nothing_else(first, capsys, end):
+@pytest.mark.parametrize("mode", [0o644, 0o400], ids=["writable", "read-only"])
+def test_continue_leaves_an_earlier_launchs_charter_and_opens_its_own(first, capsys, end, mode):
+    """Fix brief 8, item 1: nothing is written to a charter that stands."""
     f = earlier(first)
     was = f.read_text().replace("\n", end)
     f.write_bytes(was.encode())
+    os.chmod(f, mode)
     same, _, after, err = adopts(first, capsys)
-    row = f"| chain | {codex_work.value(codex_work.mark(first.child(), first.dir), f.name)} |"
-    assert same and not err and after == ROW.sub(row + "\n", was.replace(end, "\n")).replace("\n", end)
-    assert first.own() == str(f)
-
-
-def test_continue_adopts_its_own_as_it_is_where_it_cannot_be_written(first, capsys):
-    f = earlier(first)
-    os.chmod(f, 0o400)
-    same, was, after, err = adopts(first, capsys)
-    assert same and after == was and not err and first.own() is None
-
-
-class Full:
-    """A file open for writing whose second write fails, as on a full disk."""
-
-    def __init__(self, f):
-        self.f, self.n = f, 0
-
-    def write(self, data):
-        self.n += 1
-        if self.n > 1 or len(data) > 8:
-            self.f.write(data[:len(data) // 2])
-            self.f.flush()
-            raise OSError(28, "No space left on device")
-        return self.f.write(data)
-
-    def __getattr__(self, name):
-        return getattr(self.f, name)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.f.close()
-
-
-@pytest.mark.parametrize("how", ["a write cut short", "a rename that fails", "changed in between"])
-def test_continue_that_cannot_set_the_row_keeps_the_charter_as_it_was(first, capsys, monkeypatch,
-                                                                     how):
-    """HQ's addition to item 6: a new text goes in by one rename, or not at all."""
-    import io
-    f = earlier(first)
-    os.chmod(f, 0o640)
-    was, names, other = f.read_bytes(), sorted(os.listdir(first.dir)), b"| agents | 1 |\n"
-    real = io.open
-
-    def opened(file, mode="r", *a, **k):
-        fh = real(file, mode, *a, **k)
-        return Full(fh) if how == "a write cut short" and "w" in mode and "b" in mode else fh
-
-    def replace(a, b):
-        raise OSError(18, "Cross-device link")
-
-    def changed(fd):                        # another writer, between the read and the rename
-        with real(f, "ab") as fh:
-            fh.write(other)
-        return os.fsync.__wrapped__(fd)
-
-    if how == "a write cut short":
-        monkeypatch.setattr(io, "open", opened)
-    elif how == "a rename that fails":
-        monkeypatch.setattr(os, "replace", replace)
-        monkeypatch.setattr(os, "rename", replace)
-    else:
-        changed.__wrapped__ = os.fsync
-        monkeypatch.setattr(os, "fsync", changed)
-    first.open("--continue")
-    monkeypatch.undo()
-    path, err = printed(capsys, first.cwd)
-    assert path == str(f) and not err and sorted(os.listdir(first.dir)) == names
-    assert f.read_bytes() == was + (other if how == "changed in between" else b"")
-    assert stat.S_IMODE(f.stat().st_mode) == 0o640 and first.own() is None
-
-
-def test_continue_sets_the_row_by_one_rename_keeping_the_mode(first, capsys, monkeypatch):
-    first.open()
-    f = printed(capsys, first.cwd)[0]
-    os.chmod(f, 0o604)
-    relaunched(first)
-    ino, real, seen = os.stat(f).st_ino, os.replace, []
-    monkeypatch.setattr(os, "replace", lambda a, b: (seen.append((a, b)), real(a, b))[1])
-    same, before, after, err = adopts(first, capsys)
-    monkeypatch.undo()
-    (tmp, to), = seen
-    name, tmp = os.path.basename(tmp), os.path.join(first.cwd, tmp)
-    assert same and before != after and os.path.join(first.cwd, to) == f
-    assert os.path.dirname(tmp) == str(first.dir)
-    assert not charter.NAME.match(name) and name.startswith(".") and os.stat(f).st_ino != ino
-    assert stat.S_IMODE(os.stat(f).st_mode) == 0o604 and os.listdir(first.dir) == [
-        os.path.basename(f)]
+    assert not same and not err and after == was and len(os.listdir(first.dir)) == 2
+    assert first.own() not in (None, str(f))
 
 
 @pytest.mark.parametrize("how", ["no flag", "wake.codex off", *OTHERS])
@@ -516,13 +430,18 @@ def test_continue_after_midnight_opens_one_and_that_is_read(first, capsys, monke
 
 
 @pytest.mark.parametrize("gen", [1, 2], ids=["the same number", "the next"])
-def test_a_charter_of_an_earlier_launch_wakes_nobody_until_it_is_adopted(first, capsys, gen):
-    """A chain started again: no handoff came in."""
+def test_a_charter_of_an_earlier_launch_wakes_nobody(first, capsys, gen):
+    """A chain started again: no handoff came in, and `--continue` opens a new charter."""
     first.open()
-    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
+    f = printed(capsys, first.cwd)[0]
+    acts(f, "READY: build the parser")
+    was = text(f)
     relaunched(first, gen)
     assert first.own() is None and looks(first) == [False] * 4
     first.open("--continue")
+    new = printed(capsys, first.cwd)[0]
+    assert new != f and text(f) == was and first.own() == new and looks(first) == [False] * 4
+    acts(new, "READY: build the parser")
     assert looks(first, 1) == [True]
 
 
@@ -538,16 +457,18 @@ def unattended(s):
 @pytest.mark.parametrize("act", ["ready", "named"])
 def test_each_generation_is_woken_for_the_charter_it_opened(two, plain, capsys, alone, gen, argv,
                                                             act):
-    """Review 6's item 3, with fix brief 7: by `open` and by `--continue`, which takes up the
-    predecessor's charter of today."""
+    """Review 6's item 3, with fix brief 8: by `open` and by `--continue`, which opens its own
+    beside the predecessor's charter of today and leaves that one whole."""
     s = First(two[0])
+    handed = s.dir / f"{charter.today()}-1.md"
     if gen > 1:
-        successor(s, WAIT, name=f"{charter.today()}-1.md", gen=gen)
+        successor(s, WAIT, name=handed.name, gen=gen)
+        was = text(handed)
     if alone:
         unattended(s)
     s.open(*argv)
     path = printed(capsys, s.cwd)[0]
-    assert (os.path.basename(path) == f"{charter.today()}-1.md") is (gen == 1 or bool(argv))
+    assert (path == str(handed)) is (gen == 1) and (gen == 1 or text(handed) == was)
     if act == "ready":
         acts(path, "READY: the parser")
         assert looks(s, 1) == [True]
@@ -559,7 +480,9 @@ def test_each_generation_is_woken_for_the_charter_it_opened(two, plain, capsys, 
 
 
 @pytest.mark.parametrize("how", ["a respawn", "started again"])
-def test_continue_takes_up_the_handed_charter_whole_and_wakes_for_its_act(first, capsys, how):
+def test_continue_leaves_the_handed_charter_whole_and_wakes_for_its_own_act(first, capsys, how):
+    """Fix brief 8, item 1: the successor's `--continue` opens its own, and the handed one's
+    ready work wakes nobody."""
     first.open()
     f = printed(capsys, first.cwd)[0]
     acts(f, OLD)
@@ -570,10 +493,11 @@ def test_continue_takes_up_the_handed_charter_whole_and_wakes_for_its_act(first,
         relaunched(first)
     assert first.own() is None and looks(first, 1) == [False]
     first.open("--continue")
-    assert printed(capsys, first.cwd)[0] == f
-    value = codex_work.value(codex_work.mark(first.child(), first.dir), os.path.basename(f))
-    assert text(f) == ROW.sub(f"| chain | {value} |\n", was) != was
-    assert looks(first, 1) == [True]
+    new = printed(capsys, first.cwd)[0]
+    assert new != f and text(f) == was and first.own() == new
+    assert looks(first, 1) == [False]
+    acts(new, "READY: build the lexer")
+    assert looks(first, 1) == [True] and text(f) == was
 
 
 @pytest.mark.parametrize("later", [
