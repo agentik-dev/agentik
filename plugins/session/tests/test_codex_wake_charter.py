@@ -5,6 +5,7 @@ The CLI is the real one, with the environment a chain gives its child; the launc
 record and the sender are doubles in temporary folders. No Codex runs."""
 import json
 import os
+import re
 import shlex
 import stat
 import time
@@ -127,6 +128,60 @@ def test_the_last_charter_opened_is_the_one_read(first, capsys):
     assert first.poll(after=HALF) is None and not first.fx.queued
 
 
+# ---- the mark: which launch of which chain opened the charter (fix brief 6, item 1) ------------
+
+ROW = re.compile(r"\| chain \| ([0-9a-f]{12}) ([0-9a-f]{16}) \|\n")
+
+
+def text(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def relaunched(s, gen=2, **more):
+    """The chain's next launch, its record as the chain writes it."""
+    s.gen = gen
+    s.doc.update(gen=gen, started=s.doc["started"] + 1, **more)
+    (s.home / "launch.json").write_text(json.dumps(s.doc))
+    s.offers = codex_wake.Offers(codex_wake.launch_id(s.name, s.doc), work=True)
+
+
+def test_the_charter_says_which_launch_opened_it(first, capsys):
+    """One more row, in the chain's own table, and nothing else."""
+    first.open()
+    one = text(printed(capsys, first.cwd)[0])
+    relaunched(first)
+    first.open()
+    two_ = text(printed(capsys, first.cwd)[0])
+    first.open(CODEX_THREAD_ID="")
+    plain_ = text(printed(capsys, first.cwd)[0])
+    (a, b), (c, d) = ROW.search(one).groups(), ROW.search(two_).groups()
+    assert a == c and b != d and d == codex_wake.launch_id(first.name, first.doc)[:16]
+    assert "| agents | 0 |\n| chain | " in one and len(ROW.findall(one)) == 1
+    assert ROW.sub("", one) == plain_.replace("-3:", "-1:") and "chain" not in plain_
+
+
+def test_two_chains_and_two_homes_have_marks_of_their_own(two, plain, tmp_path):
+    a, b = First(two[0]), First(two[0], "beta-codex", T2)
+    marks = [codex_work.mark(s.child(), s.dir).split()[0] for s in (a, b)]
+    away = tmp_path / "away" / a.home.name
+    away.mkdir(parents=True)
+    assert len({*marks, codex_work._mark(away, a.doc)[0]}) == 3
+
+
+def test_a_marked_charter_checks_as_a_plain_one(first, capsys):
+    first.open()
+    path = printed(capsys, first.cwd)[0]
+    session = {"priority": {"enabled": True}, "pacing": {"enabled": True, "waiting": 3}}
+    raw = open(path, "rb").read()
+    assert b"| chain | " in raw and charter.check_text(raw) == []
+    assert charter.warnings(raw, session) == charter.warnings(
+        ROW.sub("", raw.decode()).encode(), session)
+    first.run("charter", "check", path)
+    first.run("charter", "close", path)
+    assert "chain" not in "".join(capsys.readouterr())
+
+
 # ---- what is kept, and for whom ---------------------------------------------------------------
 
 def test_the_path_is_kept_in_the_chains_home_alone_and_owner_only(first, capsys):
@@ -175,19 +230,21 @@ OTHERS = {"a helper's mark": {"CLAUDE_SESSION_HELPER": "1"},
           "no launch": {codex_wake.LAUNCH_VAR: ""}}
 
 
-@pytest.mark.parametrize("how", ["no flag", "a torn launch", *OTHERS])
-def test_any_other_command_writes_and_prints_as_before(first, capsys, how):
+@pytest.mark.parametrize("how", ["no flag", "a torn launch", "wake.codex off", *OTHERS])
+def test_any_other_command_writes_and_prints_as_before(first, capsys, monkeypatch, how):
     if how == "no flag":
         del first.doc["wake_work"]
         (first.home / "launch.json").write_text(json.dumps(first.doc))
     elif how == "a torn launch":
         (first.home / "launch.json").write_text("{")
+    elif how == "wake.codex off":                       # turned off since the launch
+        monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
     elif how == "a helper's thread":                    # Codex's own helper: no chain's tag
         recorded(os.environ, first.cwd, T2, "review the parser")
     before = tree(state())
     first.open(**OTHERS.get(how, {}))
     path, err = printed(capsys, first.cwd)
-    assert not err and os.path.isfile(path) and tree(state()) == before
+    assert not err and "| chain |" not in text(path) and tree(state()) == before
 
 
 def test_a_claude_code_session_keeps_its_own_record_as_before(first, capsys):
@@ -206,9 +263,9 @@ def test_an_open_in_another_folder_leaves_the_path_kept(first, two, capsys, tmp_
     first.open()
     path, _ = printed(capsys, first.cwd)
     first.open(cwd=two[1])
+    assert "| chain |" not in text(printed(capsys, two[1])[0])
     first.open("--dir", str(tmp_path / "away"))
-    out, err = capsys.readouterr()
-    assert out.count("\n") == 2 and not err
+    assert "| chain |" not in text(printed(capsys, first.cwd)[0])
     assert codex_work.own(first.home, first.doc, T1) == path
 
 

@@ -1101,13 +1101,14 @@ def cmd_charter(args) -> int:
             _die(f"charter open: this session's record names {holds}, still open (no exit "
                  f"line); close it first (charter close {holds}), open in a worktree of your "
                  "own, or take the record on purpose with charter open --replace", 2)
+        mark = _chain_mark(d)
         if path is None:
             rc, top = gitinfo._git(cwd, "rev-parse", "--show-toplevel")
             rc2, head = gitinfo._git(cwd, "rev-parse", "--short", "HEAD")
             path = charter.open(d, args.args[0], section,
                                 head.strip() if rc2 == 0 else None,
                                 repo=os.path.basename(top.strip()) if rc == 0 else None,
-                                row=row)
+                                row=row, chain=mark)
         _record_charter(path, section,
                         replaced=str(holds) if holds is not None else None)
         _keep_charter(path, args)
@@ -1929,6 +1930,16 @@ def _record_charter(path, section: dict, replaced: str | None = None) -> None:
     except OSError as e:
         print(f"note: charter open: the session's charter record was not written: {e}",
               file=sys.stderr)
+
+
+def _chain_mark(d) -> str | None:
+    """design/71 section 5: in the Codex thread of a chain started with --wake-work, the value of
+    the `chain` row that a charter opened in `d` gets, for the wakes of the chain's work
+    (`codex_work.mark`); None everywhere else."""
+    if not _in_codex(os.environ):
+        return None
+    from . import codex_work
+    return codex_work.mark(os.environ, d)
 
 
 def _keep_charter(path, args) -> None:

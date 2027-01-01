@@ -499,10 +499,11 @@ def adoptable(dir, row: str | None = None) -> Path | None:
 
 
 def open(dir, goal: str, section: dict, head: str | None,
-         repo: str | None = None, row: str | None = None) -> Path:
+         repo: str | None = None, row: str | None = None, chain: str | None = None) -> Path:
     """Write `<dir>/<today>-<n>.md`, or `<today>-<n>-<row>.md` when a relay row names
     it (`$RELAY_ROW`), `n` one past today's highest; the table from the resolved
-    `session` section. A row outside `[A-Za-z0-9._-]` is ignored. Returns the path."""
+    `session` section. A row outside `[A-Za-z0-9._-]` is ignored. `chain` is the value of one
+    more row, `codex_work.mark`'s, for a Codex chain started with --wake-work. Returns the path."""
     dir = Path(dir)
     dir.mkdir(parents=True, exist_ok=True)
     date = today()
@@ -523,6 +524,7 @@ def open(dir, goal: str, section: dict, head: str | None,
         f"| pin | {_one_line(head or 'no commit', 40)} |",
         f"| window | {_k(section.get('window'))} |",
         "| agents | 0 |",
+        *([f"| chain | {chain} |"] if chain else []),
         "",
         "## Done-ness",
         "- [x] charter written at open: this file",

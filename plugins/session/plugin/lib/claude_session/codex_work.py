@@ -71,32 +71,50 @@ def own(home, launch, thread) -> str | None:
     return None
 
 
-def keep(env, path):
-    """`charter open`, for the file it made or adopted (fix brief 5, item 6): KEPT names it for
-    the launch that stands. Only from the chain's own Codex thread, the one whose record begins
-    with the chain's tag, of a launch that opted in to stages 2 and 3; and only for a file right
-    in that launch's charter folder, so an open in a worktree never takes it. Anything else, and
-    what cannot be read, writes nothing. Raises OSError where the chain's home cannot be written."""
+def _mark(home, launch) -> tuple:
+    """(chain, launch), the two values of a charter's `chain` row (fix brief 6): digests, so the
+    row holds no name, path or host. The first is the same at each launch of the chain."""
+    raw = json.dumps([home.name, os.path.realpath(home)])
+    return (hashlib.sha256(raw.encode()).hexdigest()[:12],
+            codex_wake.launch_id(home.name, launch)[:16])
+
+
+def mark(env, directory) -> str | None:
+    """The `chain` row's value for a charter that `charter open` writes in `directory`, or None.
+    Only from the chain's own Codex thread, the one whose record begins with the chain's tag, of
+    the launch that stands, where that launch opted in to stages 2 and 3 and `wake.codex` is on;
+    and only for that launch's charter folder, so never for an open in a worktree. Anything
+    else, and what cannot be read, is None."""
     issued, thread = env.get(codex_wake.LAUNCH_VAR), env.get("CODEX_THREAD_ID")
     if (not issued or not thread or env.get("CLAUDE_CODE_SESSION_ID")
             or env.get("CLAUDE_SESSION_HELPER") == "1"):
-        return
+        return None
     try:
         name, home, gen = codex_wake.where(env)
         launch = codex_chain.chain._json(home / "launch.json") or {}
         if (launch.get("gen") != gen or launch.get("wake_work") is not True
                 or codex_wake.launch_id(name, launch) != issued):
-            return
-        cwd, directory, path = launch["cwd"], launch["charter_dir"], os.path.abspath(path)
-        folder = Path(os.path.realpath(os.path.dirname(path)))
-        if not charter.codex_directory(cwd, directory) or folder != Path(cwd).resolve() / directory:
-            return
+            return None
+        cwd, rel = launch["cwd"], launch["charter_dir"]
+        if (not charter.codex_directory(cwd, rel)
+                or Path(os.path.realpath(directory)) != Path(cwd).resolve() / rel):
+            return None
         record = codex_record.by_thread(codex_record.sessions(env), thread)
         if not record or codex_record.tagged(record, f"[agentik chain {name} ") is not True:
-            return
+            return None
+        return " ".join(_mark(home, launch)) if codex_wake.enabled(env, cwd, thread) else None
     except (KeyError, OSError, TypeError, ValueError, RecursionError):
-        return
-    store.write_private(home / KEPT, json.dumps({"launch": issued, "thread": thread, "path": path}))
+        return None
+
+
+def keep(env, path):
+    """`charter open`, for the file it made or adopted (fix brief 5, item 6): KEPT names it for
+    the launch that stands, where `mark` has a value. Raises OSError where the chain's home
+    cannot be written."""
+    path = os.path.abspath(path)
+    if mark(env, os.path.dirname(path)):
+        store.write_private(codex_wake.where(env)[1] / KEPT, json.dumps(
+            {"launch": env[codex_wake.LAUNCH_VAR], "thread": env["CODEX_THREAD_ID"], "path": path}))
 
 
 def act(cwd, directory, path) -> str | None:
@@ -215,7 +233,7 @@ def committed(env, sha):
             _leave(env, COMMITTED, sha=sha)
 
 
-def _mark(path):
+def _left(path):
     """What tells one mark from the next; None for none left yet."""
     doc = codex_wake.read_json(path)
     if doc is not None and type(doc.get("at")) is not int:
@@ -237,13 +255,13 @@ class Count:
         """Read, and brought to now: `idle` is the marker and `line` the Next act."""
         self.home, self.issued, self.idle_turn = home, issued, idle
         self.act = _digest(ready(line))
-        self.commit = _mark(home / COMMITTED)
+        self.commit = _left(home / COMMITTED)
         held = codex_wake.read_json(home / COUNT)
         self.doc = d = _whole(held) if held is not None else {
             "launch": issued, "typed": None, "at": [], "wakes": 0, "idle": 0, "out": None,
             "base": None}
         before = json.dumps(d)
-        self._settle(launch, _mark(home / TYPED))
+        self._settle(launch, _left(home / TYPED))
         if held is not None and json.dumps(d) != before:
             self.write()
 
