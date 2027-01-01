@@ -806,6 +806,7 @@ class Update:
                "ran": list(ran), "wrote": list(wrote), "doctor": checked}
         if self.o["dry_run"]:
             obj["steps"] = [apply.step_json(s) for s in steps]
+            obj["store"] = self.store_line(steps)
         if error:
             obj["error"] = error
         self.t.json(obj)
@@ -1453,6 +1454,20 @@ class Update:
             )
         return 2
 
+    def store_line(self, steps):
+        """What an install of this run would meet at the store, a takeover or a hold, else None.
+        Only the session's and the harness's installs read it: one the plan holds, or one that
+        their plugin's update can bring. A blocked run installs nothing."""
+        if any(s["state"] == "blocked" for s in self.prereqs):
+            return None
+        programs = [os.path.basename(a) for s in self.runnable(steps) if s["command"].endswith(" install-cli")
+                    for a in shlex.split(s["command"])] + ["agentik-" + e["name"] for e in self.order]
+        try:
+            from agentik_core import activation
+            return activation.preview(self.env) if set(programs) & set(activation.CLIENTS) else None
+        except Exception as e:  # the plan's other lines stand
+            return "the store could not be read (%s: %s)" % (type(e).__name__, e)
+
     def main(self):
         for name in self.nouns:
             if not tools.NAME.match(name):
@@ -1484,6 +1499,9 @@ class Update:
                 return 0
             self.title()
             apply.show(self.cmd, steps)
+            store = self.store_line(steps)
+            if store:
+                self.t.line("update.ancestry.named", line=store)
             self.hints()
             self.suite_close()
             return 0

@@ -16,18 +16,20 @@ FIXTURES = Path(__file__).resolve().parents[3] / "packages" / "commons" / "tests
 
 
 def snapshot(*folders):
-    """Every path of `folders` with its kind, inode, time and bytes."""
+    """Every path of `folders` with its kind, inode, time and bytes. A -shm is the
+    lock memory of whoever has the store open, a reader too: its name and inode count alone."""
     out = {}
     for path in [p for folder in folders for p in (Path(folder), *Path(folder).rglob("*"))]:
         info = path.lstat()
-        out[str(path)] = (info.st_mode, info.st_ino, info.st_mtime_ns,
+        out[str(path)] = (info.st_mode, info.st_ino) if path.name.endswith("-shm") else (
+                          info.st_mode, info.st_ino, info.st_mtime_ns,
                           os.readlink(path) if path.is_symlink() else
                           path.read_bytes() if path.is_file() else None)
     return out
 
 
 def moved(before, after):
-    """The paths that differ: the two whole would make a diff of every byte of plugin/."""
+    """The paths that differ: the two whole would make a diff of every byte."""
     return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
 
 
