@@ -860,9 +860,11 @@ const verifyProbe = `for f in GNUmakefile makefile Makefile; do if [ -e "$f" ] |
 const noMakefile = "relay: no makefile"
 
 // noCheckRule is make's last line where it has no rule for the target
-// `check` itself, exit 2, in GNU make 3.81's quoting and in make 4's. A
-// prerequisite of check ("needed by") or an include is another target.
-var noCheckRule = regexp.MustCompile("^[^ ]*make(\\[[0-9]+\\])?: \\*\\*\\* No rule to make target [`']check'\\.  Stop\\.$")
+// `check` itself, exit 2, in GNU make 3.81's quoting and in make 4's, with
+// `  Stop.` or, where a makefile sets -k or --keep-going, ending at check's
+// full stop. A prerequisite of check ("needed by") or an include is
+// another target.
+var noCheckRule = regexp.MustCompile("^[^ ]*make(\\[[0-9]+\\])?: \\*\\*\\* No rule to make target [`']check'\\.(  Stop\\.)?$")
 
 // probeAnswer is verifyProbe's answer for its exit and last line: `make
 // check` on exit 0, none ("") where no makefile or no rule for check was

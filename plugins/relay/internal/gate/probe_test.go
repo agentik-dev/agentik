@@ -131,6 +131,8 @@ func TestProbe_EveryErrorRefused(t *testing.T) {
 		{name: "a missing include", makefile: "include local.mk\n" + redCheck, want: []string{"exit 2: ", "local.mk"}},
 		{name: "an error call on an unset variable", makefile: "ifndef REV_FOO\n$(error set REV_FOO)\nendif\n" + redCheck, want: []string{"exit 2: Makefile:2: *** set REV_FOO."}},
 		{name: "a missing prerequisite of check", makefile: "check: gen.txt ; @exit 3\n", want: []string{"exit 2: ", "gen.txt", "needed by"}},
+		{name: "a missing prerequisite of check under -k", makefile: keepGoing + "check: gen.txt ; @exit 3\n", want: []string{"exit 2: ", "gen.txt", "needed by"}},
+		{name: "a missing include under -k", makefile: keepGoing + "include local.mk\n" + redCheck, want: []string{"exit 2: ", "local.mk"}},
 		{name: "no make on the PATH", makefile: redCheck, prefix: "PATH=/nonexistent; ", want: []string{"exit 127: ", "make"}},
 		{name: "126", makefile: redCheck, prefix: "make() { return 126; }; ", want: []string{"exit 126: no output"}},
 		{name: "128", makefile: redCheck, prefix: "make() { return 128; }; ", want: []string{"exit 128: no output"}},
@@ -185,21 +187,33 @@ func TestProbe_UnreadableMakefile(t *testing.T) {
 	}
 }
 
+// keepGoing is a makefile's -k, under which make ends its no-rule line at
+// the target's full stop, with no `  Stop.` (review 2's F1).
+const keepGoing = "MAKEFLAGS += -k\n"
+
 // TestProbe_NoneMergesAsMain: no makefile, one with no `check` (3.81's
-// words, the machine's make), no makefile and no make, and `verify` empty
-// each merge as main merges them, their ledger line what it was.
+// words, the machine's make), no makefile and no make, `verify` empty, and
+// no `check` under a makefile's -k or --keep-going, its own or from an
+// include, each merge as main merges them, their ledger line what it was.
 func TestProbe_NoneMergesAsMain(t *testing.T) {
 	if _, err := exec.LookPath("make"); err != nil {
 		t.Skip("no make")
 	}
-	for _, c := range []struct{ name, makefile, prefix, verify string }{
-		{"no makefile", "", "", "auto"},
-		{"no check target", "other: ; @exit 3\n", "", "auto"},
-		{"no makefile, no make", "", "PATH=/nonexistent; ", "auto"},
-		{"verify empty", redCheck, "", ""},
+	common := func(root string) { write(t, root, "common.mk", keepGoing) }
+	for _, c := range []struct {
+		name, makefile, prefix, verify string
+		main                           func(root string)
+	}{
+		{"no makefile", "", "", "auto", nil},
+		{"no check target", "other: ; @exit 3\n", "", "auto", nil},
+		{"no makefile, no make", "", "PATH=/nonexistent; ", "auto", nil},
+		{"verify empty", redCheck, "", "", nil},
+		{"no check target, MAKEFLAGS += -k", keepGoing + "all: ; @true\n", "", "auto", nil},
+		{"no check target, MAKEFLAGS += --keep-going", "MAKEFLAGS += --keep-going\nall: ; @true\n", "", "auto", nil},
+		{"no check target, -k from an include", "include common.mk\nall: ; @true\n", "", "auto", common},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			w := newProbeWorld(t, c.makefile, c.prefix, nil)
+			w := newProbeWorld(t, c.makefile, c.prefix, c.main)
 			if c.verify == "auto" {
 				if v := w.gateVerify(); v.Status != relay.CheckSkipped {
 					t.Errorf("the gate's verify %s %q; want skipped", v.Status, v.BranchLast)
@@ -209,6 +223,21 @@ func TestProbe_NoneMergesAsMain(t *testing.T) {
 			w.mergedAsMain(t, c.name, "", sha, err)
 		})
 	}
+}
+
+// TestProbe_KeepGoingRedCheckRefused: under a makefile's -k, a `check`
+// whose recipe fails is a verify line, red at the gate, and the merge is
+// refused as without -k.
+func TestProbe_KeepGoingRedCheckRefused(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("no make")
+	}
+	w := newProbeWorld(t, keepGoing+redCheck, "", nil)
+	if v := w.gateVerify(); v.Status != relay.CheckRed || v.Name != "make check" {
+		t.Errorf("the gate's verify %s %q %q; want make check red", v.Status, v.Name, v.BranchLast)
+	}
+	sha, err := MergeIfGreen(w.fx, w.root, w.g, "a1", "auto")
+	w.untouched(t, sha, err, "aborted", `verify exit 2, last "make: *** [check] Error 3"`)
 }
 
 // TestProbe_PlanKnowsTheLine (review 1's TestRev1_PlanKnowsTheLine, as it

@@ -18,7 +18,8 @@ const (
 // TestProbe_NoneIsShown (row 282, fix 1 item 1): `verify: auto` has three
 // answers. `make check` where the probe exits 0; none where the root holds
 // no makefile or make says it has no rule for `check` itself, in either
-// quoting; every other end is an error naming the exit and make's last
+// quoting, with `  Stop.` or without it (make's words under -k); every
+// other end is an error naming the exit and make's last
 // line, never a repository without a verify line.
 func TestProbe_NoneIsShown(t *testing.T) {
 	for _, c := range []struct {
@@ -32,6 +33,11 @@ func TestProbe_NoneIsShown(t *testing.T) {
 		{name: "no rule for check, make 3.81", exit: 2, last: noRule381},
 		{name: "no rule for check, make 4", exit: 2, last: noRule4},
 		{name: "no rule for check, gmake", exit: 2, last: "gmake: *** No rule to make target 'check'.  Stop."},
+		{name: "no rule for check under -k, make 3.81", exit: 2, last: "make: *** No rule to make target `check'."},
+		{name: "no rule for check under -k, make 4", exit: 2, last: "make: *** No rule to make target 'check'."},
+		{name: "more words after check's full stop", exit: 2, last: "make: *** No rule to make target 'check'. Remade.", want: "exit 2"},
+		{name: "more words after Stop", exit: 2, last: "make: *** No rule to make target `check'.  Stop.  Again.", want: "exit 2"},
+		{name: "a prerequisite of check under -k", exit: 2, last: "make: *** No rule to make target `gen.txt', needed by `check'.", want: "exit 2: make: *** No rule to make target `gen.txt', needed by `check'."},
 		{name: "no makefile", exit: 3, last: "relay: no makefile"},
 		{name: "a prerequisite of check, make 3.81", exit: 2, last: "make: *** No rule to make target `gen.txt', needed by `check'.  Stop.", want: "exit 2: make: *** No rule to make target `gen.txt', needed by `check'"},
 		{name: "a prerequisite of check, make 4", exit: 2, last: "make: *** No rule to make target 'gen.txt', needed by 'check'.  Stop.", want: "exit 2: make: *** No rule to make target 'gen.txt', needed by 'check'"},
