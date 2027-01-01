@@ -677,7 +677,8 @@ agent type is a reviewer and the count is not used up. A reviewer's own definiti
 KillShell, Write, TaskStop, WebFetch and WebSearch in that spelling (Write and Bash, since a
 reviewer writes its report and runs tests). Any other word refuses and is named, and so does
 a form not read for certain: a comment in the list, a list over several lines, a second
-`tools:`, or frontmatter that is not plain `key: value` lines.
+`tools:`, or frontmatter that is not plain `key: value` lines. A type that states `memory:` or
+`mcpServers:` is no reviewer either, since each gives it tools its list does not name.
 
 The count is `helpers.fable_max` (2) for a session's life, in `fable.json` in the session's
 folder, so it survives a resume. In a chain (`CLAUDE_SESSION_CHAIN`) it is one count for the

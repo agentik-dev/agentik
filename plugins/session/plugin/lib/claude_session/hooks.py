@@ -1659,6 +1659,9 @@ def _spawn_rule(payload: dict, env, later: list | None = None) -> str | None:
 # that keeps the count and its lock, and how long a call waits for the lock.
 FABLE_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "Bash", "BashOutput", "KillShell",
                "Write", "TaskStop", "WebFetch", "WebSearch")
+# the keys that give a type tools beyond that list: Claude Code adds Read, Write and Edit for
+# `memory`, and `mcpServers` brings a server's own
+FABLE_KEYS = ("memory", "mcpServers")
 FABLE_COUNT = "fable.json"
 FABLE_LOCK = ".fable.lock"
 FABLE_LOCK_WAIT = 2.0
@@ -1778,7 +1781,8 @@ def _fable_tools(path: str) -> str | None:
     each entry, `Tool` or `Tool(...)`, is one of FABLE_TOOLS; else the words for what is wrong.
     Its own reader, stricter than `_front`, whose answer its other callers keep: the frontmatter
     is a run of `key: value` lines, and a form that another reader might take further (a comment
-    in the list, a block or folded form, a value that goes on, a second list) refuses."""
+    in the list, a block or folded form, a value that goes on, a second list) refuses, and so
+    does a key of FABLE_KEYS, whatever its value."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as fh:
@@ -1809,6 +1813,8 @@ def _fable_tools(path: str) -> str | None:
         if k is None:
             return unsure + "a line is no `key: value`"
         last, v = k.group(1), k.group(2) or ""
+        if last in FABLE_KEYS:
+            return f"states {last}, which gives it tools its list does not name"
         if last == "tools":
             if value is not None:
                 return "has a definition that states tools twice"

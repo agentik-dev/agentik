@@ -315,6 +315,28 @@ def test_f1_any_other_word_or_form_refuses_and_is_named(world, front, says):
     assert not (sdir() / hooks.FABLE_COUNT).exists()
 
 
+@pytest.mark.parametrize("key,front", [
+    ("memory", "memory: user\ntools: Read"), ("memory", "tools: Read\nmemory:\n  scope: user"),
+    ("memory", "tools: Read\nmemory:"), ("mcpServers", "mcpServers: [files]\ntools: Read"),
+    ("mcpServers", "mcpServers: {files: {}}\ntools: Read"),
+    ("mcpServers", "tools: Read\nmcpServers:\n  files:\n    command: x")])
+def test_f1_a_type_that_states_memory_or_mcp_servers_is_no_reviewer(world, key, front):
+    session()
+    raw(world, front)
+    r = reason(call(world, {"subagent_type": "checker"}))
+    assert r and f"states {key}, which gives it tools its list does not name" in r, r
+    assert not (sdir() / hooks.FABLE_COUNT).exists()
+
+
+@pytest.mark.parametrize("front", [
+    "memoryNotes: user", "mcpServer: files", "hooks:\n  memory: user\n  mcpServers: x",
+    "description: memory and mcpServers"])
+def test_f1_a_key_that_only_looks_like_them_passes(world, front):
+    session()
+    raw(world, front + "\ntools: Read")
+    assert reason(call(world, {"subagent_type": "checker"})) is None
+
+
 def test_f1_this_repositorys_two_reviewers_pass_and_its_builder_does_not(world):
     plugins = Path(__file__).resolve().parents[2]
     (world.cfg / "plugins").mkdir()
