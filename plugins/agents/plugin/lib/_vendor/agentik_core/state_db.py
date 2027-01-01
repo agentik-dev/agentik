@@ -163,6 +163,10 @@ class SchemaOld(StateError):
     code = "schema_old"
 
 
+class WritePending(Unavailable):
+    """A cut write stands beside the store, and only a writable open can take it in."""
+
+
 class BackupRefused(StateError):
     """A backup's destination that cannot be written; `code` says which rule."""
 
@@ -500,6 +504,16 @@ def _writable(path, create=False, timeout=BUSY_TIMEOUT_MS):
         raise Unavailable("cannot open %s: %s" % (path, err)) from None
 
 
+def _create(conn):
+    """Every table, index and trigger of this version's schema, in the caller's transaction."""
+    for stmt in _V1 + _V2 + _V2_TRIGGERS:
+        conn.execute(stmt)
+    for n in (1, 2):
+        conn.execute("INSERT INTO schema_version VALUES (?, ?, ?)",
+                     (n, iso(time.time()), _NOTES[n]))
+    _to_v3(conn, {})
+
+
 def open(path, *, readonly: bool = False, create: bool = False,
          probe=probe) -> sqlite3.Connection:  # noqa: A001
     """Open the current schema. Only an explicit writable creation can initialize a store."""
@@ -525,12 +539,7 @@ def open(path, *, readonly: bool = False, create: bool = False,
                 if current:
                     _current(current)
                 else:
-                    for stmt in _V1 + _V2 + _V2_TRIGGERS:
-                        conn.execute(stmt)
-                    for n in (1, 2):
-                        conn.execute("INSERT INTO schema_version VALUES (?, ?, ?)",
-                                     (n, iso(time.time()), _NOTES[n]))
-                    _to_v3(conn, {})
+                    _create(conn)
         return conn
     except BaseException as err:
         conn.close()
@@ -600,6 +609,81 @@ def version(path) -> int:
             return _version(conn)
         except sqlite3.Error as err:
             raise Unavailable("cannot read %s: %s" % (path, err)) from None
+
+
+def _shape(conn) -> dict:
+    """What the schema holds, by kind and name. A search index's own tables go by name alone."""
+    shadow = {r[0] for r in conn.execute(
+        "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'")}
+    return {(kind, name): None if name in shadow else " ".join((sql or "").split())
+            for kind, name, sql in conn.execute(
+                "SELECT type, name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")}
+
+
+@contextlib.contextmanager
+def _observe(path):
+    """A read-only connection that writes neither the store nor its `-wal`, and makes no file.
+
+    `_open_readonly` may open for writing, which takes a `-wal` into the store, and some SQLite
+    builds make the side files for a reader too. So a store without them is read as immutable, and
+    refused where it changed meanwhile."""
+    sides = all(os.path.lexists(path + end) for end in ("-wal", "-shm"))
+    if not sides:
+        for end in ("-wal", "-journal"):
+            if os.path.lexists(path + end) and os.lstat(path + end).st_size:
+                raise WritePending("a write was cut, and %s is not yet in the store" % (path + end))
+    uri = "file:%s?mode=ro%s" % (urllib.parse.quote(path), "" if sides else "&immutable=1")
+    before = os.stat(path)
+    with contextlib.closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as conn:
+        conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+        conn.execute("PRAGMA query_only = ON")
+        yield conn
+    after = os.stat(path)
+    if not sides and (before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_ino, after.st_size, after.st_mtime_ns):
+        raise Unavailable("it changed during the check")
+
+
+def observed_version(path) -> int:
+    """`version`, by a connection that writes nothing where one can read the store."""
+    path = os.path.abspath(path)
+    try:
+        _regular(path)
+        with _observe(path) as conn:
+            return _version(conn)
+    except (Unavailable, sqlite3.Error):
+        return version(path)
+
+
+def check(path) -> None:
+    """Refuse a store that is not whole and exactly as this version makes one. Writes nothing.
+
+    SQLite's integrity check leaves the CHECK constraints out on a read-only connection, so it
+    runs on a copy in memory."""
+    path = os.path.abspath(path)
+    _regular(path)
+    try:
+        with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+            with _observe(path) as store, _one_moment(store):
+                _current(_version(store))
+                store.backup(conn)
+            try:
+                found = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            except sqlite3.DatabaseError as err:
+                found = err
+            if found != "ok":
+                raise Unavailable("it does not pass SQLite's integrity check: %s"
+                                  % str(found).splitlines()[0])
+            shape = _shape(conn)
+        with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+            _create(conn)
+            ours = _shape(conn)
+    except sqlite3.Error as err:
+        raise Unavailable("it cannot be read: %s" % err) from None
+    other = sorted(k for k in shape.keys() | ours.keys() if shape.get(k, "") != ours.get(k, ""))
+    if other:
+        raise Unavailable("its %s %s is not as schema version %d has it"
+                          % (other[0] + (SCHEMA_VERSION,)))
 
 
 def _distinct_roots(conn) -> list:
