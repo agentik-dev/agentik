@@ -617,6 +617,24 @@ def _depth(path):
     return 0 if path == "/" else path.rstrip("/").count("/")
 
 
+def _bwrap_order(op):
+    return _depth(op[0]), op[1]
+
+
+def _bwrap_holds(ops, folders):
+    """The binds that hold `folders` (`_held_folders`) among the mounts `ops`, each (path, rank,
+    option) in the order they are made: a folder is bound on itself, writable, where the last
+    mount over it is a writable bind of a folder above it. None for a folder that is a mount
+    itself; none below a read-only bind, where no rename is allowed and a writable bind would open
+    it; and none below an empty folder, whose inside is not the disk's: a bind would show it."""
+    out = []
+    for folder in folders:
+        over = [op for op in ops if _within(folder, op[0])]
+        if over and over[-1][0] != folder and over[-1][2] == "--bind":
+            out.append((folder, 2, "--bind"))
+    return out
+
+
 def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 -- mc2
     if _port(net) is not None:
         raise ValueError("wall.wrap: net is %r, a mode held on macOS alone" % (net,))
@@ -639,7 +657,11 @@ def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 
     ops = [(d, 0, "--tmpfs") for d in emptied] + [(d, 1, "--ro-bind") for d in reads] \
         + [(d, 2, "--bind") for d in writes] \
         + [(os.path.join(d, ".git"), 3, "--ro-bind") for d in writes if _git_kind(d)]
-    ops.sort(key=lambda op: (_depth(op[0]), op[1]))
+    ops.sort(key=_bwrap_order)
+    # each folder above a worktree that lies inside a `write` folder: Linux refuses the move of a
+    # mount point alone, and the folder above one would take the worktree with it
+    held = _held_folders(writes)
+    ops = sorted(ops + _bwrap_holds(ops, held), key=_bwrap_order)
     out = [_BWRAP] + list(_BWRAP_FLAGS)
     if net in ("loopback", "none"):
         out.append("--unshare-net")
@@ -668,10 +690,13 @@ def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 
     cover(state)
     if covered:     # what the lane handed inside a covered state folder comes back, as above
         handed = [_canon(p) for p in read] + writes + [os.path.join(d, ".git") for d in writes]
-        for path, _, flag in dict.fromkeys(ops):
-            if flag != "--tmpfs" and path in handed \
-                    and any(path != c and _within(path, c) for c in covered):
-                out += [flag, path, path]
+        back = [op for op in dict.fromkeys(ops) if op[2] != "--tmpfs" and op[0] in handed
+                and any(op[0] != c and _within(op[0], c) for c in covered)]
+        # the held folders are found again among the mounts as they are now: one that the cover
+        # hides stays hidden
+        holds = _bwrap_holds([(c, 0, "--tmpfs") for c in covered] + back, held)
+        for path, _, flag in sorted(back + holds, key=_bwrap_order):
+            out += [flag, path, path]
         covered = []
     cover([r for r in _BWRAP_SECRET_ROOTS if r not in state])
     return out + ["--"] + argv
