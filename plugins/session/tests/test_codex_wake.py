@@ -508,6 +508,62 @@ def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
     assert said.index("STOP") < said.index(shown) < said.index(inbox)
 
 
+@pytest.fixture
+def named(writer, sent):
+    """A box of an older line that wakes nobody and two that do, and an offer that names one."""
+    from claude_session import lines
+    from test_codex_offer import aged, no_waker
+    from pathlib import Path
+    co = Path(writer.cwd)
+    ids = aged(co, no_waker(co), sent("text")[0], lines.send_text(str(writer.state), writer.cwd, "third"))
+
+    def offer(lid, **more):
+        text = writer.offer()
+        (writer.home / "wake-offer.json").write_text(json.dumps(
+            {"digest": codex_wake.TAG.search(text)[1], "ids": [lid], **more}))
+        return text
+    return ids, offer
+
+
+def shown(out):
+    context = out.get("hookSpecificOutput", {}).get("additionalContext", "")
+    return re.findall(r"^line ([0-9a-f]{12}) from", context, re.M)
+
+
+@pytest.mark.parametrize("which", [1, 2])
+def test_the_woken_turn_shows_the_line_it_was_offered_for(writer, named, which):
+    """Audit 1, F2: ahead of an older line that wakes nobody, and of an older one that does."""
+    ids, offer = named
+    writer.end()
+    assert shown(writer.submit(offer(ids[which]))) == [ids[which]]
+    ids.pop(which)
+    for n, lid in enumerate(ids):                      # an ordinary prompt's order is as it was
+        assert shown(writer.submit("go on", f"turn-{3 + n}")) == [lid]
+
+
+def test_a_named_line_that_has_gone_leaves_the_order_of_today(writer, named):
+    ids, offer = named
+    writer.end()
+    assert shown(writer.submit(offer("0" * 12))) == [ids[0]]
+
+
+@pytest.mark.parametrize("case", ["ordinary prompt", "another offer's record"])
+def test_only_the_accepted_offer_names_a_line(writer, named, case):
+    ids, offer = named
+    writer.end()
+    text = offer(ids[2], **({"digest": "0" * 64} if case != "ordinary prompt" else {}))
+    prompt = "go on" if case == "ordinary prompt" else text
+    assert shown(writer.submit(prompt, _agentik_line=ids[2])) == [ids[0]]
+
+
+def test_a_claude_prompt_names_no_line(writer, named):
+    from claude_session import hooks
+    ids, _ = named
+    out = hooks.user_prompt_submit({"session_id": SID, "cwd": writer.cwd, "prompt": "go",
+                                    "hook_event_name": "UserPromptSubmit", "_agentik_line": ids[2]})
+    assert shown(out) == [ids[0]]
+
+
 @pytest.mark.parametrize("form", ["text", "file"])
 def test_with_the_hooks_output_missing_the_line_is_in_the_inbox(writer, sent, capsys, form):
     _, _, inbox = quoted()

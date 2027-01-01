@@ -178,7 +178,8 @@ def handle(event, payload, env):
     if not sid or not hooks._SID.fullmatch(sid) or payload.get("session_id", sid) != sid:
         raise ValueError("missing or inconsistent Codex thread")
     env = dict(env, CODEX_THREAD_ID=sid)
-    payload = dict(payload, session_id=sid, _agentik_host="codex")
+    # `_agentik_line` is the line an accepted wake was offered for, set by `submitted` alone.
+    payload = dict(payload, session_id=sid, _agentik_host="codex", _agentik_line=None)
     payload.pop("transcript_path", None)
     if event == "UserPromptSubmit":
         from . import codex_wake

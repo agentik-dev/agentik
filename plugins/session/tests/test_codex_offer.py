@@ -90,6 +90,14 @@ def test_one_line_one_offer(sup, two):
     assert listed_waiting(a, lid)
 
 
+def aged(a, *ids):
+    """The lines `ids` in this order, the oldest first, by their files' times."""
+    for n, lid in enumerate(ids):
+        at = time.time() - 50 + n
+        os.utime(lines.box(state(), str(a.resolve())) / f"{lid}.json", (at, at))
+    return list(ids)
+
+
 def listed_waiting(a, lid):
     return lines._load(lines.box(state(), str(a.resolve())) / f"{lid}.json") is not None
 
@@ -129,13 +137,14 @@ def test_two_supervisors_polling_together_wake_one(two, plain, monkeypatch, n):
     first, second = Sup(a, "alpha-codex", T1), Sup(a, "alpha-codex-2", T2)
     made_up(a, T1, time.time())
     made_up(a, T2, time.time())
-    ids = [send(b, a) for _ in range(n)]
+    ids = aged(a, *(send(b, a) for _ in range(n)))
     nested = _inside_the_first_offer(monkeypatch, second.poll)
     said = first.poll()
-    assert said and f"{n} waiting line" in said and nested == [None], (said, nested)
+    assert said and "1 waiting line" in said and nested == [None], (said, nested)
     assert len(first.fx.queued) == 1 and not second.fx.queued
-    assert sorted(first.sent()["ids"]) == sorted(ids)
-    assert second.poll() is None and not second.fx.queued   # all of them are used now
+    assert first.sent()["ids"] == ids[:1]
+    assert bool(second.poll()) == (n > 1)              # the first line is used, and it alone
+    assert [s.sent()["ids"] for s in (second,) if n > 1] == [ids[1:2]] * (n > 1)
 
 
 def test_a_claude_waiter_inside_the_offer_wakes_nothing(two, plain, monkeypatch):
@@ -267,14 +276,80 @@ def test_the_offer_waits(sup, two, hold):
 
 def test_accepted_spends_the_lines(sup, two):
     a, b = two
-    send(b, a)
+    lid = send(b, a)
     assert sup.poll()
-    os.rename(sup.home / "idle-turn.json", sup.home / "wake-accepted.json")
+    accept(sup)
+    take(a, lid)
     assert sup.poll() == "the wake was accepted"
     sup.idle("turn-2")
     assert sup.poll() is None and len(sup.fx.queued) == 1          # its line is spent
     send(b, a, "another word")
     assert sup.poll() and len(sup.fx.queued) == 2
+
+
+def take(a, lid):
+    """What the woken turn's hook does with the line it shows."""
+    b = lines.box(state(), str(a.resolve()))
+    assert lines._move(b / f"{lid}.json", b / lines.TAKEN)
+
+
+def test_each_of_two_lines_wakes_its_own_idle_turn(sup, two):
+    """Audit 1, F2: an offer names the oldest line that is ready, and it alone is used."""
+    a, b = two
+    first, second = aged(a, send(b, a), send(b, a, "another word"))
+    said = sup.poll()
+    assert "1 waiting line" in said and sup.sent()["ids"] == [first] and used(sup) == {first}
+    accept(sup)
+    take(a, first)
+    assert sup.poll() == "the wake was accepted"
+    sup.idle("turn-2")
+    assert sup.poll() and sup.sent()["ids"] == [second]
+    accept(sup)
+    take(a, second)
+    assert sup.poll() == "the wake was accepted"
+    sup.idle("turn-3")
+    assert sup.poll() is None and len(sup.fx.queued) == 2
+
+
+def test_a_second_line_handled_in_the_first_turn_wakes_nobody(sup, two):
+    a, b = two
+    first, second = aged(a, send(b, a), send(b, a, "another word"))
+    assert sup.poll()
+    accept(sup)
+    take(a, first)
+    assert lines.close(state(), str(a.resolve()), second, "done")[1] is None
+    assert sup.poll() == "the wake was accepted"
+    sup.idle("turn-2")
+    assert sup.poll() is None and len(sup.fx.queued) == 1
+
+
+def test_an_offer_names_no_older_line_that_wakes_nobody(sup, two):
+    a, b = two
+    old, lid = aged(a, no_waker(a), send(b, a))
+    assert sup.poll() and sup.sent()["ids"] == [lid] and used(sup) == {lid}
+
+
+def no_waker(a):
+    """A tool's line: a prompt shows it, and it wakes no session."""
+    lid = lines.send_text(state(), str(a), "a tool's word")
+    f = lines.box(state(), str(a.resolve())) / f"{lid}.json"
+    f.write_text(json.dumps(dict(json.loads(f.read_text()), tool=True)))
+    return lid
+
+
+def test_an_accepted_wake_whose_line_was_not_shown_gives_it_back(sup, two):
+    """The hook died between its acceptance and its take: the line is still in the box when that
+    turn has ended, and the next idle turn is woken for it."""
+    a, b = two
+    lid = send(b, a)
+    assert sup.poll()
+    accept(sup)
+    assert sup.poll() == "the wake was accepted"
+    assert sup.poll() is None and used(sup) == {lid}   # the hook may still be at work
+    sup.idle("turn-2")
+    said = sup.poll()
+    assert "was not shown" in said and "given back" in said and used(sup) == set()
+    assert sup.poll() and sup.sent()["ids"] == [lid] and len(sup.fx.queued) == 2
 
 
 def test_refused_keeps_the_lines_for_one_more_offer_a_minute_on(sup, two):

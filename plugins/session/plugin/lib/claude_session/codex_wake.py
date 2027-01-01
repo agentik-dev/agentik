@@ -198,7 +198,8 @@ def _ran_since(env, folder, thread, at) -> bool:
 
 def submitted(env, payload):
     """UserPromptSubmit, before any handler takes inbox lines: the reason a wake is refused, or
-    None for a prompt that goes through. Any other prompt takes the marker."""
+    None for a prompt that goes through. Any other prompt takes the marker. An accepted wake puts
+    the line it was offered for in the payload, for the hook's take to show."""
     text = payload.get("prompt") if isinstance(payload.get("prompt"), str) else ""
     tag = TAG.search(text) if WAKE.match(text) else None      # a wake is one whole, no less
     if tag is None and _helper(env, payload):
@@ -235,6 +236,8 @@ def submitted(env, payload):
         if offered.get("again") is True and _ran_since(env, folder, payload.get("session_id"),
                                                        offered.get("at")):
             raise ValueError("a turn has ended since it was offered")
+        ids = offered.get("ids")
+        named = ids[0] if isinstance(ids, list) and ids else None
         with codex_chain.transition(folder):
             launch = current(folder, name, gen, payload.get("cwd") or os.getcwd(),
                              resolver.state_dir(env), env.get(LAUNCH_VAR))
@@ -244,6 +247,7 @@ def submitted(env, payload):
                 raise ValueError("the idle turn it was offered for has passed")
             # One step spends the marker and records the acceptance: a second copy finds none.
             os.rename(folder / IDLE, folder / ACCEPTED)
+            payload["_agentik_line"] = named
             return None
     except (OSError, ValueError, RecursionError) as exc:
         if tag is None:
@@ -271,9 +275,10 @@ def limited(limits) -> bool:
 
 
 def messages(state, cwd, thread, env, now):
-    """(checkout, ids, the box's names) of the lines that wake `thread` now, by the test the
-    Claude waiter uses (Session ADR 28), the lines any standing session was woken for left
-    out; None for none or where its bound of wakes in an hour is spent."""
+    """(checkout, ids, the box's names): in `ids` the one line that wakes `thread` now, the oldest
+    that is ready by the test the Claude waiter uses (Session ADR 28), the lines any standing
+    session was woken for left out. A prompt's hook shows one line, so a wake is for one. None
+    for none or where its bound of wakes in an hour is spent."""
     from . import lines, waiter
     checkout = lines.own_checkout(cwd)
     payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
@@ -281,11 +286,11 @@ def messages(state, cwd, thread, env, now):
         return None
     if waiter._spent(waiter._wakes(state, checkout, thread)["at"], now):
         return None
-    ready, rest, here = waiter.due(state, checkout, thread, now,
+    ready, _, here = waiter.due(state, checkout, thread, now,
                                    waiter.used(state, checkout, thread))
     if not ready:
         return None
-    return checkout, ready + waiter._takable(rest, checkout), here
+    return checkout, ready[:1], here
 
 
 DELIVERY = 120.0    # s with no turn open after which an offer's delivery is unknown
@@ -298,7 +303,7 @@ class Offers:
     state, name, gen, cwd, env, home, fx (with `queue` and `input_idle`) and `_capped`. The
     offer out is judged by section 6's table, only while no turn is open.
 
-    An offer that began no accepted turn gives its lines back. One that is lost, its delivery
+    An offer that began no accepted turn gives its line back. One that is lost, its delivery
     unknown or its send failed, may still arrive: the hook accepts at most one copy for an idle
     turn, so one more offer may follow on the same one, and no third."""
 
@@ -314,6 +319,7 @@ class Offers:
         self.ended = None           # the record's last ended turn at the offer out
         self.lost = None            # a lost offer: its turn, at, ended, and whether the one more
         #                             for that idle turn is spent
+        self.took = None            # the offer accepted last, until its turn has ended
         self.late = None            # an offer no longer out, of which a copy may still arrive
 
     def busy(self):
@@ -338,6 +344,8 @@ class Offers:
         if self.late is not None and self._accepted(chain.home, self.late):
             self.late = None
             return "a wake no longer waited for was accepted after all"
+        if self.took is not None and self._unshown(chain):
+            return "the woken turn was not shown its line; the line is given back"
         if self.deaf is not None:
             # No more offers until one hook run is seen to work: a Stop hook's new marker.
             try:
@@ -401,7 +409,7 @@ class Offers:
             lost["spent"] = True
         if not chain.fx.queue(thread, wake["text"]):
             return "the wake was not delivered; " + self._lost(chain, record, now)
-        return f"a wake is offered for {len(ids)} waiting line" + ("s" if len(ids) > 1 else "")
+        return "a wake is offered for 1 waiting line"
 
     def _found(self, home, name):
         with suppress(OSError, ValueError, RecursionError):
@@ -413,13 +421,27 @@ class Offers:
         return bool(done) and (done.get("thread"), done.get("turn")) == (sent["thread"], sent["turn"])
 
     def _give_back(self, chain, sent):
-        """Its lines are eligible again; the wake itself still counts toward the hour's four."""
+        """Its line is eligible again; the wake itself still counts toward the hour's four."""
         from . import waiter
         had = waiter._wakes(chain.state, sent["checkout"], sent["thread"])
         with suppress(OSError):
             store.write_private(waiter._wakes_file(chain.state, sent["checkout"], sent["thread"]),
                                 json.dumps({"session": sent["thread"], "at": sorted(had["at"]),
                                             "ids": sorted(had["ids"] - set(sent["ids"]))}))
+
+    def _unshown(self, chain) -> bool:
+        """Whether the turn accepted last has ended, by a newer marker, with its line still in the
+        box: the hook died between its acceptance and its take. The line is then given back."""
+        from . import lines
+        idle = self._found(chain.home, IDLE)
+        if idle is None or idle.get("turn") == self.took["turn"]:
+            return False
+        sent, self.took = self.took, None
+        if not any(os.path.lexists(lines.box(chain.state, sent["checkout"]) / f"{lid}.json")
+                   for lid in sent["ids"]):
+            return False
+        self._give_back(chain, sent)
+        return True
 
     def _last(self) -> bool:
         """Whether the offer out is the last its idle turn may have."""
@@ -440,11 +462,11 @@ class Offers:
         """Section 6: what the offer out came to, or None while it is still unknown."""
         sent = self.sent
         if self._accepted(chain.home, sent):
-            self.sent = None
+            self.sent, self.took = None, sent
             return "the wake was accepted"
         refused = self._found(chain.home, REFUSED)
         if refused and refused.get("digest") == sent["digest"]:
-            # The state moved first: its lines stay eligible, for one more offer a minute on,
+            # The state moved first: its line stays eligible, for one more offer a minute on,
             # where this was not the second after a lost one, whose other copy may still come.
             more = ("no more offers for this idle turn" if self._last()
                     else "another may follow in a minute")

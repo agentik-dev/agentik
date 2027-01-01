@@ -869,7 +869,8 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
     again goes first; then the oldest waiting one. Each pointer is read, then claimed by a
     rename, and nothing is written after: the folder is its state. A pointer that is no
     pointer's goes aside, at most ASIDE_MOST a hook, and the next is tried. Before all that,
-    in both folders, one not closed that this session sent (`by`) is passed over, unchecked."""
+    in both folders, one not closed that this session sent (`by`) is passed over, unchecked. The
+    waiting line an accepted Codex wake was offered for goes before an older one."""
     t = taker(payload, env)
     if t is None:
         return None
@@ -878,8 +879,9 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
     if not b.is_dir():
         return None
     aside = 0
+    named = payload.get("_agentik_line") if payload.get("_agentik_host") == "codex" else None
     for src, dest in (((b / TAKEN, b / AGAIN),) if start else ()) + ((b, b / TAKEN),):
-        for p in _oldest(src):
+        for p in sorted(_oldest(src), key=lambda p: named is None or p.stem != named):
             try:
                 ptr = _load(p, taking=True)
             except BlockingIOError:
