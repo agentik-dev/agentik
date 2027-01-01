@@ -28,6 +28,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -65,6 +66,9 @@ METER = ("On an inbox change, check prior replies and handle new requests prompt
          "those limits. Run `agentik session rules` at the start for how sessions work here, and "
          "`agentik session status --host codex` after each item, in a call of its own; do what its "
          "CHECKPOINT or EXIT line says.")
+# Fix brief 7, item 4: launch.json's random value of a chain started with --wake-work, of which
+# codex_work makes the first value of a charter's `chain` row. Never printed, logged or passed on.
+CHAIN_KEY, KEY_FORM = "chain_key", re.compile(r"[0-9a-f]{64}\Z")
 # Fix brief 5, item 2, and fix brief 7, item 3: the sentences a launch with --wake-work puts
 # first in the work text of each generation, so the session opens the charter that codex_work
 # reads and marks ready work as it reads it. In the length limit.
@@ -557,6 +561,10 @@ class Chain:
         gen = 0 if previous is None else previous.get("gen")
         if type(gen) is not int or gen < 0:
             return self._cannot("invalid launch.json generation")
+        if self.wake_work:
+            # Fix brief 7, item 4: the chain's random value, carried on from its last launch.
+            key = previous.get(CHAIN_KEY) if previous else None
+            self.secret = key if type(key) is str and KEY_FORM.match(key) else secrets.token_hex(32)
         incoming = None
         if self.style:
             from . import style_args, styles
@@ -632,7 +640,7 @@ class Chain:
             if woken:
                 launch_doc.update(wake=True, launched=launch_doc.get("launched", self.started))
                 if self.wake_work:
-                    launch_doc["wake_work"] = True
+                    launch_doc.update({"wake_work": True, CHAIN_KEY: self.secret})
                     if self.by_hand and not incoming and not self.unattended:
                         launch_doc["by_hand"] = True
             elif self.wake_work:

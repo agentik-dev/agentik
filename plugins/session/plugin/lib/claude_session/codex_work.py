@@ -107,10 +107,13 @@ def _sha(*parts) -> str:
 
 def _mark(home, launch, thread) -> tuple:
     """(chain, own), the first two values of a charter's `chain` row (fix brief 6, items 1 and
-    6): digests, so the row holds no name, path or host. `chain` is the same at each launch of
-    the chain; `own` stands for this launch and this thread alone."""
-    return (_sha(home.name, os.path.realpath(home))[:12],
-            _sha(codex_wake.launch_id(home.name, launch), thread)[:16])
+    6; fix brief 7, item 4): digests, so the row gives back no name, path or host. `chain` is of
+    the chain's random value, the same at each launch; `own` stands for this launch and this
+    thread alone. ValueError where the launch holds no value of its form."""
+    key = launch.get(codex_chain.CHAIN_KEY)
+    if type(key) is not str or not codex_chain.KEY_FORM.match(key):
+        raise ValueError("no chain key")
+    return _sha(key)[:12], _sha(codex_wake.launch_id(home.name, launch), thread)[:16]
 
 
 def value(mark, name) -> str:

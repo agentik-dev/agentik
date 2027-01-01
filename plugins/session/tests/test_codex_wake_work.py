@@ -4,6 +4,7 @@ Every sender is a double, over a temporary state folder, checkout and charter; n
 import json
 import os
 import pty
+import re
 import select
 import shlex
 import sys
@@ -22,8 +23,9 @@ box = _box
 
 # ---- the flag -------------------------------------------------------------------------------
 
-def _supervised(box, plan, **kw):
-    """The launch records of one chain run over the stub, each as its child found it."""
+def _supervised(box, plan, envs=None, **kw):
+    """The launch records of one chain run over the stub, each as its child found it, and each
+    child's environment in `envs`."""
     fx = ChainFx({**box["env"], "STUB_PLAN": plan, "STUB_WAIT": "4"})
     c = codex_chain.Chain("crate-none-codex", [], "made-up start prompt", box["state"], fx,
                           {"cap": 40, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
@@ -32,6 +34,8 @@ def _supervised(box, plan, **kw):
 
     def seen(argv, env):
         docs.append(json.loads((c.home / "launch.json").read_text()))
+        if envs is not None:
+            envs.append(dict(env, argv=" ".join(argv)))
         return spawn(argv, env)
 
     fx.spawn = seen
@@ -44,6 +48,28 @@ def test_the_chain_keeps_the_flag_over_its_generations(box):
     docs, _ = _supervised(box, "respawn,quit", wake_work=True)
     assert [(d["gen"], d["wake"], d["wake_work"]) for d in docs] == [(1, True, True),
                                                                      (2, True, True)]
+
+
+def test_the_chain_keeps_one_random_value_of_its_own(box):
+    """Fix brief 7, item 4: made at a start with the flag, the same at each launch and at a start
+    again; a start without the flag in between ends it, and a second home has its own."""
+    on(box)
+    envs = []
+    docs, said = _supervised(box, "respawn,quit", envs, wake_work=True)
+    again, _ = _supervised(box, "quit", envs, wake_work=True)
+    key, = {d["chain_key"] for d in docs + again}
+    assert re.match(r"[0-9a-f]{64}\Z", key) and len(envs) == 3
+    assert not [e for e in envs if key in json.dumps(e)] and not [s for s in said if key in s]
+    told = [p for p in box["tmp"].rglob("*") if p.is_file() and p.name != "launch.json"
+            and key in p.read_text(errors="replace")]
+    assert told == []
+    plain, _ = _supervised(box, "quit")
+    after, _ = _supervised(box, "quit", wake_work=True)
+    assert "chain_key" not in plain[0] and after[0]["chain_key"] != key
+    other = box["tmp"] / "other"
+    other.mkdir()
+    there, _ = _supervised(dict(box, state=other), "quit", wake_work=True)
+    assert there[0]["chain_key"] not in (key, after[0]["chain_key"])
 
 
 @pytest.mark.parametrize("hand", [True, False])

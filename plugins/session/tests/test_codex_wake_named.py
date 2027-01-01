@@ -6,6 +6,7 @@ runs and no gate does."""
 import json
 import os
 import re
+import secrets
 import time
 
 import pytest
@@ -30,7 +31,8 @@ class Work(Sup):
         self.file = file
         self.dir = co / charter.DEFAULT_DIR
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.doc.update(wake_work=True, charter_dir=charter.DEFAULT_DIR, incoming=False, started=DAY)
+        self.doc.update(wake_work=True, charter_dir=charter.DEFAULT_DIR, incoming=False, started=DAY,
+                        chain_key=secrets.token_hex(32))
         (self.home / "launch.json").write_text(json.dumps(self.doc))
         self.offers = codex_wake.Offers(codex_wake.launch_id(name, self.doc), work=True)
         self.record.ended_at = time.time()
@@ -389,7 +391,7 @@ def test_in_a_codex_thread_the_cli_writes_no_record(two, plain, monkeypatch, cap
 
 
 @pytest.mark.parametrize("how", ["none", "ended", "unreadable", "no text", "a link",
-                                 "in a fence", "no folder", "outside"])
+                                 "in a fence", "no folder", "outside", "no key", "a key cut short"])
 def test_no_charter_no_wake(sup, how):
     result()
     sup.note(wait_on(JOB))
@@ -411,6 +413,11 @@ def test_no_charter_no_wake(sup, how):
     elif how in ("no folder", "outside"):
         doc = dict(sup.doc, charter_dir="nowhere" if how == "no folder" else "../beta")
         (sup.home / "launch.json").write_text(json.dumps(doc))
+    elif how in ("no key", "a key cut short"):                      # fix brief 7, item 4
+        key = sup.doc.pop("chain_key")
+        if how == "a key cut short":
+            sup.doc["chain_key"] = key[:-1]
+        (sup.home / "launch.json").write_text(json.dumps(sup.doc))
     assert sup.poll() is None and not sup.fx.queued
 
 

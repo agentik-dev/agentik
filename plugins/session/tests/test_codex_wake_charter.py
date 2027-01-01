@@ -174,7 +174,10 @@ def test_two_chains_and_two_homes_have_marks_of_their_own(two, plain, tmp_path):
     marks = [codex_work.mark(s.child(), s.dir).split()[0] for s in (a, b)]
     away = tmp_path / "away" / a.home.name
     away.mkdir(parents=True)
-    assert len({*marks, codex_work._mark(away, a.doc, T1)[0]}) == 3
+    assert marks[0] != marks[1]
+    # Fix brief 7, item 4: of the chain's random value alone, with no name or path in it.
+    assert codex_work._mark(away, a.doc, T1)[0] == marks[0]
+    assert codex_work._mark(a.home, dict(a.doc, chain_key=b.doc["chain_key"]), T1)[0] == marks[1]
 
 
 def test_a_marked_charter_checks_as_a_plain_one(first, capsys):
@@ -741,7 +744,7 @@ def test_a_marked_charter_through_a_handoff(box, capsys):
     from test_codex_wake import NAME, SID, Writer
     on(box)
     w = Writer(box)
-    w.issue(dict(json.loads(w.launch.read_text()), wake_work=True))
+    w.issue(dict(json.loads(w.launch.read_text()), wake_work=True, chain_key="c" * 64))
     recorded(w.env, w.cwd, SID, f"made-up start prompt {codex_chain.tag(NAME)}")
     env = {k: w.env[k] for k in ("AGENTIK_HOST", "AGENTIK_CHAIN", "AGENTIK_CHAIN_GEN",
                                  codex_chain.CHAIN_VAR, codex_wake.LAUNCH_VAR, "CODEX_THREAD_ID")}
@@ -751,7 +754,7 @@ def test_a_marked_charter_through_a_handoff(box, capsys):
         assert rc == 0 and not err
         path = out.strip()
         f = os.path.join(w.cwd, path)
-        assert bool(ROW.search(text(f))) is not more
+        assert bool(ROW.search(text(f))) is not bool(more)
         acts(f, "RESPAWN: READY: build the parser")
         check = _run(box, "charter", "check", path, env=env)
         w.handoff.unlink(missing_ok=True)
@@ -776,10 +779,13 @@ def test_an_open_writes_the_charter_alone(first, capsys):
         path, err = printed(capsys, first.cwd)
         assert not err and ROW.search(text(path)) and tree(state()) == before
 
-@pytest.mark.parametrize("how", ["no flag", "a torn launch", "wake.codex off", *OTHERS])
+@pytest.mark.parametrize("how", ["no flag", "a torn launch", "wake.codex off", "no key",
+                                 "a key in capitals", *OTHERS])
 def test_any_other_command_writes_and_prints_as_before(first, capsys, monkeypatch, how):
-    if how == "no flag":
-        del first.doc["wake_work"]
+    if how in ("no flag", "no key", "a key in capitals"):
+        key = first.doc.pop("chain_key" if how != "no flag" else "wake_work")
+        if how == "a key in capitals":
+            first.doc["chain_key"] = key.upper()
         (first.home / "launch.json").write_text(json.dumps(first.doc))
     elif how == "a torn launch":
         (first.home / "launch.json").write_text("{")
