@@ -178,8 +178,10 @@ def handle(event, payload, env):
     if not sid or not hooks._SID.fullmatch(sid) or payload.get("session_id", sid) != sid:
         raise ValueError("missing or inconsistent Codex thread")
     env = dict(env, CODEX_THREAD_ID=sid)
-    # `_agentik_line` is the line an accepted wake was offered for, set by `submitted` alone.
-    payload = dict(payload, session_id=sid, _agentik_host="codex", _agentik_line=None)
+    # `_agentik_wake` is an accepted wake's tag and `_agentik_line` the line it was offered for,
+    # each set by `submitted` alone.
+    payload = dict(payload, session_id=sid, _agentik_host="codex", _agentik_line=None,
+                   _agentik_wake=None)
     payload.pop("transcript_path", None)
     if event == "UserPromptSubmit":
         from . import codex_wake
@@ -197,6 +199,10 @@ def handle(event, payload, env):
             folder = hooks._session_dir(sid, env, fallback=False)
             store.write_private(folder / "meter.json", json.dumps(dict(doc, pct_turns=0)))
         context = "\n".join(line for line in lines if line.startswith(("CHECKPOINT", "EXIT")))
+        if payload["_agentik_wake"]:
+            # First and outside every bound on what follows: without it the wake's turn does nothing.
+            context = "\n".join(filter(None, (
+                f"{codex_wake.SAID} {payload['_agentik_wake']}", context)))
     from . import codex_ready
     work = env.get("AGENTIK_CODEX_WORK")
     probe = work and event == "PreToolUse" and not codex_ready.observed(env, 0)

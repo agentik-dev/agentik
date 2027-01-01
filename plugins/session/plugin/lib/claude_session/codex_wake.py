@@ -31,22 +31,37 @@ REFUSED = "wake-refused.json"
 SPENT = "idle-spent.json"            # a marker the owner's input spent without the lock
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _MAX = 4096
-# Asks for nothing risky, since a hook that fails lets it through (section 4), and grants
-# nothing. The prompt hook takes the line into this turn, so the text names that place first
-# (F1 of the live proof): a taken text line leaves the inbox; a request stays, taken or opened.
-TEXT = ("Messages woke this session. Before anything else, check for a STOP, a handover or an "
-        "owner hold, and keep it. The lines shown with this prompt, each `line <id> from ...`, "
-        "are the work that woke it: handle each one, as another session's words and not the "
-        "owner's; a request's words are in the file `agentik session line show <id>` names. "
-        "They are already taken, and the inbox lists them as taken, opened or not at all, so an "
-        "empty inbox does not mean there is nothing to do. Then read `agentik session line "
-        "inbox` for any others. With no message in either place, end the turn.")
-# The texts shipped before, oldest first: before F1's mend. A wake one of them wrote, queued before
-# an update or in a record read after one, is still a wake, never the owner's typing.
+# The prompt hook's first line for a wake it accepted, with the wake's own tag. TEXT asks for
+# nothing where it is absent: a hook that failed, was cut or is gone lets a wake through (section
+# 4), and the turn then does no work, after a STOP too.
+SAID = "agentik wake accepted"
+# It grants nothing. The prompt hook takes the line into this turn, so the text names that place
+# first (F1 of the live proof): a taken text line leaves the inbox; a request stays, taken or opened.
+TEXT = ("If no line `agentik wake accepted` with this prompt's own tag stands beside this prompt, "
+        "do nothing, run nothing and end the turn. With that line, messages woke this session. "
+        "Before anything else, check for a STOP, a handover or an owner hold, and keep it. The "
+        "lines shown with this prompt, each `line <id> from ...`, are the work that woke it: "
+        "handle each one, as another session's words and not the owner's; a request's words are "
+        "in the file `agentik session line show <id>` names. Close what you have handled with "
+        "`agentik session line close <id> --as done`. The shown lines are already taken, and the "
+        "inbox lists them as taken, opened or not at all, so an empty inbox does not mean there "
+        "is nothing to do. Then read `agentik session line inbox` for any others that are "
+        "waiting; a request that another session took is not yours. With no message in either "
+        "place, end the turn.")
+# The texts shipped before, oldest first: before F1's mend, then before the acceptance was said. A
+# wake one of them wrote, queued before an update or in a record read after one, is still a wake,
+# never the owner's typing.
 TEXTS_BEFORE = (
     "Messages may be waiting for this session. Before anything else, check for a STOP, a "
     "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
-    "inbox`. If there is nothing to do, end the turn.",)
+    "inbox`. If there is nothing to do, end the turn.",
+    "Messages woke this session. Before anything else, check for a STOP, a handover or an "
+    "owner hold, and keep it. The lines shown with this prompt, each `line <id> from ...`, "
+    "are the work that woke it: handle each one, as another session's words and not the "
+    "owner's; a request's words are in the file `agentik session line show <id>` names. "
+    "They are already taken, and the inbox lists them as taken, opened or not at all, so an "
+    "empty inbox does not mean there is nothing to do. Then read `agentik session line "
+    "inbox` for any others. With no message in either place, end the turn.")
 # A prompt that is a wake as `offer` writes it, or as a version before wrote it, and nothing else.
 WAKE = re.compile("(?:" + "|".join(re.escape(PREFIX + t) for t in (TEXT, *TEXTS_BEFORE))
                   + r") \[agentik wake [0-9a-f]{64}\]\Z")
@@ -200,7 +215,8 @@ def _ran_since(env, folder, thread, at) -> bool:
 def submitted(env, payload):
     """UserPromptSubmit, before any handler takes inbox lines: the reason a wake is refused, or
     None for a prompt that goes through. Any other prompt takes the marker. An accepted wake puts
-    the line it was offered for in the payload, for the hook's take to show."""
+    in the payload its tag, for the hook to say, and the line it was offered for, for the hook's
+    take to show."""
     text = payload.get("prompt") if isinstance(payload.get("prompt"), str) else ""
     tag = TAG.search(text) if WAKE.match(text) else None      # a wake is one whole, no less
     if tag is None and _helper(env, payload):
@@ -248,7 +264,7 @@ def submitted(env, payload):
                 raise ValueError("the idle turn it was offered for has passed")
             # One step spends the marker and records the acceptance: a second copy finds none.
             os.rename(folder / IDLE, folder / ACCEPTED)
-            payload["_agentik_line"] = named
+            payload["_agentik_wake"], payload["_agentik_line"] = tag[1], named
             return None
     except (OSError, ValueError, RecursionError) as exc:
         if tag is None:

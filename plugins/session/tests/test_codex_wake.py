@@ -463,11 +463,15 @@ def quoted():
 
 
 # The clauses of the wake's text that cure the live fault (review 8, F1), each held whole: the
-# STOP first, the standing of the shown lines' words, and what an empty inbox means after a take.
+# acceptance before all else, the STOP first, the standing of the shown lines' words, and what an empty inbox means after a take.
+ASKS = ("If no line `agentik wake accepted` with this prompt's own tag stands beside this prompt, "
+        "do nothing, run nothing and end the turn.")
 STOP_FIRST = ("Before anything else, check for a STOP, a handover or an owner hold, and keep it.")
 STANDING = "handle each one, as another session's words and not the owner's;"
-EMPTY = ("They are already taken, and the inbox lists them as taken, opened or not at all, so an "
-         "empty inbox does not mean there is nothing to do.")
+CLOSE = "Close what you have handled with `agentik session line close <id> --as done`."
+OTHERS = "for any others that are waiting; a request that another session took is not yours."
+EMPTY = ("The shown lines are already taken, and the inbox lists them as taken, opened or not at "
+         "all, so an empty inbox does not mean there is nothing to do.")
 
 
 @pytest.mark.parametrize("form", ["text", "file"])
@@ -506,7 +510,42 @@ def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
     assert "shown with this prompt" in said and "lists them as taken, opened or not at all" in said
     # Review 8 F1: the clauses that cure the live fault, each held whole.
     assert STOP_FIRST in said and STANDING in said and EMPTY in said
+    # n915: what is handled is closed, by a command that runs, and another session's is left alone.
+    assert CLOSE in said and OTHERS in said
+    assert run(capsys, "agentik session line close <id> --as done", lid)[0] == 0
     assert said.index("STOP") < said.index(shown) < said.index(inbox)
+
+
+def context(out):
+    return out.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+
+def accepted_line(text):
+    return f"{codex_wake.SAID} {codex_wake.TAG.search(text)[1]}"
+
+
+def test_the_wake_asks_for_its_acceptance_first():
+    """Brief 12, item 1: a hook that failed, was cut or is gone says no line, and the text then
+    asks for nothing."""
+    assert codex_wake.TEXT.startswith(ASKS) and f"`{codex_wake.SAID}`" in ASKS
+
+
+@pytest.mark.parametrize("meter", [[], ["CHECKPOINT: end the turn soon"]])
+def test_the_hook_says_the_acceptance_first(writer, sent, monkeypatch, meter):
+    """First of all the hook puts beside the prompt, the meter's word and a full inbox included,
+    and whole; only for a wake it accepted, with that wake's own tag."""
+    from claude_session import hooks
+    monkeypatch.setattr(codex_chain, "status", lambda *a: ({}, meter, 0))
+    monkeypatch.setitem(hooks.HANDLERS, "UserPromptSubmit", lambda payload: {
+        "hookSpecificOutput": {"additionalContext": "x" * hooks.MAX_OUT}})
+    writer.end()
+    text = writer.offer()
+    got = context(writer.submit(text)).splitlines()
+    assert got == [accepted_line(text), *meter, "x" * hooks.MAX_OUT]
+    writer.end("turn-2")
+    for prompt in ("go on", text, accepted_line(text)):
+        out = writer.submit(prompt, "turn-3", _agentik_wake="a" * 64)
+        assert codex_wake.SAID not in context(out), prompt
 
 
 @pytest.fixture
@@ -577,9 +616,11 @@ def test_with_the_hooks_output_missing_the_line_is_in_the_inbox(writer, sent, ca
 
 
 # Every text a wake was ever shipped with, by its sha256, oldest first: a digest is added here
-# with each edit of TEXT and never taken out. Stage 1 before F1's mend, then batch 0101.
+# with each edit of TEXT and never taken out. Stage 1 before F1's mend, batch 0101, then the text that asks for
+# the hook's acceptance.
 SHIPPED = ("be459da67ed99bf4e59fc2e9db05366f872a12d1a048604c8e191552a44cba9b",
-           "69c4f4997565e6c5092ee45dcea2c2e38b99728abfb680414b69b23ad7f87f60")
+           "69c4f4997565e6c5092ee45dcea2c2e38b99728abfb680414b69b23ad7f87f60",
+           "0ce53d2648bc25413b87b7c99ceca7db4647685c462a9cd3f6e4f8c9d35dddb3")
 
 
 def test_every_text_ever_shipped_is_still_a_wake():
