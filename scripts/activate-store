@@ -246,7 +246,7 @@ class Activation:
                 "expected schema 2 or absent store, and %s is at schema %d; " % (self.path, previous)
                 + ("run install-cli, which takes a schema 3 store over, after moving any activation "
                    "record at %s aside" % activation.journal(os.environ) if previous == 3 else
-                   "move it aside or use the release that wrote it"))
+                   activation._aside(self.path) + ", or use the release that wrote it"))
         self.record.update(db=str(self.path), previous=previous, commit=commit,
                            id=secrets.token_hex(12), home=str(self.home))
         self.clients()

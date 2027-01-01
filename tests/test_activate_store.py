@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -18,6 +19,17 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMONS = ROOT / "packages/commons"
 sys.path[:0] = [str(COMMONS / "tests/fixtures"), str(COMMONS / "lib")]
 import state_db_schema2 as old  # noqa: E402
+
+
+# A writer that is killed while its rows are not yet in the store's own file.
+WRITER = """
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("INSERT INTO gate_jobs(job_id,state) VALUES ('last','exit')")
+c.execute("INSERT INTO schema_version VALUES (4, 'later', 'later')")
+print("up", flush=True)
+time.sleep(30)
+"""
 
 
 class Killed(BaseException):
@@ -736,6 +748,33 @@ class Store(unittest.TestCase):
             self.a.rollback()
         self.assertEqual((self.journal.read_bytes(), self.clients()), (record, before))
         self.assertIsNone(self.m.activation.hold(os.environ))
+
+    def test_a_newer_store_set_aside_as_told_keeps_its_last_rows(self):
+        """A killed writer's committed row is in the -wal: a store moved without it loses the row."""
+        self.db.parent.mkdir(parents=True)
+        self.m.db.open(self.db, create=True).close()
+        with subprocess.Popen([sys.executable, "-c", WRITER, str(self.db)],
+                              stdout=subprocess.PIPE, text=True) as writer:
+            self.assertEqual(writer.stdout.readline().strip(), "up")
+            writer.kill()
+        self.assertGreater(Path(str(self.db) + "-wal").stat().st_size, 0)
+        with self.assertRaises(ValueError) as stopped:
+            self.a.forward()
+        words = str(stopped.exception)
+        self.assertIn("%s is at schema 4; " % self.db, words)
+        said = re.search("move (it|%s) aside( with its -wal and -shm)?" % re.escape(str(self.db)), words)
+        self.assertIsNotNone(said, words)
+        moved = str(self.db) + ".aside"
+        for end in ("", "-wal", "-shm") if said[2] else ("",):
+            if os.path.lexists(str(self.db) + end):
+                os.replace(str(self.db) + end, moved + end)
+        self.a.record = {"marks": []}
+        self.a.forward()                                    # as the words say, and no store stands
+        self.assertEqual(self.data()["status"], "closed")
+        self.m.db.open(self.db, create=True).close()        # the next import's store
+        with contextlib.closing(sqlite3.connect(moved)) as c:
+            self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone(), (4,))
+            self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("last",)])
 
     def test_T9_first_creation_and_wal(self):
         self.a.forward()
