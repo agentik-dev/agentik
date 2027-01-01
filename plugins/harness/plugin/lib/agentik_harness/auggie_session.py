@@ -122,12 +122,15 @@ def at_rest(doc):
 
 
 def _rests_after_handover(doc, now):
-    """An interrupted turn may send no Stop, and a refused call no end. Where a Stop has come since
-    the handover, five minutes without an event end the wait for what began before it."""
-    last, since = doc.get("last_stop") or {}, doc.get("handed_over_at")
-    return (since is not None and not doc.get("unknown") and last.get("at", 0) >= since
-            and all(began <= since for _, began in (doc.get("turns") or []) + (doc.get("tools") or []))
-            and now - doc.get("event_at", now) >= IDLE_SECONDS)
+    """An interrupted turn may send no Stop, and a refused call no end. Five minutes without an event
+    end the wait for a call where no turn is open and a Stop has come since it began, and the wait
+    for all that began before the handover where a Stop has come since that."""
+    since, last = doc.get("handed_over_at"), (doc.get("last_stop") or {}).get("at", 0)
+    if since is None or doc.get("unknown") or now - doc.get("event_at", now) < IDLE_SECONDS:
+        return False
+    turns, calls = doc.get("turns") or [], doc.get("tools") or []
+    return (not turns and all(began <= last for _, began in calls)
+            or last >= since and all(began <= since for _, began in turns + calls))
 
 
 def last_key(tty_fd):

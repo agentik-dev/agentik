@@ -198,15 +198,48 @@ class TurnsTest(LaunchCase):
         self.say("PromptSubmit", user_prompt="one thing more")
         self.now += 301
         self.assertEqual(state(), "working")
-        self.launch()
-        self.say("PromptSubmit", user_prompt="write it")
-        patch_meter(self.adapter.key, {"handover_state": "completed", "handed_over_at": self.now},
-                    env=self.env, create=False)
-        self.now += 5
-        self.say("PreToolUse", tool_name="view")
-        self.say("Stop")
-        self.now += 301
-        self.assertEqual(state(), "working", "this call began after the handover")
+
+    def test_a_call_without_an_end_and_the_handover(self):
+        """Review 4, F2. The owner refused a call of the handover's own turn, before or after the
+        handover. No turn is open and a Stop has come, so five still minutes end the wait for it."""
+        def state():
+            return self.adapter.successor(self.env)[2]["agent_state"]
+
+        def handover():
+            self.now += 5
+            patch_meter(self.adapter.key, {"handover_state": "completed", "handed_over_at": self.now},
+                        env=self.env, create=False)
+            self.now += 5
+
+        for first, second in ((handover, None), (None, handover)):
+            with self.subTest("before" if second else "after"):
+                self.launch()
+                self.say("PromptSubmit", user_prompt="write it")
+                if first:
+                    first()
+                self.say("PreToolUse", tool_name="launch-process")
+                if second:
+                    second()
+                self.now += 301
+                self.assertEqual(state(), "working", "its turn is open")
+                self.say("Stop")
+                self.now += 299
+                self.assertEqual(state(), "working")
+                self.now += 2
+                self.assertEqual(state(), "idle")
+                self.assertFalse(self.at_rest(), "a reopening still wants no call open")
+                self.say("PreToolUse", tool_name="view")
+                self.now += 301
+                self.assertEqual(state(), "working", "no Stop has come since this call began")
+        with self.subTest("a turn is still open"):
+            self.launch()
+            self.say("PromptSubmit", user_prompt="interrupted")
+            self.say("PromptSubmit", user_prompt="write it")
+            handover()
+            self.say("PreToolUse", tool_name="view")
+            self.say("Stop")
+            self.now += 301
+            self.assertEqual(state(), "working", "this call began after the handover")
 
     def test_the_lists_stay_short(self):
         for _ in range(300):
