@@ -1763,6 +1763,12 @@ for SIGTERM), stderr naming this call's paths still staged and
 cannot be made reads `red restore exit 1, the index as found is kept at
 <path>`; the copy stays, and a later call refuses until it is moved back
 over the index or removed. After a SIGKILL the copy is the way back.
+- The commit's own limit is the call's wall (`gate.wall`), since git runs the
+  user's hooks in it. At the limit git gets SIGTERM, removes its lock files and
+  the line reads `red commit exit 124`, the index as it was found; a hook it
+  started may still be running. A git that had to be killed is the `red restore`
+  line, which names an `index.lock` left behind: see that no git runs in the
+  repo, then remove it. Nothing here removes one of git's.
 - Refused, exit 2, the index as found: no path; `-A`, `-u`; the whole tree
   (`.` at the top, `..` below it, its absolute path); a path outside the repo;
   an untracked nested repo, or a directory holding one, which git would add as
