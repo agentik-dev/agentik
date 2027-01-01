@@ -6,11 +6,13 @@ from pathlib import Path
 import runpy
 from unittest import mock
 
+from agentik_harness import auggie_meter
 from agentik_harness.agy_assets import auggie_rules_markdown
 from agentik_harness.auggie_session import AuggieAdapter
 from agentik_harness.hooks import handle_auggie_hook_event
 from agentik_harness.session_loop import SessionSupervisor
 from agentik_harness.yaml_lite import load_merged_preferences
+from tests import _auggie_host
 from tests.test_harness import HarnessBase
 
 
@@ -305,3 +307,79 @@ class MeterTest(HarnessBase):
         step = reply["injectSteps"][0]["systemMessage"]
         self.check_line(step["metadata"]["user_markdown"], 175000, 350000, 50)
         self.assertEqual(step["systemMessage"], "")
+
+
+class LogPlaceTest(HarnessBase):
+    """Where the log stands: the folder as the host names it, then the one folder that holds it."""
+    SID = _auggie_host.SID
+
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.home) / ".augment/sessions-v2"
+        self.named = _auggie_host.folder(self.home, self.repo)
+
+    def put(self, folder, total, name=SID + ".jsonl"):
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_text(json.dumps({"usage": {"total_tokens": total}}) + "\n")
+        return path
+
+    def read(self, workspace=None, sid=SID):
+        return auggie_meter.log_reading(workspace or self.repo, sid, os.environ)
+
+    def test_the_folder_as_the_host_names_it(self):
+        self.assertEqual(self.read(), (None, "missing session log"))
+        self.assertEqual(_auggie_host.folder("/h", "/tmp/x1/y").name, "--tmp-x1-y--")
+        self.put(self.root / "--other--", 9)
+        self.put(self.named, 7)
+        self.assertEqual(self.read(), (7, None))
+
+    def test_a_folder_spelled_in_a_way_not_seen_yet(self):
+        for at, name in enumerate(("--work-a_b--", "--work-caf\u00e9 1.2--", "0f3a", self.repo.replace("/", "-"))):
+            with self.subTest(name=name):
+                sid = "spelled-%d" % at
+                path = self.put(self.root / name, 11 + at, sid + ".jsonl")
+                self.assertEqual(self.read(sid=sid), (11 + at, None))
+                path.write_text("x" * 262144 + "\n" + path.read_text())
+                self.assertEqual(self.read(sid=sid), (11 + at, None))
+                path.write_text(path.read_text() + "x" * 262144)
+                self.assertEqual(self.read(sid=sid), (None, "invalid session log"))
+        # A path too long for one folder's name cannot be spelled as the host spells a short one.
+        self.put(self.root / "--short--", 5)
+        self.assertEqual(self.read("/" + "/".join(["long-folder-name"] * 20)), (5, None))
+
+    def test_more_than_one_folder_gives_no_reading(self):
+        for name in (self.repo.replace("/", "-"), "--other--"):
+            self.put(self.root / name, 8)
+        self.assertEqual(self.read(), (None, "more than one session log"))
+        self.put(self.named, 7)
+        self.assertEqual(self.read(), (7, None))
+
+    def test_never_a_link_and_never_outside(self):
+        outside = self.put(Path(self.tmp) / "elsewhere", 6)
+        self.root.mkdir(parents=True)
+        for folder in (self.named, self.root / "--other--"):
+            with self.subTest(folder=folder.name, link="folder"):
+                folder.symlink_to(outside.parent)
+                self.assertEqual(self.read(), (None, "missing session log"))
+                folder.unlink()
+        other = self.root / "--other--"
+        other.mkdir()
+        link = other / outside.name
+        link.symlink_to(outside)
+        self.assertEqual(self.read(), (None, "missing session log"))
+        link.unlink()
+        os.mkfifo(link)
+        self.assertEqual(self.read(), (None, "missing session log"))
+        self.named.mkdir()
+        (self.named / outside.name).symlink_to(outside)
+        self.assertEqual(self.read(), (None, "unreadable session log"))
+        (self.named / outside.name).unlink()
+        # Neither a file of the root nor one deeper than a session folder is a session's log.
+        self.put(self.root, 4)
+        self.put(other / "deeper", 4)
+        self.assertEqual(self.read(), (None, "missing session log"))
+        # A link beside the real folder makes no second log.
+        self.put(self.root / "--real--", 3)
+        (self.root / "--alias--").symlink_to(self.root / "--real--")
+        self.assertEqual(self.read(), (3, None))
