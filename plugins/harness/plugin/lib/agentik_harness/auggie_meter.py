@@ -11,6 +11,7 @@ from .band import valid_conversation_id
 
 
 FALLBACK = 140000
+TAILS = (262144, 4194304)   # bytes of a session log's end: the first read, and the second where it finds no count
 _MARKER = re.compile(r"\[1m\]\s*$", re.IGNORECASE)
 
 
@@ -80,6 +81,25 @@ def _line_count(doc):
     return _count(doc.get("usage"))
 
 
+def _tail_reading(tail):
+    """The newest count in `tail`, or None and why there is none. A count that is there and is no
+    count makes the log invalid; lines that hold none yet, such as a first prompt, do not."""
+    parsed = wrong = False
+    for raw in reversed(tail.split(b"\n")):
+        try:
+            doc = json.loads(raw)
+        except (ValueError, RecursionError, OverflowError):
+            continue
+        if isinstance(doc, dict):
+            tokens = _line_count(doc)
+            if tokens is not None:
+                return tokens, None
+            message = doc.get("message")
+            parsed = True
+            wrong = wrong or bool(doc.get("usage") or isinstance(message, dict) and message.get("usage"))
+    return None, "no count yet" if parsed and not wrong else "invalid session log"
+
+
 def _open_log(root, folder, name):
     """`name` in one folder of the open folder `root`. A folder that is a link, or whose name no file
     system takes, counts as absent; a log that is a link raises another error."""
@@ -112,7 +132,8 @@ def _folders_with(root, name):
 
 
 def log_reading(workspace, sid, env):
-    """Newest valid usage and an absence reason. Read at most 256 KiB plus a delimiter.
+    """Newest valid usage and an absence reason. Read the last 256 KiB plus a delimiter and, where
+    they hold no count, the last 4 MiB: one line, such as a tool's result, can be longer than the first.
 
     Auggie 1.3.1 names a session's folder by its workspace: `--`, the path without its first `/` and
     with `-` for each other one, `--`. How it writes any other character, and which spelling of the
@@ -122,7 +143,6 @@ def log_reading(workspace, sid, env):
     folder = "--%s--" % os.path.abspath(workspace)[1:].replace(os.sep, "-")
     path = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".augment", "sessions-v2")
     name = sid + ".jsonl"
-    limit = 262144
     try:
         root = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -141,25 +161,22 @@ def log_reading(workspace, sid, env):
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 return None, "invalid session log"
-            if st.st_size > limit:
-                f.seek(st.st_size - limit - 1)
-                tail = f.read(limit + 1).partition(b"\n")[2]
-            else:
-                tail = f.read(limit)
+            for limit in TAILS:
+                whole = st.st_size <= limit
+                f.seek(0 if whole else st.st_size - limit - 1)
+                tail = f.read(limit if whole else limit + 1)
+                tokens, reason = _tail_reading(tail if whole else tail.partition(b"\n")[2])
+                if tokens is not None or whole:
+                    break
     except FileNotFoundError:
         return None, "missing session log"
     except (OSError, ValueError):
         return None, "unreadable session log"
-    for raw in reversed(tail.split(b"\n")):
-        try:
-            doc = json.loads(raw)
-        except (ValueError, RecursionError, OverflowError):
-            continue
-        if isinstance(doc, dict):
-            tokens = _line_count(doc)
-            if tokens is not None:
-                return tokens, None
-    return None, "invalid session log" if st.st_size else "empty session log"
+    if tokens is not None:
+        return tokens, None
+    if not st.st_size:
+        return None, "empty session log"
+    return None, reason if whole else "no count in the last 4 MiB"
 
 
 def read_snapshot(path):

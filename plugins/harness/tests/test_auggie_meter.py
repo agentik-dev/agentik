@@ -348,7 +348,7 @@ class LogPlaceTest(HarnessBase):
                 path.write_text("x" * 262144 + "\n" + path.read_text())
                 self.assertEqual(self.read(sid=sid), (11 + at, None))
                 path.write_text(path.read_text() + "x" * 262144)
-                self.assertEqual(self.read(sid=sid), (None, "invalid session log"))
+                self.assertEqual(self.read(sid=sid), (11 + at, None))
         # A path too long for one folder's name cannot be spelled as the host spells a short one.
         self.put(self.root / "--short--", 5)
         self.assertEqual(self.read("/" + "/".join(["long-folder-name"] * 20)), (5, None))
@@ -419,10 +419,45 @@ class LogCountTest(HarnessBase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.read(_auggie_host.line(bad)), (None, "invalid session log"))
                 self.assertEqual(self.read(_auggie_host.line(41), _auggie_host.line(bad)), (41, None))
-        for message in (None, "text", ["usage"], {"usage": None}, {"usage": 5}, {"usage": {}},
-                        {"usage": {"total_tokens": 5}}, {"totalTokens": 5}):
+        for message in ({"usage": 5}, {"usage": {"total_tokens": 5}}):
             with self.subTest(message=message):
                 self.assertEqual(self.read(json.dumps({"message": message})), (None, "invalid session log"))
+
+    def test_a_log_with_no_count_yet_is_not_invalid(self):
+        """Review of batch 0101-3, part A, F2: the first prompt's hook can find the prompt alone."""
+        asked = json.dumps({"message": {"role": "user"}})
+        for message in (None, "text", ["usage"], {"role": "user"}, {"usage": None}, {"usage": {}},
+                        {"totalTokens": 5}):
+            with self.subTest(message=message):
+                self.assertEqual(self.read(json.dumps({"message": message})), (None, "no count yet"))
+        self.assertEqual(self.read(asked, asked, '{"message": {"ro'), (None, "no count yet"))
+        self.assertEqual(self.read(asked, _auggie_host.line(7), asked), (7, None))
+        # A count that is there and no count is a log that is wrong, whatever stands beside it.
+        self.assertEqual(self.read(_auggie_host.line("7"), asked), (None, "invalid session log"))
+        for lines in (("broken",), ("[]", "5"), ("\n",)):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.read(*lines), (None, "invalid session log"))
+
+    def test_lines_past_the_first_tail_are_passed(self):
+        """F1 there: a tool result of 256 KiB and more hid the count before it."""
+        def asked(size):
+            text = json.dumps({"message": {"role": "user", "content": ""}})
+            return text[:-3] + "y" * (size - len(text) - 1) + text[-3:] + "\n"
+        count, first, last = _auggie_host.line(50), 262144, 4194304
+        self.assertEqual(len(asked(first)), first)
+        for lines in ((count, asked(first)), (count, asked(first - 1)), (count, asked(first * 3)),
+                      (count, asked(first // 2), asked(first // 2), asked(first // 2)),
+                      (count, "x" * first), (_auggie_host.line(9), count, asked(last - len(count)))):
+            with self.subTest(sizes=[len(text) for text in lines]):
+                self.assertEqual(self.read(*lines), (50, None))
+        past = (None, "no count in the last 4 MiB")
+        for lines in ((count, asked(last - len(count) + 1)), (count, asked(last)), (count, asked(last * 2)),
+                      (count,) + (asked(first),) * 16, (count, "x" * last)):
+            with self.subTest(sizes=[len(text) for text in lines]):
+                self.assertEqual(self.read(*lines), past)
+        # A log read whole keeps its own words.
+        self.assertEqual(self.read(asked(first * 2)), (None, "no count yet"))
+        self.assertEqual(self.read("x" * first * 2), (None, "invalid session log"))
 
 
 class HostMeterTest(HarnessBase):
