@@ -275,6 +275,7 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
   is not ready.
 
 A checkout's newest charter is the one read. It must be open, and the only one of its date and number.
+Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
 Progress is a changed Next act that is ready, or a commit by `agentik session checkpoint`. With one
 among them, there are at most four wakes an hour. Turning `wake.codex` off stops every wake at once.

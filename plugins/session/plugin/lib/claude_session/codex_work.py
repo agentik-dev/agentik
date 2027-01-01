@@ -47,8 +47,9 @@ _LINE = re.compile(r"(?<![\w-])[0-9a-f]{12}(?![\w-])")                      # as
 
 
 def act(cwd, directory) -> str | None:
-    """The first Next act line of the newest charter in the launch's `directory`. None where
-    there is none, two share the newest date and number, it is closed, or it cannot be read."""
+    """The first Next act line of the newest charter in the launch's `directory`, or the line
+    after it where it is the RESPAWN mark alone. None where there is none, two share the newest
+    date and number, it is closed, or it cannot be read."""
     if not charter.codex_directory(cwd, directory):
         return None
     folder = Path(cwd).resolve() / directory
@@ -64,7 +65,31 @@ def act(cwd, directory) -> str | None:
         return None
     if any(line.startswith(charter.EXIT_MARK) for line in text.splitlines()):
         return None
-    return charter.next_act_line(text)
+    line = charter.next_act_line(text)
+    return _after_mark(text) if line and _mark_alone(line) else line
+
+
+def _mark_alone(line) -> bool:
+    """Whether a Next act line is the RESPAWN mark and nothing else, its markup aside."""
+    text = " ".join(line.split())
+    text = text[_MARKUP.match(text).end():]
+    if not (m := _RESPAWN.match(text)):
+        return False
+    rest = text[m.end():]
+    return not rest[_MARKUP.match(rest).end():]
+
+
+def _after_mark(text) -> str | None:
+    """The Next act's second line that is not blank, by the rule of `charter.next_act_line`:
+    only where the raw text and `continuity.prose` agree on it, so never from inside a fence."""
+    from agentik_core import continuity
+
+    def second(t):
+        found = [line.rstrip() for line in charter._next_act_lines(t) if line.strip()]
+        return found[1] if len(found) > 1 else None
+
+    line = second(text)
+    return line if line and line == second(continuity.prose(text)) else None
 
 
 def named(line) -> str | None:

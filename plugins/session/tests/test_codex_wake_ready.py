@@ -465,3 +465,30 @@ def test_the_chains_own_checkpoint_leaves_its_commit(box, work):
         first = f.read_text()
         assert _run(box, "checkpoint", "--commit", "part.txt", env=env)[0] == 0
         assert f.read_text() == first                       # nothing was committed
+
+
+# ---- fix brief 4, item 4: the RESPAWN mark alone on its line ---------------------------------
+
+@pytest.mark.parametrize("mark", ["RESPAWN:", "RESPAWN", "**RESPAWN**:", "- RESPAWN:", "RESPAWN.  "])
+def test_the_respawn_mark_alone_takes_the_next_line(sup, mark):
+    from claude_session import charter
+    sup.note(mark, more="\n  Build the next piece of the parser\n\n- later: more\n")
+    text = (sup.dir / "2026-12-31-4.md").read_text()
+    assert charter.next_act_line(text) == mark.rstrip()                 # unchanged for its callers
+    assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == "  Build the next piece of the parser"
+    assert sup.poll(at=sup.t0 + 30 * MIN) == "a wake is offered for ready work"
+
+
+@pytest.mark.parametrize("more", [
+    "", "\n\n", "\n## Done-ness\n\nBuild the parser\n", "\n```\nBuild the parser\n```\n",
+    "\nWait for the review\n", "\nRESPAWN:\nBuild the parser\n"],
+    ids=["nothing", "blank", "next section", "fenced", "a wait", "a second mark"])
+def test_the_respawn_mark_alone_with_no_ready_line_after_it(sup, more):
+    sup.note("RESPAWN:", more=more)
+    assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
+
+
+def test_a_respawn_mark_with_words_is_read_as_before(sup):
+    sup.note("RESPAWN: wait for the review", more="\nBuild the parser\n")
+    assert codex_work.act(sup.cwd, sup.doc["charter_dir"]) == "RESPAWN: wait for the review"
+    assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued

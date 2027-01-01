@@ -396,3 +396,12 @@ def test_a_queued_one_is_blocked_once_the_setting_is_off(box, monkeypatch, stage
     assert blocked(w.submit(text)) and w.marker.exists()
     for owner in (text + "\n", "see: " + text, text.replace("Then read", "Then  read")):
         assert not blocked(w.submit(owner)), owner
+
+
+def test_a_waiting_line_under_a_respawn_mark_alone_registers(sup, two):
+    """Fix brief 4, item 4: the act on the line after `RESPAWN:` registers as on the first."""
+    sup.note("RESPAWN:", more=f"\n{wait_on(JOB)}\n")
+    assert sup.poll() is None and not sup.fx.queued
+    result()
+    said = sup.poll()
+    assert said and "waits for" in said and sup.sent()["ids"] == [JOB]
