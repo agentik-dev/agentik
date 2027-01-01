@@ -1318,3 +1318,20 @@ def test_a_prompt_in_another_thread_while_the_marker_is_written(sup, two, monkey
     assert sup.poll(at=now + 601) is None and not sup.fx.queued and marker(sup) is None
     assert looks[0] == {"thread": T1, "turn": "t-2"}
     assert len(looks) == (2 if when == LOOKS[0] else 3)
+
+
+def test_the_supervisor_looks_before_the_other_threads_hook_writes(sup, two, monkeypatch):
+    """Review 11, F2: the supervisor writes a marker and offers just before the other thread's hook
+    names its turn. The hook spends the marker after that, so the wake is out and refused."""
+    a, b = two
+    now = fresh(sup, ("t-2", "error", True))
+    send(b, a)
+    real = codex_wake._prompted
+    monkeypatch.setattr(codex_wake, "_prompted", lambda folder, payload: (
+        sup.poll(at=now + 601), real(folder, payload)))
+    assert prompt(sup, T3, "b-1") is None
+    monkeypatch.undo()
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: True)
+    (_, text), = sup.fx.queued
+    assert marker(sup) is None and "has passed" in prompt(sup, T1, "w-1", text)
+    assert sup.poll(at=now + 700).startswith("the wake was refused") and marker(sup) is None
