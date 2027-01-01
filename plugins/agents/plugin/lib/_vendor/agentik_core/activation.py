@@ -325,11 +325,17 @@ def _own_backup(path, record):
         return False
 
 
-def old_store_way(env, record=None):
-    """How a schema 2 store moves, by what is installed beside it."""
-    path = store_path(env)
+def old_store_way(env, record=None, path=None):
+    """How a schema 2 store moves, by what is installed beside it. `path` is the store asked
+    about (activate-store's `--db`), the environment's where None: another store than the
+    environment's is never told to move, nor is the environment's for it."""
+    own = store_path(env)
+    path = own if path is None else os.path.abspath(str(path))
     if record and _own_backup(path, record):
         return "run scripts/activate-store --rollback, then scripts/activate-store"
+    if os.path.realpath(path) != os.path.realpath(own):
+        return ("%s stays at schema 2 beside these clients: it is not the environment's store, "
+                "and no store is to be moved for it" % path)
     ahead = [c for c in clients(env) if c[2] >= 3
              and (c[0].startswith("session@") or os.path.basename(c[0]) in CLIENTS)]
     if not ahead:
