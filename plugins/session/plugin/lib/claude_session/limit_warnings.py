@@ -48,12 +48,30 @@ def order(root):
     return []
 
 
+def goal(text):
+    """The goal row of the charter's header alone: its lines before the first part heading,
+    fenced examples left out, so a goal quoted in a task, a later table or an example is none."""
+    hidden: set = set()
+    for _ in continuity._items(text, hidden):
+        pass
+    header = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if n in hidden:
+            continue
+        if re.match(r"^ {0,3}##(?:[ \t]|$)", line):
+            break
+        header.append(line)
+    return charter._table(header).get("goal", "")
+
+
 def stopped(raw, root):
+    """Row 263 L3.3: the Next act stops beside open work. The act is the one inspection
+    selects, behind the restart marker and past checklists and examples."""
     text = raw.decode("utf-8", "replace")
-    act = charter.next_act_line(text) or ""
+    act = next(charter.instructions(continuity.prose(text)), None) or ""
     if not re.match(r"^(STALLED|WAITING|STOPPED)(?:[:.\s]|$)", act):
         return []
-    if charter._table(text.splitlines()).get("goal", "").startswith("BOUNDED:"):
+    if goal(text).startswith("BOUNDED:"):
         return []
     scopes = set()
     broad = []

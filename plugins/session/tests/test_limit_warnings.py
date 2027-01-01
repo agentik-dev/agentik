@@ -284,3 +284,32 @@ def test_ending_shapes():
 def test_a_fenced_example_is_no_ending(old, ended, warned):
     save(old, note(ROW1))
     assert bool(lw.dropped(old, note(ended=ended), None)) == warned
+
+
+# ---- Review 3: the stop behind the restart marker, and the goal from the header alone ------
+
+@pytest.mark.parametrize("act, warned", [
+    ("RESPAWN: STOPPED: no tasks", True),
+    ("RESPAWN:\nWAITING 1: review", True),
+    ("RESPAWN:\n- [ ] Later\n\nSTALLED: blocked", True),
+    ("RESPAWN:\n~~~\nContinue\n~~~\nSTOPPED: no tasks", True),
+    ("RESPAWN: Check remaining work\nSTOPPED: no tasks", False),
+    ("RESPAWN:\n- [ ] WAITING 1: review\n\nCheck remaining work", False),
+    ("RESPAWN:\n```\nSTALLED: blocked\n```\nCheck remaining work", False),
+])
+def test_the_stop_inspection_sees(tmp_path, monkeypatch, act, warned):
+    monkeypatch.setattr(lw, "order", lambda root: STEPS)
+    assert bool(lw.stopped(note(act=act), tmp_path)) == warned
+
+
+@pytest.mark.parametrize("detail", [
+    "- [ ] Compare the old goal\n  | goal | {} |", "1. [x] Reviewed\n   | goal | {} |",
+    "| item | value |\n|---|---|\n| goal | {} |", "```md\n| goal | {} |\n```"])
+def test_the_goal_is_the_header_alone(tmp_path, monkeypatch, detail):
+    monkeypatch.setattr(lw, "order", lambda root: STEPS)
+    for goal, sample, warned in (("CONTINUOUS", "BOUNDED: old", True),
+                                 ("BOUNDED: one task", "CONTINUOUS", False)):
+        raw = (f"| goal | {goal} |\n\n## Done-ness\n" + detail.format(sample) + "\n\n").encode()
+        assert bool(lw.stopped(raw + note(act="STOPPED: x").partition(b"\n")[2], tmp_path)) == warned
+    fenced = b"```md\n| goal | BOUNDED: x |\n```\n| goal | CONTINUOUS |\n## Next act\nSTOPPED\n"
+    assert lw.goal(fenced.decode()) == "CONTINUOUS"
