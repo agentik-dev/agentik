@@ -400,6 +400,7 @@ it for the owner; the line still waits, and `--stranded` finds it.
 
 For `agentik session run`, choose a harness with `--harness` (alias `--host`).
 Use `claude` (default), `codex`, `agy` or `auggie`. Pass native arguments after `--`.
+Each sends `run.prompt` where you give no prompt and the repo has a charter folder.
 
 ```bash
 akt [ARGS...]                   # `agentik session run -- ARGS`, the repo's chain: bare, it sends run.model and run.prompt (the newest charter's Next act); `akt --dry-run` prints the first start's command

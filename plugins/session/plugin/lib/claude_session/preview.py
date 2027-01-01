@@ -103,6 +103,7 @@ class LaunchFacts:
     policy: str
     executable_overridden: bool = False
     restart_hold: str | None = None
+    prompt_sent: bool = False       # to Harness, for agy and Auggie, whose charter it reads
 
 
 def _charter_facts(host, cwd, directory, run, prompt_withheld):
@@ -167,7 +168,7 @@ def _restart_hold(host, cwd, env, guards):
 
 
 def inspect(host, cwd, env, profile, directory, starter, *, run=None, brief=None,
-            prompt_withheld=False, no_input=False):
+            prompt_withheld=False, no_input=False, prompt_sent=False):
     delegated = host in ("agy", "auggie")
     search = env.get("PATH", os.defpath)
     override = None
@@ -197,6 +198,7 @@ def inspect(host, cwd, env, profile, directory, starter, *, run=None, brief=None
                     hold = _restart_hold(host, cwd, env, guards)
             except resolver.ResolveError:
                 enabled = None
+    if brief is None and (prompt_sent or not delegated):
         selection = _charter_facts(host, cwd, directory, run, prompt_withheld)
     hooks = policy = "unknown"
     if host == "codex":
@@ -208,7 +210,7 @@ def inspect(host, cwd, env, profile, directory, starter, *, run=None, brief=None
         starter=starter, directory_configured=directory is not None,
         prompt_problem=problem, restart_enabled=enabled, restart_hold=hold, charter=selection,
         private=brief is not None, brief_problem=brief_problem, hooks=hooks, policy=policy,
-        executable_overridden=bool(override)))
+        executable_overridden=bool(override), prompt_sent=prompt_sent))
 
 
 def decide(facts: LaunchFacts) -> dict:
@@ -258,7 +260,11 @@ def decide(facts: LaunchFacts) -> dict:
             rotation = "disabled"
         if facts.charter.outside_root:
             blockers.append("Start Codex at the repository root to enable checkpointing.")
-    follow = ("Check the installed Harness driver and its rotation settings." if delegated else
+    sent = delegated and facts.prompt_sent and not facts.private
+    if sent:                        # Harness starts all the same, so a problem blocks nothing
+        selected = facts.charter.selected
+    follow = (facts.charter.problem if sent and facts.charter.problem else
+              "Check the installed Harness driver and its rotation settings." if delegated else
               "Run agentik session doctor --host codex --json and review hook trust." if host == "codex"
               else "Review the charter and check agentik session doctor.")
     protections = {"trust": "unknown", "observed": "unknown"}
@@ -272,7 +278,7 @@ def decide(facts: LaunchFacts) -> dict:
         "driver_version": "unknown" if delegated else SEMVER,
         "driver": facts.driver if delegated else "session",
         "profile": "starter" if facts.starter else facts.profile,
-        "source": "driver" if delegated else "charter", "charter": selected,
+        "source": "driver" if delegated and not sent else "charter", "charter": selected,
         "rotation": rotation, "guards": "unknown", "runtime": "unknown", "blockers": blockers,
     }
     if facts.private:

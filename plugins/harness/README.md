@@ -134,8 +134,10 @@ Checklists describe state and never authorize new work.
 
 Run `agentik session run --harness agy` or `agentik session run --harness auggie` in a terminal with
 the harness and the host's hooks installed. Each command opts into automatic rotation
-after a completed, idle handoff. The direct `agentik harness session` command retains its
-own defaults. Pass native arguments after `--`. If an unfamiliar option precedes
+after a completed, idle handoff. Each starts on Session's `run.prompt`, which reads the newest
+charter, where the repository has a charter folder. Your own prompt, or an option that resumes a
+conversation, goes alone, and a successor gets its handover's text. The direct
+`agentik harness session` command retains its own defaults. Pass native arguments after `--`. If an unfamiliar option precedes
 a positional request, use `--option=value` for a value or `--switch -- PROMPT` for a switch
 followed by the initial request.
 

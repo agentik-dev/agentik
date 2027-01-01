@@ -1254,10 +1254,19 @@ prompt and a line says so; each restart looks again, sends `run.prompt` once
 the folder is there, and says which it did. A prompt given on the line is
 never changed.
 
+On agy and Auggie `run` hands `run.prompt` to Harness in the environment, as
+`AGENTIK_START_PROMPT`, and Harness sends it as the first prompt. Your own
+prompt, or an option that resumes a conversation, goes alone. A successor gets
+its handover's text. Where the repo has no charter folder, one line says that no
+prompt is sent. A Harness without this support starts the host with no
+prompt, so update the two together. `--dry-run` prints the variable
+with the prompt's text, or names `run.prompt` under `--style`, and `--preview`
+says `"source": "charter"` with the charter's path.
+
 If you set `session.charter.dir`, check `session.run.prompt` too. The shipped
 prompt names `history/sittings`. For Claude and Codex, `run --preview` reports
 a blocker when that prompt points to a different folder from the selected
-charter. It leaves custom prompts for you to check and never rewrites them.
+charter; for agy and Auggie it says so under `next`. It leaves custom prompts for you to check and never rewrites them.
 
 A list flag
 (`--add-dir`, `--tools`, `--allowedTools`, `--disallowedTools`,

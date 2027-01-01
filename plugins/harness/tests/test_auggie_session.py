@@ -225,6 +225,49 @@ class AuggieSessionTest(HarnessBase):
                 self.run_cli("session", "--host", "auggie", "--exec", "--", "--example")
             execute.assert_called_once_with(str(self.host), [str(self.host), "--example"], mock.ANY)
 
+    def test_start_prompt_goes_only_where_nothing_else_starts_the_work(self):
+        self.fake(FAKE)
+        text = "Read the newest charter."
+        os.environ.update(TEST_MODE="plain", AGENTIK_START_PROMPT=text)
+        cases = [
+            ([], [], [text]),
+            (["-m", "example"], ["--rules", "r.md"], ["--model", "example", "--rules", "r.md", text]),
+            (["-i", "mine"], [], ["mine"]),
+            ([], ["mine"], ["mine"]),
+            ([], ["--", "mine"], ["--", "mine"]),
+            ([], ["--resume", "one"], ["--resume", "one"]),
+            ([], ["-c"], ["-c"]),
+        ]
+        for options, own, want in cases:
+            with self.subTest(options=options, own=own):
+                self.log.unlink(missing_ok=True)
+                rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate",
+                                            *options, "--", *own)
+                self.assertEqual(rc, 0, out + err)
+                call, = self.calls()
+                self.assertEqual(call["args"], want)
+                self.assertIsNone(call["start"])
+
+    def test_start_prompt_stays_out_of_successors_handovers_and_direct_runs(self):
+        self.fake(FAKE)
+        os.environ["AGENTIK_START_PROMPT"] = "Read the newest charter."
+        rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate")
+        self.assertEqual(rc, 0, out + err)
+        first, second = self.calls()
+        self.assertEqual(first["args"], ["Read the newest charter."])
+        self.assertIn("Run the fixture check.", second["args"][-1])
+        self.assertNotIn("newest charter", second["args"][-1])
+        self.assertEqual([first["start"], second["start"]], [None, None])
+        for mode, options in (("matched", ["--handover", "handover.md"]), ("plain", [])):
+            with self.subTest(options=options):
+                self.log.unlink()
+                os.environ["TEST_MODE"] = mode
+                rc, out, err = self.run_cli("session", "--host", "auggie", *options)
+                self.assertEqual(rc, 0, out + err)
+                call, = self.calls()
+                self.assertNotIn("newest charter", "".join(call["args"]))
+                self.assertIsNone(call["start"])
+
     def test_charter_from_subdirectory(self):
         self.fake(FAKE)
         os.environ["TEST_MODE"] = "plain"
@@ -544,7 +587,8 @@ first = not path.exists()
 launch = os.environ.get("AGENTIK_LAUNCH_ID")
 with path.open("a") as f:
     f.write(json.dumps(dict(launch=launch, args=sys.argv[1:], terminal=os.fstat(0).st_ino,
-                            sup=os.environ.get("AGENTIK_SUPERVISOR_PID"))) + "\n")
+                            sup=os.environ.get("AGENTIK_SUPERVISOR_PID"),
+                            start=os.environ.get("AGENTIK_START_PROMPT"))) + "\n")
 mode = os.environ.get("TEST_MODE")
 if not launch or mode == "idle":
     sys.exit(0)

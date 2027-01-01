@@ -2503,10 +2503,10 @@ def starter_lines(env) -> list:
 
 
 # Packet ux3-starter-edges R2: what `run` says where it sends no `run.prompt`.
-RUN_NO_PROMPT = (f"{RUN}: no agentik setup here (history/sittings/ in a git repo, or in its "
-                 "records folder), so run.prompt, which reads the newest charter there, is "
-                 "not sent; claude starts with no first prompt; each restart looks again and "
-                 "sends it once the folder is there")                 # its fix round N4
+_NO_SETUP = ("no agentik setup here (history/sittings/ in a git repo, or in its records folder), "
+             "so run.prompt, which reads the newest charter there, is not sent;")
+RUN_NO_PROMPT = (f"{RUN}: {_NO_SETUP} claude starts with no first prompt; each restart "
+                 "looks again and sends it once the folder is there")                 # its fix round N4
 
 
 # Row s2-run-restart-sends-prompt R4: what `--rejoin` says of a saved start it cannot read so.
@@ -2653,14 +2653,15 @@ def cmd_style(args) -> int:
     return 0
 
 
-def _style_preview(args, env, role, mode):
+def _style_preview(args, env, role, mode, prompt=False):
     from . import styles
     try:
         selected = styles.resolve(args.style, os.getcwd(), env)
     except styles.StyleError as exc:
         _die(str(exc), 2)
     print(f"host={args.host} role={role} mode={mode} style={selected.name} "
-          f"version={selected.version} sources={','.join(selected.sources)}")
+          f"version={selected.version} sources={','.join(selected.sources)}"
+          + (" prompt=run.prompt" if prompt else ""))
     return 0
 
 
@@ -2835,6 +2836,54 @@ def _status_codex(args) -> int:
     return code
 
 
+# The run's first prompt as Harness reads it, which alone knows whether it may be placed. An
+# environment name and no option: an older Harness ignores it and starts as it did.
+HARNESS_PROMPT = "AGENTIK_START_PROMPT"
+
+
+def harness_prompt(host, cwd, env) -> tuple:
+    """For a run on agy or Auggie: (the run.prompt to send, None), or (None, why none goes).
+    Neither host needed these settings to start, so a refused one costs the prompt alone."""
+    if not agentik_setup(cwd):
+        return None, f"session run: {_NO_SETUP} {host} starts with no first prompt"
+    try:
+        text = start_prompt(cwd, env)
+    except resolver.ResolveError as e:
+        return None, f"session run: {e}; {host} starts with no first prompt"
+    if text.startswith("-") or "\0" in text:
+        return None, (f"session run: run.prompt starts with a dash or holds a NUL character, so it is "
+                      f"not sent; {host} starts with no first prompt")
+    return text, None
+
+
+# The options of agy and Auggie as Harness reads them (its session_loop.py, _names_no_work).
+_HARNESS_TOLD = frozenset((
+    "-i", "--prompt-interactive", "-p", "--print", "--prompt", "-r", "--resume", "--conversation",
+    "--conversation-id", "--session-id", "-c", "--continue", "--help", "-h", "--version"))
+_HARNESS_VALUED = frozenset((
+    "-m", "--model", "--mode", "--add-dir", "--cwd", "--workspace", "--output-format",
+    "--input-format"))
+_HOST_VALUED = {
+    "agy": _HARNESS_VALUED | {"--project-id", "--environment-id", "--permission-mode",
+                              "--settings", "--effort"},
+    "auggie": _HARNESS_VALUED | {"--workspace-root", "--rules", "--print-file"}}
+
+
+def _harness_places(host, words) -> bool:
+    """Whether Harness places the start prompt beside these native arguments: they hold no
+    prompt, resume nothing and ask for no help. Harness decides; this is what `run` says."""
+    words = iter(words)
+    for word in words:
+        name, inline, _ = word.partition("=")
+        if word == "--":
+            return next(words, None) is None
+        if not word.startswith("-") or name in _HARNESS_TOLD or word[:2] in _HARNESS_TOLD:
+            return False
+        if name in _HOST_VALUED[host] and not inline:
+            next(words, None)
+    return True
+
+
 def _run_harness(args) -> int:
     """Give the existing interactive supervisor the terminal and the host's arguments."""
     import shutil
@@ -2851,6 +2900,13 @@ def _run_harness(args) -> int:
             argv.extend([flag, str(_respawn_flag(name, value))])
     style = getattr(args, "style", None)
     env = dict(os.environ)
+    env.pop(HARNESS_PROMPT, None)
+    prompt, unsent = harness_prompt(host, os.getcwd(), env)
+    places = _harness_places(host, args.claude_args)
+    if not places:
+        unsent = None
+    if unsent and args.dry_run:
+        print(unsent, file=sys.stderr)
     if style:
         from . import style_args
         try:
@@ -2858,11 +2914,12 @@ def _run_harness(args) -> int:
         except ValueError as exc:
             _die(str(exc), 2)
         if args.dry_run:
-            return _style_preview(args, env, "driver", mode)
+            return _style_preview(args, env, "driver", mode, places and prompt is not None)
     elif args.claude_args:
         argv.extend(["--", *args.claude_args])
     if args.dry_run:
-        print(shlex.join(argv))
+        sent = f"{HARNESS_PROMPT}={shlex.quote(prompt)} " if places and prompt is not None else ""
+        print(sent + shlex.join(argv))
         return 0
 
     if preview.delegated_inside_session(env):
@@ -2891,6 +2948,10 @@ def _run_harness(args) -> int:
         argv.extend([f"--session-style={style}:{selected.version}", "--", *args.claude_args])
     env.update(AGENTIK_HOST=host, AGENTIK_DRIVER=host, AGENTIK_SESSION_MODE="interactive")
     env[key] = executable
+    if prompt is not None:
+        env[HARNESS_PROMPT] = prompt
+    if unsent:
+        print(unsent, file=sys.stderr)
     try:
         os.execve(binary, argv, env)
     except OSError as exc:
@@ -2921,13 +2982,17 @@ def cmd_run(args, extra_env=None, writes=True) -> int:
         cwd = os.getcwd()
         try:
             starter = host == "claude" and run_starter(cwd, env)
-            section = {} if host in ("agy", "auggie") else _codex_session(cwd, env)
+            # Harness owns the other settings of its two hosts: they are read for the prompt alone.
+            delegated = host in ("agy", "auggie")
+            sends = delegated and harness_prompt(host, cwd, env)[0] is not None
+            section = _codex_session(cwd, env) if sends or not delegated else {}
         except resolver.ResolveError as exc:
             _die(f"{RUN}: {exc}", 2)
         directory = _run_charter_dir(section)
         automatic = host == "claude" and not starter and not briefs and directory is not None
-        report = preview.inspect(host, cwd, env, section.get("profile"), directory,
-                                 starter, run=section.get("run"), brief=briefs[0] if briefs else None,
+        report = preview.inspect(host, cwd, env, None if delegated else section.get("profile"),
+                                 directory, starter, run=section.get("run"),
+                                 brief=briefs[0] if briefs else None, prompt_sent=sends,
                                  prompt_withheld=automatic and not agentik_setup(cwd),
                                  no_input=args._ux_flags.get("no_input", False))
         print(plug.dumps(report))
@@ -4481,7 +4546,10 @@ def build_parser() -> argparse.ArgumentParser:
     style.set_defaults(func=cmd_style)
 
     rn = sub.add_parser("run", help="start a supervised session (default claude)",
-                        description="Start Claude, Codex, agy or Auggie. For agy and Auggie "
+                        description="Start Claude, Codex, agy or Auggie. With no prompt of "
+                                    "yours, each gets run.prompt, which reads the newest "
+                                    "charter, where the repo has a charter folder. "
+                                    "For agy and Auggie "
                                     "the harness switches after an idle handoff. Use --cap and "
                                     "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",
