@@ -311,6 +311,48 @@ class DualAgentsRenderTest(DualBase):
         self.assertEqual(self.read(self.claude_md), before_c)
         self.assertEqual(self.read(self.agents_md), before_a)
 
+    def test_a_block_written_in_part_is_not_said_unwritten(self):
+        """Row 283 fix 1 R4: where the blocks' rollback fails part-way, so CLAUDE.md holds the
+        new block, answer's warning says so and never that the block is not written."""
+        self.write(self.claude_md, "# Header\n")
+        code, _out, err = self.cli("init", "--agents-md")
+        self.assertEqual(code, 0, err)
+        code, _out, err = self.cli(
+            "new",
+            "--title", "Say a part-way block",
+            "--stands", "A second failure can stop a rollback.",
+            "--choice", "Say which file holds the new block?",
+            "--option", "Say it: The words stay true.",
+            "--option", "Stay silent: The words lie.",
+            "--recommend", "Say it.",
+        )
+        self.assertEqual(code, 0, err)
+        before_c = self.read(self.claude_md)
+        real_replace, seen = os.replace, []
+
+        def fail_on_agents(src, dst):
+            if os.path.realpath(dst) == os.path.realpath(self.agents_md):
+                raise OSError(28, "No space left on device")
+            if os.path.realpath(dst) == os.path.realpath(self.claude_md):
+                seen.append(src)
+                if len(seen) == 2:
+                    raise OSError(28, "No space left on device")
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=fail_on_agents):
+            code, _out, err = self.cli(
+                "answer", "1", "--pick", "Say it", "--source", "sitting",
+                "--text", "A part-way block is said.", "--area", "Build",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(seen), 2, err)
+        self.assertNotEqual(self.read(self.claude_md), before_c)
+        said = " ".join(err.split())
+        self.assertIn("answer: warning: the answer is written", said)
+        self.assertIn("failed part-way", said)
+        self.assertIn("%s holds the new text" % os.path.realpath(self.claude_md), said)
+        self.assertNotIn(" is not: ", said)
+
     def test_render_agents_md_respects_refuse_another(self):
         other = os.path.join(self.tmp, "other")
         os.makedirs(other)

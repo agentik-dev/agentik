@@ -95,8 +95,8 @@ import types
 
 from . import ask, questions
 from . import common
-from .common import (Refusal, commit_texts, disk_text, held, keeps_crlf, on_disk, read_text,
-                     records_of)
+from .common import (PartWritten, Refusal, commit_texts, disk_text, held, keeps_crlf, on_disk,
+                     read_text, records_of)
 from .ledger import (DATE, EVERY_SESSION, IN_FORCE, IN_FORCE_CAP, LEGACY, PROPOSED, TITLED,
                      TREE_SESSION, bold_title, display, dropped, final_parenthetical, folded,
                      is_tree, load, parse, repeats, sentences, unclosed)
@@ -508,8 +508,12 @@ def cmd_answer(args, path, out, err):
     except Refusal as exc:
         # d18 1a obs: both files are written, so the answer stands; the block is a warning.
         names = " and ".join(display(t) for t in targets)
-        err.write("answer: warning: the answer is written, but the block in %s is not: %s; "
-                  "`%s` rewrites it\n" % (names, exc, command))
+        if isinstance(exc, PartWritten):  # row 283 fix 1 R4: a block written in part
+            err.write("answer: warning: the answer is written, and the block's write to %s "
+                      "failed part-way: %s; `%s` rewrites it\n" % (names, exc, command))
+        else:
+            err.write("answer: warning: the answer is written, but the block in %s is not: "
+                      "%s; `%s` rewrites it\n" % (names, exc, command))
     gate_said(out, "answer", [(path, gates)])  # dc1 R4: last, after the lines it printed before
     return 0
 

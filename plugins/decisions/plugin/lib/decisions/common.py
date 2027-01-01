@@ -10,6 +10,7 @@ import json
 import os
 import re
 import selectors
+import shlex
 import shutil
 import stat
 import subprocess
@@ -50,6 +51,11 @@ PRIME_WIDTH = 16
 
 class Refusal(Exception):
     """A usage error, an unreadable file or a verb's refusal: exit 2."""
+
+
+class PartWritten(Refusal):
+    """Row 283 fix 1 R1: a write refused after its rollback left a file holding the new text,
+    or missing; its words say which. A caller says no "nothing written" after it."""
 
 
 def bounded(argv, timeout, **kwargs) -> tuple[int, str]:
@@ -547,6 +553,19 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
     replaced gets its original bytes back (a file that did not exist is
     removed), and the write is refused.
 
+    Row 283: two targets that resolve to one real path are refused before
+    anything is written (R5). The previous bytes of each target that exists
+    are staged beside it with its mode and fsynced before the first
+    replacement (R1); a rollback restores a file by a rename of them and never
+    opens a target for writing (R2). A rollback that cannot restore every file
+    names in its Refusal each file that holds the new text and where its
+    previous bytes lie, in a kept copy (KEPT_PREFIX) that no sweep takes and
+    the person removes (R3). With a journal, each file's new bytes are first
+    renamed back to the journal's temp name for them; the journal and those
+    temps are removed only once the rollback is whole, so where it is not,
+    `render --repair` completes the write and every other format-2 write is
+    refused until then (R4).
+
     qa3 R1, R2: with `journal` set (a format-2 write's `<records>/.new.journal`),
     every temp file is written and fsynced, then the journal naming each target,
     temp, sha256 and each path of `removes` with its sha256 is written to its own
@@ -558,7 +577,7 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
     is called once the journal is in place and its folder fsynced, before the first
     replacement (spec 15.16: the batch code is marked used after the commit marker); where
     it raises, the journal and every temp file are removed and nothing is replaced."""
-    targets, originals = [], []
+    targets, originals, modes = [], [], []
     for entry in texts:
         path, text = entry[0], entry[1]
         kept = as_read or (len(entry) > 2 and entry[2])
@@ -566,14 +585,18 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
         try:
             with open(real, "rb") as handle:
                 original = handle.read()
+                mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
         except FileNotFoundError:
-            original = None
+            original, mode = None, None
         except OSError as exc:
             raise Refusal("%s: unreadable: %s" % (path, exc))
         if not kept and original is not None and line_end(original) == "\r\n":
             text = re.sub(r"\r?\n", "\r\n", text)
         originals.append(original)
+        modes.append(mode)
         targets.append((path, real, text))
+    _distinct(targets)
+    backups = []
     if journal is None:
         temps, replaced, current = [], [], None
         try:
@@ -586,29 +609,17 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.chmod(temp, file_mode(real))
-            for (path, real, _text), temp in zip(targets, temps):
+            for (path, real, _text), original, mode in zip(targets, originals, modes):
+                current = path  # row 283 R1: the previous bytes, before the first replacement
+                backups.append(None if original is None else _staged(real, original, mode))
+            for index, ((path, real, _text), temp) in enumerate(zip(targets, temps)):
                 current = path
                 os.replace(temp, real)
-                replaced.append(real)
+                replaced.append(index)
         except OSError as exc:
-            for temp in temps:
-                if os.path.exists(temp):
-                    try:
-                        os.unlink(temp)
-                    except OSError:
-                        pass
-            for (_path, real, _text), original in zip(targets, originals):
-                if real not in replaced:
-                    continue
-                try:
-                    if original is None:
-                        os.unlink(real)
-                    else:
-                        with open(real, "wb") as handle:
-                            handle.write(original)
-                except OSError:
-                    pass
-            raise Refusal("%s: unwritable: %s" % (current, exc))
+            said = "%s: unwritable: %s" % (current, exc)
+            _rolled_back(said, targets, temps, replaced, backups)
+        _gone(*backups)
         return
     from . import recover
     raw_targets = []
@@ -638,6 +649,9 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
                 handle.flush()
                 os.fsync(handle.fileno())
             os.chmod(temp, file_mode(real))
+        for (path, real, _text), original, mode in zip(targets, originals, modes):
+            current = path  # row 283 R1: the previous bytes, before the first replacement
+            backups.append(None if original is None else _staged(real, original, mode))
         current = real_journal
         file_entries = [(real, temp, digest_hex)
                         for (_path, real, _raw, digest_hex), temp in zip(raw_targets, temps)]
@@ -652,49 +666,30 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
             try:
                 on_commit()
             except BaseException:
-                for temp in temps + [real_journal]:
-                    try:
-                        os.unlink(temp)
-                    except OSError:
-                        pass
+                _gone(*(temps + backups + [real_journal]))
                 raise
-        for (path, real, _raw, _digest), temp in zip(raw_targets, temps):
+        for index, ((path, real, _raw, _digest), temp) in enumerate(zip(raw_targets, temps)):
             current = path
             os.replace(temp, real)
-            replaced.append(real)
+            replaced.append(index)
     except OSError as exc:
-        for temp in temps:
-            if os.path.exists(temp):
-                try:
-                    os.unlink(temp)
-                except OSError:
-                    pass
-        for (_path, real, _raw, _digest), original in zip(raw_targets, originals):
-            if real not in replaced:
-                continue
-            try:
-                if original is None:
-                    os.unlink(real)
-                else:
-                    with open(real, "wb") as handle:
-                        handle.write(original)
-            except OSError:
-                pass
-        if journal_committed:
-            try:
-                os.unlink(real_journal)
-            except OSError:
-                pass
-        raise Refusal("%s: unwritable: %s" % (current, exc))
-    except BaseException:
+        said = "%s: unwritable: %s" % (current, exc)
         if not journal_committed:
-            for temp in temps:
-                if os.path.exists(temp):
-                    try:
-                        os.unlink(temp)
-                    except OSError:
-                        pass
+            _rolled_back(said, targets, temps, replaced, backups)
+        try:
+            _rolled_back(said, targets, temps, replaced, backups, (journal, real_journal))
+        except Refusal:
+            raise
+        except BaseException:
+            _gone(*backups)  # a stop: the journal's repair completes the write, as after any
+            raise
+    except BaseException:
+        if journal_committed:
+            _gone(*backups)
+        else:
+            _gone(*(temps + backups))
         raise
+    _gone(*backups)
     for rem, real_rem, _rem_sha in remove_entries:
         try:
             os.remove(real_rem)
@@ -703,6 +698,168 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
                 on_remove_error(rem, exc)
     os.remove(real_journal)
 
+
+def _gone(*paths):
+    """Each of `paths` that is not None removed where it is there; an error passed over."""
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _distinct(targets):
+    """Row 283 R5: a Refusal, before anything is written, where two targets resolve to one
+    real path, by their spelling or a symbolic link. Two names of one file by a hard link
+    stay two targets, as before: each is replaced by its own rename, which parts them, and
+    restored by its own (an answer writes a CLAUDE.md and its hard-linked AGENTS.md so)."""
+    reals = {}
+    for path, real, _text in targets:
+        other = reals.get(real)
+        if other is not None:
+            raise Refusal("%s and %s are one file; nothing written" % (other, path))
+        reals[real] = path
+
+
+def _staged(real, data, mode):
+    """Row 283 R1: a temp file beside `real` holding `data` with `mode`, fsynced; its path.
+    Where a step fails, the file is removed and the error raised."""
+    fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=os.path.dirname(real))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+    except BaseException:
+        _gone(temp)
+        raise
+    return temp
+
+
+KEPT_PREFIX = ".previous-"  # row 283 R3: a kept copy; `recover.sweep` takes TEMP_PREFIX alone
+
+
+def _kept(real, backup):
+    """Row 283 R3: the staged previous bytes of `real` given a name beside it that no sweep
+    takes, by a link made where no file is and the temp name then removed; the path they lie
+    at, the temp's where no such name can be made."""
+    folder, name = os.path.split(real)
+    for _attempt in range(16):
+        kept = os.path.join(folder, "%s%s-%s" % (KEPT_PREFIX, name, os.urandom(4).hex()))
+        try:
+            os.link(backup, kept)
+        except FileExistsError:
+            continue
+        except OSError:
+            if os.path.lexists(kept):
+                continue
+            try:
+                os.rename(backup, kept)  # a system without hard links: no file is at `kept`
+            except OSError:
+                return backup
+            return kept
+        _gone(backup)
+        return kept
+    return backup
+
+
+def _rolled_back(said, targets, temps, replaced, backups, journaled=None):
+    """Row 283 R2 to R4: each replaced target, the last first, restored by a rename of its
+    staged previous bytes, or removed where it did not exist; no target is opened for
+    writing. With `journaled`, (the journal as given, its real path), each target is first
+    renamed back to the journal's temp name for its new bytes, so the journal can complete
+    the write whatever the rollback leaves (a link there would be one file with the target,
+    which the repair refuses); where the restoring rename then fails, the new bytes are
+    renamed back onto the target. Whole: the journal and every temp file removed, and `said`
+    raised. Else a Refusal names each file that holds the new text and where its previous
+    text lies, and with a journal says that the journal stays."""
+    left, missing = [], []
+    for index in reversed(replaced):
+        _path, real, _text = targets[index]
+        backup = backups[index]
+        if journaled is None:
+            try:
+                if backup is None:
+                    os.unlink(real)
+                else:
+                    os.replace(backup, real)
+                    backups[index] = None
+            except OSError:
+                left.append(index)
+            continue
+        try:
+            os.replace(real, temps[index])
+        except OSError:
+            left.append(index)
+            continue
+        if backup is None:
+            continue
+        try:
+            os.replace(backup, real)
+            backups[index] = None
+        except OSError:
+            try:
+                os.replace(temps[index], real)
+            except OSError:
+                missing.append(index)
+            else:
+                left.append(index)
+    if not left and not missing:
+        if journaled is not None:
+            try:
+                os.unlink(journaled[1])
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise Refusal("%s; every file holds its previous text, but the journal %s "
+                              "cannot be removed (%s): `%s` would complete the write; remove "
+                              "it by hand to keep the previous text"
+                              % (said, journaled[0], exc.strerror or exc, _repair())) from None
+        _gone(*(temps + backups))
+        raise Refusal(said)
+    held, any_kept = [], False
+    for index in sorted(left + missing):
+        path, real, _text = targets[index]
+        if backups[index] is None:
+            held.append("%s holds the new text, it did not exist before" % path)
+            continue
+        any_kept = True
+        kept = _kept(real, backups[index])
+        backups[index] = None
+        kept += " (a temp name: copy it before a repair)" \
+            if os.path.basename(kept).startswith(TEMP_PREFIX) else ""
+        if index in missing:
+            held.append("%s is missing, its new text is in %s and its previous text in %s"
+                        % (path, temps[index], kept))
+        else:
+            held.append("%s holds the new text, its previous text is in %s" % (path, kept))
+    _gone(*backups)
+    tail = ""
+    if journaled is None:
+        _gone(*temps)
+    elif missing:
+        # fix 1 R6: every verb, `render --repair` too, refuses while the ledger is missing, so
+        # its new text is copied into place first; the repair then finds that file done
+        copies = " and ".join("`cp -p %s %s`" % (shlex.quote(temps[index]),
+                                                 shlex.quote(targets[index][1]))
+                              for index in sorted(missing))
+        tail = ("; %s names the write: put each missing file back from its new text first, "
+                "by %s, then `%s` completes the write, and every other write is refused until "
+                "then" % (journaled[0], copies, _repair()))
+    else:
+        tail = ("; %s names the write, `%s` completes it, and every other write is refused "
+                "until then" % (journaled[0], _repair()))
+    kept = "; remove each kept copy by hand once it is not needed" if any_kept else ""
+    raise PartWritten("%s; the rollback failed part-way: %s%s%s"
+                      % (said, "; ".join(held), kept, tail))  # fix 1 R5: where one is kept
+
+
+def _repair():
+    from . import recover
+    return recover.REPAIR
 
 def write_text(path, text):
     """Replace `path` with `text` in one rename, keeping its mode, its line end and a link."""
