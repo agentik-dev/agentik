@@ -122,8 +122,8 @@ MESSAGES = ("messages: the owner authorizes messages between their sessions. Run
             "what it asks when it fits this repository's remit and rules and the owner's limits on "
             "pushes, deployments, devices, accounts and spending.")
 # A Codex host's own lines. Codex has no wakeup, cache lifetime or helper family to pace.
-WAITS = ("waits: check one between items, never sleep or poll for it. When only waits are "
-         "left, end the turn and name what each one waits for and what would release it.")
+WAITS = ("waits: check one between items. Never sleep or poll. Recheck inbox before idle. "
+         "If only waits remain, name each and its release, then end the turn.")
 CONFIDENCE = ("confidence: decide a reversible choice yourself when you are {sure} of it, and note "
               "the choice and the reason. Leave any other to the owner, say that it waits, and "
               "go on.")

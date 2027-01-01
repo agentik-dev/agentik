@@ -180,6 +180,12 @@ def handle(event, payload, env):
     env = dict(env, CODEX_THREAD_ID=sid)
     payload = dict(payload, session_id=sid, _agentik_host="codex")
     payload.pop("transcript_path", None)
+    if event == "UserPromptSubmit":
+        from . import codex_wake
+        # design/71 section 8: before any handler that takes inbox lines, since another hook's
+        # output is still added to a refused turn.
+        if refused := codex_wake.submitted(env, payload):
+            return {"decision": "block", "reason": refused}
     context = ""
     if event in ("PreToolUse", "UserPromptSubmit"):
         from .cli import _codex_session
@@ -207,6 +213,11 @@ def handle(event, payload, env):
     raw = {}
     if event == "Stop":
         hooks._backs(payload, env)
+        if raw.get("decision") != "block":
+            from . import codex_wake
+            # A marker that cannot be written leaves the turn unwakeable, never unended.
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                codex_wake.ended(env, payload)
     elif event == "PreToolUse":
         try:
             for call in calls(payload):
@@ -255,6 +266,18 @@ def handle(event, payload, env):
             # their context and let the next hook retry the missing observation.
             if event not in ("SessionStart", "UserPromptSubmit"):
                 raise
+    # A failed guard stamp denies the tool. Only remember a reminder
+    # once all mandatory writes for this call have succeeded.
+    if (event == "PreToolUse" and not probe and not context and not code
+            and not raw.get("hookSpecificOutput", {}).get("permissionDecision")):
+        from . import line_inbox
+        try:
+            hint = line_inbox.active_hint(payload, env, folder)
+            if hint:
+                return output(event, raw, hint)
+        except Exception:
+            # An unavailable inbox must not change the guard or consume the request.
+            pass
     return result
 
 

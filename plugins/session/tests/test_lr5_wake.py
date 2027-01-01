@@ -114,6 +114,27 @@ def test_a4_a_named_launch_leaves_the_repo_s_word(two):
     assert key_of(alpha, "frontier") == {"wake": "on"}
 
 
+def codex_of(co, profile=None):
+    return resolver.resolve(co, "lr5-key", dict(os.environ), profile=profile).sections["session"][
+        "wake"]
+
+
+def test_a4_a_named_launch_leaves_the_repo_s_wake_codex(two):
+    """design/71 section 7: `wake` is left out of the launch's layer as `lines` is."""
+    alpha, beta = two
+    user_file("profiles:\n  frontier:\n    wake: {codex: on}\n")
+    repo_file(alpha, "session:\n  wake: {codex: off}\n")
+    assert codex_of(alpha, "frontier") == {"codex": "off"}
+
+
+def test_a4_a_named_profile_s_wake_codex_holds_where_the_repo_says_nothing(two):
+    alpha, beta = two
+    user_file("profiles:\n  frontier:\n    wake: {codex: on}\n")
+    repo_file(alpha, ON)
+    assert codex_of(alpha, "frontier") == {"codex": "on"}
+    assert codex_of(beta, "frontier") == {"codex": "on"}
+
+
 def test_a4_describe_says_the_layer_that_holds(two, monkeypatch):
     alpha, beta = two
     repo_file(alpha, "session:\n  lines: {wake: off}\n")
@@ -121,6 +142,18 @@ def test_a4_describe_says_the_layer_that_holds(two, monkeypatch):
     d, rc = plug.config_read(str(alpha), dict(os.environ), "lines.wake")
     [row] = d["settings"]
     assert rc == 0 and row["value"] == "off" and "repo" in json.dumps(row), row
+
+
+def test_a4_describe_says_the_repo_holds_wake_codex_under_a_named_launch(two, monkeypatch):
+    """design/71 section 7: the launch row is left out for `wake` as it is for `lines`."""
+    alpha, beta = two
+    user_file("profiles:\n  frontier:\n    wake: {codex: on}\n")
+    repo_file(alpha, "session:\n  wake: {codex: off}\n")
+    monkeypatch.setenv("CLAUDE_SESSION_PROFILE", "frontier")
+    d, rc = plug.config_read(str(alpha), dict(os.environ), "wake.codex")
+    [row] = d["settings"]
+    assert rc == 0 and row["value"] == "off" and row["source"]["layer"] == "repo", row
+    assert "launch" not in [v["layer"] for v in row["values"]]
 
 
 @pytest.mark.parametrize("body,words", [
@@ -559,7 +592,10 @@ def test_a1_once_a_line(on, capsys):
     capsys.readouterr()
     assert wait(alpha, looks=5) == 90 and words(capsys) == said(1)
     assert wakes(alpha)["ids"] == sorted([p.stem, "bbbbbbbbbbbb"])
-    made_up(alpha, "s-2", NOW)              # another session of the box is woken for it once too
+    # design/71 F1: one message wakes one session of a checkout, while that session stands open.
+    made_up(alpha, "s-2", NOW)
+    assert wait(alpha, session_id="s-2") is None
+    made_up(alpha, SID, NOW, pid=dead_pid())    # the woken session ended: its successor may wake
     assert wait(alpha, session_id="s-2") == 90 and wait(alpha, session_id="s-2") is None
 
 
