@@ -253,7 +253,9 @@ Textual `agentik session status --host codex` and the configured footer count
 open file requests, including opened ones, plus waiting texts and reply notices.
 These counts never claim a message. With trusted hooks, Codex can receive
 messages and gate results on a prompt. An idle Codex session does not wake
-for new messages. A missing registration cannot tell whether an unregistered
+for new messages while `session.wake.codex` is off, as it ships. Where a wake
+starts a turn, the message that woke it is shown with the wake's prompt, already
+taken from the inbox. A missing registration cannot tell whether an unregistered
 terminal is running.
 
 The `agentik session line show ID` receipt is optional for a reply. If the

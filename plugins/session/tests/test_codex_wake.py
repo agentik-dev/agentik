@@ -4,6 +4,7 @@ Every launch here is a hand-written `launch.json` in a temporary state folder; n
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -351,3 +352,117 @@ def test_two_copies_start_once(writer, tmp_path):
         # A copy that meets the lock is refused; the holder alone may start.
         assert out == ["blocked", "blocked", "started"], out
         assert not writer.marker.exists()
+
+
+# F1 of the live proof: the wake's words held against what the prompt hook delivers. The text's
+# quoted forms are run or matched as they stand: the line's form, its `line show` and the inbox.
+
+SHORT = "fix the gate's wall and say so"                     # a text line is shown whole
+LONG = "rename the gate's wall to its proper name, " * 8        # past the printed head's bytes
+
+
+@pytest.fixture
+def sent(writer, box, monkeypatch, capsys):
+    """A box of one line for the writer's checkout: its id and its whole words, by form."""
+    from claude_session import lines
+    for k, v in writer.env.items():                  # the hook's handlers read the process's env
+        monkeypatch.setenv(k, v)
+    for k in ("CLAUDE_PROJECT_DIR", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_SESSION_HELPER"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.chdir(writer.cwd)
+    state = os.fspath(writer.state)
+
+    def send(form):
+        if form == "text":
+            return lines.send_text(state, writer.cwd, SHORT), SHORT
+        sender = box["tmp"] / "sender"
+        subprocess.run(["git", "init", "-q", str(sender)], check=True, capture_output=True)
+        f = sender / "history" / "sessions" / "INTAKE-2027-01-01-sender-to-crate.md"
+        f.parent.mkdir(parents=True)
+        f.write_text("fix the gate's wall\n" + LONG)
+        return lines.send(state, writer.cwd, str(f), str(sender)), LONG.strip()
+    return send
+
+
+def run(capsys, command, lid=""):
+    """One command the wake's text quotes, run as the session would run it, in process."""
+    from claude_session import cli
+    argv = command.replace("<id>", lid).split()
+    assert argv[:2] == ["agentik", "session"], command
+    capsys.readouterr()
+    try:
+        rc = cli.main(argv[2:])
+    except SystemExit as e:
+        rc = e.code
+    return rc, capsys.readouterr().out
+
+
+def quoted():
+    """The wake's quoted forms: the shown line's, the whole line's command, the inbox command."""
+    forms = re.findall(r"`([^`]+)`", codex_wake.TEXT)
+    shown = [f for f in forms if f.startswith("line <id> from")]
+    show = [f for f in forms if f.endswith(" <id>") and f.startswith("agentik session line show")]
+    inbox = [f for f in forms if f == "agentik session line inbox"]
+    assert len(shown) == len(show) == len(inbox) == 1, forms
+    return shown[0], show[0], inbox[0]
+
+
+@pytest.mark.parametrize("form", ["text", "file"])
+def test_the_wake_names_where_its_line_is(writer, sent, capsys, form):
+    shown, show, inbox = quoted()
+    lid, words = sent(form)
+    writer.end()
+    out = writer.submit(writer.offer())
+    assert "decision" not in out and not writer.marker.exists()           # the wake was accepted
+    context = out["hookSpecificOutput"]["additionalContext"].splitlines()
+    # The line is in what the hook returns, in the form the text quotes.
+    prefix = shown.replace("<id>", lid).removesuffix("...").rstrip()
+    line = [c for c in context if c.startswith(prefix)]
+    assert len(line) == 1, context
+    assert show.replace("<id>", lid) in line[0]                           # its whole, as quoted
+    # The inbox then lists it as the text says, before `show` and after: taken, opened or not at all.
+    listed = [run(capsys, inbox)]
+    rc, whole = run(capsys, show, lid)
+    listed.append(run(capsys, inbox))
+    for code, out in listed:
+        rows = [r.split() for r in out.splitlines() if r.startswith("  ")]
+        assert code == 0 and all(r[0] != lid or r[1] in ("taken", "opened") for r in rows), out
+        if form == "text":
+            assert re.search(r"^inbox 0$", out, re.M) and lid not in out
+        else:
+            assert [r[0] for r in rows] == [lid] and rows[0][2] == "request"
+    assert [r.split()[1] for r in listed[-1][1].splitlines() if lid in r] == (
+        [] if form == "text" else ["opened"])
+    # A text line is shown whole; a request shows its head, and `show` names its file.
+    assert (words in line[0]) == (form == "text")
+    pointer = json.loads(whole)["pointer"]
+    assert rc == 0 and pointer["id"] == lid
+    assert words in (pointer["head"] if form == "text" else open(pointer["file"]).read())
+    said = codex_wake.TEXT
+    assert "shown with this prompt" in said and "lists them as taken, opened or not at all" in said
+    assert said.index("STOP") < said.index(shown) < said.index(inbox)
+
+
+@pytest.mark.parametrize("form", ["text", "file"])
+def test_with_the_hooks_output_missing_the_line_is_in_the_inbox(writer, sent, capsys, form):
+    _, _, inbox = quoted()
+    lid, _ = sent(form)
+    writer.end()
+    assert writer.offer()                           # the host lets it through with no hook run
+    rc, listed = run(capsys, inbox)
+    kind = "text" if form == "text" else "request"
+    assert rc == 0 and [lid, "waiting", kind] in [r.split() for r in listed.splitlines()], listed
+
+
+def test_a_wake_the_version_before_wrote_is_no_owner_input(writer):
+    """F1, item 3: a wake queued before the update and submitted after it is judged as a wake:
+    accepted once for its idle turn, refused after, and never spends the marker as owner input."""
+    from test_codex_offer import BEFORE
+    writer.end()
+    tag = codex_wake.TAG.search(writer.offer())[1]
+    old = f"{codex_wake.PREFIX}{BEFORE} [agentik wake {tag}]"
+    assert not blocked(writer.submit(old)) and not writer.marker.exists()
+    assert json.loads((writer.home / "wake-accepted.json").read_text())["turn"] == "turn-1"
+    assert blocked(writer.submit(old, "turn-3"))                    # a second copy finds none
+    writer.end("turn-3")
+    assert blocked(writer.submit(old, "turn-4")) and writer.marker.exists()   # stale: refused
