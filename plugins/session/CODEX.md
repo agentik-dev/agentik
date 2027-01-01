@@ -276,17 +276,14 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
   with `READY:` only where the work can go on with no answer, no result and no one to wait for, and
   else with `WAITING`, as `agentik session rules` has it.
 
-The charter read is the session's own. Under `--wake-work`, `charter open` in the session's own
-thread writes one more row in the charter's table, `chain`: digests that stand for the chain, for
-this start and thread, and for the file's name, so a row copied or renamed counts as none. It writes
-the checkout alone, so it needs no approval. A rewrite of the file must keep that row. The last
-charter of the folder with this start's row is read. Where there is none, it is the one named by the
-handoff that began this start. Else these two cases wake nothing. A later charter in the folder with
-no mark, or this chain's of another start or thread, stops these wakes until the session opens its
-own. The charter must be open, a regular file right in the charter folder, and no link. `charter
-open --continue` sets the row of the day's newest charter to this start, or opens a new one where
-the newest has another chain's row or one that does not count. Run it in a chain that is started
-again, since that has no handoff to read, and where a rewrite lost the row.
+A session is woken only for the charter it opened in this start. Under `--wake-work`, `charter open`
+in the session's own thread writes one more row in the charter's table, `chain`: digests that
+stand for the chain, for this start and thread, and for the file's name, so a row copied or renamed
+counts as none. It writes the checkout alone, so it needs no approval. Each start's text says to
+run `charter open --continue` first: it takes up the day's newest charter where that holds this chain's
+row, and opens a new one otherwise. A rewrite of the file must keep the row. A later charter in the
+folder without another chain's row stops these wakes until the session opens its own. The charter
+must be open, a regular file right in the charter folder, and no link.
 Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
 Starting the chain again at a terminal, attended, counts as typing, also where a script starts it
