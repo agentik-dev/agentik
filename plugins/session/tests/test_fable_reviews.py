@@ -456,6 +456,15 @@ def test_f7_with_the_house_rules_off_the_line_says_so(world, fable):
     assert "only" not in line.split(":", 2)[2].split(";")[0], line
 
 
+def test_f8_a_change_holds_from_the_next_session_or_the_next_set(world):
+    session(top=0)
+    agent(world, "checker")
+    words = "holds from the next session or the next `set`"
+    assert words in reason(call(world, {"subagent_type": "checker"}))
+    d, _ = plug.config_read(str(world.repo), dict(os.environ), "helpers.fable_max")
+    assert words in d["settings"][0]["change"]["note"]
+
+
 @pytest.mark.parametrize("model", [None, "some-other-model"])
 def test_f5_a_session_of_no_known_or_ranked_family_gets_no_reviewer(world, model):    # G2
     session()
@@ -486,6 +495,61 @@ def test_f5_a_lock_held_past_the_wait_refuses(world, monkeypatch):       # G9
         r = reason(call(world, {"subagent_type": "checker"}))
     assert r and "lock was held for 0.05 s" in r, r
     assert reason(call(world, {"subagent_type": "checker"})) is None
+
+
+# ---- fix 1, item 2: describe config gives both rows always ----------------------------------
+
+def _rows(w):
+    out = []
+    for key in ("helpers.fable", "helpers.fable_max"):
+        d, rc = plug.config_read(str(w.repo), dict(os.environ), key)
+        assert rc == 0 and len(d["settings"]) == 1, d
+        out.append(d["settings"][0])
+    return out
+
+
+def test_f2_with_nothing_set_both_rows_their_defaults_and_the_count(world):
+    for row, want in zip(_rows(world), ("off", 2)):
+        assert (row["value"], row["default"]) == (want, want), row
+        assert row["source"]["layer"] == "default" and row["used"] == 0
+        assert row["values"] == [{"layer": "default", "value": want, "path": None, "line": None}]
+        assert "0 of 2 used by this session" in row["change"]["note"]
+
+
+def test_f2_the_count_in_force_is_given_in_and_out_of_a_chain(world, monkeypatch):
+    _user_file("defaults:\n  helpers: {fable: review}\n")
+    (sdir() / hooks.FABLE_COUNT).write_text('{"used": 1}\n')
+    for row in _rows(world):
+        assert row["used"] == 1 and "1 of 2 used by this session" in row["change"]["note"], row
+    day = time.strftime("%Y-%m-%d")
+    (chained(monkeypatch) / "fable.json").write_text(json.dumps({"days": {day: 2}}))
+    for row in _rows(world):
+        assert row["used"] == 2 and "2 of 2 used today by chain night" in row["change"]["note"]
+    (chained(monkeypatch) / "fable.json").write_text("torn")
+    assert [r["used"] for r in _rows(world)] == [None, None]
+    assert "count not read" in _rows(world)[0]["change"]["note"]
+
+
+@pytest.mark.parametrize("name", ["config.yaml", "config.local.yaml"])
+def test_f2_a_repositorys_file_alone_is_said_to_set_neither(world, name):
+    d = world.repo / ".claude" / "agentik"
+    d.mkdir(parents=True)
+    (d / name).write_text("session:\n  helpers: {fable: review, fable_max: 40}\n")
+    for row, want in zip(_rows(world), ("off", 2)):
+        assert row["value"] == want and [v["layer"] for v in row["values"]] == ["default"], row
+        note = row["change"]["note"]
+        assert str(d / name) in note and "a repository's file cannot set it" in note, note
+
+
+def test_f2_rules_and_status_say_the_chains_count(world, monkeypatch, capsys):
+    from claude_session import cli
+    monkeypatch.chdir(world.repo)
+    day = time.strftime("%Y-%m-%d")
+    (chained(monkeypatch) / "fable.json").write_text(json.dumps({"days": {day: 1}}))
+    cli.main(["rules"])
+    assert "fable helpers: off, 1 of 2 used today by chain night (the default)" in \
+        capsys.readouterr().out
+    assert hooks._fable_day() == day and re.fullmatch(r"\d{4}-\d\d-\d\d", day)
 
 
 # ---- 5: off, nothing set, and every other family, as at the base ----------------------------

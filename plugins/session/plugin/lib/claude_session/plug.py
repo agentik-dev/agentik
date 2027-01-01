@@ -18,7 +18,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import SEMVER, doctor, hooks, models, resolver, sessionconfig
+from . import SEMVER, doctor, hooks, models, resolver, rules, sessionconfig
 from . import tiers as tiermod
 from .yamlsubset import _KEY, _strip_comment, _value, dump, load
 
@@ -52,6 +52,10 @@ TYPES = {"checkpoint_at": "number", "tools": "list", "plugins": "list", "verify"
          "launch.narrow.alone": "number", "helpers.heavy": "list",
          "helpers.heavy_read": "integer", "gate.reclaim_unattended": "list",
          "helpers.fable_max": "integer"}
+
+# Row s2-fable-reviews-under-opus: what holds where no file states either key; the shipped file
+# and a resolved section leave both out, so their rows are made here.
+FABLE_DEFAULTS = {("helpers", "fable"): "off", ("helpers", "fable_max"): resolver.FABLE_MAX}
 
 # R9: one sentence each, under 100 characters; a pattern's `*` is one segment or more.
 SUMMARIES = {
@@ -348,9 +352,9 @@ class _Files:
         if key == ("house_rules",):     # ux-hr-source R1: the layers resolver._house_rules reads
             return self._house_rows(docs[:4])
         if key in (("helpers", "fable"), ("helpers", "fable_max")):   # resolver._fable's layers
-            return [r for layer, doc, path, pre in docs[:4]
-                    for found, v in [_get(doc, key)] if found and v is not None
-                    for r in [self._row(layer, v, path, pre + key)]]
+            return [("default", FABLE_DEFAULTS[key], None, None)] + [
+                self._row(layer, v, path, pre + key) for layer, doc, path, pre in docs[:4]
+                for found, v in [_get(doc, key)] if found and v is not None]
         out = []
         for layer, doc, path, pre in docs:
             found, v = _get(doc, key)
@@ -364,6 +368,25 @@ class _Files:
         if found:
             out.append(("session", v, self.overlay, None))
         return out
+
+    def fable_note(self, key: tuple) -> tuple:
+        """(the count used, the note) of a `helpers.fable*` row: the count, each repository's
+        file that states the key and so sets nothing, who sets it, and from when."""
+        h = _dict(self.session.get("helpers"))
+        sdir = resolver.session_dir(resolver.state_dir(self.env), self.sid) if self.sid else None
+        used, name = hooks.fable_used(sdir, self.env)
+        words = rules.fable_count(used, h.get("fable_max", resolver.FABLE_MAX), name)
+        if used is not None and name is None:
+            words += " by this session"
+        for p in (self.repo, self.local_file):
+            pre = ("session",) + key
+            if _get(self.doc[p], pre)[0]:
+                line = _line(self.text.get(p), pre)
+                words += (f"; {p}{f':{line}' if line else ''} states it, and a repository's file "
+                          "cannot set it")
+        return used, (f"{words}. The user file's defaults or the session's profile body sets it; "
+                      "a repo's file, an overlay or a launch word cannot. It holds from the next "
+                      "session or the next `set`.")
 
     def _house_rows(self, docs) -> list:
         """The shipped default, the user file's defaults, and a profile body (shipped or user)
@@ -558,9 +581,7 @@ def _change(f, key, path, layer, value) -> tuple[dict, bool]:
     if key in ("helpers.fable", "helpers.fable_max"):   # row s2-fable-reviews-under-opus
         return {**none, "kind": "edit", "path": f.user,
                 "block": _block(("defaults",) + path, value),
-                "note": "The user file's defaults or the session's profile body sets it; a "
-                        "repo's file, an overlay or a launch word cannot. It holds from the "
-                        "next session."}, False
+                "note": f.fable_note(path)[1]}, False
     file = {"user-defaults": f.user, "user": f.user, "repo": f.repo,
             "local": f.local_file}.get(layer, f.user)
     if key.startswith("gate."):
@@ -589,7 +610,8 @@ def _setting(f, key, path, value, default, rows, src_path) -> dict:
     else:
         layer, source = "default", {"layer": "default", "path": src_path, "line": None}
     change, live = _change(f, key, path, layer, shown(value))      # a secret's block: (set)
-    return {"key": key.lower(), "value": shown(value), "default": shown(default),
+    more = {"used": f.fable_note(path)[0]} if path in FABLE_DEFAULTS else {}
+    return {**more, "key": key.lower(), "value": shown(value), "default": shown(default),
             "type": _type(key, value, default), "choices": _choices(key, f),
             "summary": summary(key.lower()), "source": source, "change": change, "live": live,
             "values": [{"layer": la, "value": shown(v), "path": p, "line": ln}
@@ -625,6 +647,7 @@ def _settings(f) -> list:
         if isinstance(val, dict) or isinstance(dfl, dict):
             paths = list(_leaves(_dict(dfl), (k,)))
             paths += [p for p in _leaves(_dict(val), (k,)) if p not in paths]
+            paths += [p for p in FABLE_DEFAULTS if p[0] == k and p not in paths]
         elif k in MAPPINGS:
             continue
         else:
@@ -638,6 +661,9 @@ def _settings(f) -> list:
                 continue
             v = _get(s, p)[1]
             d = _get(f.default, p)[1] if k != "profile" else dfl
+            if p in FABLE_DEFAULTS:       # unset, the resolved file has neither
+                d = FABLE_DEFAULTS[p]
+                v = d if v is None else v
             out.append(_setting(f, ".".join(p), p, v, d, f.session_rows(p),
                                 None if k == "profile" else f.shipped))
     for role in tiermod.ROLES:
