@@ -538,5 +538,52 @@ class ToolEndsTest(Ends, al22.Tool):
         self.call("leak")
 
 
+class NoIdentityTest(al21b.Checks):
+    """Review 4 F5: the identity is the lane's own; no record and no output holds it."""
+
+    def absent(self, res, w):
+        from apilane import runs
+        shown = runs.helper(self.roots, {"run": "c1-01", "state": "x", "fanout": "c1", "write": w})
+        for what, got in (("the record", w), ("--json", shown), ("the events", self.events),
+                          ("the result", res._asdict())):
+            self.assertNotIn("registration_id", repr(got), what)
+        for folder, _dirs, files in os.walk(self.roots.state):
+            for name in files:
+                with open(os.path.join(folder, name), "rb") as fh:
+                    self.assertNotIn(b"registration_id", fh.read(), name)
+
+    def raising(self, *_a, **_k):
+        raise RuntimeError("made-up")
+
+    def test_an_ordinary_end(self):
+        w, _v, res = self.one({"commands": [["true"]]}, lambda t, n, k: put(t, "ok.txt"))
+        self.assertEqual(w["commit"], "ok")
+        self.absent(res, w)
+
+    def test_the_first_settle_raises(self):
+        with mock.patch.object(al21b.W, "_settle", self.raising):
+            w, _v, res = self.one({"commands": [["true"]]}, lambda t, n, k: put(t, "ok.txt"))
+        self.assertEqual(w["error"], "error:RuntimeError")
+        self.absent(res, w)
+
+    def test_the_folder_check_refuses_after_the_worktree_is_made(self):
+        def no(folders, home):
+            if folders and "worktrees" in folders[0]:
+                raise RuntimeError("made-up")
+            return [os.path.realpath(x) for x in folders]
+        w, _v, res = self.one({"commands": [["true"]]}, lambda t, n, k: put(t, "ok.txt"),
+                              check_dirs=no)
+        self.assertEqual((w["state"], w["left"]), ("skipped", True))
+        self.absent(res, w)
+
+    def test_a_job_with_no_check_whose_settle_raises(self):
+        job = al21b.J.from_obj(al21b.obj(repo=self.repo))
+        with mock.patch.object(al21b.W, "_settle", self.raising):
+            res = self.fan(job, writes=lambda t, n, k: put(t, "ok.txt"))
+        w = self.writes_of(res)[0]
+        self.assertEqual((w["commit"], w["error"]), ("refused:git", "error:RuntimeError"))
+        self.absent(res, w)
+
+
 if __name__ == "__main__":
     unittest.main()

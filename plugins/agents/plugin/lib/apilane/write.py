@@ -427,7 +427,7 @@ def make(w, check_dirs=None, home=None, lock=None, held=False):
 # `same` compares it before the lane starts git in the worktree again. A process that outlives
 # the check step and swaps the worktree between `same` and git's start is outside the lane's
 # stated threat (n405), so that race is not closed here.
-IDENT = "ident"         # the key in `w`; never a record's (`_settle` leaves it out)
+IDENT = "ident"         # the key in `w`; never a record's (`bare`)
 IDENT_CAP = 4096        # a recorded file is read this much at most
 NO_RECORD = ("the lane holds no record of this worktree's identity, and a check may have run "
              "code in it since it was made")
@@ -510,6 +510,12 @@ def record(w):
     if got is not None:
         w[IDENT] = got
     return why
+
+
+def bare(w):
+    """`w` without its identity: what every record of the shard, and so every output, is built
+    from."""
+    return {k: v for k, v in w.items() if k != IDENT}
 
 
 def same(w):
@@ -1475,7 +1481,7 @@ def settle(w, *, state, label, run, key=None, home=None, commit_step=None, kind=
 
 def _settle(w, *, state, label, run, key, home, commit_step, shard_type="implement", lock=None,
             split=False, expect=None, skip=None, check=None, before_commit=None):
-    rec = dict({k: v for k, v in w.items() if k != IDENT}, head=w.get("from_sha"), paths=[],
+    rec = dict(bare(w), head=w.get("from_sha"), paths=[],
                ignored=[], commit="none", refused=[], state=state)
     tree = w["worktree"]
     if state in ("wall", "leak"):

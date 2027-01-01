@@ -232,8 +232,8 @@ def steps(ctx, slot, state):
         return _steps(ctx, slot, state, box)
     except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
         w = slot.w
-        rec = dict(box["rec"] or dict(w, head=w.get("from_sha"), paths=[], ignored=[],
-                                      commit="none", refused=[], state=state))
+        rec = dict(box["rec"] or dict(_write.bare(w), head=w.get("from_sha"), paths=[],
+                                      ignored=[], commit="none", refused=[], state=state))
         rec.update(state="failed", error="error:%s" % type(e).__name__)
         moved = _write.same(w)      # brief 4: no git in a worktree that is not the lane's
         if moved:
