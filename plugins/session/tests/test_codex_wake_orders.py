@@ -17,7 +17,8 @@ take no more (`World.may`), the owner's next prompt begins the count.
 Brief 14 grows them by a second thread in the client, whose prompts the supervisor of the first
 never reads, and by a compaction whose next turn runs its SessionStart hook before the prompt's, as
 Codex does. What holds besides: no wake is queued to a thread once another thread of the client
-has had a prompt, until the owner types in it again."""
+has had a prompt, until the owner types in it again. Brief 15 lets that prompt come while a turn
+of the first thread is open."""
 import contextlib
 import io
 import json
@@ -45,6 +46,8 @@ OTHER = "01234567-89ab-cdef-0123-456789abcdee"     # a second thread of the same
 # Brief 14's seeds, red before its items 1 and 2 in turn, of 200 tried
 SECOND = (27, 29, 37, 44, 53, 54, 93, 99, 108, 115)
 BEFORE = (0, 6, 7, 11, 19, 23, 24, 25)
+# Brief 15's, red before its item 1, of 200 tried
+MEANWHILE = (15, 18, 45, 53, 64, 81, 162, 182, 196, 198)
 ALL = {"sends", "hooks", "interrupt", "error", "compaction", "refusal", "hour", "new form"}
 # What may go wrong, in how many lines, over which seeds. The first two are audit 1's F2 and F1;
 # the five after them hold one fault of brief 12 each, over seeds that were red before it.
@@ -58,6 +61,8 @@ WORLDS = {"many lines, no fault": (4, set(), (1, 2, 3)),
           "every fault": (4, ALL, (*range(1, 13), 224)),
           # brief 14: items 1 and 2, over seeds that were red before them
           "a second thread": (2, {"thread", "error"}, SECOND),
+          # brief 15, item 1: the second thread's prompt may come while a turn of the first is open
+          "a second thread meanwhile": (2, {"thread", "thread meanwhile", "error"}, MEANWHILE),
           "a compaction before a wake": (2, {"compaction", "refusal", "hooks"}, BEFORE)}
 SENDS = ("prompt", "late", "never", "failed", "failed but late")
 HOOKS = ("works", "works", "busy lock", "fails", "dies after its acceptance")
@@ -215,6 +220,8 @@ class World:
             self.waiting = [lid for lid in self.waiting if lid not in started]
         for _ in range(self.rng.randint(1, 3)):
             self.tick()
+        if self.goes_wrong("thread meanwhile", 0.4):
+            self.other()
         how = ("error" if self.goes_wrong("error", 0.6) else
                "interrupted" if self.goes_wrong("interrupt", 0.3) else "clean")
         if how == "error" and wake and named in got:
