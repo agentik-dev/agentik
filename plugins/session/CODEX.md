@@ -271,7 +271,8 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
   the reply that closes it as `done` or `declined` wakes the session. For a gate job, its result
   does, whatever the exit. Two IDs in the line register nothing.
 - Its Next act is ready work and the session has been idle for 30 minutes. A Next act that is empty,
-  or opens as a wait, a stall, nothing to do or the owner's act, is not ready.
+  or opens as a wait, a stall, a stop, a hold or pause, nothing to do or ready, or the owner's act,
+  is not ready.
 
 A checkout's newest charter is the one read. It must be open, and the only one of its date and number.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.

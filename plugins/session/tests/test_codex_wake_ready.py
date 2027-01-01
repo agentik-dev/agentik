@@ -76,6 +76,38 @@ def test_a_next_act_that_is_not_ready_wakes_nobody(sup, line):
     assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
 
 
+# Fix brief 4, item 3: openings real charters used for a hold, each as written there.
+HOLDS = [
+    "STOP: the week is at 99%, the owner's line. Respawn: ...",
+    "RESPAWN: held by the owner, 2026-12-27. End the turn and wait for them: ...",
+    "Paused for the owner. No further quality session requested.",
+    "Nothing in the build order is ready without the owner: ...",
+    "Nothing ready in this tree: rows 2, 3, 4, 7 wait on other trees",
+    "RESPAWN: nothing is ready in this tree; read the open lines",
+    "- After owner review of design/46, cut ...",
+    "When the owner brings the plan: compare ...",
+    "stop", "Held: the owner's word", "hold the release", "On hold until Monday", "ON HOLD",
+    "paused", "Blocked on the review", "nothing ready", "Nothing is ready", "after the owner signs",
+    "ask the owner about the key", "RESPAWN: Ask The Owner first"]
+
+
+@pytest.mark.parametrize("line", HOLDS)
+def test_a_hold_that_real_charters_wrote_wakes_nobody(sup, line):
+    sup.note(line)
+    assert codex_work.ready(line) is None
+    assert sup.poll(at=sup.t0 + 60 * MIN) is None and not sup.fx.queued
+
+
+@pytest.mark.parametrize("line", [
+    "RESPAWN: nothing is out. 1) Queue the check", "RESPAWN: nothing is in flight. The S1 mend first",
+    "waiter.py: mend the lock", "ownership check", "stopwatch the build", "holder of the lock: mend it",
+    "blockers first", "nothingness", "Asking the reader", "afterwards, the parser", "whence it came"])
+def test_an_opening_that_only_starts_like_a_hold_is_ready(sup, line):
+    assert codex_work.ready(line)
+    sup.note(line)
+    assert sup.poll(at=sup.t0 + 30 * MIN)
+
+
 @pytest.mark.parametrize("line", [
     READY, "Build the next piece", "- build it", "Notify the reader", "RESPAWN. Fix the parser",
     "**Fix** the parser, then wait"])

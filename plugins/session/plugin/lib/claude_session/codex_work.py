@@ -32,9 +32,14 @@ NO_PROGRESS = 2
 MOST_IDLE = 8
 COUNT, TYPED, COMMITTED = "wake-work.json", "wake-typed.json", "wake-commit.json"
 _START = re.compile(r"\[agentik chain [A-Za-z0-9._-]+ [0-9a-f]{16}\]\Z")    # codex_chain.tag
-# A Next act that opens so, in any case of letters, waits, is done, or is the owner's.
-NOT_READY = ("waiting", "stalled", "wait", "none", "no pending work", "nothing pending", "hand:",
-             "the owner", "owner")
+# A Next act that opens so, in any case of letters, waits, is done, is held, or is the owner's.
+# Each opening ends at a word's end, so `waiter.py: ...` and `ownership ...` are ready work.
+NOT_READY = ("waiting", "waits", "stalled", "wait", "none", "no pending work", "nothing pending",
+             "hand:", "the owner", "owner", "stop", "held", "hold", "on hold", "paused", "blocked",
+             "nothing ready", "nothing is ready", "nothing in the build order is ready",
+             "after owner", "after the owner", "when the owner", "ask the owner")
+_NOT_READY = re.compile("(?:" + "|".join(re.escape(w) + (r"(?!\w)" if w[-1].isalnum() else "")
+                                         for w in NOT_READY) + ")", re.IGNORECASE)
 _MARKUP = re.compile(r"(?:[\s>*_`~+:.-]|\d+[.)]\s)*")
 _RESPAWN = re.compile(r"RESPAWN\b", re.IGNORECASE)
 _JOB = re.compile(r"(?<![\w-])\d{8}-\d{6}-[1-9]\d{0,11}(?![\w-])")          # as gate.ID
@@ -78,7 +83,7 @@ def ready(line) -> str | None:
     if m := _RESPAWN.match(text):
         text = text[m.end():]
         text = text[_MARKUP.match(text).end():]
-    return None if not text or text.casefold().startswith(NOT_READY) else text
+    return None if not text or _NOT_READY.match(text) else text
 
 
 def arrived(state, checkout, name) -> bool:
