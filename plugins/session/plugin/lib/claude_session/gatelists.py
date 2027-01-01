@@ -40,7 +40,10 @@ def _tilde(word: str, env) -> str | None:
 
 TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
          "NotebookEdit": "notebook_path", "Bash": "command"}
-FAILS_CLOSED = frozenset({"Bash", "Edit", "Write", "MultiEdit"})   # the hook's FAIL_CLOSED_TOOLS
+SPAWNING_TOOLS = frozenset({"Agent", "Task", "Workflow"})
+# The one set of the tools whose call a gating rule that raises denies, here, by instructionguard
+# and by the hook (rows s2-hook-fail-closed-on-error, s2-spawn-payload-fail-closed R1).
+FAILS_CLOSED = frozenset(TOOLS) | SPAWNING_TOOLS
 SKILL = "decision" "s:instruct"           # spelled in two pieces for the hygiene scan
 REASON = ("agentik-session: `{path}` is gated: an edit of it is refused in every permission "
           "mode. Make the change through the `" + SKILL + "` skill, which shows the owner the "

@@ -1413,21 +1413,33 @@ def cmd_hook(args, out, err):
     return _run_hook(args.event, env, host, out, err)
 
 
+def _payload(raw):
+    """(the payload, None), or ({}, why) where `raw` is no JSON object."""
+    try:
+        doc = json.loads(raw)
+        drivers._check_doc_depth(doc)
+    except RecursionError:
+        return {}, "is nested too deep"
+    except ValueError:
+        return {}, "is not JSON" if raw.strip() else "is empty"
+    return (doc, None) if isinstance(doc, dict) else ({}, "is no JSON object")
+
+
 def _run_hook(event, env, host, out, err):
     """Read the payload and answer it. A PreToolUse's exception is a denial, the whole answer
-    (R21): both hosts let a call run whose hook ended in a traceback."""
+    (R21): both hosts let a call run whose hook ended in a traceback. So is a PreToolUse payload
+    that is no JSON object (row s2-spawn-payload-fail-closed R2); another event reads it as {}."""
     payload = {}
     try:
-        raw = sys.stdin.read()
-        try:
-            doc = json.loads(raw) if raw.strip() else {}
-            drivers._check_doc_depth(doc)
-        except (ValueError, RecursionError):
-            doc = {}
-        if isinstance(doc, dict):
-            payload = doc
+        payload, unread = _payload(sys.stdin.read())
         if event == "PreToolUse":
             pretool.note_call(payload, env, host)
+            if unread:
+                said, why, code = pretool.denial(
+                    pretool.UNREAD, pretool.call_of(payload, env, host), what=unread)
+                err.write(why)
+                out.write(said)
+                return code
         said, code = json.dumps(handle_hook_event(event, payload, env=env, host=host)) + "\n", 0
     except Exception as e:  # noqa: BLE001 - fails closed
         if event != "PreToolUse":

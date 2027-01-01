@@ -237,11 +237,15 @@ def test_6_the_role_check_still_warns_and_refuses(session, helper, role_model):
 
 # --- 7. row nw7: a family read that raises refuses a Fable helper alone, through the hook ----
 
-def test_7_a_raising_family_read_passes_all_but_fable(monkeypatch, capsys):
+def test_7_a_raising_state_read_denies_every_family(monkeypatch, capsys):
     monkeypatch.setattr(hooks.resolver, "state_dir", lambda env: 1 / 0)
     for m in HELPERS:
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_name": "Agent",
             "session_id": SID, "tool_input": {"prompt": "p", "description": "d", "model": m}})))
         assert hooks.dispatch("PreToolUse") == 0
         out = json.loads(capsys.readouterr().out)
-        assert (reason(out) == fable_named(UNKNOWN)) if m == "fable" else out == {}, m
+        # The family rule passes all but fable on it; the launch check, whose read of the state
+        # raises too, denies the rest (row s2-spawn-payload-fail-closed R1).
+        assert reason(out) == (fable_named(UNKNOWN) if m == "fable" else
+                               hooks.GUARD_FAILED.format(tool="Agent", rule="_launch_check",
+                                                         cls="ZeroDivisionError")), m

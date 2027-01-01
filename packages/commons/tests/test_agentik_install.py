@@ -456,6 +456,51 @@ class Generic(Base):
                                      % (reason, missing),
                 })
 
+    def test_a_plugin_with_its_own_answer_gives_it_and_no_other_does(self):
+        """Row s2-spawn-payload-fail-closed R4: where its conf or its runner is the fault, the
+        launcher hands the hook to the plugin's hooks/unstarted, the payload unread."""
+        good = conf("agentik-x").encode()
+        faults = {"no names in this plugin, at lib/agentik-tool.conf": (
+                      None, good + b"runner=again\n", good.replace(b"runner=", b"runner=../")),
+                  "whitespace or a CR around a line of lib/agentik-tool.conf": (
+                      b" " + good, good.replace(b"\n", b"\r\n")),
+                  "no runner in this plugin, at lib/gone": (
+                      good.replace(b"runner=agentik-x", b"runner=gone"),)}
+        for why, texts in faults.items():
+            for text in texts:
+                with self.subTest(text=text):
+                    self.setUp()
+                    plugin = self.plugin()
+                    launcher, path = plugin / "bin" / "agentik-x", plugin / "lib/agentik-tool.conf"
+                    path.unlink() if text is None else path.write_bytes(text)
+                    def hook(event):
+                        r = subprocess.run([str(launcher), "hook", event], input="the payload\n",
+                                           env={"HOME": str(self.home)}, text=True,
+                                           capture_output=True, timeout=20)
+                        return r.returncode, r.stdout, r.stderr
+                    self.assertEqual(hook("PreToolUse"), (0, "", ""))       # no such file: as ever
+                    own = plugin / "hooks" / "unstarted"
+                    own.parent.mkdir(exist_ok=True)
+                    own.write_text('#!/bin/sh\nread -r line\nprintf "%s|" "$1" "$2" "$line"\n')
+                    self.assertEqual(hook("PreToolUse"), (0, "", ""))       # one that cannot run
+                    own.chmod(0o755)
+                    self.assertEqual(hook("PreToolUse"), (0, "PreToolUse|%s|the payload|" % why, ""))
+                    self.assertEqual(self.run_tool(launcher, "status")[:2], (3, ""))
+
+    def test_no_python_never_reaches_the_plugins_own_answer(self):
+        plugin = self.plugin()
+        own = plugin / "hooks" / "unstarted"
+        own.parent.mkdir(exist_ok=True)
+        own.write_text("#!/bin/sh\necho said\n")
+        own.chmod(0o755)
+        for python in ("/nowhere/python3", "/usr/bin/grep"):
+            with self.subTest(python=python):
+                r = subprocess.run([str(plugin / "bin/agentik-x"), "hook", "PreToolUse"], text=True,
+                                   env={"HOME": str(self.home), "AGENTIK_PYTHON": python,
+                                        "PATH": str(self.home)}, input="{}", capture_output=True,
+                                   timeout=20)
+                self.assertEqual((r.returncode, r.stdout), (0, ""))
+
     def test_a_malformed_conf_refuses_and_writes_nothing(self):
         for text in ("", "tool_name=agentik-x\n", conf("agentik-x") + "extra=1\n",
                      conf("agentik-x").replace("tool_name=agentik-x", "tool_name=x"),

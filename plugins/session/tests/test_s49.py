@@ -94,14 +94,16 @@ def test_s49_the_shim_is_mains_flow_and_one_variable():
     assert text.endswith(MAIN_FLOW)
     assert "hooks.jsonl" not in text
     code = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
-    assert code[3] == 'if [ "$1" = line-wait ]; then' and code[6] == "fi"      # lr5 A2: its own
-    assert code[7] == f'export {T0}="$(date +%s%N 2>/dev/null)"'
-    assert code[:3] + code[8:] == [
+    # row s2-spawn-payload-fail-closed R4: with no tool, the file beside the shim answers
+    assert code[2] == 'if ! [ -f "$tool" ] || ! [ -x "$tool" ]; then' and code[7] == "fi"
+    assert code[6] == '  exec "$own" "$1" "$why"'
+    assert code[8] == 'if [ "$1" = line-wait ]; then' and code[11] == "fi"     # lr5 A2: its own
+    assert code[12] == f'export {T0}="$(date +%s%N 2>/dev/null)"'
+    assert code[:2] + code[13:] == [
         "tool=${CLAUDE_PLUGIN_ROOT}/bin/agentik-session; o=$HOME/.local/bin/agentik-session; "
         "f=$HOME/.config/agentik/hooks-follow-launcher",
         'if [ -e "$f" ] && [ -f "$o" ] && [ -x "$o" ] && [ -n "$(/usr/bin/find "$f" -type f '
-        '-mmin -1440 ! -newermt now 2>/dev/null)" ]; then tool=$o; fi',
-        '[ -f "$tool" ] && [ -x "$tool" ] || exit 0', *MAIN_FLOW.splitlines()]
+        '-mmin -1440 ! -newermt now 2>/dev/null)" ]; then tool=$o; fi', *MAIN_FLOW.splitlines()]
     assert sum("date" in ln for ln in code) == 1
 
 
@@ -179,9 +181,12 @@ def test_s49_a_tool_of_the_old_shape_leaves_no_row_and_the_shim_writes_nothing(b
     assert _rows(box) == []
 
 
-def test_s49_no_tool_no_row_and_silent(box):
+def test_s49_no_tool_no_row_and_exit_0(box):
+    """Its PreToolUse denies since row s2-spawn-payload-fail-closed R4, in its own test file."""
     (box / "bin" / "agentik-session").unlink()
     r = _shim(box, path="/usr/bin:/bin")
+    assert (r.returncode, r.stderr) == (0, "") and '"deny"' in r.stdout
+    r = _shim(box, "PostToolUse", path="/usr/bin:/bin")
     assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
     assert _rows(box) == []
 
