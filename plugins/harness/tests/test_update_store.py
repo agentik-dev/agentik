@@ -79,6 +79,12 @@ class UpdateStore(SuitePlaneBase):
                         "import state_db_schema2 as two; two.open(sys.argv[2]).close()",
                         str(FIXTURES), str(self.store)], check=True, timeout=30)
 
+    def plugins(self, *names):
+        """A `claude` on PATH, with these plugins installed from the made-up marketplace."""
+        claude = self.make_stub("claude", CLAUDE_STUB)
+        for args in [("marketplace", "add", "agentik-dev/agentik")] + [("install", n + "@agentik") for n in names]:
+            subprocess.run([claude, "plugin", *args], env=self.make_env(), check=True, timeout=30)
+
     def breaks(self, text):
         """The command's own copy of the activation code ends with `text`."""
         path, = Path(self.tmp, "plugin").rglob("agentik_core/activation.py")
@@ -139,11 +145,7 @@ class UpdateStore(SuitePlaneBase):
 
     def test_the_tools_named(self):
         """A plugin's update can bring its command's install, which the plan cannot hold yet."""
-        self.make_stub("claude", CLAUDE_STUB)
-        for args in (("marketplace", "add", "agentik-dev/agentik"), ("install", "session@agentik"),
-                     ("install", "decisions@agentik")):
-            subprocess.run([os.path.join(self.stubs, "claude"), "plugin", *args], env=self.make_env(),
-                           check=True, timeout=30)
+        self.plugins("session", "decisions")
         for name in ("session", "decisions"):
             exe = Path(self.home, ".claude/plugins/cache/agentik", name, "1.0.0/bin/agentik-" + name)
             subprocess.run([str(exe), "install-cli"], env=self.make_env(), check=True, timeout=30)
@@ -157,8 +159,11 @@ class UpdateStore(SuitePlaneBase):
         self.assertIsNone(self.dry("decisions", host="claude")[0])
 
     def test_a_blocked_run(self):
+        """With no `claude` on PATH the run installs nothing, though it has a plugin to update."""
+        self.plugins("session")
+        os.unlink(os.path.join(self.stubs, "claude"))
         self.schema3()
-        line, lines = self.dry(host="claude")                  # no `claude` on PATH: it installs nothing
+        line, lines = self.dry(host="claude")
         self.assertIsNone(line)
         self.assertIn("claude", "\n".join(lines))
         self.assertEqual(self.update("--yes", host="claude")[0], 2)
