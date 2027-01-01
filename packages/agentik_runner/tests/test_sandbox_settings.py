@@ -96,13 +96,26 @@ class R1Compile(Base):
         json.dumps(c.settings)  # the document is plain JSON
 
     def test_r1_reads_nothing_and_runs_nothing(self):
+        # Row s2-sandbox-parent-rename, brief 3 item 3: one listing of the common directory's
+        # registrations is the one read besides the real paths.
+        registrations = os.path.join(self.git_common, "worktrees")
+        real_listdir = os.listdir
+        listed = []
+
         def refuse(*a, **k):
             raise AssertionError("compile read a file or ran a command")
+
+        def listdir(path):
+            if path != registrations:
+                refuse()
+            listed.append(path)
+            return real_listdir(path)
         with mock.patch("builtins.open", refuse), mock.patch.object(subprocess, "Popen", refuse), \
-                mock.patch.object(os, "listdir", refuse), mock.patch.object(os, "scandir", refuse), \
+                mock.patch.object(os, "listdir", listdir), mock.patch.object(os, "scandir", refuse), \
                 mock.patch.object(os, "walk", refuse), mock.patch.object(os, "system", refuse):
             c = self.compile()
         self.assertIn(self.at("Makefile"), self.deny_write(c))
+        self.assertEqual(listed, [registrations])
 
     def test_r1_state_dir_has_no_default(self):
         with self.assertRaises(TypeError):
@@ -274,14 +287,24 @@ class R4PermissionsDeny(Base):
 
 
 class R5PushBlock(Base):
+    NO_MAINTENANCE = (("maintenance.auto", "false"), ("gc.auto", "0"))
+
     def test_r5_origin_by_default(self):
         self.assertEqual(self.compile().git_config,
-                         (("remote.origin.pushurl", "agentik-denies-push"),))
+                         (("remote.origin.pushurl", "agentik-denies-push"),) + self.NO_MAINTENANCE)
 
     def test_r5_every_remote_passed(self):
         c = self.compile(remotes=("origin", "fork", "origin"))
         self.assertEqual(c.git_config, (("remote.fork.pushurl", "agentik-denies-push"),
-                                         ("remote.origin.pushurl", "agentik-denies-push")))
+                                         ("remote.origin.pushurl", "agentik-denies-push"))
+                         + self.NO_MAINTENANCE)
+
+    def test_r5_the_worker_starts_no_maintenance_with_no_remote(self):
+        # Review 2 F3, HQ's ruling: pruning and expiry are main's work, so the worker's git
+        # starts none, and the server-info setting goes, since nothing then needs it.
+        self.assertEqual(self.compile(remotes=()).git_config, self.NO_MAINTENANCE)
+        self.assertIn("maintenance.auto", ss.__doc__)
+        self.assertNotIn("updateServerInfo", ss.__doc__)
 
     def test_r5_a_bad_remote_name_fails_closed(self):
         for bad in ("", "a b", "a\nb", 'a"b', "a\\b"):
@@ -458,10 +481,11 @@ class R10GitDirectories(Base):
     entries join `denyWrite` and `permissions.deny` alongside `<worktree>/.git`."""
 
     COMMON_ENTRIES = (
-        "hooks", "config", "config.worktree", "info", "packed-refs", "HEAD",
-        "refs/heads/main", "refs/tags",
+        "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD",
+        "index", "shallow", "refs/heads/main", "refs/tags", "refs/replace",
+        "objects/info/alternates", "objects/info/http-alternates",
     )
-    WORKTREE_ENTRIES = ("config", "config.worktree", "commondir", "gitdir")
+    WORKTREE_ENTRIES = ("config", "config.worktree", "commondir", "gitdir", "hooks", "locked")
 
     def test_r10_git_dir_and_git_common_dir_have_no_default(self):
         with self.assertRaises(TypeError):
@@ -515,8 +539,88 @@ class R10GitDirectories(Base):
             os.path.join(self.git_common, "refs", "heads", "work"),
             os.path.join(self.git_dir, "index"),
             os.path.join(self.git_dir, "HEAD"),
+            os.path.join(self.git_dir, "ORIG_HEAD"),
+            os.path.join(self.git_common, "objects", "info"),
+            os.path.join(self.git_common, "objects", "info", "packs"),
+            os.path.join(self.git_common, "logs", "refs", "heads", "work"),
+            os.path.join(self.git_common, "worktrees"),
+            self.git_dir,
         ):
             self.assertNotIn(writable, dw)
+
+    def test_r10_main_log_is_denied_where_its_folder_stands(self):
+        # Review 2 F2: the move-blocking rules refuse the creation of each folder above a
+        # denied path, so where `<common>/logs/refs/heads` is absent main's log is left out.
+        log = os.path.join(self.git_common, "logs", "refs", "heads", "main")
+        dw = self.deny_write(self.compile(patterns=[]))
+        self.assertNotIn(log, dw)
+        self.assertFalse([p for p in dw if "/logs" in p], dw)
+        os.makedirs(os.path.dirname(log))
+        self.assertIn(log, self.deny_write(self.compile(patterns=[])))
+
+    def test_r10_each_other_registration_is_denied_whole_and_the_own_is_not(self):
+        # Brief 3 item 3 (read A2 finding 2): each registration that stands under
+        # `<common>/worktrees` when the document is compiled, a folder, a file or a link
+        # (denied as itself and as its target), but the worker's own.
+        regs = os.path.join(self.git_common, "worktrees")
+        os.makedirs(os.path.join(regs, "other"))
+        with open(os.path.join(regs, "stray"), "w") as fh:
+            fh.write("")
+        elsewhere = os.path.join(self.tmp, "elsewhere-registration")
+        os.makedirs(elsewhere)
+        os.symlink(elsewhere, os.path.join(regs, "linked"))
+        c = self.compile(patterns=[])
+        dw, perms = self.deny_write(c), c.settings["permissions"]["deny"]
+        for want in (os.path.join(regs, "other"), os.path.join(regs, "stray"),
+                     os.path.join(regs, "linked"), elsewhere):
+            self.assertIn(want, dw)
+            self.assertIn("Edit(/%s)" % want, perms)
+        self.assertNotIn(self.git_dir, dw)
+        self.assertNotIn(regs, dw)
+        # A link that names the worker's own registration is its own, and stays writable.
+        os.symlink(self.git_dir, os.path.join(regs, "alias"))
+        self.assertNotIn(os.path.join(regs, "alias"), self.deny_write(self.compile(patterns=[])))
+
+    def test_r10_a_registration_linked_to_the_workers_own_folders_is_denied_as_its_name(self):
+        # Review 2 F4: a link under `worktrees/` whose target is the worker's git folder or
+        # worktree, a folder above one or a path inside one, is denied as itself alone.
+        regs = os.path.join(self.git_common, "worktrees")
+        logs = os.path.join(self.git_dir, "logs")
+        os.makedirs(logs)
+        targets = {"to-regs": regs, "to-common": self.git_common, "to-logs": logs,
+                   "to-wt": self.wt, "to-above": self.tmp, "to-root": "/"}
+        for name, target in targets.items():
+            os.symlink(target, os.path.join(regs, name))
+        dw = self.deny_write(self.compile(patterns=[]))
+        for name, target in targets.items():
+            with self.subTest(link=name):
+                self.assertIn(os.path.join(regs, name), dw)
+                self.assertNotIn(target, dw)
+        self.assertNotIn(self.git_dir, dw)
+
+    def test_r10_a_registration_named_as_a_glob_fails_closed_and_the_message_names_it(self):
+        path = os.path.join(self.git_common, "worktrees", "a[b")
+        os.makedirs(path)
+        with self.assertRaises(ss.SettingsError) as cm:
+            self.compile(patterns=[])
+        self.assertIn(repr(path), str(cm.exception))
+
+    def test_r10_no_registrations_folder_gives_none_and_an_unlistable_one_fails_closed(self):
+        dot_git = self.at(".git")
+        os.makedirs(dot_git)
+        dw = self.deny_write(self.compile(git_dir=dot_git, git_common_dir=dot_git, patterns=[]))
+        self.assertFalse([p for p in dw if "/worktrees" in p], dw)
+
+        def denied(path):
+            raise PermissionError(13, "Permission denied", path)
+        with mock.patch.object(os, "listdir", denied), self.assertRaises(ss.SettingsError):
+            self.compile(patterns=[])
+
+    def test_r10_a_main_checkout_denies_every_registration(self):
+        dot_git = self.at(".git")
+        os.makedirs(os.path.join(dot_git, "worktrees", "one"))
+        dw = self.deny_write(self.compile(git_dir=dot_git, git_common_dir=dot_git, patterns=[]))
+        self.assertIn(os.path.join(dot_git, "worktrees", "one"), dw)
 
     def test_r10_linked_entries_in_git_dirs_deny_both_node_and_target(self):
         ext_hooks = os.path.join(self.tmp, "shared-hooks")
@@ -553,7 +657,9 @@ class R10GitDirectories(Base):
     def test_r10_docstring_names_the_denied_git_entries(self):
         doc = ss.__doc__ or ""
         for entry in ("hooks", "config", "config.worktree", "info", "packed-refs", "HEAD",
-                      "refs/heads/main", "refs/tags", "commondir", "gitdir"):
+                      "refs/heads/main", "refs/tags", "commondir", "gitdir",
+                      "logs/refs/heads/main", "objects/info/alternates",
+                      "objects/info/http-alternates", "`worktrees/`", "locked", "ORIG_HEAD"):
             self.assertIn(entry, doc)
 
 
