@@ -249,7 +249,7 @@ def _is_owned_command(command):
         len(tokens) == 5
         and _is_harness_path(tokens[0])
         and tokens[1:4] == ["hook", "--host", "auggie"]
-        and tokens[4] in AUGGIE_EVENTS
+        and tokens[4] in AUGGIE_EVENTS + AUGGIE_PROMPT_EVENTS
     )
 
 
@@ -332,7 +332,8 @@ def compile_auggie_settings(doc, launcher):
     """The user-level Auggie `settings.json` document `doc` (parsed; None for no file) with the
     harness's hooks: every entry the harness owns is removed, under any event key, and one group
     per event of `AUGGIE_EVENTS` is appended, in that order. Every foreign group, entry and key is
-    kept, equal and in order; `statusLine` goes only where it runs `agentik-harness`. A shape
+    kept, equal and in order; `statusLine` goes only where it runs `agentik-harness`, and the key
+    `UserPromptSubmit`, which Auggie never runs, where it held the harness's entry alone. A shape
     this cannot read raises ValueError, and nothing is discarded."""
     launcher = _check_launcher(launcher)
     if doc is None:
@@ -356,6 +357,9 @@ def compile_auggie_settings(doc, launcher):
     if "statusLine" in out and _is_owned_status_line(out["statusLine"]):
         del out["statusLine"]
     compiled = {event: _without_owned(groups) for event, groups in out.get("hooks", {}).items()}
+    old = AUGGIE_PROMPT_EVENTS[1]
+    if out.get("hooks", {}).get(old) and not compiled[old]:
+        del compiled[old]
     for event in AUGGIE_EVENTS:
         compiled.setdefault(event, []).append(_harness_group(launcher, event))
     out["hooks"] = compiled

@@ -621,6 +621,37 @@ class CompileAuggieTest(unittest.TestCase):
                         self.assertEqual(hooks[key], kept[key])
                 self.assertEqual(list(hooks)[:len(doc["hooks"])], list(doc["hooks"]))
 
+    def test_the_entry_under_the_old_prompt_event_goes(self):
+        """Auggie never runs `UserPromptSubmit`, which an older `sync` registered."""
+        old, new = "UserPromptSubmit", "PromptSubmit"
+        mine = owned("/old/agentik-harness", old)
+        lint, note = foreign("/opt/example/bin/lint-hook"), foreign("/opt/example/bin/note")
+        table = [
+            ("the older sync's own group", {old: [{"hooks": [mine]}]}, None, []),
+            ("the entry as a group's own command", {old: [mine]}, None, []),
+            ("the new command under the old key", {old: [{"hooks": [owned(OTHER, new)]}]}, None, []),
+            ("the old command under the new key", {new: [{"hooks": [mine]}]}, None, []),
+            ("under both keys", {old: [{"hooks": [mine]}], new: [{"hooks": [owned(OTHER, new)]}]},
+             None, []),
+            ("beside foreign entries, in order",
+             {old: [{"hooks": [lint]}, {"matcher": "m", "hooks": [note, mine, lint]}, "text"]},
+             [{"hooks": [lint]}, {"matcher": "m", "hooks": [note, lint]}, "text"], []),
+            ("foreign entries alone", {old: [{"hooks": [note]}, {"hooks": [lint]}]},
+             [{"hooks": [note]}, {"hooks": [lint]}], []),
+            ("foreign entries under the new name", {new: [{"hooks": [note]}, {"hooks": [lint, mine]}]},
+             None, [{"hooks": [note]}, {"hooks": [lint]}]),
+            ("an empty list that stood there", {old: []}, [], []),
+            ("an empty group that stood there", {old: [{"hooks": [mine]}, {"hooks": []}]},
+             [{"hooks": []}], []),
+        ]
+        for name, hooks, kept, before in table:
+            with self.subTest(name):
+                out = self.compile_checked({"hooks": dict(hooks, Stop=[{"hooks": [lint]}])})["hooks"]
+                self.assertEqual(out.get(old), kept)
+                self.assertEqual(old in out, kept is not None)
+                self.assertEqual(out[new], before + [{"hooks": [owned(LAUNCHER, new)]}])
+                self.assertEqual(out["Stop"][0], {"hooks": [lint]})
+
     def test_a_launcher_change_leaves_only_the_new_entries(self):
         first = self.compile_checked({"hooks": {"Stop": [{"hooks": [foreign("/opt/example/x")]}]}})
         second = self.compile_checked(first, OTHER)
