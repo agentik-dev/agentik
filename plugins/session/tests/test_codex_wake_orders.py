@@ -14,15 +14,17 @@ after an error, and five for the wait of a line, the judgement of a lost offer a
 holds for up to four lines; a turn shows one, and an hour has four wakes. Where the idle turn may
 take no more (`World.may`), the owner's next prompt begins the count."""
 import contextlib
+import io
 import json
 import random
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from claude_session import codex_chain, codex_hooks, codex_record, codex_wake, lines
 from test_codex_chain import _iso, box as _box, meta_line, user_message
-from test_codex_offer import message_line, unshow_stand_in
+from test_codex_offer import message_line
 from test_codex_wake import NAME, SID, Writer, blocked, shown, switched_on  # noqa: F401
 
 box = _box
@@ -126,7 +128,20 @@ class World:
                 "prompt": text, "session_id": SID, "cwd": self.w.cwd, "turn_id": turn})
             return {"decision": "block", "reason": reason} if reason else {}
         with codex_chain.transition(self.w.home) if hook == "busy lock" else contextlib.nullcontext():
-            return self.w.submit(text, turn)
+            return self.dispatch(text, turn)
+
+    def dispatch(self, text, turn):
+        """The prompt hook from its entry point, which takes off the mark of the line it shows."""
+        payload = {"session_id": SID, "cwd": self.w.cwd, "hook_event_name": "UserPromptSubmit",
+                   "prompt": text, "turn_id": turn}
+        was, out = sys.stdin, io.StringIO()
+        sys.stdin = io.StringIO(json.dumps(payload))
+        try:
+            with contextlib.redirect_stdout(out):
+                assert codex_hooks.dispatch("UserPromptSubmit") == 0
+        finally:
+            sys.stdin = was
+        return json.loads(out.getvalue() or "{}")
 
     def prompt(self, text, hook="works"):
         """One prompt reaches the thread, from its hook to the turn's end."""
@@ -250,6 +265,4 @@ def test_a_waiting_line_is_shown_and_no_idle_turn_starts_two(box, monkeypatch, w
         monkeypatch.delenv(k, raising=False)
     monkeypatch.chdir(writer.cwd)
     monkeypatch.setattr(codex_record, "project", lambda cwd: "crate")   # the footer's name, by git
-    if not hasattr(lines, "unshow"):    # brief 13 builds it
-        monkeypatch.setattr(lines, "unshow", unshow_stand_in, raising=False)
     World(writer, seed, *WORLDS[world][:2]).run()

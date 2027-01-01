@@ -564,10 +564,10 @@ class Offers:
         """An accepted wake whose turn ended in an error did nothing with the line it was shown
         (live run 3): the line waits again, where nobody opened or closed it since."""
         from . import lines
-        unshow, back = getattr(lines, "unshow", None), False
+        back = False
         with suppress(OSError, ValueError, RecursionError):
-            for lid in sent["ids"] if unshow else ():
-                back = unshow(chain.state, sent["checkout"], lid) or back
+            for lid in sent["ids"]:
+                back = lines.unshow(chain.state, sent["checkout"], lid) or back
         if back:
             self._give_back(chain, sent)
         return back
