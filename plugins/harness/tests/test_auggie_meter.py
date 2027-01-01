@@ -183,13 +183,12 @@ class MeterTest(HarnessBase):
                 self.auggie(model="opus[1m]", **fields)
         reply = self.auggie("Stop", total=170000)
         self.check_line(reply["systemMessage"], 170000, 180000, 94)
-        self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
         self.assertEqual(adapter.successor(os.environ)[2]["model_id"], "sonnet")
         self.launch()
         fresh = self.auggie("SessionStart", total=14000)
         self.check_line(fresh["systemMessage"], 14000, 140000, 10)
 
-    def test_cache_failure_never_drives_supervised_stop(self):
+    def test_cache_failure_never_drives_the_request(self):
         adapter = AuggieAdapter([])
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
         adapter.prepare(sup)
@@ -212,10 +211,10 @@ class MeterTest(HarnessBase):
             self.log.write_text(_auggie_host.line(126000, None))
             reply = handle_auggie_hook_event("Stop", self.payload, env)
             self.check_line(reply["systemMessage"], 126000, 140000, 90)
-            self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
-            again = handle_auggie_hook_event("Stop", self.payload, env)
-            self.assertNotIn("hookSpecificOutput", again)
-            self.check_line(again["systemMessage"], 126000, 140000, 90)
+            self.assertNotIn("hookSpecificOutput", reply)
+            for asked in (True, False):
+                reply = handle_auggie_hook_event("PostToolUse", self.payload, env)
+                self.assertEqual("hookSpecificOutput" in reply, asked)
 
     def test_profile_projection_and_session_model_switch(self):
         generator = runpy.run_path(str(ROOT / "scripts/project-auggie-windows"))

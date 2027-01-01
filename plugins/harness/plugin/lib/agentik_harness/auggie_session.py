@@ -20,6 +20,11 @@ IDLE_SECONDS = 300
 # The host ends a hook after 8 seconds, so two runs of one event land within that time.
 REPEAT_SECONDS = 8
 MAX_OPEN = 100
+# The one wording of the request: as context of a tool call, and as the prompt of a reopened session.
+HANDOVER_REQUEST = ("RESPAWN: write a concise handover with a ## Next act section. "
+                    "Run agentik harness respawn --handover FILE with its path, "
+                    "then finish this turn. If no work remains, write "
+                    "'Wait for the next user request.' under ## Next act.")
 
 
 def _now():
@@ -188,7 +193,7 @@ def launch_state(payload, sid, workspace, env):
 
 
 def observe(event, payload, sid, mark, env, workspace, denied=False):
-    """Bind this generation to one session and ask for a handover at most once."""
+    """Bind this generation to one session, and ask for a handover once, at the end of a tool call."""
     key = _live_key(env)
     if not key or not workspace or not auggie_meter.parent_event(payload, env):
         return {}
@@ -224,6 +229,10 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
                 doc["tool_observed"] = True
         elif event == "PostToolUse":
             _tool_closes(doc, payload)
+            if mark == "RESPAWN" and not doc.get("handover_requested") and not doc.get("handover_state"):
+                doc["handover_requested"] = 1
+                reply["hookSpecificOutput"] = {"hookEventName": event,
+                                               "additionalContext": HANDOVER_REQUEST}
         elif event == "Stop":
             state = str(payload.get("agent_state") or "").lower()
             busy = state in ("working", "tool_use", "reviewing", "initializing", "error")
@@ -232,17 +241,6 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
                 "pending_tool_calls", "running_tools"))
             _stop_closes(doc, payload, busy, now)
             doc["tool_confirmation_pending"] = bool(payload.get("tool_confirmation_pending"))
-            if not busy and mark == "RESPAWN" and not doc.get("handover_state"):
-                if doc.get("handover_requested") or payload.get("stop_hook_active"):
-                    reply["systemMessage"] = "Agentik: handover already requested. This Stop passes."
-                else:
-                    doc["handover_requested"] = 1
-                    reason = ("RESPAWN: write a concise handover with a ## Next act section. "
-                              "Run agentik harness respawn --handover FILE with its path, "
-                              "then finish this turn. If no work remains, write "
-                              "'Wait for the next user request.' under ## Next act.")
-                    reply["hookSpecificOutput"] = {
-                        "hookEventName": "Stop", "decision": "block", "reason": reason}
         # For a supervisor that started before its hooks were renewed. This one counts for itself.
         doc["agent_state"] = "idle" if at_rest(doc) else "working"
         return doc

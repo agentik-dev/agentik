@@ -137,6 +137,14 @@ class TurnsTest(LaunchCase):
         self.say("PostToolUse", tool_name="launch-process")
         self.assertTrue(self.at_rest())
 
+    def test_every_event_names_the_workspace_in_one_way(self):
+        sub = os.path.join(self.repo, "sub")
+        os.makedirs(sub)
+        for event in ("PromptSubmit", "PreToolUse", "PostToolUse", "Stop"):
+            self.say(event, cwd=sub, workspace_root=self.repo, user_prompt="one", tool_name="view")
+        self.assertEqual(self.doc()["workspace"], os.path.realpath(self.repo))
+        self.assertTrue(self.at_rest())
+
     def test_a_denied_call_opens_nothing(self):
         self.write(os.path.join(self.repo, ".claude", "edit-gates"), "DECISIONS.md\n")
         reply = self.say("PreToolUse", tool_name="save-file", tool_input={"path": "DECISIONS.md"})
@@ -166,6 +174,7 @@ class TurnsTest(LaunchCase):
 
         self.say("PromptSubmit", user_prompt="interrupted")
         self.say("PromptSubmit", user_prompt="write it")
+        self.now += 5
         patch_meter(self.adapter.key, {"handover_state": "completed", "handed_over_at": self.now},
                     env=self.env, create=False)
         self.now += 301
@@ -184,3 +193,89 @@ class TurnsTest(LaunchCase):
             self.say("PreToolUse", tool_name="view")
         self.assertLessEqual(len(self.doc()["tools"]), 100)
         self.assertFalse(self.at_rest())
+
+
+FULL = 179999
+
+
+class RequestAtAToolCallTest(LaunchCase):
+    def setUp(self):
+        super().setUp()
+        _auggie_host.write_log(self.home, self.repo, FULL)
+
+    def context(self, event="PostToolUse", **fields):
+        reply = self.say(event, **dict(dict(tool_name="view"), **fields))
+        self.assertTrue(reply["continue"])
+        out = reply.get("hookSpecificOutput")
+        if out is None:
+            return None
+        self.assertEqual(sorted(out), ["additionalContext", "hookEventName"])
+        self.assertEqual(out["hookEventName"], event)
+        return out["additionalContext"]
+
+    def auto(self, setting):
+        self.write(os.path.join(self.repo, ".agentik", "config.yaml"),
+                   "context:\n  auto_handover_interactive: %s\n" % setting)
+
+    def test_once_at_respawn(self):
+        self.assertIsNone(self.context("PromptSubmit", user_prompt="one"))
+        self.assertIsNone(self.context("PreToolUse"))
+        self.assertNotIn("handover_requested", self.doc())
+        text = self.context()
+        self.assertIn("agentik harness respawn --handover FILE", text)
+        self.assertIn("Wait for the next user request.", text)
+        self.assertEqual(text, auggie_session.HANDOVER_REQUEST)
+        self.assertEqual(self.doc()["handover_requested"], 1)
+        self.assertIsNone(self.context())
+        self.assertNotIn("hookSpecificOutput", self.say("Stop"))
+
+    def test_below_respawn(self):
+        _auggie_host.write_log(self.home, self.repo, 161999)
+        self.assertIsNone(self.context())
+        self.assertIn("reached CHECKPOINT", self.context("PromptSubmit", user_prompt="one"))
+        _auggie_host.write_log(self.home, self.repo, FULL)
+        self.assertEqual(self.context(), auggie_session.HANDOVER_REQUEST)
+
+    def test_no_stop_blocks(self):
+        for _ in range(3):
+            self.now += 60
+            reply = self.say("Stop")
+            self.assertNotIn("hookSpecificOutput", reply)
+            self.assertNotIn("decision", str(reply))
+            self.assertNotIn("handover_requested", self.doc())
+
+    def test_not_where_a_handover_is_recorded(self):
+        self.say("SessionStart")
+        patch_meter(self.adapter.key, {"handover_state": "completed"}, env=self.env, create=False)
+        self.assertIsNone(self.context())
+
+    def test_automatic_handover_off(self):
+        self.auto("off")
+        self.assertIsNone(self.context())
+        for event in ("SessionStart", "PromptSubmit"):
+            self.assertIn("automatic handover is off", self.context(event, user_prompt="one"))
+        self.assertNotIn("handover_requested", self.doc())
+        self.auto("on")
+        self.assertEqual(self.context(), auggie_session.HANDOVER_REQUEST)
+
+    def test_no_helper_and_no_other_conversation(self):
+        self.say("SessionStart")
+        for fields in ({"agent_id": "h"}, {"parent_session_id": "p"}, {"sid": "another"}):
+            with self.subTest(fields=fields):
+                self.assertIsNone(self.context(**fields))
+        self.env["AGENTIK_ROLE"] = "worker"
+        self.assertIsNone(self.context())
+        self.assertNotIn("handover_requested", self.doc())
+
+    def test_the_prompts_notice_stays_without_a_supervisor(self):
+        for event in ("SessionStart", "PromptSubmit"):
+            with self.subTest(event=event):
+                self.assertIsNone(self.context(event, user_prompt="one"))
+        for name, env in (("no launch", {"AGENTIK_AUGGIE_LAUNCH": None}),
+                          ("the supervisor has ended", {"AGENTIK_SUPERVISOR_PID": "0"})):
+            self.env.update(env)
+            self.env = {k: v for k, v in self.env.items() if v is not None}
+            for event in ("SessionStart", "PromptSubmit"):
+                with self.subTest(name=name, event=event):
+                    self.assertIn("respawn --handover FILE", self.context(event, user_prompt="one"))
+            self.assertIsNone(self.context())

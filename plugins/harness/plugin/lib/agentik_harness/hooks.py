@@ -11,6 +11,8 @@ Auggie (`--host auggie`, `settings.json` hook contract):
 - `SessionStart`, `PromptSubmit`, and `Stop` render the unified single-line status
   bar into top-level `systemMessage` (shown directly to the user in zero model tokens),
   appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
+  In a supervised session with automatic handover on, `RESPAWN` is said once, to the agent, as the
+  context of the next `PostToolUse`. A `Stop` blocks nothing, since Auggie ignores that.
   `UserPromptSubmit`, the name an older `sync` registered, is taken as `PromptSubmit`.
 - `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
   configured `command_guards`.
@@ -1318,24 +1320,32 @@ def handle_auggie_hook_event(event, payload, env=None):
 
     if event == "PreToolUse" and not cwd:
         return pretool.auggie_deny("Cannot check tool use without a working directory.")
-    if event in ("PreToolUse", "PostToolUse"):
-        why = _auggie_tool_refusal(payload, cwd, env) if event == "PreToolUse" else None
-        if env.get("AGENTIK_AUGGIE_LAUNCH") and cwd:
+    supervised = bool(env.get("AGENTIK_AUGGIE_LAUNCH"))
+    if event == "PreToolUse":
+        why = _auggie_tool_refusal(payload, cwd, env)
+        if supervised:
             from .auggie_session import observe
-            # No end is sent for a call that is denied here, so it opens none.
+            # No end is sent for a call that is denied here, so it opens none. The workspace is read
+            # as for the other events, since the record refuses an event from a second one.
+            workspace = _resolve_hook_workspace(payload, env=env, status=True, host="auggie")
             observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env,
-                    cwd, denied=why is not None)
+                    workspace, denied=why is not None)
         return {"continue": True} if why is None else pretool.auggie_deny(why)
+    if event == "PostToolUse" and not supervised:
+        return {"continue": True}
 
-    if event in ("SessionStart", "PromptSubmit", "PreInvocation", "Stop"):
+    if event in ("SessionStart", "PromptSubmit", "PreInvocation", "Stop", "PostToolUse"):
         payload.setdefault("hook_event_name", event)
         line, reading = statusline_with_state(payload, color=True, host="auggie", env=env)
         contract = _hook_contract("auggie", payload, env=env)
         mark = reading["mark"]
-        opted_out = False
+        opted_out = at_a_tool = False
         if mark == "RESPAWN":
             prefs, _ = preferences_or_defaults(cwd=cwd, env=env)
             opted_out = _handover_opted_out(prefs.get("context"), "auto_handover_interactive")
+            if supervised and not opted_out:
+                from .auggie_session import launch_state
+                at_a_tool = launch_state(payload, contract.session_id, reading["workspace"], env) is not None
         notice = ""
         if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "PromptSubmit"):
             tok_k = round(reading["tokens"] / 1000)
@@ -1347,6 +1357,8 @@ def handle_auggie_hook_event(event, payload, env=None):
                     "with ## Next act and use agentik harness respawn --handover FILE."
                     % (tok_k, ceil_k)
                 )
+            elif at_a_tool:
+                notice = ""
             elif mark == "RESPAWN":
                 notice = (
                     "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
@@ -1361,15 +1373,12 @@ def handle_auggie_hook_event(event, payload, env=None):
                     "Finish the current unit cleanly and prepare handover before %dk."
                     % (tok_k, ceil_k, round(reading["ceiling"] * reading["respawn_pct"] / 1000))
                 )
-        resp = {"systemMessage": line, "continue": True}
-        if env.get("AGENTIK_AUGGIE_LAUNCH"):
+        resp = {"continue": True} if event == "PostToolUse" else {"systemMessage": line, "continue": True}
+        if supervised:
             from .auggie_session import observe
             # Still observe idle and pending approvals when automatic handover is disabled.
-            extra = observe(event, payload, contract.session_id, None if opted_out else mark,
-                            env, reading["workspace"])
-            if "systemMessage" in extra:
-                extra["systemMessage"] = line + " · " + extra["systemMessage"]
-            resp.update(extra)
+            resp.update(observe(event, payload, contract.session_id, None if opted_out else mark,
+                                env, reading["workspace"]))
         if notice:
             resp["hookSpecificOutput"] = {
                 "hookEventName": sent,
