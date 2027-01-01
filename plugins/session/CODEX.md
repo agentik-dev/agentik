@@ -276,20 +276,19 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
   with `READY:` only where the work can go on with no answer, no result and no one to wait for, and
   else with `WAITING`, as `agentik session rules` has it.
 
-The charter read is the session's own: the one it opened last in this start with `charter open`,
-`--continue` too, else the one named by the handoff that began this start, else none, and then these
-two cases wake nothing. The folder's newest is never taken for it. It must be open, a regular file
-right in the charter folder, and no link. Under `--wake-work`, `charter open` in the session's own
-thread keeps the path for this start in the chain's state folder; a helper's does not. A chain that
-is started again has no handoff to read, so its session opens its charter with
-`charter open --continue`. That adopts the day's newest charter of the folder, whoever wrote it:
-where another session's charter may be the newest, open a new one. In an attended chain started with
-the flag, request approval for that command when it runs, since it writes the state folder, as
-`line send` and `line close` do. Without approval the charter is made, a note names the command to
-run again, and nothing is kept. Without the flag, opening a charter in a Codex thread records nothing.
+The charter read is the session's own. Under `--wake-work`, `charter open` in the session's own
+thread writes one more row in the charter's table, `chain`: two digests that stand for the chain and
+this start. It writes the checkout alone, so it needs no approval. A rewrite of the file must keep
+that row. The last charter of the folder with this start's row is read. Where there is none, it is the
+one named by the handoff that began this start, unless a later charter without another chain's row is
+there. Else these two cases wake nothing. The charter must be open, a regular file right in the
+charter folder, and no link. `charter open --continue` sets the row of the day's newest charter to
+this start, or opens a new one where the newest has another chain's row. Run it in a chain that is
+started again, since that has no handoff to read, and where a rewrite lost the row.
 Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
-Starting the chain again by hand at a terminal, attended, counts as typing; a restart does not.
+Starting the chain again at a terminal, attended, counts as typing, also where a script starts it
+there; a restart does not.
 Progress is a changed Next act that is ready, or a commit by `agentik session checkpoint`. With one
 among them, there are at most four wakes an hour. Otherwise an attended session has at most four
 wakes an hour for lines and results, and an unattended chain has no such bound. Turning

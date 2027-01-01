@@ -33,7 +33,6 @@ IDLE_FOR = 1800.0                   # s since the last turn ended before ready w
 NO_PROGRESS = 2
 MOST_IDLE = 8
 COUNT, TYPED, COMMITTED = "wake-work.json", "wake-typed.json", "wake-commit.json"
-KEPT = "wake-charter.json"          # {launch, thread, path}: the charter `keep` was given last
 _START = re.compile(r"\[agentik chain [A-Za-z0-9._-]+ [0-9a-f]{16}\]\Z")    # codex_chain.tag
 # Ready work is marked so (fix brief 5, item 1): the word READY in capitals and a colon, at the
 # line's opening after its markup and a leading RESPAWN mark. Anything else is no ready work.
@@ -207,16 +206,6 @@ def adopt(path, value) -> bool:
             with suppress(OSError):
                 Path(path).write_bytes(new.encode("utf-8"))
     return True
-
-
-def keep(env, path):
-    """`charter open`, for the file it made or adopted (fix brief 5, item 6): KEPT names it for
-    the launch that stands, where `mark` has a value. Raises OSError where the chain's home
-    cannot be written."""
-    path = os.path.abspath(path)
-    if mark(env, os.path.dirname(path)):
-        store.write_private(codex_wake.where(env)[1] / KEPT, json.dumps(
-            {"launch": env[codex_wake.LAUNCH_VAR], "thread": env["CODEX_THREAD_ID"], "path": path}))
 
 
 def act(cwd, directory, path, read=None) -> str | None:

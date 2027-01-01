@@ -1115,7 +1115,6 @@ def cmd_charter(args) -> int:
                                 row=row, chain=mark)
         _record_charter(path, section,
                         replaced=str(holds) if holds is not None else None)
-        _keep_charter(path, args)
         print(path)
         return 0
     if len(args.args) > 1:
@@ -1949,25 +1948,6 @@ def _chain_mark(d) -> str | None:
 def _adopt_marked(path, mark) -> bool:
     from . import codex_work
     return codex_work.adopt(path, mark)
-
-
-def _keep_charter(path, args) -> None:
-    """design/71 section 5: in the Codex thread of a chain started with --wake-work, `charter
-    open` also keeps the path in the chain's home, for the wakes of its work alone
-    (`codex_work.keep`). A failed write is a note, never a refusal. It names the act that
-    keeps the path: an attended chain's sandbox refuses the state folder until Codex asks."""
-    if not _in_codex(os.environ):
-        return
-    from . import codex_work
-    try:
-        codex_work.keep(os.environ, path)
-    except OSError as e:
-        again = ["--continue", *(["--dir", args.dir] if args.dir else []),
-                 " ".join(args.args[0].split())]
-        print("note: charter open: the charter was not kept for this chain's wakes, so its work "
-              f"does not wake it: {e}; run this at once, and request approval for its write to "
-              f"the state folder: agentik session charter open {shlex.join(again)}",
-              file=sys.stderr)
 
 
 def _recorded_charter(key: str = "path") -> str | None:

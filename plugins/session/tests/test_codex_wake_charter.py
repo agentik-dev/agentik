@@ -1,12 +1,11 @@
-"""Fix brief 5, item 6: `charter open` in a chain's own Codex thread keeps the charter's path in the
-chain's home, so its first generation is woken for its own work too.
+"""Fix brief 6: `charter open` in a --wake-work chain's own Codex thread marks the charter with the
+launch that opened it, and the chain is woken for the work of that one alone.
 
 The CLI is the real one, with the environment a chain gives its child; the launch, the Codex
 record and the sender are doubles in temporary folders. No Codex runs."""
 import json
 import os
 import re
-import shlex
 import stat
 import time
 
@@ -52,6 +51,14 @@ class First(Work):
         self.run("charter", "open", *argv, goal, **more)
 
     def run(self, *argv, cwd=None, **more):
+        """In an attended chain's sandbox: it refuses the chain's home every write, throughout."""
+        os.chmod(self.home, 0o500)
+        try:
+            self._run(argv, cwd, more)
+        finally:
+            os.chmod(self.home, 0o700)
+
+    def _run(self, argv, cwd, more):
         with pytest.MonkeyPatch.context() as m:
             env = self.child(**more)
             for k in set(os.environ) - set(env):
@@ -60,10 +67,6 @@ class First(Work):
                 m.setenv(k, v)
             m.chdir(cwd or self.cwd)
             assert cli.main(list(argv)) in (0, None)
-
-    @property
-    def kept(self):
-        return self.home / codex_work.KEPT
 
 
 @pytest.fixture
@@ -548,20 +551,17 @@ def test_a_marked_charter_through_a_handoff(box, capsys):
     assert said[0] == said[1]
 
 
-# ---- what is kept, and for whom ---------------------------------------------------------------
+# ---- for whom ---------------------------------------------------------------------------------
 
-def test_the_path_is_kept_in_the_chains_home_alone_and_owner_only(first, capsys):
+def test_an_open_writes_the_charter_alone(first, capsys):
     sdir = resolver.session_dir(state(), T1)
     sdir.mkdir(parents=True)
     resolver.save_request(sdir, first.cwd, None, None)
     before = tree(state())
-    first.open()
-    path, err = printed(capsys, first.cwd)
-    assert not err and set(tree(state())) - set(before) == {str(first.kept)}
-    assert stat.S_IMODE(first.kept.stat().st_mode) == 0o600
-    assert json.loads(first.kept.read_text()) == {
-        "launch": codex_wake.launch_id(first.name, first.doc), "thread": T1, "path": path}
-
+    for argv in ((), ("--continue",)):
+        first.open(*argv)
+        path, err = printed(capsys, first.cwd)
+        assert not err and ROW.search(text(path)) and tree(state()) == before
 
 @pytest.mark.parametrize("how", ["no flag", "a torn launch", "wake.codex off", *OTHERS])
 def test_any_other_command_writes_and_prints_as_before(first, capsys, monkeypatch, how):
@@ -587,12 +587,12 @@ def test_a_claude_code_session_keeps_its_own_record_as_before(first, capsys):
     resolver.save_request(sdir, first.cwd, None, None)
     first.open(CLAUDE_CODE_SESSION_ID=T2)
     path, err = printed(capsys, first.cwd)
-    assert not err and not first.kept.exists()
+    assert not err and "| chain |" not in text(path)
     assert (sdir / hooks.CHARTER_REC).read_text() == json.dumps({"path": path}) + "\n"
 
 
-def test_an_open_in_another_folder_leaves_the_path_kept(first, two, capsys, tmp_path):
-    """As the Claude session's record: an open in a worktree never takes it."""
+def test_an_open_in_another_folder_is_not_read(first, two, capsys, tmp_path):
+    """As the Claude session's record: an open in a worktree never takes its place."""
     first.open()
     path, _ = printed(capsys, first.cwd)
     first.open(cwd=two[1])
@@ -602,21 +602,10 @@ def test_an_open_in_another_folder_leaves_the_path_kept(first, two, capsys, tmp_
     assert codex_work.own(first.home, first.doc) == path
 
 
-def test_a_home_that_cannot_be_written_lets_the_open_through_and_says_so_once(first, capsys):
-    os.chmod(first.home, 0o500)
-    try:
-        first.open()
-    finally:
-        os.chmod(first.home, 0o700)
-    path, err = printed(capsys, first.cwd)
-    assert os.path.isfile(path) and not first.kept.exists()
-    assert err.startswith("note: charter open: ") and err.count("\n") == 1
-
-
 # ---- over the chain itself ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
-def test_a_command_of_the_chains_own_child_keeps_it(box, monkeypatch, alone):  # noqa: F811
+def test_a_command_of_the_chains_own_child_marks_it(box, monkeypatch, alone):  # noqa: F811
     from claude_session import codex_ready
     on(box)
     monkeypatch.setattr(codex_ready, "doctor", lambda *a: {"prelaunch": True, "roots": []})

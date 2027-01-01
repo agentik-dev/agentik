@@ -125,19 +125,16 @@ def digest(name, launch, idle) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def read_json(path, mine=False):
+def read_json(path):
     """A small regular file's JSON object; None where there is none; raises where it cannot be
-    read, is a link, is too large, is not an object or, with `mine`, is another user's."""
+    read, is a link, is too large or is not an object."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"{path.name} is not a regular file")
-        if mine and st.st_uid != os.getuid():
-            raise ValueError(f"{path.name} is another user's")
         raw = store.read_up_to(fd, _MAX + 1)
     finally:
         os.close(fd)
