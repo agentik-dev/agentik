@@ -17,6 +17,8 @@ import contextlib
 import io
 import json
 import random
+import signal
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -26,6 +28,8 @@ from claude_session import codex_chain, codex_hooks, codex_record, codex_wake, l
 from test_codex_chain import _iso, box as _box, meta_line, user_message
 from test_codex_offer import message_line
 from test_codex_wake import NAME, SID, Writer, blocked, shown, switched_on  # noqa: F401
+from test_codex_wake_setting import on
+from test_line_shown import HOOK, STEPS, args
 
 box = _box
 BOUND = 3600 + 600 + 300
@@ -266,3 +270,71 @@ def test_a_waiting_line_is_shown_and_no_idle_turn_starts_two(box, monkeypatch, w
     monkeypatch.chdir(writer.cwd)
     monkeypatch.setattr(codex_record, "project", lambda cwd: "crate")   # the footer's name, by git
     World(writer, seed, *WORLDS[world][:2]).run()
+
+
+class Cut(World):
+    """A session whose prompt hooks are processes of their own, each killed at a named step where
+    the test says so, on a clock that ends near this one. Its turns end as the test says."""
+
+    def __init__(self, writer):
+        doc = json.loads(writer.launch.read_text())
+        writer.issue(dict(doc, started=doc["started"] - 7200, launched=doc["launched"] - 7200))
+        super().__init__(writer, 1, 1, ())
+        self.how = "clean"
+
+    def goes_wrong(self, fault, odds):
+        return fault == self.how
+
+    def submit(self, text, turn, hook):
+        payload = {"session_id": SID, "cwd": self.w.cwd, "hook_event_name": "UserPromptSubmit",
+                   "prompt": text, "turn_id": turn}
+        r = subprocess.run([sys.executable, "-c", HOOK, hook, *args("codex", "UserPromptSubmit")],
+                           input=json.dumps(payload), capture_output=True, text=True, timeout=60,
+                           env=self.w.env, cwd=self.w.cwd)
+        assert r.returncode == (-signal.SIGKILL if hook in STEPS else 0), r.stderr
+        return json.loads(r.stdout or "{}") if r.returncode == 0 else {}    # as its host reads it
+
+    def offered(self, seconds):
+        """Time passes and the host starts nothing: the wakes offered meanwhile."""
+        for _ in range(int(seconds / TICK)):
+            self.tick()
+        texts, self.copies = [text for _, text in self.copies], []
+        return texts
+
+
+@pytest.mark.parametrize("second", ["the owner's prompt", "the next wake"])
+@pytest.mark.parametrize("how", ["clean", "error"])
+@pytest.mark.parametrize("step", ["moved", "output"])
+def test_a_line_cut_after_its_move_in_a_woken_turn(box, monkeypatch, step, how, second):
+    """Both parts of it, from the offer to the second showing: the hook accepts the wake, moves its
+    line and is cut, so the turn has no acceptance and does nothing, however it ends. The line waits
+    again by its mark, no wake follows until the owner has typed, and one more hook shows it."""
+    on(box)                             # the hooks' processes read the key from the files
+    writer = Writer(box)
+    monkeypatch.setattr(codex_record, "project", lambda cwd: "crate")
+    world = Cut(writer)
+    world.write(user_message(world.now, "start"))
+    world.end("turn-0")
+    world.line()
+    lid, = world.waiting
+    state, folder = str(writer.state), lines.box(writer.state, writer.cwd)
+    wake, = world.offered(300)
+    world.how = how
+    world.prompt(wake, step)
+    assert (folder / "taken" / f"{lid}.json").exists() and (folder / "showing" / f"{lid}.json").exists()
+    assert world.waiting == [lid] and lines.show(state, lid)["state"] == "waiting"
+    assert world.offered(1500) == [] and world.accepted == 1
+    assert any("not shown its line" in s for s in world.said), world.said
+    world.how = "clean"
+    if second == "the next wake":       # the owner's own hook is cut too, and its Stop hook runs
+        world.prompt(OWNER, step)
+        assert world.waiting == [lid]
+        wake, = world.offered(300)
+        world.prompt(wake, "whole")
+        assert world.worked == [wake] and world.accepted == 2
+    else:
+        world.prompt(OWNER, "whole")
+    assert world.waiting == [] and not (folder / "showing" / f"{lid}.json").exists()
+    assert lines.show(state, lid)["state"] == "printed"
+    assert world.offered(1500) == []
+    assert shown(world.submit(OWNER, "turn-9", "whole")) == []

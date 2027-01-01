@@ -544,7 +544,10 @@ class Offers:
             took, done = self.took, self._found(chain.home, ACCEPTED) or {}
             if took and took["digest"] == turn["wake"] and done.get("began") in (None, turn["turn"]):
                 took["over"] = True
-                if turn["how"] == "error" and self._undone(chain, took):
+                # A line that waits already was never shown, its hook cut: what follows the loop
+                # holds for it, however its turn ended.
+                if turn["how"] == "error" and not self._waits(chain, took, now) \
+                        and self._undone(chain, took):
                     self.took = None
                     return "the woken turn ended in an error; its line is given back"
                 continue
