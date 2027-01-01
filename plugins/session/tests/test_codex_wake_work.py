@@ -38,6 +38,16 @@ def test_the_chain_keeps_the_flag_over_its_generations(box):
                                                                      (2, True, True)]
 
 
+@pytest.mark.parametrize("hand", [True, False])
+def test_a_start_by_hand_is_marked_on_its_first_launch_alone(box, hand):
+    """Fix brief 5, item 5: the respawn that follows is no start by hand."""
+    on(box)
+    docs, _ = _supervised(box, "respawn,quit", wake_work=True, by_hand=hand)
+    assert [d.get("by_hand") for d in docs] == [True if hand else None, None]
+    docs, _ = _supervised(box, "quit", by_hand=hand)
+    assert "by_hand" not in docs[0]
+
+
 def test_without_the_flag_the_launch_record_is_as_before(box):
     on(box)
     docs, _ = _supervised(box, "quit")

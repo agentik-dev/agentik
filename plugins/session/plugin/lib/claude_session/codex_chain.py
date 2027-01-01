@@ -448,10 +448,11 @@ class Chain:
     def __init__(self, name, args, start_prompt, state, effects, guards, *, cwd=None,
                  poll=2, grace=10, kill_grace=10, record_wait=RECORD_WAIT,
                  charter_dir=charter.DEFAULT_DIR, argv=None, flags=None, unattended=False,
-                 style=None, offer_style=False, wake_work=False):
+                 style=None, offer_style=False, wake_work=False, by_hand=False):
         self.style, self.offer_style = style, offer_style
         self.unattended = unattended
         self.wake_work = wake_work   # design/71 section 5, stages 2 and 3: every start opts in
+        self.by_hand = by_hand       # fix brief 5, item 5: a new foreground `run`, as cli tells it
         self.name, self.args, self.prompt = name, list(args), start_prompt
         self.key = LEDGER_PREFIX + name      # R8: the ledger's chain field, the host's own
         self.state, self.fx, self._guards = Path(state), effects, guards
@@ -629,6 +630,8 @@ class Chain:
                 launch_doc.update(wake=True, launched=launch_doc.get("launched", self.started))
                 if self.wake_work:
                     launch_doc["wake_work"] = True
+                    if self.by_hand and not incoming and not self.unattended:
+                        launch_doc["by_hand"] = True
             elif self.wake_work:
                 self.fx.say(f"{self.name}: --wake-work needs wake.codex: on (and lines.wake); this "
                             "start is not woken")

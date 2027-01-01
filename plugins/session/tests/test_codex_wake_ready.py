@@ -230,11 +230,13 @@ def types(sup, at, text="look at the parser first"):
     sup.end(at)
 
 
-def restarted(sup, incoming, gen=2):
+def restarted(sup, incoming, gen=2, **more):
     """The next launch of the chain: the supervisor's own successor, or a supervisor started
-    again. Codex begins it with the chain's start prompt."""
+    again, its launch record's `more` fields set. Codex begins it with the chain's start prompt."""
     sup.gen = gen
-    sup.doc.update(gen=gen, started=sup.doc["started"] + gen, incoming=incoming)
+    for k in ("by_hand", "unattended"):
+        sup.doc.pop(k, None)
+    sup.doc.update(gen=gen, started=sup.doc["started"] + gen, incoming=incoming, **more)
     (sup.home / "launch.json").write_text(json.dumps(sup.doc))
     (sup.home / "idle-turn.json").unlink(missing_ok=True)
     sup.offers = codex_wake.Offers(codex_wake.launch_id(sup.name, sup.doc), work=True)
@@ -379,6 +381,60 @@ def test_two_without_progress_are_kept_over_a_restarted_supervisor(sup, seen):
     assert len(sup.fx.queued) == 2
     types(sup, at + 4 * HALF)
     assert sup.poll(at=at + 5 * HALF) and len(sup.fx.queued) == 3
+
+
+# ---- fix brief 5, item 5: a `run` typed by the owner counts as typing ------------------------
+
+@pytest.mark.parametrize("how", ["by hand", "respawn", "supervisor restarted", "unattended"])
+def test_a_chain_at_its_two_started_again(sup, how):
+    """Only a start by hand, attended and with no handoff coming in, clears the two."""
+    had, at = wakes(sup, sup.t0 + 30 * MIN, 2, change=False)
+    assert had == 2 and "until the owner types" in sup.poll(at=at)
+    more = {"by hand": {"by_hand": True}, "respawn": {"by_hand": True},
+            "unattended": {"by_hand": True, "unattended": True}}.get(how, {})
+    restarted(sup, how == "respawn", **more)
+    sup.end(at + MIN)
+    had, _ = wakes(sup, at + MIN + 30 * MIN, 1, change=False)
+    assert had == int(how == "by hand"), how
+
+
+@pytest.mark.parametrize("how", ["by hand", "respawn", "supervisor restarted", "unattended"])
+def test_a_chain_at_its_eight_started_again(sup, how):
+    had, at = wakes(sup, sup.t0 + 30 * MIN, 8)
+    assert had == 8
+    more = {"by hand": {"by_hand": True}, "unattended": {"by_hand": True, "unattended": True}}
+    if how == "respawn":
+        restarted(sup, False)                       # the eight go on over a supervisor restart,
+        sup.end(at)
+        assert not wakes(sup, at + 30 * MIN, 1)[0]
+        at += HALF
+    restarted(sup, how == "respawn", gen=3, **more.get(how, {}))
+    sup.end(at)
+    had, _ = wakes(sup, at + 30 * MIN, 1)
+    # a handoff, for its part, begins another launch's eight as before
+    assert had == int(how in ("by hand", "respawn")), how
+
+
+def test_the_fourth_and_fifth_wake_in_an_hour_over_a_start_by_hand(sup, two):
+    a, b = two
+    at = sup.t0 + 30 * MIN
+    assert sup.woken(at)
+    for n in range(2):
+        send(b, a, f"word {n}")
+        assert "waiting line" in sup.poll(at=at + (n + 2) * 3 * MIN)
+        sup.accept(at + (n + 2) * 3 * MIN + 2)
+        sup.end(at + (n + 2) * 3 * MIN + 4)
+    restarted(sup, False, by_hand=True)
+    sup.end(at + 12 * MIN)
+    send(b, a, "a third word")
+    assert "waiting line" in sup.poll(at=at + 15 * MIN)             # the fourth
+    sup.accept(at + 15 * MIN + 2)
+    sup.end(at + 15 * MIN + 4)
+    send(b, a, "one more word")
+    f = waiter._wakes_file(state(), str(a.resolve()), T1)
+    f.write_text(json.dumps({"session": T1, "at": [], "ids": sorted(used(a))}))
+    assert sup.poll(at=at + 40 * MIN) is None and len(sup.fx.queued) == 4      # the fifth waits
+    assert sup.poll(at=at + 61 * MIN) and len(sup.fx.queued) == 5
 
 
 def test_a_handoff_is_progress(sup):

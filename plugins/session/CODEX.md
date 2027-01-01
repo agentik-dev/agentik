@@ -282,6 +282,7 @@ newest is never taken for it. It must be open, a regular file right in the chart
 A Codex thread's `charter open` records nothing today, so the first start of a chain reads none.
 Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
+Starting the chain again by hand at a terminal, attended, counts as typing; a restart does not.
 Progress is a changed Next act that is ready, or a commit by `agentik session checkpoint`. With one
 among them, there are at most four wakes an hour. Otherwise an attended session has at most four
 wakes an hour for lines and results, and an unattended chain has no such bound. Turning

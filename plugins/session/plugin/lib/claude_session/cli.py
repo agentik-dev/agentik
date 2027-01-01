@@ -2781,7 +2781,7 @@ def _run_codex(args) -> int:
         name, given, text, resolver.state_dir(env), codex_chain.Effects(),
         lambda: chain.run_guards(cwd, env, flags, manual), cwd=cwd, charter_dir=d,
         flags=flags, unattended=unattended, style=style, offer_style=offer, wake_work=wake_work,
-        argv=["agentik", "session", *restart])
+        by_hand=manual, argv=["agentik", "session", *restart])
     code = supervisor.run()
     # A forwarded hangup or termination can return success. Check the actual
     # termination and wait status after the chain has restored the terminal.

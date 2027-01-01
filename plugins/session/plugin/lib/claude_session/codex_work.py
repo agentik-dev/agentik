@@ -10,8 +10,8 @@ last turn ended, wakes it once for each idle turn.
 The limits, kept in the chain's folder in COUNT before each send, so that a supervisor started
 again goes on counting: with a wake for ready work among them, four wakes an hour over all stages;
 none for ready work after NO_PROGRESS accepted ones in a row without progress, until the owner
-types; and at most MOST_IDLE in a launch without owner input. The successor of a handoff is
-another launch. Progress is a changed Next act that is ready, or a commit by the chain's own
+types; and at most MOST_IDLE in a launch without owner input. A `run` the owner typed is their
+input. The successor of a handoff is another launch. Progress is a changed Next act that is ready, or a commit by the chain's own
 checkpoint, which leaves COMMITTED; a handoff is one. The prompt hook leaves TYPED for the owner's
 input. What cannot be read, or cannot be kept, is no wake.
 """
@@ -219,11 +219,16 @@ class Count:
 
     def _settle(self, launch, typed):
         d, out, settled = self.doc, self.doc["out"], False
-        handed = d["launch"] != self.issued and launch.get("incoming") is True
+        new = d["launch"] != self.issued
+        handed = new and launch.get("incoming") is True
         if handed:
             d["wakes"] = 0
         d["launch"] = self.issued
-        if typed != d["typed"]:
+        # Fix brief 5, item 5: a `run` the owner typed at a terminal, attended and with no
+        # handoff coming in, counts as their typing. The hour's count goes on.
+        by_hand = (new and launch.get("by_hand") is True and launch.get("incoming") is False
+                   and launch.get("unattended") is not True)
+        if typed != d["typed"] or by_hand:
             d.update(typed=typed, wakes=0, idle=0, out=None, base=None)
             return
         if out and (out["launch"] != self.issued
