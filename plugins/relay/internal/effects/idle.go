@@ -22,8 +22,8 @@ type Idle interface {
 // OSIdle reads the last `CPU usage:` line of `top -l 2 -n 0 -s 1` on
 // darwin (the second sample is the change over the one-second wait; the
 // first's window is not defined) and, elsewhere, two reads of
-// /proc/stat's `cpu` line one second apart.
-type OSIdle struct{}
+// /proc/stat's `cpu` line one second apart. Ctx, when set, ends a read.
+type OSIdle struct{ Ctx context.Context }
 
 // idleSample is the wait between OSIdle's two readings; idleWait is how
 // long it lets `top` take before it gives the read up.
@@ -32,9 +32,13 @@ const (
 	idleWait   = 10 * time.Second
 )
 
-func (OSIdle) Idle() (float64, error) {
+func (o OSIdle) Idle() (float64, error) {
+	trap := o.Ctx
+	if trap == nil {
+		trap = context.Background()
+	}
 	if runtime.GOOS == "darwin" {
-		ctx, cancel := context.WithTimeout(context.Background(), idleWait)
+		ctx, cancel := context.WithTimeout(trap, idleWait)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, "top", "-l", "2", "-n", "0", "-s", "1").Output()
 		if err != nil {
@@ -46,7 +50,11 @@ func (OSIdle) Idle() (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("idle: %w", err)
 	}
-	time.Sleep(idleSample)
+	select {
+	case <-trap.Done():
+		return 0, fmt.Errorf("idle: %w", context.Cause(trap))
+	case <-time.After(idleSample):
+	}
 	after, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return 0, fmt.Errorf("idle: %w", err)

@@ -4,6 +4,7 @@
 package gate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -1293,6 +1294,9 @@ func Hand(fx effects.Effects, root string, v Verify, r queue.Row, q ...*queue.Qu
 			break
 		}
 	}
+	if fx.Ctx != nil && fx.Ctx.Err() != nil { // the trap's signal, in the baseline or its wait for the load: no line of the row starts
+		return relay.Unrun, "", none, fmt.Errorf("gate %s: stopped by %w", r.ID, context.Cause(fx.Ctx))
+	}
 	// §3 over the row's edges (its dependencies and a base not main): the
 	// invariants read them, so a hand gate over a row whose dependency is
 	// not satisfied is failed invariant.
@@ -1413,7 +1417,12 @@ func MergeIfGreen(fx effects.Effects, root string, g relay.Gate, branch, verify 
 	}
 	// On main, before the merge: the probe and the anchor read the memo
 	// (§15); the merged tree's verify line is never memoized.
-	line := night.VerifyLine(night.MemoShell(fx, root), root, verify)
+	line, err := night.ResolveVerify(night.MemoShell(fx, root), root, verify)
+	if err != nil && fx.Ctx != nil && fx.Ctx.Err() != nil { // the trap's signal kept the probe from running: no line known, never none
+		err = fmt.Errorf("merge %s: the verify line's probe: %w", branch, err)
+		record("aborted", err.Error())
+		return "", err
+	}
 	abort := func(err error) (string, error) {
 		if aerr := w.MergeAbort(root); aerr != nil {
 			err = fmt.Errorf("%w; merge --abort: %v", err, aerr)

@@ -637,6 +637,9 @@ func RunRow(fx effects.Effects, sp effects.Spawner, st *Staged, rp *RowPlan, pro
 	breaker := DefaultBreaker
 	breaker.Idle = fx.Idle
 	brk, ok := breaker.wait(ctx, fx.Load, fx.Clock, func(state string, r reading) {
+		if state == brkOpen {
+			breaker.sayWait(fx.Stderr, rp.ID, r)
+		}
 		breakerLine(fx.Ledger, rp.ID, state, r)
 	})
 	sit.breaker = brk
