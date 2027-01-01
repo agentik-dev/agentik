@@ -30,6 +30,16 @@ def test_stopped(tmp_path, monkeypatch, act):
     assert not lw.stopped(note(HOLD, "Hold all work"), tmp_path)
 
 
+@pytest.mark.parametrize("act", ["STALLED: no work", "RESPAWN: STOPPED: no tasks"])
+def test_no_part_warns_nothing(tmp_path, monkeypatch, act):
+    """Design L1: a charter without `## Limits` warns nothing; `- none` is a part."""
+    monkeypatch.setattr(lw, "order", lambda root: STEPS)
+    bare = f"| goal | build |\n## Handover\n- x\n## Next act\n{act}\n".encode()
+    assert lw.stopped(bare, tmp_path) == []
+    assert lw.stopped(note("- none", act), tmp_path) == [
+        "Next act stops beside 6 open rows including 1, 2, 3"]
+
+
 def test_order_uses_only_plain_open(tmp_path, monkeypatch):
     steps = STEPS[:1] + [dict(STEPS[1], level=None), dict(STEPS[2], level="S4")]
     for word in ("**open**", "Open", "done", "waiting"):

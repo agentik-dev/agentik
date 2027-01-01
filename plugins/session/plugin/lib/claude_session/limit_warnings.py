@@ -73,9 +73,12 @@ def stopped(raw, root):
         return []
     if goal(text).startswith("BOUNDED:"):
         return []
+    held = charter.limits(raw)
+    if held is None:               # design L1: a charter without the part warns nothing
+        return []
     scopes = set()
     broad = []
-    for _, line in charter.limits(raw) or []:
+    for _, line in held:
         try:
             _, scope = charter.limit_fields(line)
         except ValueError:

@@ -39,6 +39,41 @@ def test_stopped_and_dropped_at_cli(box, verb):
     assert HOLD in err and "1 open" in err and "including 2" in err
 
 
+def order(box):
+    doc = dict(schema="agentik.work.order/1", records_repo="crate", ok=True,
+               steps=[{"n": 2, "level": "S2", "state": {"word": "open"}}])
+    tool = box["stubs"] / "agentik"
+    tool.write_text("#!/bin/sh\necho '" + json.dumps(doc) + "'\n")
+    tool.chmod(0o755)
+
+
+@pytest.mark.parametrize("part", [True, False])
+def test_no_part_check_warns_nothing(box, part):
+    """Design L1: without `## Limits` no stop warning; with `- none` the warning stays."""
+    base = draft()
+    base = base if part else base.replace("## Limits\n- none\n", "")
+    assert ("## Limits" in base) == part
+    order(box)
+    Path(NOTE).write_text(base + "STOPPED: no tasks\n")
+    rc, out, err = _run(box, "charter", "check", NOTE, env=PROFILE)
+    assert rc == 0, (out, err)
+    assert ("stops beside 1 open row including 2" in err) == part, err
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("part", [True, False])
+def test_no_part_checkpoint_warns_nothing(box, host, part):
+    base = draft()
+    base = base if part else base.replace("## Limits\n- none\n", "")
+    commit(base + "RESPAWN: work\n")
+    env = launch(box)[1] if host == "codex" else {"CLAUDE_CODE_SESSION_ID": "test-session"}
+    order(box)
+    Path(NOTE).write_text(base + "RESPAWN: STALLED: no tasks\n")
+    rc, out, err = _run(box, *CHECK, env=dict(env, **PROFILE))
+    assert rc == 0 and "checkpoint recorded" in out, (out, err)
+    assert ("stops beside 1 open row including 2" in err) == part, err
+
+
 @pytest.mark.parametrize("host", ["claude", "codex"])
 @pytest.mark.parametrize("profile", ["frontier", "starter"])
 def test_respawn_still_records(box, host, profile):
