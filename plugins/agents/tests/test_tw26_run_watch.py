@@ -36,6 +36,7 @@ from apilane import fanout as F  # noqa: E402
 from apilane import probe as PROBE  # noqa: E402
 from apilane import progress as PROG  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 
 # -- n243: the owed pass once, whatever probe.json holds ----------------------------------------
@@ -49,7 +50,7 @@ class ProbeAnyRecordTest(unittest.TestCase):
         if rec is not None:
             with open(os.path.join(roots.state, "probe.json"), "w") as fh:
                 json.dump(rec, fh)
-        made, go, failed = [], threading.Barrier(4, timeout=10), []
+        made, go, failed = [], threading.Barrier(4, timeout=scaled(10)), []
 
         def check_pass(roots, wrap=None):
             made.append(1)
@@ -69,7 +70,7 @@ class ProbeAnyRecordTest(unittest.TestCase):
             for t in threads:
                 t.start()
             for t in threads:
-                t.join(10)
+                t.join(scaled(10))
         return len(made), failed
 
     def test_no_record_one_pass(self):
@@ -168,7 +169,7 @@ class LateThreadTest(tw17._Caught, al3.Base):
 
         def late(run_self, slot, run_shard, kwargs):
             got.append(slot)
-            hold.wait(20)
+            hold.wait(scaled(20))
             real(run_self, slot, run_shard, kwargs)
 
         def emit(event, **fields):
@@ -179,7 +180,7 @@ class LateThreadTest(tw17._Caught, al3.Base):
             al3.run_fanout(al3.make_job(budget=1.0), self.roots, h, emit=emit)
             first = got[0].result
             hold.set()
-            got[0].thread.join(10)
+            got[0].thread.join(scaled(10))
         self.assertEqual((first.state, first.reason), ("failed", "signal:SIGTERM"))
         self.assertIs(got[0].result, first)
         self.assertEqual(h.shard_kw, [])
@@ -194,7 +195,7 @@ class LateThreadTest(tw17._Caught, al3.Base):
 
         def late(run_self, slot, run_shard, kwargs):
             got.append(slot)
-            hold.wait(20)
+            hold.wait(scaled(20))
             real(run_self, slot, run_shard, kwargs)
 
         def end(run_self, slot, result, *a, **k):
@@ -216,7 +217,7 @@ class LateThreadTest(tw17._Caught, al3.Base):
         with mock.patch.object(F._Run, "_work", late), mock.patch.object(F._Run, "_end", end), \
                 mock.patch.object(F, "ShardResult", Slow), mock.patch.object(F, "STOP_GRACE_SEC", 0.2):
             al3.run_fanout(al3.make_job(budget=1.0), self.roots, h, emit=emit)
-            got[0].thread.join(10)
+            got[0].thread.join(scaled(10))
         self.assertEqual(ends, [])
         self.assertEqual((got[0].result.state, got[0].result.reason), ("failed", "signal:SIGTERM"))
 

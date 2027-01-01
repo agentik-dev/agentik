@@ -36,6 +36,7 @@ from apilane import ledger as L  # noqa: E402
 from apilane import types as _floors  # noqa: E402
 _floors.FLOORS.update(dict.fromkeys(_floors.FLOORS, 0.0))
 from apilane import fanout as F  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 TYPES = {"review", "explore", "analyze"}
 MODELS = {"review": "model-r", "explore": "model-e", "analyze": "model-a"}
@@ -575,7 +576,7 @@ class LedgerRaceTest(Base):
                     for name in ("a", "b")]
             time.sleep(0.15)
             open(go, "w").close()
-            outs = sorted(k.communicate(timeout=30)[0].strip() for k in kids)
+            outs = sorted(k.communicate(timeout=scaled(30))[0].strip() for k in kids)
             self.assertEqual(outs, ["budget.day", "ok"], "round %d" % n)
 
 
@@ -799,7 +800,7 @@ class SignalTest(Base):
                 except ProcessLookupError:
                     return True
             self.assertTrue(wait_for(gone, 5), "the shard's group outlived 5 s")
-            kid.wait(timeout=15)
+            kid.wait(timeout=scaled(15))
         finally:
             if kid.poll() is None:
                 kid.kill()

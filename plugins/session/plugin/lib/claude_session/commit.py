@@ -33,7 +33,7 @@ gate's wall from the first such end (R13). Stdout is one line, last:
   commit <repo>: ok <sha>                       exit 0
   commit <repo>: red check exit <code>          the check's code (127, 126, 128+n a signal)
   commit <repo>: red moved exit 1               a named path changed during the check
-  commit <repo>: red <add|commit> exit <code>   git's own red
+  commit <repo>: red <add|commit> exit <code>   git's own red; 124 at its limit
   commit <repo>: red lock exit 124              another call held the lock past the wall
   commit <repo>: red busy exit 123, nothing committed: another call holds <lock>
                                                 a gate job's own line, in its log alone
@@ -44,6 +44,13 @@ gate's wall from the first such end (R13). Stdout is one line, last:
                                                 another writer moved HEAD or the index between
                                                 the `add -N` and the commit: their state stands
   commit <repo>: red restore exit 1, the index as found is kept at <snapshot>
+                                                git's index.lock named too, where it is left
+
+`git commit` runs the user's hooks, so its limit is the call's wall (`gate.wall`); any other git
+call here has `gitinfo.WRITE_TIMEOUT`. At the limit git gets SIGTERM and removes its own lock
+files. Where it ended by that within `gitinfo.END_GRACE` and no index.lock is left, the state is
+known: a red as any other, the index put back. Where it had to be killed, or a lock is left, what
+git did is not known: nothing is put back, and no index.lock of git's is ever removed here.
 
 One call at a time per work tree: a lock in its git dir is held from before the add until the
 line is printed, so the `ok` sha is the commit this call made; a second call waits up to the
@@ -89,6 +96,7 @@ NAMED = 20
 DEVNULL = subprocess.DEVNULL
 LOCK = "agentik-commit.lock"         # in the git dir: one call at a time (round 1, F1)
 LOCK_RED = 124                       # a lock not had within the wall: `red lock exit 124`
+GIT_RED = 124                        # git past its limit, ended by itself: `red commit exit 124`
 BUSY = 123                           # a gate job that met the lock held: `red busy exit 123`
 BUSY_TRY = 0.2                       # seconds it tries: a waiting caller's look holds it an instant
 SNAP = "agentik-commit.index"        # in the git dir: the index file as found (F3, F4)
@@ -177,21 +185,26 @@ def _reason(err) -> str:
 
 
 class _GitTimeout(Refused):
-    """No reliable observation of the index or HEAD."""
+    """No reliable observation of the index or HEAD. `ended`: git ended by itself at SIGTERM."""
+
+    def __init__(self, verb, limit, ended):
+        super().__init__(f"git {verb} timed out after {limit} s")
+        self.verb, self.ended = verb, ended
 
 
-def _run_git(cwd, args, *, stdin=None, index=None):
+def _run_git(cwd, args, *, stdin=None, index=None, timeout=None):
+    limit = gitinfo.WRITE_TIMEOUT if timeout is None else timeout
     try:
         return gitinfo.run_git(("git",) + args, cwd=cwd, env=_env(index), input=stdin,
                                stdin=None if stdin is not None else DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               timeout=gitinfo.WRITE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise _GitTimeout(f"git {args[0]} timed out") from None
+                               timeout=limit, grace=gitinfo.END_GRACE)
+    except subprocess.TimeoutExpired as late:
+        raise _GitTimeout(args[0], limit, getattr(late, "ended", False)) from None
 
 
-def _git(cwd, *args, z=False, stdin=None, index=None):
-    p = _run_git(cwd, args, stdin=stdin, index=index)
+def _git(cwd, *args, z=False, stdin=None, index=None, timeout=None):
+    p = _run_git(cwd, args, stdin=stdin, index=index, timeout=timeout)
     if z:
         return p.returncode, [os.fsdecode(f) for f in p.stdout.split(b"\0") if f], p.stderr
     return p.returncode, p.stdout.decode(errors="replace").strip(), p.stderr
@@ -811,7 +824,8 @@ def _witnessed(top, cwd, name, paths, argv, msg, env, gated, caller, wall, index
                 raise Red("add", _code(code))
         after = _entries(top)
         old = _head(top)
-        code, said, err = _git(cwd, "commit", "-q", "--only", *msg, "--", *paths)
+        code, said, err = _git(cwd, "commit", "-q", "--only", *msg, "--", *paths,
+                               timeout=wall)
         if code != 0:                   # git's reason on stdout ("nothing to commit") too
             # R8: a reason is never lost: stderr as it came where nothing else is left;
             # R11: a blank line beside the advice is nothing
@@ -832,7 +846,12 @@ def _witnessed(top, cwd, name, paths, argv, msg, env, gated, caller, wall, index
         with _held():
             try:
                 if isinstance(exc, _GitTimeout) and os.path.exists(snap):
-                    raise exc
+                    if not exc.ended or os.path.lexists(index + ".lock"):
+                        raise exc
+                    if exc.verb in ("add", "commit"):
+                        print(f"commit-step: {exc} and was ended; a hook it started may still "
+                              "be running", file=sys.stderr, flush=True)
+                        exc = Red(exc.verb, GIT_RED)
                 line = _failed(exc, top, cwd, name, paths, (base, after, old), index, snap,
                                (new, bool(argv), witness))
             except _GitTimeout as timeout:
@@ -841,6 +860,9 @@ def _witnessed(top, cwd, name, paths, argv, msg, env, gated, caller, wall, index
                 print(f"commit-step: {timeout}. Inspect HEAD and the index before retrying.",
                       file=sys.stderr)
                 line = f"commit {name}: red restore exit 1, the index as found is kept at {snap}"
+                if os.path.lexists(index + ".lock"):
+                    line += (f"; git's {index}.lock is left: see that no git runs in {top}, then "
+                             "remove it")
             if line:
                 print(line, flush=True)
         if isinstance(exc, (Red, Refused)) and line.startswith(f"commit {name}: red restore "):

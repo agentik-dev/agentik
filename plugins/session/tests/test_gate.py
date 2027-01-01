@@ -349,12 +349,24 @@ def test_notify_rechecks_the_base_before_post(url, monkeypatch):
 
 
 @pytest.mark.parametrize("scheme", ["https", "http"])
-def test_notify_encodes_one_topic_segment(scheme):
+def test_notify_posts_to_the_topic_under_the_base(scheme):
     posts = []
     base = scheme + "://x.invalid:8080/path/"
-    cfg = {"ntfy_url": base, "ntfy_topic": "two /?#%é"}
+    cfg = {"ntfy_url": base, "ntfy_topic": "Gates_2-x"}
     assert gate.notify(_results(1)[0], cfg, lambda *a: posts.append(a[0])) is None
-    assert posts == [base + "two%20%2F%3F%23%25%C3%A9"]
+    assert posts == [base + "Gates_2-x"]
+
+
+@pytest.mark.parametrize("topic", ["private?priority=high", "private/high", "private%20b", "private b",
+                                   "private#x", "privaté", "private\n", ".", ".."])
+def test_notify_refuses_a_topic_the_server_does_not_take(topic):
+    """Quoted, it would name another topic: nothing is posted, and the line names the setting,
+    never the topic, and says what to change."""
+    posts = []
+    err = gate.notify(_results(1)[0], {"ntfy_url": "https://x.invalid", "ntfy_topic": topic},
+                      lambda *a: posts.append(a))
+    assert posts == [] and "gate.ntfy_topic" in err and "priva" not in err
+    assert "letters, digits, _ and -" in err and "query" in err and "\n" not in err
 
 
 def test_notify_needs_both_keys():

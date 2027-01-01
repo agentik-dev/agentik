@@ -14,6 +14,7 @@ from pathlib import Path
 from agentik_harness.statusline import _band_is_own_and_fresh, render_statusline
 from tests.test_harness import HarnessBase
 from tests.test_hb1_banner_usage import FIVE_RESET, NOW, SID, WEEK_RESET, _iso
+from tests._timing import scaled
 
 
 class SyncWriteTest(HarnessBase):
@@ -95,7 +96,7 @@ class SyncWriteTest(HarnessBase):
             self.assertNotIn("refreshInterval", self.load(self.cset)["statusLine"])
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
-            worker.join(10)
+            worker.join(scaled(10))
         self.assertEqual(got, ["wrote"])
         self.assertEqual(self.load(self.cset)["statusLine"]["refreshInterval"], 60)
 
@@ -465,7 +466,7 @@ class IdleWeekWithNoFiveHourTest(_Band, HarnessBase):
                 for ago, sid, pct in ((3000, SID, 22), (2400, "cc-busy", 58), (120, "cc-busy", 60))]
         done = subprocess.run([sys.executable, "-B", "-c", WRITER, str(lib), str(int(NOW))],
                               input=json.dumps(rows), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=60)
+                              universal_newlines=True, timeout=scaled(60))
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from _timing import scaled
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugin/scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -32,7 +33,7 @@ class Reply(unittest.TestCase):
                 subprocess.run([sys.executable, "-B", "-c",
                                 "import respeak_io; respeak_io.replace_bytes('out', b'new')"],
                                cwd=root, env={**os.environ, "PYTHONPATH": str(SCRIPTS)},
-                               umask=mask, check=True, timeout=10)
+                               umask=mask, check=True, timeout=scaled(10))
                 self.assertEqual(stat.S_IMODE(dest.stat().st_mode), expected)
                 dest.chmod(0o600)
                 self.assertEqual(dest.read_bytes(), b"new")

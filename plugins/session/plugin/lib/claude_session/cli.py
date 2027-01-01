@@ -2915,7 +2915,7 @@ def _run_harness(args) -> int:
         _die(f"session run: cannot start agentik-harness: {exc}", 2)
 
 
-def cmd_run(args, extra_env=None) -> int:
+def cmd_run(args, extra_env=None, writes=True) -> int:
     """`agentik session run`: start claude, and restart it at each confirmed RESPAWN
     close (respawn-r1 §3). Every refusal before the first start exits 2 with one line.
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
@@ -3049,7 +3049,8 @@ def cmd_run(args, extra_env=None) -> int:
                        argv=["agentik", "session", *args.raw_argv], warnings=warnings,
                        flags=flags, added=extra_env, unsent=unsent,
                        look=lambda: _charter_folder_now(cwd),
-                       resolved=starter and not named.get("CLAUDE_SESSION_PROFILE")).run()
+                       resolved=starter and not named.get("CLAUDE_SESSION_PROFILE"),
+                       writes=writes).run()
 
 
 def _security_models(args) -> int:
@@ -3156,7 +3157,8 @@ def cmd_security_review(args) -> int:
                                                               first),
                              dry_run=dry, chain=None, raw_argv=args.raw_argv)
     try:
-        rc = cmd_run(run, extra_env=security.names(pin, folder))
+        # its session writes in the run's folder alone: it runs beside the checkout's writer
+        rc = cmd_run(run, extra_env=security.names(pin, folder), writes=False)
     except SystemExit:                  # G4: a refusal after the make leaves no run folder
         if not dry:
             security.unmake(folder)

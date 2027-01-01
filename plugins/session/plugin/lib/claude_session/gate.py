@@ -4091,18 +4091,24 @@ def wait_chain(root, name: str, sid, poll=WAIT_POLL, timeout=None, sleep=None, c
         sleep(poll if left is None else min(poll, left))
 
 
+NTFY_TOPIC = re.compile(r"[A-Za-z0-9_-]+")      # what the server takes as a topic
+
+
 def notify(result: dict, cfg: dict, post=None) -> str | None:
     """POST the wait line to `ntfy_url/ntfy_topic` when both are set; the error as one
-    line when it fails, else None."""
+    line when it fails, else None. A topic outside the server's alphabet is refused, since
+    quoted it would name another topic."""
     url, topic = (cfg or {}).get("ntfy_url"), (cfg or {}).get("ntfy_topic")
     if not (isinstance(url, str) and url and isinstance(topic, str) and topic):
         return None
-    from urllib.parse import quote
     from .resolver import valid_ntfy_url
-    if not valid_ntfy_url(url) or topic in (".", ".."):
+    if not valid_ntfy_url(url):
         return f"gate {result.get('id')}: invalid ntfy destination"
+    if not NTFY_TOPIC.fullmatch(topic):
+        return (f"gate {result.get('id')}: ntfy: nothing sent: gate.ntfy_topic holds more than "
+                "letters, digits, _ and -; set the topic's name alone, with no query or path")
     try:
-        target = url.rstrip("/") + "/" + quote(topic, safe="")
+        target = url.rstrip("/") + "/" + topic
         (post or _default_post)(target, wait_line(result).encode(),
                                 {"Title": f"gate {result.get('repo')}: exit {result.get('exit')}"},
                                 5)

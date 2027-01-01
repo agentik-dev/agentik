@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 from agentik_harness import cli as harness_cli
+from tests._timing import scaled
 
 LIB = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, "plugin", "lib"))
 SGR_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -59,7 +60,7 @@ def _write_exe(path, text):
 def _run(env, words):
     return subprocess.run(
         [sys.executable, "-m", "agentik_harness.cli_entry"] + list(words),
-        env=env, capture_output=True, text=True, timeout=60,
+        env=env, capture_output=True, text=True, timeout=scaled(60),
     )
 
 
@@ -122,7 +123,7 @@ class TestExecAliases(unittest.TestCase):
                                % sys.executable)
                     runs.append([os.path.join(tmp, "bin", "agentik"), "harness"] + words)
                 for argv in runs:
-                    proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+                    proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=scaled(60))
                     self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
                     # row hw1 n11: under a `--json` before the verb the refusal is JSON on stdout
                     self.assertIn(fix, proc.stdout if words[0] == "--json" else proc.stderr, argv)

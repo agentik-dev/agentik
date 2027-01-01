@@ -128,13 +128,13 @@ class Deadline(unittest.TestCase):
 
     def call(self, argv, payload, **kw):
         p = self.start(argv, **kw)
-        out, err = p.communicate(json.dumps(payload), timeout=60)
+        out, err = p.communicate(json.dumps(payload), timeout=scaled(60))
         return p.returncode, out, err
 
     def unread(self, argv, **kw):
         """The hook's answer while its stdin stays open and empty."""
         p = self.start(argv, **kw)
-        code = p.wait(timeout=20)
+        code = p.wait(timeout=scaled(20))
         return code, p.stdout.read(), p.stderr.read()
 
     def agy_denied(self, got, tool, limit=1):
@@ -205,7 +205,7 @@ class Deadline(unittest.TestCase):
             p = self.start(argv, home=self.place(home))
             p.stdout.close()
             p.stderr.close()
-            return p.wait(timeout=20)
+            return p.wait(timeout=scaled(20))
         auggie, agy = self.both(lambda: unheard(AUGGIE, "auggie"), lambda: unheard(AGY, "agy"))
         for argv, got, code in ((AUGGIE, auggie, 2), (AGY, agy, 0)):
             with self.subTest(argv=argv):
@@ -413,7 +413,7 @@ class Deadline(unittest.TestCase):
         def began(ago):
             env = {"HOME": self.place(ago), "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB)}
             return subprocess.run([sys.executable, "-c", child, ago] + AUGGIE, env=env, text=True,
-                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         past, now = self.both(lambda: began("60"), lambda: began("0"))
         for ago, ended, want in (("60", past, 2), ("0", now, 0)):
             with self.subTest(ago=ago):
@@ -450,7 +450,7 @@ class Deadline(unittest.TestCase):
 
         def stuck(argv, home):
             p = self.start(argv, stdout=full(), home=self.place(home))
-            return p.wait(timeout=20), p.stderr.read()
+            return p.wait(timeout=scaled(20)), p.stderr.read()
         agy, auggie = self.both(lambda: stuck(AGY_NAMED, "agy"), lambda: stuck(AUGGIE, "auggie"))
         for argv, ended, want in ((AGY_NAMED, agy, 0), (AUGGIE, auggie, 2)):
             with self.subTest(argv=argv):
@@ -516,7 +516,7 @@ class Deadline(unittest.TestCase):
             p = self.start(argv, timeout=30, home=self.place(home),
                            PYTHONIOENCODING="utf-8:strict")
             p.stdin.buffer.write(b'{"tool_name": "\xff"}')
-            out, err = p.communicate(timeout=60)
+            out, err = p.communicate(timeout=scaled(60))
             return p.returncode, out, err
         ended = self.both(lambda: undecodable(AGY, "agy"), lambda: undecodable(AUGGIE, "auggie"))
         for host, got in zip(("agy", "auggie"), ended):
@@ -537,7 +537,7 @@ class Deadline(unittest.TestCase):
                  "pretool.main(None, cli)\n")
         env = {"HOME": self.home, "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB)}
         r = subprocess.run([sys.executable, "-c", child] + AUGGIE, env=env, text=True,
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("made_up_module", r.stderr)
 

@@ -10,6 +10,7 @@ import unittest
 
 from tests.surface import surface_files
 from tests.test_s4d_status_page import doc, section
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-spec")
@@ -48,7 +49,7 @@ class TheSurface(unittest.TestCase):
 
     def test_accepts_help_names_the_line(self):
         p = subprocess.run([LAUNCHER, "accept", "--help"], stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60, stdin=subprocess.DEVNULL)
+                           stderr=subprocess.PIPE, timeout=scaled(60), stdin=subprocess.DEVNULL)
         self.assertEqual(p.returncode, 0, p.stderr)
         help_ = p.stdout.decode("utf-8")
         for words in ("accept: allocation: suspect by this batch:", "not checked:",

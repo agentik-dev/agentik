@@ -893,6 +893,42 @@ class SyncDualRenderAndPlugTest(HarnessBase):
                     self.assertEqual({a["status"] for a in repeat["actions"]}, {"fresh"})
                     self.assertEqual([path.stat().st_ino for path in targets], before)
 
+    def test_sync_names_a_repository_it_cannot_read_and_goes_on(self):
+        repos = []
+        for name in ("one", "broken", "three"):
+            repo = os.path.join(self.tmp, name)
+            os.makedirs(os.path.join(repo, ".git"))
+            self.write(Path(repo, "DECISIONS.md"), "# Decisions\n")
+            self.write(Path(repo, "CLAUDE.md"), "<!-- BEGIN GENERATED: decisions -->\n"
+                       f"Only {name}\n<!-- END GENERATED: decisions -->\n")
+            repos.append(repo)
+        config = Path(repos[1], ".agentik", "config.yaml")
+        config.parent.mkdir()
+        config.write_bytes(b"context:\n  a: \xff\xfe\n")
+        for host in ("agy", "claude"):
+            with self.subTest(host=host):
+                rc, out, err = self.run_cli("sync", "--host", host, *repos)
+                self.assertEqual(rc, 2, err)
+                (line,) = [ln for ln in out.splitlines() if "unreadable" in ln]
+                self.assertIn("broken", line)
+        for repo in repos:
+            self.assertIn("Only", Path(repo, "AGENTS.md").read_text(encoding="utf-8"))
+        rc, out, _ = self.run_cli("sync", "--host", "agy", "--json", *repos)
+        doc = json.loads(out)
+        self.assertEqual((rc, doc["ok"]), (2, False))
+        (row,) = [a for a in doc["actions"] if a["status"] == "unreadable"]
+        self.assertEqual(row["target"], repos[1])
+        self.assertIn(str(config), row["error"])
+        self.assertEqual(list(doc["repo_layers"]), [repos[0], repos[2]])
+
+    def test_sync_still_refuses_a_user_layer_it_cannot_read(self):
+        user = Path(self.config, "agentik", "preferences.yaml")
+        self.write(user, "")
+        user.write_bytes(b"context:\n  a: \xff\n")
+        rc, _, _ = self.run_cli("sync", "--host", "agy", self.repo)
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(self.plugin_dir))
+
     def test_sync_writes_agy_plugin_auggie_rules_and_dual_agents_md(self):
         rc, out, err = self.run_cli("sync", "--host", "all", self.repo)
         self.assertEqual(rc, 0, err)

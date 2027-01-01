@@ -4,6 +4,7 @@
 package gate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -27,7 +28,7 @@ import (
 type ExitFacts struct{ Seen, IsError bool }
 
 // Verify is the repo's verify line for the gate: Name is the queue's
-// `verify` (night.VerifyLine's input; empty is none), Baseline the plan's
+// `verify` (night.ResolveVerify's input; empty is none), Baseline the plan's
 // measure on main (nil for a hand gate: green only), Harness the row's
 // queue `harness` (queue.HarnessOf resolves it; nil is the default).
 // Source is the packets source (effects.Config.Packets, AR29 act 3): set,
@@ -1293,6 +1294,9 @@ func Hand(fx effects.Effects, root string, v Verify, r queue.Row, q ...*queue.Qu
 			break
 		}
 	}
+	if fx.Ctx != nil && fx.Ctx.Err() != nil { // the trap's signal, in the baseline or its wait for the load: no line of the row starts
+		return relay.Unrun, "", none, fmt.Errorf("gate %s: stopped by %w", r.ID, context.Cause(fx.Ctx))
+	}
 	// §3 over the row's edges (its dependencies and a base not main): the
 	// invariants read them, so a hand gate over a row whose dependency is
 	// not satisfied is failed invariant.
@@ -1314,7 +1318,9 @@ func Hand(fx effects.Effects, root string, v Verify, r queue.Row, q ...*queue.Qu
 // --no-commit`, the verify line, and a commit; on any failure after the
 // merge started, `git merge --abort`, so the root returns to its head and
 // the branch is untouched. Verify is the queue's `verify` (`auto` resolves
-// by night.VerifyLine). The verify passes green (exit 0) only (ADV6-5):
+// by night.ResolveVerify; a probe that did not run or finish, the load still
+// high among its reasons, refuses the merge: a `merge` line `aborted` naming
+// it). The verify passes green (exit 0) only (ADV6-5):
 // a red main never merges. The anchor is baseline, the plan's measure on
 // main, placed at the root's head (night.Anchor: at another head the memo
 // answers there, else it is stale); with none, or an unrun one, the memo's
@@ -1413,7 +1419,12 @@ func MergeIfGreen(fx effects.Effects, root string, g relay.Gate, branch, verify 
 	}
 	// On main, before the merge: the probe and the anchor read the memo
 	// (§15); the merged tree's verify line is never memoized.
-	line := night.VerifyLine(night.MemoShell(fx, root), root, verify)
+	line, err := night.ResolveVerify(night.MemoShell(fx, root), root, verify)
+	if err != nil { // the probe did not run (the load, a signal) or finish: no line known, never none
+		err = fmt.Errorf("merge %s: the verify line's probe: %w", branch, err)
+		record("aborted", err.Error())
+		return "", err
+	}
 	abort := func(err error) (string, error) {
 		if aerr := w.MergeAbort(root); aerr != nil {
 			err = fmt.Errorf("%w; merge --abort: %v", err, aerr)

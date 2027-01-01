@@ -61,6 +61,8 @@ def declare(env, top, spec):
 def repo(env, top):
     os.makedirs(top, exist_ok=True)
     git(env, top, "init", "-q", "-b", "main")
+    git(env, top, "config", "maintenance.auto", "false")  # no background repack
+    git(env, top, "config", "gc.auto", "0")
     with open(os.path.join(top, "README.md"), "w") as fh:
         fh.write("a made-up repo\n")
     git(env, top, "add", "README.md")

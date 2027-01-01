@@ -15,6 +15,7 @@ import subprocess
 from tests.test_s2_intake import LAUNCHER, Temp
 from tests.test_s4a_allocation_check import Check, closing
 from tests.test_s4a_allocation_write import desk
+from tests._timing import scaled
 
 NO_CLOSED = "no row: closed rows not read, the file has no closed list"
 MISSING = object()
@@ -167,7 +168,7 @@ class Line7StandardInput(Rows):
     def run_stdin(self, data, *argv):
         return subprocess.run([LAUNCHER, "allocation", "--check"] + list(argv), cwd=self.repo,
                               env=self.env, input=data, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=60)
+                              stderr=subprocess.PIPE, timeout=scaled(60))
 
     def test_rows_dash_reads_standard_input(self):
         data = json.dumps(rows_object([("count-shown", "open", ["counter/2.2"])], [])).encode()
@@ -218,14 +219,14 @@ class Line1TheProof(Temp):
     def git(self, cwd, *argv):
         p = subprocess.run(["git", "-C", cwd] + list(argv), env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=30)
+                           stderr=subprocess.PIPE, timeout=scaled(30))
         self.assertEqual(p.returncode, 0, (argv, p.stderr))
         return p.stdout.decode("utf-8")
 
     def tool(self, *argv, code=0):
         p = subprocess.run([LAUNCHER] + list(argv), cwd=self.work, env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         self.assertEqual(p.returncode, code, (argv, p.stdout, p.stderr))
         return p.stdout.decode("utf-8")
 

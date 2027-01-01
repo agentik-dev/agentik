@@ -32,6 +32,7 @@ sys.path.insert(0, HERE)
 import test_tw42_start_tests as tw42  # noqa: E402  (its helper `end_group`, its lib path)
 import test_tw44_start_sweep as tw44  # noqa: E402  (its helper `end_group`)
 from apilane import check as C, proc  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 PS = "%a %b %d %H:%M:%S %Y"     # `ps -o lstart=` under LC_ALL=C and TZ=UTC
 
@@ -128,7 +129,7 @@ class FifoTagTest(unittest.TestCase):
         try:
             p = subprocess.run([sys.executable, "-I", "-c", TAGGED, tw42.LIB, wt, run_dir, home],
                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               timeout=20)
+                               timeout=scaled(20))
         except subprocess.TimeoutExpired:
             self.fail("the check waited on the FIFO at check-tag/%s" % leaf)
         self.assertEqual(p.returncode, 0, p.stderr)

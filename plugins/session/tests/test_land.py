@@ -55,7 +55,9 @@ class LandCase(unittest.TestCase):
         gitconfig = os.path.join(self.tmp, "gitconfig")
         with open(gitconfig, "w") as fh:
             fh.write("[user]\n\tname = Land Test\n\temail = land@" + "example.invalid\n"
-                     "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n")
+                     "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n"
+                     # each repository starts no background repack while it is cloned or removed
+                     "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
         self.order = os.path.join(self.tmp, "order")
         self.env = dict(os.environ)
         self.env.update({

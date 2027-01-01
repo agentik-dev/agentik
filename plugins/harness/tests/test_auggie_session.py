@@ -16,6 +16,7 @@ from agentik_harness.hooks import handle_auggie_hook_event
 from agentik_harness.session_loop import SessionSupervisor
 from tests.test_harness import HarnessBase
 from tests.test_session_loop import FAKE_AGY
+from tests._timing import scaled
 
 
 class AuggieSessionTest(HarnessBase):
@@ -283,7 +284,7 @@ class AuggieSessionTest(HarnessBase):
                 os.environ.update(TEST_MODE=mode, TEST_CLI=str(cli))
                 result = subprocess.run([sys.executable, str(cli), "session", "--host", "auggie",
                                          "--handover", str(self.handover)], capture_output=True,
-                                        text=True, timeout=15)
+                                        text=True, timeout=scaled(15))
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual("did not confirm" in result.stderr, code == 2)
                 call, hooks = self.calls()[-2:]

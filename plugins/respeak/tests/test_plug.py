@@ -116,7 +116,7 @@ class Box:
 
     def run(self, *args, cwd=None, **extra):
         return subprocess.run([LAUNCHER] + list(args), cwd=cwd or self.proj, env=self.env(**extra),
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
 
     def json(self, *args, cwd=None, **extra):
         p = self.run(*args, cwd=cwd, **extra)
@@ -454,11 +454,11 @@ class Bare(Case):
     def test_no_pyyaml(self):
         env = self.box.env()
         p = subprocess.run([PY, "-S", PLUG, "describe", "--json"], cwd=self.box.proj, env=env,
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=scaled(30))
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["tool"], "respeak")
         p = subprocess.run([PY, "-S", PLUG, "describe", "config", "--json"], cwd=self.box.proj, env=env,
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=scaled(30))
         self.assertEqual(p.returncode, 2)
         obj = json.loads(p.stdout)
         self.assertIs(obj["ok"], False)
@@ -470,7 +470,7 @@ class Bare(Case):
         self.box.write(self.box.user_file, "narrative:\n  tech_level: 2\n")
         mine = self.box.run("config", "explain")
         theirs = subprocess.run(["bash", WRAPPER, "explain"], cwd=self.box.proj, env=self.box.env(),
-                                capture_output=True, timeout=30)
+                                capture_output=True, timeout=scaled(30))
         self.assertEqual(mine.returncode, 0, mine.stderr)
         self.assertEqual(mine.stdout, theirs.stdout)
         self.assertEqual(mine.returncode, theirs.returncode)
@@ -558,7 +558,7 @@ PY
         path = self.box.stub()
         mine = self.box.run("doctor", PATH=path)
         theirs = subprocess.run(["bash", DOCTOR], cwd=self.box.proj, env=self.box.env(PATH=path),
-                                capture_output=True, timeout=30)
+                                capture_output=True, timeout=scaled(30))
         self.assertEqual(mine.returncode, theirs.returncode)
         self.assertEqual(mine.stdout, theirs.stdout)
         self.assertIn("agentik-respeak doctor", mine.stdout.decode())
@@ -632,7 +632,7 @@ class WritesUnpinned(unittest.TestCase):
                "XDG_STATE_HOME": os.path.join(home, ".local", "state"),
                "XDG_DATA_HOME": os.path.join(home, ".local", "share")}
         p = subprocess.run([LAUNCHER] + words, cwd=proj, env=env, stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=60)
+                           capture_output=True, timeout=scaled(60))
         self.assertIn(p.returncode, (0, 1, 2, 3), (words, p.stderr))
         if "--json" in words:
             self.assertIn("schema", json.loads(p.stdout.decode("utf-8")), words)
@@ -653,7 +653,7 @@ class WritesUnpinned(unittest.TestCase):
     @unittest.skipUnless(os.path.isfile("/usr/bin/python3"), "no /usr/bin/python3")
     def test_system_python(self):
         p = subprocess.run(["/usr/bin/python3", "-B", "-c", "import sys; print(sys.version_info >= (3, 8))"],
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=scaled(30))
         if p.stdout.strip() != b"True":
             self.skipTest("/usr/bin/python3 is older than 3.8")
         self.each_verb()

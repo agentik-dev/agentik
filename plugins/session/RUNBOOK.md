@@ -1192,6 +1192,10 @@ for help.
 
 With Claude Code, the launcher starts a fresh sitting each time one closes
 on RESPAWN. Run it at a terminal outside any Claude Code session.
+One `run` holds a checkout at a time, whatever its profile or chain: a second
+`run` there exits 2 and names the folder, while `start` goes ahead with a
+warning and no launcher, and `security-review`, which writes nothing in the
+checkout, takes no lock.
 
 ```sh
 CLAUDE_SESSION_PROFILE=orchestrator-opus agentik session run --chain night -- \
@@ -1699,7 +1703,9 @@ agentik session gate import-results               # every kept result.json into 
   `<url>/<topic>`, `Title: gate <repo>: exit <code>`; a failure is one line in
   `runner.log`. The runner reads that user layer alone, since it serves every
   repo. Use an HTTP or HTTPS base URL without credentials, query or fragment.
-  The runner encodes the topic as one path segment and omits it from errors.
+  The topic is its name alone: letters, digits, `_` and `-`. With anything else,
+  such as a query, nothing is sent and `runner.log` names the setting. An error
+  never holds the topic.
 
 The runner (`gate serve`, internal), one process holding a set of children it
 polls, is spawned detached by `run`, `wait` and `status` while the queue is not
@@ -1763,6 +1769,12 @@ for SIGTERM), stderr naming this call's paths still staged and
 cannot be made reads `red restore exit 1, the index as found is kept at
 <path>`; the copy stays, and a later call refuses until it is moved back
 over the index or removed. After a SIGKILL the copy is the way back.
+- The commit's own limit is the call's wall (`gate.wall`), since git runs the
+  user's hooks in it. At the limit git gets SIGTERM, removes its lock files and
+  the line reads `red commit exit 124`, the index as it was found; a hook it
+  started may still be running. A git that had to be killed is the `red restore`
+  line, which names an `index.lock` left behind: see that no git runs in the
+  repo, then remove it. Nothing here removes one of git's.
 - Refused, exit 2, the index as found: no path; `-A`, `-u`; the whole tree
   (`.` at the top, `..` below it, its absolute path); a path outside the repo;
   an untracked nested repo, or a directory holding one, which git would add as

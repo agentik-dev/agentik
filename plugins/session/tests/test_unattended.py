@@ -162,6 +162,46 @@ def test_green_built(box):
     assert oct(box.dir.stat().st_mode & 0o777) == "0o700"
 
 
+def late(monkeypatch, verb):
+    """git's `verb` never answers; the limits each git verb was given."""
+    run_git, limits = unattended.gitinfo.run_git, {}
+
+    def asked(argv, **kwargs):
+        limits.setdefault(argv[3], set()).add(kwargs["timeout"])
+        if argv[3] == verb:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return run_git(argv, **kwargs)
+    monkeypatch.setattr(unattended.gitinfo, "run_git", asked)
+    return limits
+
+
+def test_the_reads_that_judge_a_row_have_the_long_limit(box, monkeypatch):
+    limits = late(monkeypatch, None)
+    box.go([{"stream": "green.jsonl", "commit": True}], ["green-row"])
+    assert box.kind("row")[0]["state"] == "built"
+    assert limits["status"] == limits["rev-list"] == limits["worktree"] == {300}
+
+
+@pytest.mark.parametrize("verb", ["status", "rev-list"])
+def test_a_git_that_does_not_answer_is_its_own_reason(box, monkeypatch, verb):
+    late(monkeypatch, verb)
+    box.go([{"stream": "green.jsonl", "commit": True}], ["green-row"])
+    (row,) = box.kind("row")
+    wt = box.repo / ".claude" / "worktrees" / "green-row"
+    assert (row["state"], row["reason"], row["branch"]) == ("red", "git-timeout", "green-row")
+    assert row["sha"] == _git(wt, "rev-parse", "HEAD") and str(wt) in row["resume"]
+    assert [s for s in box.said if f"git {verb} did not answer in time" in s
+            and "branch green-row" in s], box.said
+
+
+def test_a_tree_git_does_not_read_in_time_is_not_reused_nor_called_unclean(box, monkeypatch):
+    wt = box.repo / ".claude" / "worktrees" / "green-row"
+    _git(box.repo, "worktree", "add", "-q", str(wt), "-b", "green-row", "main")
+    late(monkeypatch, "status")
+    got, why = unattended.stage(box.repo, "green-row", "main")
+    assert got is None and why == f"git status did not answer in time in {wt}"
+
+
 def test_max_turns_no_commit(box):
     box.go([{"stream": "max-turns.jsonl"}], ["max-row"])
     assert box.rc == 0

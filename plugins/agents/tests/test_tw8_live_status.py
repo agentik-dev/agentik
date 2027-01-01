@@ -24,6 +24,7 @@ from apilane import messages  # noqa: E402
 from apilane import progress as PROG  # noqa: E402
 from apilane import run as RUN  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 READER = {"schema": J.SCHEMA, "id": "c1", "budget_usd": 1.0,
           "shards": [{"label": "look", "type": "explore", "prompt": "look around"}]}
@@ -161,7 +162,7 @@ class CheckSecTest(Base):
                      writes=lambda tree, n, turn: al21b.put(tree, "ok.txt"))
         finally:
             halt.set()
-            th.join(5)
+            th.join(scaled(5))
         self.assertTrue(seen)
         self.assertGreaterEqual(max(seen), 1.0, seen)
 
@@ -247,7 +248,7 @@ class LiveFaultTest(unittest.TestCase):
                 got.append(e)
         t = threading.Thread(target=work)
         t.start()
-        t.join(5)
+        t.join(scaled(5))
         self.assertEqual(got, ["ok"])
         with self.assertRaises(OSError):    # the lane's own thread keeps today's raise
             state.write_live()

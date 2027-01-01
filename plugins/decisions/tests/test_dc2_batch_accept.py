@@ -10,6 +10,7 @@ import hashlib
 import io
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -504,6 +505,82 @@ class R5Write(Batch):
             self.ok("accept", targets[1], targets[0])
         self.assertEqual(taken, sorted(taken))
         self.assertEqual(len(taken), 2)
+
+
+class PartWrittenWords(Batch):
+    """Row 283 fix 1 R2: a ledger whose rollback failed part-way is never said to be not
+    written; every other failure reads as before, to the byte."""
+
+    SAID = ("R/decisions/log.jsonl: unwritable: [Errno 28] full; the rollback failed "
+            "part-way: R/decisions/0003-a.md holds the new text, it did not exist before")
+
+    def three(self):
+        targets = self.two()
+        self.west = self.repo("west", drafts={10: PROSE_ADR10})
+        os.chdir(self.tmp)
+        return targets + ["west/DECISIONS.md:10"]
+
+    def refused(self, targets, at, exc):
+        """`accept` of `targets` whose `at`-th ledger write raises `exc`; the Refusal
+        `_write` raised."""
+        self.host(env={}, ancestors=PERSON, answer=typed)
+        real_commit, real_write, calls, raised = common.commit_texts, batchaccept._write, [], []
+
+        def commit(texts, *argv, **kwargs):
+            calls.append(texts)
+            if len(calls) == at:
+                raise exc
+            return real_commit(texts, *argv, **kwargs)
+
+        def write(*argv, **kwargs):
+            try:
+                return real_write(*argv, **kwargs)
+            except Refusal as refused:
+                raised.append(refused)
+                raise
+        with mock.patch.object(batchaccept, "commit_texts", side_effect=commit), \
+                mock.patch.object(batchaccept, "_write", side_effect=write):
+            code, out, err = self.run_cli("accept", *targets)
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(len(raised), 1, err)
+        return raised[0]
+
+    def test_a_first_ledger_written_in_part(self):
+        found = self.refused(self.two(), 1, common.PartWritten(self.SAID))
+        self.assertIsInstance(found, common.PartWritten)
+        self.assertEqual(str(found), "accept: north/DECISIONS.md: " + self.SAID)
+
+    def test_a_later_ledger_written_in_part(self):
+        found = self.refused(self.three(), 2, common.PartWritten(self.SAID))
+        self.assertIsInstance(found, common.PartWritten)
+        self.assertEqual(str(found), "accept: wrote north/DECISIONS.md; written in part: "
+                         "south/DECISIONS.md (%s); not written: west/DECISIONS.md" % self.SAID)
+        self.assertIsNotNone(self.placed_in(self.north, 3))
+
+    def test_the_last_ledger_written_in_part(self):
+        found = self.refused(self.two(), 2, common.PartWritten(self.SAID))
+        self.assertEqual(str(found), "accept: wrote north/DECISIONS.md; written in part: "
+                         "south/DECISIONS.md (%s)" % self.SAID)
+
+    def test_other_failures_read_as_before(self):
+        for at, exc, said in (
+                (1, Refusal("disk full"), "accept: north/DECISIONS.md: disk full; nothing written"),
+                (1, OSError(28, "full"), "accept: north/DECISIONS.md: [Errno 28] full; nothing "
+                                         "written"),
+                (1, Refusal("accept: disk full"), "accept: north/DECISIONS.md: disk full; "
+                                                  "nothing written"),
+                (2, Refusal("disk full"), "accept: wrote north/DECISIONS.md; not written: "
+                                          "south/DECISIONS.md, west/DECISIONS.md "
+                                          "(south/DECISIONS.md: disk full)"),
+                (3, Refusal("disk full"), "accept: wrote north/DECISIONS.md, south/DECISIONS.md; "
+                                          "not written: west/DECISIONS.md (west/DECISIONS.md: "
+                                          "disk full)")):
+            with self.subTest(at=at, exc=exc):
+                for name in ("north", "south", "west"):
+                    shutil.rmtree(os.path.join(self.tmp, name), ignore_errors=True)
+                found = self.refused(self.three(), at, exc)
+                self.assertNotIsInstance(found, common.PartWritten)
+                self.assertEqual(str(found), said)
 
 
 if __name__ == "__main__":

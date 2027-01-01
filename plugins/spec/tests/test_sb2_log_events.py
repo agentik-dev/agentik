@@ -18,6 +18,7 @@ if LIB not in sys.path:
 
 from spec import record as rec  # noqa: E402
 from spec import fs, speclog, store  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 R1 = ("---\nspec: 1\ntitle: Dumps\nstatus: accepted\narea: Transport\ndate: 2026-12-01\n---\n"
       "# Spec record 1: Dumps\n\n## Statements\n"
@@ -138,7 +139,7 @@ class TheLibrary(Folder):
                 subprocess.run([sys.executable, "-B", "-c",
                                 "from spec import store; store.commit_texts([('new', 'content')])"],
                                cwd=self.spec, env={**os.environ, "PYTHONPATH": LIB},
-                               umask=mask, check=True, timeout=10)
+                               umask=mask, check=True, timeout=scaled(10))
                 self.assertEqual(os.stat(path).st_mode & 0o777, 0o666 & ~mask)
                 self.assertEqual(os.listdir(self.spec), ["new"])
                 os.remove(path)
@@ -190,7 +191,7 @@ class TheLibrary(Folder):
         env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                "HOME": self.tmp, "PATH": "/usr/bin:/bin"}
         subprocess.run(["git", "-C", self.tmp, "init", "-q", "-b", "main"], env=env,
-                       check=True, timeout=30)
+                       check=True, timeout=scaled(30))
         found = store.of_view(os.path.join(self.tmp, store.VIEW))
         self.assertEqual(found.top, self.tmp)
         self.assertEqual(found.log, self.log)

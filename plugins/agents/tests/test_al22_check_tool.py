@@ -171,7 +171,7 @@ class ServerTest(unittest.TestCase):
         self.say({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
                   "params": {"name": "check", "arguments": {"commands": [0]}}})
         path = os.path.join(self.dir, "request-1.json")
-        end = time.monotonic() + 10
+        end = time.monotonic() + scaled(10)
         while not os.path.exists(path) and time.monotonic() < end:
             time.sleep(0.02)
         with open(path) as fh:
@@ -293,7 +293,7 @@ class ServeTest(unittest.TestCase):
         self.serve.work = work
         request(self.dir, 1)
         self.serve.tick()
-        self.assertTrue(go.wait(5))
+        self.assertTrue(go.wait(scaled(5)))
         request(self.dir, 2)        # B3: a request while a check runs reads busy at once
         self.serve.tick()
         self.assertTrue(response(self.dir, 2)["text"].startswith("refused: busy"))
@@ -551,7 +551,7 @@ class LaneTest(Tool):
             if n == 1:
                 answers[1] = h.ask(commands=[0])
             else:
-                end = time.monotonic() + 20
+                end = time.monotonic() + scaled(20)
                 while not os.path.exists(held) and time.monotonic() < end:
                     time.sleep(0.02)
                 answers[2] = h.ask(commands=[0])

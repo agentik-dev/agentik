@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -38,7 +39,7 @@ class StampBelowTheTop(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git"] + list(args), cwd=self.repo, env=self.env, check=True,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              universal_newlines=True, timeout=30).stdout
+                              universal_newlines=True, timeout=scaled(30)).stdout
 
     def manifest(self, version=None):
         path = os.path.join(self.sub, "plugin", ".claude-plugin", "plugin.json")
@@ -57,7 +58,7 @@ class StampBelowTheTop(unittest.TestCase):
         return subprocess.run(["make", "-s", "stamp", "PY=" + sys.executable] + list(more),
                               cwd=self.sub, env=self.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=60)
+                              universal_newlines=True, timeout=scaled(60))
 
     def test_the_base_manifest_is_read_one_folder_down(self):
         self.manifest("0.4.0")

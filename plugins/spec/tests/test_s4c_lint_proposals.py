@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 from tests.test_s2_intake import FIXTURES, INTERPRETERS, REQLINT, Checkout, module
+from tests._timing import scaled
 
 # the last commit whose lint had no proposals input; its lint is the baseline of the bytes
 BEFORE = "f4365e45caf66eea9cd5382b7a7d3ea6bb4ee9eb"
@@ -29,7 +30,7 @@ def earlier_lint(test):
     p = subprocess.run(["git", "-C", os.path.dirname(os.path.dirname(REQLINT)), "show",
                         BEFORE + ":plugin/lib/reqlint.py"], env=test.env,
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       timeout=30)
+                       timeout=scaled(30))
     if p.returncode != 0:
         test.skipTest("the history holds no commit %s" % BEFORE[:12])
     with open(path, "wb") as fh:
@@ -57,7 +58,7 @@ class Fixtures(Checkout):
     def lint(self, *words, exe=None):
         p = subprocess.run([exe or sys.executable, REQLINT] + list(words), cwd=self.fx,
                            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
 
     def put(self, name, data):

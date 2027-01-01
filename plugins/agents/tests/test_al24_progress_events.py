@@ -331,7 +331,7 @@ class Lane(Stream):
                     os.close(os.open(p, os.O_RDONLY | os.O_NONBLOCK))
                 except OSError:
                     pass
-            th.join(10)
+            th.join(scaled(10))
             self.fail("the turn did not end within %s s" % deadline)
         if "e" in box:
             raise box["e"]
@@ -654,7 +654,7 @@ class EventsTest(Job):
                      writes=lambda tree, n, turn: al21b.put(tree, "ok.txt"))
         finally:
             halt.set()
-            th.join(5)
+            th.join(scaled(5))
         self.assertEqual(len(seen), 2, seen)
         self.assertIn("echo first", seen[0][0])
         self.assertNotIn("test -f", seen[0][0])

@@ -333,7 +333,7 @@ class ThreeWritersTest(Writers):
                          ["w1-01", "w1-02"])
 
     def test_a_stop_during_three_writers_leaves_three_settled_records(self):
-        started = threading.Barrier(3, timeout=10)
+        started = threading.Barrier(3, timeout=scaled(10))
 
         def writes(tree, n):
             al9b.put(os.path.join(tree, "f.txt"), "%d\n" % n)
@@ -413,7 +413,7 @@ class FifoTest(Writers):
         box = []
         t = threading.Thread(target=lambda: box.append(fn(*a, **k)), daemon=True)
         t.start()
-        t.join(10)
+        t.join(scaled(10))
         self.assertFalse(t.is_alive(), "%s hung on the FIFO" % fn.__name__)
         return box[0]
 
@@ -778,7 +778,7 @@ class SettleInFlightTest(Writers):
         def join(thread, timeout=None):
             if timeout != 60:
                 return real(thread, timeout)
-            end = time.monotonic() + 30
+            end = time.monotonic() + scaled(30)
             while thread.is_alive() and thread is not held.get("thread") \
                     and time.monotonic() < end:
                 real(thread, 0.05)
@@ -792,7 +792,7 @@ class SettleInFlightTest(Writers):
             where[k["run"]] = threading.current_thread() is threading.main_thread()
             if k["run"] == "w1-02":
                 held["thread"] = threading.current_thread()
-                gate.wait(10)
+                gate.wait(scaled(10))
             return settle(w, **k)
         timer = threading.Timer(0.5, gate.set)
         timer.start()
@@ -1124,7 +1124,7 @@ class SecondFaultTest(Writers):
         self.assertEqual((day["held_usd"], day["unsettled"]), (0.0, []))
         self.assertEqual([m for m, p in self.procs.items() if p.poll() is None], [])
         self.release.set()
-        end = time.time() + 10
+        end = time.time() + scaled(10)
         recs = {}
         while time.time() < end:
             recs = {}

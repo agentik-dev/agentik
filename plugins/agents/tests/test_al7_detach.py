@@ -543,7 +543,7 @@ class RefuseTest(Det):
                 for th in ths:
                     th.start()
                 for th in ths:
-                    th.join(120)
+                    th.join(scaled(120))
             rcs = sorted(box[k][0] for k in (0, 1))
             self.assertEqual(rcs, [0, 2], box)
             win = [box[k] for k in (0, 1) if box[k][0] == 0][0]
@@ -566,7 +566,7 @@ class ReaperTest(Det):
             os.killpg(parent.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        parent.wait(30)
+        parent.wait(scaled(30))
         parent.stdout.close()
         parent.stderr.close()
         pid = self.rec("rp", "start.json")["pid"]
@@ -588,7 +588,7 @@ class ReaperTest(Det):
         t0 = time.time()
         settled = wait_for(lambda: "settle" in self.kinds("rc"), scaled(5.0))
         self.assertTrue(settled and time.time() - t0 < scaled(5.0))
-        fore.wait(30)
+        fore.wait(scaled(30))
         shards = [l for l in self.log() if l.get("kind") == "shard" and l.get("fanout") == "rc"]
         self.assertEqual(len(shards), 2)
         self.assertTrue(all(l["estimated"] for l in shards), shards)
@@ -837,7 +837,7 @@ class CountTest(Det):
                                   + ["fanout", path, "--detach", "--yes"], env=self.cenv,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL)
-        self.assertEqual(parent.wait(60), 0)
+        self.assertEqual(parent.wait(scaled(60)), 0)
         self.assertTrue(wait_for(lambda: self.held(("x1", "x2", "r1"))))
         want = "api lane: 3 agents running (2 explore, 1 review), $0.00 of $2.00 spent"
         got = wait_for(lambda: report.line(SESSION, self.roots) == want and want)
@@ -1041,9 +1041,9 @@ class SameIdTest(Det):
             th = self.back(path, slowed(self.prefix(), 4), box)
             self.assertTrue(wait_for(lambda: os.path.isdir(self.fdir("twin")), 10))
             fg = self.fore(path)
-            th.join(150)
+            th.join(scaled(150))
         self.assertEqual(box["d"][0], 0, box)
-        out, err = fg.communicate(timeout=60)
+        out, err = fg.communicate(timeout=scaled(60))
         self.assertEqual(fg.returncode, 2, err)
         self.assertIn("the fan-out id twin is taken", err)
         self.assertEqual(self.kinds("twin").count("reserve"), 1)
@@ -1064,8 +1064,8 @@ class SameIdTest(Det):
             with mock.patch.dict(os.environ, self.cenv):
                 fg = self.fore(path)
                 th = self.back(path, self.prefix(), box)
-                th.join(150)
-                _out, ferr = fg.communicate(timeout=120)
+                th.join(scaled(150))
+                _out, ferr = fg.communicate(timeout=scaled(120))
             self.assertEqual(sorted([box["d"][0], fg.returncode]), [0, 2], (box, ferr))
             self.assertEqual(self.kinds(fid).count("reserve"), 1)
             self.assertTrue(self.ended(fid), fid)
@@ -1223,7 +1223,7 @@ class ClaimTest(Det):
         kid = self.stalled("hold1")
         self.assertEqual(kid["pid"], p.pid)
         open(gate, "w").close()
-        _out, err = p.communicate(timeout=120)
+        _out, err = p.communicate(timeout=scaled(120))
         self.assertEqual(p.returncode, 0, err)
         self.assertEqual(self.kinds("hold1").count("reserve"), 1)
         self.assertTrue(self.ended("hold1"))
@@ -1247,7 +1247,7 @@ class ClaimTest(Det):
                 self.stalled("hold2")
             finally:
                 open(gate, "w").close()
-                th.join(150)
+                th.join(scaled(150))
         self.assertEqual(box["d"][0], 0, box)
         self.assertTrue(self.ended("hold2"))
 

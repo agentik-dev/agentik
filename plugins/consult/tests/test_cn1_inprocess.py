@@ -24,6 +24,7 @@ from tests.test_c1_check import ADDRESS, CLEAN, HANDOFF, LIB, Base, rows_of
 from tests.test_c3_review import ReviewBase, answer, fenced
 from consult import check, discover, review, table  # noqa: E402
 from agentik_term import term  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 CHECKERS = os.path.join(LIB, "consult", "checkers")
 FIVE = ("recordlint", "doclint", "description-bytes", "readme-top", "hygiene")
@@ -92,7 +93,7 @@ class Verdicts(Base):
         p = subprocess.run([sys.executable, "-B", os.path.join(CHECKERS, run.script)] +
                            run.argv[1:], cwd=top, env=check.child_env(self.env),
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True, timeout=100)
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(100))
         status = ("ok" if p.returncode in checker.ok else
                   "fail" if p.returncode in checker.finding else "unknown")
         return status, p.stdout, p.stderr

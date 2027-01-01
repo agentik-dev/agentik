@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from tests._timing import scaled
 
 LIB = str(Path(__file__).resolve().parents[1] / "plugin" / "lib")
 SYSTEM_PATH = "/usr/bin:/bin"
@@ -72,7 +73,7 @@ class CheckPathEntryTest(unittest.TestCase):
         if path is not None:
             env["PATH"] = path
         proc = subprocess.run([sys.executable, "-c", run, LIB] + list(args), cwd=self.work, env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
         return proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
 
     def ran(self, mark):

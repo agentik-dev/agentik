@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "plugin", "lib")
@@ -190,7 +191,7 @@ def make(name, dest):
                     fh.write(step[1])
                 step = ("intake", "requirements/%s.md" % KEY)
             p = subprocess.run([LAUNCHER] + list(step), cwd=repo, env=env,
-                               capture_output=True, timeout=60)
+                               capture_output=True, timeout=scaled(60))
             if p.returncode != 0:
                 raise SystemExit("%s: %s: %s" % (name, " ".join(step), p.stderr.decode()))
         if os.path.isdir(dest):
@@ -205,13 +206,13 @@ def make(name, dest):
                 fh.write(json.dumps(obj, indent=2) + "\n")
         argv = ["status", KEY, "--json"] + [w for f in lists_of(dest) for w in ("--statements", f)]
         p = subprocess.run([LAUNCHER] + argv, cwd=repo, env=env, capture_output=True,
-                           timeout=60)
+                           timeout=scaled(60))
         if p.returncode != 0:
             raise SystemExit("%s: status: %s" % (name, p.stderr.decode()))
         with open(os.path.join(dest, "status.json"), "wb") as fh:
             fh.write(p.stdout)
         p = subprocess.run([LAUNCHER] + [w for w in argv if w != "--json"], cwd=repo, env=env,
-                           capture_output=True, timeout=60)
+                           capture_output=True, timeout=scaled(60))
         if p.returncode != 0:
             raise SystemExit("%s: status: %s" % (name, p.stderr.decode()))
         with open(os.path.join(dest, "STATUS.md"), "wb") as fh:

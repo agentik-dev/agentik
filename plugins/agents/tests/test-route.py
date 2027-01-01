@@ -42,7 +42,7 @@ def stop_routers() -> None:
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=scaled(5))
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
@@ -280,7 +280,7 @@ def start(handler, port):
 
 
 def request(port, method, path, body=None, headers=None):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=scaled(30))
     h = {"content-type": "application/json"}
     h.update(headers or {})
     raw = json.dumps(body).encode() if body is not None else None
@@ -325,7 +325,7 @@ def main() -> int:
     ROUTERS.append(proc)
     check(wait_port(rt_port), "router comes up on its loopback port")
 
-    def ledger(min_rows: int | None = None, timeout: float = 3.0):
+    def ledger(min_rows: int | None = None, timeout: float = scaled(3.0)):
         """Rows so far. The server appends AFTER the last chunk reaches the client, so a
         read straight after a request can race the write; pass min_rows to wait for it."""
         p = tmp / "requests.jsonl"
@@ -340,7 +340,7 @@ def main() -> int:
     # straight after a response can return the PREVIOUS request's row. row_after() takes the
     # count from BEFORE the request; waiting for "the length I just read" is a no-op, and it
     # produced a load-dependent flake that reported the wrong backend.
-    def row_after(n_before, timeout=5.0):
+    def row_after(n_before, timeout=scaled(5.0)):
         rows = ledger(min_rows=n_before + 1, timeout=timeout)
         assert len(rows) > n_before, f"no ledger row appeared within {timeout}s"
         return rows[-1]
@@ -356,7 +356,7 @@ def main() -> int:
         _pre["n"] = len(ledger())
         return _send(*a, **kw)
 
-    def last_row(timeout=5.0):
+    def last_row(timeout=scaled(5.0)):
         return row_after(_pre["n"], timeout=timeout)
 
     SECRET = "sk-an" "t-oat01-THISISASEATTOKEN-abcdefghijklmnop"  # split: the hygiene secret group
@@ -555,7 +555,7 @@ def main() -> int:
     check(st == 200, "  the server still serves after hostile bodies")
 
     print("== a chunked request body is refused, not silently dropped ==")
-    c = http.client.HTTPConnection("127.0.0.1", rt_port, timeout=10)
+    c = http.client.HTTPConnection("127.0.0.1", rt_port, timeout=scaled(10))
     c.putrequest("POST", "/v1/messages"); c.putheader("content-type", "application/json")
     c.putheader("transfer-encoding", "chunked"); c.endheaders()
     payload = json.dumps({"model": "stub:q8", "messages": [{"role": "user", "content": "hi"}]}).encode()
@@ -566,7 +566,7 @@ def main() -> int:
           f"{r.status} {body[:120]!r}")
 
     print("== HEAD and 204 are not framed as chunked ==")
-    c = http.client.HTTPConnection("127.0.0.1", rt_port, timeout=10)
+    c = http.client.HTTPConnection("127.0.0.1", rt_port, timeout=scaled(10))
     c.request("HEAD", "/v1/messages", headers={"content-length": "0"})
     r = c.getresponse(); r.read(); te = r.getheader("transfer-encoding"); c.close()
     check(te is None, "HEAD carries no transfer-encoding", str(te))
@@ -580,7 +580,7 @@ def main() -> int:
         check("Traceback" not in r.stderr and r.returncode in (0, 1),
               f"{label}: --check reports instead of crashing at import", (r.stderr or r.stdout)[:200])
     r = subprocess.run([PY, str(ROUTER), "--serve"], env=as_providers(dict(env, AGENTROUTE_LISTEN="127.0.0.1")),
-                       capture_output=True, text=True, timeout=10)
+                       capture_output=True, text=True, timeout=scaled(10))
     check(r.returncode == 2 and "host:port" in r.stderr, "LISTEN without a port is refused clearly", r.stderr[:160])
 
     print("== backend error relayed ==")
@@ -627,12 +627,12 @@ def main() -> int:
 
     print("== bind policy ==")
     r3 = subprocess.run([PY, str(ROUTER), "--serve"], env=as_providers(dict(env, AGENTROUTE_LISTEN=f"0.0.0.0:{free_port()}")),
-                        capture_output=True, text=True, timeout=10)
+                        capture_output=True, text=True, timeout=scaled(10))
     check(r3.returncode == 2 and "loopback" in r3.stderr, "refuses to bind a non-loopback address", r3.stderr)
 
     proc.terminate()
     try:
-        proc.wait(timeout=5)
+        proc.wait(timeout=scaled(5))
     except subprocess.TimeoutExpired:
         proc.kill()
     check(not (tmp / "agentroute.pid").exists(), "pidfile removed on SIGTERM")
@@ -650,7 +650,7 @@ def main() -> int:
 
         def folders(extra=None) -> list[str]:
             out = subprocess.run([PY, "-c", probe], env=dict(base, **(extra or {})),
-                                 capture_output=True, text=True, timeout=30).stdout
+                                 capture_output=True, text=True, timeout=scaled(30)).stdout
             got = out.split()
             return [os.path.relpath(got[0], fd)] + got[1:] if got else []
         new = ["state/agentik-agents/route", "False"]
@@ -713,7 +713,7 @@ class Hold:
             self.inside[stub] = self.inside.get(stub, 0) + 1
             self.arrivals.append(a)
             self.cond.notify_all()
-        a["go"].wait(60)
+        a["go"].wait(scaled(60))
         with self.cond:                  # counted out before the answer is written
             self.inside[stub] -= 1
             self.cond.notify_all()
@@ -831,14 +831,14 @@ def reach_serve(e: dict):
 def reach_stop(proc) -> str:
     proc.terminate()
     try:
-        out, err = proc.communicate(timeout=10)
+        out, err = proc.communicate(timeout=scaled(10))
     except subprocess.TimeoutExpired:
         proc.kill()
         out, err = proc.communicate()
     return (out or b"").decode("utf-8", "replace") + (err or b"").decode("utf-8", "replace")
 
 
-def reach_rows(e: dict, n: int | None = None, timeout: float = 5.0) -> list:
+def reach_rows(e: dict, n: int | None = None, timeout: float = scaled(5.0)) -> list:
     p = pathlib.Path(e["AGENTROUTE_LOG"])
     end = time.time() + timeout
     while True:
@@ -856,7 +856,7 @@ def reach_post(port: int, model: str, path: str = "/v1/messages", headers=None, 
 
 def reach_check(e: dict, as_json: bool = False):
     argv, env = router_cmd(e, "--check", *(["--json"] if as_json else []))
-    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=scaled(60))
 
 
 def plain_rows(stdout: str, words: str) -> list:
@@ -928,7 +928,7 @@ def reach_checks() -> None:
         U.seen.clear()
         reach_post(p, "claude-made-up", "/v1/messages?beta=true", hdrs)
         request(p, "GET", "/v1/models", None, {"Authorization": "Bearer made-up-seat"})
-        c = http.client.HTTPConnection("127.0.0.1", p, timeout=10)
+        c = http.client.HTTPConnection("127.0.0.1", p, timeout=scaled(10))
         c.request("HEAD", "/v1/models", headers={"content-length": "0"}); c.getresponse().read(); c.close()
         seen[name] = [dict(s) for s in U.seen]
     paths = {k: [s["path"] for s in v] for k, v in seen.items()}
@@ -1066,7 +1066,7 @@ def reach_checks() -> None:
             msg = json.loads(data)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             msg = data.decode("utf-8", "replace")
-        rows = reach_rows(e, n0 + 1, timeout=3)
+        rows = reach_rows(e, n0 + 1, timeout=scaled(3))
         check(st == 400 and n in msg and k in msg and allowed in msg and len(rows) == n0 + 1
               and rows[-1].get("status") == 400 and rows[-1].get("backend") == n,
               f"{k}={v!r}: 400 naming the entry, the key and what is allowed; one ledger row", f"{st} {msg[:200]}")
@@ -1479,7 +1479,7 @@ def fix_checks() -> None:
             st, _, data = reach_post(port, f"local/{n}")
         except (OSError, http.client.HTTPException) as exc:
             st, data = repr(exc), b""
-        rows = reach_rows(e, n0 + 1, timeout=3)
+        rows = reach_rows(e, n0 + 1, timeout=scaled(3))
         check(st == 400 and n in data.decode("utf-8", "replace") and len(rows) == n0 + 1 and rows[-1].get("status") == 400,
               f"local/{n}: a 400 naming the entry, and a ledger row", f"{st} {data[:200]!r}")
     check(not C.seen, "  nothing reached the server", str([s["path"] for s in C.seen]))
@@ -1500,7 +1500,7 @@ def fix_checks() -> None:
             st, _, data = reach_post(port, model)
         except (OSError, http.client.HTTPException) as exc:
             st, data = repr(exc), b""
-        rows = reach_rows(es, n0 + 1, timeout=3)
+        rows = reach_rows(es, n0 + 1, timeout=scaled(3))
         check(st == 502 and len(rows) == n0 + 1 and rows[-1].get("status") == 502 and rows[-1].get("route") == route,
               f"an error raised at the send ({route}): a 502 and its row", f"{st} {data[:200]!r} {rows[-1:]}")
     reach_stop(proc)
@@ -1628,7 +1628,7 @@ def fix_checks() -> None:
     for n in ui:
         n0 = len(reach_rows(e))
         st, _, data = reach_post(port, f"local/{n}")
-        rows = reach_rows(e, n0 + 1, timeout=3)
+        rows = reach_rows(e, n0 + 1, timeout=scaled(3))
         msg = data.decode("utf-8", "replace")
         bodies += msg
         extra = {"k1": "max_token", "k2": "Concurrency", "k3": "note"}.get(n)
@@ -1770,7 +1770,7 @@ def provider_checks() -> None:
         write(text)
         r = reach_check(env(), True)
         argv, es = router_cmd(env(), "--serve")
-        s = subprocess.run(argv, env=es, capture_output=True, text=True, timeout=20)
+        s = subprocess.run(argv, env=es, capture_output=True, text=True, timeout=scaled(20))
         where = f"{cfg}:{line}"
         rows = [x for x in json_rows(r) if x.get("what") == "providers"]
         check(r.returncode == 1 and rows and rows[0]["state"] == "fail" and rows[0]["detail"].startswith(where),
@@ -1868,7 +1868,7 @@ def provider_checks() -> None:
           and other in rows[0]["detail"] and acct.home in rows[0]["detail"],
           "HOME naming another folder: route --check fails with home.differs and the two homes", json.dumps(rows)[:300])
     argv, es = router_cmd(eh, "--serve")
-    s = subprocess.run(argv, env=es, capture_output=True, text=True, timeout=20)
+    s = subprocess.run(argv, env=es, capture_output=True, text=True, timeout=scaled(20))
     check(s.returncode == 2 and "home.differs" in s.stdout + s.stderr and other in s.stdout + s.stderr,
           "HOME naming another folder: route --serve stops with home.differs", (s.stdout + s.stderr)[-300:])
     shutil.rmtree(other, True)
@@ -2006,7 +2006,7 @@ def fix3_checks() -> None:
             st, _, data = reach_post(port, f"local/{n}")
         except (OSError, http.client.HTTPException) as exc:
             st, data = repr(exc), b""
-        rows = reach_rows(e, n0 + 1, timeout=3)
+        rows = reach_rows(e, n0 + 1, timeout=scaled(3))
         msg = data.decode("utf-8", "replace")
         bodies += msg
         key = "auth" if n.startswith("auth_") else ("headers_env" if n.startswith("hdr_d_") else "X-Made-Up-Key")
@@ -2047,7 +2047,7 @@ def fix3_checks() -> None:
     proc, port = raising_send_router(es)
     n0 = len(reach_rows(es))
     st, _, data = reach_post(port, "local/r")
-    rows = reach_rows(es, n0 + 1, timeout=3)
+    rows = reach_rows(es, n0 + 1, timeout=scaled(3))
     seen = data.decode("utf-8", "replace") + json.dumps(rows[n0:])
     check(st == 502 and len(rows) == n0 + 1 and "RuntimeError" in seen and "made-up failure" not in seen and "madeup-m3" not in seen,
           "a 502 and its row, with neither credential in their words: the router's, and the error's kind (brief 13 U3)", seen[:300])
@@ -2133,7 +2133,7 @@ def fix4_checks() -> None:
     def env(**extra):
         return dict(base, AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}", **extra)
 
-    def run(e, *args, timeout=20):
+    def run(e, *args, timeout=scaled(20)):
         argv, es = router_cmd(e, *args)
         try:
             return subprocess.run(argv, env=es, capture_output=True, text=True, timeout=timeout)
@@ -2292,7 +2292,7 @@ def fix5_checks() -> None:
     def env(**extra):
         return dict(base, AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}", **extra)
 
-    def run(e, *args, timeout=20):
+    def run(e, *args, timeout=scaled(20)):
         argv, es = router_cmd(e, *args)
         try:
             return subprocess.run(argv, env=es, capture_output=True, text=True, timeout=timeout)
@@ -2316,7 +2316,7 @@ def fix5_checks() -> None:
                                f"    model: made-up-one\nlocal_default: {ld}\n", encoding="utf-8")
                 rd, rc, rj = run(env(), "--local-default"), run(env(), "--check"), run(env(), "--check", "--json")
                 rp = subprocess.run([PY, "-c", ROOTS_WRAPPER, str(cfg), str(plug), "0.0.0-test", "describe", "config", "--json"],
-                                    capture_output=True, text=True, timeout=20)
+                                    capture_output=True, text=True, timeout=scaled(20))
                 out = rd.stdout + rd.stderr + rc.stdout + rc.stderr + rj.stdout + rj.stderr + rp.stdout + rp.stderr
                 x = [r for r in json_rows(rj) if r.get("what") == "provider bad"]
                 line = plain_rows(rc.stdout, "provider bad")
@@ -2448,7 +2448,7 @@ def fix9_probe(cases: list) -> list:
                          "AGENTROUTE_UPSTREAM": f"http://127.0.0.1:{free_port()}"}, **c["env"])
     e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
     r = subprocess.run([PY, "-c", FIX9_PROBE, str(ROUTER), json.dumps(cases)], env=e,
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=scaled(60))
     try:
         return json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -2475,7 +2475,7 @@ def fix9_checks() -> None:
     def env(**extra):
         return dict(base, AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}", **extra)
 
-    def run(e, *args, timeout=20):
+    def run(e, *args, timeout=scaled(20)):
         argv, es = router_cmd(e, *args)
         try:
             return subprocess.run(argv, env=es, capture_output=True, text=True, timeout=timeout)
@@ -2547,7 +2547,7 @@ def fix9_checks() -> None:
                            "    model: made-up-one\nlocal_default: v\n", encoding="utf-8")
             rd, rc, rj = run(env(), "--local-default"), run(env(), "--check"), run(env(), "--check", "--json")
             rp = subprocess.run([PY, "-c", ROOTS_WRAPPER, str(cfg), str(plug), "0.0.0-test", "describe", "config", "--json"],
-                                capture_output=True, text=True, timeout=20)
+                                capture_output=True, text=True, timeout=scaled(20))
             out = rd.stdout + rd.stderr + rc.stdout + rc.stderr + rj.stdout + rj.stderr + rp.stdout + rp.stderr
             x = [r for r in json_rows(rj) if r.get("what") == "provider bad"]
             check("Traceback" not in out and rp.returncode == 0 and rd.returncode == 0 and x
@@ -2795,7 +2795,7 @@ def fix11_probe(cases: list) -> list:
                          "AGENTROUTE_PING_AFTER_S": "0", "AGENTROUTE_LISTEN": f"127.0.0.1:{free_port()}"}, **c["env"])
     e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
     r = subprocess.run([PY, "-c", FIX11_PROBE, str(ROUTER), json.dumps(cases)], env=e,
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=scaled(60))
     try:
         return json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -2951,7 +2951,7 @@ def fix12_checks() -> None:
     e.update(AGENTROUTE_STATE_DIR=str(state), AGENTROUTE_LOG=str(state / "log-\u4e16"), AGENTROUTE_BACKENDS=table, PYTHONIOENCODING="ascii",
              AGENTROUTE_UPSTREAM=f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}")
     argv, e = router_cmd(e, "--serve")
-    r = subprocess.run(argv, env=e, capture_output=True, text=True, timeout=10)
+    r = subprocess.run(argv, env=e, capture_output=True, text=True, timeout=scaled(10))
     check(r.returncode == 1 and not (state / "agentroute.pid").exists(), "a --serve that ends at its start line leaves no pid file", r.stderr[-300:])
 
     print("== fix12 Y3: nothing the router writes holds a password of the upstream ==")
@@ -3073,7 +3073,7 @@ def fix13_checks() -> None:
     reader = ("import json, sys; sys.path.insert(0, sys.argv[1]); import agents_providers as p; "
               "print(json.dumps([p.entry_faults({'kind': 'endpoint', 'url': u, 'model': 'm'}, {}) for u in json.loads(sys.argv[2])]))")
     r = subprocess.run([PY, "-c", reader, str(ROUTER.parent), json.dumps(urls + ["http://u:99/x" + at + "h.invalid"])],
-                       capture_output=True, text=True, timeout=30)
+                       capture_output=True, text=True, timeout=scaled(30))
     try:
         got = json.loads(r.stdout)
     except ValueError:
@@ -3095,7 +3095,7 @@ def fix13_checks() -> None:
     e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
     e.update(AGENTROUTE_STATE_DIR=tempfile.mkdtemp(prefix="agentroute-fix13-"), AGENTROUTE_BACKENDS=table)
     for py in pys:
-        r = subprocess.run([py, "-c", reader, str(ROUTER), json.dumps(queries + ends)], env=e, capture_output=True, text=True, timeout=30)
+        r = subprocess.run([py, "-c", reader, str(ROUTER), json.dumps(queries + ends)], env=e, capture_output=True, text=True, timeout=scaled(30))
         try:
             got = json.loads(r.stdout)
         except ValueError:

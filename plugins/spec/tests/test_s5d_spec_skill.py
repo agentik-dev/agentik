@@ -21,6 +21,7 @@ from tests.test_s2_intake import ROOT
 from tests.test_s5a_convert_skill import COMMAND, bullets, commands, frontmatter, problems, read
 from tests.test_sp1_skill_tools import TOOLS as SKILL_TOOLS
 from tests import states_fixture
+from tests._timing import scaled
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "spec", "SKILL.md")
 SKILLS = ("convert", "author", "merge", "spec")
@@ -96,7 +97,7 @@ class TheFrontmatter(unittest.TestCase):
         p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts",
                                                          "plugin-description-bytes"),
                             os.path.join(ROOT, "plugin")], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(30))
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         for name in SKILLS:
             self.assertIn(("  skill  %s\n" % name).encode(), p.stdout)
@@ -320,11 +321,11 @@ class TheCommandsRun(unittest.TestCase):
 
     def git(self, *argv):
         subprocess.run(["git", "-C", self.repo] + list(argv), env=self.env, check=True,
-                       capture_output=True, timeout=30)
+                       capture_output=True, timeout=scaled(30))
 
     def run_cli(self, argv):
         return subprocess.run([states_fixture.LAUNCHER] + list(argv), cwd=self.repo,
-                              env=self.env, capture_output=True, timeout=60)
+                              env=self.env, capture_output=True, timeout=scaled(60))
 
     def ok(self, *argv):
         p = self.run_cli(argv)
@@ -372,7 +373,7 @@ class TheCommandsRun(unittest.TestCase):
                     self.assertEqual((p.stdout, p.stderr), (b"", b""))
         self.assertEqual(subprocess.run(["git", "-C", self.repo, "status", "--porcelain"],
                                         env=self.env, capture_output=True,
-                                        timeout=30).stdout, b"")
+                                        timeout=scaled(30)).stdout, b"")
 
     def test_a_mistyped_tag_is_passed_over_by_the_lint_and_trace_reads_it_uncited(self):
         self.store()

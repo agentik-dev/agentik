@@ -234,11 +234,11 @@ class PlaceTest(al22.Tool):
             put(h.tree, "ok.txt")
             if n == 1:     # the turn lasts until the second call has its answer
                 got[1] = h.ask([0])
-                end = time.monotonic() + 20
+                end = time.monotonic() + scaled(20)
                 while not os.path.exists(over) and time.monotonic() < end:
                     time.sleep(0.02)
                 return
-            end = time.monotonic() + 20
+            end = time.monotonic() + scaled(20)
             while not os.path.exists(held) and time.monotonic() < end:
                 time.sleep(0.02)
             t0 = time.monotonic()

@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -257,6 +258,128 @@ class R1Journal(Fixture):
         self.assertEqual(files_of(repo), before)
         self.assertEqual(temps_in(repo), [])
         self.ok("render", "--check")
+
+    def failing_restore(self, then, aside=lambda: None):
+        """Row 283: `os.replace` with the replacement of the second file that existed before
+        the write failing for a full disk; each rename of a file already replaced aside to
+        its temp name doing `aside()` first, and each restoring rename `then()`."""
+        real, seen, existed = os.replace, {}, []
+
+        def replace(src, dst, *args, **kwargs):
+            if src in seen:
+                aside()
+            seen[dst] = seen.get(dst, 0) + 1
+            if seen[dst] == 1 and not dst.endswith(JOURNAL) and os.path.exists(dst):
+                existed.append(dst)
+                if len(existed) == 2:
+                    raise OSError(28, "No space left on device")
+            if seen[dst] == 2:
+                then()
+            return real(src, dst, *args, **kwargs)
+        return mock.patch.object(os, "replace", replace)
+
+    def test_row283_a_rollback_that_is_not_whole_keeps_the_journal(self):
+        """Row 283 R3, R4: the second replacement of an accept fails, then the restoring rename
+        of the first: that file holds the new text and its previous text is kept; the journal
+        and the new texts stay, every write is held off, and the repair completes the write."""
+        argv = ["accept", "9", "10", "--source", "s"]
+        want = self.whole(*argv)
+        repo = self.ledger("in-part")
+
+        def full():
+            raise OSError(28, "No space left on device")
+        with self.failing_restore(full):
+            code, out, err = self.run_cli(*argv)
+        said = flat(out + err)
+        self.assertEqual(code, 2, said)
+        self.assertIn("the rollback failed part-way", said)
+        held = re.findall(r"(\S+) holds the new text, its previous text is in ([^\s;]+)", said)
+        self.assertEqual(len(held), 1, said)
+        kept = held[0][1]
+        self.assertTrue(os.path.isfile(kept), said)
+        self.assertFalse(os.path.basename(kept).startswith(PREFIX), said)
+        self.assertIn("remove each kept copy", said)
+        self.assertIn(REPAIR, said)
+        self.assertTrue(os.path.isfile(self.journal(repo)))
+        self.held_off(repo)
+        out = self.ok("render", "--repair")
+        self.assertIn("render --repair: completed", out)
+        self.assertTrue(os.path.isfile(kept), "the repair sweeps no kept copy")
+        os.remove(kept)
+        self.assertEqual(files_of(repo), want)
+        self.assertEqual(temps_in(repo), [])
+
+    def test_row283_a_stop_during_the_rollback_then_the_repair(self):
+        """Row 283 R4: a stop after a failed replacement, as the rollback renames a file's new
+        bytes aside or its previous bytes back, the file then missing; the journal stays and
+        the repair completes the write."""
+        argv = ["accept", "9", "10", "--source", "s"]
+        want = self.whole(*argv)
+        for at in ("aside", "restore"):
+            with self.subTest(at=at):
+                repo = self.ledger("stop-in-rollback-" + at)
+
+                def stop():
+                    raise Stop(at)
+                if at == "aside":
+                    patch = self.failing_restore(lambda: None, stop)
+                else:
+                    patch = self.failing_restore(stop)
+                with patch:
+                    with self.assertRaises(Stop):
+                        self.run_cli(*argv)
+                self.assertTrue(os.path.isfile(self.journal(repo)))
+                self.held_off(repo)
+                out = self.ok("render", "--repair")
+                self.assertIn("render --repair: completed", out)
+                self.assertEqual(files_of(repo), want)
+                self.assertEqual(temps_in(repo), [])
+
+    def test_row283_a_missing_ledger_is_copied_back_then_repaired(self):
+        """Row 283 fix 1 R6: the replacement after the ledger's fails, then the ledger's
+        restoring rename and its rename back, so the ledger itself is missing and every verb,
+        `render --repair` among them, refuses with no ledger. The Refusal names the copy that
+        puts its new text in place; that command line, then `render --repair`, completes the
+        write."""
+        argv = ["accept", "9", "10", "--source", "s"]
+        want = self.whole(*argv)
+        repo = self.ledger("missing-ledger")
+        ledger = os.path.realpath(os.path.join(repo, "DECISIONS.md"))
+        real, seen, published = os.replace, {}, []
+
+        def replace(src, dst, *args, **kwargs):
+            seen[dst] = seen.get(dst, 0) + 1
+            if os.path.basename(src).startswith(PREFIX) and seen[dst] == 1 and \
+                    not dst.endswith(JOURNAL):
+                published.append(dst)
+                if len(published) > 1 and published[-2] == ledger:
+                    raise OSError(28, "No space left on device")
+            if dst == ledger and seen[dst] in (2, 3):
+                raise OSError(28, "No space left on device")
+            return real(src, dst, *args, **kwargs)
+        with mock.patch.object(os, "replace", replace):
+            code, out, err = self.run_cli(*argv)
+        said = flat(out + err)
+        self.assertEqual(code, 2, said)
+        self.assertIn(ledger + " is missing", said)
+        self.assertFalse(os.path.lexists(ledger))
+        code, out, err = self.run_cli("render", "--repair")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("no ledger at", flat(out + err))
+        copy = re.search(r"`(cp -p \S+ \S+)`", said)
+        self.assertIsNotNone(copy, said)
+        self.assertEqual(copy.group(1).split()[-1], ledger, said)
+        run = subprocess.run(copy.group(1), shell=True, capture_output=True, text=True,
+                             timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = self.ok("render", "--repair")
+        self.assertIn("render --repair: completed", out)
+        for kept in re.findall(r"its previous text (?:is )?in ([^\s;]+)", said):
+            self.assertTrue(os.path.isfile(kept), said)
+            os.remove(kept)
+        self.assertEqual(files_of(repo), want)
+        self.assertEqual(temps_in(repo), [])
+        self.assertFalse(os.path.exists(self.journal(repo)))
 
     def test_r2_a_stop_before_the_draft_goes(self):
         """R2: a stop after the last replacement and before the draft is removed; the repair

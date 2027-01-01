@@ -14,6 +14,7 @@ import subprocess
 
 from tests import convert_fixture
 from tests.test_s2_intake import LAUNCHER, ROOT, Temp
+from tests._timing import scaled
 
 PAGE = os.path.join(ROOT, "docs", "spec-convert.md")
 FINDINGS = (": owed since revision ", ": not in force: ", ": unread: ", ": no proposal: ")
@@ -59,7 +60,7 @@ class Holder(Temp):
     def run_tool(self, *argv):
         return subprocess.run([LAUNCHER] + list(argv), cwd=self.repo, env=self.env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=60)
+                              stderr=subprocess.PIPE, timeout=scaled(60))
 
 
 class TheWorkedExample(Holder):
@@ -110,13 +111,13 @@ class TheFixture(Holder):
         script = os.path.join(ROOT, "tests", "convert_fixture.py")
         p = subprocess.run(["/usr/bin/python3", script, target], env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=90)
+                           stderr=subprocess.PIPE, timeout=scaled(90))
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         self.assertEqual(p.stdout.decode("utf-8"), "convert_fixture: made %s\n" % target)
         self.assertTrue(os.path.isfile(os.path.join(target, "SPEC.md")))
         p = subprocess.run(["/usr/bin/python3", script, target], env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=30)
+                           stderr=subprocess.PIPE, timeout=scaled(30))
         self.assertEqual((p.returncode, p.stdout), (2, b""))
         self.assertIn(b"is not empty", p.stderr)
 
@@ -132,14 +133,14 @@ class TheFixture(Holder):
         env = dict(self.env, HOME=home)
         del env["GIT_CONFIG_GLOBAL"], env["GIT_CONFIG_NOSYSTEM"]
         p = subprocess.run(["git", "init", "-q", os.path.join(self.tmp, "plain")], env=env,
-                           stdin=subprocess.DEVNULL, timeout=30)
+                           stdin=subprocess.DEVNULL, timeout=scaled(30))
         self.assertEqual(p.returncode, 0)
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "plain", ".git",
                                                     "MARKER-OF-THE-USER-TEMPLATE")))
         target = os.path.join(self.tmp, "made", "kettle-app")
         p = subprocess.run(["/usr/bin/python3", os.path.join(ROOT, "tests", "convert_fixture.py"),
                             target], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=90)
+                           stderr=subprocess.PIPE, timeout=scaled(90))
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         for top, _dirs, files in os.walk(target):
             self.assertNotIn("MARKER-OF-THE-USER-TEMPLATE", files, top)

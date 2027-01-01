@@ -6,6 +6,7 @@ import signal
 import subprocess
 import tempfile
 import unittest
+from _timing import scaled
 
 DEADLINE = Path(__file__).resolve().parents[1] / "plugin/scripts/respeak-deadline.sh"
 
@@ -36,7 +37,7 @@ class Deadline(unittest.TestCase):
             child = root / "started"
             result = subprocess.run(["bash", DEADLINE, "5", "touch", child],
                                     env={"TMPDIR": tmp, "PATH": tmp + os.pathsep + os.defpath},
-                                    capture_output=True, timeout=10)
+                                    capture_output=True, timeout=scaled(10))
             self.assertEqual(result.returncode, 2)
             self.assertFalse(child.exists())
             self.assertEqual(marker.read_text(), "keep")

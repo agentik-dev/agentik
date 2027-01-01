@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from _timing import scaled
 
 HERE = os.path.dirname(__file__)
 MEASURE_PATH = os.path.join(HERE, "..", "plugin", "scripts", "respeak-measure.py")
@@ -440,7 +441,7 @@ if runpy.run_path(measure)["load_yaml"](filename) != expected:
         resolver = os.path.join(os.path.dirname(MEASURE_PATH), "respeak-config.py")
         env = dict(os.environ, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0", LC_ALL="C")
         result = subprocess.run([sys.executable, "-c", probe, resolver, MEASURE_PATH, config],
-                                capture_output=True, env=env, timeout=10)
+                                capture_output=True, env=env, timeout=scaled(10))
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_yaml_depth(self):

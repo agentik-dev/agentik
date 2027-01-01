@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import unittest
+from _timing import scaled
 
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 PLUGIN = os.path.join(REPO, "plugin")
@@ -128,7 +129,7 @@ def before_ia1(base):
 def sandbox_applies():
     try:
         return subprocess.run(SANDBOX + ["/usr/bin/true"], capture_output=True,
-                              timeout=30).returncode == 0
+                              timeout=scaled(30)).returncode == 0
     except OSError:
         return False
 
@@ -221,7 +222,7 @@ class OffGolden(unittest.TestCase):
         cmd += [a.format(prefix=prefix) for a in argv]
         if name == "doctor":
             cmd = SANDBOX + cmd
-        p = subprocess.run(cmd, env=self.env(tree, home), capture_output=True, timeout=120,
+        p = subprocess.run(cmd, env=self.env(tree, home), capture_output=True, timeout=scaled(120),
                            cwd=home)
         return p.returncode, self.mask(tree, p.stdout), self.mask(tree, p.stderr)
 
@@ -235,7 +236,7 @@ class OffGolden(unittest.TestCase):
             for h in group["hooks"]:
                 args = [a.replace("${CLAUDE_PLUGIN_ROOT}", self.trees[tree]) for a in h.get("args", [])]
                 p = subprocess.run([h["command"]] + args, input=json.dumps(EVENTS[event]).encode(),
-                                   env=self.env(tree, home), capture_output=True, timeout=30)
+                                   env=self.env(tree, home), capture_output=True, timeout=scaled(30))
                 rc, out, err = max(rc, p.returncode), out + p.stdout, err + p.stderr
         return rc, self.mask(tree, out), self.mask(tree, err)
 

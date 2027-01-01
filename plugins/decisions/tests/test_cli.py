@@ -150,6 +150,44 @@ class Locate(Hermetic):
         self.assertEqual(self.run_cli("render", "--lint", "--ledger", ledger)[0], 0)
 
 
+class PartWrittenCard(Hermetic):
+    """Row 283 fix 1 R4: the refusal card of a write whose rollback failed part-way adds no
+    claim that nothing was written, in its fix line neither."""
+
+    run_cli = Locate.run_cli
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.addCleanup(os.chdir, os.getcwd())
+
+    SAID = ("%s: unwritable: [Errno 28] full; the rollback failed part-way: %s holds the new "
+            "text, it did not exist before")
+
+    def test_the_card_and_its_fix_line(self):
+        from decisions import ask, cli, common
+        subprocess.run(["git", "init", "-q", self.tmp], check=True, timeout=30)
+        ledger = os.path.join(self.tmp, os.path.basename(SAMPLE))
+        shutil.copy(SAMPLE, ledger)
+        os.chdir(self.tmp)
+        questions = os.path.join(self.tmp, "OPEN-QUESTIONS.md")
+        said = self.SAID % (ledger, questions)
+        for verb in sorted(cli.VERBS) + ["help"]:
+            with self.subTest(verb=verb):
+                self.assertEqual(cli._refusal_fix(said, verb), "")
+        with mock.patch.object(ask, "commit_texts",
+                               side_effect=common.PartWritten(said)):
+            code, out, err = self.run_cli(
+                "new", "--title", "A part-way write", "--stands", "It failed part-way.",
+                "--choice", "Say so?", "--option", "Yes: True words.",
+                "--option", "No: False words.", "--recommend", "Yes.", "--ledger", ledger)
+        self.assertEqual(code, 2, out + err)
+        flat = " ".join(err.split())
+        self.assertIn("the rollback failed part-way", flat)
+        self.assertNotIn("nothing written", flat.lower())
+        self.assertNotIn("not written", flat.lower())
+
 class Terminal(io.StringIO):
     def isatty(self):
         return True

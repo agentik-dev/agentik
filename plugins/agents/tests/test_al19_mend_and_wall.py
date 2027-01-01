@@ -37,6 +37,7 @@ from apilane import messages as M  # noqa: E402
 from apilane import probe as P  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
 from apilane import write as W  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 SESSION = "s-al19-made-up"
 
@@ -423,9 +424,9 @@ class ClosedStderrTest(U.Home):
             with self.subTest(argv=argv):
                 shut = subprocess.run(["/bin/sh", "-c", 'exec "$@" 2>&-', "sh"] + self.lane(*argv),
                                       stdout=subprocess.PIPE, env=self.env, cwd=self.home,
-                                      text=True, timeout=60)
+                                      text=True, timeout=scaled(60))
                 open_ = subprocess.run(self.lane(*argv), capture_output=True, env=self.env,
-                                       cwd=self.home, text=True, timeout=60)
+                                       cwd=self.home, text=True, timeout=scaled(60))
                 self.assertNotIn("Traceback", open_.stderr)
                 self.assertEqual(open_.returncode, 2, open_.stderr[-300:])
                 self.assertEqual(shut.returncode, 2)

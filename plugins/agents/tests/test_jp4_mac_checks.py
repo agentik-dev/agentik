@@ -29,6 +29,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_jp3_run as jp3  # noqa: E402  (its stub worker, temp home, checkout and user file)
+from _timing import scaled  # noqa: E402
 
 mod = jp3.mod
 PY = "/usr/bin/python3"
@@ -135,7 +136,7 @@ class L1Procargs(Behind):
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
-        self.pid, end = other.pid, time.monotonic() + 20
+        self.pid, end = other.pid, time.monotonic() + scaled(20)
         while not outside_reads(self.pid, self.env) and time.monotonic() < end:
             time.sleep(0.02)
         self.assertTrue(outside_reads(self.pid, self.env), "outside, the value is there to read")

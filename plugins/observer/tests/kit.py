@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 from observer import cli, sources, verdict
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures")
@@ -53,7 +54,7 @@ def _git(repo, *args, when=None):
         env.update(GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
     subprocess.run([GIT, "-C", repo, "-c", "user.name=fixture", "-c", "user.email=fixture",
                     "-c", "commit.gpgsign=false"] + list(args),
-                   check=True, capture_output=True, env=env, timeout=30)
+                   check=True, capture_output=True, env=env, timeout=scaled(30))
 
 
 _TEMPLATE = []

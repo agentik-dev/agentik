@@ -32,6 +32,8 @@ class RegisteredCheckout(unittest.TestCase):
         common = self.root / "metadata" if separate else main / ".git"
         option = ["--separate-git-dir=" + str(common)] if separate else []
         self.git("init", "-q", "--template=", "--object-format=" + fmt, *option, main)
+        self.git("-C", main, "config", "maintenance.auto", "false")  # no background repack
+        self.git("-C", main, "config", "gc.auto", "0")
         self.git("-C", main, "commit", "-q", "--allow-empty", "-m", "fixture")
         return main, common
 

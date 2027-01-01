@@ -14,6 +14,7 @@ LIB = Path(__file__).resolve().parents[1] / "plugin" / "lib"
 
 sys.path.insert(0, str(LIB))
 import rig_process  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 
 class OwnershipTest(unittest.TestCase):
@@ -73,7 +74,7 @@ else:
 
     def rig(self, *args):
         return subprocess.run([str(LIB / "localrig"), *args], env=self.env, capture_output=True,
-                              text=True, timeout=25)
+                              text=True, timeout=scaled(25))
 
     def test_down_stops_the_child_too(self):
         self.stub("unsloth", """

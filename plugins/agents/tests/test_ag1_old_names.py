@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from _timing import scaled
 
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 OLD = ("agentroute", "claude-agents", "claude-local", "localrig")
@@ -89,7 +90,7 @@ class OldNames(unittest.TestCase):
         plugin = self.plugins[i]
         run = subprocess.run([os.path.join(plugin, "bin", "agentik-agents"), "install-cli",
                               "--prefix", self.prefix] + list(argv),
-                             env=self.env(plugin), capture_output=True, text=True, timeout=120)
+                             env=self.env(plugin), capture_output=True, text=True, timeout=scaled(120))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         return run
 
@@ -147,7 +148,7 @@ class OldNames(unittest.TestCase):
         self.assertEqual(os.readlink(link), os.path.join(self.tree(run), "agentik-agents"))
         self.assertNotIn("kept agentroute", run.stdout)
         helped = subprocess.run([link, "--help"], env={"HOME": self.home, "PATH": "/usr/bin:/bin"},
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, timeout=scaled(60))
         self.assertEqual(helped.returncode, 0, helped.stderr)
         self.assertTrue(helped.stdout.startswith("usage: agentik agents route"), helped.stdout[:200])
 
@@ -183,7 +184,7 @@ class OldNames(unittest.TestCase):
                 % (os.path.join(plugin, "lib"), self.prefix))
         env = dict(self.env(plugin), XDG_CACHE_HOME=os.path.join(self.home, "cache"))
         run = subprocess.run(["/usr/bin/python3", "-c", code], env=env, capture_output=True,
-                             text=True, timeout=120)
+                             text=True, timeout=scaled(120))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         return run
 
@@ -198,10 +199,10 @@ class OldNames(unittest.TestCase):
         env = {"HOME": self.home, "PATH": "/usr/bin:/bin",
                "XDG_CACHE_HOME": os.path.join(self.home, "cache")}
         got = subprocess.run([fwd, "--help"], capture_output=True, text=True, env=env,
-                             stdin=subprocess.DEVNULL, timeout=60)
+                             stdin=subprocess.DEVNULL, timeout=scaled(60))
         want = subprocess.run(["/bin/sh", os.path.join(t0, "agentik-agents"), "fanout", "--yes",
                                "--help"], capture_output=True, text=True, env=env,
-                              stdin=subprocess.DEVNULL, timeout=60)
+                              stdin=subprocess.DEVNULL, timeout=scaled(60))
         self.assertEqual((got.returncode, got.stdout, got.stderr),
                          (want.returncode, want.stdout, want.stderr))
         self.assertTrue(got.stdout or got.stderr)
@@ -261,7 +262,7 @@ class OldNames(unittest.TestCase):
         for start in (os.path.join(self.bin, "agentroute"), os.path.join(mybin, "agentroute")):
             helped = subprocess.run([start, "--help"], env={"HOME": self.home,
                                                             "PATH": stub + ":/usr/bin:/bin"},
-                                    capture_output=True, text=True, timeout=60)
+                                    capture_output=True, text=True, timeout=scaled(60))
             self.assertEqual(helped.returncode, 0, helped.stderr)
             self.assertTrue(helped.stdout.startswith("usage: agentik agents route"), helped.stdout[:200])
 
@@ -302,9 +303,9 @@ class OldNames(unittest.TestCase):
             os.symlink(os.path.join("..", "P", "bin", ours), os.path.join(mybin, "y-" + mine))
             os.symlink("y-" + mine, os.path.join(mybin, mine))
             got = subprocess.run([os.path.join(mybin, mine), "--help"], capture_output=True,
-                                 text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+                                 text=True, env=env, stdin=subprocess.DEVNULL, timeout=scaled(60))
             want = subprocess.run([os.path.join(self.bin, ours), "--help"], capture_output=True,
-                                  text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+                                  text=True, env=env, stdin=subprocess.DEVNULL, timeout=scaled(60))
             self.assertEqual((got.returncode, got.stdout, got.stderr),
                              (want.returncode, want.stdout, want.stderr), mine)
             self.assertNotIn("usage: agentik agents <verb>", got.stdout, mine)
@@ -324,7 +325,7 @@ class OldNames(unittest.TestCase):
             self.assertTrue(os.access(link, os.X_OK), name)
         helped = subprocess.run([os.path.join(self.bin, "agentroute"), "--help"],
                                 env={"HOME": self.home, "PATH": "/usr/bin:/bin"},
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, timeout=scaled(60))
         self.assertEqual(helped.returncode, 0, helped.stderr)
         self.assertTrue(helped.stdout.startswith("usage: agentik agents route"), helped.stdout[:200])
 
@@ -359,7 +360,7 @@ class OldNames(unittest.TestCase):
         self.write(os.path.join(fake, "bash"), BASH % {"dir": self.home}, 0o755)
         started = subprocess.run([link, "up"], env={"HOME": self.home,
                                                     "PATH": fake + ":/usr/bin:/bin"},
-                                 capture_output=True, text=True, timeout=60)
+                                 capture_output=True, text=True, timeout=scaled(60))
         self.assertEqual(started.returncode, 0, started.stderr)
         with open(os.path.join(self.home, "argv"), encoding="utf-8") as handle:
             argv = handle.read().split("\n")
@@ -439,7 +440,7 @@ class OldNames(unittest.TestCase):
                               os.path.join(self.plugins[1], "lib"), os.path.join(self.stub, "ps"),
                               self.prefix],
                              env={"HOME": self.home, "PATH": "/usr/bin:/bin"},
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, text=True, timeout=scaled(120))
         self.assertEqual(run.returncode, 0, run.stderr)
         rows = [tuple(r) for r in json.loads(run.stdout)]
         self.assertIn((ours, "link", "removed"), rows)
@@ -463,7 +464,7 @@ class OldNames(unittest.TestCase):
                                 "import sys; sys.path.insert(0, sys.argv[1]); import agentik_install; "
                                 "sys.exit(agentik_install.install_cli(sys.argv[2], takes_force=True))",
                                 lib, self.prefix],
-                               env=self.env(self.plugins[0]), capture_output=True, text=True, timeout=120)
+                               env=self.env(self.plugins[0]), capture_output=True, text=True, timeout=scaled(120))
         self.assertEqual((canon.returncode, canon.stderr), (0, ""))
         source = os.path.join(self.plugins[0], "bin", "agentik-agents")
         self.assertEqual(canon.stdout.splitlines(), [
@@ -490,7 +491,7 @@ class OldNames(unittest.TestCase):
         run = subprocess.run(["make", "-C", REPO, "--no-print-directory", "uninstall"],
                              env={"HOME": self.home, "PATH": "/usr/bin:/bin",
                                   "PREFIX": self.prefix, "GIT_CONFIG_NOSYSTEM": "1"},
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, text=True, timeout=scaled(120))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("  removed %s\n" % ours, run.stdout)
         self.assertIn("  skipped %s (not a link into %s)\n" % (mine, self.share), run.stdout)

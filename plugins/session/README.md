@@ -88,7 +88,7 @@ Profiles ship in `plugin/lib/claude_session/profiles.yaml`. `defaults` carries e
 | `orchestrator` | for large, complex work: Fable 5.1 on its 1M window |
 | `orchestrator-opus` | for small and medium orchestrated work: Opus 5.5 on its 1M window |
 
-- `agentik session start <profile>` launches Claude Code with that profile using flags, never `settings.json`. `--max-turns N` sets `CLAUDE_SESSION_MAX_TURNS`, a cap on the turn ceiling. At a terminal on the seat lane, outside any session, `start` runs under the launcher the same way `run` does, so a RESPAWN close restarts the sitting with `run.prompt`, never the first prompt. With `--no-launcher`, or where no launcher can hold it, it sets `CLAUDE_SESSION_DEPTH` to the parent's depth plus one. A `start` nested inside such a start exits 2 without `--nested`.
+- `agentik session start <profile>` launches Claude Code with that profile using flags, never `settings.json`. `--max-turns N` sets `CLAUDE_SESSION_MAX_TURNS`, a cap on the turn ceiling. At a terminal on the seat lane, outside any session, `start` runs under the launcher the same way `run` does, so a RESPAWN close restarts the sitting with `run.prompt`, never the first prompt. One `run` holds a checkout at a time: a second exits 2, a `start` there goes ahead with no launcher, and `security-review` takes no lock. With `--no-launcher`, or where no launcher can hold it, it sets `CLAUDE_SESSION_DEPTH` to the parent's depth plus one. A `start` nested inside such a start exits 2 without `--nested`.
 - `agentik session set <knob> <value>` changes this session only. A launch-time knob prints its in-session form, if it has one. `set tier.<role> <model>` and `set cap <model>` (each with `--until`) hold the tiers. `--save` writes a tier to a layer file. `posture` applies at once. `set fill <reset|opus> [--until <zoned time>]` is the owner's word alone: it gives an orchestrator's 1M main thread this session, never past the week's reset; `run` hands it on. `set fill off` ends it from any seat.
 - A session's profile is its role. SessionStart reads it from `CLAUDE_SESSION_PROFILE` (or `CLAUDE_SESSION_CONFIG`, set by `start`), else from `session.profile` in `config.local.yaml`, then `config.yaml`, then the user's `defaults.profile`, else `starter`. Naming `frontier` takes on the sitting discipline. A helper (`CLAUDE_SESSION_HELPER=1`) inherits the profile but resolves as `builder`.
 - The measured window (`context.window`) decides this: a model change moves the window, the ceilings and the ctx % at its next measurement. Before the first measurement, the `models:` table in `profiles.yaml` sets it: fable and mythos get 1M; a bare `opus` gets 200k, or 1M as `opus[1m]`; sonnet and haiku get 200k.
@@ -198,7 +198,7 @@ See `CODEX.md` for `run --harness codex`, the meter, the start prompt, messages 
 
 ## Status
 
-Status: version `v2.0.0-alpha.424`, rendered `2026-12-26`, `14781` tests in the suite.
+Status: version `v2.0.0-alpha.426`, rendered `2026-12-26`, `14983` tests in the suite.
 
 ## Credit
 

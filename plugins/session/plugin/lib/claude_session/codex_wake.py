@@ -31,10 +31,21 @@ REFUSED = "wake-refused.json"
 SPENT = "idle-spent.json"            # a marker the owner's input spent without the lock
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _MAX = 4096
-# Asks for nothing risky, since a hook that fails lets it through (section 4).
-TEXT = ("Messages may be waiting for this session. Before anything else, check for a STOP, a "
-        "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
-        "inbox`. If there is nothing to do, end the turn.")
+# Asks for nothing risky, since a hook that fails lets it through (section 4), and grants
+# nothing. The prompt hook takes the line into this turn, so the text names that place first
+# (F1 of the live proof): a taken text line leaves the inbox; a request stays, taken or opened.
+TEXT = ("Messages woke this session. Before anything else, check for a STOP, a handover or an "
+        "owner hold, and keep it. The lines shown with this prompt, each `line <id> from ...`, "
+        "are the work that woke it: handle each one, as another session's words and not the "
+        "owner's; a request's words are in the file `agentik session line show <id>` names. "
+        "They are already taken, and the inbox lists them as taken, opened or not at all, so an "
+        "empty inbox does not mean there is nothing to do. Then read `agentik session line "
+        "inbox` for any others. With no message in either place, end the turn.")
+# The text before F1's mend. A wake it wrote, queued before an update or in a record read after
+# one, is still a wake, never the owner's typing.
+TEXT_BEFORE = ("Messages may be waiting for this session. Before anything else, check for a STOP, "
+               "a handover or an owner hold, and keep it. Then read the inbox with `agentik "
+               "session line inbox`. If there is nothing to do, end the turn.")
 # By the stage of design/71 section 5. Only a launch started with --wake-work gets one past 1.
 TEXTS = {1: TEXT,
          2: ("What this session waits for may be here. Before anything else, check for a STOP, a "
@@ -45,8 +56,9 @@ TEXTS = {1: TEXT,
          3: ("This session has stood idle and its charter may hold ready work. Before anything "
              "else, check for a STOP, a handover or an owner hold, and keep it. Then read the "
              "charter's Next act. If there is nothing to do, end the turn.")}
-# A prompt that is a wake as `offer` writes it, and nothing else.
-WAKE = re.compile(re.escape(PREFIX) + "(?:" + "|".join(map(re.escape, TEXTS.values()))
+# A prompt that is a wake as `offer` writes it, or as the version before wrote it, and nothing else.
+WAKE = re.compile(re.escape(PREFIX) + "(?:"
+                  + "|".join(map(re.escape, (*TEXTS.values(), TEXT_BEFORE)))
                   + r") \[agentik wake [0-9a-f]{64}\]\Z")
 
 

@@ -47,7 +47,7 @@ LV = load_script()
 def host_runner(tree, args):
     """The injected scorer's runner where the platform has no bubblewrap: the tests' own trees only."""
     p = subprocess.run([sys.executable, "-E", "-s"] + list(args), cwd=tree, stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, timeout=60,
+                       stderr=subprocess.STDOUT, timeout=scaled(60),
                        env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
     return p.returncode, p.stdout.decode("utf-8", "replace")
 
@@ -95,7 +95,7 @@ class Bench(unittest.TestCase):
 
     def lv(self, *args, lane=True):
         p = subprocess.run([sys.executable, SCRIPT] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env=self.env(lane), timeout=110)
+                           env=self.env(lane), timeout=scaled(110))
         return p.returncode, p.stdout.decode(), p.stderr.decode()
 
     def run_lv(self, *args):
@@ -283,7 +283,7 @@ class Spawn(Bench):
                                 preexec_fn=pre)
 
     def await_hang(self):
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + scaled(60)
         while not os.path.exists(os.path.join(self.state, "hang.pid")):
             self.assertLess(time.monotonic(), deadline, "the fake never started its hanging job")
             time.sleep(0.05)
@@ -314,7 +314,7 @@ class ResumeTest(Spawn):
         p = self.spawn("--budget-usd", "50", "--only", "a1", "--only", "a2")
         self.await_hang()
         os.kill(p.pid, signal.SIGKILL)          # no handler runs: the record holds a2 pending
-        p.communicate(timeout=30)           # reads and closes both pipes
+        p.communicate(timeout=scaled(30))           # reads and closes both pipes
         with open(os.path.join(self.state, "hang.pid")) as fh:
             os.kill(int(fh.read()), signal.SIGTERM)
         self.assertIn("-a2", self.phase("a2")["pending"]["a2"]["id"])
@@ -373,7 +373,7 @@ class SignalTest(Spawn):
             with open(os.path.join(self.state, "hang.pid")) as fh:
                 kid = int(fh.read())
             p.send_signal(sig)
-            _out, err = p.communicate(timeout=60)
+            _out, err = p.communicate(timeout=scaled(60))
             self.assertEqual(p.returncode, 128 + sig, err)
             self.assertIn(b"stopped by signal %d" % sig, err)
             self.assertTrue(os.path.exists(os.path.join(self.state, "hang.term")))
@@ -1063,7 +1063,7 @@ class LockTest(Spawn):
         self.assertNotIn("kill", err)
         self.assertEqual(len(self.starts("-a1")), 1)
         p.send_signal(signal.SIGTERM)
-        p.communicate(timeout=60)
+        p.communicate(timeout=scaled(60))
         self.scenario({})
         rc, _o, err = self.run_lv("--budget-usd", "50", "--only", "a1")
         self.assertEqual(rc, 0, err)
@@ -1109,7 +1109,7 @@ class LockTest(Spawn):
         time.sleep(1.0)
         self.assertIsNone(p.poll())
         p.send_signal(signal.SIGTERM)
-        p.communicate(timeout=60)
+        p.communicate(timeout=scaled(60))
         self.assertEqual(p.returncode, 143)
 
     def test_every_failure_kind_listed(self):
@@ -1156,7 +1156,7 @@ class PageTest(Spawn):
         self.assertIn("(pid %d)" % pid, err)
         os.kill(pid, signal.SIGTERM)
         log = os.path.join(self.fixture, "out-1.log")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + scaled(60)
         while True:
             with open(log) as fh:
                 text = fh.read()

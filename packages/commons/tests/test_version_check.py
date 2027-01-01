@@ -33,6 +33,8 @@ class VersionCheckTest(unittest.TestCase):
         self.repo = os.path.join(self.tmp.name, "a plugin repo")
         os.mkdir(self.repo)
         self.git("init", "-q", "-b", "main")
+        self.git("config", "maintenance.auto", "false")  # no background repack
+        self.git("config", "gc.auto", "0")
 
     def git(self, *args):
         p = subprocess.run(["git", "-C", self.repo, *args], capture_output=True, text=True,

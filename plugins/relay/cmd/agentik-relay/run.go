@@ -216,7 +216,7 @@ func runVerb(args []string, stdout, stderr io.Writer) int {
 		}
 		return code
 	}
-	p, pd, fx, err := loadPlan("", night.Options{Rows: no.Rows, Until: no.Until, UUID: night.NewUUID, MeasureSeconds: measure, Orchestrate: no.Orchestrate}, reg, true, f["--dry"] == "")
+	p, pd, fx, err := loadPlan(ctx, "", night.Options{Rows: no.Rows, Until: no.Until, UUID: night.NewUUID, MeasureSeconds: measure, Orchestrate: no.Orchestrate}, reg, stderr, true, f["--dry"] == "")
 	// AR60 act 1: the end of the planning mark, unless night.Run returns a
 	// Night (its status is the record from the open): a signal during the
 	// plan is the owner's kill (Run's reason for one), any other way out
@@ -274,6 +274,7 @@ func runVerb(args []string, stdout, stderr io.Writer) int {
 	// writes progress to the same stream (in particular with --json).
 	var outputMu sync.Mutex
 	stderr = runWriter{&outputMu, stderr}
+	fx.Stderr = stderr // a wait for the load too
 	lines := io.Writer(runWriter{&outputMu, stdout})
 	if asJSON {
 		lines = stderr

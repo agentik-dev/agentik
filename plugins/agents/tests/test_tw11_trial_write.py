@@ -85,12 +85,12 @@ class KillTest(Direct):
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: p.poll() is None and p.kill())
-        end = time.monotonic() + 30
+        end = time.monotonic() + scaled(30)
         while not os.path.exists(marker) and time.monotonic() < end and p.poll() is None:
             time.sleep(0.05)
         self.assertTrue(os.path.exists(marker), "the child never reached the conflict")
         os.kill(p.pid, signal.SIGKILL)      # a real kill, between the conflict and its abort
-        p.wait(10)
+        p.wait(scaled(10))
         gitdir = os.path.join(self.repo, ".git")
         self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")),
                          (sha, ""))         # the caller's checkout is as it was

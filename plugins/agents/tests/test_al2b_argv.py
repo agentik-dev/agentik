@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al2_wall as al2  # noqa: E402  (its fakes, its builders, its temp home)
+from _timing import scaled  # noqa: E402
 
 REPO = al2.REPO
 LIB = os.path.join(REPO, "plugin", "lib")
@@ -417,7 +418,7 @@ class WalledShTest(unittest.TestCase):
     def sh(self, script, *args, env=None):
         return subprocess.run(["/bin/sh", "-c", script, "sh", APILANE] + list(args),
                               env=env or {"PATH": "/usr/bin:/bin"}, capture_output=True,
-                              text=True, stdin=subprocess.DEVNULL, timeout=10)
+                              text=True, stdin=subprocess.DEVNULL, timeout=scaled(10))
 
     def walled(self, sandbox_exec, bwrap):
         run = self.sh('. "$1/walled.sh"; apilane_sandbox_exec=$2; apilane_bwrap=$3; '
@@ -487,7 +488,7 @@ class LauncherTest(unittest.TestCase):
         cmd = [al2.load("fs").launch_python(), "-I", "-c", probe._LAUNCH, LIB, out, ",".join(env)] \
             + reads + ["--"] + cli_argv
         return subprocess.run(cmd, env=env, input=stdin, capture_output=True, text=True,
-                              timeout=60, cwd=self.home.root)
+                              timeout=scaled(60), cwd=self.home.root)
 
     def test_the_stub_first_the_cli_unchanged_and_its_exit(self):
         record = self.home.path("stdin.json")

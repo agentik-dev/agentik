@@ -6,11 +6,14 @@ import io
 import os
 import shlex
 import signal
+import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
+from agentik_core import checkout_writer
 from agentik_runner import launch
 from claude_session import chain, cli, resolver, security, sessionconfig
 from test_chain import OPUS, _fx, _state, end, fake, meter_says, respawn_seq  # noqa: F401
@@ -19,6 +22,7 @@ PROMPT = "Read the newest charter under history/sittings and act from its Next a
 FIRST = "do the first thing"
 TWO = ("orchestrator", "orchestrator-opus")
 DEPTH, PROFILE, CHAIN = "CLAUDE_SESSION_DEPTH", "CLAUDE_SESSION_PROFILE", "CLAUDE_SESSION_CHAIN"
+SUPERVISOR = chain.Chain                    # the class itself, which `desk` wraps
 SIGNALS = (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM)
 
 
@@ -739,3 +743,55 @@ def test_b4_f5_a_restart_sends_the_started_profile_s_own_prompt(desk, monkeypatc
     assert _start("mine", "--", FIRST) == (0, "", "")
     assert [p.argv[-1] for p in fx.procs] == [FIRST, "my own act"]
     assert shlex.split(fx.said[-1])[-2:] == ["--", "my own act"]
+
+
+# ---- a checkout whose writer lock another supervisor holds --------------------------------------
+
+@pytest.fixture
+def held(desk):
+    """The lock that a live supervisor of another profile holds on this checkout."""
+    subprocess.run(["git", "init", "-q", os.getcwd()], check=True, timeout=15)
+    with checkout_writer.hold(os.getcwd()):
+        yield desk
+
+
+@pytest.mark.parametrize("name", ["orchestrator", "orchestrator-opus"])
+def test_start_gives_way_to_a_plain_start_where_the_checkout_is_held(held, name):
+    """As where the same profile already runs: one claude in this process's place, a warning."""
+    fx = held.plans([end(1)])
+    rc, _, err = _start(name, "--", FIRST)
+    assert rc == 0 and fx.procs == [] and len(held.execs) == 1
+    assert "no launcher holds this start" in err and "already locked" in err
+    assert held.execs[0][1][-1] == FIRST
+
+
+def test_run_is_refused_where_the_checkout_is_held(held):
+    fx = held.plans([end(1)])
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        rc = cli.main(["run", "--chain", "other", "--", FIRST])
+    assert rc == 2 and fx.procs == [] and held.execs == []
+    assert "already locked" in fx.said[-1]
+
+
+def test_security_review_runs_beside_the_writer_of_the_checkout(held):
+    """Its session writes in the run's folder alone, so it neither takes nor meets the lock."""
+    fx = held.plans([end(1)])
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        rc = cli.main(["security-review"])
+    assert rc != 2 and len(fx.procs) == 1, fx.said
+
+
+def test_a_writer_starts_beside_a_running_security_review(desk):
+    subprocess.run(["git", "init", "-q", os.getcwd()], check=True, timeout=15)
+    fx = desk.plans([end(1)])
+    seen = []
+    real = SUPERVISOR._supervise
+
+    def supervise(self):
+        with checkout_writer.hold(os.getcwd()):     # free while the review runs
+            seen.append(self.name)
+        return real(self)
+    with mock.patch.object(SUPERVISOR, "_supervise", supervise), \
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        cli.main(["security-review"])
+    assert len(seen) == 1 and len(fx.procs) == 1

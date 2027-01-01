@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_ux12_verbs as U  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 LIB, PY = U.LIB, U.PY
 sys.path.insert(0, LIB)
@@ -78,7 +79,7 @@ class Lane(U.Home):
     def devnull(self, argv):
         """argv's own code, its stdout the null device."""
         return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              env=self.env, cwd=self.home, timeout=60).returncode
+                              env=self.env, cwd=self.home, timeout=scaled(60)).returncode
 
     def one_byte(self, argv):
         """argv's stdout a pipe whose reader takes one byte and leaves: (rc, stderr)."""
@@ -87,7 +88,7 @@ class Lane(U.Home):
                              cwd=self.home)
         first = p.stdout.read(1)
         p.stdout.close()
-        rc = p.wait(timeout=60)
+        rc = p.wait(timeout=scaled(60))
         err.seek(0)
         text = err.read().decode()
         err.close()

@@ -491,7 +491,7 @@ class SessionLoopTest(HarnessBase):
         def pause_first(src, dst):
             if dst == path and not replacing.is_set():
                 replacing.set()
-                self.assertTrue(attempted.wait(5))
+                self.assertTrue(attempted.wait(scaled(5)))
             return replace(src, dst)
 
         def observe_lock(fd, operation):
@@ -512,10 +512,10 @@ class SessionLoopTest(HarnessBase):
         with mock.patch.object(os, "replace", pause_first), mock.patch.object(fcntl, "flock", observe_lock):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 record = pool.submit(supervisor._record_launch, {"rotations": [42]})
-                self.assertTrue(replacing.wait(5))
+                self.assertTrue(replacing.wait(scaled(5)))
                 bound = pool.submit(hook)
-                record.result(timeout=10)
-                self.assertEqual(bound.result(timeout=10), path)
+                record.result(timeout=scaled(10))
+                self.assertEqual(bound.result(timeout=scaled(10)), path)
         with open(path, encoding="utf-8") as fh:
             doc = json.load(fh)
         self.assertEqual(doc["rotations"], [42])
@@ -541,7 +541,7 @@ class SessionLoopTest(HarnessBase):
         results = []
         worker = threading.Thread(target=lambda: results.append(supervisor.run()))
         worker.start()
-        worker.join(timeout=10)
+        worker.join(timeout=scaled(10))
         self.assertEqual(results, [0])
 
     def test_child_handles_terminal_interrupt_after_exec(self):
@@ -567,12 +567,12 @@ signal.pause()
                     self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                     self.assertEqual(proc.stdout.read(1), b"R")
                     proc.send_signal(signal.SIGINT)
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=scaled(5))
                     return wait()
             finally:
                 if proc.poll() is None:
                     proc.kill()
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=scaled(5))
 
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, previous)
@@ -599,7 +599,7 @@ signal.pause()
             return wait()
 
         def mess_then_kill():
-            if not spawned.wait(10):
+            if not spawned.wait(scaled(10)):
                 return
             attrs = termios.tcgetattr(slave)
             attrs[3] &= ~(termios.ECHO | termios.ICANON)
@@ -627,7 +627,7 @@ signal.pause()
         try:
             with mock.patch.object(s, "wait_child", side_effect=wait_ready), self.assertRaises(SystemExit) as ctx:
                 s.run()
-            self.assertTrue(reset.wait(5))
+            self.assertTrue(reset.wait(scaled(5)))
         finally:
             done.set()
             reader.join()
@@ -672,13 +672,13 @@ signal.pause()
                     output = bytearray()
                     with subprocess.Popen(argv, cwd=self.repo, env=env, stdin=slave,
                                           stdout=slave, stderr=slave) as proc:
-                        end = time.monotonic() + 15
+                        end = time.monotonic() + scaled(15)
                         while proc.poll() is None and time.monotonic() < end:
                             if select.select([master], [], [], 0.05)[0]:
                                 output.extend(os.read(master, 4096))
                         if proc.poll() is None:
                             proc.terminate()
-                        self.assertEqual(proc.wait(timeout=8), 0, output)
+                        self.assertEqual(proc.wait(timeout=scaled(8)), 0, output)
                     calls = self.calls()
                     self.assertEqual(len(calls), 3)
                     self.assertEqual({c["terminal"] for c in calls}, {os.fstat(slave).st_ino})

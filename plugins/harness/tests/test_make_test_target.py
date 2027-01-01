@@ -13,12 +13,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from tests._timing import scaled
 
 ROOT = Path(__file__).resolve().parents[1]
 # Seconds. How long a made-up suite waits for the other one's file, and how long a test waits for
 # a process to start or to go: bounds for a loaded machine, spent only where the target is wrong.
 MEET = 30
-BOUND = 90
+BOUND = scaled(90)
 # Stops in the recipe's first milliseconds: how many, and the latest, in seconds.
 STOPS = 100
 LATEST = 0.03

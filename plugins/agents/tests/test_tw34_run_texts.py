@@ -28,6 +28,7 @@ from apilane import messages as M  # noqa: E402
 from apilane import progress as PROG  # noqa: E402
 from apilane import run as RUN  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 
 # -- n249: the lane's own thread keeps the raise, main thread or not -----------------------------
@@ -49,7 +50,7 @@ class LiveFaultOffMainTest(al3.Base):
         if thread:
             t = threading.Thread(target=go, name="caller")
             t.start()
-            t.join(30)
+            t.join(scaled(30))
         else:
             go()
         return got
@@ -118,7 +119,7 @@ class BoundEndTest(tw17._Caught, al3.Base):
 
         def late(run_self, slot, run_shard, kwargs):
             got.append(slot)
-            hold.wait(20)
+            hold.wait(scaled(20))
             real(run_self, slot, run_shard, kwargs)
 
         def emit(event, **fields):
@@ -130,7 +131,7 @@ class BoundEndTest(tw17._Caught, al3.Base):
             ended = [e for e, _f, _l in h.events if e == "shard.end"]
             evs, _ = PROG.read(os.path.join(RUNS.folder(self.roots, "t1"), PROG.NAME))
             hold.set()
-            got[0].thread.join(10)
+            got[0].thread.join(scaled(10))
         grant = got[0].grant
         self.assertGreater(grant, 0)
         self.assertEqual((res.shards[0].state, res.shards[0].cost_usd), ("failed", grant))

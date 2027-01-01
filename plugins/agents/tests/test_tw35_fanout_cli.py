@@ -35,6 +35,7 @@ from apilane import check as C  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 SH = al28.SH
 LIB = os.path.dirname(os.path.dirname(os.path.realpath(F.__file__)))
@@ -83,7 +84,7 @@ class KeptForItsJobTest(_Starts):
             calls.append(argv)
             if not entered.is_set():
                 entered.set()
-                self.assertTrue(release.wait(10))
+                self.assertTrue(release.wait(scaled(10)))
             return {"exit": 0}
 
         first = self.cjob({"commands": [[SH, "-c", "true"]]})
@@ -92,7 +93,7 @@ class KeptForItsJobTest(_Starts):
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
             slow = worker.submit(F.check_starts, first, self.roots, check, start=start, keep=True)
             try:
-                self.assertTrue(entered.wait(10))
+                self.assertTrue(entered.wait(scaled(10)))
                 F.check_starts(second, self.roots, check, start=start, keep=True)
             finally:
                 release.set()
@@ -155,7 +156,7 @@ class SignalLeavesNoneTest(unittest.TestCase):
             env = dict(os.environ, TMPDIR=tmp)
             p = subprocess.run([sys.executable, "-I", "-c", CHILD, LIB, tmp, sig], env=env,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               timeout=60)
+                               timeout=scaled(60))
             self.assertEqual(p.returncode, -getattr(signal, sig), p.stderr)
             self.assertEqual([n for n in os.listdir(tmp) if n.startswith("apilane-start-")], [],
                              sig)

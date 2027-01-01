@@ -30,6 +30,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_tw42_start_tests as tw42  # noqa: E402  (its child that starts, or is killed in one)
 from apilane import check as C, proc  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 PROBE = os.path.join(tw42.LIB, "apilane", "probe.py")
 
@@ -38,7 +39,7 @@ def child(tmp, *sig):
     env = dict(os.environ, TMPDIR=tmp)
     return subprocess.run([sys.executable, "-I", "-c", tw42.CHILD, tw42.LIB, tmp] + list(sig),
                           env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          timeout=60)
+                          timeout=scaled(60))
 
 
 def left(tmp):

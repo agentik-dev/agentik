@@ -185,6 +185,8 @@ def scratch(name, commit, parts):
     `parts`: the folders put on the disk beside the top's files."""
     top = WORK / name
     git(WORK, "init", "-q", "-b", "main", str(top))
+    for key, value in (("maintenance.auto", "false"), ("gc.auto", "0")):  # no background repack
+        git(top, "config", key, value)
     (top / ".git" / "objects" / "info" / "alternates").write_text(
         "".join(x + "\n" for x in object_folders()), encoding="utf-8")
     git(top, "sparse-checkout", "set", "--cone", *parts)
@@ -630,6 +632,8 @@ class Governed(Base):
         top = cls.m.home / "code" / name
         top.parent.mkdir(exist_ok=True)
         git(WORK, "init", "-q", "-b", "main", str(top))
+        for key, value in (("maintenance.auto", "false"), ("gc.auto", "0")):  # no background repack
+            git(top, "config", key, value)
         tree = {LIST: GATES, "AGENTS.md": "# rules\n", "README.md": "# made up\n",
                 "RUNBOOK.md": "# steps\n", "policy/house.md": "# policy\n",
                 "DECISIONS.md": LEDGER_2, "decisions/log.jsonl": "{}\n"}

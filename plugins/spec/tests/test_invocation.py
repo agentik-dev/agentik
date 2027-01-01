@@ -12,6 +12,7 @@ import reqlint
 import spec
 from spec import cli, config, environment, proof, status_check, store, store_io
 from tests.sb2_fixture import Hermetic, git, snapshot
+from tests._timing import scaled
 
 
 class Invocation(Hermetic):
@@ -100,7 +101,7 @@ class Invocation(Hermetic):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
 
-        both = Barrier(2, timeout=10)
+        both = Barrier(2, timeout=scaled(10))
 
         def read(_repo):
             both.wait()

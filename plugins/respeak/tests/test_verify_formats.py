@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from _timing import scaled
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugin/scripts"
 PAGE = """# Guide
@@ -49,7 +50,7 @@ class VerifyFormats(unittest.TestCase):
                         ["bash", SCRIPTS / "respeak-check.sh", "--verify", "HEAD", path]):
             with self.subTest(tool=command[1]):
                 result = subprocess.run(command, cwd=self.root, env=self.env, capture_output=True,
-                                        text=True, timeout=45)
+                                        text=True, timeout=scaled(45))
                 report = result.stdout + result.stderr
                 self.assertEqual(result.returncode, status, report)
                 if status:
@@ -109,7 +110,7 @@ class VerifyFormats(unittest.TestCase):
         (before / "notes.md").write_text("Original")
         (after / "notes.md").symlink_to("missing")
         result = subprocess.run([sys.executable, SCRIPTS / "respeak-verify-edit.py",
-                                 "--dirs", before, after], capture_output=True, text=True, timeout=10)
+                                 "--dirs", before, after], capture_output=True, text=True, timeout=scaled(10))
         self.assertEqual(result.returncode, 2)
         self.assertIn("notes.md", result.stderr)
         self.assertNotIn("Traceback", result.stderr)

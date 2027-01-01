@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from _timing import scaled
 
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugin"
@@ -38,7 +39,7 @@ class Review(unittest.TestCase):
 
     def run_cli(self, *args, rc=0):
         p = subprocess.run([sys.executable, "-B", str(MEASURE), "docs/start.md", "--json", *args],
-                           env=self.env, cwd=self.project, capture_output=True, text=True, timeout=15)
+                           env=self.env, cwd=self.project, capture_output=True, text=True, timeout=scaled(15))
         self.assertEqual(p.returncode, rc, p.stderr + p.stdout[:300])
         self.assertNotIn("Traceback", p.stderr)
         if rc == 2:
@@ -240,7 +241,7 @@ class ConfigFolderAwayFromHome(unittest.TestCase):
     def shared(self):
         p = subprocess.run([sys.executable, "-B", str(MEASURE), "draft.md", "--json", "--review", "shared",
                             "--genre", "first-use guide"], env=self.env, cwd=self.draft.parent,
-                           capture_output=True, text=True, timeout=15)
+                           capture_output=True, text=True, timeout=scaled(15))
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout[:300])
         return json.loads(p.stdout)
 

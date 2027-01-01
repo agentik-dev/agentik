@@ -27,6 +27,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 from spec import store  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 REGISTERED = ["./plugins/a/plugin", "./plugins/b/plugin"]
 ROOT_RULE = "plugins/*/spec/log.jsonl merge=union\n"
@@ -59,7 +60,7 @@ class Base(unittest.TestCase):
     def git(self, path, *args):
         return subprocess.run(["git", "-C", path] + list(args), env=self.env, check=True,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=30).stdout.decode("utf-8")
+                              stderr=subprocess.DEVNULL, timeout=scaled(30)).stdout.decode("utf-8")
 
     def path(self, *parts):
         return os.path.join(self.repo, *parts)

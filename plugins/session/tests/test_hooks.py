@@ -210,6 +210,50 @@ def test_dispatch_caps_input_before_parsing(event, capsys, monkeypatch):
         assert out == ("" if event == "Stop" else "{}\n")
 
 
+@pytest.mark.parametrize("event", ["PreToolUse", "pre-tool-use", "PostToolUse", "Stop"])
+@pytest.mark.parametrize("text", [False, True], ids=["bytes", "text"])
+def test_a_payload_that_is_not_utf8_is_denied_before_a_tool_call(event, text, capsys, monkeypatch):
+    """No guard sees a tool in it, so a tool call is denied as an oversized one is; any other
+    event's handler gets the empty payload, as for bad JSON."""
+    raw = b'{"tool_name": "Workflow", "tool_input": {"script": "\xff"}}'
+    stream = io.StringIO(raw.decode("utf-8", "surrogateescape")) if text else io.BytesIO(raw)
+    got = []
+    monkeypatch.setattr("sys.stdin", stream)
+    monkeypatch.setitem(hooks.HANDLERS, event, lambda p: got.append(p) or {})
+    assert hooks.dispatch(event) == 0
+    out = capsys.readouterr().out
+    if event in ("PreToolUse", "pre-tool-use"):
+        answer = json.loads(out)["hookSpecificOutput"]
+        assert answer["permissionDecision"] == "deny" and got == []
+        assert "UTF-8" in answer["permissionDecisionReason"]
+    else:
+        assert got == [{}] and out == ("" if event == "Stop" else "{}\n")
+
+
+def test_bad_json_still_reaches_the_handler_as_an_empty_payload(capsys, monkeypatch):
+    got = []
+    monkeypatch.setattr("sys.stdin", io.BytesIO(b'{"tool_name": "Workflow"'))
+    monkeypatch.setitem(hooks.HANDLERS, "PreToolUse", lambda p: got.append(p) or {})
+    assert hooks.dispatch("PreToolUse") == 0
+    assert got == [{}] and capsys.readouterr().out == "{}\n"
+
+
+@pytest.mark.parametrize("locale", [{}, {"LC_ALL": "C"}, {"LANG": "en_US.UTF-8"}],
+                         ids=["none", "C", "UTF-8"])
+def test_the_shipped_hook_denies_it_whatever_the_locale(locale, tmp_path):
+    plugin = Path(hooks.__file__).resolve().parents[2]
+    env = {"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+           "HOME": str(tmp_path), "XDG_STATE_HOME": str(tmp_path / "state"),
+           "CLAUDE_PLUGIN_ROOT": str(plugin), "PYTHONDONTWRITEBYTECODE": "1", **locale}
+    raw = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Workflow",
+                      "cwd": str(tmp_path), "tool_input": {"script": "XX"}}).encode()
+    done = subprocess.run(["/bin/sh", str(plugin / "hooks/run"), "PreToolUse"],
+                          input=raw.replace(b"XX", b"\xff"), env=env, cwd=tmp_path,
+                          capture_output=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
 def test_payload_limit_counts_utf8_bytes(monkeypatch):
     monkeypatch.setattr(hooks, "MAX_PAYLOAD_BYTES", 2)
     assert hooks.read_payload(io.StringIO("é")) == "é"
@@ -281,6 +325,8 @@ def test_gate_reads_the_environment_id_when_stdin_has_none(tmp_path, monkeypatch
 import hashlib
 import io
 import os
+import subprocess
+import sys
 import time
 
 from claude_session import resolver, store

@@ -15,6 +15,7 @@ from unittest import mock
 from agentik_harness import VERSION
 from agentik_harness.cli import main as cli_main
 from agentik_suite.plan import resolve_hosts
+from tests._timing import scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETUP_SH = REPO_ROOT / "setup"
@@ -202,7 +203,7 @@ class SuitePlaneBase(unittest.TestCase):
             env=self.make_env(**env_extra),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=scaled(60),
         )
         return proc.returncode, proc.stdout, proc.stderr
 
@@ -1084,6 +1085,9 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         git_env["GIT_COMMITTER_NAME"] = "Test"
         git_env["GIT_AUTHOR_EMAIL"] = "test" + "@example.invalid"
         git_env["GIT_COMMITTER_EMAIL"] = "test" + "@example.invalid"
+        # each repository below, the bare ones as they receive too, starts no background repack
+        git_env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false",
+                       GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0")
 
         remotes = os.path.join(self.tmp, "remotes")
         src_root = os.path.join(self.tmp, "src")

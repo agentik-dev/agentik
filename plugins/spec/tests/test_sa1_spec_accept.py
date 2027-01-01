@@ -15,6 +15,7 @@ from unittest import mock
 
 from spec import config, status, status_check
 from tests.test_s2_intake import Checkout, desk, file_of
+from tests._timing import scaled
 
 SERVICE = {"CLAUDE_SESSION_SERVICE": "svc-0001"}
 INTAKE = "spec:\n  accept: intake\n"
@@ -277,7 +278,7 @@ class Line4TheSender(Sender):
         os.makedirs(records)
         tool = self.checkout("tool")
         subprocess.run(["git", "-C", tool, "config", "--local", "agentik.records", records],
-                       env=self.env, check=True, timeout=30)
+                       env=self.env, check=True, timeout=scaled(30))
         self.settings(INTAKE, top=hq)
         live = self.write(os.path.join(hq, "requirements", "loans.md"), file_of("loans", 1))
         p = self.send(self.service, cwd=tool, **self.stand_in())
