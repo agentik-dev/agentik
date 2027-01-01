@@ -1592,7 +1592,7 @@ def _house_rules_off(payload: dict, env) -> bool:
         return False
 
 
-def _spawn_rule(payload: dict, env, said: list | None = None) -> str | None:
+def _spawn_rule(payload: dict, env, later: list | None = None) -> str | None:
     """The one line that denies this spawn, else None. Packet wfd: every Workflow call is
     denied, first and unconditionally, its call unread (no script, no path, no name), so the
     rule cannot raise and cannot fail open. Packet wfg R5: a Fable helper on Agent or Task
@@ -1603,8 +1603,9 @@ def _spawn_rule(payload: dict, env, said: list | None = None) -> str | None:
     where the session's profile pins its helpers. Packet ux-answers-hooks R1: where
     `_house_rules_off`, the Workflow denial and the family rule are off; the pin rule holds.
     Row s2-fable-reviews-under-opus: where the session's `helpers.fable` is `review`,
-    `_fable_review` rules on a main thread's Fable helper under a ranked lower family; a call it
-    passes appends its `Fable review n of m` line to `said`."""
+    `_fable_review` rules on a main thread's Fable helper under a ranked lower family; for a
+    call it passes, `later` takes the step that counts it (`_fable_count`'s arguments), which
+    the caller runs after the role rule; with no `later` it is counted here."""
     from . import tiers
     tool = payload.get("tool_name")
     if tool == "Workflow":
@@ -1638,9 +1639,11 @@ def _spawn_rule(payload: dict, env, said: list | None = None) -> str | None:
         return None
     review = _fable_review(payload, env, ti, parent)    # row s2-fable-reviews-under-opus
     if review is not None:
-        line, note = review
-        if note is not None and said is not None:
-            said.append(note)
+        line, count = review
+        if count is not None and later is None:
+            return _fable_count(*count)[0]
+        if count is not None:
+            later.append(count)
         return line
     runs = MODEL_UNKNOWN if parent is None else f"this one runs {parent}"
     if not named:                                       # h5 R3: the type named it
@@ -1653,14 +1656,16 @@ def _spawn_rule(payload: dict, env, said: list | None = None) -> str | None:
 
 # Row s2-fable-reviews-under-opus: every tool an agent type's own `tools:` list may hold for the
 # type to be a reviewer (fix 1 item 1: any other word, whatever it does, refuses); the state file
-# that keeps the session's count and its lock.
+# that keeps the count and its lock, and how long a call waits for the lock.
 FABLE_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "Bash", "BashOutput", "KillShell",
                "Write", "TaskStop", "WebFetch", "WebSearch")
 FABLE_COUNT = "fable.json"
 FABLE_LOCK = ".fable.lock"
+FABLE_LOCK_WAIT = 2.0
 FABLE_SETTING = ("the setting helpers.fable_max is raised only by the person, in the user "
                  "file's defaults or the session's profile (a repository's file cannot set it), "
-                 "and holds from the next session")
+                 "and holds from the next session or the next `set`")
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def _fable_setting(sdir) -> tuple:
@@ -1674,38 +1679,87 @@ def _fable_setting(sdir) -> tuple:
     return ("review" if h.get("fable") == "review" else "off"), top
 
 
-def fable_used(sdir) -> int | None:
-    """The Fable helpers this session started under `helpers.fable: review`: 0 with no file or
-    no session folder, None where the file is there and holds no whole number 0 or more."""
-    if sdir is None or not os.path.lexists(sdir / FABLE_COUNT):
+def _fable_day() -> str:
+    """This machine's local day, the one a chain's count is kept by."""
+    return time.strftime("%Y-%m-%d", time.localtime(_now()))
+
+
+def _whole(n) -> bool:
+    return isinstance(n, int) and not isinstance(n, bool) and n >= 0
+
+
+def _fable_place(sdir, env) -> tuple:
+    """(folder, day, chain) of the count: the session's folder, None and None outside a chain;
+    under CHAIN_VAR the chain's own folder, the local day and the chain's name, so a chain's
+    restarts share one count a day. The folder is None for a name that is not a chain's."""
+    name = str(env.get(CHAIN_VAR) or "")
+    if not name:
+        return sdir, None, None
+    from . import chain
+    return chain.home(resolver.state_dir(env), name), _fable_day(), name
+
+
+def _fable_read(folder: Path, day) -> int | None:
+    """The count kept in `folder`: 0 with no file, None where the file is there and cannot be
+    read as one. A session's file holds `used`; a chain's holds `days`, a count for each local
+    day, and the count for `day` is the highest of that day's and every later one's, so a clock
+    set back gives no new count."""
+    if not os.path.lexists(folder / FABLE_COUNT):
         return 0
-    n = _regular_json(sdir / FABLE_COUNT).get("used")
-    return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
+    d = _regular_json(folder / FABLE_COUNT)
+    if day is None:
+        return d.get("used") if _whole(d.get("used")) else None
+    days = d.get("days")
+    if not isinstance(days, dict) or not all(_DAY.fullmatch(k) and _whole(n)
+                                             for k, n in days.items()):
+        return None
+    return max([n for k, n in days.items() if k >= day], default=0)
 
 
-def _fable_take(sdir: Path, top: int):
-    """Under the session's lock: (True, the number this call takes, 1 to `top`), (False, the
-    number used) where none is left, or a str saying why the count is not read. Two calls of one turn run their hooks at once; the lock makes one of them
+def fable_used(sdir, env) -> tuple:
+    """(count, chain) for `rules`, `status` and `describe config`: the Fable helpers used under
+    `helpers.fable: review` by this session, or by the chain it is in today; None for a count
+    that is not read."""
+    folder, day, name = _fable_place(sdir, env)
+    if name is None:
+        return (0 if folder is None else _fable_read(folder, None)), None
+    return (_fable_read(folder, day) if folder is not None and folder.is_dir() else None), name
+
+
+def _fable_take(folder: Path, day, top: int):
+    """Under the folder's lock: (True, the number this call takes, 1 to `top`), (False, the
+    number used) where none is left, or a str saying why the count is not read. Two calls of
+    one turn, or two sessions of one chain, run their hooks at once; the lock makes one of them
     read the other's write, so they cannot both take the last one."""
-    fd = os.open(sdir / FABLE_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = os.open(folder / FABLE_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        until = time.monotonic() + 2.0
+        until = time.monotonic() + FABLE_LOCK_WAIT
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() >= until:
-                    return "its count's lock was held for 2 s"
+                    return f"its count's lock was held for {FABLE_LOCK_WAIT:g} s"
                 time.sleep(0.005)
-        used = fable_used(sdir)
+        used = _fable_read(folder, day)
         if used is None:
-            return f"its count, {FABLE_COUNT} in the session's folder, cannot be read"
+            whose = "session" if day is None else "chain"
+            return f"its count, {FABLE_COUNT} in the {whose}'s folder, cannot be read"
         if used >= top:
             return False, used
-        tmp = sdir / f".{FABLE_COUNT}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps({"used": used + 1}) + "\n")
-        os.replace(tmp, sdir / FABLE_COUNT)
+        doc = {"used": used + 1}
+        if day is not None:
+            doc = {"days": {**(_regular_json(folder / FABLE_COUNT).get("days") or {}),
+                            day: used + 1}}
+        tmp = folder / f".{FABLE_COUNT}.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps(doc) + "\n")
+            os.replace(tmp, folder / FABLE_COUNT)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
         return True, used + 1
     finally:
         os.close(fd)
@@ -1809,12 +1863,10 @@ def _fable_reviewer(ti: dict, payload: dict, env) -> str | None:
 
 def _fable_review(payload: dict, env, ti: dict, parent) -> tuple | None:
     """Row s2-fable-reviews-under-opus: for a Fable helper under a session whose family ranks
-    below Fable, (line, None) that refuses it or (None, note) that passes it, where the
+    below Fable, (line, None) that refuses it or (None, count) that passes it so far, where the
     session's `helpers.fable` is `review`; None everywhere else (a helper's own call, a session
     of no ranked family, the setting off or not read), which leaves the family rule's line as
-    at the base. It passes a reviewer type while the count holds, taking one under the lock;
-    a call that the role rule, the budget posture, another hook or the person refuses after it
-    passed has still used one, and none is given back."""
+    at the base. It passes a reviewer type; `count` is `_fable_count`'s arguments."""
     from . import tiers
     if payload.get("agent_id") or parent not in tiers.ORDER:
         return None
@@ -1831,18 +1883,35 @@ def _fable_review(payload: dict, env, ti: dict, parent) -> tuple | None:
                 f"reviewer, and {why}. Name model: '{parent}' on the call, or use an agent type "
                 "whose own definition gives `tools:` on one line, each of them one of "
                 f"{', '.join(FABLE_TOOLS)}."), None
-    try:
-        got = _fable_take(sdir, top)
-    except OSError as e:
-        got = f"its count could not be kept ({type(e).__name__})"
+    return None, (sdir, env, top, parent)
+
+
+def _fable_count(sdir, env, top: int, parent: str) -> tuple:
+    """(line, None) that refuses the launch or (None, note) that passes it, taking one of the
+    count under its lock. It runs after the role rule, so a call that rule refuses uses none; a
+    call that the budget posture, another hook or the person refuses after it has used one, and
+    none is given back."""
+    folder, day, name = _fable_place(sdir, env)
+    if folder is None:
+        got = f"{CHAIN_VAR} holds no chain's name"
+    elif name is not None and not folder.is_dir():
+        got = f"the folder of chain {_token(name)} is missing"
+    else:
+        try:
+            got = _fable_take(folder, day, top)
+        except OSError as e:
+            got = f"its count could not be kept ({type(e).__name__})"
     if isinstance(got, str):
         return (f"agentik-session: no Fable review starts: {got}, and a count not read "
-                "refuses. Name model: 'opus' on the call."), None
+                f"refuses. Name model: '{parent}' on the call."), None
     taken, n = got
     if taken:
-        return None, f"agentik-session: Fable review {n} of {top} (helpers.fable: review)."
-    return (f"agentik-session: this session has started {n} of its {top} Fable reviews "
-            f"(helpers.fable_max: {top}). Name model: 'opus' on the call; {FABLE_SETTING}."), None
+        by = "" if name is None else f"; chain {_token(name)} today"
+        return None, f"agentik-session: Fable review {n} of {top} (helpers.fable: review{by})."
+    who, when = ("this session", "") if name is None else (f"chain {_token(name)}", f" for {day}")
+    return (f"agentik-session: {who} has used {n} of its {top} Fable reviews{when} "
+            f"(helpers.fable_max: {top}). Name model: '{parent}' on the call; "
+            f"{FABLE_SETTING}."), None
 
 
 _TYPE_PART = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -2945,8 +3014,8 @@ def _pre_tool_use(payload: dict, env) -> dict:
     warn = None
     if tool in SPAWNING_TOOLS:       # wfd, wfg: any posture, a helper's too, no call opened
         try:
-            fable_note = []          # row s2-fable-reviews-under-opus: a pass's count line
-            line = _spawn_rule(payload, os.environ if env is None else env, fable_note)
+            fable = []               # row s2-fable-reviews-under-opus: a pass, to be counted
+            line = _spawn_rule(payload, _env, fable)
         except Exception as e:                          # noqa: BLE001  (wfg r1: R6 too)
             line = (f"agentik-session: {_token(tool)} denied before launch: the guard failed "
                     f"({type(e).__name__}) and fails closed. Retry once; if it repeats, "
@@ -2960,8 +3029,15 @@ def _pre_tool_use(payload: dict, env) -> dict:
             return _deny(warn, f"agentik-session: denied a {_token(tool)} spawn before launch.")
         if posture not in ("signal", "ask"):
             warn = None
-        if fable_note:               # said with the launch, as the role rule's warning is
-            warn = (warn + " " if warn else "") + fable_note[0]
+        if fable:                    # counted after the role rule, so its refusal uses none
+            try:
+                line, note = _fable_count(*fable[0])
+            except Exception as e:                      # noqa: BLE001  (fails closed, as above)
+                line, note = (f"agentik-session: {_token(tool)} denied before launch: the count "
+                              f"failed ({type(e).__name__}) and fails closed."), None
+            if line:
+                return _deny(line, f"agentik-session: denied a {_token(tool)} spawn before launch.")
+            warn = (warn + " " if warn else "") + note   # said with the launch
     if tool == "Bash":               # rc1 R1: any posture, a helper's too, no call opened
         if _gated(tool, "_background_close", _background_close, payload):   # Q5: fails closed
             return _deny(BACKGROUND_CLOSE_DENY,

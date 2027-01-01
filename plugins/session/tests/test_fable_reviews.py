@@ -7,9 +7,12 @@ profile alone. 2: under review, a main thread's Fable helper passes as a reviewe
 Every state is under conftest's temp HOME and state root; the project and the user's config
 folder are under tmp_path, with made-up type names. No test starts a `claude` or a `make`.
 """
+import fcntl
 import json
 import os
+import re
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +28,7 @@ READER = "Read, Grep, Glob, Write, Bash"
 @pytest.fixture(autouse=True)
 def world(tmp_path, monkeypatch):
     for k in ("CLAUDE_SESSION_CONFIG", "CLAUDE_SESSION_PROFILE", "CLAUDE_PROJECT_DIR",
-              "CLAUDE_CODE_SUBAGENT_MODEL", "AGENTIK_SECURITY_RUN"):
+              "CLAUDE_CODE_SUBAGENT_MODEL", "AGENTIK_SECURITY_RUN", "CLAUDE_SESSION_CHAIN"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SID)
     cfg = tmp_path / "cfg"
@@ -126,7 +129,7 @@ def test_1_a_bad_value_refuses_the_resolve(world, body):
 
 def test_1_rules_status_and_describe_show_both_and_the_count(world):
     s = _resolve(world, "defaults:\n  helpers: {fable: review}\n")
-    text = rules.render(s, fable_used=1)
+    text = rules.render(s, fable_used=(1, None))
     assert ("fable helpers: review, 1 of 2 used (the user file's defaults): a session of a "
             "lower family may start") in text
     assert "a repository's file cannot" in text
@@ -212,7 +215,7 @@ def test_3_the_count_refuses_past_its_max_and_names_the_setting(world):
     for _ in range(2):
         assert reason(call(world, {"subagent_type": "checker"})) is None
     r = reason(call(world, {"subagent_type": "checker"}))
-    assert "started 2 of its 2 Fable reviews (helpers.fable_max: 2)" in r, r
+    assert "this session has used 2 of its 2 Fable reviews (helpers.fable_max: 2)" in r, r
     assert "user file's defaults or the session's profile" in r
     assert used() == 2
 
@@ -230,13 +233,13 @@ def test_3_the_count_survives_a_resume(world):
 def test_3_two_calls_at_once_cannot_both_take_the_last(world, monkeypatch):
     session(top=1)
     agent(world, "checker")
-    read = hooks.fable_used
+    read = hooks._fable_read
 
-    def slow(d):                                # widen the read-then-write window
-        n = read(d)
+    def slow(d, day):                           # widen the read-then-write window
+        n = read(d, day)
         threading.Event().wait(0.05)
         return n
-    monkeypatch.setattr(hooks, "fable_used", slow)
+    monkeypatch.setattr(hooks, "_fable_read", slow)
     outs = []
     ts = [threading.Thread(target=lambda: outs.append(call(world, {"subagent_type": "checker"})))
           for _ in range(8)]
@@ -334,6 +337,155 @@ def test_f5_each_definition_in_one_folder_is_judged(world):       # G3
         raw(world, "tools: Read", "two")
         raw(world, "tools: Edit", name)
         assert "lists Edit" in reason(call(world, {"subagent_type": "checker"})), name
+
+
+# ---- fix 1, item 3: one count for a chain and a local day -----------------------------------
+
+def chained(monkeypatch, name="night", home=True):
+    monkeypatch.setenv("CLAUDE_SESSION_CHAIN", name)
+    d = resolver.state_dir(os.environ) / "respawn" / name
+    if home:
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def start(w, monkeypatch, sid):
+    """One session of the chain: its own id and folder, then one reviewer call."""
+    monkeypatch.setitem(globals(), "SID", sid)
+    session()
+    return reason(call(w, {"subagent_type": "checker"}))
+
+
+def test_f3_forty_sessions_of_one_chain_share_one_count(world, monkeypatch):
+    agent(world, "checker")
+    home = chained(monkeypatch)
+    got = [start(world, monkeypatch, f"chain-{i:04d}-1111") for i in range(40) for _ in range(3)]
+    assert sum(r is None for r in got) == 2
+    day = time.strftime("%Y-%m-%d")
+    assert f"chain night has used 2 of its 2 Fable reviews for {day}" in got[-1], got[-1]
+    assert json.loads((home / "fable.json").read_text()) == {"days": {day: 2}}
+    assert not (sdir() / "fable.json").exists()
+
+
+def test_f3_the_next_day_starts_at_0_and_a_clock_set_back_gives_none(world, monkeypatch):
+    agent(world, "checker")
+    chained(monkeypatch)
+    days = ["2027-03-04"]
+    monkeypatch.setattr(hooks, "_fable_day", lambda: days[0])
+
+    def passes(day, n=3):
+        days[0] = day
+        return sum(start(world, monkeypatch, f"chain-{day}-{i}") is None for i in range(n))
+    assert passes("2027-03-04") == 2
+    assert passes("2027-03-03") == 0            # set back to a day that had used none
+    assert passes("2027-03-05", 1) == 1         # the next day starts at 0
+    assert passes("2027-03-04") == 0            # set back to the day used up
+    assert passes("2027-03-05") == 1
+
+
+def test_f3_two_chains_do_not_share_and_outside_one_it_is_the_sessions(world, monkeypatch):
+    agent(world, "checker")
+    for name in ("night", "day"):
+        chained(monkeypatch, name)
+        assert [start(world, monkeypatch, "chain-both-1111") is None for _ in range(3)] == \
+            [True, True, False]
+    monkeypatch.delenv("CLAUDE_SESSION_CHAIN")
+    assert start(world, monkeypatch, "chain-both-1111") is None
+    assert used() == 1
+
+
+@pytest.mark.parametrize("name,home,says", [
+    ("night", False, "the folder of chain night is missing"),
+    ("../night", False, "holds no chain's name"), ("..", False, "holds no chain's name"),
+    ("a b", False, "holds no chain's name")])
+def test_f3_a_chain_with_no_folder_or_no_plain_name_refuses(world, monkeypatch, name, home, says):
+    agent(world, "checker")
+    chained(monkeypatch, name, home)
+    r = start(world, monkeypatch, "chain-none-1111")
+    assert r and says in r and "refuses" in r, r
+
+
+@pytest.mark.parametrize("text", ["garbage", '{"used": 1}', '{"days": {"x": 1}}',
+                                  '{"days": {"2027-03-04": -1}}', '{"days": {"2027-03-04": true}}'])
+def test_f3_a_chains_count_that_cannot_be_read_refuses(world, monkeypatch, text):
+    agent(world, "checker")
+    (chained(monkeypatch) / "fable.json").write_text(text)
+    r = start(world, monkeypatch, "chain-bad-1111")
+    assert r and "in the chain's folder, cannot be read" in r, r
+
+
+def test_f3_a_chains_folder_that_cannot_be_written_refuses(world, monkeypatch):
+    agent(world, "checker")
+    home = chained(monkeypatch)
+    home.chmod(0o500)
+    try:
+        r = start(world, monkeypatch, "chain-ro-1111")
+    finally:
+        home.chmod(0o700)
+    assert r and "its count could not be kept" in r, r
+
+
+# ---- fix 1, items 4 and 5: the order, the words, and the guards with no test ----------------
+
+def test_f4_a_call_the_role_rule_refuses_uses_none(world):
+    session(posture="deny", tiers={"lookup": {"model": "haiku"}})
+    agent(world, "checker")
+    for _ in range(3):
+        r = reason(call(world, {"subagent_type": "checker", "prompt": "tier: lookup\nx"}))
+        assert "names tier: lookup" in r, r
+    assert not (sdir() / hooks.FABLE_COUNT).exists()
+    assert reason(call(world, {"subagent_type": "checker"})) is None and used() == 1
+
+
+@pytest.mark.parametrize("fam", ["sonnet", "haiku", "opus"])
+def test_f6_the_new_lines_name_the_sessions_own_family(world, fam):
+    session(model=f"claude-{fam}-5", top=0)
+    agent(world, "checker")
+    agent(world, "builder", tools="Read, Edit")
+    for typ in ("builder", "checker"):          # no reviewer, then none left
+        assert f"Name model: '{fam}' on the call" in reason(call(world, {"subagent_type": typ}))
+    (sdir() / hooks.FABLE_COUNT).write_text("torn")
+    assert f"Name model: '{fam}' on the call" in reason(call(world, {"subagent_type": "checker"}))
+    assert reason(call(world, {"subagent_type": "builder", "model": fam})) is None
+
+
+@pytest.mark.parametrize("fable", ["off", "review"])
+def test_f7_with_the_house_rules_off_the_line_says_so(world, fable):
+    line = rules.fable_line({"house_rules": "off", "helpers": {"fable": fable}}, 0)
+    assert "the house rules are off, so a Fable helper starts unchecked and uncounted" in line
+    assert "only" not in line.split(":", 2)[2].split(";")[0], line
+
+
+@pytest.mark.parametrize("model", [None, "some-other-model"])
+def test_f5_a_session_of_no_known_or_ranked_family_gets_no_reviewer(world, model):    # G2
+    session()
+    for name in ("model.json", "meter.json"):
+        (sdir() / name).unlink() if model is None else \
+            (sdir() / name).write_text(json.dumps({"model": model}))
+    agent(world, "checker")
+    r = reason(call(world, {"subagent_type": "checker"}))
+    assert r and "starts only under a Fable session" in r, r
+    assert not (sdir() / hooks.FABLE_COUNT).exists()
+
+
+def test_f5_a_count_that_cannot_be_written_refuses(world):        # G8
+    session()
+    agent(world, "checker")
+    (sdir() / f".{hooks.FABLE_COUNT}.{os.getpid()}.tmp").mkdir()
+    r = reason(call(world, {"subagent_type": "checker"}))
+    assert r and "its count could not be kept" in r, r
+    assert not (sdir() / hooks.FABLE_COUNT).exists()
+
+
+def test_f5_a_lock_held_past_the_wait_refuses(world, monkeypatch):       # G9
+    session()
+    agent(world, "checker")
+    monkeypatch.setattr(hooks, "FABLE_LOCK_WAIT", 0.05)
+    with open(sdir() / hooks.FABLE_LOCK, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        r = reason(call(world, {"subagent_type": "checker"}))
+    assert r and "lock was held for 0.05 s" in r, r
+    assert reason(call(world, {"subagent_type": "checker"})) is None
 
 
 # ---- 5: off, nothing set, and every other family, as at the base ----------------------------

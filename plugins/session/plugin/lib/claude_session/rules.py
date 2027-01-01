@@ -290,7 +290,7 @@ def clause(session, ttl=None, fill=None) -> str:
     return ("; " + "; ".join(out) + tail)[:BLOCK_MAX]
 
 
-def render(session, life=None, fill=None, *, private=False, fable_used=0) -> str:
+def render(session, life=None, fill=None, *, private=False, fable_used=(0, None)) -> str:
     """What `agentik session rules` prints: both parts as resolved, and with pacing on, item
     6: the prompt cache's lifetime `life`, `(ttl, why)` from `lifetime` (unknown when None).
     `fill`, fill.line's, is the last line (packet FW1b R4)."""
@@ -319,7 +319,7 @@ def render(session, life=None, fill=None, *, private=False, fable_used=0) -> str
     work = PRIVATE_WORK + " For a checkpoint, " + PRIVATE_STEPS + "." if private else WORK
     lines += [work, MESSAGES, BOUND]
     lines.append(house_line(session))
-    lines.append(fable_line(session, fable_used))
+    lines.append(fable_line(session, *fable_used))
     if isinstance(fill, str):                  # packet FW1b R4: fill.line's, the last line
         lines.append(fill)
     return "\n".join(lines) + "\n"
@@ -363,10 +363,17 @@ def house_line(session) -> str:
             "runs at or below its session's model family")
 
 
-def fable_line(session, used) -> str:
+def fable_count(used, top, chain=None) -> str:
+    """`1 of 2 used`, and under a chain whose count it is (hooks.fable_used)."""
+    return ("count not read" if used is None else f"{used} of {top} used") + (
+        f" today by chain {chain}" if chain and used is not None else "")
+
+
+def fable_line(session, used, chain=None) -> str:
     """Row s2-fable-reviews-under-opus: `helpers.fable` and `helpers.fable_max` as resolved,
-    the count this session used (None: not read), and who sets them. A section with none
-    reads as off and 2, which is what the hook holds."""
+    the count used (None: not read) by this session, or today by the `chain` it is in, and who
+    sets them. A section with none reads as off and 2, which is what the hook holds; with the
+    house rules off neither is held, and the line says so."""
     s = session if isinstance(session, dict) else {}
     h = s.get("helpers") if isinstance(s.get("helpers"), dict) else {}
     state = "review" if h.get("fable") == "review" else "off"
@@ -374,7 +381,10 @@ def fable_line(session, used) -> str:
     top = top if isinstance(top, int) and not isinstance(top, bool) and top >= 0 else 2
     why = s.get("helpers_fable_source")
     why = why if isinstance(why, str) and why else "the default"
-    n = "count not read" if used is None else f"{used} of {top} used"
+    n = fable_count(used, top, chain)
+    if s.get("house_rules") == "off":
+        return (f"fable helpers: {state}, {n} ({why}): the house rules are off, so a Fable "
+                "helper starts unchecked and uncounted, whatever helpers.fable says")
     what = ("a session of a lower family may start a Fable helper only as a read-only "
             "reviewer" if state == "review" else
             "a Fable helper starts only under a Fable session")
