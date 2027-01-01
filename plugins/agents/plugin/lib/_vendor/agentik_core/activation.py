@@ -395,8 +395,7 @@ def _judge(env, explicit):
     except state_db.StateError as err:
         way = ("make it readable: chmod u+rw %s" % path if not os.access(path, os.R_OK) else
                "stop its writer" if "locked" in str(err) or "changed" in str(err) else
-               "run `agentik work status`, which takes it in" if isinstance(
-                   err, state_db.WritePending) else
+               "run `%s`, which settles it" % err.way if isinstance(err, state_db.WritePending) else
                _aside(path) + ", put a good backup in its place if you have one")
         raise Held("cannot verify current activation store %s: %s; %s, %s"
                    % (path, err, way, again)) from None

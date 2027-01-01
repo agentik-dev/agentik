@@ -164,7 +164,10 @@ class SchemaOld(StateError):
 
 
 class WritePending(Unavailable):
-    """A cut write stands beside the store, and only a writable open can take it in."""
+    """A cut write stands beside the store. `way` is the command that takes it in: a reader does a
+    -wal, and only a writer clears a rollback journal whose header was never written."""
+
+    way = "agentik work status"
 
 
 class BackupRefused(StateError):
@@ -631,7 +634,11 @@ def _observe(path):
     if not sides:
         for end in ("-wal", "-journal"):
             if os.path.lexists(path + end) and os.lstat(path + end).st_size:
-                raise WritePending("a write was cut, and %s is not yet in the store" % (path + end))
+                err = WritePending("a write was cut, and %s is not yet %s the store" % (
+                    path + end, "in" if end == "-wal" else "cleared from"))
+                if end == "-journal":
+                    err.way = "agentik work import-rows"
+                raise err
     uri = "file:%s?mode=ro%s" % (urllib.parse.quote(path), "" if sides else "&immutable=1")
     before = os.stat(path)
     with contextlib.closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as conn:

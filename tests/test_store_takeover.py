@@ -184,6 +184,35 @@ class Histories(Home):
                     self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("last",)])
                 shutil.rmtree(self.store.parent)
 
+    def test_a_cut_rollback_journal_goes_by_the_verb_named(self):
+        """Killed before its first sync a writer leaves a zeroed header, which no reader clears."""
+        spill = ("PRAGMA cache_size = 1", "PRAGMA cache_spill = 1",
+                 "UPDATE gate_jobs SET log_path = 'cut' || log_path")
+        left = Path(str(self.store) + "-journal")
+        self.both(ROOT)
+        for name, lines in (("zeroed", (ROW,)), ("whole", spill)):
+            with self.subTest(name):
+                self.store.parent.mkdir(parents=True)
+                with contextlib.closing(db.open(self.store, create=True)) as c:
+                    c.executemany("INSERT INTO gate_jobs(job_id,state,log_path) VALUES (?,'exit',?)",
+                                  [(str(i), "x" * 3000) for i in range(300)])
+                    before = db.digest(c)
+                    c.execute("PRAGMA journal_mode = DELETE")
+                self.killed(*lines[:-1], "BEGIN IMMEDIATE", lines[-1])
+                self.assertEqual(any(left.read_bytes()[:8]), name == "whole")
+                rc, text = self.install(ROOT, "harness")
+                self.assertEqual(rc, 1, text)
+                verb, = re.findall("state.db-journal .*run `(agentik [^`]+)`", " ".join(text.split()))
+                rc, text = self.run_tool(self.home / ".local/bin/agentik", *verb.split()[1:])
+                self.assertEqual(rc, 0, text)
+                self.assertFalse(left.exists() and left.stat().st_size)
+                self.both(ROOT)
+                self.assertEqual(self.record()["status"], "closed")
+                with contextlib.closing(sqlite3.connect(self.store)) as c:
+                    self.assertEqual(db.digest(c)["gate_jobs"], before["gate_jobs"])
+                self.journal.unlink()
+                shutil.rmtree(self.store.parent)
+
 
 class Takeover(Home):
     def setUp(self):
