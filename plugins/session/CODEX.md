@@ -257,11 +257,14 @@ new messages while `session.wake.codex` is off, as it ships. A wake is offered
 for one message, the oldest that has waited a minute and may wake the session.
 The turn it starts shows that message with the wake's prompt and marks it taken;
 any others stay in the inbox, and the next idle turn is woken for the next one.
-A text then leaves the inbox; a request stays listed as taken. The prompt hook
-puts `agentik wake accepted` with the wake's own tag first beside the prompt, and
-the prompt asks for nothing without it. A hook that failed or is gone costs
-one short turn and no work, after a STOP too. No wake is then offered until a
-prompt you type has ended and its Stop hook has run, and the message waits.
+A text then leaves the inbox; a request stays listed as taken. Where the hook is
+cut before its output is out, the message waits again and the next prompt shows
+it, so a message may be shown twice. The prompt hook puts `agentik wake accepted`
+with the wake's own tag first beside the prompt, and the prompt asks for nothing
+without it. A hook that failed or is gone costs one short turn and no work, after
+a STOP too. No wake is then offered until a prompt you type has ended and its
+Stop hook has run, and the message waits. With `wake.codex` on, run no Claude
+session in the same checkout, since both may be woken for one message.
 
 An idle turn has two wakes at most and an hour four. The second comes a minute
 after the first was refused, or ten minutes after it was lost, with its message
