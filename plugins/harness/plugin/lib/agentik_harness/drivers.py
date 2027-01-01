@@ -41,7 +41,10 @@ __all__ = [
 DRIVERS = ("claude", "auggie", "agy", "codex")
 ROLES = ("driver", "worker", "service")
 VARS = ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE")
-AUGGIE_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse")
+AUGGIE_EVENTS = ("SessionStart", "PromptSubmit", "Stop", "PreToolUse")
+# The prompt's event as Auggie runs it, and the name `sync` registered before, which Auggie never
+# runs: a settings file keeps that entry until its next `sync`, so the hook takes both as one event.
+AUGGIE_PROMPT_EVENTS = ("PromptSubmit", "UserPromptSubmit")
 
 Contract = namedtuple("Contract", ("driver", "session_id", "role"))
 

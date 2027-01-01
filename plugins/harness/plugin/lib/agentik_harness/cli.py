@@ -480,6 +480,7 @@ def build_parser():
         "event",
         choices=(
             "SessionStart",
+            "PromptSubmit",
             "UserPromptSubmit",
             "PreInvocation",
             "PostInvocation",

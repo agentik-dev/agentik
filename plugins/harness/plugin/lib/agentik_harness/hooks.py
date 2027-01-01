@@ -8,9 +8,10 @@ Antigravity (`--host agy`, camelCase `hooks.md` contract):
   only when the pacing band or context mark transitions into action.
 
 Auggie (`--host auggie`, `settings.json` hook contract):
-- `SessionStart`, `UserPromptSubmit`, and `Stop` render the unified single-line status
+- `SessionStart`, `PromptSubmit`, and `Stop` render the unified single-line status
   bar into top-level `systemMessage` (shown directly to the user in zero model tokens),
   appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
+  `UserPromptSubmit`, the name an older `sync` registered, is taken as `PromptSubmit`.
 - `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
   configured `command_guards`.
 
@@ -1272,6 +1273,12 @@ def handle_auggie_hook_event(event, payload, env=None):
     """Handle Auggie (`settings.json`) lifecycle events and emit the single-line status bar."""
     env = os.environ if env is None else env
     payload = dict(payload or {})
+    sent = event
+    if event in drivers.AUGGIE_PROMPT_EVENTS:
+        # One event under two names; the reply names the one the host sent.
+        if payload.get("hook_event_name") in drivers.AUGGIE_PROMPT_EVENTS:
+            sent = payload["hook_event_name"]
+        event = payload["hook_event_name"] = "PromptSubmit"
     cwd = _resolve_hook_workspace(payload, env=env) or (payload.get("cwd") or safe_getcwd())
 
     if event == "PreToolUse" and not cwd:
@@ -1313,7 +1320,7 @@ def handle_auggie_hook_event(event, payload, env=None):
                 return pretool.auggie_deny(why)
         return {"continue": True}
 
-    if event in ("SessionStart", "UserPromptSubmit", "PreInvocation", "Stop"):
+    if event in ("SessionStart", "PromptSubmit", "PreInvocation", "Stop"):
         payload.setdefault("hook_event_name", event)
         line, reading = statusline_with_state(payload, color=True, host="auggie", env=env)
         contract = _hook_contract("auggie", payload, env=env)
@@ -1323,7 +1330,7 @@ def handle_auggie_hook_event(event, payload, env=None):
             prefs, _ = preferences_or_defaults(cwd=cwd, env=env)
             opted_out = _handover_opted_out(prefs.get("context"), "auto_handover_interactive")
         notice = ""
-        if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "UserPromptSubmit"):
+        if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "PromptSubmit"):
             tok_k = round(reading["tokens"] / 1000)
             ceil_k = round(reading["ceiling"] / 1000)
             if opted_out:
@@ -1358,7 +1365,7 @@ def handle_auggie_hook_event(event, payload, env=None):
             resp.update(extra)
         if notice:
             resp["hookSpecificOutput"] = {
-                "hookEventName": event,
+                "hookEventName": sent,
                 "additionalContext": notice,
             }
         return resp

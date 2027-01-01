@@ -14,6 +14,7 @@ from agentik_harness.auggie_session import AuggieAdapter
 from agentik_harness.hooks import handle_auggie_hook_event
 
 from agentik_harness.session_loop import SessionSupervisor
+from tests import _auggie_host
 from tests.test_harness import HarnessBase
 from tests.test_session_loop import FAKE_AGY
 from tests._timing import scaled
@@ -275,6 +276,52 @@ class AuggieSessionTest(HarnessBase):
                     self.assertEqual(doc.get("user_turns", 0), int(match is False))
                     self.assertIs(doc.get("submitted"), match)
                     self.assertEqual(bool(adapter.unconfirmed(doc)), match is False)
+
+    def hook(self, event, driver="auggie", **fields):
+        """The hook command, as the host runs it."""
+        sent = json.dumps(_auggie_host.payload(self.repo, **fields))
+        with mock.patch("sys.stdin", io.StringIO(sent)):
+            rc, out, err = self.run_cli("hook", "--host", driver, event)
+        self.assertEqual(rc, 0, err)
+        return json.loads(out)
+
+    def test_the_prompt_event_under_both_names(self):
+        for event in ("PromptSubmit", "UserPromptSubmit"):
+            with self.subTest(event=event, driver="auto"):
+                # The event's name alone says whose it is.
+                self.assertIn("ak-aug", self.hook(event, "auto", user_prompt="x")["systemMessage"])
+            with self.subTest(event=event), mock.patch.dict(os.environ):
+                adapter = AuggieAdapter([])
+                seeded = adapter.seed(str(self.handover))[-1]
+                sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+                adapter.prepare(sup)
+                os.environ.update(sup.child_env())
+                self.assertIn("BUSY", self.hook(event, user_prompt=seeded)["systemMessage"])
+                doc = adapter.successor(os.environ)[2]
+                self.assertIs(doc.get("submitted"), True)
+                self.assertEqual(doc.get("agent_state"), "working")
+                self.assertNotIn("user_turns", doc)
+                self.assertFalse(adapter.unconfirmed(doc))
+                # One turn, though a settings file that holds both entries may run the hook twice.
+                self.hook(event, user_prompt="Name the next step.")
+                self.hook("PromptSubmit", user_prompt="Name the next step.")
+                self.assertEqual(adapter.successor(os.environ)[2]["user_turns"], 1)
+
+    def test_a_reply_names_the_event_that_the_host_sent(self):
+        over = dict(usage=dict(total_tokens=139999))
+        for event, field, named in (("PromptSubmit", None, "PromptSubmit"),
+                                    ("UserPromptSubmit", None, "UserPromptSubmit"),
+                                    ("PromptSubmit", "PromptSubmit", "PromptSubmit"),
+                                    ("UserPromptSubmit", "PromptSubmit", "PromptSubmit"),
+                                    ("PromptSubmit", "other", "PromptSubmit"),
+                                    ("SessionStart", "SessionStart", "SessionStart")):
+            with self.subTest(event=event, field=field):
+                fields = dict(over, hook_event_name=field) if field else over
+                reply = self.hook(event, **fields)
+                self.assertEqual(reply["hookSpecificOutput"]["hookEventName"], named)
+                self.assertIn("RESPAWN", reply["hookSpecificOutput"]["additionalContext"])
+                if event != "SessionStart":
+                    self.assertIn("BUSY", reply["systemMessage"])
 
     def test_fresh_session_with_alternate_prompt(self):
         self.fake(FAKE)

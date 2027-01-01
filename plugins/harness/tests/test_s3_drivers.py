@@ -35,7 +35,8 @@ OTHER = "/srv/example/tools/agentik-harness"
 EM_DASH = "\u2014"
 
 # What the harness's `sync` writes at the base (c937c107) into an absent `~/.augment/settings.json`
-# with LAUNCHER: produced once by a probe in a temporary home, pasted here (R7).
+# with LAUNCHER: produced once by a probe in a temporary home, pasted here (R7). The prompt's event
+# has Auggie's own name since.
 BASE_SYNC_TEXT = """{
   "hooks": {
     "SessionStart": [
@@ -49,12 +50,12 @@ BASE_SYNC_TEXT = """{
         ]
       }
     ],
-    "UserPromptSubmit": [
+    "PromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "/opt/example/bin/agentik-harness hook --host auggie UserPromptSubmit",
+            "command": "/opt/example/bin/agentik-harness hook --host auggie PromptSubmit",
             "timeout": 8000
           }
         ]
@@ -118,7 +119,7 @@ class ValuesTest(unittest.TestCase):
         self.assertEqual(DRIVERS, ("claude", "auggie", "agy", "codex"))
         self.assertEqual(ROLES, ("driver", "worker", "service"))
         self.assertEqual(VARS, ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE"))
-        self.assertEqual(AUGGIE_EVENTS, ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse"))
+        self.assertEqual(AUGGIE_EVENTS, ("SessionStart", "PromptSubmit", "Stop", "PreToolUse"))
         self.assertEqual(Contract._fields, ("driver", "session_id", "role"))
         self.assertTrue(issubclass(ContractError, ValueError))
 

@@ -47,7 +47,7 @@ def resolve_host(event, payload, env, host):
     """`host`, or for `auto` the one the payload's fields or the driver contract name, else agy."""
     if host != "auto":
         return host
-    if event == "UserPromptSubmit" or (
+    if event in drivers.AUGGIE_PROMPT_EVENTS or (
         isinstance(payload, dict)
         and ("tool_input" in payload or "hook_event_name" in payload)
         and "conversationId" not in payload

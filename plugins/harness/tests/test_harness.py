@@ -1388,9 +1388,9 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("30k/180k (17% OK)", line)
         self.assertIn("band steady ($30/$200 mo · 15%)", line)
 
-        # Auggie UserPromptSubmit hook emits single-line systemMessage and zero model context at OK
+        # Auggie PromptSubmit hook emits single-line systemMessage and zero model context at OK
         resp_ok = handle_auggie_hook_event(
-            "UserPromptSubmit",
+            "PromptSubmit",
             {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 35000}},
         )
         self.assertTrue(resp_ok["continue"])
@@ -1398,9 +1398,9 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertNotIn("\n", resp_ok["systemMessage"])
         self.assertNotIn("hookSpecificOutput", resp_ok)
 
-        # Crossing 90% of Sonnet's 180k (162k+) adds RESPAWN additionalContext on UserPromptSubmit
+        # Crossing 90% of Sonnet's 180k (162k+) adds RESPAWN additionalContext on PromptSubmit
         resp_rs = handle_auggie_hook_event(
-            "UserPromptSubmit",
+            "PromptSubmit",
             {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 162000}},
         )
         self.assertIn("RESPAWN", resp_rs["systemMessage"])
@@ -1466,7 +1466,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         with open(aset, encoding="utf-8") as fh:
             adoc = json.load(fh)
         self.assertNotIn("statusLine", adoc)
-        for ev in ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"):
+        for ev in ("SessionStart", "PromptSubmit", "PreToolUse", "Stop"):
             self.assertIn(ev, adoc["hooks"])
         # User's custom /opt/custom/guard.sh hook is preserved alongside agentik-harness
         pre_cmds = [
