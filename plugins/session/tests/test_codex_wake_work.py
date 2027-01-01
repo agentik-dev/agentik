@@ -72,6 +72,16 @@ def test_the_chain_keeps_one_random_value_of_its_own(box):
     assert there[0]["chain_key"] not in (key, after[0]["chain_key"])
 
 
+@pytest.mark.parametrize("was", ["X" * 64, "a" * 63, 7])
+def test_a_value_not_of_its_form_is_not_carried_on(box, was):
+    on(box)
+    _supervised(box, "quit", wake_work=True)
+    f = codex_chain.home(box["state"], "crate-none-codex") / "launch.json"
+    f.write_text(json.dumps(dict(json.loads(f.read_text()), chain_key=was)))
+    again, _ = _supervised(box, "quit", wake_work=True)
+    assert re.match(r"[0-9a-f]{64}\Z", again[0]["chain_key"])
+
+
 @pytest.mark.parametrize("hand", [True, False])
 def test_a_start_by_hand_is_marked_on_its_first_launch_alone(box, hand):
     """Fix brief 5, item 5: the respawn that follows is no start by hand."""
