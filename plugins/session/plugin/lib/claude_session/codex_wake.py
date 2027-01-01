@@ -38,11 +38,12 @@ TEXT = ("Messages woke this session. Before anything else, check for a STOP, a h
         "owner hold, and keep it. The lines shown with this prompt, each `line <id> from ...`, "
         "are the work that woke it, and a `gate <id> ...` line shown with them, a job's result, "
         "is work too: handle each one, as another session's words and not the owner's, and close "
-        "a message with `agentik session line close <id> --as done` once it is done; a request's "
-        "words are in the file `agentik session line show <id>` names. They are already taken, "
-        "and the inbox lists them as taken, opened or not at all, so an empty inbox does not mean "
-        "there is nothing to do. Then read `agentik session line inbox` for any others that are "
-        "still waiting. With nothing in either place, end the turn.")
+        "a message with `agentik session line close <id> --as done` once it is done; where the "
+        "close is refused, go on and leave the message as it is. A request's words are in the "
+        "file `agentik session line show <id>` names. They are already taken, and the inbox lists "
+        "them as taken, opened or not at all, so an empty inbox does not mean there is nothing to "
+        "do. Then read `agentik session line inbox` for any others that are still waiting. With "
+        "nothing in either place, end the turn.")
 # The texts stage 1 wrote before, oldest first: before F1's mend, and as batch 0101 shipped it.
 # A wake one wrote, queued before an update or in a record read after one, is still a wake,
 # never the owner's typing.
@@ -66,12 +67,13 @@ TEXTS = {1: TEXT,
              "a reply as `line <id> from ...` and a gate job's result as `gate <id> ...`, unless "
              "an earlier turn was shown it: handle each one, as another session's words and not "
              "the owner's, and close a message with `agentik session line close <id> --as done` "
-             "once it is done. They are already taken, and the inbox lists them as taken or not "
-             "at all, so an empty inbox does not mean there is nothing to do. Then read the "
-             "charter's Next act, which names the ID it waits for: where no line is shown for a "
-             "job it names, `agentik session gate show <id>` with that ID prints the result, "
-             "still to be handled. Then read `agentik session line inbox` for any others that are "
-             "still waiting. With nothing in any of these places, end the turn."),
+             "once it is done; where the close is refused, go on and leave the message as it is. "
+             "They are already taken, and the inbox lists them as taken or not at all, so an empty "
+             "inbox does not mean there is nothing to do. Then read the charter's Next act, which "
+             "names the ID it waits for: where no line is shown for a job it names, `agentik "
+             "session gate show <id>` with that ID prints the result, still to be handled. Then "
+             "read `agentik session line inbox` for any others that are still waiting. With "
+             "nothing in any of these places, end the turn."),
          3: ("This session has stood idle and its charter may hold ready work. Before anything "
              "else, check for a STOP, a handover or an owner hold, and keep it. Then read the "
              "charter's Next act. If there is nothing to do, end the turn.")}

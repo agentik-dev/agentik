@@ -519,6 +519,7 @@ TAKEN = "They are already taken, and the inbox lists them as taken"
 EMPTY = "so an empty inbox does not mean there is nothing to do."
 CLOSE = "once it is done"                           # n915: a message that is done is closed
 OTHERS = "for any others that are still waiting"    # n915: and only one still waiting is another
+REFUSED = "where the close is refused, go on and leave the message as it is"
 # Review 9, F1: a result shown with a line is work too, and one an earlier turn was shown is not
 # shown again, so stage 2 says where it is read.
 WORK = ("are the work that woke it, and a `gate <id> ...` line shown with them, a job's result, is "
@@ -551,7 +552,7 @@ def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
     # A job's result is whole where the text says; the reply is whole in the line shown.
     rc, whole = run(capsys, said["gate show"], JOB)
     assert (rc == 0 and json.loads(whole)["exit"] == 0) == (kind == "gate"), whole
-    for clause in (STOP, SHOWN, STANDS, TAKEN, CLOSE, UNSEEN, OTHERS):
+    for clause in (STOP, SHOWN, STANDS, TAKEN, CLOSE, REFUSED, UNSEEN, OTHERS):
         assert clause in text, clause
     assert text.index(STOP) < text.index(shown) < text.index(said["line inbox"])
     assert text.index("Next act") < text.index(said["line inbox"])
@@ -603,7 +604,7 @@ def test_stage_two_leads_to_a_result_already_shown(writer, box, sent, capsys, by
 
 
 def test_stage_one_holds_the_clauses_whole():
-    for clause in (STOP, SHOWN, WORK, STANDS, TAKEN, EMPTY, CLOSE, OTHERS):
+    for clause in (STOP, SHOWN, WORK, STANDS, TAKEN, EMPTY, CLOSE, REFUSED, OTHERS):
         assert clause in codex_wake.TEXT, clause
 
 
@@ -630,3 +631,42 @@ def test_a_line_closed_once_done_is_not_shown_again(writer, sent, capsys, form):
     assert not re.search(rf"^\s*{lid}\b", run(capsys, "agentik session line list")[1], re.M)
     later = json.dumps(writer.submit("go on", "turn-3"))
     assert lid not in later and other in later
+
+
+@pytest.mark.parametrize("form", ["text", "file", "reply"])
+def test_a_refused_close_leaves_the_message_as_it_is(writer, box, sent, capsys, form):
+    """Review 9, item 5: a session that may not write the state folder, as under approval `never`.
+    The close that the text quotes is refused, the message stays as it was, and the next command that
+    the text names still runs."""
+    from claude_session import cli, lines
+    stage = 2 if form == "reply" else 1
+    writer.issue(dict(json.loads(writer.launch.read_text()), wake_work=True))
+    lid = event(writer, box, "reply")[0] if form == "reply" else sent(form)[0]
+    writer.end()
+    wake = codex_wake.offer(writer.state, NAME, 1, writer.cwd, writer.env[codex_wake.LAUNCH_VAR],
+                            stage)
+    assert lid in json.dumps(writer.submit(wake["text"]))
+    said = forms(codex_wake.TEXTS[stage])
+    place = lines.box(os.fspath(writer.state), writer.cwd)
+
+    def stands():
+        return {os.fspath(p.relative_to(place)): p.read_bytes()
+                for p in place.rglob("*.json")}, lines.show(os.fspath(writer.state), lid)
+    before = stands()
+    assert before[1]["state"] == ("taken" if form == "file" else "printed")
+    folders = [p for p in [writer.state, *writer.state.rglob("*")]
+               if p.is_dir() and not p.is_symlink()]
+    modes = [p.stat().st_mode for p in folders]
+    try:
+        for p in folders:
+            p.chmod(0o555)
+        with pytest.raises(SystemExit) as end:
+            cli.main(said["line close"].replace("<id>", lid).split()[2:])
+        assert end.value.code == 2 and cli.LINE_SANDBOX in capsys.readouterr().err
+        rc, listed = run(capsys, said["line inbox"])
+        assert rc == 0 and (lid in listed) == (form == "file"), listed
+    finally:
+        for p, mode in zip(folders, modes):
+            p.chmod(mode)
+    assert stands() == before
+    assert re.search(rf"^\s*{lid}\b", run(capsys, "agentik session line list")[1], re.M)
