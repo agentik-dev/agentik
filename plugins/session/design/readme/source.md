@@ -199,7 +199,7 @@ See `CODEX.md` for `run --harness codex`, the meter, the start prompt, messages 
 
 ## Status
 
-Status: version `v2.0.0-alpha.427`, rendered `2026-12-26`, `14989` tests in the suite.
+Status: version `v2.0.0-alpha.428`, rendered `2026-12-26`, `15247` tests in the suite.
 
 ## Credit
 
