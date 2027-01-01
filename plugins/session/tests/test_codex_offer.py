@@ -53,7 +53,7 @@ class Sup:
         self.thread = thread
         self.idle(turn)
         self.offers = codex_wake.Offers(codex_wake.launch_id(name, self.doc))
-        self.record = SimpleNamespace(meta={"id": thread}, wakes_seen=set(),
+        self.record = SimpleNamespace(meta={"id": thread}, wakes_seen=set(), ended_at=None,
                                       limits={"primary": FIVE, "secondary": WEEK})
 
     def idle(self, turn):
@@ -305,6 +305,36 @@ def test_a_hook_that_let_the_wake_through(sup, two):
     assert sup.poll() and len(sup.fx.queued) == 2
 
 
+def used(sup):
+    return waiter._wakes(state(), sup.cwd, T1)["ids"]
+
+
+def accept(sup):
+    os.rename(sup.home / "idle-turn.json", sup.home / "wake-accepted.json")
+
+
+def refuse(sup, turn="turn-9"):
+    (sup.home / "wake-refused.json").write_text(json.dumps(
+        {"digest": sup.sent()["digest"], "reason": "the idle turn has passed", "turn": turn}))
+
+
+def lose(sup, how, at):
+    """One offer at `at` whose send fails, or whose delivery is unknown; when that was judged."""
+    if how == "send":
+        sup.fx.ok = False
+        said = sup.poll(at=at)
+        sup.fx.ok = True
+        assert "not delivered" in said
+        return at, said
+    assert sup.poll(at=at)
+    said = sup.poll(at=at + codex_wake.DELIVERY)
+    assert "unknown" in said
+    return at + codex_wake.DELIVERY, said
+
+
+LOSSES = pytest.mark.parametrize("how", ["send", "delivery"])
+
+
 def test_unknown_after_two_minutes_with_no_turn_open(sup, two):
     a, b = two
     lid = send(b, a)
@@ -314,18 +344,155 @@ def test_unknown_after_two_minutes_with_no_turn_open(sup, two):
     sup.offers.busy()                                  # a turn opened: its time is not counted
     assert sup.poll(at=t0 + 400) is None
     assert "unknown" in sup.poll(at=t0 + 421)
-    assert sup.poll(at=t0 + 500) is None and len(sup.fx.queued) == 1   # no resend
-    assert lid in waiter._wakes(state(), str(a.resolve()), T1)["ids"]
-    assert listed_waiting(a, lid)                      # a spent event loses no message
+    assert used(sup) == set() and listed_waiting(a, lid)           # given back: no message is lost
+    assert sup.poll(at=t0 + 500) is None and len(sup.fx.queued) == 1   # not before ten minutes
 
 
-def test_a_failed_send_is_spent(sup, two):
+@LOSSES
+def test_a_lost_offer_gives_its_line_back_for_one_more_ten_minutes_on(sup, two, how):
+    a, b = two
+    lid = send(b, a)
+    t, said = lose(sup, how, time.time() + 120)
+    assert "given back" in said and "one more" in said and "ten minutes" in said
+    assert used(sup) == set()
+    assert sup.poll(at=t + 599) is None and len(sup.fx.queued) == 1
+    t, said = lose(sup, how, t + 601)
+    assert len(sup.fx.queued) == 2 and sup.fx.queued[1] == sup.fx.queued[0]
+    assert "given back" in said and "no more" in said and "one more" not in said
+    assert used(sup) == set()
+    for later in (601, 3601, 86400):                   # the second was the last of this idle turn
+        assert sup.poll(at=t + later) is None
+    assert len(sup.fx.queued) == 2
+    sup.idle("turn-2")                                 # the next idle turn: at once, and its own two
+    t, _ = lose(sup, how, t + 86402)
+    assert sup.sent()["turn"] == "turn-2" and sup.sent()["ids"] == [lid]
+    assert sup.poll(at=t + 601) and len(sup.fx.queued) == 4
+
+
+@LOSSES
+def test_the_four_an_hour_hold_over_the_lost_offers(sup, two, how):
     a, b = two
     send(b, a)
-    sup.fx.ok = False
-    assert "not delivered" in sup.poll()
-    sup.fx.ok = True
-    assert sup.poll() is None and len(sup.fx.queued) == 1
+    t0 = time.time() + 120
+    for n in range(4):
+        sup.idle(f"turn-{n}")
+        lose(sup, how, t0 + 200 * n)
+    sup.idle("turn-5")
+    assert sup.poll(at=t0 + 900) is None and len(sup.fx.queued) == 4
+    assert sup.poll(at=t0 + 3601) and len(sup.fx.queued) == 5
+
+
+def test_an_offer_that_cannot_be_written_gives_its_line_back(sup, two, monkeypatch):
+    a, b = two
+    send(b, a)
+    real = codex_wake.store.write_private
+
+    def write(path, *rest):
+        if path.name == codex_wake.OFFER:
+            raise OSError("no room")
+        return real(path, *rest)
+
+    monkeypatch.setattr(codex_wake.store, "write_private", write)
+    assert sup.poll() is None and not sup.fx.queued and used(sup) == set()
+
+
+@LOSSES
+def test_the_first_copy_accepted_after_the_second_offer(sup, two, how):
+    """Late copies, order 1: one digest, so the acceptance is the second offer's; the copy left
+    over is refused, and neither that nor a later poll offers for the same idle turn."""
+    a, b = two
+    send(b, a)
+    t, _ = lose(sup, how, time.time() + 120)
+    assert sup.poll(at=t + 601)
+    accept(sup)                                        # by the first copy: no one can tell
+    refuse(sup)                                        # the second, before the supervisor looks
+    assert sup.poll(at=t + 603) == "the wake was accepted"
+    assert sup.poll(at=t + 5000) is None and len(sup.fx.queued) == 2
+
+
+@LOSSES
+def test_a_copy_accepted_before_the_second_offer(sup, two, how):
+    a, b = two
+    send(b, a)
+    t, _ = lose(sup, how, time.time() + 120)
+    accept(sup)
+    assert "accepted after all" in sup.poll(at=t + 30)
+    assert sup.poll(at=t + 601) is None and len(sup.fx.queued) == 1
+
+
+def test_an_acceptance_while_the_second_offer_is_made_is_kept(sup, two, monkeypatch):
+    """The late copy is accepted between the offer's read of the marker and its record."""
+    a, b = two
+    send(b, a)
+    t, _ = lose(sup, "delivery", time.time() + 120)
+    real = waiter.record
+    monkeypatch.setattr(waiter, "record", lambda *r: accept(sup) or real(*r))
+    assert sup.poll(at=t + 601)
+    assert sup.poll(at=t + 603) == "the wake was accepted"
+
+
+@LOSSES
+def test_one_copy_refused_while_the_other_is_out(sup, two, how):
+    """A refusal that leaves the marker, as a held lock does, with a second copy still to come: no
+    third offer, and the second copy's acceptance is said."""
+    a, b = two
+    send(b, a)
+    t, _ = lose(sup, how, time.time() + 120)
+    assert sup.poll(at=t + 601)
+    refuse(sup)
+    said = sup.poll(at=t + 603)
+    assert "refused" in said and "no more" in said and "minute" not in said
+    assert sup.poll(at=t + 5000) is None and len(sup.fx.queued) == 2
+    accept(sup)
+    assert "accepted after all" in sup.poll(at=t + 5002)
+
+
+@LOSSES
+def test_no_second_offer_where_a_turn_ran_since(sup, two, how):
+    """A hook let the first copy through and no Stop hook ran: the marker stands, its idle turn
+    has passed. A second offer would start a second turn from it."""
+    a, b = two
+    send(b, a)
+    t, _ = lose(sup, how, time.time() + 120)
+    sup.record.ended_at = t + 60
+    assert sup.poll(at=t + 601) is None and len(sup.fx.queued) == 1
+    sup.idle("turn-2")
+    assert sup.poll(at=t + 603) and len(sup.fx.queued) == 2
+
+
+def test_a_loss_after_a_turn_ran_promises_no_second_offer(sup, two):
+    a, b = two
+    send(b, a)
+    t0 = time.time() + 120
+    assert sup.poll(at=t0)
+    sup.record.ended_at = t0 + 30                      # no hook said anything, and a turn ran
+    said = sup.poll(at=t0 + 121)
+    assert "unknown" in said and "given back" in said and "no more offers" in said
+
+
+def test_a_hook_that_failed_gives_the_line_back(sup, two):
+    a, b = two
+    send(b, a)
+    assert sup.poll()
+    sup.record.wakes_seen.add(sup.sent()["digest"])
+    said = sup.poll()
+    assert "a hook failed" in said and "given back" in said and used(sup) == set()
+    assert sup.poll() is None                          # deaf until a Stop hook is seen to work
+    sup.idle("turn-2")
+    assert sup.poll() and len(sup.fx.queued) == 2
+
+
+def test_a_refused_copy_in_the_record_is_no_failed_hook(sup, two):
+    """The record holds the refused prompt's text; the next offer on that marker has its digest."""
+    a, b = two
+    send(b, a)
+    t0 = time.time() + 120
+    assert sup.poll(at=t0)
+    sup.record.wakes_seen.add(sup.sent()["digest"])
+    refuse(sup)
+    assert "refused" in sup.poll(at=t0 + 2)
+    assert sup.poll(at=t0 + 63)
+    assert sup.poll(at=t0 + 65) is None and sup.offers.deaf is None
 
 
 def test_a_refused_turn_is_not_an_ended_turn(tmp_path):

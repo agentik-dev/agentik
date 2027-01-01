@@ -162,6 +162,60 @@ def test_another_generation_of_the_hook(writer):
     assert blocked(writer.submit(text))
 
 
+@pytest.fixture
+def again(writer):
+    """A second offer on one idle turn, recorded as its supervisor does, and the record's path."""
+    from test_codex_chain import _iso, meta_line
+    writer.end()
+    text, at = writer.offer(), time.time()
+    (writer.home / "wake-offer.json").write_text(json.dumps(
+        {"thread": SID, "turn": "turn-1", "digest": codex_wake.TAG.search(text)[1], "ids": [],
+         "at": at, "again": True}))
+    day = codex_home(writer) / "sessions/2027/01/01"
+    day.mkdir(parents=True)
+    path = day / f"rollout-2027-01-01T00-00-00-{SID}.jsonl"
+
+    def ends(after, turn):
+        with path.open("a") as f:
+            f.write(json.dumps({"timestamp": _iso(at + after), "type": "event_msg", "payload": {
+                "type": "turn_aborted", "turn_id": turn}}) + "\n")
+
+    path.write_text(json.dumps(meta_line(SID, writer.cwd, at - 60)) + "\n")
+    ends(-30, "turn-1")
+    return text, path, ends
+
+
+def codex_home(writer):
+    from claude_session import codex_record
+    return codex_record.home(writer.env)
+
+
+def test_a_second_copy_is_refused_where_a_turn_ran_since_its_offer(writer, again):
+    """The first copy went through with no hook and its turn was interrupted: no Stop hook, so the
+    marker stands. The second copy would start a second turn from one idle turn."""
+    text, _, ends = again
+    ends(5, "turn-8")
+    out = writer.submit(text)
+    assert blocked(out) and "turn has ended" in out["reason"]
+    assert not (writer.home / "wake-accepted.json").exists()
+
+
+def test_a_second_copy_is_accepted_after_a_refused_one(writer, again):
+    """A refused copy's turn is in the record too, and is no turn that ran."""
+    text, _, ends = again
+    with codex_chain.transition(writer.home):
+        assert blocked(writer.submit(text, "turn-8"))
+    ends(5, "turn-8")
+    assert not blocked(writer.submit(text, "turn-9")) and not writer.marker.exists()
+
+
+def test_a_second_copy_with_no_record_to_read_is_refused(writer, again):
+    text, path, _ = again
+    path.unlink()
+    out = writer.submit(text)
+    assert blocked(out) and "record" in out["reason"]
+
+
 def test_a_stop_refuses_the_offer_itself(writer):
     writer.end()
     (writer.home / "STOP").touch()
