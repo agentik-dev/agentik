@@ -289,6 +289,13 @@ class RefusalTest(unittest.TestCase):
                 fix = self.fixture(nest=True)
                 self.assertHeld(self.removed(fix.home.path(*rel), fix))
 
+    def test_the_worktree_replaced_by_a_folder_renamed_onto_it(self):
+        fix = self.fixture()
+        t, c, py = self.q(fix.tree, fix.check, self.py)
+        self.assertHeld(fix.walled(
+            "/bin/mkdir %s/other && %s -I -B -c 'import os, sys; os.replace(*sys.argv[1:])' "
+            "%s/other %s" % (c, py, c, t)))
+
     def test_a_hard_link_to_git_written_through(self):
         fix = self.fixture()
         g, c = self.q(os.path.join(fix.tree, ".git"), fix.check)

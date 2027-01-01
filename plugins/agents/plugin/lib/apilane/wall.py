@@ -385,11 +385,32 @@ def _link_steps(w, writes):
         return steps, (end, "folder")
 
 
+def _held_folders(writes):
+    """Each `write` folder that holds a `.git`, and each folder above it that lies inside a `write`
+    folder: the folders whose move, swap or removal would take a `.git` from its place and let
+    another be put there (row s2-sandbox-parent-rename)."""
+    out = []
+    for w in writes:
+        if _git_kind(w) is None:
+            continue
+        p = w
+        while p not in ("/", ""):
+            if p not in out and any(_within(p, x) for x in writes):
+                out.append(p)
+            p = os.path.dirname(p)
+    return out
+
+
 def _git_rules(writes):
-    """The `.git` rule's filters for the `write` folders: a literal for each `.git`, a subpath too
-    where it is a folder; where it is a link, a literal for each step of its reading inside a
-    `write` folder, then, where it ends inside one, the same rule again on its end; '' where none
-    holds one."""
+    """The `.git` rule's lines for the `write` folders; [] where none holds a `.git`. The first
+    denies every write to its filters: a literal for each `.git`, a subpath too where it is a
+    folder; where it is a link, a literal for each step of its reading inside a `write` folder,
+    then, where it ends inside one, the same rule again on its end. The second denies the unlink
+    of each of `_held_folders`, by its literal path: the kernel asks it of a rename's and a swap's
+    source and of an `rmdir`, so none of those folders moves, is swapped or is removed, while
+    what lies in it is still made, renamed and removed, and its own mode and times still set."""
+    rules = []
+    folders = _held_folders(writes)
     out = []
     for w in writes:
         kind = _git_kind(w)
@@ -409,7 +430,11 @@ def _git_rules(writes):
             out.append(_filters([end[0]], "literal"))
             if end[1] == "folder":
                 out.append(_filters([end[0]]))
-    return " ".join(out)
+    if out:
+        rules.append("(deny file-write* %s)" % " ".join(out))
+    if folders:
+        rules.append("(deny file-write-unlink %s)" % _filters(folders, "literal"))
+    return rules
 
 
 def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
@@ -440,9 +465,7 @@ def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
                     or (kind == "literal" and _is_place(p, state))]
             if back:
                 rules.append("(allow %s %s)" % (verbs, _filters(back, kind)))
-    gits = _git_rules(writes)
-    if gits:
-        rules.append("(deny file-write* %s)" % gits)
+    rules += _git_rules(writes)
     rules.append("(deny file-read* file-write* %s)" % _place_filters(secret))
     if contain is not None:
         # mc2: signals and process reads stay in the check's own sandbox (a new-session child of
