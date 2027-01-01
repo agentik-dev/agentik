@@ -402,17 +402,34 @@ def no_waker(a):
 
 def test_an_accepted_wake_whose_line_was_not_shown_gives_it_back(sup, two):
     """The hook died between its acceptance and its take: the line is still in the box when that
-    turn has ended, and the next idle turn is woken for it."""
+    turn has ended, and is offered for once the owner has typed."""
     a, b = two
     lid = send(b, a)
     assert sup.poll()
     accept(sup)
     assert sup.poll() == "the wake was accepted"
     assert sup.poll() is None and used(sup) == {lid}   # the hook may still be at work
-    sup.idle("turn-2")
+    woken(sup, "turn-2")
     said = sup.poll()
     assert "was not shown" in said and "given back" in said and used(sup) == set()
+    assert sup.poll() is None and len(sup.fx.queued) == 1          # not for a wake's own marker
+    sup.idle("turn-3")                                             # the owner typed
     assert sup.poll() and sup.sent()["ids"] == [lid] and len(sup.fx.queued) == 2
+
+
+def test_a_line_that_waits_again_later_is_not_shown_either(sup, two):
+    """Brief 13: a hook cut after its take leaves a line that waits again after a bound."""
+    a, b = two
+    lid = send(b, a)
+    assert sup.poll()
+    accept(sup)
+    take(a, lid)
+    assert sup.poll() == "the wake was accepted"
+    woken(sup, "turn-2")
+    assert sup.poll() is None
+    box = lines.box(state(), str(a.resolve()))
+    os.rename(box / lines.TAKEN / f"{lid}.json", box / f"{lid}.json")
+    assert "was not shown" in sup.poll() and used(sup) == set() and sup.offers.deaf
 
 
 def test_refused_keeps_the_lines_for_one_more_offer_a_minute_on(sup, two):
@@ -443,6 +460,56 @@ def test_a_hook_that_let_the_wake_through(sup, two):
     assert sup.poll() and len(sup.fx.queued) == 2
 
 
+def woken(sup, turn, how="clean"):
+    """The turn that the wake accepted last began has ended, its Stop hook run where it was clean."""
+    sup.record.end(turn, how, sup.sent()["digest"])
+    if how == "clean":
+        sup.mark(turn)
+
+
+@pytest.mark.parametrize("copy", ["the one offer", "the second of two"])
+@pytest.mark.parametrize("stop", [True, False])
+def test_a_prompt_hook_that_stays_broken_costs_a_turn_for_each_prompt(sup, two, copy, stop):
+    """Item 5: after a turn with no acceptance none is offered until a turn that another prompt than
+    a wake began has ended with its own marker."""
+    a, b = two
+    send(b, a)
+    t = time.time() + 120
+    if copy != "the one offer":
+        t = lose(sup, "delivery", t)[0] + 601
+    assert sup.poll(at=t)
+    for n in range(1, 4):
+        sent = len(sup.fx.queued)
+        let_through(sup, f"w-{n}")
+        if stop:
+            sup.mark(f"w-{n}")                         # its Stop hook works: the prompt's does not
+        said = sup.poll(at=t)
+        assert "no acceptance" in said and "given back" in said and used(sup) == set()
+        sup.record.end(f"c-{n}", prompt=False, at=t)   # a compaction
+        assert sup.poll(at=t + 3000) is None
+        t += 4000
+        sup.record.end(f"o-{n}", "error", at=t)        # the owner's, with no Stop hook
+        assert sup.poll(at=t + 700) is None and len(sup.fx.queued) == sent
+        sup.idle(f"p-{n}")
+        assert sup.poll(at=t + 700) and len(sup.fx.queued) == sent + 1
+        t += 700
+
+
+def test_a_second_copy_with_no_hook_after_an_accepted_one(sup, two):
+    """Two copies, one acceptance: the record's two turns are told apart by the turn it began."""
+    a, b = two
+    lid = send(b, a)
+    t, _ = lose(sup, "delivery", time.time() + 120)
+    assert sup.poll(at=t + 601)
+    accept(sup, "w-1")
+    take(a, lid)
+    woken(sup, "w-1")
+    let_through(sup, "w-2")
+    assert sup.poll(at=t + 603) == "the wake was accepted"
+    assert "no acceptance" in sup.poll(at=t + 605) and sup.offers.took["over"]
+    assert sup.poll(at=t + 700) is None and len(sup.fx.queued) == 2
+
+
 def let_through(sup, turn="turn-8", how="clean"):
     """The record of a turn the wake out began with no word of its hook."""
     sup.record.end(turn, how, sup.sent()["digest"])
@@ -452,8 +519,12 @@ def used(sup):
     return waiter._wakes(state(), sup.cwd, T1)["ids"]
 
 
-def accept(sup):
-    os.rename(sup.home / "idle-turn.json", sup.home / "wake-accepted.json")
+def accept(sup, began=None):
+    """The hook's acceptance, cut before it wrote which turn it began where `began` is None."""
+    done = sup.home / "wake-accepted.json"
+    os.rename(sup.home / "idle-turn.json", done)
+    if began:
+        done.write_text(json.dumps(dict(json.loads(done.read_text()), began=began)))
 
 
 def refuse(sup, turn="turn-9"):
@@ -971,7 +1042,7 @@ def test_a_refusal_before_the_second_offer_is_not_its_own(sup, two):
     refuse(sup)
     assert "refused" in sup.poll(at=t0 + 2)
     assert sup.poll(at=t0 + 63)
-    assert sup.poll(at=t0 + 65) is None and sup.offers.sent and sup.offers.deaf is None
+    assert sup.poll(at=t0 + 65) is None and sup.offers.sent and not sup.offers.deaf
     refuse(sup, "turn-10")
     assert "refused" in sup.poll(at=t0 + 67)
 
@@ -987,7 +1058,7 @@ def test_an_owner_edited_copy_of_the_wake_out_is_no_failed_hook(sup, two, tmp_pa
     sup.record.woke += rec.reader.read().woke
     said = sup.poll()
     assert said is None or "a hook failed" not in said
-    assert sup.offers.deaf is None                                 # offers go on
+    assert not sup.offers.deaf                                 # offers go on
 
 
 @FORMS
@@ -1002,7 +1073,7 @@ def test_a_whole_wake_with_no_acceptance_is_a_failed_hook(sup, two, tmp_path, fo
     rec.end(rec.begin(text))
     sup.record.woke += rec.reader.read().woke
     assert "a hook failed" in sup.poll()
-    assert sup.offers.deaf is not None
+    assert sup.offers.deaf
 
 
 # The text the version before F1's mend wrote, byte for byte (5780f8f09).

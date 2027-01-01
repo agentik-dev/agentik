@@ -263,6 +263,12 @@ def submitted(env, payload):
                 raise ValueError("the idle turn it was offered for has passed")
             # One step spends the marker and records the acceptance: a second copy finds none.
             os.rename(folder / IDLE, folder / ACCEPTED)
+            # Then which turn it began, since another copy may begin one with no hook.
+            began = payload.get("turn_id")
+            if isinstance(began, str) and _ID.match(began):
+                with suppress(OSError):
+                    store.write_private(folder / ACCEPTED, json.dumps(
+                        {"thread": idle["thread"], "turn": idle["turn"], "began": began}))
             payload["_agentik_wake"], payload["_agentik_line"] = tag[1], named
             return None
     except (OSError, ValueError, RecursionError) as exc:
@@ -316,6 +322,9 @@ AGAIN = 60.0        # s after a refusal before the second
 LATER = 600.0       # s after a lost offer before the second, and after an error before the first
 
 
+DEAF = "No more offers until a prompt you type has ended and its Stop hook has run"
+
+
 class Offers:
     """The one sender for one launch: its supervisor, from the watch (section 5). `chain` gives
     state, name, gen, cwd, env, home, fx (with `queue` and `input_idle`) and `_capped`. The
@@ -335,13 +344,14 @@ class Offers:
         self.sent = None            # the offer out: thread, turn, digest, ids, at
         self.quiet = 0.0            # s judged with no turn open since it was sent
         self.last = None            # the last poll with no turn open, None after an open turn
-        self.deaf = None            # the idle turn of a wake a hook let through, else None
+        self.deaf = False           # the prompt hook of the last wake did not do its work
+        self.read = 0               # how many of the record's turns begun by a wake were judged
         self.refused = set()        # the turns refused wakes began
         self.before = None          # the refusal on disk when the offer out was sent
         self.tried = None           # the idle turn offered for last: turn, its offers so far, and
         #                             the time before which no second follows
         self.marked = None          # the turn ended by an error whose marker was written here
-        self.took = None            # the offer accepted last, until its turn has ended
+        self.took = None            # the offer accepted last, `over` once its turn has ended
         self.late = None            # an offer no longer out, of which a copy may still arrive
 
     def busy(self):
@@ -358,22 +368,19 @@ class Offers:
         if self.last is not None:
             self.quiet += max(0.0, now - self.last)
         self.last = now
-        if self.sent is not None:
-            return self.judge(chain, record, now)
+        if self.sent is not None and self._accepted(chain.home, self.sent):
+            self.sent, self.took = None, self.sent
+            return "the wake was accepted"
         if self.late is not None and self._accepted(chain.home, self.late):
-            self.late = None
+            self.late, self.took = None, self.late
             return "a wake no longer waited for was accepted after all"
-        if self.took is not None and self._unshown(chain):
-            return "the woken turn was not shown its line; the line is given back"
-        if self.deaf is not None:
-            # No more offers until one hook run is seen to work: a Stop hook's new marker.
-            try:
-                idle = idle_turn(chain.home)
-            except (OSError, ValueError, RecursionError):
-                idle = None
-            if idle is None or idle["turn"] == self.deaf:
-                return None
-            self.deaf = None
+        if said := self._woken(chain, record, now):
+            return said
+        if self.sent is not None:
+            return self.judge(chain, now)
+        if self.deaf and not self._typed(chain, record):
+            return None
+        self.deaf = False
         thread = (record.meta or {}).get("id")
         if not enabled(chain.env, chain.cwd):
             return None
@@ -490,19 +497,44 @@ class Offers:
                                 json.dumps({"session": sent["thread"], "at": sorted(had["at"]),
                                             "ids": sorted(had["ids"] - set(sent["ids"]))}))
 
-    def _unshown(self, chain) -> bool:
-        """Whether the turn accepted last has ended, by a newer marker, with its line still in the
-        box: the hook died between its acceptance and its take. The line is then given back."""
-        from . import lines
-        idle = self._found(chain.home, IDLE)
-        if idle is None or idle.get("turn") == self.took["turn"]:
-            return False
-        sent, self.took = self.took, None
-        if not any(os.path.lexists(lines.box(chain.state, sent["checkout"]) / f"{lid}.json")
-                   for lid in sent["ids"]):
-            return False
-        self._give_back(chain, sent)
-        return True
+    def _woken(self, chain, record, now):
+        """What the turns that wakes began came to, each judged once it has ended: a line to log,
+        or None. A wake with no acceptance began a turn that did nothing, by its text; one that was
+        accepted may have been cut before its line was shown. Either way the prompt hook may stay
+        broken, so no offer follows until the owner has typed (`_typed`): one short turn for each
+        time, not four an hour."""
+        for turn in record.woke[self.read:]:
+            self.read += 1
+            took, done = self.took, self._found(chain.home, ACCEPTED) or {}
+            if took and took["digest"] == turn["wake"] and done.get("began") in (None, turn["turn"]):
+                took["over"] = True
+                continue
+            self.deaf, said = True, "the wake reached Codex with no acceptance: a hook failed. "
+            if self.sent is not None and self.sent["digest"] == turn["wake"]:
+                self._give_back(chain, self.sent)
+                self.sent, self.late = None, self.sent
+                said += "Its line is given back. "
+            return said + DEAF
+        if self.took and self.took.get("over") and self._waits(chain, self.took, now):
+            self._give_back(chain, self.took)
+            self.took, self.deaf = None, True
+            return "the woken turn was not shown its line; the line is given back. " + DEAF
+        return None
+
+    def _waits(self, chain, sent, now) -> bool:
+        """Whether the line of the offer `sent` waits to be shown, asked as a wake asks."""
+        from . import waiter
+        with suppress(OSError, ValueError, RecursionError):
+            ready, _, _ = waiter.due(chain.state, sent["checkout"], sent["thread"], now, ())
+            return not set(ready).isdisjoint(sent["ids"])
+        return False
+
+    def _typed(self, chain, record) -> bool:
+        """Whether the last turn with a prompt is one that no wake began, ended with its own
+        marker: not one written here after an error."""
+        asked, idle = record.asked, self._found(chain.home, IDLE)
+        return bool(asked and idle) and asked["wake"] is None \
+            and idle.get("turn") == asked["turn"] != self.marked
 
     def _last(self) -> bool:
         """Whether the offer out is the last its idle turn may have."""
@@ -517,13 +549,10 @@ class Offers:
             "no more offers for this idle turn" if self._last() else
             "one more offer for this idle turn in ten minutes at the soonest")
 
-    def judge(self, chain, record, now):
-        """Section 6: what the offer out came to, or None while it is still unknown."""
-        sent = self.sent
-        if self._accepted(chain.home, sent):
-            self.sent, self.took = None, sent
-            return "the wake was accepted"
-        refused = self._found(chain.home, REFUSED)
+    def judge(self, chain, now):
+        """Section 6: what the offer out came to where no accepted turn began, or None while it is
+        still unknown."""
+        sent, refused = self.sent, self._found(chain.home, REFUSED)
         if refused and refused != self.before and refused.get("digest") == sent["digest"]:
             # The state moved first: its line stays eligible.
             more = ("no more offers for this idle turn" if self._last()
@@ -531,12 +560,6 @@ class Offers:
             self._give_back(chain, sent)
             self.sent, self.late, self.tried["after"] = None, sent, now + AGAIN
             return f"the wake was refused ({str(refused.get('reason'))[:120]}); {more}"
-        if any(turn["wake"] == sent["digest"] for turn in record.woke):
-            # The host let the prompt through without the hook's acceptance.
-            self._give_back(chain, sent)
-            self.sent, self.deaf = None, sent["turn"]
-            return ("the wake reached Codex with no acceptance: a hook failed. Its line is given "
-                    "back. No more offers in this launch until a hook run is seen to work")
         if self.quiet >= DELIVERY:
             return "the wake's delivery is unknown; " + self._lost(chain, now)
         return None

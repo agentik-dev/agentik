@@ -89,7 +89,7 @@ def test_one_turn_then_spent(writer):
     assert text.startswith(codex_wake.PREFIX) and "line inbox" in text
     assert not blocked(writer.submit(text)) and not writer.marker.exists()
     accepted = json.loads((writer.home / "wake-accepted.json").read_text())
-    assert accepted == {"thread": SID, "turn": "turn-1"}
+    assert accepted == {"thread": SID, "turn": "turn-1", "began": "turn-2"}
     out = writer.submit(text, "turn-3")                # a second copy finds no marker
     assert blocked(out) and writer.refused()["turns"] == ["turn-3"] and writer.offer() is None
     writer.end("turn-2")
