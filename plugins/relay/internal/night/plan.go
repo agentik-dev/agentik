@@ -847,30 +847,37 @@ func verifyRowProblem(r queue.Row) string {
 	return fmt.Sprintf("%s: packet verify row `%s` differs from the gate line `%s`", VerifyRowProblem, r.Packet.Verify, gate)
 }
 
-// VerifyLine is the repo's verify line for a queue's `verify`: `auto` is
-// `make check` when `make -n check` succeeds in the root, else none.
-func VerifyLine(sh effects.Shell, root, verify string) string {
-	line, _ := verifyLine(sh, root, verify)
-	return line
-}
+// verifyProbe is the line that asks a repo for its `check` target.
+const verifyProbe = "make -n check >/dev/null 2>&1"
 
-// ResolveVerify is VerifyLine and the probe's error when it could not
-// start: the gate resolves the line once on main with it, so a probe that
-// never ran is unrun, never a repo without one (§6, ADV6-10).
+// unfinished reports an exit that is no answer from verifyProbe: cut at its
+// limit, or ended by a signal, its own (-1) or a child's (over 128).
+func unfinished(exit int) bool { return exit < 0 || exit == effects.CutExit || exit > 128 }
+
+// ResolveVerify is the repo's verify line for a queue's `verify`: `auto` is
+// `make check` when verifyProbe exits 0 in the root, and none when it ran
+// to its end and did not. A probe that did not run, or did not finish, is
+// an error, never a repo without a line (§6, ADV6-10): the gate is then
+// unrun and the merge refused.
 func ResolveVerify(sh effects.Shell, root, verify string) (string, error) {
 	return verifyLine(sh, root, verify)
 }
 
-// verifyLine is VerifyLine and the probe's error when it could not start.
+// verifyLine is ResolveVerify, as the plan's own baseline calls it.
 func verifyLine(sh effects.Shell, root, verify string) (string, error) {
 	if verify != "auto" {
 		return verify, nil
 	}
-	exit, _, err := sh.Run(root, "make -n check >/dev/null 2>&1", time.Minute)
-	if err == nil && exit == 0 {
+	exit, _, err := sh.Run(root, verifyProbe, time.Minute)
+	switch {
+	case err != nil:
+		return "", err
+	case exit == 0:
 		return "make check", nil
+	case unfinished(exit):
+		return "", fmt.Errorf("`make -n check` did not finish: exit %d", exit)
 	}
-	return "", err
+	return "", nil
 }
 
 // VerifyName is the plan's verify line (AR61 act 1): its check's name,

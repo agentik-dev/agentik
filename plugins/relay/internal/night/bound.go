@@ -589,8 +589,9 @@ func (b *boundShell) Run(dir, line string, timeout time.Duration) (int, string, 
 		// (a red is no baseline) and never stored: the memo holds only
 		// lines neither read found loaded, so a hit is never loaded.
 		// ADV6-9: a line during which the root moved (a commit, a write) is
-		// judged here but stored under no head.
-		if !b.loaded && before != "" && b.tree() == before {
+		// judged here but stored under no head. A verify probe that did not
+		// finish is no answer, so the next one runs again.
+		if answered := line != verifyProbe || !unfinished(exit); answered && !b.loaded && before != "" && b.tree() == before {
 			b.memo.Put(b.root, b.head, line, MemoEntry{Exit: exit, Last: last, Status: status, Load: load, TS: ts, Limit: timeout.Seconds(), Secs: b.secs})
 		}
 	}
