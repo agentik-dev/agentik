@@ -15,6 +15,7 @@ CheckEndsTest and ToolEndsTest run the whole fan-out (al21b's and al22's worlds)
 No test starts claude, a relay or sops; every name is made up and every program is written here.
 """
 
+import json
 import os
 import re
 import shutil
@@ -97,6 +98,7 @@ class MismatchTest(unittest.TestCase):
         rec = settle(self.fix, w or self.w)
         self.assertEqual(rec["commit"], "refused:worktree", rec)
         self.assertIn("start the shard again", rec["error"])
+        self.assertIn("the lane committed nothing,", rec["error"])
         self.assertEqual(tip(self.fix, self.fix.repo), self.fix.base)
         return rec
 
@@ -160,6 +162,56 @@ class MismatchTest(unittest.TestCase):
         w = dict(self.w)
         del w[write.IDENT]
         self.refused(w=w)
+
+    def last(self):
+        """The lane's commit in the worktree, before anything there is changed."""
+        rec = settle(self.fix, self.w)
+        self.assertEqual(rec["commit"], "ok", rec)
+        return rec["head"]
+
+    def test_what_stands_is_read_in_the_repository(self):
+        last, asked, real = self.last(), [], write.git
+        self.refused_as(last, asked, real, "/bin/rm %s" % self.q(self.fix.tree, ".git"))
+        self.assertEqual(self.rec["paths"], ["f.txt"])
+        self.assertIn("its last commit is %s, 1 path," % last[:7], self.rec["error"])
+        self.assertEqual(asked, [self.fix.repo])
+
+    def test_a_replaced_common_folder_is_not_read_for_what_stands(self):
+        c, asked, real = self.q(self.ident["common"]), [], write.git
+        self.refused_as(self.last(), asked, real, "/bin/mv %s %s.old && /bin/cp -R %s.old %s" % (
+            c, c, c, c))
+        self.assertEqual((self.rec["paths"], asked), ([], []))
+        self.assertIn("its paths were not read", self.rec["error"])
+        self.assertIn("nor in the repository", self.rec["error"])
+
+    def refused_as(self, last, asked, real, script):
+        """`self.rec`: the next settle after `script`, its commits made onto `last`; `asked`
+        gets each folder a git was started in."""
+        self.assertEqual(sh(self.fix, script).returncode, 0)
+
+        def git(path, *args, **k):
+            asked.append(path)
+            return real(path, *args, **k)
+        with mock.patch.dict(os.environ, s2pr.git_env(self.fix.home.root)), \
+                mock.patch.object(write, "git", git):
+            self.rec = write.settle(self.w, state="ok", label="s2wi, round 2", run="s2wi-run",
+                                    key=None, home=self.fix.home.root, split=True, expect=last)
+        self.assertEqual((self.rec["commit"], self.rec["head"]), ("refused:worktree", last))
+
+    def test_the_words_remove_a_folder_git_refuses_to_remove(self):
+        import shlex
+        rec = self.refused("/bin/rm %s" % self.q(self.fix.tree, ".git"))
+        first, delete, prune = [shlex.split(x) for x in re.findall(r"`([^`]+)`", rec["error"])][:3]
+        self.assertEqual(delete, ["rm", "-rf", self.w["worktree"]])
+        env = dict(os.environ, **s2pr.git_env(self.fix.home.root))
+
+        def run(argv):
+            self.assertEqual(argv[:3], ["git", "-C", self.fix.repo])
+            return subprocess.run(argv, env=env, capture_output=True, timeout=scaled(20)).returncode
+        self.assertNotEqual(run(first), 0)
+        shutil.rmtree(self.fix.tree)
+        self.assertEqual(run(prune), 0)
+        self.assertFalse(os.path.lexists(self.ident["registration"]))
 
     def test_the_check_tools_listing_reads_nothing_after_a_mismatch(self):
         verify = s2pr.al2.load("verify")
@@ -321,6 +373,34 @@ class Ends:
         self.assertEqual(w["verify"]["proof"], "unverified", w)
         self.assertNotIn(write.IDENT, w)
         self.assertEqual(res.rc, 1)
+        self.says_what_stands(w)
+
+    def says_what_stands(self, w):
+        """Review 4 F2, F4, F8: the record, `run.json`, the report's line and `--json` name the
+        lane's last commit and its paths, as the repository holds them, and what to do."""
+        from apilane import messages, runs
+        ref = "refs/heads/" + w["branch"]
+        made = self.git("rev-list", "main.." + ref).split()
+        self.assertEqual(w["head"], self.git("rev-parse", ref).strip())
+        self.assertEqual(w["paths"], sorted(self.git("diff", "--name-only", "main",
+                                                     ref).split()))
+        if made:
+            self.assertIn("the lane committed nothing more: its last commit is %s, %d path" % (
+                w["head"][:7], len(w["paths"])), w["error"])
+        else:
+            self.assertIn("the lane committed nothing,", w["error"])
+        for words in ("Run no git in that folder", "worktree remove --force", "rm -rf",
+                      "worktree prune", "start the shard again", "agentik agents fanout resume"):
+            self.assertIn(words, w["error"])
+        self.assertIn(w["error"], messages.write_text(w))
+        with open(os.path.join(self.roots.state, "runs", "c1-01", "run.json")) as fh:
+            kept = json.load(fh)
+        shown = runs.helper(self.roots, {"run": "c1-01", "state": w["state"], "fanout": "c1",
+                                         "write": w})
+        for key in ("commit", "head", "paths", "error", "state"):
+            self.assertEqual(kept[key], w[key], key)
+            self.assertEqual(shown[key], w[key], key)
+        self.assertEqual(shown["next"], ["agentik agents fanout resume c1"])
 
 
 class OnePlaceTest(unittest.TestCase):
@@ -440,6 +520,9 @@ class ToolEndsTest(Ends, al22.Tool):
         self.assertFalse(said[0]["error"], said)        # the call that swapped ran
         self.assertTrue(said[1]["error"], said)         # the next one did not
         self.assertIn("nothing ran", said[1]["text"])
+        self.assertIn("the worktree's top folder", said[1]["text"])     # the reason, and only it
+        self.assertIn("was moved, replaced or removed", said[1]["text"])
+        self.assertNotIn("rm -rf", said[1]["text"])
         return ws[0], said[1]["text"]
 
     def test_the_turn_ends_ok(self):

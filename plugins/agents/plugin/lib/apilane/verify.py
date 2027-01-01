@@ -237,7 +237,7 @@ def steps(ctx, slot, state):
         rec.update(state="failed", error="error:%s" % type(e).__name__)
         moved = _write.same(w)      # brief 4: no git in a worktree that is not the lane's
         if moved:
-            rec.update(commit="refused:worktree", error=moved, head=w.get("from_sha"))
+            rec.update(_write.refusal(w, moved, (box["end"] or {}).get("head")))
         got = in_tree(w, _write.head)
         if got:
             rec["head"] = got
@@ -302,10 +302,12 @@ def _steps(ctx, slot, state, box):
         branch_gone = False
         # brief 4: every end passes here, after a check run or a tool call as after a turn; the
         # worktree is compared before any git below starts in it, and a mismatch starts none
-        moved = rec.get("error") if rec.get("commit") == "refused:worktree" else _write.same(w)
+        moved = rec.get("commit") == "refused:worktree"     # the settle said it, and what stands
+        if not moved:
+            reason = _write.same(w)
+            if reason:
+                moved, rec = True, dict(rec, **_write.refusal(w, reason, end["head"]))
         if moved:
-            rec = dict(rec, commit="refused:worktree", error=moved,
-                       head=end["head"] or w.get("from_sha"))
             if not (why or "").startswith(("refused", "check-wrote:")):
                 why = "refused"
         if not moved and not why and rec.get("commit") != "refused:git":
@@ -779,6 +781,9 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
             return ("refused: leak: a changed file holds the lane's key; nothing ran", True)
         if commit == "refused:git" and rec.get("error") != SCREEN_ONLY:
             return ("refused: git: %s; nothing ran" % (rec.get("error") or "git failed"), True)
+        if commit == "refused:worktree":    # the reason alone: the record's advice is a person's
+            return ("refused: screen: worktree: %s; nothing ran" % (
+                _write.same(w) or "it is not the one the lane made"), True)
         refused = set(rec.get("refused") or [])
         made = {_write.shown(p) for p in getattr(slot, "check_made", ())}
         if commit.startswith("refused:") and commit != "refused:git" and refused and \

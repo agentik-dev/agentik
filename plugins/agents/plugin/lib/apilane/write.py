@@ -8,7 +8,8 @@ nested `.git`, a gated file, anything but a regular file or a file holding a key
 exactly those paths, commits them under the repo's own git identity and compares the commit
 with the list. `make` records the worktree's identity in the shard's own state, and `settle`
 compares it (`same`, no git) before its first git: a worktree that is no longer the one the lane
-made is `refused:worktree`, and no git starts in it. Every git here runs as `G`: hooks and the fsmonitor off, pathspecs literal.
+made is `refused:worktree`, no git starts in it, and the record names what stands (`refusal`).
+Every git here runs as `G`: hooks and the fsmonitor off, pathspecs literal.
 The lane never pushes, merges, fetches or removes a worktree. Nothing here prints: a function
 returns a record or raises a `WriteError` with a `code` and `fields` (seams section 2).
 """
@@ -429,9 +430,7 @@ def make(w, check_dirs=None, home=None, lock=None, held=False):
 IDENT = "ident"         # the key in `w`; never a record's (`_settle` leaves it out)
 IDENT_CAP = 4096        # a recorded file is read this much at most
 NO_RECORD = ("the lane holds no record of this worktree's identity, and a check may have run "
-             "code in it since it was made: start the shard again")
-AGAIN = ("; the lane started no git in it and committed nothing, and the worktree is left as "
-         "it is: read it, then remove it and start the shard again")
+             "code in it since it was made")
 
 
 def _small(path):
@@ -527,16 +526,45 @@ def same(w):
             return None
         for key, what in IDENT_FOLDERS:
             if _folder_id(got[key]) != list(got[key + "_id"]):
-                return "%s %s was moved, replaced or removed%s" % (what, shown(got[key]), AGAIN)
+                return "%s %s was moved, replaced or removed" % (what, shown(got[key]))
         for key, where, name, what in IDENT_FILES:
             data = _small(os.path.join(got[where], name))
             if data is None:
-                return "%s is missing or not a regular file%s" % (what, AGAIN)
+                return "%s is missing or not a regular file" % what
             if data.hex() != got[key]:
-                return "%s was changed%s" % (what, AGAIN)
+                return "%s was changed" % what
     except (KeyError, TypeError, ValueError):
         return NO_RECORD
     return None
+
+
+def refusal(w, why, last=None):
+    """The record's keys for a worktree that is no longer the lane's (`why`, from `same`): `last`,
+    the lane's last commit on the branch (None: it made none), as the head, and that commit's
+    paths, read with git in the repository and never in the worktree; where the repository's own
+    git folder is not the one recorded either, no git starts there and the words say so."""
+    base, got, paths = w.get("from_sha"), w.get(IDENT), None
+    last = last or base
+    ours = isinstance(got, dict) and _folder_id(got.get("common") or "") == got.get("common_id")
+    if last == base:
+        stands, paths = "the lane committed nothing", []
+    else:
+        stands = "the lane committed nothing more: its last commit is %s" % (last or "")[:7]
+        paths = branch_paths(w["repo"], base, last) if ours else None
+        stands += ", its paths were not read" if paths is None else ", %d path%s" % (
+            len(paths), "" if len(paths) == 1 else "s")
+    paths = paths or []
+    repo, tree = (shown(shlex.quote(w[k])) for k in ("repo", "worktree"))
+    words = ("%s; %s, and the folder is left as it is. Run no git in that folder%s: git reads the "
+             "configuration of whatever its .git names now. Read its files, then remove it with "
+             "`git -C %s worktree remove --force %s`, or where git refuses, with `rm -rf %s` and "
+             "`git -C %s worktree prune`. Then start the shard again with `agentik agents fanout "
+             "resume` and the job's id" % (
+                 why, stands, "" if ours else ", nor in the repository before you have read its "
+                 "git folder", repo, tree, tree, repo))
+    return {"commit": "refused:worktree", "error": words, "head": last, "refused": [],
+            "paths": sorted(shown(p) for p in paths), "ignored": [],
+            "check": check_paths(paths, [])}
 
 
 def guard(w, split):
@@ -1454,7 +1482,7 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
         return rec
     why = guard(w, split)
     if why:         # brief 4: not the worktree the lane made; no git starts in it
-        rec.update(commit="refused:worktree", error=why)
+        rec.update(refusal(w, why, expect))
         return rec
     tracked = _tracked(tree)
     name = path_key if folds_case(tree) else str        # n415: compared case-folded there
