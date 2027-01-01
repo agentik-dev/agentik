@@ -45,7 +45,7 @@ WORLDS = {"many lines, no fault": (4, set(), (1, 2, 3)),
           "a refusal just before its turn's end": (1, {"refusal"}, (0, 1, 3)),
           "an hour with no prompt hook": (2, {"hour"}, (0, 1, 2)),
           "two copies, two failed hooks": (1, {"both copies fail"}, (0, 1, 3)),
-          "every fault": (4, ALL, range(1, 13))}
+          "every fault": (4, ALL, (*range(1, 13), 224))}
 SENDS = ("prompt", "late", "never", "failed", "failed but late")
 HOOKS = ("works", "works", "busy lock", "fails", "dies after its acceptance")
 

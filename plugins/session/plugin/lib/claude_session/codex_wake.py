@@ -542,7 +542,9 @@ class Offers:
         for turn in record.woke[self.read:]:
             self.read += 1
             took, done = self.took, self._found(chain.home, ACCEPTED) or {}
-            if took and took["digest"] == turn["wake"] and done.get("began") in (None, turn["turn"]):
+            # One turn is the accepted one: another copy's, later, began with no acceptance.
+            if took and not took.get("over") and took["digest"] == turn["wake"] \
+                    and done.get("began") in (None, turn["turn"]):
                 took["over"] = True
                 # A line that waits already was never shown, its hook cut: what follows the loop
                 # holds for it, however its turn ended.
