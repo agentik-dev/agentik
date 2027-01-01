@@ -732,6 +732,40 @@ class Store(unittest.TestCase):
                 if away.exists():
                     away.replace(self.bak)
 
+    def test_another_db_at_schema_two_names_no_move_of_the_environments_store(self):
+        """Review 2 of row s2-store-upgrade, F1, as HQ ruled: `--db` on another store at schema 2
+        beside schema 3 clients, with a whole schema 3 store in the environment. The words say
+        that store stays at schema 2 and name no move of any store; the environment's is kept."""
+        self.db.parent.mkdir(parents=True)
+        self.m.db.open(self.db, create=True).close()
+        self.assertEqual(self.m.db.version(self.db), 3)
+        other = self.home / "elsewhere/other.db"
+        other.parent.mkdir(parents=True)
+        with contextlib.closing(old.open(other)) as c:
+            c.execute("PRAGMA journal_mode = DELETE")
+            c.execute("INSERT INTO gate_jobs(job_id,state) VALUES ('other','exit')")
+        kept = files(self.db.parent)
+        self.older_launchers()
+        for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
+            write(lib / self.m.LIBRARY, "SCHEMA_VERSION = 3\n")
+        harness = self.share / "agentik-harness" / self.old / "_vendor/agentik_core/activation.py"
+        for vendored in (True, False):                  # the clients past it; a harness to import
+            with self.subTest(vendored=vendored):
+                if vendored:
+                    for t in self.m.TOOLS:
+                        write(self.share / t / self.old / "_vendor/agentik_core/activation.py", "")
+                else:
+                    harness.unlink()
+                with self.assertRaisesRegex(ValueError, "schema 3 beside schema 2") as caught:
+                    self.m.Activation(other, "example").forward()
+                words = str(caught.exception)
+                self.assertIn("%s stays at schema 2 beside these clients" % other, words)
+                for told in (str(self.db), "aside", "import-rows", "moves it"):
+                    self.assertNotIn(told, words)
+                self.assertEqual(files(self.db.parent), kept)
+                self.assertEqual(self.m.db.version(other), 2)
+                self.assertFalse(self.journal.exists())
+
     def test_a_schema_three_store_is_an_installs_to_take_over(self):
         self.db.parent.mkdir(parents=True)
         self.m.db.open(self.db, create=True).close()

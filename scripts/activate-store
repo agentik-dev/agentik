@@ -204,7 +204,7 @@ class Activation:
         for lib in roots:
             if self.record["previous"] == 2 and schema((lib / LIBRARY).read_bytes()) >= 3:
                 raise ValueError("client already at schema 3 beside schema 2: %s; %s"
-                                 % (lib, activation.old_store_way(os.environ)))
+                                 % (lib, activation.old_store_way(os.environ, path=self.path)))
 
     def check_trees(self):
         for folder, name in self.record["trees"].items():
