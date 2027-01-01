@@ -49,7 +49,7 @@ from pathlib import Path
 from .ids import SESSION_ID as _SID
 from . import (bashrules, budget, charter, gate, harness, install, instructionguard, instructions,
                ledger, lineguard, meter, policystore, records, resolver, rules, sessionconfig,
-               shellreader, store, workflowguard)
+               shellreader, shown, store, workflowguard)
 from .config import PRIVATE_MARK
 from .state import ADVICE as STATE_ADVICE
 from .budget import CLEAR, EXHAUSTED, RESERVE, UNKNOWN, WINDDOWN
@@ -6020,6 +6020,7 @@ def read_payload(stream) -> str:
     return data.decode("utf-8")
 
 
+@shown.hook(lambda event: harness.HOOK_WALL.get(event, 5))      # line-shown: a mark has its limit
 def dispatch(event: str) -> int:
     """Read the payload on stdin, print JSON on stdout.
 
@@ -6077,7 +6078,9 @@ def dispatch(event: str) -> int:
                      and isinstance(out.get("systemMessage"), str))) or (   # the fail-open line
             event in QUIET_PASS and not out):  # hw4b K1, bs4a L5
         return 0
-    print(json.dumps(out or {}))
+    text = json.dumps(out or {})
+    print(text)
     if isinstance(out, dict) and out.get("decision") == "block":
         harness.note_blocked()          # hk1-hook-log: a PreCompact's row reads blocked
+    shown.done(text, sys.stdout)        # line-shown: last, the line it holds is shown
     return 0

@@ -537,7 +537,8 @@ def _modules():
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
-        "fill", "lines", "line_inbox", "waiter", "codex_record", "codex_wake", "headroom", "recovery", "store")}
+        "fill", "lines", "line_inbox", "waiter", "codex_record", "codex_wake", "headroom", "recovery",
+        "store", "shown")}
 
 
 def _state_env(d):
@@ -728,6 +729,8 @@ READERS = {
     ("waiter", "_wakes"): ("w.json", {"session": "s", "at": [1.0], "ids": ["0123456789ab"]},
                            lambda m, d: m["waiter"]._wakes(d, *_waited(m, d, "wakes/s.json"))),
     ("waiter", "_held"): ("w.json", {"session": "s", "pid": 1}, lambda m, d: _holder(m, d)),
+    ("shown", "_doc"): ("showing/0123456789ab.json", {"folder": "taken", "at": 1.0, "pid": None},
+                        lambda m, d: m["shown"].read(d, "0123456789ab").folder),
 }
 # What reads JSON that is not this tool's state between versions, or reads it by name in a verb
 # the test above drives: a stdin, a transcript, Claude Code's files, this package's manifest.
