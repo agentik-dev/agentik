@@ -258,8 +258,11 @@ class Store(unittest.TestCase):
                 self.journal.unlink()
                 self.make_store()
             before = self.clients()
-            with mock.patch.object(sqlite3, "connect", side_effect=AssertionError):
+            probe = mock.patch.object(sqlite3, "connect", side_effect=AssertionError)
+            with probe:
                 self.assertIn("activation", m.session.refresh() or "")
+            # Only an explicit install that finds no record reads the store's own schema.
+            with probe if status else contextlib.nullcontext():
                 with self.assertRaisesRegex(OSError, "activation"):
                     m.session.install(force=True)
                 with self.assertRaisesRegex(OSError, "activation"):
@@ -653,6 +656,31 @@ class Store(unittest.TestCase):
         self.assertEqual(self.db.stat().st_ino, ident)
         self.assertEqual(self.m.db.version(self.db), 2)
         self.check_update_paths(False)
+        # The way the refusal names, both steps of it.
+        self.assertIn("--rollback, then scripts/activate-store",
+                      self.m.activation.hold(os.environ, explicit=True))
+        self.a.rollback()
+        self.a.record = {"marks": []}
+        self.a.forward()
+        self.assertEqual(self.m.db.version(self.db), 3)
+        self.assertIsNone(self.m.activation.hold(os.environ, explicit=True))
+
+    def test_a_schema_three_store_is_an_installs_to_take_over(self):
+        self.db.parent.mkdir(parents=True)
+        self.m.db.open(self.db, create=True).close()
+        with self.assertRaisesRegex(ValueError, "at schema 3; run install-cli.*%s aside" % self.journal):
+            self.a.forward()
+        self.assertFalse(self.journal.exists())
+        for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
+            write(lib / self.m.LIBRARY, "SCHEMA_VERSION = 3\n")
+        before = self.clients()
+        self.m.activation.require(os.environ, explicit=True)
+        self.assertEqual(self.data()["status"], "closed")
+        record = self.journal.read_bytes()
+        with self.assertRaisesRegex(ValueError, "no activation to roll back"):
+            self.a.rollback()
+        self.assertEqual((self.journal.read_bytes(), self.clients()), (record, before))
+        self.assertIsNone(self.m.activation.hold(os.environ))
 
     def test_T9_first_creation_and_wal(self):
         self.a.forward()

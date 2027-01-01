@@ -203,7 +203,8 @@ class Activation:
         self.check_trees()
         for lib in roots:
             if self.record["previous"] == 2 and schema((lib / LIBRARY).read_bytes()) >= 3:
-                raise ValueError("client already at schema 3 beside schema 2: %s" % lib)
+                raise ValueError("client already at schema 3 beside schema 2: %s; %s"
+                                 % (lib, activation.old_store_way(os.environ)))
 
     def check_trees(self):
         for folder, name in self.record["trees"].items():
@@ -241,7 +242,11 @@ class Activation:
             db._backup_folder(parent / self.backup.name)
         previous = db.version(self.path) if self.path.exists() else None
         if previous not in (None, 2):
-            raise ValueError("expected schema 2 or absent store")
+            raise ValueError(
+                "expected schema 2 or absent store, and %s is at schema %d; " % (self.path, previous)
+                + ("run install-cli, which takes a schema 3 store over, after moving any activation "
+                   "record at %s aside" % activation.journal(os.environ) if previous == 3 else
+                   "move it aside or use the release that wrote it"))
         self.record.update(db=str(self.path), previous=previous, commit=commit,
                            id=secrets.token_hex(12), home=str(self.home))
         self.clients()
@@ -537,6 +542,9 @@ class Activation:
             self.record = activation.read(os.environ)
             if not self.record or self.record["status"] == "rolled-back":
                 return
+            if self.record.get("marks") == [activation.TAKEN]:
+                raise ValueError("an install took this schema 3 store over and nothing was moved, "
+                                 "so there is no activation to roll back")
             activation.validate_recovery(os.environ, self.record)
             self.path = Path(self.record["db"])
             marker = self.record["session_marker"]
