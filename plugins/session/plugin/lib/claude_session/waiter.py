@@ -28,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import gate, harness, hooks, lines, records, resolver, standing, store
+from . import gate, harness, hooks, lines, records, resolver, shown, standing, store
 
 WAKE = 90                                   # the tool's own code for a wake (A2): the shim's 2
 EVERY = 30.0                                # seconds between two looks
@@ -247,7 +247,8 @@ def _wakes_file(root, t: str, sid: str) -> Path:
 
 
 def _wakes(root, t: str, sid: str) -> dict:
-    """The record of `sid`'s wakes, its good members alone; none read is no wake."""
+    """The record of `sid`'s wakes, its good members alone; none read is no wake. A line that a
+    hook took after the last one, and was cut, is not among its `ids`."""
     d = None
     fd = _open(_wakes_file(root, t, sid), os.O_RDONLY)
     if fd is not None:
@@ -258,8 +259,13 @@ def _wakes(root, t: str, sid: str) -> dict:
             pass
     d = d if isinstance(d, dict) else {}
     at, ids = (d.get(k) if isinstance(d.get(k), list) else [] for k in ("at", "ids"))
-    return {"at": [v for v in at if standing._num(v)],
-            "ids": {v for v in ids if isinstance(v, str) and lines.ID.match(v)}}
+    at = [v for v in at if standing._num(v)]
+    ids = {v for v in ids if isinstance(v, str) and lines.ID.match(v)}
+    if ids:                                 # line-shown: one shown in vain since may wake again
+        b = lines.box(root, t)
+        ids -= {p.stem for p in lines._unseens(b)
+                if (m := shown.read(b, p.stem)) and m.at > max(at, default=0)}
+    return {"at": at, "ids": ids}
 
 
 def _recent(at, now: float) -> list:
@@ -323,8 +329,9 @@ def used(root, t: str, sid: str) -> set:
 
 def due(root, t: str, sid: str, now: float, skip) -> tuple:
     """(the lines that have waited WAITED, by the take's own question; the others, still to be
-    asked; the names in the box): none in `skip`, a close back, a tool's or `sid`'s own."""
-    ps = lines._oldest(lines.box(root, t))
+    asked; the names in the box): none in `skip`, a close back, a tool's or `sid`'s own. A line
+    whose hook was cut waits with the rest (line-shown)."""
+    ps = lines._waiting(lines.box(root, t))
     ready, rest = [], []
     for p in ps:
         ptr = lines._load(p)

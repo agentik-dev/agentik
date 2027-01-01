@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import codex_chain, hooks, store
+from . import codex_chain, hooks, shown, store
 
 HEADER = re.compile(r"\*\*\* (Add File|Update File|Delete File|Move to): (.*)")
 STOPPED = "Unattended Codex launch stopped or unavailable"
@@ -288,6 +288,7 @@ def handle(event, payload, env):
     return result
 
 
+@shown.hook(lambda event: shown.CODEX_WALL)
 def dispatch(event):
     try:
         result = handle(event, json.loads(hooks.read_payload(sys.stdin)), os.environ)
@@ -299,5 +300,7 @@ def dispatch(event):
         else:
             return 1
     if result or event in ("Stop", "SubagentStop"):
-        print(json.dumps(result))
+        text = json.dumps(result)
+        print(text)
+        shown.done(text, sys.stdout)    # last: the line in this output is shown
     return 0

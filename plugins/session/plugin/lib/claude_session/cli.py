@@ -20,7 +20,7 @@ from typing import NoReturn
 from . import (admission, charter, doctor, gitinfo, guardproc, harness, hooks, install, instructionguard,
                ledger, measure, meter, mod, plug, pretool, records, resolver,
                rules,
-               sessionconfig, store, tiers)
+               sessionconfig, shown, store, tiers)
 from . import headroom
 from . import state as statefile
 from . import SEMVER
@@ -176,6 +176,8 @@ def cmd_hook(args) -> int:
     # Review 1's F3: armed only for the start record_hook takes (19 digits); an empty or
     # malformed one (the shim exports "" when `date` fails) arms nothing.
     left = harness.remaining(args.event, t0)
+    if harness.measured(t0):
+        shown.started(t0)           # line-shown: the host's limit runs from the shim's start
     armed = _arm_cut(t0, args.event, done, left) if harness.measured(t0) else None
     records.within(time.monotonic() + left)
     try:
