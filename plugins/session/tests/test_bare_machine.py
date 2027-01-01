@@ -181,8 +181,10 @@ DAMAGES = ("no runner", "no lib", "a directory at the runner", "an unreadable ru
 
 
 @pytest.mark.parametrize("how", DAMAGES)
-def test_a_damaged_plugin_never_blocks_a_hook(box, how):
-    """Python's "can't open file" exits 2, a block from PreToolUse, on every tool call."""
+def test_a_damaged_plugin_denies_a_guarded_call_and_says_so(box, how):
+    """Python's "can't open file" exits 2, a block from PreToolUse, on every tool call. The
+    launcher answers before that: a guarded tool's call alone is denied, at exit 0, and no other
+    event has an exit of its own (row s2-spawn-payload-fail-closed R4)."""
     _damage(box, how)
     for event in EVENTS:
         r = box.tool("hook", event, stdin=json.dumps(box.payload(event)))
@@ -190,6 +192,10 @@ def test_a_damaged_plugin_never_blocks_a_hook(box, how):
         if event == "SessionStart":
             said = "no names" if how == "no lib" else "no runner"
             assert said in json.loads(r.stdout)["systemMessage"]
+        elif event == "PreToolUse":
+            assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+            passed = box.hook(event, tool_name="Read", tool_input={"file_path": "x"})
+            assert (passed.returncode, passed.stdout, passed.stderr) == (0, "", "")
         else:
             assert r.stdout == "", event
         s = box.hook(event)

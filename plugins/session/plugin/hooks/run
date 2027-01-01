@@ -1,7 +1,9 @@
 #!/bin/sh
 # The plugin's one hook shim: hand the event (and stdin) to this plugin's own launcher, never
-# one on PATH (design/04 §2). With no launcher there it exits 0 silently, as a shim always has;
-# `agentik session doctor` reports the gap.
+# one on PATH (design/04 §2). With no launcher there, or with CLAUDE_PLUGIN_ROOT empty, the
+# `unstarted` beside this file answers: SessionStart says the guards are not running, PreToolUse
+# denies the calls they guard, and any other event exits 0 in silence; `agentik session doctor`
+# names the fault.
 # The switch (design/04 §3): one file, its existence the whole state, lapsing 24 h after its
 # mtime. While on, a hook runs the launcher `install-cli` last wrote, as every hook did before
 # sc2; RUNBOOK has the emergency's lines. Only HOME is read here: no other variable, PATH entry
@@ -10,7 +12,12 @@
 # stays by name: it selects nothing, and a wrong start only skews one row's figure.
 tool=${CLAUDE_PLUGIN_ROOT}/bin/agentik-session; o=$HOME/.local/bin/agentik-session; f=$HOME/.config/agentik/hooks-follow-launcher
 if [ -e "$f" ] && [ -f "$o" ] && [ -x "$o" ] && [ -n "$(/usr/bin/find "$f" -type f -mmin -1440 ! -newermt now 2>/dev/null)" ]; then tool=$o; fi
-[ -f "$tool" ] && [ -x "$tool" ] || exit 0
+if ! [ -f "$tool" ] || ! [ -x "$tool" ]; then
+  why="no launcher in this plugin that runs, at bin/agentik-session"
+  [ -n "$CLAUDE_PLUGIN_ROOT" ] || why="CLAUDE_PLUGIN_ROOT is empty, which a restart of Claude Code may cure"
+  own=${0%/*}/unstarted; [ -f "$own" ] && [ -x "$own" ] || exit 0
+  exec "$own" "$1" "$why"
+fi
 # Stop never blocks by its exit: exit 2 there holds every turn end, and a CLI older than the
 # plugin refuses `hook Stop` with exit 2, so the shim drops Stop's exit. Its stdout passes
 # (packet bs4a L5): the tool prints one block a burst, the JSON `decision` with exit 0, to say

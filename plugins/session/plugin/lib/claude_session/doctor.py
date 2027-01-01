@@ -373,6 +373,44 @@ def _waiter_registered(groups) -> bool:
     return False
 
 
+def _unstarted(root: Path, env) -> tuple[str | None, bool]:
+    """(why the hooks of the plugin at `root` cannot start their tool, or None; whether that is
+    unread), for row s2-spawn-payload-fail-closed R4: the two files a hook runs, the one that
+    answers for them, then the launcher's own word, which it gives before any Python starts."""
+    shim, tool = root / "hooks" / "run", root / "bin" / "agentik-session"
+    for path in (shim, tool):
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            return f"no file that runs at {path.relative_to(root)}", False
+    own = root / "hooks" / "unstarted"
+    try:            # a shim from before this row names no such file
+        named = "/unstarted" in shim.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return f"hooks/run unreadable: {e.strerror}", False
+    if named and not (own.is_file() and os.access(own, os.X_OK)):
+        return "no file that runs at hooks/unstarted", False
+    r, err = _run([str(tool), "--version"], env)
+    if r is None:
+        return f"bin/agentik-session --version: {err}", True
+    if r.returncode:
+        said = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[0]
+        return "bin/agentik-session: " + re.sub(r"^x agentik-session +", "", said)[:160], False
+    return None, False
+
+
+def _check_hooks_start(plugins, env) -> Check | None:
+    """R4's way out: a failed row while the enabled plugin's hooks cannot start, which is when its
+    guards deny Bash, edits and spawns unread; no row otherwise, so no other row moves."""
+    pid, p, _ = _pick_id(plugins or {}, PLUGIN_ID, OLD_PLUGIN_ID)
+    if not p or not p.get("enabled"):
+        return None
+    why, unread = _unstarted(Path(p.get("installPath") or ""), env)
+    if not why:
+        return None
+    return Check("hooks-start", False, f"{pid} {p.get('version')}: its hooks cannot start: {why}"
+                 + ("" if unread else "; reinstall the plugin, then restart Claude Code"),
+                 unknown=unread)
+
+
 def _check_plugin(plugins, err) -> Check:
     if plugins is None:
         return Check("plugin", False, err, unknown=(err != "`claude` not on PATH"))
@@ -1122,6 +1160,9 @@ def run(env=None, cwd=None) -> Report:
     drift = _check_gate_store(env)
     if drift:
         add(drift)               # s2-gate-import-drift R1: after follow, so no row moves
+    start = _check_hooks_start(plugins, env)
+    if start:
+        add(start)               # s2-spawn-payload-fail-closed R4: last, only on a fault
     return rep
 
 
