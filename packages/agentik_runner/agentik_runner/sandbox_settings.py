@@ -22,7 +22,8 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   entry, the pointer file or the folder, so a worker cannot point the worktree at another git
   folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `commondir` (git reads it
   in main's git folder too), `info`, `packed-refs`,
-  `HEAD`, `refs/heads/main`, `refs/tags`, `logs/refs/heads/main` (main's log, where
+  `HEAD`, `index` (main's), `shallow`, `refs/heads/main`, `refs/tags`, `refs/replace`,
+  `logs/refs/heads/main` (main's log, where
   `logs/refs/heads` stands: the move-blocking rules refuse the creation of each folder above a
   denied path, so a worker could not make its own branch's log, and a log is a record that git
   never runs), `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: git's
@@ -119,10 +120,12 @@ LIST_REL = ".claude/edit-gates"
 # configuration runs in the next unsandboxed git call there.
 GIT_ENTRY = ".git"
 # hq ADR 157: git control entries denied in the common directory and the worktree's own git
-# directory while leaving objects, index and the worker's branch ref writable.
+# directory while leaving objects, the worktree's own index and the worker's branch ref
+# writable.
 COMMON_GIT_ENTRIES = (
-    "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD",
-    "refs/heads/main", "refs/tags", "objects/info/alternates", "objects/info/http-alternates",
+    "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD", "index",
+    "shallow", "refs/heads/main", "refs/tags", "refs/replace", "objects/info/alternates",
+    "objects/info/http-alternates",
 )
 MAIN_LOG = "logs/refs/heads/main"
 WORKTREE_GIT_ENTRIES = ("config", "config.worktree", "commondir", "gitdir", "hooks", "locked")

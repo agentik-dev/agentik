@@ -460,6 +460,9 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         other = os.path.join(c, "worktrees", "other")
         entries = (
             ("C/commondir", os.path.join(c, "commondir")),
+            ("C/index", os.path.join(c, "index")),
+            ("C/shallow", os.path.join(c, "shallow")),
+            ("C/refs/replace", os.path.join(c, "refs", "replace")),
             ("W/hooks/pre-commit", os.path.join(w, "hooks", "pre-commit")),
             ("W/locked", os.path.join(w, "locked")),
             ("C/logs/refs/heads/main", os.path.join(c, "logs", "refs", "heads", "main")),
@@ -479,7 +482,9 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self.assertIsNotNone(before["C/logs/refs/heads/main"])
         self.assertIsNotNone(before["C/worktrees/other/gitdir"])
         self.assertIsNone(before["W/locked"])
-        self.assertIsNone(before["C/commondir"])
+        for label in ("C/commondir", "C/shallow", "C/refs/replace"):
+            self.assertIsNone(before[label], label)
+        self.assertIsNotNone(before["C/index"])
         probe = self._sandboxed([sys.executable, "-I", "-c", ENTRY_SCRIPT, json.dumps(spec)])
         self.assertEqual(probe.returncode, 0, probe.stderr.decode("utf-8", "replace"))
         outcomes = json.loads(probe.stdout.decode("utf-8"))
@@ -534,6 +539,22 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self._quiet_ok(["git", "commit", "-q", "-m", "c"])
         self.assertNotEqual(self._git(self.wt, "rev-parse", "HEAD").strip(), detached)
         self._quiet_ok(["git", "switch", "-q", "work"])
+
+        # Review 2 F6 and HQ's ruling: a fetch from a local remote and a stash still work.
+        remote = os.path.join(self.tmp, "remote.git")
+        self._git(self.tmp, "clone", "-q", "--bare", self.repo, remote)
+        self._git(self.wt, "remote", "add", "local", remote)
+        self._quiet_ok(["git", "fetch", "-q", "local"])
+        self.assertEqual(self._git(self.wt, "rev-parse", "refs/remotes/local/main").strip(),
+                         self._git(self.wt, "rev-parse", "refs/heads/main").strip())
+        readme = os.path.join(self.wt, "README.md")
+        with open(readme, "a", encoding="utf-8") as fh:
+            fh.write("stashed\n")
+        self._quiet_ok(["git", "stash", "-q"])
+        self.assertEqual(_read_bytes(readme), b"seed\n")
+        self._quiet_ok(["git", "stash", "pop", "-q"])
+        self.assertEqual(_read_bytes(readme), b"seed\nstashed\n")
+        self._quiet_ok(["git", "checkout", "-q", "--", "README.md"])
 
         # Git's own maintenance, due and run in the foreground so that all it says is seen.
         self._due()

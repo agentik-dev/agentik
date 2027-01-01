@@ -482,7 +482,8 @@ class R10GitDirectories(Base):
 
     COMMON_ENTRIES = (
         "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD",
-        "refs/heads/main", "refs/tags", "objects/info/alternates", "objects/info/http-alternates",
+        "index", "shallow", "refs/heads/main", "refs/tags", "refs/replace",
+        "objects/info/alternates", "objects/info/http-alternates",
     )
     WORKTREE_ENTRIES = ("config", "config.worktree", "commondir", "gitdir", "hooks", "locked")
 
