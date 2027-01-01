@@ -78,7 +78,7 @@ func TestAR13_0_GateBindsBranchSha(t *testing.T) {
 type probeFails struct{ effects.Shell }
 
 func (s probeFails) Run(dir, line string, timeout time.Duration) (int, string, error) {
-	if strings.Contains(line, "make -n check") {
+	if isProbe(line) {
 		return -1, "", errors.New("the probe could not start")
 	}
 	return s.Shell.Run(dir, line, timeout)

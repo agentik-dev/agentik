@@ -4,6 +4,8 @@
 package effects
 
 import (
+	"context"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -119,6 +121,13 @@ type Effects struct {
 	// Band is the session band a row's first spawn asks (band-pacing-r1
 	// §2; AR80); nil asks nothing, every spawn as before.
 	Band Band
+	// Ctx is the context of the verb's trap (night.Trap), done once a signal
+	// came, with `signal:<name>` as its cause: it ends a measured line's
+	// wait for the load (§15). Nil, as in a fake bundle, ends nothing.
+	Ctx context.Context
+	// Stderr hears that a line or a spawn starts to wait for the load
+	// (§15), one line for each wait; nil hears nothing.
+	Stderr io.Writer
 	// Identity is the committer a merge commits as; nil is the package's
 	// Identity, read once at start (AR21 act 0, ADV12-1).
 	Identity func() (name, email string)

@@ -314,6 +314,67 @@ def test_r4_the_release_spares_a_newer_launch(watch, monkeypatch):
     assert json.loads(watch.launch.read_text()) == newer
 
 
+# ---- design/71 section 7: the transition lock in the interrupt (row 279, review 2) ------------
+
+def _opted(watch, wake=True):
+    doc = dict(watch.doc, wake=True) if wake else watch.doc
+    watch.launch.write_text(json.dumps(doc))
+    return doc
+
+
+def test_w_off_the_interrupt_makes_no_lock(watch):
+    lock = watch.chain.home / codex_chain.TRANSITION
+    assert callable(watch.chain._take(HANDOFF))
+    assert "interrupting" in json.loads(watch.launch.read_text()) and not os.path.lexists(lock)
+
+
+def test_w_off_a_held_lock_is_no_matter(watch):
+    with codex_chain.transition(watch.chain.home):
+        assert callable(watch.chain._take(HANDOFF))
+
+
+def test_w_on_a_held_lock_holds_the_interrupt_for_this_poll(watch):
+    doc = _opted(watch)
+    with codex_chain.transition(watch.chain.home):
+        with pytest.raises(ValueError, match="transition lock is held"):
+            watch.chain._take(HANDOFF)
+    assert json.loads(watch.launch.read_text()) == doc        # no decision saved
+    assert callable(watch.chain._take(HANDOFF))               # the next poll takes it
+
+
+def test_w_on_the_stop_check_runs_inside_the_lock(watch, monkeypatch):
+    _opted(watch)
+    c, held = watch.chain, []
+
+    def pending():
+        try:
+            with codex_chain.transition(c.home):
+                held.append(False)
+        except ValueError:
+            held.append(True)
+        return False
+
+    monkeypatch.setattr(c, "_stop_pending", pending)
+    assert callable(c._take(HANDOFF)) and held == [True]
+
+
+@pytest.mark.parametrize("kind", ["link", "folder"])
+def test_w_on_a_lock_that_is_no_file_does_not_hold_for_good(watch, kind):
+    _opted(watch)
+    c = watch.chain
+    lock = c.home / codex_chain.TRANSITION
+    if kind == "link":
+        lock.symlink_to(c.home / "elsewhere")
+    else:
+        lock.mkdir()
+    release = c._take(HANDOFF)
+    assert callable(release) and "interrupting" in json.loads(watch.launch.read_text())
+    release()
+    assert callable(c._take(HANDOFF))
+    said = [call[0][0] for call in watch.fx.say.call_args_list]
+    assert len([s for s in said if "without it" in s]) == 1, said
+
+
 # ---- R5, R6: the first readiness probe of an unattended child ------------------------------
 
 PROBE = {"tool_name": "Bash", "tool_input": {"command": codex_ready.PROBE}}

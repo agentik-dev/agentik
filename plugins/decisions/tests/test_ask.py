@@ -404,6 +404,42 @@ class Ask(Base):
         self.assertEqual((sha(self.ledger), sha(self.questions)), before)
         self.assertEqual(sorted(os.listdir(self.tmp)), ["DECISIONS.md", "OPEN-QUESTIONS.md"])
 
+    def test_a_write_back_written_in_part_ends_ask(self):
+        """Row 283 fix 1 R3: where the write-back's rollback fails part-way, so the questions
+        file holds the new text, `ask` ends with the refusal and never says the questions stay
+        as written; a whole rollback still warns so and exits 0."""
+        self.new("Q one")
+        self.rendered()
+        before = (sha(self.ledger), sha(self.questions))
+        real = os.replace
+        for restore_fails in (False, True):
+            with self.subTest(restore_fails=restore_fails):
+                seen = []
+
+                def flaky(src, dst, *args, **kwargs):
+                    if os.path.realpath(dst) == os.path.realpath(self.ledger):
+                        raise OSError(28, "No space left on device")
+                    if os.path.realpath(dst) == os.path.realpath(self.questions):
+                        seen.append(src)
+                        if restore_fails and len(seen) == 2:
+                            raise OSError(28, "No space left on device")
+                    return real(src, dst, *args, **kwargs)
+
+                with mock.patch("os.replace", flaky):
+                    code, out, err = self.ask(renders=True)
+                self.assertEqual(len(seen), 2, err)
+                if not restore_fails:
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("the questions stay as written", err)
+                    self.assertEqual((sha(self.ledger), sha(self.questions)), before)
+                    continue
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertNotIn("stay as written", err)
+                said = " ".join(err.split())
+                self.assertIn("the rollback failed part-way", said)
+                self.assertIn("holds the new text", said)
+                self.assertNotEqual(sha(self.questions), before[1])
+
     def test_no_respeak_exits_0(self):
         self.new("Q one")
         before = sha(self.questions)

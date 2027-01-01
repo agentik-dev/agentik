@@ -39,6 +39,7 @@ HOUR = 3600.0
 LOCK = "waiter.lock"
 _LOCK_MAX = 4096
 WAKES = "wakes"
+USED = "used.lock"                          # design/71 section 5: in WAKES, one for each checkout
 SHIM = "AGENTIK_SESSION_WAITER"             # the shim's process id, as the shim exports it
 _READ = 1 << 20                             # the read bound of a record of wakes
 _PID = re.compile(r"^[1-9][0-9]{0,9}\Z")
@@ -152,6 +153,14 @@ def _open(p: Path, flags: int) -> int | None:
     return None
 
 
+def _no_file(p: Path) -> bool:
+    """Whether what stands at `p` is a link, a folder or any other entry but a regular file."""
+    try:
+        return not stat.S_ISREG(os.lstat(p).st_mode)
+    except OSError:
+        return False
+
+
 def _hold(root, t: str, sid: str, sleep, env) -> int | None:
     """The box's lock, taken, its holder written in it; None where another holds it. It is tried
     three times, since `armed` holds it for a moment while it asks."""
@@ -263,36 +272,106 @@ def _spent(at, now: float) -> bool:
     return len(_recent(at, now)) >= MOST
 
 
-def _wake(root, t: str, sid: str, now: float, there) -> int:
-    """How many lines wake `sid` now, recorded; 0 for none. Those that came together are one
-    wake: with the first that has waited WAITED go all that could wake it."""
-    had = _wakes(root, t, sid)
-    if _spent(had["at"], now):
-        return 0
+def hold(root, t: str) -> int | None:
+    """design/71 section 5: the checkout's lock in `wakes/` over the read of the used lines and
+    their record, for every sender of a wake, the Codex supervisor's offer and this waiter alike;
+    the descriptor that holds it, or None where it cannot be had now."""
+    b = lines.box(root, t)
+    d = b / WAKES
+    try:
+        if not b.is_dir() or os.path.islink(b) or os.path.islink(d):
+            return None
+        lines._mkdir(d)
+    except OSError:
+        return None
+    fd = _open(d / USED, os.O_RDWR | os.O_CREAT)
+    if fd is None:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def used(root, t: str, sid: str) -> set:
+    """design/71 F1: the lines a session of the box was woken for already, `sid`'s own and those
+    of any other session that still stands there with its sitting open; one that ended keeps no
+    line from its successor."""
+    ids = set(_wakes(root, t, sid)["ids"])
+    d = lines.box(root, t) / WAKES
+    if os.path.islink(d):
+        return ids
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return ids
+    for name in names:
+        other = name[:-5] if name.endswith(".json") else None
+        if not other or other == sid or not standing._SID.match(other):
+            continue
+        try:
+            rec = standing._read(standing._file(root, t, other))
+            if rec is None or standing._gone(rec) or _closed(root, rec):
+                continue
+        except (OSError, ValueError, RecursionError):
+            pass                            # a record that cannot be read keeps its lines used
+        ids |= _wakes(root, t, other)["ids"]
+    return ids
+
+
+def due(root, t: str, sid: str, now: float, skip) -> tuple:
+    """(the lines that have waited WAITED, by the take's own question; the others, still to be
+    asked; the names in the box): none in `skip`, a close back, a tool's or `sid`'s own."""
     ps = lines._oldest(lines.box(root, t))
-    due, rest = [], []
+    ready, rest = [], []
     for p in ps:
         ptr = lines._load(p)
-        if p.stem in had["ids"] or not isinstance(ptr, dict) or "closes" in ptr \
+        if p.stem in skip or not isinstance(ptr, dict) or "closes" in ptr \
                 or ptr.get("tool") or ptr.get("by") == sid:
             continue
         at = lines._sent_at(p, ptr, now)
-        (due if at is not None and now - at >= WAITED else rest).append((p, ptr))
-    due = _takable(due, t)
-    if not due or not there():
-        return 0
-    ids = due + _takable(rest, t)
-    here = {p.stem for p in ps}
+        (ready if at is not None and now - at >= WAITED else rest).append((p, ptr))
+    return _takable(ready, t), rest, {p.stem for p in ps}
+
+
+def record(root, t: str, sid: str, now: float, ids, here) -> bool:
+    """`sid`'s record of wakes with one more at `now` for `ids`; False where it is not written."""
+    had = _wakes(root, t, sid)
     f = _wakes_file(root, t, sid)
     try:
         if os.path.islink(f.parent):
-            return 0
+            return False
         store.write_private(f, json.dumps(
             {"session": sid, "at": _recent(had["at"], now) + [now],
              "ids": sorted((had["ids"] & here) | set(ids))}))
     except OSError:
+        return False
+    return True
+
+
+def _wake(root, t: str, sid: str, now: float, there) -> int:
+    """How many lines wake `sid` now, recorded; 0 for none. Those that came together are one
+    wake: with the first that has waited WAITED go all that could wake it."""
+    if _spent(_wakes(root, t, sid)["at"], now):
         return 0
-    return len(ids)
+    ready, _, _ = due(root, t, sid, now, used(root, t, sid))
+    if not ready or not there():
+        return 0                            # nothing to record: no lock is taken, nothing made
+    fd = hold(root, t)
+    if fd is None and not _no_file(lines.box(root, t) / WAKES / USED):
+        return 0                            # another sender is between its read and its record
+    try:
+        # Read again under the lock, which spans this read and the record (design/71 section 5).
+        ready, rest, here = due(root, t, sid, now, used(root, t, sid))
+        if not ready:
+            return 0
+        ids = ready + _takable(rest, t)
+        return len(ids) if record(root, t, sid, now, ids, here) else 0
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _takable(found, t: str) -> list:
@@ -313,6 +392,8 @@ def prune(b: Path, now: float) -> None:
     except OSError:
         return
     for name in names:
+        if name == USED:
+            continue                        # a lock unlinked under its holder is no lock
         try:
             if now - os.lstat(d / name).st_mtime > lines.KEEP \
                     and not os.path.lexists(b / standing.DIR / name):

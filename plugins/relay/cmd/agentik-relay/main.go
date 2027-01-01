@@ -298,7 +298,7 @@ func plan(args []string, stdout, stderr io.Writer) int {
 	reg := &effects.Groups{}
 	ctx, stop := night.Trap(context.Background(), reg)
 	defer stop()
-	p, _, _, err := loadPlan(path, opts, reg, false, false)
+	p, _, _, err := loadPlan(ctx, path, opts, reg, stderr, false, false)
 	if code, ok := trapped(ctx, "plan", stderr); ok {
 		stop()
 		return code
@@ -347,10 +347,11 @@ type planned struct {
 // where a row the sitting added has its packet (ar32a review round 1).
 // Under run, the measure reads the night's control file, and the owner's
 // stop or kill ends it and signals reg's groups (AR34 act 2); plan's never.
+// ctx, the verb's trap's, ends its wait for the load, which stderr hears.
 // With mark (run, not --dry), the night's status reads `planning` from its
 // name on, before the plan's measure (AR60 act 1; night.MarkPlanning), and
 // planned.end ends it when no night opens.
-func loadPlan(path string, opts night.Options, reg *effects.Groups, run, mark bool) (*night.Plan, planned, effects.Effects, error) {
+func loadPlan(ctx context.Context, path string, opts night.Options, reg *effects.Groups, stderr io.Writer, run, mark bool) (*night.Plan, planned, effects.Effects, error) {
 	var pd planned
 	repo, state, cfg, err := repoConfig()
 	if err != nil {
@@ -380,7 +381,7 @@ func loadPlan(path string, opts night.Options, reg *effects.Groups, run, mark bo
 	if run {
 		opts.Control, opts.Groups = night.ControlPath(state, opts.Night), reg
 	}
-	fx := withGroups(effectsFor(state, opts.Night), reg)
+	fx := withTrap(ctx, withGroups(effectsFor(state, opts.Night), reg), stderr)
 	if night.InRow(getenv) { // a row checks its queue edit: nothing measured, nothing written (AR32A act 1)
 		fx = rowPlanEffects(fx)
 	}
@@ -604,6 +605,16 @@ func withGroups(fx effects.Effects, reg *effects.Groups) effects.Effects {
 	return fx
 }
 
+// withTrap is fx whose measured lines' waits for the load end with ctx, the
+// verb's trap's, as does the machine's idle read, and are said on stderr.
+func withTrap(ctx context.Context, fx effects.Effects, stderr io.Writer) effects.Effects {
+	fx.Ctx, fx.Stderr = ctx, stderr
+	if _, ok := fx.Idle.(effects.OSIdle); ok {
+		fx.Idle = effects.OSIdle{Ctx: ctx}
+	}
+	return fx
+}
+
 // trapped is a measuring verb's exit after its trap fired (AR17C): the
 // line naming the signal, then 1, once every group it started is reaped.
 func trapped(ctx context.Context, verb string, stderr io.Writer) (int, bool) {
@@ -724,7 +735,7 @@ func gateVerb(args []string, stdout, stderr io.Writer) int {
 	reg := &effects.Groups{}
 	ctx, stop := night.Trap(context.Background(), reg)
 	defer stop()
-	fx := withRemoteContext(ctx, withGroups(effectsFor(state, "hand"), reg))
+	fx := withRemoteContext(ctx, withTrap(ctx, withGroups(effectsFor(state, "hand"), reg), stderr))
 	defer night.WatchGroups(fx, reg, state, "hand", "")()
 	root, err := fx.Git.Root(repo)
 	if err != nil {

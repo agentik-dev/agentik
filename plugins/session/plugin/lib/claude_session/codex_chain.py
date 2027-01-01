@@ -24,6 +24,7 @@ other's lock or files. The global stop file `<state>/respawn/STOP` stops both.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -56,7 +57,8 @@ PROMPT_MAX = 16384
 # R3: METER's bound. A new rule replaces an old one in METER or goes in the session rules,
 # never on the end of this text.
 METER_MAX = 700
-METER = ("Your charter gives the goal, the limits and the next act: follow it. A limit or a wait in "
+METER = ("On an inbox change, check prior replies and handle new requests promptly. "
+         "Your charter gives the goal, the limits and the next act: follow it. A limit or a wait in "
          "it covers only the item it names. When the next act cannot move, take the next item of "
          "the build order that can. End the turn only when none can, and name what each one waits "
          "for. The owner authorizes messages between their sessions, and work they ask for within "
@@ -189,6 +191,58 @@ def handoff_path(folder, gen):
     return folder / f"handoff-gen-{gen}.json"
 
 
+TRANSITION = "transition.lock"
+IDLE = "idle-turn.json"            # design/71 section 4: the marker of an idle turn
+
+
+@contextlib.contextmanager
+def transition(folder, wait: float = 0.0, unusable=None):
+    """The chain's transition lock, taken by a wake's offer and acceptance, a checkpoint's
+    handoff write and the supervisor's interrupt decision, each only for a launch that opted in
+    (design/71 sections 4 and 7). Raises ValueError where another holder keeps it past `wait`
+    seconds; never waits longer. A lock file that is a link, a folder or any other entry but a
+    regular file raises OSError, unless `unusable` is given: it is then called with that error
+    and the block runs without the lock."""
+    path = Path(folder) / TRANSITION
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as e:
+        if unusable is None or not _not_a_file(path):
+            raise
+        unusable(e)
+        fd = None
+    else:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            fd, e = None, OSError(f"{path.name} is not a regular file")
+            if unusable is None:
+                raise e
+            unusable(e)
+    if fd is None:
+        yield
+        return
+    try:
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    raise ValueError("the chain's transition lock is held") from None
+                time.sleep(0.02)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _not_a_file(path) -> bool:
+    try:
+        return not stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def verified(folder, gen, cwd):
     launch = _launch(folder, gen, cwd)
     data = chain._json(handoff_path(folder, gen))
@@ -245,18 +299,24 @@ def checkpoint(env, cwd, paths, rel, commit, requested=()):
     continuity.verify(Path(cwd) / rel, raw, base=launch.get("base"),
                       unborn="base" in launch and launch["base"] is None,
                       predecessor=predecessor, require_change=True)
-    sha = commit()
-    blob, committed = _proof(cwd, launch, rel, sha, predecessor)
-    if raw != committed:
-        raise ValueError("charter changed during checkpoint. Reconcile and retry")
-    _launch(folder, gen, cwd)
-    doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
-           "pending_gate_jobs": jobs}
-    if "base" in launch:
-        doc["launch_base"] = launch["base"]
-    if predecessor:
-        doc["predecessor_sha"] = predecessor[0]
-    store.write_private(target, json.dumps(doc) + "\n")
+    # design/71 section 7: a launch that opted in to wakes commits and writes its handoff under
+    # the lock its wakes are accepted or refused under; one it cannot have leaves no commit.
+    wake = launch.get("wake") is True
+    with transition(folder, wait=5.0) if wake else contextlib.nullcontext():
+        sha = commit()
+        blob, committed = _proof(cwd, launch, rel, sha, predecessor)
+        if raw != committed:
+            raise ValueError("charter changed during checkpoint. Reconcile and retry")
+        _launch(folder, gen, cwd)
+        doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
+               "pending_gate_jobs": jobs}
+        if "base" in launch:
+            doc["launch_base"] = launch["base"]
+        if predecessor:
+            doc["predecessor_sha"] = predecessor[0]
+        if wake and os.path.lexists(target):
+            raise ValueError("this generation already has a handoff")
+        store.write_private(target, json.dumps(doc) + "\n")
     print(f"checkpoint recorded at {sha} in {target}")
 
 
@@ -346,6 +406,24 @@ class Effects(ProcessEffects):
             return False
         return True
 
+    def queue(self, thread: str, text: str) -> bool:
+        """design/71 section 5: put one prompt on the client's own thread, never a resume."""
+        try:
+            return subprocess.run(["codex", "queue", "--thread", thread, "--message", text],
+                                  stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=30).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def input_idle(self) -> float:
+        """Seconds since the last keystroke at this terminal, as `w` reads it; infinity with no
+        terminal; OSError where it cannot be read."""
+        try:
+            tty = os.ttyname(sys.stdin.fileno())
+        except (OSError, ValueError, AttributeError):
+            return float("inf")
+        return max(0.0, time.time() - os.stat(tty).st_atime)
+
     def tty_restore(self, attrs) -> None:
         _restore_foreground()
         super().tty_restore(attrs)
@@ -390,6 +468,7 @@ class Chain:
         self._taken: set = set()     # the records this chain's starts made
         self.tag = tag(name)
         self.notice = Notice(self.state, name, self.cwd)
+        self._issued = None          # design/71: the launch identity of an opted-in launch
 
     # ---- the start ------------------------------------------------------------------------
 
@@ -536,8 +615,18 @@ class Chain:
             if self.unattended:
                 # R5: the first probe compares both stop files with the chain's first start.
                 launch_doc.update(unattended=True, launched=self.started)
+            from . import codex_wake
+            if codex_wake.enabled(env, self.cwd):         # design/71 section 7: the opt-in
+                launch_doc.update(wake=True, launched=launch_doc.get("launched", self.started))
+            self._issued = None
+            if launch_doc.get("wake") is True:
+                from . import codex_wake
+                self._issued = codex_wake.launch_id(self.name, launch_doc)
+                kid[codex_wake.LAUNCH_VAR] = self._issued
             try:
                 store.write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
+                # design/71 section 4: a new launch removes any marker it finds.
+                (self.home / IDLE).unlink(missing_ok=True)
             except OSError as e:
                 return self._cannot(f"cannot advance launch.json: {e}")
             argv = command(program, self.options, f"{text} {self.tag}")
@@ -660,6 +749,8 @@ class Chain:
         ended_turn = None
         self._charter = None
         self._said = set()
+        from . import codex_wake
+        offers = codex_wake.Offers(self._issued) if self._issued else None
         while True:
             rc = self.fx.wait(proc, self.poll)
             if rc is not None or self._stopping():
@@ -716,6 +807,8 @@ class Chain:
                                "in its first prompt")
                     self._once("missing", f"{missing}; still looking while Codex runs")
                     continue
+            if offers is not None:
+                record.skip = offers.skipped(self.home)
             why = self._read_record(record)
             if why is not None:
                 continue
@@ -732,6 +825,8 @@ class Chain:
             if record.partial or record.turn_open or record.turns_ended == 0:
                 self.notice.clear()
                 ended_seen = None
+                if offers is not None and (record.partial or record.turn_open):
+                    offers.busy()
                 continue
             # A resumed turn can start and finish between two reads.
             if ended_seen is None or ended_turn != record.turns_ended:
@@ -745,6 +840,9 @@ class Chain:
                 continue
             if handoff is None:
                 self.notice.clear()
+                if offers is not None and self._stop_pending() is False and not self._stopping():
+                    if said := offers.poll(self, record, now):
+                        self.fx.say(f"{self.name}: {said}")
                 continue
             status = (record.meta["id"], self.gen, start, now, deadline)
             pending = self._stop_pending()
@@ -819,19 +917,29 @@ class Chain:
             except (OSError, ValueError):
                 return False
 
-        if not store.write_private_if(source, json.dumps(claimed) + "\n", lambda: current(doc)):
-            raise ValueError("launch.json changed before the interrupt")
-
         def release():
             if not store.write_private_if(source, json.dumps(doc) + "\n", lambda: current(claimed)):
                 self._once("release", "the interrupt decision was not released: launch.json changed")
 
-        if self._stop_pending() is not False or self._stopping():
-            release()
-            return None
-        if not current(claimed):
-            return None                                 # another launch's record: not ours
-        return release
+        def unusable(e):
+            # Every other taker of the lock fails closed on the same entry, so no wake is marked,
+            # offered or accepted while it stands: the restart is the safe side.
+            self._once("take-lock", f"the transition lock cannot be used ({e}); the restart goes "
+                                    "ahead without it")
+
+        # design/71 section 7: a launch that opted in decides never while a wake is offered or
+        # accepted, and row 278's last checks stay last, inside the lock. A held lock holds this
+        # poll alone.
+        wake = doc.get("wake") is True
+        with transition(self.home, unusable=unusable) if wake else contextlib.nullcontext():
+            if not store.write_private_if(source, json.dumps(claimed) + "\n", lambda: current(doc)):
+                raise ValueError("launch.json changed before the interrupt")
+            if self._stop_pending() is not False or self._stopping():
+                release()
+                return None
+            if not current(claimed):
+                return None                             # another launch's record: not ours
+            return release
 
     @staticmethod
     def _guard_hold(record, many):

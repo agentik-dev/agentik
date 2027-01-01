@@ -376,6 +376,11 @@ class Reader:
         self.limits: dict | None = None      # the last rate_limits seen
         self.last_at: float | None = None    # the newest line's record time (C1)
         self.last_digits = 0
+        # design/71 section 6: the turns a refused wake began are left out of the ended turns,
+        # so they never reset the idle clock; the IDs of those counted are kept, the newest last.
+        self.skip: set = set()
+        self.ended_ids: list = []
+        self.wakes_seen: set = set()         # the tags of wakes seen as prompts in the record
 
     def read(self) -> "Reader":
         """Read the lines added since the last call. Raises Unread."""
@@ -444,8 +449,19 @@ class Reader:
                 self.window = p["model_context_window"]
         elif k in TURN_END:
             self.turn_open = False
+            tid = p.get("turn_id")
+            if isinstance(tid, str) and tid in self.skip:
+                return
             self.turns_ended += 1
             self.ended_at = _epoch(d.get("timestamp")) or time.time()
+            if isinstance(tid, str):
+                self.ended_ids = (self.ended_ids + [tid])[-64:]
+        elif k == "user_message" and isinstance(p.get("message"), str):
+            from . import codex_wake
+            text = p["message"]
+            # A wake is one whole, as the prompt hook knows it: an edited copy is the owner's.
+            if codex_wake.WAKE.match(text) and (m := codex_wake.TAG.search(text)):
+                self.wakes_seen.add(m[1])
         elif k == "token_count":
             info = p.get("info")
             if isinstance(info, dict):

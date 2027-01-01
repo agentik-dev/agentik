@@ -34,7 +34,7 @@ import os
 import re
 
 from . import answer, ask, questions, speak
-from .common import Refusal, commit_texts, held, read_text, records_of
+from .common import PartWritten, Refusal, commit_texts, held, read_text, records_of
 from .ledger import PROPOSED, TITLED, display, final_parenthetical, parse, refuse_format
 
 __all__ = ["cmd_ask", "payload", "question_of", "question_of_agy", "kept", "PER_CALL"]
@@ -203,8 +203,8 @@ def write_back(path, path_q, asked, rendered, err, ledger=True, tag=None):
             try:
                 commit_texts([(path_q, q_text)] + ([(path, l_text)] if ledger else []))
             except Refusal as exc:
-                if rewrote:
-                    raise
+                if rewrote or isinstance(exc, PartWritten):
+                    raise  # row 283 fix 1 R3: a file written in part is no text as written
                 err.write("ask: %s; the questions stay as written\n" % exc)
                 return read_text(path_q)
     return q_text
