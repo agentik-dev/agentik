@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"path/filepath"
 	"sync"
@@ -394,6 +395,7 @@ type boundShell struct {
 	load    effects.Load // nil: the breaker never opens
 	breaker Breaker
 	ledger  effects.Ledger
+	stderr  io.Writer // hears each wait begin; nil: nothing
 	stats   BreakerStats
 	tripped bool // the breaker was still open at its Max: no line starts again
 	loaded  bool // the last Run's line ran above Close x cores (D4)
@@ -408,6 +410,7 @@ type boundShell struct {
 	stopped, said string
 	ctx           context.Context
 	cancel        context.CancelFunc
+	trap          context.Context // the verb's (Effects.Ctx), ctx's parent; nil: none
 
 	mu   sync.Mutex
 	ran  int
@@ -446,9 +449,13 @@ func (b *boundShell) remaining() time.Duration {
 // newBound is the bounded shell for root: the memo under state keyed by
 // root's HEAD (no memo when the head is unknown).
 func newBound(fx effects.Effects, state, root string) *boundShell {
-	b := &boundShell{sh: fx.Shell, git: fx.Git, clock: fx.Clock, root: root, load: fx.Load, breaker: DefaultBreaker, ledger: fx.Ledger}
+	b := &boundShell{sh: fx.Shell, git: fx.Git, clock: fx.Clock, root: root, load: fx.Load, breaker: DefaultBreaker, ledger: fx.Ledger, stderr: fx.Stderr, trap: fx.Ctx}
 	b.breaker.Idle = fx.Idle
-	b.ctx, b.cancel = context.WithCancel(context.Background())
+	parent := fx.Ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	b.ctx, b.cancel = context.WithCancel(parent)
 	if b.clock == nil {
 		b.clock = effects.SystemClock{}
 	}
@@ -466,7 +473,7 @@ func (b *boundShell) Run(dir, line string, timeout time.Duration) (int, string, 
 		return b.sh.Run(dir, line, timeout)
 	}
 	b.secs = 0
-	if why, _ := b.stopReason(); why != "" { // AR34 act 2: nothing starts after the owner's stop, a memo hit neither
+	if why := b.ended(); why != "" { // AR34 act 2: nothing starts after a stop, a memo hit neither
 		b.note(outCut)
 		return -1, "", stopError(why)
 	}
@@ -476,12 +483,14 @@ func (b *boundShell) Run(dir, line string, timeout time.Duration) (int, string, 
 		return -1, "", err
 	}
 	defer unlock()
-	if why, _ := b.stopReason(); why != "" { // the owner's stop came while this line waited on the root (AR34 fix, F2): owner-stop, not budget
+	if why := b.ended(); why != "" { // the stop came while this line waited on the root (AR34 fix, F2): the stop's reason, not budget
 		b.note(outCut)
 		return -1, "", stopError(why)
 	}
 	b.loaded = false
-	if e, ok := b.memo.GetUnder(b.root, b.head, line, timeout); ok { // a measure under another limit is no answer (AR59 fix, block 2)
+	// A measure under another limit is no answer (AR59 fix, block 2); nor
+	// is an entry of the verify probe that holds none of its two answers.
+	if e, ok := b.memo.GetUnder(b.root, b.head, line, timeout); ok && (line != verifyProbe || probeAnswered(e.Exit, e.Last)) {
 		b.note(outHit) // costs nothing, so past the budget too
 		if e.Exit != effects.CutExit {
 			b.secs = e.Secs
@@ -500,7 +509,7 @@ func (b *boundShell) Run(dir, line string, timeout time.Duration) (int, string, 
 	}
 	st, ok := b.breaker.wait(b.context(), b.load, b.clock, b.recordBreaker)
 	b.stats.add(st)
-	if why, _ := b.stopReason(); why != "" { // the owner's stop ended the wait
+	if why := b.ended(); why != "" { // the stop ended the wait
 		b.note(outCut)
 		return -1, "", stopError(why)
 	}
@@ -516,10 +525,10 @@ func (b *boundShell) Run(dir, line string, timeout time.Duration) (int, string, 
 	if pre.above(b.breaker.Close) && !pre.idleRead {
 		pre.idle, pre.idleRead = b.breaker.idleShare()
 		own = true // the wait recorded nothing of this read
-		// The read takes a second or more, and the owner's stop can land
+		// The read takes a second or more, and a stop can land
 		// in it (AR47 fix; AR34 fix, F2): the line never starts, and the
 		// error is the stop's, not `budget`.
-		if why, _ := b.stopReason(); why != "" {
+		if why := b.ended(); why != "" {
 			b.note(outCut)
 			return -1, "", stopError(why)
 		}
@@ -536,7 +545,7 @@ func (b *boundShell) Run(dir, line string, timeout time.Duration) (int, string, 
 	t0 := b.clock.Now()
 	exit, last, err := b.sh.Run(dir, line, timeout)
 	took := b.clock.Now().Sub(t0).Seconds()
-	if why, _ := b.stopReason(); why != "" { // cut by the owner's stop (AR34 act 2): never judged, never stored
+	if why := b.ended(); why != "" { // cut by the stop (AR34 act 2): never judged, never stored
 		b.note(outCut)
 		return -1, "", stopError(why)
 	}
@@ -582,8 +591,10 @@ func (b *boundShell) Run(dir, line string, timeout time.Duration) (int, string, 
 		// (a red is no baseline) and never stored: the memo holds only
 		// lines neither read found loaded, so a hit is never loaded.
 		// ADV6-9: a line during which the root moved (a commit, a write) is
-		// judged here but stored under no head.
-		if !b.loaded && before != "" && b.tree() == before {
+		// judged here but stored under no head. The verify probe is kept
+		// only for its two answers, `make check` and none: any other end
+		// is no answer, so the next one runs again.
+		if answered := line != verifyProbe || probeAnswered(exit, last); answered && !b.loaded && before != "" && b.tree() == before {
 			b.memo.Put(b.root, b.head, line, MemoEntry{Exit: exit, Last: last, Status: status, Load: load, TS: ts, Limit: timeout.Seconds(), Secs: b.secs})
 		}
 	}
@@ -594,8 +605,8 @@ func (b *boundShell) Run(dir, line string, timeout time.Duration) (int, string, 
 // night's control file under `agentik-relay run` (AR34 act 2).
 var MeasurePoll = 2 * time.Second
 
-// stopError is a line the owner's stop left unrun or cut (AR34 act 2):
-// its text, the reason, is the check's last line.
+// stopError is a line the owner's stop (AR34 act 2) or the trap's signal
+// left unrun or cut: its text, the reason, is the check's last line.
 type stopError string
 
 func (e stopError) Error() string { return string(e) }
@@ -623,7 +634,19 @@ func (b *boundShell) stopReason() (string, string) {
 	return b.stopped, b.said
 }
 
-// context is the breaker wait's: done once the owner stopped the measure.
+// ended is why no line starts, or is judged, from now on: the owner's
+// stop, else the cause of the trap's end (`signal:<name>`), "" while the
+// measure goes on. The trap's groups are killed before its context ends,
+// so the context alone is read.
+func (b *boundShell) ended() string {
+	if why, _ := b.stopReason(); why != "" || b.trap == nil || b.trap.Err() == nil {
+		return why
+	}
+	return context.Cause(b.trap).Error()
+}
+
+// context is the breaker wait's: done once the owner stopped the measure
+// or the trap heard a signal.
 func (b *boundShell) context() context.Context {
 	if b.ctx == nil {
 		return context.Background()
@@ -688,9 +711,27 @@ func (b *boundShell) tree() string {
 func (b *boundShell) lastLoaded() bool { return b.loaded }
 
 // recordBreaker writes the `breaker` ledger line at an open, a close and
-// a load the idle share did not confirm.
+// a load the idle share did not confirm, and says an open on stderr.
 func (b *boundShell) recordBreaker(state string, r reading) {
+	if state == brkOpen {
+		b.breaker.sayWait(b.stderr, "", r)
+	}
 	breakerLine(b.ledger, "", state, r)
+}
+
+// sayWait tells w (nil: nobody) in one line that a wait for the load
+// begins: the load, the cores, the threshold and the longest wait, and the
+// row when a spawn waits.
+func (b Breaker) sayWait(w io.Writer, row string, r reading) {
+	if w == nil {
+		return
+	}
+	who := "relay"
+	if row != "" {
+		who += " " + row
+	}
+	fmt.Fprintf(w, "%s: waiting for the load to fall: %.2f on %d cores, above the threshold of %g (%g x the cores); at most %g minutes\n",
+		who, r.load, r.cores, b.Open*float64(r.cores), b.Open, b.Max.Minutes())
 }
 
 // The states of a `breaker` ledger line. An unconfirmed line is a load

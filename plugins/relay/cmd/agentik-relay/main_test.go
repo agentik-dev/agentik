@@ -360,7 +360,7 @@ func TestGateVerb(t *testing.T) {
 	for _, c := range sh.Calls() {
 		// verify: auto is probed on main, once (ADV6-10); every line runs in
 		// a fresh tree under the state root's gate/ (AR17A act 1).
-		if !strings.Contains(c, "/agentik-relay/gate/fresh-") && c != top+": make -n check >/dev/null 2>&1" {
+		if !strings.Contains(c, "/agentik-relay/gate/fresh-") && !(strings.HasPrefix(c, top+": ") && strings.Contains(c, "LC_ALL=C make -n MAKEFLAGS=n check")) {
 			t.Fatalf("an acceptance line ran outside the row's worktree: %s", c)
 		}
 	}
