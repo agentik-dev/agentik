@@ -1,4 +1,5 @@
 """Auggie model and usage policy for the standalone harness."""
+import errno
 import json
 import os
 import re
@@ -68,16 +69,74 @@ def payload_tokens(payload):
     return _count(payload.get("usage"))
 
 
+def _line_count(doc):
+    """One line's count: `message.usage.totalTokens`, as Auggie 1.3.1 writes it, else the older shapes.
+    `message.detailedContextUsage` is an estimate by part and never the count."""
+    message = doc.get("message")
+    usage = message.get("usage") if isinstance(message, dict) else None
+    total = usage.get("totalTokens") if isinstance(usage, dict) else None
+    if type(total) is int and 0 <= total <= 2**53:
+        return total
+    return _count(doc.get("usage"))
+
+
+def _open_log(root, folder, name):
+    """`name` in one folder of the open folder `root`. A folder that is a link, or whose name no file
+    system takes, counts as absent; a log that is a link raises another error."""
+    try:
+        at = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENAMETOOLONG):
+            raise FileNotFoundError(errno.ENOENT, "no such session folder") from None
+        raise
+    try:
+        return os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=at)
+    finally:
+        os.close(at)
+
+
+def _folders_with(root, name):
+    """The folders directly in `root` that hold a regular file `name`, two at most. No link counts."""
+    found = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            try:
+                if (entry.is_dir(follow_symlinks=False) and stat.S_ISREG(os.stat(
+                        os.path.join(entry.name, name), dir_fd=root, follow_symlinks=False).st_mode)):
+                    found.append(entry.name)
+            except OSError:
+                continue
+            if len(found) > 1:
+                break
+    return found
+
+
 def log_reading(workspace, sid, env):
-    """Newest valid usage and an absence reason. Read at most 256 KiB plus a delimiter."""
+    """Newest valid usage and an absence reason. Read at most 256 KiB plus a delimiter.
+
+    Auggie 1.3.1 names a session's folder by its workspace: `--`, the path without its first `/` and
+    with `-` for each other one, `--`. How it writes any other character, and which spelling of the
+    path it takes, is not known, so the one folder that holds this conversation's log is next."""
     if not workspace or not isinstance(sid, str) or not valid_conversation_id(sid):
         return None, "session path unavailable"
-    folder = os.path.abspath(workspace).replace(os.sep, "-")
-    path = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".augment",
-                        "sessions-v2", folder, sid + ".jsonl")
+    folder = "--%s--" % os.path.abspath(workspace)[1:].replace(os.sep, "-")
+    path = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".augment", "sessions-v2")
+    name = sid + ".jsonl"
     limit = 262144
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        root = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fd = _open_log(root, folder, name)
+            except FileNotFoundError:
+                found = _folders_with(root, name)
+                if len(found) > 1:
+                    return None, "more than one session log"
+                if not found:
+                    raise
+                fd = _open_log(root, found[0], name)
+        finally:
+            os.close(root)
         with os.fdopen(fd, "rb") as f:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -97,7 +156,7 @@ def log_reading(workspace, sid, env):
         except (ValueError, RecursionError, OverflowError):
             continue
         if isinstance(doc, dict):
-            tokens = _count(doc.get("usage"))
+            tokens = _line_count(doc)
             if tokens is not None:
                 return tokens, None
     return None, "invalid session log" if st.st_size else "empty session log"

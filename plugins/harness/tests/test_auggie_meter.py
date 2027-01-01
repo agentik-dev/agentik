@@ -1,4 +1,5 @@
-"""Synthetic measurements through the same commands the three hosts use."""
+"""Synthetic measurements through the same commands the three hosts use. Auggie's event, ids and log are
+as Auggie 1.3.1 has them; a model or a count in its payload guards a reader that stays."""
 import io
 import json
 import os
@@ -6,11 +7,13 @@ from pathlib import Path
 import runpy
 from unittest import mock
 
+from agentik_harness import auggie_meter
 from agentik_harness.agy_assets import auggie_rules_markdown
 from agentik_harness.auggie_session import AuggieAdapter
 from agentik_harness.hooks import handle_auggie_hook_event
 from agentik_harness.session_loop import SessionSupervisor
 from agentik_harness.yaml_lite import load_merged_preferences
+from tests import _auggie_host
 from tests.test_harness import HarnessBase
 
 
@@ -26,8 +29,8 @@ class MeterTest(HarnessBase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.repo)
         self.sid = "work.1"
-        self.payload = dict(session_id=self.sid, cwd=self.repo)
-        self.folder = Path(self.home) / ".augment/sessions-v2" / self.repo.replace("/", "-")
+        self.payload = _auggie_host.payload(self.repo, self.sid)
+        self.folder = _auggie_host.folder(self.home, self.repo)
         self.folder.mkdir(parents=True)
         self.log = self.folder / (self.sid + ".jsonl")
         self.cache = Path(self.state) / "agentik-harness/statusline/auggie-work.1.json"
@@ -39,7 +42,9 @@ class MeterTest(HarnessBase):
         self.assertEqual(len(out.splitlines()), 1)
         return out.rstrip()
 
-    def auggie(self, event="UserPromptSubmit", **fields):
+    def auggie(self, event="PromptSubmit", total=None, **fields):
+        if total is not None:
+            self.log.write_text(_auggie_host.line(total))
         return json.loads(self.command(dict(self.payload, **fields), "hook", "--host", "auggie", event))
 
     def check_line(self, line, tokens, ceiling, pct):
@@ -66,14 +71,13 @@ class MeterTest(HarnessBase):
     def test_percent_is_not_a_count_and_legacy_display_is_not_a_model_id(self):
         self.write(str(self.cache), json.dumps(dict(self.payload, workspace=self.repo,
                    model="Claude Sonnet [1m]", estimated_tokens=139999, mark="RESPAWN")))
-        self.log.write_text('{"usage":{"total_tokens":1400}}')
-        reply = self.auggie(context_window={"used_percentage": 99, "context_window_size": 200000})
+        reply = self.auggie(total=1400, context_window={"used_percentage": 99, "context_window_size": 200000})
         self.check_line(reply["systemMessage"], 1400, 140000, 1)
         self.assertNotIn("hookSpecificOutput", reply)
 
     def test_log_errors_no_stale_meter_or_estimate(self):
         other = self.folder / "other.jsonl"
-        other.write_text('{"usage":{"total_tokens":130000}}\n' + " " * 600000)
+        other.write_text(_auggie_host.line(130000) + " " * 600000)
         for data, reason in ((None, "missing"), ("", "empty"), ("broken\n", "invalid")):
             if data is not None:
                 self.log.write_text(data)
@@ -93,7 +97,7 @@ class MeterTest(HarnessBase):
                 reply = self.auggie(usage={"input_tokens": bad, "output_tokens": 130000})
                 self.assertNotIn("[meter:", reply["systemMessage"])
                 self.assertNotIn("hookSpecificOutput", reply)
-        record = '{"usage":{"total_tokens":130000}}\n'.ljust(262144)
+        record = _auggie_host.line(130000).ljust(262144)
         self.log.write_text("junk" + record)
         self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         self.log.write_text("junk\n" + record)
@@ -101,17 +105,17 @@ class MeterTest(HarnessBase):
 
     def test_session_path_is_exact(self):
         other = self.folder / "other.jsonl"
-        other.write_text('{"usage":{"total_tokens":130000}}\n')
+        other.write_text(_auggie_host.line(130000))
         self.log.symlink_to(other)
         self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         self.log.unlink()
         with mock.patch.dict(os.environ, AUGMENT_SESSION_ID="other"):
-            self.check_line(self.auggie(session_id=None)["systemMessage"], 130000, 140000, 93)
+            self.check_line(self.auggie(conversation_id=None)["systemMessage"], 130000, 140000, 93)
             self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         os.mkfifo(self.log)
         self.assertNotIn("[meter:", self.auggie()["systemMessage"])
         for sid in ("../other", ".other", None, 123):
-            self.assertNotIn("[meter:", self.auggie(session_id=sid)["systemMessage"])
+            self.assertNotIn("[meter:", self.auggie(conversation_id=sid)["systemMessage"])
 
     def launch(self):
         adapter = AuggieAdapter([])
@@ -171,16 +175,16 @@ class MeterTest(HarnessBase):
     def test_launch_model_requires_matching_workspace_generation_and_session(self):
         adapter = self.launch()
         self.auggie("SessionStart", model="sonnet")
-        for fields, env in (({"session_id": "other"}, {}), ({"cwd": self.tmp}, {}),
+        for fields, env in (({"conversation_id": "other"}, {}), ({"cwd": self.tmp}, {}),
                             ({}, {"AGENTIK_LAUNCH_ID": "other"})):
             with self.subTest(fields=fields, env=env), mock.patch.dict(os.environ, env):
                 self.auggie(model="opus[1m]", **fields)
-        reply = self.auggie("Stop", usage={"total_tokens": 170000})
+        reply = self.auggie("Stop", total=170000)
         self.check_line(reply["systemMessage"], 170000, 180000, 94)
         self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
         self.assertEqual(adapter.successor(os.environ)[2]["model_id"], "sonnet")
         self.launch()
-        fresh = self.auggie("SessionStart", usage={"total_tokens": 14000})
+        fresh = self.auggie("SessionStart", total=14000)
         self.check_line(fresh["systemMessage"], 14000, 140000, 10)
 
     def test_cache_failure_never_drives_supervised_stop(self):
@@ -188,7 +192,8 @@ class MeterTest(HarnessBase):
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
         adapter.prepare(sup)
         env = sup.child_env()
-        self.auggie(usage={"total_tokens": 130000})
+        self.auggie(total=130000)
+        self.log.unlink()
         replace = os.replace
 
         def fail_cache(src, dst):
@@ -202,7 +207,7 @@ class MeterTest(HarnessBase):
                 self.assertNotIn("hookSpecificOutput", reply)
                 self.assertNotIn("RESPAWN", reply["systemMessage"])
             self.cache.write_text('{"mark":"OK"}')
-            self.log.write_text('{"usage":{"total_tokens":126000}}\n')
+            self.log.write_text(_auggie_host.line(126000))
             reply = handle_auggie_hook_event("Stop", self.payload, env)
             self.check_line(reply["systemMessage"], 126000, 140000, 90)
             self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
@@ -225,7 +230,7 @@ class MeterTest(HarnessBase):
             fields = {"model": model} if model else {}
             self.check_line(self.auggie(usage=usage, **fields)["systemMessage"], 90000, ceiling, pct)
         self.auggie(modelName="sonnet[1m]")
-        self.check_line(self.auggie(session_id="auggie-" + self.sid, usage=usage)["systemMessage"],
+        self.check_line(self.auggie(conversation_id="auggie-" + self.sid, usage=usage)["systemMessage"],
                         90000, 140000, 64)
         self.check_line(self.auggie(usage=usage)["systemMessage"], 90000, 400000, 23)
 
@@ -255,8 +260,10 @@ class MeterTest(HarnessBase):
                 self.assertIsNone(setting["source"]["path"])
             rules = auggie_rules_markdown(load_merged_preferences(cwd=self.repo)[0])
             self.assertIn(format(value, ",") if path else "model", rules)
+            self.assertIn("session log", rules)
+            self.assertLess(len(rules.encode()), 2048)
             if source == "user":
-                reply = self.auggie(model="fable", usage={"total_tokens": 84000})
+                reply = self.auggie(model="fable", total=84000)
                 self.check_line(reply["systemMessage"], 84000, 140000, 60)
                 self.assertIn("RESPAWN", reply["hookSpecificOutput"]["additionalContext"])
 
@@ -264,7 +271,7 @@ class MeterTest(HarnessBase):
         for bad in ("0", "-1", "true", "1.2", '"123"', "null"):
             self.write(os.path.join(self.repo, ".agentik/config.yaml"),
                        "context:\n  auggie_ceiling_tokens: %s\n" % bad)
-            reply = self.auggie(model="sonnet", usage={"total_tokens": 90000})
+            reply = self.auggie(model="sonnet", total=90000)
             self.check_line(reply["systemMessage"], 90000, 180000, 50)
 
     def test_status_commands_near_checkpoint(self):
@@ -305,3 +312,191 @@ class MeterTest(HarnessBase):
         step = reply["injectSteps"][0]["systemMessage"]
         self.check_line(step["metadata"]["user_markdown"], 175000, 350000, 50)
         self.assertEqual(step["systemMessage"], "")
+
+
+class LogPlaceTest(HarnessBase):
+    """Where the log stands: the folder as the host names it, then the one folder that holds it."""
+    SID = _auggie_host.SID
+
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.home) / ".augment/sessions-v2"
+        self.named = _auggie_host.folder(self.home, self.repo)
+
+    def put(self, folder, total, name=SID + ".jsonl"):
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_text(_auggie_host.line(total))
+        return path
+
+    def read(self, workspace=None, sid=SID):
+        return auggie_meter.log_reading(workspace or self.repo, sid, os.environ)
+
+    def test_the_folder_as_the_host_names_it(self):
+        self.assertEqual(self.read(), (None, "missing session log"))
+        self.assertEqual(_auggie_host.folder("/h", "/tmp/x1/y").name, "--tmp-x1-y--")
+        self.put(self.root / "--other--", 9)
+        self.put(self.named, 7)
+        self.assertEqual(self.read(), (7, None))
+
+    def test_a_folder_spelled_in_a_way_not_seen_yet(self):
+        for at, name in enumerate(("--work-a_b--", "--work-caf\u00e9 1.2--", "0f3a", self.repo.replace("/", "-"))):
+            with self.subTest(name=name):
+                sid = "spelled-%d" % at
+                path = self.put(self.root / name, 11 + at, sid + ".jsonl")
+                self.assertEqual(self.read(sid=sid), (11 + at, None))
+                path.write_text("x" * 262144 + "\n" + path.read_text())
+                self.assertEqual(self.read(sid=sid), (11 + at, None))
+                path.write_text(path.read_text() + "x" * 262144)
+                self.assertEqual(self.read(sid=sid), (None, "invalid session log"))
+        # A path too long for one folder's name cannot be spelled as the host spells a short one.
+        self.put(self.root / "--short--", 5)
+        self.assertEqual(self.read("/" + "/".join(["long-folder-name"] * 20)), (5, None))
+
+    def test_more_than_one_folder_gives_no_reading(self):
+        for name in (self.repo.replace("/", "-"), "--other--"):
+            self.put(self.root / name, 8)
+        self.assertEqual(self.read(), (None, "more than one session log"))
+        self.put(self.named, 7)
+        self.assertEqual(self.read(), (7, None))
+
+    def test_never_a_link_and_never_outside(self):
+        outside = self.put(Path(self.tmp) / "elsewhere", 6)
+        self.root.mkdir(parents=True)
+        for folder in (self.named, self.root / "--other--"):
+            with self.subTest(folder=folder.name, link="folder"):
+                folder.symlink_to(outside.parent)
+                self.assertEqual(self.read(), (None, "missing session log"))
+                folder.unlink()
+        other = self.root / "--other--"
+        other.mkdir()
+        link = other / outside.name
+        link.symlink_to(outside)
+        self.assertEqual(self.read(), (None, "missing session log"))
+        link.unlink()
+        os.mkfifo(link)
+        self.assertEqual(self.read(), (None, "missing session log"))
+        self.named.mkdir()
+        (self.named / outside.name).symlink_to(outside)
+        self.assertEqual(self.read(), (None, "unreadable session log"))
+        (self.named / outside.name).unlink()
+        # Neither a file of the root nor one deeper than a session folder is a session's log.
+        self.put(self.root, 4)
+        self.put(other / "deeper", 4)
+        self.assertEqual(self.read(), (None, "missing session log"))
+        # A link beside the real folder makes no second log.
+        self.put(self.root / "--real--", 3)
+        (self.root / "--alias--").symlink_to(self.root / "--real--")
+        self.assertEqual(self.read(), (3, None))
+
+
+class LogCountTest(HarnessBase):
+    """Which line of the log gives the count, and which number of it."""
+
+    def read(self, *lines):
+        path = _auggie_host.write_log(self.home, self.repo, 0)
+        path.write_text("".join(text if text.endswith("\n") else text + "\n" for text in lines))
+        return auggie_meter.log_reading(self.repo, _auggie_host.SID, os.environ)
+
+    def test_the_newest_valid_count(self):
+        line = _auggie_host.line
+        asked = json.dumps({"message": {"role": "user", "content": "x"}})
+        detail = json.dumps({"message": {"detailedContextUsage": {"chatHistoryTokens": 12}}})
+        for lines, tokens in (((line(6675),), 6675),
+                              ((line(100), line(6675), asked, detail, "broken"), 6675),
+                              ((line(6675), line(20)), 20),
+                              ((line(6675), line(0)), 0),
+                              # The shapes read before, alone and in one file with the host's own.
+                              (('{"usage":{"total_tokens":30}}',), 30),
+                              (('{"usage":{"input_tokens":3,"output_tokens":4}}',), 7),
+                              ((line(6675), '{"usage":{"total_tokens":30}}'), 30),
+                              (('{"usage":{"total_tokens":30}}', line(6675)), 6675)):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.read(*lines), (tokens, None))
+
+    def test_an_invalid_count_is_passed_over(self):
+        for bad in (True, None, "6675", -1, 6675.0, 2**53 + 1, [6675], {"n": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.read(_auggie_host.line(bad)), (None, "invalid session log"))
+                self.assertEqual(self.read(_auggie_host.line(41), _auggie_host.line(bad)), (41, None))
+        for message in (None, "text", ["usage"], {"usage": None}, {"usage": 5}, {"usage": {}},
+                        {"usage": {"total_tokens": 5}}, {"totalTokens": 5}):
+            with self.subTest(message=message):
+                self.assertEqual(self.read(json.dumps({"message": message})), (None, "invalid session log"))
+
+
+class HostMeterTest(HarnessBase):
+    """What follows from the log's count, through the hook command and in the host's own shapes."""
+    SID = _auggie_host.SID
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        self.cache = Path(self.state) / ("agentik-harness/statusline/auggie-%s.json" % self.SID)
+
+    def hook(self, event, total=None, **fields):
+        if total is not None:
+            _auggie_host.write_log(self.home, self.repo, total)
+        if event == "PromptSubmit":
+            fields.setdefault("user_prompt", "Name the next step.")
+        sent = json.dumps(_auggie_host.payload(self.repo, **fields))
+        with mock.patch("sys.stdin", io.StringIO(sent)):
+            rc, out, err = self.run_cli("hook", "--host", "auggie", event)
+        self.assertEqual(rc, 0, err)
+        return json.loads(out)
+
+    def launch(self):
+        adapter = AuggieAdapter([])
+        supervisor = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.prepare(supervisor)
+        os.environ.update(supervisor.child_env())
+
+    def test_the_line_shows_the_numeric_meter(self):
+        self.assertIn("missing session log", self.hook("SessionStart")["systemMessage"])
+        for supervised in (False, True):
+            with self.subTest(supervised=supervised), mock.patch.dict(os.environ):
+                if supervised:
+                    self.launch()
+                for event in ("SessionStart", "PromptSubmit", "Stop"):
+                    reply = self.hook(event, 6675)
+                    self.assertIn("[meter: 6675 / 140000 (5%)]", reply["systemMessage"])
+                    self.assertNotIn("hookSpecificOutput", reply)
+                    self.assertEqual(json.loads(self.cache.read_text())["estimated_tokens"], 6675)
+
+    def test_the_marks_at_the_settings_percentages(self):
+        for config, steps in ((None, ((111999, None), (112000, "CHECKPOINT"), (125999, "CHECKPOINT"),
+                                      (126000, "RESPAWN"))),
+                              ("context:\n  checkpoint_pct: 0.4\n  respawn_pct: 0.6\n",
+                               ((55999, None), (56000, "CHECKPOINT"), (83999, "CHECKPOINT"),
+                                (84000, "RESPAWN")))):
+            if config:
+                self.write(os.path.join(self.repo, ".agentik/config.yaml"), config)
+            for total, mark in steps:
+                for event in ("SessionStart", "PromptSubmit"):
+                    with self.subTest(config=config, total=total, event=event):
+                        reply = self.hook(event, total)
+                        self.assertIn("[meter: %d / 140000" % total, reply["systemMessage"])
+                        self.assertEqual(json.loads(self.cache.read_text())["mark"], mark or "OK")
+                        if mark is None:
+                            self.assertNotIn("hookSpecificOutput", reply)
+                            continue
+                        self.assertIn(mark, reply["systemMessage"])
+                        self.assertEqual(reply["hookSpecificOutput"]["hookEventName"], event)
+                        self.assertIn("reached " + mark, reply["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_helper_writes_no_reading(self):
+        for supervised in (False, True):
+            for child, role in (({"agent_id": "helper"}, "driver"), ({"parent_session_id": self.SID}, "driver"),
+                                ({}, "worker")):
+                with self.subTest(supervised=supervised, child=child, role=role), mock.patch.dict(os.environ):
+                    if supervised:
+                        self.launch()
+                    self.hook("PromptSubmit", 6675)
+                    before = self.cache.read_bytes()
+                    os.environ["AGENTIK_ROLE"] = role
+                    for event in ("SessionStart", "PromptSubmit", "Stop"):
+                        reply = self.hook(event, 139999, **child)
+                        self.assertNotIn("[meter:", reply["systemMessage"])
+                        self.assertNotIn("hookSpecificOutput", reply)
+                    self.assertEqual(self.cache.read_bytes(), before)

@@ -34,7 +34,7 @@ Session can launch Codex through `agentik session run --harness codex`. Preview 
 | --- | --- | --- | --- |
 | Claude Code (`claude`) | `claude` or `agentik session start` / `run` as before | `session@agentik`, `decisions@agentik`, `respeak@agentik`, `observer@agentik`, `agents@agentik` | Preserves your installed Claude setup, wires the unified single-line `statusLine` bar into `~/.claude/settings.json`, and shares `~/.config/agentik/preferences.yaml`, `.agentik/vocabulary.yaml`, and dual-rendered `CLAUDE.md` + `AGENTS.md` |
 | Antigravity (`agy`) | `agentik harness session` (in-tab `RESPAWN`), `agy`, or the editor | `~/.gemini/config/plugins/agentik-agy/` (`plugin.json`, root `hooks.json`, `rules/AGENTS.md`, five skills) | Hook dispatcher (`hook`), unified single-line `statusline`, live 5h/weekly quota pacing (`band`), 350K context metering, `ask --format agy`, and non-compacting charter `respawn` |
-| Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, `.augment/commands/agentik-*.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) and edit guards (`PreToolUse`), and meters the 140K context ceiling |
+| Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, `.augment/commands/agentik-*.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `PromptSubmit`, `Stop`) and edit guards (`PreToolUse`), and meters the 140K context ceiling |
 
 Nothing requires two hosts to run in the same checkout at the same time.
 Shared project files carry instructions and decisions across hosts. Check which files the target host loads and verify the next action before switching. A host conversation and its restart state belong to its launcher.
@@ -82,7 +82,7 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `run-bounded [--max-bytes N] [--head N] [--tail N] [--label L] -- CMD...` | runs a noisy command, spills its merged output to a log, and prints at most 4,096 B, keeping the command's exit code | `sessions/<cid>/logs/<step>-<slug>.log` (0600) |
 | `session [--host auto\|agy\|claude\|auggie] [--exec] [--auto-rotate] [--headless] [--quiet-seconds N] [--max-rotations N] [--agy BIN] [-- HOST-ARGS]` | launches the configured host session (`--host`, `$AGENTIK_HOST`, or `defaults.host`); on `agy`, re-attaches in the same tab to `agy -r <successor_cid>` after a `RESPAWN` handover (`/exit`, `--auto-rotate`, or `--exec`), and on `claude` delegates to `agentik-session run` or `claude` | `launches/<launch_id>.json` |
 | `statusline [--host auto\|agy\|claude\|auggie] [--no-color]` | renders the unified single-line TUI status bar across Antigravity, Claude Code, and Auggie from `stdin` JSON | `sessions/<cid>/meter.json` (`agy`) or `statusline/` (`auggie`) |
-| `hook [--host auto\|agy\|auggie] <SessionStart\|UserPromptSubmit\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity and Auggie lifecycle hook handler reading JSON on `stdin` and emitting JSON on `stdout` | `sessions/<cid>/meter.json` or `statusline/` |
+| `hook [--host auto\|agy\|auggie] <SessionStart\|PromptSubmit\|UserPromptSubmit\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity and Auggie lifecycle hook handler reading JSON on `stdin` and emitting JSON on `stdout`; `UserPromptSubmit` is read as Auggie's `PromptSubmit` | `sessions/<cid>/meter.json` or `statusline/` |
 | `describe --json \| describe config --json [KEY] \| describe sources --json` | emits `agentik.describe/1`, `agentik.config/1`, or `agentik.sources/1` | nothing |
 | `install-cli [--prefix P] [--force]` | freezes `plugin/lib/` and writes `agentik-harness` and `agentik` under `P/bin` (default `~/.local`) | `P/share/agentik-harness/` and `P/bin/` |
 
@@ -217,7 +217,9 @@ On 1M Antigravity context windows, `agentik-harness` enforces a `350,000`-token 
 - `rules/AGENTS.md`: the concise operating contract compiled from your active `preferences.yaml` numbers.
 - `skills/{cli-ux,decisions,respeak,session,unattended}/SKILL.md` and `skills/unattended/scripts/orchestrate.py`: progressive-disclosure runbooks plus a `run_workflow` script that checks `agentik-harness band --json --refresh` before each packet.
 
-For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `CLAUDE.md` (keeping the generated block synchronized and listed in `.claude/edit-gates`) and, under `--host auggie`, writes `.augment/rules/agentik.md` and the `.augment/commands/agentik-*.md` slash commands. The harness owns these files: `sync` rewrites an edited copy.
+For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `CLAUDE.md` (keeping the generated block synchronized and listed in `.claude/edit-gates`) and, under `--host auggie`, writes `.augment/rules/agentik.md` and the `.augment/commands/agentik-*.md` slash commands. The harness owns these files: `sync` rewrites an edited copy. `sync` registers Auggie's hooks in `~/.augment/settings.json`, the prompt's under `PromptSubmit`, and takes out its own entry under `UserPromptSubmit`, which Auggie never runs. Entries of others stay as they are.
+
+Auggie's hook payload holds no token count. The `ctx` field takes it from the newest valid `message.usage.totalTokens` of the conversation's log in `~/.augment/sessions-v2/`. With no reading, the field names the reason, such as `missing session log` or `more than one session log`.
 
 ## Tests
 

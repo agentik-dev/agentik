@@ -480,6 +480,7 @@ def build_parser():
         "event",
         choices=(
             "SessionStart",
+            "PromptSubmit",
             "UserPromptSubmit",
             "PreInvocation",
             "PostInvocation",
@@ -487,6 +488,8 @@ def build_parser():
             "PostToolUse",
             "Stop",
         ),
+        help="the host's event; Auggie's prompt event is PromptSubmit, and UserPromptSubmit, which an "
+             "older sync registered, is read as the same one",
     )
 
     p_rb = subs.add_parser(
