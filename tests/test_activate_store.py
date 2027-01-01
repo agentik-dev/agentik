@@ -665,6 +665,61 @@ class Store(unittest.TestCase):
         self.assertEqual(self.m.db.version(self.db), 3)
         self.assertIsNone(self.m.activation.hold(os.environ, explicit=True))
 
+    def test_another_schema_two_store_after_an_activation(self):
+        """Not the copy the activation saved: a rollback refuses it, so the words name another way,
+        by the clients beside it."""
+        self.make_store()
+        self.a.forward()
+        good = self.journal.read_bytes()
+        for name, version in (("another store", 3), ("a row since", 3), ("no backup", 3),
+                              ("schema 2 clients", 2)):
+            with self.subTest(name):
+                self.journal.write_bytes(good)
+                for end in ("", "-wal", "-shm"):
+                    Path(str(self.db) + end).unlink(missing_ok=True)
+                copy = self.bak.read_bytes()
+                if name in ("a row since", "no backup"):
+                    self.db.write_bytes(copy)
+                else:
+                    old.open(self.db).close()
+                if name == "no backup":
+                    self.bak.rename(self.bak.with_suffix(".away"))
+                else:
+                    with contextlib.closing(old.open(self.db)) as c:
+                        c.execute("INSERT INTO gate_jobs(job_id,state) VALUES ('other copy','exit')")
+                with contextlib.closing(old.open(self.db)) as c:
+                    rows = self.m.db.digest(c)
+                self.older_launchers()
+                for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
+                    write(lib / self.m.LIBRARY, "SCHEMA_VERSION = %d\n" % version)
+                    write(lib / "_vendor/agentik_core/activation.py", "")
+                words = self.m.activation.hold(os.environ, explicit=True)
+                self.assertNotIn("--rollback", words)
+                if version == 3:
+                    self.assertIn("move %s aside with its -wal and -shm" % self.db, words)
+                    moved = str(self.db) + ".aside"
+                    for end in ("", "-wal", "-shm"):
+                        Path(moved + end).unlink(missing_ok=True)
+                        if os.path.lexists(str(self.db) + end):
+                            os.replace(str(self.db) + end, moved + end)
+                    self.m.activation.require(os.environ, explicit=True)
+                    with contextlib.closing(old.open(moved)) as c:
+                        self.assertEqual(self.m.db.digest(c), rows)
+                    self.m.db.open(self.db, create=True).close()        # the next import's store
+                else:
+                    self.assertIn("move %s aside" % self.bak, words)
+                    self.assertIn("then run scripts/activate-store", words)
+                    self.bak.rename(self.bak.with_suffix(".away"))
+                    (self.bin / "akt").unlink()     # the fixture's launch makes it anew
+                    self.a.record = {"marks": []}
+                    self.a.forward()
+                    self.assertEqual(self.m.db.version(self.db), 3)
+                    self.assertEqual(self.data()["backup_digest"], rows)
+                self.assertIsNone(self.m.activation.hold(os.environ, explicit=True))
+                away = self.bak.with_suffix(".away")
+                if away.exists():
+                    away.replace(self.bak)
+
     def test_a_schema_three_store_is_an_installs_to_take_over(self):
         self.db.parent.mkdir(parents=True)
         self.m.db.open(self.db, create=True).close()

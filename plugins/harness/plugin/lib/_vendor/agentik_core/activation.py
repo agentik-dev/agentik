@@ -312,21 +312,37 @@ def _aside(path):
     return "move %s aside with its -wal and -shm" % path
 
 
+def _own_backup(path, record):
+    """Whether the schema 2 store is the copy its activation saved, the one a rollback takes back."""
+    from . import state_db
+    saved = record.get("previous") == 2 and record.get("backup_digest")
+    if not saved or not os.path.isfile(path + ".pre-schema3.bak"):
+        return False
+    try:
+        with state_db._observe(path) as conn:
+            return state_db.digest(conn) == saved
+    except (state_db.StateError, state_db.sqlite3.Error, OSError):
+        return False
+
+
 def old_store_way(env, record=None):
     """How a schema 2 store moves, by what is installed beside it."""
-    if record and record.get("previous") == 2:
+    path = store_path(env)
+    if record and _own_backup(path, record):
         return "run scripts/activate-store --rollback, then scripts/activate-store"
     ahead = [c for c in clients(env) if c[2] >= 3
              and (c[0].startswith("session@") or os.path.basename(c[0]) in CLIENTS)]
     if not ahead:
-        return "stop its writers, then run scripts/activate-store from a clean release checkout"
+        backup = path + ".pre-schema3.bak"      # an activation writes its own, and replaces none
+        return ("%sstop its writers, then run scripts/activate-store from a clean release checkout"
+                % ("move %s aside, " % backup if os.path.lexists(backup) else ""))
     # A schema 3 client from before the activation moves the store at its first write.
     for name, lib, _ in ahead:
         if (os.path.basename(name) == "agentik-harness"
                 and not (Path(lib) / "_vendor/agentik_core/activation.py").exists()):
             return "run `agentik work import-rows`, which moves it, then run install-cli again"
     return ("the installed clients are past it, so %s, put the schema 3 store back if you have it, "
-            "then run install-cli again" % _aside(store_path(env)))
+            "then run install-cli again" % _aside(path))
 
 
 def _judge(env, explicit):
