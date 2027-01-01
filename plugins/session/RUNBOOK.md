@@ -60,7 +60,8 @@ resolves to deny, even though Claude Code still reports success. Read section
    fails on a launcher whose tree is gone. A failed check names itself and exits 1. An
    unknown result exits 3 if no check failed.
    Its last rows read the instruction files (section "The instruction files a session
-   loaded"), and none of them fails.
+   loaded"), and none of them fails; after them, `hooks-start` is there only where the plugin's
+   hooks cannot start, and it fails (section "When the guards cannot run").
 
 Until the hooks fire, `agentik session status` and `budget` have no samples
 and say so.
@@ -84,6 +85,31 @@ it on. While it is on, the doctor warns and SessionStart's `systemMessage` says 
 launcher's code is this version or later. Mixed versions are the cost, as before this plugin
 held its code. It cannot fix the shim itself, nor the mod, whose failure is a debug line. It has
 not yet run under a real session.
+
+### When the guards cannot run
+
+A hook whose tool cannot start runs no guard. That is so where the plugin has no launcher that
+runs, where `lib/agentik-tool.conf` cannot be read or has whitespace or a CR around a line, where
+the runner `lib/agentik-session` is gone, and where `CLAUDE_PLUGIN_ROOT` is empty. Then:
+
+- `SessionStart` prints a `systemMessage`: the guards are not running, why, and the command
+  `agentik session doctor`.
+- `PreToolUse` denies `Bash`, `Edit`, `Write`, `MultiEdit`, `Agent`, `Task` and `Workflow`, at
+  exit 0 with a `permissionDecision` of `deny`, and a call whose `tool_name` it cannot read.
+  Every other tool passes, `Read` among them.
+- Every other event exits 0 in silence.
+
+The way out is the terminal: `agentik session doctor` runs the installed CLI, another tree, and
+its `hooks-start` row names the fault. Reinstall the plugin, then restart Claude Code. With
+`CLAUDE_PLUGIN_ROOT` empty the plugin is whole and the row is absent: restart Claude Code.
+
+On a machine with no Python that starts, the doctor cannot run either, so a hook exits 0 there:
+`SessionStart` says so, and no call is denied.
+
+Where the guards do run, a call they cannot judge is denied too. A rule that raises denies
+`Bash`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Agent`, `Task` and `Workflow`, the rule
+named. A `PreToolUse` payload that is empty, is not JSON, is nested too deep or is no JSON object
+is denied whatever its tool.
 
 ### The instruction files a session loaded
 
