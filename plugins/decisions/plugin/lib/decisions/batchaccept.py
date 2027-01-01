@@ -37,7 +37,7 @@ import subprocess
 
 from . import adrlog, format2, recover
 from . import common
-from .common import Refusal, commit_texts, read_text, records_of
+from .common import PartWritten, Refusal, commit_texts, read_text, records_of
 from .ledger import display, format_of, where
 
 __all__ = ["Target", "accept_arg", "is_batch", "digest", "cmd_accept_batch"]
@@ -275,7 +275,9 @@ def _again(resolved, date, previewed):
 def _write(planned, source, date, err, burn=None):
     """R5: every ledger's texts made before the first write; then each ledger written as
     `accept` writes one, all its texts or none, and its drafts removed. A failure after a
-    first ledger names those written and those not. [(path, batch, staged, warnings)]."""
+    first ledger names those written and those not; one whose rollback failed part-way (row
+    283 fix 1 R2) is named as written in part, with what its Refusal said, and never as not
+    written. [(path, batch, staged, warnings)]."""
     made = []
     for target, path, batch in planned:
         warnings = format2.preference_warnings(path, format2.batch_adrs(batch), VERB)
@@ -291,11 +293,18 @@ def _write(planned, source, date, err, burn=None):
         except (Refusal, OSError) as exc:
             said = str(exc)
             said = said[len(VERB) + 2:] if said.startswith(VERB + ": ") else said
+            done = ", ".join(t.ledger for t, _p, _b, _s, _w in written)
+            if isinstance(exc, PartWritten):
+                if not written:
+                    raise PartWritten("accept: %s: %s" % (target.ledger, said)) from exc
+                after = ", ".join(found[0].ledger for found in made[k + 1:])
+                raise PartWritten("accept: wrote %s; written in part: %s (%s)%s" % (
+                    done, target.ledger, said, "; not written: " + after if after else "")
+                ) from exc
             if not written:
                 raise Refusal("accept: %s: %s; nothing written" % (target.ledger, said)) from exc
             raise Refusal("accept: wrote %s; not written: %s (%s: %s)" % (
-                ", ".join(t.ledger for t, _p, _b, _s, _w in written),
-                ", ".join(found[0].ledger for found in made[k:]), target.ledger, said)) from exc
+                done, ", ".join(found[0].ledger for found in made[k:]), target.ledger, said)) from exc
         written.append((target, path, batch, staged, warnings))
     return written
 
