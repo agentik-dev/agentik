@@ -67,7 +67,7 @@ SUMMARIES = {
     "posture": "What the budget guard does at a ceiling: off, signal, ask or deny.",
     "helpers.wait": "A helper's second wait on one job, or long sleep: allow, say or refuse.",
     "helpers.fable": "Whether a session below Fable may start a read-only Fable reviewer: off or review.",
-    "helpers.fable_max": "The Fable reviewers one session may start in its life under review.",
+    "helpers.fable_max": "The Fable reviewers one session, or one chain a day, may start under review.",
     "helpers.heavy": "Command patterns a helper is told to queue through the gate, not run.",
     "helpers.heavy_read": "The tellings of the tree's log read clean; from 20, a listed run is refused.",
     "lines.wake": "Whether a line wakes an idle session by itself, at most four times an hour: on or off.",

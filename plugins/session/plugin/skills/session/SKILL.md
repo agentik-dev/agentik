@@ -190,9 +190,11 @@ handoff.
   session, as both `model.json` and the meter read it; else name `model: 'opus'`, or
   use an agent type that names its own model. Under `helpers.fable: review` (the user
   file's defaults or the profile set it, never a repo's file) a main thread below Fable
-  may start one as a reviewer: its type's own `tools:` list holds no Edit, MultiEdit,
-  NotebookEdit, Agent, Task or Workflow; at most `helpers.fable_max` (2) in the session's
-  life, each said as `Fable review n of m`, and one refused later still counts.
+  may start one as a reviewer: its type's own one-line `tools:` holds only Read, Grep,
+  Glob, LS, NotebookRead, Bash, BashOutput, KillShell, Write, TaskStop, WebFetch or
+  WebSearch. At most `helpers.fable_max` (2) in the session's life, or in a chain for the
+  whole chain each day, each said as `Fable review n of m`; one refused later still
+  counts, unless the role check refused it.
   "Not known" (no record yet, or a switch not yet seen) clears after one tool call.
 - Both, with the rule that a helper runs at or below its session's family, are the
   house rules: the user file's `defaults.house_rules: off` turns them off, except under a
