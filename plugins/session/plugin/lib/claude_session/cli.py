@@ -1102,7 +1102,7 @@ def cmd_charter(args) -> int:
                  f"line); close it first (charter close {holds}), open in a worktree of your "
                  "own, or take the record on purpose with charter open --replace", 2)
         # design/71 section 5: under --wake-work the file says which launch of which chain
-        # opened it last, and another chain's is not adopted.
+        # opened it last, and only this chain's is adopted.
         mark = _chain_mark(d)
         if mark and path is not None and not _adopt_marked(path, mark):
             path = None

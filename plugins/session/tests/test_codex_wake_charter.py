@@ -98,7 +98,7 @@ def test_a_first_generation_is_woken_for_its_own_ready_work(first, capsys, argv)
         first.note("none", mine, record=False)
     first.open(*argv)
     path, err = printed(capsys, first.cwd)
-    assert not err and (not argv or os.path.basename(path) == mine)
+    assert not err and (not argv or os.path.basename(path) != mine)     # that one has no row
     acts(path, "READY: build the parser")
     assert first.poll(after=HALF) == "a wake is offered for ready work"
     assert len(first.fx.queued) == 1
@@ -230,20 +230,14 @@ def test_continue_sets_the_row_of_this_chains_charter_to_this_launch(first, caps
 @pytest.mark.parametrize("end", ["\n", "\r\n"], ids=["lf", "crlf"])
 @pytest.mark.parametrize("rest", ["\n## Next act\n\nREADY: a\x0cb\u2028c  \n\n\n", "", None],
                          ids=["more", "table last", "no last newline"])
-def test_continue_gives_a_charter_with_no_mark_one_row(first, capsys, end, rest):
+def test_continue_opens_its_own_beside_a_charter_with_no_mark(first, capsys, end, rest):
+    """Fix brief 7, item 2: the day's newest is adopted only where it holds this chain's mark."""
     head = "# Sitting {d}-1: made up\n\n| item | value |\n|---|---|\n| goal | made up |"
     was = (head.format(d=charter.today()) + ("" if rest is None else "\n" + rest)).replace("\n", end)
     f = first.dir / f"{charter.today()}-1.md"
     f.write_bytes(was.encode())
-    os.chmod(f, 0o640)
     same, _, after, err = adopts(first, capsys)
-    assert same and not err and stat.S_IMODE(f.stat().st_mode) == 0o640
-    row = f"| chain | {codex_work.value(codex_work.mark(first.child(), first.dir), f.name)} |"
-    if rest is None:
-        assert after == was + end + row
-    else:
-        goal = f"| goal | made up |{end}"
-        assert after == was.replace(goal, goal + row + end)
+    assert not same and not err and after == was and len(os.listdir(first.dir)) == 2
 
 
 @pytest.mark.parametrize("how", ["another chain's", "two marks", "its own row copied",
@@ -274,20 +268,49 @@ def test_continue_leaves_another_chains_charter_and_opens_its_own(two, plain, ca
         f"| chain | {codex_work.value(value, os.path.basename(mine))} |\n")
 
 
-@pytest.mark.parametrize("how", ["no table", "prose before the table", "a link", "no write"])
-def test_continue_adopts_as_before_where_the_row_has_no_place(first, capsys, how):
+def earlier(s, name=None, line="READY: build the parser"):
+    """A charter of today that an earlier launch of this chain opened: its good mark."""
+    name = name or f"{charter.today()}-1.md"
+    chain = codex_work._mark(s.home, s.doc, s.thread)[0]
+    s.note(line, name, record=False)
+    f = s.dir / name
+    row = f"| chain | {codex_work.value(chain + ' ' + 'e' * 16, name)} |\n"
+    f.write_text(f.read_text().replace("|---|---|\n", "|---|---|\n" + row))
+    return f
+
+
+@pytest.mark.parametrize("how", ["no table", "prose before the table", "a link", "its mark linked"])
+def test_continue_opens_its_own_where_the_row_has_no_place(first, capsys, how):
     table = "| item | value |\n|---|---|\n| goal | x |\n"
-    was = f"# Sitting {charter.today()}-1: made up\n\n" + {
-        "no table": "words\n", "prose before the table": "words\n\n" + table}.get(how, table)
     f = first.dir / f"{charter.today()}-1.md"
-    f.write_text(was)
-    if how == "a link":
+    if how == "its mark linked":
+        earlier(first)
+    else:
+        f.write_text(f"# Sitting {charter.today()}-1: made up\n\n" + {
+            "no table": "words\n", "prose before the table": "words\n\n" + table}.get(how, table))
+    if "link" in how:
         os.rename(f, first.dir / "kept")
         f.symlink_to("kept")
-    elif how == "no write":
-        os.chmod(f, 0o400)
+    same, was, after, err = adopts(first, capsys)
+    assert not same and after == was and not err and len(os.listdir(first.dir)) == 3 - ("link" not in how)
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_continue_sets_an_earlier_launchs_row_and_nothing_else(first, capsys, end):
+    f = earlier(first)
+    was = f.read_text().replace("\n", end)
+    f.write_bytes(was.encode())
     same, _, after, err = adopts(first, capsys)
-    assert same and after == was and not err
+    row = f"| chain | {codex_work.value(codex_work.mark(first.child(), first.dir), f.name)} |"
+    assert same and not err and after == ROW.sub(row + "\n", was.replace(end, "\n")).replace("\n", end)
+    assert first.own() == str(f)
+
+
+def test_continue_adopts_its_own_as_it_is_where_it_cannot_be_written(first, capsys):
+    f = earlier(first)
+    os.chmod(f, 0o400)
+    same, was, after, err = adopts(first, capsys)
+    assert same and after == was and not err and first.own() is None
 
 
 class Full:
@@ -319,9 +342,7 @@ def test_continue_that_cannot_set_the_row_keeps_the_charter_as_it_was(first, cap
                                                                      how):
     """HQ's addition to item 6: a new text goes in by one rename, or not at all."""
     import io
-    f = first.dir / f"{charter.today()}-1.md"
-    f.write_text(f"# Sitting {charter.today()}-1: made up\n\n| item | value |\n|---|---|\n"
-                 "| goal | made up |\n\n## Next act\n\nREADY: build the parser\n")
+    f = earlier(first)
     os.chmod(f, 0o640)
     was, names, other = f.read_bytes(), sorted(os.listdir(first.dir)), b"| agents | 1 |\n"
     real = io.open
@@ -575,13 +596,15 @@ def test_an_older_mark_in_a_later_charter_hides_the_launchs_first(first, capsys)
     assert first.act() is None and looks(first) == [False] * 4
 
 
-def test_a_handoffs_charter_that_another_chain_adopted_since(two, plain, capsys):
+def test_another_chain_does_not_adopt_a_handoffs_charter(two, plain, capsys):
     a, b = First(two[0]), First(two[0], "beta-codex", T2)
     name = f"{charter.today()}-1.md"
     successor(a, name=name, mark=False)
     assert a.act() is None and looks(a, 1) == [False]
     b.open("--continue")
-    assert os.path.basename(printed(capsys, b.cwd)[0]) == name
+    hers = printed(capsys, b.cwd)[0]
+    assert os.path.basename(hers) != name and b.own() == hers
+    acts(hers, "READY: build the lexer")
     assert a.act() is None and looks(a, 2) == [False] * 2 and looks(b, 1) == [True]
 
 

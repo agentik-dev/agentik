@@ -183,28 +183,21 @@ def _good(text, name) -> tuple | None:
 
 def adopt(path, mark) -> bool:
     """`charter open --continue` of the charter at `path`, for the launch and thread whose mark
-    is `mark` (fix brief 6, items 2 and 6): its `chain` row is set, and the rest keeps its bytes.
-    False, with nothing written, where it holds a row that is not good, another chain's or more
-    than one: open a new charter. One with no table under its title, or that cannot be written,
-    is adopted with no new mark, and so is one that changed since it was read."""
+    is `mark` (fix brief 7, item 2): only where it holds a good mark of this chain, whose row is
+    then set to `mark`'s, the rest keeping its bytes; one that cannot be written, or that changed
+    since it was read, is adopted as it is. False, with nothing written, in every other case:
+    open a new charter."""
     read, name = Texts(), Path(path).name
     text = read(path)
-    rows, good = _named(text), _good(text, name)
-    if rows and (good is None or good[0] != mark.split()[0]):
+    good = _good(text, name)
+    if good is None or good[0] != mark.split()[0]:
         return False
     lines, rows = _table(text)
-    if rows:
-        row = f"| chain | {value(mark, name)} |"
-        row += "\r" if lines[rows.start - 1].endswith("\r") else ""
-        held = next((i for i in rows if _CHAIN.match(lines[i])), None)
-        if held is not None:
-            lines[held] = row
-        else:
-            if rows.stop == len(lines):             # the table ends the file, with no newline
-                lines[-1], row = lines[-1] + row[len(row.rstrip("\r")):], row.rstrip("\r")
-            lines.insert(rows.stop, row)
-        if (new := "\n".join(lines)) != text:
-            _swap(Path(path), read.held[path][0], new.encode("utf-8"))
+    held = next(i for i in rows if _NAMED.match(lines[i]))
+    row = f"| chain | {value(mark, name)} |" + ("\r" if lines[held].endswith("\r") else "")
+    if lines[held] != row:
+        lines[held] = row
+        _swap(Path(path), read.held[path][0], "\n".join(lines).encode("utf-8"))
     return True
 
 
