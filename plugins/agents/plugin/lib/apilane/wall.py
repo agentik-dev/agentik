@@ -67,8 +67,14 @@ nix store, and a trust file that `/etc/ssl` links into `/var`), the `read` folde
 folder of the command's own path, and read-write the `write` folders, at their own paths, the
 shallower mount first, so a deeper one wins; a `write` folder's own `.git`, where one is there,
 is bound read-only over itself after the folder (the `.git` rule), and a mount point is not
-renamed or removed in its own namespace, so the worktree and its `.git` stay where they are,
-unless a folder above it moves (below); and last it covers each
+renamed or removed in its own namespace, so the worktree and its `.git` stay where they are. A
+folder above one is no mount point and would move with the worktree in it (measured on Linux), so
+each folder the macOS move rule holds (`_held_folders`) that is no mount yet is bound on itself
+too, writable, where it lies on a writable bind; inside a read-only one no rename is allowed, and
+inside an empty one the disk's folder is out of reach, so neither gets a bind, which would open it.
+The price: a rename between such a folder and the one above it crosses two mounts and answers
+"cross-device link"; no list the lane hands has one `write` folder inside another, so none of its
+commands meets it. Last it covers each
 secret root a shard could still see by its real path, a folder by an empty one, a file by
 `/dev/null`. The secret roots are
 the list below and the platform's keyring. `net="loopback"` gives the command a network
@@ -77,7 +83,8 @@ namespace whose one interface is its own loopback; `net="all"` shares the host's
 alone where it lies directly in one of those two, so names still resolve. `net="none"` is the
 namespace `loopback` makes (`--unshare-net`): its one interface is the command's own loopback,
 so a test that binds a local listener runs and no service of the host is reachable. A state
-folder a shard could see is covered first, and what was handed inside it bound back after. The
+folder a shard could see is covered first, and what was handed inside it bound back after, with
+the folders held there. The
 one-port mode is refused here: no namespace holds it.
 
 What it does not hide, said once: the system list's folders (`/etc`, `/usr`, `/opt`, `/snap`,
@@ -85,9 +92,7 @@ What it does not hide, said once: the system list's folders (`/etc`, `/usr`, `/o
 bind does not stop a connect: one under `/usr`, `/opt`, `/etc`, `/snap` or the nix store, and
 one inside a `read` or `write` folder; under `net="all"` the resolver's own sockets in its folder
 and the host's abstract sockets; a plaintext secret inside a job dir; and a hard link inside a
-job dir to a file outside it; and, read from the source and not measured, the move of a folder
-that lies inside a `write` folder above a worktree, which is no mount point (the macOS move rule
-has no Linux twin). The emptied folders are writable inside and thrown away after.
+job dir to a file outside it. The emptied folders are writable inside and thrown away after.
 `contain` changes nothing here: the process namespace already holds the check's processes.
 """
 
