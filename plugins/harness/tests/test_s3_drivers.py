@@ -594,7 +594,7 @@ class CompileAuggieTest(unittest.TestCase):
         four = foreign("/x/agentik-harness hook --host auggie")
         six = foreign("/x/agentik-harness hook --host auggie Stop --extra")
         other_host = foreign("/x/agentik-harness hook --host claude Stop")
-        unknown_event = foreign("/x/agentik-harness hook --host auggie PostToolUse")
+        unknown_event = foreign("/x/agentik-harness hook --host auggie SessionEnd")
         lookalike = {"hooks": {"Stop": [{"hooks": [four, six, other_host, unknown_event]}]}}
         other_key = {"hooks": {"PostToolUse": [{"hooks": [owned(OTHER, "PreToolUse")]}]}}
         empty_group = {"hooks": {"Stop": [{"hooks": []}]}}
