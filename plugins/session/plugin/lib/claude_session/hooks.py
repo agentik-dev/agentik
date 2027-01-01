@@ -1824,9 +1824,9 @@ def _fable_tools(path: str) -> str | None:
     if value[0] == "[" or value[-1] == "]":
         if not (value[0] == "[" and value[-1] == "]"):
             return "has a tools list with a bracket left open"
-        words = [_unquoted(w.strip(" \t")) for w in value[1:-1].split(",")]
+        words = [_fable_unquoted(w.strip(" \t")) for w in value[1:-1].split(",")]
     else:
-        words = [w.strip(" \t") for w in _unquoted(value).split(",")]
+        words = [w.strip(" \t") for w in _fable_unquoted(value).split(",")]
     for w in words:
         e = _FT_ENTRY.fullmatch(w)
         if e is None or e.group(1) not in FABLE_TOOLS:
@@ -1835,7 +1835,7 @@ def _fable_tools(path: str) -> str | None:
     return None
 
 
-def _unquoted(v: str) -> str:
+def _fable_unquoted(v: str) -> str:
     """`v` without one pair of quotes round the whole of it; any other quote stays, and no
     tool's name holds one."""
     return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
