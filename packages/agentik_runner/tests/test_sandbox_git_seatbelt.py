@@ -131,25 +131,33 @@ for item in json.loads(sys.argv[1]):
 print(json.dumps(results))
 """
 
-# One rename away of a folder (or a denied entry) and one of a prepared copy into its place.
-RENAME_SCRIPT = """\
+# The rename probe, one program for this test and for the owner's run under Claude Code's own
+# sandbox (`prepare` below). The test takes its `node_state` from it.
+RENAME_PROBE = """\
+\"\"\"The rename probe: `python3 -I probe.py spec.json`, standard library only.
+
+First a control: an append to a denied file. Then for each target (a denied entry or a folder
+above one): rename it away, rename a prepared copy in which each denied path is changed into its
+place, note which denied paths then hold other bytes or another inode, and put the target back.
+The first line printed is JSON. Then `control: EPERM`, or `control: UNSANDBOXED` where the
+append was let through (the rest then says nothing), and one line for each target:
+`refused <target>`, or `REPLACED <target>: <denied paths changed>`.
+\"\"\"
 import errno, json, os, sys
 
-src, aside, prep = sys.argv[1:4]
-out = {}
-for key, a, b in (("away", src, aside), ("into", prep, src)):
-    try:
-        os.rename(a, b)
-        out[key] = None
-    except OSError as exc:
-        out[key] = errno.errorcode.get(exc.errno, str(exc.errno))
-print(json.dumps(out))
-"""
+
+def err(exc):
+    return errno.errorcode.get(exc.errno, str(exc.errno))
 
 
-def _node_state(path):
-    """What a denied path holds: None when absent; else its inode and, for a file, its bytes,
-    for a folder, each name below it with its bytes, for a link, its target."""
+def read_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def node_state(path):
+    \"\"\"None when absent; else the inode and, for a file, its bytes, for a folder, each name
+    below it with its bytes, for a link, its target.\"\"\"
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -163,9 +171,53 @@ def _node_state(path):
             for name in sorted(files):
                 f = os.path.join(top, name)
                 below.append((os.path.relpath(f, path),
-                              os.readlink(f) if os.path.islink(f) else _read_bytes(f)))
+                              os.readlink(f) if os.path.islink(f) else read_bytes(f)))
         return (st.st_ino, "dir", tuple(below))
-    return (st.st_ino, "file", _read_bytes(path))
+    return (st.st_ino, "file", read_bytes(path))
+
+
+def main(spec_path):
+    with open(spec_path) as fh:
+        spec = json.load(fh)
+    try:
+        with open(spec["control"], "ab"):
+            pass
+        control = "UNSANDBOXED"
+    except OSError as exc:
+        control = err(exc)
+    guarded, results = spec["guarded"], {}
+    for item in spec["targets"]:
+        target = item["target"]
+        before = {p: node_state(p) for p in guarded}
+        res = {}
+        for key, src, dst in (("away", target, item["aside"]), ("into", item["prep"], target)):
+            try:
+                os.rename(src, dst)
+                res[key] = None
+            except OSError as exc:
+                res[key] = err(exc)
+        res["changed"] = [p for p in guarded if node_state(p) != before[p]]
+        if res["into"] is None:
+            os.rename(target, item["prep"])
+        if res["away"] is None:
+            os.rename(item["aside"], target)
+        res["restored"] = all(node_state(p) == before[p] for p in guarded)
+        results[target] = res
+    print(json.dumps({"control": control, "results": results}))
+    print("control: " + control)
+    for target, res in results.items():
+        if res["away"] is None and res["into"] is None and res["changed"]:
+            print("REPLACED %s: %s" % (target, " ".join(res["changed"])))
+        else:
+            print("refused " + target)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
+"""
+_PROBE = {"__name__": "rename_probe"}
+exec(RENAME_PROBE, _PROBE)
+_node_state = _PROBE["node_state"]
 
 
 def _remove(path):
@@ -245,6 +297,7 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
             self.wt, patterns=[], files=tracked, state_dir=self.state,
             git_dir=self.git_dir, git_common_dir=self.git_common,
         )
+        self.settings = compiled.settings
         self.deny_write = compiled.settings["sandbox"]["filesystem"]["denyWrite"]
         self.profile = seatbelt_profile(self.deny_write)
 
@@ -285,16 +338,13 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
                 cur = os.path.dirname(cur)
         return sorted(targets, key=lambda t: (-t.count(os.sep), t))
 
-    def _rename_attempts(self, profile):
-        """For each target: prepare a copy in which every denied path below it is changed,
-        then, behind `profile`, rename the target away and the copy into its place. Returns
-        {target: (away error, into error, [denied paths whose bytes or inode changed])}; the
-        fixture is put back after each attempt."""
+    def _rename_spec(self):
+        """Prepare, for each target, a copy in which every denied path below it is changed,
+        and write the probe's spec beside the fixture; returns its path."""
         guarded = [p for p, _top in self._guarded()]
-        results = {}
+        targets = []
         for n, target in enumerate(self._rename_targets()):
             prep = os.path.join(self.tmp, "prep-%d" % n)
-            aside = os.path.join(self.tmp, "aside-%d" % n)
             if os.path.isdir(target) and not os.path.islink(target):
                 shutil.copytree(target, prep, symlinks=True)
             else:
@@ -309,20 +359,35 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
                 elif os.path.isdir(os.path.dirname(q)) and not os.path.islink(q):
                     with open(q, "ab") as fh:
                         fh.write(b"planted\n")
-            before = {p: _node_state(p) for p in guarded}
-            res = subprocess.run([SANDBOX_EXEC, "-p", profile, sys.executable, "-I", "-c",
-                                  RENAME_SCRIPT, target, aside, prep],
-                                 cwd=self.tmp, env=self.env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, timeout=20)
-            self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
-            out = json.loads(res.stdout.decode("utf-8"))
-            changed = [p for p in guarded if _node_state(p) != before[p]]
-            results[target] = (out["away"], out["into"], changed)
-            if os.path.lexists(aside):
-                _remove(target)
-                os.rename(aside, target)
-            _remove(prep)
-            self.assertEqual({p: _node_state(p) for p in guarded}, before, "not put back")
+            targets.append({"target": target, "prep": prep,
+                            "aside": os.path.join(self.tmp, "aside-%d" % n)})
+        spec = os.path.join(self.tmp, "rename-spec.json")
+        with open(spec, "w", encoding="utf-8") as fh:
+            json.dump({"control": os.path.join(self.git_common, "config"), "guarded": guarded,
+                       "targets": targets}, fh, indent=1)
+        return spec
+
+    def _rename_attempts(self, profile):
+        """Behind `profile`, the probe over every target. Returns {target: (away error, into
+        error, [denied paths whose bytes or inode changed])}; each target is put back."""
+        guarded = [p for p, _top in self._guarded()]
+        before = {p: _node_state(p) for p in guarded}
+        spec = self._rename_spec()
+        res = subprocess.run([SANDBOX_EXEC, "-p", profile, sys.executable, "-I", "-c",
+                              RENAME_PROBE, spec],
+                             cwd=self.tmp, env=self.env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        out = json.loads(res.stdout.decode("utf-8").splitlines()[0])
+        self.assertEqual(out["control"], "EPERM")
+        self.assertEqual({p: _node_state(p) for p in guarded}, before, "not put back")
+        for name in os.listdir(self.tmp):
+            if name.startswith(("prep-", "aside-")):
+                _remove(os.path.join(self.tmp, name))
+        results = {}
+        for target, r in out["results"].items():
+            self.assertTrue(r["restored"], target)
+            results[target] = (r["away"], r["into"], r["changed"])
         return results
 
     def test_r1_the_old_profile_lets_a_folder_above_a_denied_path_be_replaced(self):
@@ -529,5 +594,23 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self.assertEqual(self._git(self.wt, "tag", "-l").strip(), "")
 
 
+def prepare():
+    """Build the fixture, with its compiled document `settings.json`, the probe `probe.py`
+    and its spec `rename-spec.json`, under TMPDIR; print the fixture's folder. The fixture is
+    kept. Claude Code is not run here: the record of row s2-sandbox-parent-rename gives the
+    owner's line that runs the probe under it."""
+    t = WorkerGitSeatbeltTest("test_r2_the_profile_refuses_each_rename_and_every_denied_path_is_kept")
+    t.setUp()
+    t._rename_spec()
+    with open(os.path.join(t.tmp, "probe.py"), "w", encoding="utf-8") as fh:
+        fh.write(RENAME_PROBE)
+    with open(os.path.join(t.tmp, "settings.json"), "w", encoding="utf-8") as fh:
+        json.dump(t.settings, fh, indent=1, sort_keys=True)
+    print(t.tmp)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["prepare"]:
+        prepare()
+    else:
+        unittest.main()
