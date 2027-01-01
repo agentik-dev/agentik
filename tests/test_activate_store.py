@@ -857,13 +857,74 @@ class Store(unittest.TestCase):
             self.a.rollback()
         self.assertEqual(self.standing(self.db), kept)
 
+    def activate_as(self, db):
+        """An activation carried through with `--db db`, the store migrated under that name."""
+        act = self.m.Activation(db, "example")
+        for name in ("ancestry_check", "idle", "verify_sources", "stage", "smoke", "launch", "claude"):
+            setattr(act, name, getattr(self.a, name))
+        act.migrate = lambda: self.m.db.migrate(db, self.m.activation.activation_writer(os.environ, db))
+        act.forward()
+        return act
+
+    def test_an_activation_under_another_name_of_the_store_has_nothing_to_do(self):
+        """Review 2 of batch 0101-2, F1: an activation given another name of the environment's
+        store is complete at a second run, since its record is asked about its own path."""
+        for name in ("folder-link", "case", "env-link"):
+            with self.subTest(name):
+                self.fixture(self.root / name)
+                real, asked = self.db, None
+                if name == "folder-link":
+                    asked = self.home / "ln/state.db"
+                    asked.parent.symlink_to(self.db.parent)
+                elif name == "case":
+                    asked = Path(str(self.db).replace("/state/agentik", "/STATE/Agentik"))
+                else:
+                    real = asked = self.home / "disk/agentik/state.db"
+                    link = self.home / "link/state.db"
+                    link.parent.mkdir(parents=True)
+                    link.symlink_to(real)
+                    patch = mock.patch.dict(os.environ, AGENTIK_STATE_DB=str(link))
+                    patch.start()
+                    self.addCleanup(patch.stop)
+                real.parent.mkdir(parents=True)
+                with contextlib.closing(old.open(real)) as c:
+                    c.execute("PRAGMA journal_mode = DELETE")
+                    c.execute("INSERT INTO gate_jobs(job_id,state) VALUES ('initial','exit')")
+                    rows = self.m.db.digest(c)
+                if not asked.exists():
+                    self.skipTest("this volume tells case apart")
+                self.assertTrue(self.m.activation.same_store(asked, self.m.activation.store_path(os.environ)))
+                self.assertNotEqual(str(asked), self.m.activation.store_path(os.environ))
+                before = self.clients()
+                act = self.activate_as(asked)
+                self.assertEqual((self.data()["status"], self.data()["db"]), ("closed", str(asked)))
+                kept = self.standing(real)
+                rc, words = self.words_at_three(asked)
+                self.assertEqual(rc, 1, words)
+                self.assertIn("%s is at schema 3 and its activation is complete, there is nothing "
+                              "to do" % asked, words)
+                for told in ("install", "journal", "aside", "--rollback", str(self.journal)):
+                    self.assertNotIn(told, words)
+                self.assertEqual(self.standing(real), kept)
+                act.record = {"marks": []}
+                act.rollback()
+                self.assertEqual(self.data()["status"], "rolled-back")
+                self.assertEqual(self.m.db.version(real), 2)
+                with contextlib.closing(sqlite3.connect(real)) as c:
+                    self.assertEqual(self.m.db.digest(c), rows)
+                self.assertEqual(self.clients(), before)
+
     def test_any_other_record_is_moved_aside_for_the_install(self):
         """Row 4: a record that install-cli holds on is named, as before this round."""
         self.at_three()
         self.m.activation.require(os.environ, explicit=True)
         good = self.data()
+        other = self.home / "standing/other.db"             # a store that stands is still another
+        other.parent.mkdir(parents=True)
+        self.m.db.open(other, create=True).close()
         for name, change in (("rolled back", dict(status="rolled-back")),
                              ("another store", dict(db=str(self.home / "elsewhere/other.db"))),
+                             ("another store that stands", dict(db=str(other))),
                              ("another home", dict(home=str(self.root))),
                              ("incomplete", dict(marks=[["activate", 6, "after"]]))):
             with self.subTest(name):

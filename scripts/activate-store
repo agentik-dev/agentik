@@ -260,7 +260,11 @@ class Activation:
         if not activation.same_store(self.path, own):
             return ("%s is at schema 3 already and is not the environment's store, so this script "
                     "has nothing to do for it" % self.path)
-        if record and not activation.record_fault(os.environ, record, own):
+        # The record is judged by file too: an activation given another name of this store (a
+        # linked folder, another case, the real path of a linked store) is asked about its own.
+        mine = record.get("db") if record else None
+        asked = mine if isinstance(mine, str) and activation.same_store(mine, own) else own
+        if record and not activation.record_fault(os.environ, record, asked):
             return "%s is at schema 3 and its activation is complete, there is nothing to do" % self.path
         return ("expected schema 2 or absent store, and %s is at schema 3; run install-cli, which "
                 "takes a schema 3 store over" % self.path
