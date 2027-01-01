@@ -97,6 +97,39 @@ def seatbelt_profile(deny_write, move_blocking=True):
     return "(version 1)(allow default)\n" + "\n".join(rules) + "\n"
 
 
+# For each entry: an append where it is present, a creation where it is absent, then a rename
+# of a lock file made outside the denied paths onto it.
+ENTRY_SCRIPT = """\
+import errno, json, os, sys
+
+def err(exc):
+    return errno.errorcode.get(exc.errno, str(exc.errno))
+
+results = {}
+for item in json.loads(sys.argv[1]):
+    res = {}
+    key, mode = ("append", "ab") if item["present"] else ("create", "xb")
+    try:
+        with open(item["target"], mode) as fh:
+            fh.write(b"planted\\n")
+        res[key] = None
+    except OSError as exc:
+        res[key] = err(exc)
+    lock = item["lock"]
+    try:
+        with open(lock, "wb") as fh:
+            fh.write(b"planted\\n")
+        os.rename(lock, item["target"])
+        res["rename"] = None
+    except OSError as exc:
+        res["rename"] = err(exc)
+    finally:
+        if os.path.lexists(lock):
+            os.unlink(lock)
+    results[item["name"]] = res
+print(json.dumps(results))
+"""
+
 # One rename away of a folder (or a denied entry) and one of a prepared copy into its place.
 RENAME_SCRIPT = """\
 import errno, json, os, sys
@@ -190,6 +223,11 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self._git(self.repo, "add", "--", "README.md")
         self._git(self.repo, "commit", "-q", "-m", "initial")
         self._git(self.repo, "worktree", "add", "-q", "-b", "work", self.wt, "main")
+        # Another registration under C/worktrees, and W/hooks as the relay makes it (the
+        # worktree's live hooks folder), with no hook in it yet.
+        self.other = os.path.join(self.tmp, "other")
+        self._git(self.repo, "worktree", "add", "-q", "-b", "other", self.other, "main")
+        os.makedirs(os.path.join(self.repo, ".git", "worktrees", "worktree", "hooks"))
         # The worktree's own gate list, untracked: denied whether tracked or not.
         os.makedirs(os.path.join(self.wt, ".claude"))
         with open(os.path.join(self.wt, ".claude", "edit-gates"), "w", encoding="utf-8") as fh:
@@ -309,6 +347,44 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
                 self.assertEqual(away, "EPERM", results[t])
                 self.assertIsNotNone(into, results[t])
                 self.assertEqual(changed, [], results[t])
+
+    def test_r3_the_other_control_files_refuse_append_rename_onto_and_creation(self):
+        # Row s2-sandbox-parent-rename, brief 3 item 3 (read A2 findings 2, 4 and 6): each
+        # entry present is appended to and renamed onto; each absent one is created and
+        # renamed onto. A lock file is made outside the denied paths, so the rename tests
+        # the profile and not the lock's creation.
+        c, w = self.git_common, self.git_dir
+        other = os.path.join(c, "worktrees", "other")
+        entries = (
+            ("W/hooks/pre-commit", os.path.join(w, "hooks", "pre-commit")),
+            ("W/locked", os.path.join(w, "locked")),
+            ("C/logs/refs/heads/main", os.path.join(c, "logs", "refs", "heads", "main")),
+            ("C/objects/info/alternates", os.path.join(c, "objects", "info", "alternates")),
+            ("C/objects/info/http-alternates",
+             os.path.join(c, "objects", "info", "http-alternates")),
+            ("C/worktrees/other/gitdir", os.path.join(other, "gitdir")),
+            ("C/worktrees/other/HEAD", os.path.join(other, "HEAD")),
+            ("C/worktrees/other/planted", os.path.join(other, "planted")),
+        )
+        spec, before = [], {}
+        for n, (label, path) in enumerate(entries):
+            self.assertTrue(os.path.isdir(os.path.dirname(path)), label)
+            before[label] = _node_state(path)
+            spec.append({"name": label, "target": path, "present": before[label] is not None,
+                         "lock": os.path.join(self.tmp, ".entry-%d.lock" % n)})
+        self.assertIsNotNone(before["C/logs/refs/heads/main"])
+        self.assertIsNotNone(before["C/worktrees/other/gitdir"])
+        self.assertIsNone(before["W/locked"])
+        probe = self._sandboxed([sys.executable, "-I", "-c", ENTRY_SCRIPT, json.dumps(spec)])
+        self.assertEqual(probe.returncode, 0, probe.stderr.decode("utf-8", "replace"))
+        outcomes = json.loads(probe.stdout.decode("utf-8"))
+        for label, path in entries:
+            with self.subTest(entry=label):
+                res = outcomes[label]
+                first = "append" if before[label] is not None else "create"
+                self.assertEqual(res[first], "EPERM", res)
+                self.assertEqual(res["rename"], "EPERM", res)
+                self.assertEqual(_node_state(path), before[label])
 
     def test_r8_worker_add_and_commit_succeed_while_protected_git_entries_fail(self):
         # (a) git add and git commit on the worker's branch succeed and advance refs/heads/work.
