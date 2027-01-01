@@ -311,8 +311,9 @@ def messages(state, cwd, thread, env, now):
 
 
 DELIVERY = 120.0    # s with no turn open after which an offer's delivery is unknown
-AGAIN = 60.0        # s after a refusal before one more offer
-LATER = 600.0       # s after a lost offer before the one more its idle turn may have
+OFFERS = 2          # an idle turn's offers, whatever became of the first
+AGAIN = 60.0        # s after a refusal before the second
+LATER = 600.0       # s after a lost offer before the second, and after an error before the first
 
 
 class Offers:
@@ -320,21 +321,25 @@ class Offers:
     state, name, gen, cwd, env, home, fx (with `queue` and `input_idle`) and `_capped`. The
     offer out is judged by section 6's table, only while no turn is open.
 
-    An offer that began no accepted turn gives its line back. One that is lost, its delivery
-    unknown or its send failed, may still arrive: the hook accepts at most one copy for an idle
-    turn, so one more offer may follow on the same one, and no third."""
+    An offer that began no accepted turn gives its line back, and one more may follow for the
+    same idle turn: a minute after a refusal, ten after a loss. A lost one may still arrive, and
+    the hook accepts at most one copy. After the second none follows for that idle turn.
+
+    What is known of an idle turn's offers is in memory alone, and need not outlast it. Each
+    launch writes its own `started` into `launch.json` and removes the marker it finds before it
+    makes one of these (`Chain._chain`), so no supervisor offers for another's idle turn, and the
+    hook refuses a wake of the launch before."""
 
     def __init__(self, issued):
         self.issued = issued
         self.sent = None            # the offer out: thread, turn, digest, ids, at
         self.quiet = 0.0            # s judged with no turn open since it was sent
         self.last = None            # the last poll with no turn open, None after an open turn
-        self.not_before = 0.0
         self.deaf = None            # the idle turn of a wake a hook let through, else None
         self.refused = set()        # the turns refused wakes began
         self.before = None          # the refusal on disk when the offer out was sent
-        self.lost = None            # a lost offer: its turn, at, and whether the one more for
-        #                             that idle turn is spent
+        self.tried = None           # the idle turn offered for last: turn, its offers so far, and
+        #                             the time before which no second follows
         self.marked = None          # the turn ended by an error whose marker was written here
         self.took = None            # the offer accepted last, until its turn has ended
         self.late = None            # an offer no longer out, of which a copy may still arrive
@@ -372,7 +377,7 @@ class Offers:
         thread = (record.meta or {}).get("id")
         if not enabled(chain.env, chain.cwd):
             return None
-        if not thread or now < self.not_before or chain._capped(now) or limited(record.limits, now):
+        if not thread or chain._capped(now) or limited(record.limits, now):
             return None
         if self._passed(record, now):
             return None
@@ -396,8 +401,9 @@ class Offers:
                 return None
             if wake is None or wake["thread"] != thread:
                 return None
-            lost = self.lost if self.lost and self.lost["turn"] == wake["turn"] else None
-            if lost and (lost["spent"] or now < lost["at"] + LATER):
+            tried = (self.tried if self.tried and self.tried["turn"] == wake["turn"]
+                     else {"turn": wake["turn"], "offers": 0, "after": now})
+            if tried["offers"] >= OFFERS or now < tried["after"]:
                 return None
             checkout, ids, here = found
             sent = {k: wake[k] for k in ("thread", "turn", "digest")}
@@ -408,7 +414,7 @@ class Offers:
             try:
                 # A late copy may be accepted just now: its record is this offer's too. The last
                 # refusal stays, since one written just now names a turn that did not run.
-                if not lost:
+                if not tried["offers"]:
                     (chain.home / ACCEPTED).unlink(missing_ok=True)
                 self.before = self._found(chain.home, REFUSED)
                 store.write_private(chain.home / OFFER, json.dumps(sent))
@@ -418,10 +424,17 @@ class Offers:
         finally:
             os.close(held)
         self.sent, self.quiet, self.late = sent, 0.0, None
-        if lost:
-            lost["spent"] = True
-        if not chain.fx.queue(thread, wake["text"]):
-            return "the wake was not delivered; " + self._lost(chain, now)
+        self.tried = dict(tried, offers=tried["offers"] + 1)
+        outcome, queued = chain.fx.queue(thread, wake["text"])
+        if outcome == codex_chain.NOT_QUEUED:
+            said = "the wake was not queued, since codex could not be started; " + self._lost(chain, now)
+            if not tried["offers"]:
+                self.late = None    # no copy of a wake for this idle turn is out
+            return said
+        if outcome == codex_chain.UNKNOWN:
+            return "a wake is offered for 1 waiting line; codex did not say whether it was queued"
+        with suppress(OSError):
+            store.write_private(chain.home / OFFER, json.dumps(dict(sent, queued=queued)))
         return "a wake is offered for 1 waiting line"
 
     def _passed(self, record, now) -> bool:
@@ -493,17 +506,15 @@ class Offers:
 
     def _last(self) -> bool:
         """Whether the offer out is the last its idle turn may have."""
-        return bool(self.lost and self.lost["turn"] == self.sent["turn"] and self.lost["spent"])
+        return self.tried["offers"] >= OFFERS
 
     def _lost(self, chain, now) -> str:
         """The offer out may have arrived, may still, or never will: nobody can tell."""
-        sent, last = self.sent, self._last()
+        sent, self.sent = self.sent, None
         self._give_back(chain, sent)
-        if not last:
-            self.lost = {"turn": sent["turn"], "at": now, "spent": False}
-        self.sent, self.late = None, sent
+        self.late, self.tried["after"] = sent, now + LATER
         return "its line is given back, with " + (
-            "no more offers for this idle turn" if last else
+            "no more offers for this idle turn" if self._last() else
             "one more offer for this idle turn in ten minutes at the soonest")
 
     def judge(self, chain, record, now):
@@ -514,12 +525,11 @@ class Offers:
             return "the wake was accepted"
         refused = self._found(chain.home, REFUSED)
         if refused and refused != self.before and refused.get("digest") == sent["digest"]:
-            # The state moved first: its line stays eligible, for one more offer a minute on,
-            # where this was not the second after a lost one, whose other copy may still come.
+            # The state moved first: its line stays eligible.
             more = ("no more offers for this idle turn" if self._last()
                     else "another may follow in a minute")
             self._give_back(chain, sent)
-            self.sent, self.late, self.not_before = None, sent, now + AGAIN
+            self.sent, self.late, self.tried["after"] = None, sent, now + AGAIN
             return f"the wake was refused ({str(refused.get('reason'))[:120]}); {more}"
         if any(turn["wake"] == sent["digest"] for turn in record.woke):
             # The host let the prompt through without the hook's acceptance.

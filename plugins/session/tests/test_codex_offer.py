@@ -27,11 +27,11 @@ WEEK = {"window_minutes": 10080, "used_percent": 30}
 
 class Fx:
     def __init__(self):
-        self.queued, self.idle, self.ok = [], float("inf"), True
+        self.queued, self.idle, self.out = [], float("inf"), ("queued", "q-1")
 
     def queue(self, thread, text):
         self.queued.append((thread, text))
-        return self.ok
+        return self.out
 
     def input_idle(self):
         if isinstance(self.idle, Exception):
@@ -463,20 +463,97 @@ def refuse(sup, turn="turn-9"):
 
 
 def lose(sup, how, at):
-    """One offer at `at` whose send fails, or whose delivery is unknown; when that was judged."""
-    if how == "send":
-        sup.fx.ok = False
-        said = sup.poll(at=at)
-        sup.fx.ok = True
-        assert "not delivered" in said
-        return at, said
-    assert sup.poll(at=at)
+    """One offer at `at` whose delivery stays unknown, `codex queue` having failed or not; when that
+    was judged."""
+    sup.fx.out = ("unknown", None) if how == "failed" else ("queued", "q-1")
+    said = sup.poll(at=at)
+    assert said and ("did not say" in said) == (how == "failed"), said
     said = sup.poll(at=at + codex_wake.DELIVERY)
     assert "unknown" in said
     return at + codex_wake.DELIVERY, said
 
 
-LOSSES = pytest.mark.parametrize("how", ["send", "delivery"])
+LOSSES = pytest.mark.parametrize("how", ["failed", "delivery"])
+
+
+def test_the_offer_keeps_the_id_codex_printed(sup, two):
+    a, b = two
+    send(b, a)
+    sup.fx.out = ("queued", "01a2d1be-0000")
+    assert sup.poll() and sup.sent()["queued"] == "01a2d1be-0000"
+
+
+def test_a_wake_that_was_certainly_not_queued(sup, two):
+    """Finding 6: no copy is out, so the line is back at once; the second offer waits as for a loss."""
+    a, b = two
+    send(b, a)
+    t0 = time.time() + 120
+    sup.fx.out = ("not queued", None)
+    said = sup.poll(at=t0)
+    assert "could not be started" in said and "given back" in said and "ten minutes" in said
+    assert used(sup) == set() and sup.offers.sent is sup.offers.late is None
+    assert sup.poll(at=t0 + 599) is None and len(sup.fx.queued) == 1
+    assert "no more offers" in sup.poll(at=t0 + 601)
+    assert sup.poll(at=t0 + 86400) is None and len(sup.fx.queued) == 2
+
+
+def test_a_queue_that_failed_may_have_queued(sup, two):
+    """Finding 6: its copy may arrive, so the offer stays out and is judged as any other."""
+    a, b = two
+    lid = send(b, a)
+    t0 = time.time() + 120
+    sup.fx.out = ("unknown", None)
+    assert "did not say" in sup.poll(at=t0) and used(sup) == {lid}
+    accept(sup)
+    assert sup.poll(at=t0 + 5) == "the wake was accepted"
+
+
+@pytest.mark.parametrize("first", ["refused", "failed", "delivery"])
+@pytest.mark.parametrize("second", ["refused", "failed", "delivery"])
+def test_an_idle_turn_has_two_offers_and_no_more(sup, two, first, second):
+    """Finding 9: whatever became of the first. A refusal could be followed by offers without end."""
+    a, b = two
+    lid = send(b, a)
+    t, wait = time.time() + 120, {"refused": 60}
+
+    def once(how, n, t):
+        if how != "refused":
+            return lose(sup, how, t)
+        sup.fx.out = ("queued", "q-1")
+        assert sup.poll(at=t)
+        refuse(sup, f"turn-9{n}")
+        return t, sup.poll(at=t)
+    t, said = once(first, 1, t)
+    assert ("minute" in said) and "no more" not in said
+    soon = wait.get(first, 600)
+    assert sup.poll(at=t + soon - 1) is None and len(sup.fx.queued) == 1
+    t, said = once(second, 2, t + soon + 1)
+    assert "no more offers for this idle turn" in said and used(sup) == set()
+    for later in (61, 601, 3601, 86400):
+        assert sup.poll(at=t + later) is None
+    assert len(sup.fx.queued) == 2
+    sup.idle("turn-2")
+    assert sup.poll(at=t + 86401) and sup.sent()["ids"] == [lid]
+
+
+CODEX = {"queued": ("echo Queued message 01a2d1be-9e07 for thread $3.", ("queued", "01a2d1be-9e07")),
+         "queued, no ID said": ("echo done", ("queued", None)),
+         "a nonzero exit": ("echo Queued message 01a2d1be-9e07 for thread $3.; exit 3", ("unknown", None)),
+         "a time-out": ("exec sleep 30", ("unknown", None)),
+         "not a program": (None, ("not queued", None)), "absent": ("", ("not queued", None))}
+
+
+@pytest.mark.parametrize("case", CODEX)
+def test_what_became_of_codex_queue(tmp_path, monkeypatch, case):
+    """Finding 6, on a stand-in for `codex` alone."""
+    body, outcome = CODEX[case]
+    stub = tmp_path / "codex"
+    if case != "absent":
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755 if body else 0o644)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}/bin" if body else str(tmp_path))
+    monkeypatch.setattr(codex_chain, "QUEUE_WAIT", 0.5 if case == "a time-out" else 20)
+    assert codex_chain.Effects().queue(T1, "a wake") == outcome
 
 
 def test_unknown_after_two_minutes_with_no_turn_open(sup, two):

@@ -28,6 +28,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -193,6 +194,10 @@ def handoff_path(folder, gen):
 
 TRANSITION = "transition.lock"
 IDLE = "idle-turn.json"            # design/71 section 4: the marker of an idle turn
+# What became of one `codex queue` (design/71 section 5), its wait, and the ID it prints.
+QUEUED, NOT_QUEUED, UNKNOWN = "queued", "not queued", "unknown"
+QUEUE_WAIT = 30
+_QUEUED_AS = re.compile(rb"Queued message ([A-Za-z0-9_-]{1,128}) ")
 
 
 @contextlib.contextmanager
@@ -406,14 +411,28 @@ class Effects(ProcessEffects):
             return False
         return True
 
-    def queue(self, thread: str, text: str) -> bool:
-        """design/71 section 5: put one prompt on the client's own thread, never a resume."""
+    def queue(self, thread: str, text: str) -> tuple:
+        """design/71 section 5: put one prompt on the client's own thread, never a resume. Gives
+        (QUEUED, the ID Codex printed or None), (NOT_QUEUED, None) where `codex` could not be
+        started, and (UNKNOWN, None) for all else: what it stored before it failed may arrive."""
         try:
-            return subprocess.run(["codex", "queue", "--thread", thread, "--message", text],
-                                  stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=30).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+            proc = subprocess.Popen(["codex", "queue", "--thread", thread, "--message", text],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except OSError:
+            return NOT_QUEUED, None
+        try:
+            out, _ = proc.communicate(timeout=QUEUE_WAIT)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            proc.kill()
+            proc.wait()
+            return UNKNOWN, None
+        finally:
+            proc.stdout.close()
+        if proc.returncode != 0:
+            return UNKNOWN, None
+        found = _QUEUED_AS.match(out)
+        return QUEUED, found and found[1].decode()
 
     def input_idle(self) -> float:
         """Seconds since the last keystroke at this terminal, as `w` reads it; infinity with no

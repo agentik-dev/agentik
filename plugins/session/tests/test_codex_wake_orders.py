@@ -80,7 +80,7 @@ class World:
         self.sends.append((self.now, self.marker(), text))
         if "late" in how or how == "prompt":
             self.copies.append((self.now + (self.rng.uniform(150, 2500) if "late" in how else 1), text))
-        return "failed" not in how
+        return ("unknown" if "failed" in how else "queued"), None
 
     def marker(self):
         found = codex_wake.idle_turn(self.w.home)
