@@ -395,6 +395,21 @@ class Takeover(Home):
         self.assertFalse(self.journal.exists())
         self.passes()
 
+    def test_evidence_that_changed_during_the_check_is_not_kept(self):
+        """A hook trusts the record's evidence without SQLite, so it is of the store as checked."""
+        self.make("DELETE")
+        check = db.check
+
+        def then_a_write(path):
+            check(path)
+            self.sql("INSERT INTO gate_jobs(job_id,state) VALUES ('since','exit')")
+
+        with mock.patch.object(db, "check", then_a_write):
+            self.require()
+        self.assertIsNone(self.record()["evidence"])
+        with self.assertRaisesRegex(OSError, "current schema check, run install-cli"):
+            self.require(explicit=False)
+
     def test_clients_of_an_older_schema(self):
         self.make()
         for tool in ("agentik-session", "agentik-harness", "agentik-agents"):
