@@ -1269,6 +1269,41 @@ def _handle_stop(payload, env=None):
     return {"decision": "continue", "reason": reason}
 
 
+def _auggie_tool_refusal(payload, cwd, env):
+    """Why the edit gates or the command guards refuse this call, or None."""
+    tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
+    tinput = (
+        payload.get("tool_input")
+        if isinstance(payload.get("tool_input"), dict)
+        else (tool.get("args") if isinstance(tool.get("args"), dict) else {})
+    )
+    if any(k in tname for k in ("write", "edit", "save", "str-replace", "create")):
+        target = (
+            tinput.get("path")
+            or tinput.get("file_path")
+            or tinput.get("Path")
+            or tinput.get("TargetFile")
+        )
+        if target and env.get("AGENTIK_ALLOW_GATED_EDIT") != "1":
+            gated, gfile = is_gated_path(target, cwd=cwd)
+            if gated:
+                why = (
+                    "%s is protected by %s; update DECISIONS.md through `agentik decisions` "
+                    "and regenerate via `agentik harness render` rather than editing directly."
+                    % (os.path.basename(str(target)), gfile)
+                )
+                return why
+    if tname in ("bash", "launch-process", "run_command", "shell"):
+        cmd_line = str(
+            tinput.get("command") or tinput.get("CommandLine") or ""
+        )
+        why = _check_command_guards(cmd_line, cwd, env=env)
+        if why:
+            return why
+    return None
+
+
 def handle_auggie_hook_event(event, payload, env=None):
     """Handle Auggie (`settings.json`) lifecycle events and emit the single-line status bar."""
     env = os.environ if env is None else env
@@ -1283,42 +1318,14 @@ def handle_auggie_hook_event(event, payload, env=None):
 
     if event == "PreToolUse" and not cwd:
         return pretool.auggie_deny("Cannot check tool use without a working directory.")
-    if event == "PreToolUse" and env.get("AGENTIK_AUGGIE_LAUNCH"):
-        from .auggie_session import observe
-        observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env, cwd)
-
-    if event == "PreToolUse":
-        tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-        tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
-        tinput = (
-            payload.get("tool_input")
-            if isinstance(payload.get("tool_input"), dict)
-            else (tool.get("args") if isinstance(tool.get("args"), dict) else {})
-        )
-        if any(k in tname for k in ("write", "edit", "save", "str-replace", "create")):
-            target = (
-                tinput.get("path")
-                or tinput.get("file_path")
-                or tinput.get("Path")
-                or tinput.get("TargetFile")
-            )
-            if target and env.get("AGENTIK_ALLOW_GATED_EDIT") != "1":
-                gated, gfile = is_gated_path(target, cwd=cwd)
-                if gated:
-                    why = (
-                        "%s is protected by %s; update DECISIONS.md through `agentik decisions` "
-                        "and regenerate via `agentik harness render` rather than editing directly."
-                        % (os.path.basename(str(target)), gfile)
-                    )
-                    return pretool.auggie_deny(why)
-        if tname in ("bash", "launch-process", "run_command", "shell"):
-            cmd_line = str(
-                tinput.get("command") or tinput.get("CommandLine") or ""
-            )
-            why = _check_command_guards(cmd_line, cwd, env=env)
-            if why:
-                return pretool.auggie_deny(why)
-        return {"continue": True}
+    if event in ("PreToolUse", "PostToolUse"):
+        why = _auggie_tool_refusal(payload, cwd, env) if event == "PreToolUse" else None
+        if env.get("AGENTIK_AUGGIE_LAUNCH") and cwd:
+            from .auggie_session import observe
+            # No end is sent for a call that is denied here, so it opens none.
+            observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env,
+                    cwd, denied=why is not None)
+        return {"continue": True} if why is None else pretool.auggie_deny(why)
 
     if event in ("SessionStart", "PromptSubmit", "PreInvocation", "Stop"):
         payload.setdefault("hook_event_name", event)

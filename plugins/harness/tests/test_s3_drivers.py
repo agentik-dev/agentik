@@ -83,6 +83,18 @@ BASE_SYNC_TEXT = """{
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/example/bin/agentik-harness hook --host auggie PostToolUse",
+            "timeout": 8000
+          }
+        ]
+      }
     ]
   }
 }
@@ -119,7 +131,7 @@ class ValuesTest(unittest.TestCase):
         self.assertEqual(DRIVERS, ("claude", "auggie", "agy", "codex"))
         self.assertEqual(ROLES, ("driver", "worker", "service"))
         self.assertEqual(VARS, ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE"))
-        self.assertEqual(AUGGIE_EVENTS, ("SessionStart", "PromptSubmit", "Stop", "PreToolUse"))
+        self.assertEqual(AUGGIE_EVENTS, ("SessionStart", "PromptSubmit", "Stop", "PreToolUse", "PostToolUse"))
         self.assertEqual(Contract._fields, ("driver", "session_id", "role"))
         self.assertTrue(issubclass(ContractError, ValueError))
 
@@ -612,7 +624,7 @@ class CompileAuggieTest(unittest.TestCase):
                         self.assertEqual(value, kept[key])
                 for ev in AUGGIE_EVENTS:
                     group = {"hooks": [owned(LAUNCHER, ev)]}
-                    if ev == "PreToolUse":
+                    if ev in ("PreToolUse", "PostToolUse"):
                         group = {"matcher": ".*", "hooks": group["hooks"]}
                     want = list(kept.get(ev, [])) + [group]
                     self.assertEqual(hooks[ev], want)
@@ -657,7 +669,7 @@ class CompileAuggieTest(unittest.TestCase):
         second = self.compile_checked(first, OTHER)
         text = json.dumps(second)
         self.assertNotIn(LAUNCHER, text)
-        self.assertEqual(text.count(OTHER), 4)
+        self.assertEqual(text.count(OTHER), 5)
         self.assertEqual(second["hooks"]["Stop"][0], {"hooks": [foreign("/opt/example/x")]})
         self.assertEqual(second, compile_auggie_settings(
             {"hooks": {"Stop": [{"hooks": [foreign("/opt/example/x")]}]}}, OTHER))
@@ -714,15 +726,15 @@ class CompileAuggieTest(unittest.TestCase):
                 out = self.compile_checked(doc)
                 self.assertEqual(out["hooks"]["Stop"][0], {"hooks": [entry]})
             with self.subTest(name, placement="foreign event"):
-                doc = {"hooks": {"PostToolUse": [{"hooks": [entry]}]}}
+                doc = {"hooks": {"SessionEnd": [{"hooks": [entry]}]}}
                 out = self.compile_checked(doc)
-                self.assertEqual(out["hooks"]["PostToolUse"], [{"hooks": [entry]}])
+                self.assertEqual(out["hooks"]["SessionEnd"], [{"hooks": [entry]}])
             with self.subTest(name, placement="group command"):
                 doc = {"hooks": {"Stop": [{"command": cmd}],
-                                 "PostToolUse": [{"command": cmd}]}}
+                                 "SessionEnd": [{"command": cmd}]}}
                 out = self.compile_checked(doc)
                 self.assertEqual(out["hooks"]["Stop"][0], {"command": cmd})
-                self.assertEqual(out["hooks"]["PostToolUse"], [{"command": cmd}])
+                self.assertEqual(out["hooks"]["SessionEnd"], [{"command": cmd}])
 
     def test_status_line_case_variants_kept(self):
         table = [

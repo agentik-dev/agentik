@@ -1,6 +1,7 @@
 """Auggie handovers for the terminal supervisor. Each spawn gets a new private meter."""
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -15,6 +16,14 @@ from .session_loop import MIN_USER_TURNS, rotation_arguments
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
 START_TIMEOUT = 30
+IDLE_SECONDS = 300
+# The host ends a hook after 8 seconds, so two runs of one event land within that time.
+REPEAT_SECONDS = 8
+MAX_OPEN = 100
+
+
+def _now():
+    return time.time()
 
 
 def _digest(text):
@@ -70,6 +79,19 @@ def _prompt(payload):
     return None
 
 
+def _host_id(payload, fields):
+    """The id that the host gave this turn or call, as a short digest, where it gave one."""
+    for field in fields:
+        value = payload.get(field)
+        if type(value) in (int, str) and value != "":
+            return _digest("%s:%s" % (field, value))[:16]
+    return None
+
+
+def _turn_id(payload):
+    return _host_id(payload, ("turn_id", "message_id", "prompt_id", "event_id"))
+
+
 def _count_turn(doc, payload, prompt):
     """Keep only enough distinct owner turns for the floor, without storing prompt text."""
     if prompt is None or _digest(prompt) == doc.get("expected"):
@@ -78,15 +100,72 @@ def _count_turn(doc, payload, prompt):
     if len(seen) >= MIN_USER_TURNS:
         return
     # Without a host turn id, treat identical text conservatively as a replay.
-    key = _digest(prompt)
-    for field in ("turn_id", "message_id", "prompt_id", "event_id"):
-        value = payload.get(field)
-        if type(value) in (int, str) and value != "":
-            key = _digest("%s:%s" % (field, value))
-            break
+    key = _turn_id(payload) or _digest(prompt)
     if key not in seen:
         seen.append(key)
         doc["user_turns"] = len(seen)
+
+
+def at_rest(doc):
+    """No turn and no tool call is open, and no event since the last Stop was refused."""
+    return not (doc.get("turns") or doc.get("tools") or doc.get("unknown"))
+
+
+def _rests_after_handover(doc, now):
+    """A turn that was interrupted may send no Stop and stays open for good. Where the turn that
+    recorded the handover has ended since, five minutes without an event end the wait for it."""
+    last, since = doc.get("last_stop") or {}, doc.get("handed_over_at")
+    return (since is not None and not doc.get("tools") and not doc.get("unknown")
+            and last.get("at", 0) >= since and all(turn[1] < since for turn in doc.get("turns") or ())
+            and now - doc.get("event_at", now) >= IDLE_SECONDS)
+
+
+def _open(doc, kind, name, now):
+    calls = doc.setdefault(kind, [])
+    if len(calls) < MAX_OPEN:
+        calls.append([name, now])
+
+
+def _prompt_opens(doc, payload, now):
+    """Two equal prompts may be two turns, so only the host's id tells that one came twice."""
+    name = _turn_id(payload)
+    if name is None or name != doc.get("last_turn"):
+        _open(doc, "turns", name, now)
+    doc["last_turn"] = name
+
+
+def _tool_name(payload):
+    tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    return (_host_id(payload, ("tool_use_id", "tool_call_id"))
+            or _digest("name:%s" % (payload.get("tool_name") or tool.get("name") or ""))[:16])
+
+
+def _tool_closes(doc, payload):
+    name = _tool_name(payload)
+    for call in doc.get("tools") or ():
+        if call[0] == name:
+            doc["tools"].remove(call)
+            return
+
+
+def _stop_closes(doc, payload, busy, now):
+    """Close the oldest open turn, since a Stop may land after the next turn has begun."""
+    name, last = _turn_id(payload), doc.get("last_stop") or {}
+    mark = name or _digest(json.dumps(payload, sort_keys=True))[:16]
+    if mark == last.get("mark") and (name or now - last.get("at", 0) < REPEAT_SECONDS):
+        return
+    doc["last_stop"] = {"mark": mark, "at": now}
+    if busy:
+        doc["unknown"] = True
+        return
+    doc.pop("unknown", None)
+    turns = doc.get("turns")
+    if turns:
+        began = turns.pop(0)[1]
+        if not turns:
+            # No end is sent for a call that was refused. It is over where a later turn has ended.
+            doc["tools"] = [call for call in doc.get("tools") or ()
+                            if call[1] >= began - REPEAT_SECONDS]
 
 
 def _owns(doc, key, sid, workspace, env):
@@ -108,9 +187,9 @@ def launch_state(payload, sid, workspace, env):
     return None
 
 
-def observe(event, payload, sid, mark, env, workspace):
+def observe(event, payload, sid, mark, env, workspace, denied=False):
     """Bind this generation to one session and ask for a handover at most once."""
-    key = _active(env)
+    key = _live_key(env)
     if not key or not workspace or not auggie_meter.parent_event(payload, env):
         return {}
     workspace = os.path.realpath(workspace)
@@ -118,29 +197,40 @@ def observe(event, payload, sid, mark, env, workspace):
     reply = {}
 
     def update(doc):
-        if not _owns(doc, key, sid, workspace, env):
+        now = round(_now(), 3)
+        if doc.get("supervisor_pid") != env.get("AGENTIK_SUPERVISOR_PID"):
             return None
+        if not _owns(doc, key, sid, workspace, env):
+            # From another folder, or another conversation of the same client, or too late. What
+            # this client does now is not known.
+            doc["unknown"] = True
+            return doc if doc.get("session_id") else None
         doc["session_id"] = sid
         doc["workspace"] = workspace
+        doc["event_at"] = now
         if model:
             doc["model_id"] = model
         if event in ("PromptSubmit", "PreToolUse"):
-            doc["agent_state"] = "working"
             prompt = _prompt(payload)
             if event == "PromptSubmit":
+                _prompt_opens(doc, payload, now)
                 _count_turn(doc, payload, prompt)
+            elif not denied:
+                _open(doc, "tools", _tool_name(payload), now)
             # The first explicit prompt supersedes any provisional tool evidence.
             if doc.get("expected") and prompt is not None:
                 doc.setdefault("submitted", _digest(prompt) == doc["expected"])
             elif event == "PreToolUse" and doc.get("expected"):
                 doc["tool_observed"] = True
+        elif event == "PostToolUse":
+            _tool_closes(doc, payload)
         elif event == "Stop":
             state = str(payload.get("agent_state") or "").lower()
             busy = state in ("working", "tool_use", "reviewing", "initializing", "error")
             busy = busy or any(payload.get(k) for k in (
                 "error", "running_subagents", "tool_confirmation_pending", "continuationActive",
                 "pending_tool_calls", "running_tools"))
-            doc["agent_state"] = "working" if busy else "idle"
+            _stop_closes(doc, payload, busy, now)
             doc["tool_confirmation_pending"] = bool(payload.get("tool_confirmation_pending"))
             if not busy and mark == "RESPAWN" and not doc.get("handover_state"):
                 if doc.get("handover_requested") or payload.get("stop_hook_active"):
@@ -153,6 +243,8 @@ def observe(event, payload, sid, mark, env, workspace):
                               "'Wait for the next user request.' under ## Next act.")
                     reply["hookSpecificOutput"] = {
                         "hookEventName": "Stop", "decision": "block", "reason": reason}
+        # For a supervisor that started before its hooks were renewed. This one counts for itself.
+        doc["agent_state"] = "idle" if at_rest(doc) else "working"
         return doc
 
     return reply if modify_meter(key, update, env, create=False) else {}
@@ -313,6 +405,7 @@ class AuggieAdapter:
 
     def successor(self, env):
         doc = read_meter(self.key, env) or {}
+        doc["agent_state"] = "idle" if at_rest(doc) or _rests_after_handover(doc, _now()) else "working"
         ready = doc.get("handover_state") == "completed" and not doc.get("tool_confirmation_pending")
         path = doc.get("handover_path") if ready else None
         return self.key, path, doc
