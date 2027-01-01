@@ -519,6 +519,12 @@ TAKEN = "They are already taken, and the inbox lists them as taken"
 EMPTY = "so an empty inbox does not mean there is nothing to do."
 CLOSE = "once it is done"                           # n915: a message that is done is closed
 OTHERS = "for any others that are still waiting"    # n915: and only one still waiting is another
+# Review 9, F1: a result shown with a line is work too, and one an earlier turn was shown is not
+# shown again, so stage 2 says where it is read.
+WORK = ("are the work that woke it, and a `gate <id> ...` line shown with them, a job's result, is "
+        "work too: handle each one")
+UNSEEN = ("where no line is shown for a job it names, `agentik session gate show <id>` with that ID "
+          "prints the result, still to be handled")
 
 
 @pytest.mark.parametrize("kind", ["reply", "gate"])
@@ -545,7 +551,7 @@ def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
     # A job's result is whole where the text says; the reply is whole in the line shown.
     rc, whole = run(capsys, said["gate show"], JOB)
     assert (rc == 0 and json.loads(whole)["exit"] == 0) == (kind == "gate"), whole
-    for clause in (STOP, SHOWN, STANDS, TAKEN, CLOSE, OTHERS):
+    for clause in (STOP, SHOWN, STANDS, TAKEN, CLOSE, UNSEEN, OTHERS):
         assert clause in text, clause
     assert text.index(STOP) < text.index(shown) < text.index(said["line inbox"])
     assert text.index("Next act") < text.index(said["line inbox"])
@@ -558,9 +564,46 @@ def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
         assert eid not in json.dumps(out)
 
 
+@pytest.mark.parametrize("by", ["prompt", "tool", "stage 1"])
+def test_stage_two_leads_to_a_result_already_shown(writer, box, sent, capsys, by):
+    """Review 9, F1: an earlier hook took the job's result and the Next act still waits for it.
+    The wake comes, its own hook shows no line for the job, and the command that the text quotes
+    for that case prints the result."""
+    from claude_session import codex_work, hooks
+    writer.issue(dict(json.loads(writer.launch.read_text()), wake_work=True))
+    event(writer, box, "gate")
+    if by == "prompt":
+        took = writer.submit("and now?", "turn-0")
+    elif by == "tool":
+        call = {"tool_name": "Bash", "tool_input": {"command": "true"}, "tool_response": {}}
+        # Codex discards what a hook says after a tool call, so there the result is left.
+        assert JOB not in json.dumps(writer.hook("PostToolUse", turn_id="turn-0", **call))
+        took = hooks.post_tool_use({"session_id": SID, "cwd": writer.cwd,
+                                    "hook_event_name": "PostToolUse", **call}, writer.env)
+    else:
+        lid, _ = sent("text")
+        writer.end("turn-0")
+        took = writer.submit(writer.offer(), "turn-1")
+        assert f"line {lid} from" in json.dumps(took)
+    # It was shown there, in the form that both texts quote.
+    shown = [f.replace("<id>", JOB).removesuffix("...")
+             for f in (forms(codex_wake.TEXT)["gate"], forms(codex_wake.TEXTS[2])["gate"])]
+    context = took["hookSpecificOutput"]["additionalContext"].splitlines()
+    assert all(any(c.startswith(f) for c in context) for f in shown), context
+    # It still counts as come: the Next act, not a hook, says what is handled.
+    assert codex_work.arrived(os.fspath(writer.state), writer.cwd, JOB)
+    writer.end()
+    wake = codex_wake.offer(writer.state, NAME, 1, writer.cwd, writer.env[codex_wake.LAUNCH_VAR],
+                            2)
+    out = writer.submit(wake["text"])
+    assert not blocked(out) and not writer.marker.exists() and JOB not in json.dumps(out)
+    assert UNSEEN in wake["text"] and wake["text"].index("Next act") < wake["text"].index(UNSEEN)
+    rc, whole = run(capsys, forms(UNSEEN)["gate show"], JOB)
+    assert rc == 0 and json.loads(whole)["id"] == JOB and json.loads(whole)["exit"] == 0, whole
+
+
 def test_stage_one_holds_the_clauses_whole():
-    for clause in (STOP, SHOWN, STANDS, TAKEN, EMPTY, CLOSE, OTHERS,
-                   "are the work that woke it: handle each one"):
+    for clause in (STOP, SHOWN, WORK, STANDS, TAKEN, EMPTY, CLOSE, OTHERS):
         assert clause in codex_wake.TEXT, clause
 
 

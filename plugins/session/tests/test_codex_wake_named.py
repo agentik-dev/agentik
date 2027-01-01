@@ -116,6 +116,25 @@ def test_the_named_reply_wakes_once(sup, two, how):
     assert sup.poll() is None and len(sup.fx.queued) == 1
 
 
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside a line"])
+def test_a_result_already_shown_still_wakes(sup, two, beside):
+    """Review 9, F1: a shown result is not a handled one while the Next act waits for it."""
+    a, b = two
+    sup.note(wait_on(f"gate job {JOB}"))
+    done = json.loads(result(repo=sup.cwd, seconds=60, ended=1.0, log="/dev/null").read_text())
+    assert gate.inbox_write(state(), T1, done)
+    if beside:
+        lid = send(b, a)
+        assert sup.poll() and sup.sent()["ids"] == [lid] and "stage" not in sup.sent()
+    assert len(gate.inbox_take(state(), T1, limit=1)) == 1           # a turn's hook shows it
+    if beside:
+        sup.accept()
+        sup.idle("turn-2")
+    assert "waits for" in sup.poll()
+    assert sup.sent()["stage"] == 2 and sup.sent()["ids"] == [JOB]
+    assert gate.inbox_take(state(), T1) == []
+
+
 def test_a_reply_that_waits_wakes_nobody(sup, two):
     lid, back = asked(*two, "waits")
     assert back

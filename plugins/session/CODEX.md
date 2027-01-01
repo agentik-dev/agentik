@@ -279,7 +279,9 @@ Adding `--wake-work` to that command also wakes it in two more cases, over all i
 Where a wake starts a turn, the prompt hook shows the oldest waiting message with the wake's
 prompt, or the reply or gate result it waits for, and marks it taken: a text or a reply then leaves
 the inbox, and a request stays listed as taken. Any others stay in the inbox. The wake's text says
-so, and says to close each line with `agentik session line close ID --as done` once it is done.
+so, and says to close each message with `agentik session line close ID --as done` once it is done. A
+result that an earlier turn was shown still wakes the session while its Next act waits for it. It is
+not shown again: `agentik session gate show ID` prints it, as the text says.
 
 A session is woken only for the charter it opened in this start. Under `--wake-work`, `charter open`
 in the session's own thread writes one more row in the charter's table, `chain`: digests that

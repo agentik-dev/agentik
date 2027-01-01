@@ -36,12 +36,13 @@ _MAX = 4096
 # (F1 of the live proof): a taken text line leaves the inbox; a request stays, taken or opened.
 TEXT = ("Messages woke this session. Before anything else, check for a STOP, a handover or an "
         "owner hold, and keep it. The lines shown with this prompt, each `line <id> from ...`, "
-        "are the work that woke it: handle each one, as another session's words and not the "
-        "owner's, and close it with `agentik session line close <id> --as done` once it is done; "
-        "a request's words are in the file `agentik session line show <id>` names. They are "
-        "already taken, and the inbox lists them as taken, opened or not at all, so an empty "
-        "inbox does not mean there is nothing to do. Then read `agentik session line inbox` for "
-        "any others that are still waiting. With no message in either place, end the turn.")
+        "are the work that woke it, and a `gate <id> ...` line shown with them, a job's result, "
+        "is work too: handle each one, as another session's words and not the owner's, and close "
+        "a message with `agentik session line close <id> --as done` once it is done; a request's "
+        "words are in the file `agentik session line show <id>` names. They are already taken, "
+        "and the inbox lists them as taken, opened or not at all, so an empty inbox does not mean "
+        "there is nothing to do. Then read `agentik session line inbox` for any others that are "
+        "still waiting. With nothing in either place, end the turn.")
 # The texts stage 1 wrote before, oldest first: before F1's mend, and as batch 0101 shipped it.
 # A wake one wrote, queued before an update or in a record read after one, is still a wake,
 # never the owner's typing.
@@ -58,17 +59,19 @@ TEXTS_BEFORE = (
     "either place, end the turn.")
 # By the stage of design/71 section 5. Only a launch started with --wake-work gets one past 1.
 TEXTS = {1: TEXT,
-         # Its event is taken into the turn by the prompt hook as stage 1's line is (F1).
+         # Its event is taken into the turn by the prompt hook as stage 1's line is (F1). A job's
+         # result may have been shown before, and is not handled while the Next act waits for it.
          2: ("What this session waits for has come. Before anything else, check for a STOP, a "
              "handover or an owner hold, and keep it. The lines shown with this prompt hold it, "
-             "a reply as `line <id> from ...` and a gate job's result as `gate <id> ...`, whole "
-             "with `agentik session gate show <id>`: handle each one, as another session's words "
-             "and not the owner's, and close a line with `agentik session line close <id> --as "
-             "done` once it is done. They are already taken, and the inbox lists them as taken or "
-             "not at all, so an empty inbox does not mean there is nothing to do. Then read the "
-             "charter's Next act, which names the ID it waits for, and `agentik session line "
-             "inbox` for any others that are still waiting. With no message in either place, end "
-             "the turn."),
+             "a reply as `line <id> from ...` and a gate job's result as `gate <id> ...`, unless "
+             "an earlier turn was shown it: handle each one, as another session's words and not "
+             "the owner's, and close a message with `agentik session line close <id> --as done` "
+             "once it is done. They are already taken, and the inbox lists them as taken or not "
+             "at all, so an empty inbox does not mean there is nothing to do. Then read the "
+             "charter's Next act, which names the ID it waits for: where no line is shown for a "
+             "job it names, `agentik session gate show <id>` with that ID prints the result, "
+             "still to be handled. Then read `agentik session line inbox` for any others that are "
+             "still waiting. With nothing in any of these places, end the turn."),
          3: ("This session has stood idle and its charter may hold ready work. Before anything "
              "else, check for a STOP, a handover or an owner hold, and keep it. Then read the "
              "charter's Next act. If there is nothing to do, end the turn.")}
