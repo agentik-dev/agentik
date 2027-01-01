@@ -17,8 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__, resolver
-from .hooks import _SID
-from .store import _write_private
+from .ids import SESSION_ID as _SID
+from .store import write_private
 
 MOD = "mod.json"
 DRAFT = "draft.json"                 # sd1: the module's word on the box (chain.DRAFT)
@@ -44,7 +44,7 @@ def start(sid, env, now: datetime | None = None) -> Path:
         raise ModError(f"no session {sid}", 1)     # never made here: the classic hooks make it
     at = (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
     # a unique temp name: concurrent runs never share one (fix round 3)
-    _write_private(sdir / MOD, json.dumps({"at": at, "version": __version__}) + "\n")
+    write_private(sdir / MOD, json.dumps({"at": at, "version": __version__}) + "\n")
     return sdir.resolve()
 
 
@@ -54,7 +54,7 @@ def draft_from(sid, env) -> str | None:
     and the session it follows, and that session's folder holds the file; None otherwise.
     Its age and its text are the module's to read."""
     from . import gate
-    name = gate._env_chain(env)
+    name = gate.sitting_chain(env)
     if name is None or not isinstance(sid, str) or not _SID.match(sid):
         return None
     root = resolver.state_dir(env)
@@ -92,7 +92,7 @@ def held_at(env) -> str | None:
     """sd1, the fix of review 1 (O): the chain home's `held.json`, where the launcher says a
     hold (S37 ruling 2), for the band to name a draft's hold; None outside a chain."""
     from . import chain, gate
-    name = gate._env_chain(env)
+    name = gate.sitting_chain(env)
     where = chain.home(resolver.state_dir(env), name) if name else None
     return None if where is None else str(where.resolve() / chain.HELD)
 

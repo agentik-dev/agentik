@@ -4,7 +4,8 @@ cutover (`make -C packages/commons local-marketplace`) and the real upgrade (`ag
 
 Before the cutover the installed session plugin is the last standalone one: `import.lock` names
 its commit, and it is read from git objects. After it, the plugin is the one of the tree under
-test: HEAD, with the uncommitted changes of the tracked files laid over it. An edit gate is active
+test: HEAD, with tracked changes and new Commons script and Session library modules laid over it.
+An edit gate is active
 where the installed copy's own PreToolUse hook, run from its `installPath`, denies an `Edit` of the
 path (Q2). Every path the old copy denies the new one denies too; GAINED holds each path that the
 new copy alone denies, with its reason (Q4).
@@ -184,6 +185,8 @@ def scratch(name, commit, parts):
     `parts`: the folders put on the disk beside the top's files."""
     top = WORK / name
     git(WORK, "init", "-q", "-b", "main", str(top))
+    for key, value in (("maintenance.auto", "false"), ("gc.auto", "0")):  # no background repack
+        git(top, "config", key, value)
     (top / ".git" / "objects" / "info" / "alternates").write_text(
         "".join(x + "\n" for x in object_folders()), encoding="utf-8")
     git(top, "sparse-checkout", "set", "--cone", *parts)
@@ -200,6 +203,19 @@ def sound_import(name, parts=None):
     laid = git(ROOT, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "HEAD")
     if laid:
         git(top, "apply", "--cached", "--whitespace=nowarn", data=laid)
+    # Include newly extracted runtime modules before they are staged. Only
+    # the scratch repository receives objects and index entries.
+    modules = git(ROOT, "ls-files", "-z", "--others", "--exclude-standard", "--",
+                  "packages/commons/scripts/*.py", "plugins/session/plugin/lib/*.py")
+    for name in modules.decode().split("\0"):
+        if name:
+            path = ROOT / name
+            if path.is_symlink() or not path.is_file():
+                raise AssertionError("expected a regular module: " + name)
+            blob = git(top, "hash-object", "-w", "--stdin", data=path.read_bytes()).decode().strip()
+            mode = "100755" if os.access(path, os.X_OK) else "100644"
+            git(top, "update-index", "--add", "--cacheinfo", mode, blob, name)
+    if laid or modules:
         git(top, "commit", "-q", "-m", "the uncommitted changes of the tree under test")
         git(top, "reset", "-q", "--hard")
     for component, commit in OLD.items():
@@ -616,6 +632,8 @@ class Governed(Base):
         top = cls.m.home / "code" / name
         top.parent.mkdir(exist_ok=True)
         git(WORK, "init", "-q", "-b", "main", str(top))
+        for key, value in (("maintenance.auto", "false"), ("gc.auto", "0")):  # no background repack
+            git(top, "config", key, value)
         tree = {LIST: GATES, "AGENTS.md": "# rules\n", "README.md": "# made up\n",
                 "RUNBOOK.md": "# steps\n", "policy/house.md": "# policy\n",
                 "DECISIONS.md": LEDGER_2, "decisions/log.jsonl": "{}\n"}

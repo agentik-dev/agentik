@@ -503,9 +503,17 @@ const OriginUnknown = "unknown"
 // branch named like it never answers (ADV10-2).
 func BaseRef(base string) string { return "refs/heads/" + base + "^{commit}" }
 
+type remoteURLReader interface {
+	RemoteURLs(dir, remote string) ([]string, error)
+}
+
+type remoteRefReader interface {
+	LsRemote(dir, url string) (map[string]string, error)
+}
+
 // RemoteURLsOf is each of remotes' URLs as `git remote get-url --all`
 // reads them in dir; a remote whose URLs cannot be read is left out.
-func RemoteURLsOf(g effects.Git, dir string, remotes []string) map[string][]string {
+func RemoteURLsOf(g remoteURLReader, dir string, remotes []string) map[string][]string {
 	out := map[string][]string{}
 	for _, r := range remotes {
 		if urls, err := g.RemoteURLs(dir, r); err == nil && len(urls) > 0 {
@@ -519,7 +527,7 @@ func RemoteURLsOf(g effects.Git, dir string, remotes []string) map[string][]stri
 // read at the remote's first URL in urls (the one a fetch reads), or
 // "<remote>" to OriginUnknown for one with no URL or one ls-remote could
 // not read.
-func LsRemotes(g effects.Git, dir string, remotes []string, urls map[string][]string) map[string]string {
+func LsRemotes(g remoteRefReader, dir string, remotes []string, urls map[string][]string) map[string]string {
 	out := map[string]string{}
 	for _, r := range remotes {
 		if len(urls[r]) == 0 {

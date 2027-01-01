@@ -14,6 +14,7 @@ from tests import test_c0_skeleton as c0
 from tests import test_c1_check as c1
 from tests import test_c2_gaps as c2
 from consult import discover  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
+from tests._timing import scaled  # noqa: E402
 
 
 class N3Plugin(c0.Home):
@@ -247,7 +248,7 @@ class N1Wheel(unittest.TestCase):
         out = os.path.join(tmp, "dist")
         p = subprocess.run([uv, "build", "--wheel", "--offline", "--out-dir", out, src],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True, timeout=100,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(100),
                            env=dict(os.environ, UV_NO_PROGRESS="1", **more))
         if p.returncode != 0 and any(said in p.stderr for said in OFFLINE_MISSES):
             self.skipTest("the build backend is not in uv's cache: " + p.stderr[-200:])
@@ -264,7 +265,7 @@ class N1Wheel(unittest.TestCase):
                  "from consult.cli import main; print(consult.VERSION)")
         p = subprocess.run([sys.executable, "-I", "-B", "-c", probe, site],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(30))
         self.assertEqual((p.returncode, p.stdout.strip()), (0, c0.VERSION), p.stderr)
 
 

@@ -23,6 +23,7 @@ from test_tw16_resume_next import al25, RUNS, RES  # noqa: E402
 from apilane import check as C  # noqa: E402
 from apilane import messages as MSG  # noqa: E402
 from apilane import proc as PROC  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 GROUP = "check-group.json"
 
@@ -108,14 +109,14 @@ class LifeTest(Base):
         self.plant(path, {"pid": kid.pid, "at": at})
         got, _sent = self.left("c9")
         self.assertEqual(got, [{"run": "c9-01", "pid": kid.pid, "state": "ended"}])
-        kid.wait(5)
+        kid.wait(scaled(5))
         self.assertFalse(os.path.lexists(path), "the record outlived its group")
         self.assertEqual(self.left("c9", end=False)[0], [])
 
     def test_n362_n363_a_group_already_over_is_not_named_and_its_record_goes(self):
         self.job("c9")
         kid, at = self.kid("exit 0")
-        kid.wait(5)
+        kid.wait(scaled(5))
         path = beside(self.folder("c9-01"))
         self.plant(path, {"pid": kid.pid, "at": at})
         self.assertEqual(self.left("c9", end=False), ([], []))
@@ -147,7 +148,7 @@ class WordsTest(Base):
     def test_n363_a_group_whose_leader_exited_while_members_run_is_named_as_such(self):
         self.job("c9")
         kid, at = self.kid("sleep 30 & exit 0")
-        kid.wait(5)
+        kid.wait(scaled(5))
         time.sleep(0.2)
         self.plant(beside(self.folder("c9-01")), {"pid": kid.pid, "at": at})
         got, sent = self.left("c9")
@@ -243,14 +244,14 @@ class SlowForkTest(Base):
             t = threading.Thread(target=lambda: out.update(rec=one(run_dir, group, stop=stop)))
             t.start()
             try:
-                self.assertTrue(ready.wait(10), "check group was not recorded")
+                self.assertTrue(ready.wait(scaled(10)), "check group was not recorded")
                 with open(group) as fh:
                     record = json.load(fh)
                 self.assertGreater(record["by"] - record["at"], 2)
                 got, sent = self.left("c7", end=False)
             finally:
                 stop.set()
-                t.join(10)
+                t.join(scaled(10))
                 self.assertFalse(t.is_alive())
         self.assertEqual(out["rec"]["cut"], "stopped")
         self.assertFalse(os.path.lexists(group))

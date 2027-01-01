@@ -8,7 +8,7 @@ is `<first id>-rN`, the next free suffix, and its `resume` key names the job it 
 first job and the first job's base (ruling 6). Nothing here writes but `mark`, which gives the old
 job's record `resumed_as` by one rename; the lane commits nothing in the old job's worktrees.
 
-Every file of the old job is read as `runs._read_own` reads (review 1 B3): no link followed, no
+Every file of the old job is read as `runs.read_own` reads (review 1 B3): no link followed, no
 wait on a FIFO, a regular file under a cap. A helper is kept only on the word of the job's own
 folder (`fanout.json`'s shard, else its `shard.end` event), and its repository, worktree and
 branch are the job's (`write.names`); its `run.json` gives the checkpoint and the cut turn alone.
@@ -20,6 +20,7 @@ import re
 from apilane import job as _job
 from apilane import messages as _messages
 from apilane import runs as _runs
+from apilane.progress import events, shard_ends
 
 SUFFIX = re.compile(r"^(.+)-r([2-9]|[1-9][0-9]+)\Z")
 SECTION = "\n\n---\nThe lane resumes this helper from job %s."
@@ -36,34 +37,15 @@ class ResumeError(Exception):
 
 
 def _rec(roots, run):
-    """A helper's `run.json` as `_read_own` reads it (B3), else {}."""
-    return _runs._read_own(os.path.join(roots.state, "runs", run, "run.json")) or {}
-
-
-def events(folder):
-    """The job's events (`events.jsonl` in its own folder), each a dict, read as `_read_own`
-    reads; a line that is no object is left out."""
-    from apilane import progress as _progress
-    raw = _runs.own_bytes(os.path.join(folder, _progress.NAME))
-    out = []
-    for line in (raw or b"").split(b"\n"):
-        try:
-            obj = json.loads(line.decode("utf-8"))
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            out.append(obj)
-    return out
+    """A helper's `run.json` as `read_own` reads it (B3), else {}."""
+    return _runs.read_own(os.path.join(roots.state, "runs", run, "run.json")) or {}
 
 
 def ends(run, evs, run_ids):
     """Each helper's end as the job's own folder says it: its shard in `fanout.json`, else its
     `shard.end` event's record, else {} (B3)."""
     shards = (run.get("end") or {}).get("shards")
-    got = {}
-    for e in evs:
-        if e.get("event") == "shard.end" and isinstance(e.get("record"), dict):
-            got.setdefault(e.get("run"), e["record"])
+    got = shard_ends(evs)
     out = []
     for i, rid in enumerate(run_ids):
         s = shards[i] if isinstance(shards, list) and i < len(shards) else None
@@ -130,7 +112,7 @@ def live(roots, run, alive, first=None):
 def next_id(roots, first):
     """`<first>-r2`, then `-r3`: the first suffix no job, run folder or reservation holds (N12)."""
     from apilane import write as _write
-    held = {h.lower() for h in _write._held_ids(roots)}
+    held = {h.lower() for h in _write.held_ids(roots)}
     n = 2
     while ("%s-r%d" % (first, n)).lower() in held:
         n += 1
@@ -176,7 +158,7 @@ def failed_check(roots, evs, run_id, v):
     """The helper's last failing check (review 1 B5): its end record's last command where it
     ended, else the last `check.end` event of its own (a kill between rounds), where that exited
     non-zero or was cut: {argv, exit, cut, tail}, the tail the log's last lines, read as
-    `_read_own` reads from the helper's own log folder; else None."""
+    `read_own` reads from the helper's own log folder; else None."""
     from apilane import check as _check, verify as _verify
     bad = _verify.failing(v) if v else None
     if bad is None and not v:
@@ -210,7 +192,7 @@ def _start(repo, branch, since, from_branch, then=None, first=None):
     an earlier checkpoint: it starts there again (adv-cli B2)."""
     from apilane import write as _write
     base = since
-    tip = _write._branch_sha(repo, branch) if branch else None
+    tip = _write.branch_sha(repo, branch) if branch else None
     back = since if first and since and since != first else None
     if tip is None or tip == since:
         why = "is gone" if tip is None else "holds no commit"
@@ -218,7 +200,7 @@ def _start(repo, branch, since, from_branch, then=None, first=None):
             return back, "branch %s %s; it starts from its checkpoint %s" % (branch, why,
                                                                              back[:12])
         return None, "branch %s %s; it starts from the base" % (branch, why)
-    head = _write._branch_sha(repo, from_branch)
+    head = _write.branch_sha(repo, from_branch)
     rc, _o, _e = _write.git(repo, "merge-base", "--is-ancestor", tip, head or base)
     if rc == 0:
         return None, "branch %s is merged into %s; it starts from the base" % (branch, from_branch)
@@ -304,7 +286,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     who = live(roots, run, alive)
     if who:
         raise ResumeError("resume.live", id=run["id"], running=who)
-    obj = _runs._read_own(os.path.join(run["folder"], "job.json"))
+    obj = _runs.read_own(os.path.join(run["folder"], "job.json"))
     try:
         old = _job.from_obj(obj) if obj is not None else None
     except (ValueError, _job.JobError):
@@ -338,7 +320,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     said = [_sha(w.get("base_sha")) or _sha(w.get("from_sha")) for w in planned + wrec
             if _sha(w.get("base_sha")) or w.get("from") in (None, old.from_branch)]
     base = _sha(res.get("base")) or next((b for b in said if b), None) or \
-        _write._local_branch(repo, old.from_branch)
+        _write.local_branch(repo, old.from_branch)
     same = [s for s in old.shards if s.label == only] if only is not None else []
     if len(same) > 1:   # review 1 note 4: `--only` names one helper
         raise ResumeError("resume.only", id=old.id, label=only, count=len(same))
@@ -470,7 +452,7 @@ def first_since(roots, first, label, base):
     records cannot say, or two of its helpers share the label) the first job's base."""
     from apilane import fanout as _fanout
     run = _runs.read(roots, first, own=True) if _job.ID_RE.match(first or "") else None
-    raw = _runs._read_own(os.path.join(run["folder"], "job.json")) if run else None
+    raw = _runs.read_own(os.path.join(run["folder"], "job.json")) if run else None
     try:
         src = _job.from_obj(raw) if raw is not None else None
     except (ValueError, _job.JobError):
@@ -500,7 +482,7 @@ def earlier(roots, res, label, repo, base, prompt):
     m = re.match(r"^(.+)-([0-9]{2})\Z", branch)
     for jid, n in ([(m.group(1), int(m.group(2)))] if m else []) + [(branch, 1)]:
         run = _runs.read(roots, jid, own=True) if _job.ID_RE.match(jid) else None
-        raw = _runs._read_own(os.path.join(run["folder"], "job.json")) if run else None
+        raw = _runs.read_own(os.path.join(run["folder"], "job.json")) if run else None
         try:
             src = _job.from_obj(raw) if raw is not None else None
         except (ValueError, _job.JobError):
@@ -509,7 +491,7 @@ def earlier(roots, res, label, repo, base, prompt):
                 _write.names(src)[n - 1] != branch or src.shards[n - 1].label != label):
             continue
         s = src.shards[n - 1]
-        tip = _write._branch_sha(repo, branch)
+        tip = _write.branch_sha(repo, branch)
         shard = {x: y for x, y in _job.to_obj(src._replace(shards=(s,)))["shards"][0].items()
                  if x != "from"}
         ends_of = ends(run, events(run["folder"]), ["%s-%02d" % (src.id, x)

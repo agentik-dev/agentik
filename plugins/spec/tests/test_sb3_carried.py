@@ -53,7 +53,7 @@ def export_of(b):
                        "retires": list(parsed[number].removes)})
     spec_events = [dict(e, event="adopt", spec=e["adr"], **{"as": "accept"})
                    if e["event"] == "accept" else e for e in events]
-    state = speclog._fold(parsed, spec_events)
+    state = speclog.fold_events(parsed, spec_events)
     in_force = [{"id": i, "text": s, "adr": n, "area": a}
                 for i, (s, n, a) in sorted(state.live.items(), key=lambda x: rec.ident_key(x[0]))]
     removed = [{"id": i, "how": how, "by": n, "into": [by] if by else []}
@@ -260,7 +260,7 @@ def conversion_export(steps):
             spec_events.append(dict(each, log=each["log"] - 1))
         elif each["event"] != "migrate":
             spec_events.append(each)
-    state = speclog._fold(parsed, spec_events)
+    state = speclog.fold_events(parsed, spec_events)
     in_force = [{"id": i, "text": s, "adr": n, "area": a}
                 for i, (s, n, a) in sorted(state.live.items(), key=lambda x: rec.ident_key(x[0]))]
     removed = [{"id": i, "how": how, "by": n,

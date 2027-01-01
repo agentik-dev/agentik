@@ -36,11 +36,16 @@ import test_tw44_start_sweep as tw44  # noqa: E402  (its helper `end_group`, `le
 from apilane import check as C  # noqa: E402
 
 # a start killed by SIGKILL between its command's start and the record of its group (n400):
-# `_record` of a known pid ends the process; the command writes its pid to argv[3], then sleeps
-KILLED = r"""import os, sys
+# `_record` of a known pid ends the process, and its thread goes no step past the kill, which
+# another thread may take; the command writes its pid to argv[3], then sleeps
+KILLED = r"""import os, sys, time
 sys.path.insert(0, sys.argv[1])
 from apilane import check as C
-C._record = lambda *a: os.kill(os.getpid(), 9)
+def killed(*a):
+    os.kill(os.getpid(), 9)
+    while True:
+        time.sleep(1)
+C._record = killed
 C.start(["/bin/sh", "-c", "echo $$ > %s; sleep 5; :" % sys.argv[3]], dirs=[], memory_mb=512,
         wrap=lambda a, **_k: list(a))
 """
@@ -57,7 +62,7 @@ def run_child(code, tmp, *args):
     env = dict(os.environ, TMPDIR=tmp)
     return subprocess.run([sys.executable, "-I", "-c", code, tw42.LIB, tmp] + list(args),
                           env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          timeout=60)
+                          timeout=scaled(60))
 
 
 def read_pid(path, within=5.0):

@@ -78,7 +78,7 @@ class Checks(al20.Writers):
             self.prompts[(n, turn)] = shard.prompt
             run_dir = os.path.join(self.roots.state, "runs", run)
             os.makedirs(run_dir, exist_ok=True)
-            RUN._write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
+            RUN.write_json(os.path.join(run_dir, "run.json"), {"id": run, "type": shard.type})
             self.trees[n] = k["write"]["worktree"]
             if writes:
                 writes(k["write"]["worktree"], n, turn)
@@ -808,7 +808,7 @@ class RunRecordTest(Checks):
         def writes(tree, n, k):
             put(tree, "t%d.txt" % k)
             path = os.path.join(self.roots.state, "runs", "c1-01", "run.json")
-            RUN._write_json(path, {"id": "c1-01", "started": "T%d" % k, "grant_usd": float(k),
+            RUN.write_json(path, {"id": "c1-01", "started": "T%d" % k, "grant_usd": float(k),
                                    "pid": 100 + k, "pid_started": "p%d" % k})
         w, v, res = self.one({"commands": [sh("test -e t2.txt")]}, writes)
         self.assertEqual(v["proof"], "verified", v)
@@ -869,11 +869,11 @@ class StopWaitTest(Checks):
         start = {"id": fid, "pid": 4242, "pid_started": "s", "session": "sess-1"}
         if writing is not None:     # review 2 note 4: the job's own record says it
             start["writing"] = bool(writes or writing)
-        RUN._write_json(os.path.join(folder, "start.json"), start)
+        RUN.write_json(os.path.join(folder, "start.json"), start)
         if writes:
             run_dir = os.path.join(self.roots.state, "runs", fid + "-01")
             os.makedirs(run_dir)
-            RUN._write_json(os.path.join(run_dir, "run.json"),
+            RUN.write_json(os.path.join(run_dir, "run.json"),
                             {"id": fid + "-01", "worktree": "/made/up", "label": "s1",
                              "type": "implement"})
 

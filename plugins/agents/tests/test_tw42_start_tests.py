@@ -28,6 +28,7 @@ sys.path.insert(0, HERE)
 import test_al26_harness_surface as al26  # noqa: E402  (its `stray_lines`)
 import test_tw31_checktool_calls as tw31  # noqa: E402  (its server's world)
 from apilane import check as C, fanout as F, proc, runs as RUNS  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 LIB = os.path.dirname(os.path.dirname(os.path.realpath(F.__file__)))
 
@@ -56,7 +57,7 @@ class KilledStartTest(unittest.TestCase):
         env = dict(os.environ, TMPDIR=tmp)
         return subprocess.run([sys.executable, "-I", "-c", CHILD, LIB, tmp] + list(sig), env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=60)
+                              timeout=scaled(60))
 
     def left(self, tmp):
         return sorted(n for n in os.listdir(tmp) if n.startswith("apilane-start-"))
@@ -69,7 +70,7 @@ class KilledStartTest(unittest.TestCase):
             rec = json.loads(f.read())
         pg = rec["pid"]
         same = RUNS._began(proc.started, pg, rec["at"], rec.get("by")) is True
-        deadline, sig = time.monotonic() + 10, signal.SIGKILL if same else 0
+        deadline, sig = time.monotonic() + scaled(10), signal.SIGKILL if same else 0
         while time.monotonic() < deadline:
             try:
                 os.killpg(pg, sig)

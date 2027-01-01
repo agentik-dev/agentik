@@ -40,7 +40,7 @@ func TestAR11_4_HookDeniesNestedRun(t *testing.T) {
 		t.Fatal("relay run denied outside a sitting")
 	}
 	in := `{"tool_name":"Bash","tool_input":{"command":"relay run --rows a"}}`
-	b, _ := json.Marshal(preToolUse([]byte(in), inRow))
+	b, _ := json.Marshal(preToolUse([]byte(in), inRow, nil))
 	if s := string(b); !strings.Contains(s, `"permissionDecision":"deny"`) || !strings.Contains(s, "relay: nested-run: ") {
 		t.Fatalf("preToolUse = %s", s)
 	}

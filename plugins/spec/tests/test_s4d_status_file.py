@@ -19,6 +19,7 @@ from spec import states, status
 from tests import states_fixture
 from tests.test_s2_intake import ROOT
 from tests.test_s4d_status_json import KEY, Status, with_lists
+from tests._timing import scaled
 
 NAME = "STATUS.md"
 HEADS = ("## States", "## Open questions", "## Open proposals", "## Closed proposals",
@@ -31,14 +32,14 @@ CUT = ("import os, sys\nfrom spec import status\n"
        "os.replace = cut\n"
        "sys.exit(status.main(sys.argv[1:], sys.stdout, sys.stderr))\n")
 # the second temp file of a run cannot be made
-NO_SECOND_TEMP = ("import errno, os, sys\nfrom spec import intake, status\n"
-                  "made, real = [], intake._temp\n"
+NO_SECOND_TEMP = ("import errno, os, sys\nfrom spec import fs, status\n"
+                  "made, real = [], fs.create_temp\n"
                   "def temp(folder, name):\n"
                   "    made.append(folder)\n"
                   "    if len(made) == 2:\n"
                   "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
                   "    return real(folder, name)\n"
-                  "intake._temp = temp\n"
+                  "fs.create_temp = temp\n"
                   "sys.exit(status.main(sys.argv[1:], sys.stdout, sys.stderr))\n")
 
 
@@ -170,7 +171,7 @@ class Refusals(File):
         p = subprocess.run([sys.executable, "-c", CUT, KEY, "--write"] + lists, cwd=self.repo,
                            env=dict(self.env, PYTHONDONTWRITEBYTECODE="1",
                                     PYTHONPATH=os.path.join(ROOT, "plugin", "lib")),
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         self.assertNotEqual(p.returncode, 0)
         self.assertIn(b"KeyboardInterrupt", p.stderr)
         self.assertEqual(self.read(self.path()), b"the old file\n")
@@ -216,7 +217,7 @@ class Refusals(File):
                            cwd=self.repo,
                            env=dict(self.env, PYTHONDONTWRITEBYTECODE="1",
                                     PYTHONPATH=os.path.join(ROOT, "plugin", "lib")),
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         self.assertEqual((p.returncode, p.stdout, p.stderr),
                          (2, b"", b"status: cannot write requirements/loans/STATUS.md "
                                   b"(No space left on device)\n"))

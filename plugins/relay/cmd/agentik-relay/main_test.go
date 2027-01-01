@@ -1048,8 +1048,9 @@ func TestNested(t *testing.T) {
 		"## 4. Findings that name this row\nNone.\n\n## 5. Forbidden reads\nNone.\n\n## 6. Report (capped)\nA table.\n"), 0o644)
 	env := []string{"HOME=" + home, "XDG_STATE_HOME=" + outer, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t"}
+	env = append(env, "PATH="+quietPath(t)) // a quiet machine: the load breaker never opens
 	for _, kv := range os.Environ() {
-		if k, _, _ := strings.Cut(kv, "="); k == "PATH" || k == "GOCACHE" || k == "GOPATH" || k == "TMPDIR" {
+		if k, _, _ := strings.Cut(kv, "="); k == "GOCACHE" || k == "GOPATH" || k == "TMPDIR" {
 			env = append(env, kv) // never RELAY_*, CLAUDE*, the real HOME or state
 		}
 	}

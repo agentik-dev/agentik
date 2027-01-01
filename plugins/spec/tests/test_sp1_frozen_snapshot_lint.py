@@ -14,6 +14,7 @@ import sys
 
 from tests.test_s2_intake import REQLINT, desk
 from tests.test_sp1_answered import FAULT, Answered, desk_log
+from tests._timing import scaled
 
 SNAP = "requirements/loans/2.md"
 BESIDE = "requirements/loans/proposals.jsonl"
@@ -28,7 +29,7 @@ class FrozenSnapshot(Answered):
         """reqlint.py run from `cwd`, so a path it prints is spelled as the verb's run."""
         p = subprocess.run([sys.executable, REQLINT] + list(words), cwd=cwd or self.repo,
                            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         return p.returncode, p.stdout, p.stderr
 
     def passes(self, path, log, cwd=None):

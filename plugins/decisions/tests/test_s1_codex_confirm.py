@@ -109,6 +109,30 @@ class CodexIsAnAgent(unittest.TestCase):
         why = batchaccept.in_session({"CODEX_HOME": "/x", "CODEX_THREAD_ID": "t"}, lambda: PERSON)
         self.assertEqual(why, "the environment holds CODEX_THREAD_ID")
 
+    def test_the_owners_tmpdir_alone_goes_on_to_the_ancestors(self):
+        """Row s2-session-owner-tmpdir: the owner's login shell exports `CLAUDE_CODE_TMPDIR`."""
+        read = []
+        env = {"HOME": "/h", "CLAUDE_CODE_TMPDIR": "/x"}
+        self.assertIsNone(batchaccept.agent_variable(env))
+        self.assertIsNone(batchaccept.in_session(env, lambda: read.append(1) or PERSON))
+        self.assertEqual(read, [1])
+        why = batchaccept.in_session(env, lambda: ["zsh", "claude", "launchd"])
+        self.assertEqual(why, "an ancestor process is `claude`")
+
+    def test_the_owners_tmpdir_beside_an_agents_name_is_refused(self):
+        for var in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT",
+                    "AGENTIK_ROLE"):
+            with self.subTest(var=var):
+                env = {"HOME": "/h", "CLAUDE_CODE_TMPDIR": "/x", var: "1"}
+                why = batchaccept.in_session(env, lambda: PERSON)
+                self.assertEqual(why, "the environment holds %s" % var)
+
+    def test_a_name_near_the_owners_tmpdir_is_refused(self):
+        for var in ("CLAUDE_CODE_TMPDIR_X", "CLAUDE_CODE_TMPDIRS", "CLAUDE_CODE_TMP"):
+            with self.subTest(var=var):
+                why = batchaccept.in_session({"HOME": "/h", var: "/x"}, lambda: PERSON)
+                self.assertEqual(why, "the environment holds %s" % var)
+
     def test_a_codex_script_under_an_interpreter_is_hosted(self):
         self.assertEqual(batchaccept.hosted(["node", "/opt/x/bin/codex"]), "codex")
 
@@ -127,6 +151,7 @@ class CopiesAreEqual(unittest.TestCase):
         lists = next(iter(seen.values()))
         self.assertIn("CODEX_", lists[1])
         self.assertIn("codex", lists[3])
+        self.assertEqual(lists[2], ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR", "CODEX_HOME"))
 
 
 # R6 (review 2 F2): a script named `codex` in a folder with a space, run by a real interpreter

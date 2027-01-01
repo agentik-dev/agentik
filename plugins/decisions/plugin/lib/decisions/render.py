@@ -63,11 +63,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 
-from . import questions
+from . import proc, questions
 from .ask import LOCK, NEW_WAIT
-from .common import (GIT_TIMEOUT, Refusal, bounded, commit_texts, disk_text, held, keeps_crlf,
+from .common import (GIT_TIMEOUT, Refusal, bounded, commit_texts, disk_text, flocked, held, keeps_crlf,
                      on_disk, read_text, records_of, write_text, TEMP_PREFIX)
 from .ledger import (DATE, IN_FORCE, READ_FORMAT, TREE_SESSION, amended, display,
                      final_parenthetical, folded, format_of, is_every, is_tree, lint, load,
@@ -163,7 +164,7 @@ def link_again(path, names, verb, err):
             if ours:
                 raise Refusal("%s: %s is written, and %s, a hard link of it before, could not "
                               "be linked to it again: %s; it holds the old text"
-                              % (verb, display(path), display(name), why.strerror or why))
+                              % (verb, display(path), display(name), why.strerror or why)) from why
         if ours:
             linked.append(name)
         else:
@@ -212,7 +213,7 @@ GATES_HEAD = ("# The edit gates: the files below are refused to an edit tool and
               "# decisions render` and `answer` add the files they write.\n")
 
 
-def _checkout_top(path):
+def checkout_top(path):
     """The nearest folder above `path` that holds a `.git`, a worktree's file included."""
     folder = os.path.dirname(path)
     while True:
@@ -379,9 +380,9 @@ def _gate_line(target, base=None):
         return os.path.join(_owner_folder(), GATES), (
             "~/" + spelled[len(home) + 1:] if spelled.startswith(home + os.sep) else spelled)
     real = os.path.realpath(target)
-    top = _checkout_top(real)  # r1: a link into a checkout is that checkout's file
+    top = checkout_top(real)  # r1: a link into a checkout is that checkout's file
     target = real if top is not None else spelled
-    top = top if top is not None else _checkout_top(target)
+    top = top if top is not None else checkout_top(target)
     folder = os.path.dirname(target)
     if top is not None:
         parts = os.path.relpath(target, top).split(os.sep)
@@ -432,28 +433,63 @@ def list_gate(target, err=None, verb="render", base=None):
     is listed in `base`'s list, relative to `base`; `target` may be a glob, written as
     spelled. Never raises: a list it cannot write is one warning on `err` (r1 F2). Returns
     the list written, or None."""
-    gates = None
-    try:
-        found = _gate_line(target, base)
-        if found is None:
-            return None
-        gates, line = found
-        old = read_text(gates) if os.path.exists(gates) else None
-        if old is not None and line in (l.strip() for l in old.splitlines()):
-            return None
-        text = GATES_HEAD if old is None else (old if old.endswith("\n") or not old
-                                               else old + "\n")
-        os.makedirs(os.path.dirname(gates), exist_ok=True)
-        write_text(gates, text + line + "\n")
-        return gates
-    except (OSError, ValueError, Refusal) as why:
-        # n81: target and list are spelled one way, by real path under the home folder's real
-        # path; a line that could not be made names the target once
+    return list_gates([(target, base)], err, verb)[0][1]
+
+
+def list_gates(targets, err=None, verb="render"):
+    """Add (target, base) pairs to their respective lists, once per file.
+    Report only newly added paths, in the same order as the input."""
+    listed, groups = [], {}
+
+    def warn_unlisted(target, gates, why):
         what = ("%s cannot be written" % _spelled(gates) if gates is not None
                 else "its line cannot be resolved")
         (err or sys.stderr).write("%s: warning: %s is not listed: %s (%s)\n"
                                   % (verb, _spelled(target), what, why))
-        return None
+
+    for index, (target, base) in enumerate(targets):
+        listed.append((target, None))
+        try:
+            found = _gate_line(target, base)
+            if found is not None:
+                gates, line = found
+                groups.setdefault(gates, []).append((index, line))
+        except (OSError, ValueError, Refusal) as exc:
+            warn_unlisted(target, None, exc)
+    for gates, entries in groups.items():
+        try:
+            for index in _extend_gates(gates, entries):
+                listed[index] = (listed[index][0], gates)
+        except (OSError, ValueError, Refusal) as exc:
+            for index, _ in entries:
+                warn_unlisted(listed[index][0], gates, exc)
+    return listed
+
+
+def _extend_gates(gates, entries):
+    """Serialize cooperating writers on the directory, which survives the rename."""
+    folder = os.path.dirname(gates)
+    os.makedirs(folder, exist_ok=True)
+    fd = os.open(os.path.dirname(os.path.realpath(gates)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = time.monotonic() + NEW_WAIT
+        while not flocked(fd):
+            if time.monotonic() >= deadline:
+                raise Refusal("another writer holds the edit-gates folder")
+            time.sleep(0.05)
+        old = read_text(gates) if os.path.exists(gates) else GATES_HEAD
+        seen = {line.strip() for line in old.splitlines()}
+        added = {}
+        for index, line in entries:
+            if line not in seen:
+                added[index] = line
+                seen.add(line)
+        if added:
+            prefix = old + "\n" if old and not old.endswith("\n") else old
+            write_text(gates, prefix + "".join(line + "\n" for line in added.values()))
+        return added.keys()
+    finally:
+        os.close(fd)
 
 
 def gate_said(out, verb, listed):
@@ -488,8 +524,8 @@ def _list_lines(gates):
             text = ""
     except OSError:
         return []
-    return [(n, l.strip()) for n, l in enumerate(text.splitlines(), 1)
-            if l.strip() and not l.strip().startswith("#")]
+    return [(n, line.strip()) for n, line in enumerate(text.splitlines(), 1)
+            if line.strip() and not line.strip().startswith("#")]
 
 
 def _checkout_warning(gates, top, up, n, line, keep):
@@ -516,7 +552,7 @@ def _lower_layer(line, home):
     full = home + line[1:] if line.startswith("~/") else line
     if not full.startswith("/") or _owners(full):
         return None
-    layer, folder = _checkout_top(full), os.path.dirname(full)
+    layer, folder = checkout_top(full), os.path.dirname(full)
     if layer is not None:
         return layer
     found = _match(folder, home)
@@ -541,7 +577,7 @@ def gate_warnings(path):
     owner's list outside its config folder, the home folder and every checkout, which no
     verb lists, so a line an older version left is found; a line the warning before names
     gets that one alone."""
-    found, top = [], _checkout_top(os.path.abspath(path))
+    found, top = [], checkout_top(os.path.abspath(path))
     keep = "a checkout's list holds its own files, relative to its top level"
     if top is not None:
         gates, up = os.path.join(top, ".claude", GATES), os.path.dirname(top)
@@ -582,7 +618,7 @@ def _stray(line, home):
     folder's file in another spelling is never called stray."""
     if not line.startswith("/") or _owners(line) or _below(line, home):
         return False
-    return _checkout_top(os.path.realpath(line)) is None and _checkout_top(line) is None
+    return checkout_top(os.path.realpath(line)) is None and checkout_top(line) is None
 
 
 def short_tail(text):
@@ -629,8 +665,7 @@ def growth(old, new, crlf=False):
 
 def tilde(path):
     """`path` absolute, with the home directory written `~`."""
-    path, home = os.path.abspath(path), os.path.expanduser("~").rstrip(os.sep)
-    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+    return real_tilde(path, resolve=False)
 
 
 def is_ledger(target, ledger):
@@ -674,13 +709,13 @@ def head_holds(path, data):
         sha = out.strip()
         if code != 0 or not sha:
             return None
-        blob = subprocess.run(["git", "cat-file", "blob", "%s:./%s" % (sha, name)],
-                              cwd=where, env=env, capture_output=True, timeout=GIT_TIMEOUT)
-        if blob.returncode != 0 or blob.stdout != data:
+        code, blob = proc.read_output(["git", "cat-file", "blob", "%s:./%s" % (sha, name)],
+                                      GIT_TIMEOUT, limit=len(data), cwd=where, env=env)
+        if code != 0 or blob != data:
             return None
         code, out = bounded(["git", "rev-parse", "--short", sha], GIT_TIMEOUT, cwd=where,
                             env=env)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     return out.strip() if code == 0 and out.strip() else None
 
@@ -696,7 +731,7 @@ def cmd_fold(path, out, err):
             with open(path, "rb") as handle:
                 data = handle.read()
         except OSError as exc:
-            raise Refusal("%s: unreadable: %s" % (path, exc))
+            raise Refusal("%s: unreadable: %s" % (path, exc)) from exc
         new, done, left = fold_tails(old)
         for number in left:
             err.write("render: entry %d's latest amendment names no source, so its tail "
@@ -865,7 +900,7 @@ def read_draft(draft):
         text = read_text(draft)
         apply(text, "", name)
     except Refusal as why:
-        raise Refusal("render: the draft %s; nothing written" % why)
+        raise Refusal("render: the draft %s; nothing written" % why) from why
     return text
 
 
@@ -947,8 +982,10 @@ def other_tree(folder):
     return None
 
 
-def cmd_tree(args, ledger, path, out, err, ceiling):
+def cmd_tree(args, ledger, path, out, err, ceiling, *, commit=None):
     """`render --scope tree` (d36 ruling 2): the tree's section alone, the file whole."""
+    if commit is None:
+        commit = commit_texts
     # d36 r1 F2: an emptied section still has its file, with no entry in its block
     if not any(a.name.lower() == TREE_SESSION.lower() for a in ledger.areas):
         raise Refusal("render: %s holds no `### %s`, so it has no tree's file to write; "
@@ -1005,10 +1042,9 @@ def cmd_tree(args, ledger, path, out, err, ceiling):
         gate_said(out, "render", [(target, list_gate(target, err))])
         return 0
     was, crlf = disk_text(target), keeps_crlf(target)
-    # s4f2 review r1 B2: by the module's `commit_texts`, which a format-2 `render` joins
-    # to the write of its ledger, so a failure at any replace leaves no file written
+    # Format 2 joins this file to the ledger write.
     linked = hard_names(target)
-    commit_texts([(target, text)])
+    commit([(target, text)])
     linked = link_again(target, linked, "render", err)
     gates = [(name, list_gate(name, err)) for name in [target] + linked]
     out.write("render: wrote %s: %s\n" % (display(target), growth(was, text, crlf)))
@@ -1027,9 +1063,11 @@ def cmd_render(args, path, out, err):
     return render_block(args, ledger, path, out, err)
 
 
-def render_block(args, ledger, path, out, err):
+def render_block(args, ledger, path, out, err, *, commit=None):
     """`render` past the lint: the block for `ledger`, the ledger at `path`; d47 R4 passes a
     format-2 ledger's lines in through `ledger`."""
+    if commit is None:
+        commit = commit_texts
     ceiling = getattr(args, "ceiling", False)
     if ceiling and not (args.check or args.lint):
         raise Refusal("render: --ceiling goes with --check or --lint; nothing written")
@@ -1040,7 +1078,7 @@ def render_block(args, ledger, path, out, err):
         raise Refusal("render: --draft measures the repo's block, not --scope tree; nothing "
                       "written")
     if getattr(args, "scope", None) == "tree":
-        return cmd_tree(args, ledger, path, out, err, ceiling)
+        return cmd_tree(args, ledger, path, out, err, ceiling, commit=commit)
     target = os.path.abspath(os.path.expanduser(args.into)) if args.into else \
         os.path.join(os.path.dirname(path), TARGET)
     if args.lint:
@@ -1172,7 +1210,7 @@ def render_block(args, ledger, path, out, err):
                 writes.append((comp, new_a))
                 notes.append((comp, was_a, new_a, crlf_a))
     if writes:
-        commit_texts(writes)
+        commit(writes)
         linked = link_again(target, linked, "render", err)
     listed = []
     for dest, before, after, crlf_d in notes:

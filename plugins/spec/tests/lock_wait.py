@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from tests.test_s2_intake import REQLINT
+from tests._timing import scaled
 
 
 CONTENDER = """
@@ -39,13 +40,13 @@ def waiting_writer(test, date, *argv):
         if child.poll() is None:
             child.kill()
         if not child.stdout.closed:
-            child.communicate(timeout=10)
+            child.communicate(timeout=scaled(10))
 
     test.addCleanup(finish)
-    test.assertTrue(select.select([child.stdout], [], [], 20)[0], "no lock attempt")
+    test.assertTrue(select.select([child.stdout], [], [], scaled(20))[0], "no lock attempt")
     signal = child.stdout.readline()
     if not signal:
-        test.fail(child.communicate(timeout=10)[1])
+        test.fail(child.communicate(timeout=scaled(10))[1])
     test.assertEqual(signal, b"waiting\n")
     test.assertIsNone(child.poll())
     return child

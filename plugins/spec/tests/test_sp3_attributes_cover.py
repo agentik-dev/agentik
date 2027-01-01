@@ -27,6 +27,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 from spec import store  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 REGISTERED = ["./plugins/a/plugin", "./plugins/b/plugin"]
 ROOT_RULE = "plugins/*/spec/log.jsonl merge=union\n"
@@ -59,7 +60,7 @@ class Base(unittest.TestCase):
     def git(self, path, *args):
         return subprocess.run(["git", "-C", path] + list(args), env=self.env, check=True,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=30).stdout.decode("utf-8")
+                              stderr=subprocess.DEVNULL, timeout=scaled(30)).stdout.decode("utf-8")
 
     def path(self, *parts):
         return os.path.join(self.repo, *parts)
@@ -232,7 +233,7 @@ class R2TheCoverCheck(Base):
         for how, effect in (("exit 128", [failed]),
                             ("timeout", subprocess.TimeoutExpired(["git"], 10)),
                             ("no git", OSError(2, "No such file or directory"))):
-            with self.subTest(how=how), mock.patch.object(store.subprocess, "run",
+            with self.subTest(how=how), mock.patch.object(subprocess, "run",
                                                           side_effect=effect):
                 self.assertFalse(store.covered(here))
 
@@ -249,7 +250,7 @@ class R2TheCoverCheck(Base):
             calls.append((list(argv), dict(kwargs.get("env") or {})))
             return real(argv, *args, **kwargs)
 
-        with mock.patch.object(store.subprocess, "run", side_effect=spy):
+        with mock.patch.object(subprocess, "run", side_effect=spy):
             self.assertTrue(store.covered(here))
         attr = [(argv, env) for argv, env in calls if "check-attr" in argv]
         self.assertEqual(len(attr), 1, calls)

@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from tests.test_s2_intake import DESK, REQLINT, ROOT, Checkout, desk
+from tests._timing import scaled
 
 EXAMPLES = os.path.join(ROOT, "docs", "examples")
 
@@ -31,7 +32,7 @@ class Answered(Checkout):
     def reqlint(self, *words):
         p = subprocess.run([sys.executable, REQLINT] + list(words), cwd=self.repo, env=self.env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         return p.returncode, p.stdout, p.stderr
 
     def verb(self, *words):

@@ -73,6 +73,39 @@ def test_r8_a_made_up_claude_name_is_refused(lw, var):
     assert lw.clist.read_text() == CHECKOUT
 
 
+# ---- row s2-session-owner-tmpdir: CLAUDE_CODE_TMPDIR is the owner's too -------------------------
+
+def test_tmpdir_alone_passes_check_1(lw, tmp_path):
+    """The owner's login shell exports it while a RAM disk is mounted; it says where a folder is."""
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, env=dict(lw.env, CLAUDE_CODE_TMPDIR=str(tmp_path)),
+                      tty=tty)
+    assert rc == 0 and tty.asked == 1, err
+    assert gatesconfirm.agent_variable({"CLAUDE_CODE_TMPDIR": str(tmp_path)}) is None
+    assert lw.clist.read_text() == REMOVAL
+
+
+@pytest.mark.parametrize("var", ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT",
+                                 "AGENTIK_ROLE"])
+def test_tmpdir_beside_an_agents_name_is_refused(lw, tmp_path, var):
+    env = dict(lw.env, CLAUDE_CODE_TMPDIR=str(tmp_path), **{var: "x"})
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, env=env, tty=_no_ask)
+    assert rc == 1 and var in err and "terminal of your own" in err, err
+    assert "CLAUDE_CODE_TMPDIR" not in err.split("environment holds", 1)[1].split(")")[0], err
+    _no_code(None, err, pre[1])
+    assert gatesconfirm.agent_variable({"CLAUDE_CODE_TMPDIR": "/x", var: "x"}) == var
+    assert lw.clist.read_text() == CHECKOUT
+
+
+@pytest.mark.parametrize("var", ["CLAUDE_CODE_TMPDIR_X", "CLAUDE_CODE_TMPDIRS", "CLAUDE_CODE_TMP"])
+def test_a_name_near_tmpdir_is_refused(lw, var):
+    """Only the exact name passes, never a prefix of it or a name it is a prefix of."""
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, env=dict(lw.env, **{var: "x"}), tty=_no_ask)
+    assert rc == 1 and var in err and "terminal of your own" in err, err
+    _no_code(None, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+
+
 def test_r8_the_other_markers_stay_beside_claude_config_dir(lw, tmp_path):
     for var in ("ANTIGRAVITY_X", "GEMINI_X", "AUGMENT_X", "AGENTIK_DRIVER", "AGENTIK_ROLE"):
         env = dict(lw.env, CLAUDE_CONFIG_DIR=str(tmp_path), **{var: "x"})

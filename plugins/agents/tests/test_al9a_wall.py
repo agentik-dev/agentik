@@ -15,6 +15,7 @@ in a temp folder, on a PATH built from nothing. Every key is made up; the stub b
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al2_wall as al2  # noqa: E402  (its fake, its builders, its temp home)
 import test_al2b_argv as al2b  # noqa: E402  (its reading of a bwrap argv)
+from _timing import scaled  # noqa: E402
 
 wall = al2.load("wall")
 probe = al2.load("probe")
@@ -61,7 +63,7 @@ def git(*argv, cwd):
     env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
            "HOME": cwd}
     subprocess.run([GIT, "-c", "core.hooksPath=/dev/null", "-C", cwd] + list(argv), env=env,
-                   check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+                   check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=scaled(60))
 
 
 def worktree(root):
@@ -331,7 +333,7 @@ class DeviceTest(WriteCase):
         script = "echo gone > /dev/null && echo seen > /dev/fd/1"
         cmd = wall.wrap([self.fake, "/bin/sh", "-c", script], read=[self.job],
                         write=[self.run_dir], net="all", home=self.home.root)
-        run = subprocess.run(cmd, capture_output=True, text=True, cwd="/", timeout=60,
+        run = subprocess.run(cmd, capture_output=True, text=True, cwd="/", timeout=scaled(60),
                              env={"PATH": "/usr/bin:/bin", "HOME": self.home.root,
                                   "FAKE_MARK": mark})
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -912,7 +914,7 @@ class InertTest(WriterCase):
         def planted(stub, headers, body, raw):   # as if the CLI had loaded it into its prompt
             tree = os.path.join(self.roots.state, "probe", "writer", "tree", "CLAUDE.md")
             if os.path.exists(tree):
-                raw += open(tree).read().splitlines()[0]
+                raw += Path(tree).read_text(encoding="utf-8").splitlines()[0]
             return real(stub, headers, body, raw)
         with mock.patch.object(stubapi.Stub, "record", planted):
             rec = self.run_writer("good")
@@ -1098,7 +1100,7 @@ class Al9cReadFirstTest(Al9cCase):
         try:
             env = {"PATH": "/usr/bin:/bin", "HOME": self.home.root,
                    "ANTHROPIC_BASE_URL": stub.url, "ANTHROPIC_API_KEY": "made-up-key"}
-            subprocess.run([self.cli("good"), "--tools", "Read,Edit"], env=env, timeout=30,
+            subprocess.run([self.cli("good"), "--tools", "Read,Edit"], env=env, timeout=scaled(30),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         finally:
             stub.stop()

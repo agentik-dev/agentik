@@ -21,6 +21,17 @@ DROPPED = ("scope", "rule", "against", "supersede", "stats", "check", "index")
 
 class Verbs(Hermetic):
 
+    def test_package_preserves_legacy_exports(self):
+        expected = {}
+        for module in (decisions.common, decisions.ledger, decisions.lookup, decisions.ask,
+                       decisions.render, decisions.answer, decisions.speak, decisions.selector,
+                       decisions.doctor, decisions.backlog, decisions.analyze, decisions.cli):
+            expected.update((name, getattr(module, name)) for name in module.__all__)
+        self.assertCountEqual(decisions.__all__, expected.keys())
+        for name, value in expected.items():
+            with self.subTest(name=name):
+                self.assertIs(getattr(decisions, name), value)
+
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         return decisions.main(list(argv), out=out, err=err), out.getvalue(), err.getvalue()
@@ -49,6 +60,21 @@ class Verbs(Hermetic):
         code, _, err = self.run_cli()
         self.assertEqual(code, 2)
         self.assertIn("name a verb: %s" % ", ".join(VERBS), err)
+
+        for name in ("propose", "accept", "reject", "prefer", "prefs"):
+            self.assertIn(name, err)
+
+    def test_dispatch_names_cover_the_parser(self):
+        parser = decisions.build_parser()
+        self.assertCountEqual(decisions.cli.ALL_VERBS, parser.verbs.choices.keys())
+
+    def test_format_two_typos_suggest_the_verb(self):
+        for word, verb in (("propos", "propose"), ("acept", "accept"),
+                           ("rejct", "reject"), ("prefre", "prefer")):
+            with self.subTest(word=word):
+                code, out, err = self.run_cli(word)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("agentik decisions %s --help" % verb, err)
 
     def test_doc_lines_within_100_characters(self):
         # d18 1a obs: the docstring `--help` prints keeps every line within 100 characters

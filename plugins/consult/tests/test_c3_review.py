@@ -18,7 +18,7 @@ import unittest
 from tests._timing import scaled
 from tests.test_c0_skeleton import describe_inside_1s
 from tests.test_c1_check import CLEAN, CLEAN_SPEC, ROOT, Base
-from consult import cli, review, table  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
+from consult import review_core, cli, review, table  # noqa: E402  (test_c1_check puts plugin/lib on sys.path)
 from consult.review import subfolder as folder_of  # noqa: E402
 from agentik_term import term  # noqa: E402
 
@@ -348,7 +348,7 @@ class Reply(ReviewBase):
         top = self.repo(files=FOUR)
         p, got = self.review_json("--yes", "--out", self.out, os.path.join(top, "CLAUDE.md"))
         self.assertEqual(p.returncode, 3)
-        self.assertEqual(got["checks"][0]["remedy"], review.HARNESS_REMEDY)
+        self.assertEqual(got["checks"][0]["remedy"], review_core.HARNESS_REMEDY)
 
     def test_reply_text_is_read_from_the_answer_or_its_lines(self):
         reply = fenced(GOOD)
@@ -418,7 +418,7 @@ class Rubrics(unittest.TestCase):
     def test_rubrics_each_file_exists_and_holds_the_replys_shape(self):
         for kind in review.KINDS:
             path, text = review.rubric(kind)
-            self.assertTrue(path.startswith(review.RUBRICS) and path.endswith(".md"), path)
+            self.assertTrue(path.startswith(review_core.RUBRICS) and path.endswith(".md"), path)
             got = self.shape(text)
             self.assertEqual(sorted(got), ["findings", "rewrite"])
             for f in got["findings"]:
@@ -429,7 +429,7 @@ class Rubrics(unittest.TestCase):
         # a rubric is prompt text: under a structural file's name the repo would hold it edit-gated
         structural = {"claude.md", "agents.md", "spec.md", table.LEDGER_FOLDER + ".md",
                       "preferences.md"}
-        found = sorted(set(os.listdir(review.RUBRICS)) | set(review.RUBRIC_OF.values()))
+        found = sorted(set(os.listdir(review_core.RUBRICS)) | set(review_core.RUBRIC_OF.values()))
         self.assertIn("claude-md.md", found)
         self.assertEqual([name for name in found
                           if unicodedata.normalize("NFD", name).casefold() in structural], [])
@@ -475,7 +475,7 @@ class Report(ReviewBase):
         self.assertEqual(names["agentik-harness exec"], "ok")
         os.remove(os.path.join(self.stubs, "agentik-harness"))
         rows = {n: (s, r) for n, s, _, r in doctor.run_checks(env)}
-        self.assertEqual(rows["agentik-harness exec"], ("warn", review.HARNESS_REMEDY))
+        self.assertEqual(rows["agentik-harness exec"], ("warn", review_core.HARNESS_REMEDY))
 
 
 if __name__ == "__main__":

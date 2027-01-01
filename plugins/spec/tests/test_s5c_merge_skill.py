@@ -19,6 +19,7 @@ from tests.test_s5b_author_skill import run_form, spans
 from tests.test_s5c_merge_choices import rows
 from tests.test_s5c_merge_page import EXAMPLE, Example, edits
 from tests.test_sp1_skill_tools import TOOLS as SKILL_TOOLS
+from tests._timing import scaled
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "merge", "SKILL.md")
 PAGE = os.path.join(ROOT, "docs", "spec-merge.md")
@@ -94,7 +95,7 @@ class TheFrontmatter(unittest.TestCase):
         p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts",
                                                          "plugin-description-bytes"),
                             os.path.join(ROOT, "plugin")], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(30))
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         self.assertIn(b"  skill  merge\n", p.stdout)
 

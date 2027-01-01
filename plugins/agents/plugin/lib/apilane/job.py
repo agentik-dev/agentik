@@ -128,7 +128,7 @@ def _commands(value, where):
     return tuple(list(a) for a in value)
 
 
-def _check(value, jobs):
+def check_options(value, jobs):
     """The job's `check` object as a dict: `commands`, `env`, the caps where given, `rounds` and
     `jobs` with their defaults (al21b R1, R2). The caps are judged against the user file at the
     plan."""
@@ -329,7 +329,7 @@ def from_obj(obj, *, types=None):
     timeout = _positive(obj, "timeout_sec", DEFAULT_TIMEOUT_SEC)
     if isinstance(timeout, float) and timeout.is_integer():
         timeout = int(timeout)
-    check = _check(obj["check"], jobs) if "check" in obj else None
+    check = check_options(obj["check"], jobs) if "check" in obj else None
     resume = _resume(obj["resume"], repo) if obj.get("resume") is not None else None
     return Job(jid, budget, tuple(dirs), tuple(shards),
                None if max_shard is None else float(max_shard), jobs, timeout, tag, repo,
@@ -480,7 +480,7 @@ def _tasks(path):
     return out
 
 
-def _value(flag, text, kind):
+def option_value(flag, text, kind):
     try:
         value = kind(text)
     except (ValueError, OverflowError):
@@ -524,7 +524,7 @@ def from_argv(argv, *, types=None):
     obj = {"schema": SCHEMA}
     if "--budget-usd" not in opts:
         raise _shape("budget_usd", "missing")
-    obj["budget_usd"] = _value("--budget-usd", opts["--budget-usd"], float)
+    obj["budget_usd"] = option_value("--budget-usd", opts["--budget-usd"], float)
     profile = opts.get("--profile", DEFAULT_PROFILE)
     if writes(profile):
         raise JobError("write.short", profile=profile)
@@ -539,11 +539,11 @@ def from_argv(argv, *, types=None):
     if "--tag" in opts:
         obj["tag"] = opts["--tag"]
     if "--jobs" in opts:
-        obj["jobs"] = _value("--jobs", opts["--jobs"], int)
+        obj["jobs"] = option_value("--jobs", opts["--jobs"], int)
     if "--max-shard-usd" in opts:
-        obj["max_shard_usd"] = _value("--max-shard-usd", opts["--max-shard-usd"], float)
+        obj["max_shard_usd"] = option_value("--max-shard-usd", opts["--max-shard-usd"], float)
     if "--timeout-sec" in opts:
-        obj["timeout_sec"] = _value("--timeout-sec", opts["--timeout-sec"], float)
+        obj["timeout_sec"] = option_value("--timeout-sec", opts["--timeout-sec"], float)
     return from_obj(obj, types=types)
 
 

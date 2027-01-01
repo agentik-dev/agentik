@@ -11,6 +11,7 @@ from unittest import mock
 
 from observer import __version__, cli
 from observer.agentik_term import term
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCTOR_KEYS = {"version", "ok", "session", "relay", "harness", "observer", "agents", "config"}
@@ -35,7 +36,7 @@ class TestSurface(unittest.TestCase):
     def test_version_from_the_module(self):
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         done = subprocess.run([sys.executable, "-m", "observer", "--version"], cwd=ROOT,
-                              capture_output=True, text=True, env=env, timeout=30)
+                              capture_output=True, text=True, env=env, timeout=scaled(30))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip(), "agentik-observer 0.11.3")
 

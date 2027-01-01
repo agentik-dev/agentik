@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from _timing import scaled
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN = os.path.join(REPO, "plugin")
@@ -81,7 +82,7 @@ class Repo:
         argv = ([PY_WRAPPER, "respeak-include.py"] if wrapper
                 else [sys.executable, SCRIPT]) + list(args)
         return subprocess.run(argv, cwd=cwd or self.repo, env=self.env, text=True,
-                              capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=scaled(60))
 
     def path(self, rel):
         return os.path.join(self.repo, rel)
@@ -364,7 +365,7 @@ class Hygiene(Base):
         with open(allow, "w") as f:
             f.write(".claude/respeak/include.md: sibling\n")  # §3: the consumer's line
         p = subprocess.run([sys.executable, HYGIENE, "--repo", scan, "--allow", allow],
-                           env=self.r.env, text=True, capture_output=True, timeout=60)
+                           env=self.r.env, text=True, capture_output=True, timeout=scaled(60))
         self.assertExit(p, 0)
 
 
@@ -446,7 +447,7 @@ class Wrapper(unittest.TestCase):
 
     def test_respeak_py_sh_still_runs_a_script(self):
         p = subprocess.run(["bash", OLD_WRAPPER, "respeak-measure.py", "--help"], text=True,
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=scaled(60))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_respeak_py_sh_needs_no_bash_on_path(self):
@@ -454,10 +455,10 @@ class Wrapper(unittest.TestCase):
         # names this interpreter, since /usr/bin's python3 has no PyYAML under a temp HOME
         env = dict(os.environ, PATH="/usr/bin", RESPEAK_PYTHON=sys.executable)
         p = subprocess.run(["/bin/bash", OLD_WRAPPER, "respeak-measure.py", "--help"], env=env,
-                           text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+                           text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=scaled(60))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         p = subprocess.run(["/bin/bash", OLD_WRAPPER], env=env, text=True, capture_output=True,
-                           stdin=subprocess.DEVNULL, timeout=60)
+                           stdin=subprocess.DEVNULL, timeout=scaled(60))
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIn("usage: respeak-py.sh ", p.stderr)
 

@@ -57,32 +57,37 @@ func TestAR17D_0_UsageLimitStopsNight(t *testing.T) { accountStops(t, usageText,
 
 func TestAR17D_0_AuthStopsNight(t *testing.T) { accountStops(t, authText, relay.Auth) }
 
-// TestAR17D_0_ParallelRowsKilled: under --parallel 2, r1's usage limit
-// kills r2 mid-sitting (TERM within KillGrace), r2 reads failed usage-limit
-// with a kill line naming the reason, and r3 is never spawned.
+// Under --parallel 2 an account stop kills r2 mid-sitting. Both its kill
+// and exit records must retain the reason, and r3 must never start.
 func TestAR17D_0_ParallelRowsKilled(t *testing.T) {
+	t.Run("usage-limit", func(t *testing.T) { parallelAccountStop(t, usageText, relay.UsageLimit) })
+	t.Run("auth", func(t *testing.T) { parallelAccountStop(t, authText, relay.Auth) })
+}
+
+func parallelAccountStop(t *testing.T, text string, want relay.StopReason) {
+	t.Helper()
 	w, q, by := nightWorld(t,
-		spec{id: "r1", echo: "ok", fixture: "ok.jsonl", env: []string{"FAKECLAUDE_RESULT=" + usageText, "FAKECLAUDE_DELAY_MS=50"}},
+		spec{id: "r1", echo: "ok", fixture: "ok.jsonl", env: []string{"FAKECLAUDE_RESULT=" + text, "FAKECLAUDE_DELAY_MS=50"}},
 		spec{id: "r2", echo: "ok", fixture: "ok.jsonl", env: []string{fmt.Sprintf("FAKECLAUDE_DELAY_MS=%d", testtime.Scaled(4*time.Second).Milliseconds())}},
 		spec{id: "r3", echo: "ok", fixture: "ok.jsonl"})
 	o := w.opts(t, by)
 	o.Parallel = 2
 	start := time.Now()
 	n := runNight(t, w, q, o)
-	if n.State != relay.Stopped(relay.UsageLimit) || states(n) != "r1=failed r2=failed r3=skipped" {
+	if n.State != relay.Stopped(want) || states(n) != "r1=failed r2=failed r3=skipped" {
 		t.Fatalf("night %s: %s", n.State, states(n))
 	}
-	if r := n.Sittings["r2"].Reason; r != relay.UsageLimit {
-		t.Fatalf("r2 reason %s, want usage-limit", r)
+	if r := n.Sittings["r2"].Reason; r != want {
+		t.Fatalf("r2 reason %s, want %s", r, want)
 	}
 	if d := time.Since(start); d > testtime.Scaled(10*time.Second) {
 		t.Errorf("the night took %s: r2 was not killed", d.Round(time.Second))
 	}
 	all := w.ledger.Written()
-	if k := rowLines(all, "kill", "r2"); len(k) != 1 || k[0]["reason"] != "usage-limit" {
+	if k := rowLines(all, "kill", "r2"); len(k) != 1 || k[0]["reason"] != string(want) {
 		t.Errorf("kill lines %v", k)
 	}
-	if ex := rowLines(all, "exit", "r2"); len(ex) != 1 || ex[0]["reason"] != "usage-limit" {
+	if ex := rowLines(all, "exit", "r2"); len(ex) != 1 || ex[0]["reason"] != string(want) {
 		t.Errorf("r2 exit lines %v", ex)
 	}
 	if g := rowLines(all, "gate", "r2"); len(g) != 0 {

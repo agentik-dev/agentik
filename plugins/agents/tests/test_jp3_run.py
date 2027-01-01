@@ -190,7 +190,7 @@ class Run(jp2.Made):
         """Wait for the threads of the run's shards: each writes its last event at its end."""
         for t in threading.enumerate():
             if t.name.startswith("shard-"):
-                t.join(30)
+                t.join(scaled(30))
 
     def state(self, *rel):
         return os.path.join(self.roots.state, *rel)
@@ -276,6 +276,23 @@ class K1Today(Run):
         for name in ("reading", "writing", "json"):
             with self.subTest(name):
                 self.assertEqual(got[name], TODAY[name])
+
+    def test_reader_end_is_recorded_before_the_callback(self):
+        obj = self.jobs()["reading"]
+        folder, _ = mod("runs").make(self.roots, obj["id"])
+        seen = []
+
+        def observe(event, **fields):
+            if event == "shard.end":
+                with open(os.path.join(folder, "events.jsonl"), encoding="utf-8") as fh:
+                    seen.extend(row["run"] for row in map(json.loads, fh) if row["event"] == event)
+
+        mod("fanout").run(self.parse(obj), lane=mod("config").lane(self.roots),
+                          roots=self.roots, session=SESSION, claude=self.claude,
+                          wrap=lambda argv, **kw: list(argv), key=lambda: LANE_KEY,
+                          ensure_probe=lambda c: {"restricted": None}, emit=observe)
+        self.settled()
+        self.assertEqual(seen, ["k1-read-01"])
 
 
 TODAY = \
@@ -1264,7 +1281,7 @@ class RecordFailure(Box):
         obj = self.scripted(self.reading("explore", id="records"))
         self.put("bin/claude", "#!/bin/sh\nexec sleep 2\n")
         children, descriptors, faults = [], [], []
-        start, fresh, write = subprocess.Popen, run._fresh, run._write_json
+        start, fresh, write = subprocess.Popen, run._fresh, run.write_json
 
         def started(argv, **kw):
             child = start(argv, **kw)
@@ -1290,7 +1307,7 @@ class RecordFailure(Box):
         try:
             with mock.patch.object(run.subprocess, "Popen", started), \
                     mock.patch.object(run, "_fresh", opened), \
-                    mock.patch.object(run, "_write_json", fail), \
+                    mock.patch.object(run, "write_json", fail), \
                     mock.patch.object(fanout, "unrun", autospec=True, side_effect=unrun) as failed:
                 got = self.run_job(obj, key=lambda *a: LANE_KEY)
             self.assertEqual(len(faults), 1)
@@ -1462,6 +1479,7 @@ def written(r, fid, name, obj):
         os._exit(7)
 runs.write = written
 if how.get("die") == "told":        # killed as soon as the keeper knows the group: no watcher yet
+    import time
     from apilane import places
     began = places.Place.began
     def told(self, child):
@@ -1469,11 +1487,13 @@ if how.get("die") == "told":        # killed as soon as the keeper knows the gro
         with open(how["mark"], "w") as f:
             f.write(str(child.pid))
         os.kill(os.getpid(), 9)
+        while True:                 # another thread may take the kill: this one goes no step past it
+            time.sleep(1)
     places.Place.began = told
 if "last" in how:                   # a turn's last write of its run.json: late, or it fails
     import time
     from apilane import run
-    real = run._write_json
+    real = run.write_json
     def last(path, rec):
         if os.path.basename(path) == "run.json" and rec.get("ended") and (
                 len(rec.get("tokens_by_turn") or []) == how.get("turn", 1)):
@@ -1483,7 +1503,7 @@ if "last" in how:                   # a turn's last write of its run.json: late,
                 raise run.marked(OSError(28, "made up"))
             time.sleep(how["last"])
         real(path, rec)
-    run._write_json = last
+    run.write_json = last
 sys.exit(cli.main(argv, roots=roots, parts=parts))
 """
 
@@ -1612,10 +1632,10 @@ class K3Places(Places):
             missed = threading.Event()
             threads.append(threading.Thread(target=wait, args=(name, sec, missed), daemon=True))
             threads[-1].start()
-            self.assertTrue(missed.wait(10))        # it has looked, and found none free
+            self.assertTrue(missed.wait(scaled(10)))        # it has looked, and found none free
         held.free()
         for t in threads:
-            t.join(10)
+            t.join(scaled(10))
         self.assertEqual(got, ["first", "second"])
 
     def test_a_servers_port_is_its_schemes_own_where_none_is_written(self):
@@ -1652,7 +1672,7 @@ class Waits(Places):
         def end():
             if lane.poll() is None:
                 lane.terminate()
-            lane.wait(30)
+            lane.wait(scaled(30))
         self.addCleanup(end)
         return lane
 
@@ -1700,7 +1720,7 @@ class K4Lanes(Waits):
         self.until(lambda: self.noted("start", "h1.part-1"))
         two, three = self.start(self.box(id="h2", provider="same")), self.start(
             self.box(id="h3", provider="other"))
-        self.assertEqual(three.wait(20), 0)
+        self.assertEqual(three.wait(scaled(20)), 0)
         self.until(lambda: self.waits("h2"))
         self.assertIsNone(self.noted("start", "h2.part-1"))
         time.sleep(0.5)
@@ -1708,7 +1728,7 @@ class K4Lanes(Waits):
         self.assertEqual(sorted(n for n in os.listdir(self.state("places")) if name in n),
                          [name + ".1", name + ".gate"])     # a wait makes no file
         self.open("h1")
-        self.assertEqual(two.wait(20), 0)
+        self.assertEqual(two.wait(scaled(20)), 0)
         self.assertGreaterEqual(self.noted("start", "h2.part-1")[3],
                                 self.noted("end", "h1.part-1")[3])
 
@@ -1720,11 +1740,11 @@ class K4Lanes(Waits):
         two = self.start(self.box(id="k2", scripts=[[[["beside", pid], said(), result()]]]))
         self.until(lambda: self.waits("k2"))
         one.kill()
-        one.wait(10)
+        one.wait(scaled(10))
         time.sleep(1.0)
         os.killpg(pid, 0)           # it still runs, so the control below says something
         self.assertIsNone(self.noted("start", "k2.part-1"))
-        self.assertEqual(two.wait(30), 0)
+        self.assertEqual(two.wait(scaled(30)), 0)
         self.assertIsNone(self.noted("beside", "k2.part-1"))
 
     def test_a_smaller_limit_in_a_later_job_is_that_jobs(self):
@@ -1740,7 +1760,7 @@ class K4Lanes(Waits):
         time.sleep(0.6)
         self.assertIsNone(self.noted("start", "m3.part-1"))
         self.open("m2")
-        self.assertEqual(three.wait(20), 0)
+        self.assertEqual(three.wait(scaled(20)), 0)
 
     def test_a_stop_during_the_wait_ends_the_job_at_once(self):
         self.hold()
@@ -1766,7 +1786,7 @@ class K4Lanes(Waits):
             "commands": [["/bin/sh", "-c", "sleep 1; exit 1"]]}, scripts=[
                 [[["write", ["one.txt", "1\n"]], said(), result()]]]), lambda: self.waits("j-write"))
         self.assertLess(time.monotonic() - self.at, 1.5)
-        held.join(10)
+        held.join(scaled(10))
         self.assertEqual([(s.state, s.reason, s.cost_usd, s.estimated) for s in got.shards],
                          [("failed", "signal:SIGTERM", 0.0, False)])
         self.assertEqual((got.write[0]["commit"], got.write[0]["verify"]["why"]),
@@ -1973,7 +1993,7 @@ class S2Keyed(Z1Group):
         self.until(lambda: self.noted("forged", "k-gone.part-1"), 20)
         mine = self.noted("start", "k-gone.part-1")[4]
         n = mod("runs").end_groups(self.roots, "k-gone", mod("proc").alive)
-        lane.join(30)
+        lane.join(scaled(30))
         self.lives(other)
         self.assertEqual(n, 1)
         with self.assertRaises(OSError):
@@ -2069,14 +2089,14 @@ class S3Keeper(unittest.TestCase):
     def test_the_group_told_is_ended(self):
         g = self.group()
         k = self.keeper(g, mod("proc").started(g.pid))
-        self.assertEqual(g.wait(5), -signal.SIGKILL)
-        self.assertEqual(k.wait(5), 0)
+        self.assertEqual(g.wait(scaled(5)), -signal.SIGKILL)
+        self.assertEqual(k.wait(scaled(5)), 0)
 
     def test_a_number_handed_to_a_stranger_is_not_signalled(self):
         """The process now at the number told started at another time: it is another's."""
         g = self.group()
         k = self.keeper(g, "Thu Jan 1 00:00:00 1970")
-        self.assertEqual(k.wait(5), 0)          # the place is given back
+        self.assertEqual(k.wait(scaled(5)), 0)          # the place is given back
         with self.assertRaises(subprocess.TimeoutExpired, msg="the keeper ended a stranger"):
             g.wait(0.5)
 
@@ -2123,7 +2143,7 @@ class S3Keeper(unittest.TestCase):
         g = self.group()
         mark = os.path.join(self.dir, "killed")
         k = self.keeper(g, mod("proc").started(g.pid), 2.0, LATE_KILL, mark, "1.0")
-        self.assertEqual(k.wait(10), 0)
+        self.assertEqual(k.wait(scaled(10)), 0)
         with open(mark) as f:
             held = time.time() - float(f.read())
         self.assertGreater(held, 0.9)
@@ -2151,10 +2171,10 @@ class Z2Keeper(Waits):
         for lane in lanes.values():
             lane.kill()
         for lane in lanes.values():
-            lane.wait(10)
+            lane.wait(scaled(10))
         left = {fid: self.noted("start", fid + ".part-1", case[0])[4]
                 for fid, case in cases.items()}
-        ended, end = {}, time.monotonic() + 30
+        ended, end = {}, time.monotonic() + scaled(30)
         for group in left.values():
             self.assertTrue(self.alive(group))
         while left and time.monotonic() < end:
@@ -2182,7 +2202,7 @@ class Z2Keeper(Waits):
         self.assertEqual(lane.stdout.readline(), "held\n")
         time.sleep(1.5)
         lane.kill()
-        lane.wait(10)
+        lane.wait(scaled(10))
         at = time.monotonic()
         self.until(lambda: self.free(url), 15)
         took = time.monotonic() - at
@@ -2253,7 +2273,7 @@ class V1Left(Waits):
         self.assertFalse(self.free())
         self.assertIsNone(lane.poll())
         lane.send_signal(sig)
-        lane.wait(30)
+        lane.wait(scaled(30))
         return lane, pid
 
     def stopped(self, turn):
@@ -2281,7 +2301,7 @@ class V1Left(Waits):
         os.chmod(self.claude, 0o755)
         mark = os.path.join(self.tmp, "told")
         lane = self.start(self.box(), die="told", mark=mark)
-        self.assertEqual(lane.wait(30), -9)
+        self.assertEqual(lane.wait(scaled(30)), -9)
         with open(mark) as fh:
             pid = self.mine(int(fh.read()))
         self.assertTrue(self.lives(pid))
@@ -2309,7 +2329,7 @@ class V1Left(Waits):
         self.until(lambda: os.path.exists(said_) and len(looked()) >= 2)
         time.sleep(0.5)
         keeper.stdin.close()        # the lane is gone
-        self.assertEqual(keeper.wait(10), 0)
+        self.assertEqual(keeper.wait(scaled(10)), 0)
         self.assertEqual(looked(), ["4242 0"] * 2)
 
     def test_the_lane_signals_no_stranger_with_a_reaped_childs_number(self):
@@ -2338,14 +2358,14 @@ class V1Left(Waits):
         self.until(lambda: os.path.exists(os.path.join(self.tmp, "deaf")))
         pid = self.mine(self.noted("start", "d.part-1")[4])
         lane.terminate()
-        lane.wait(30)
+        lane.wait(scaled(30))
         # sooner than the watcher's KILL, which comes a grace after the lane's end
         self.until(lambda: not self.lives(pid), mod("run").GRACE_SEC - 2)
 
     def test_the_keeper_is_told_before_the_record_names_a_process(self):
         """A lane killed at any later step leaves a keeper that knows the group."""
         run, places, seen = mod("run"), mod("places"), []
-        write, began = run._write_json, places.Place.began
+        write, began = run.write_json, places.Place.began
 
         def written(path, obj):
             if os.path.basename(path) == "run.json" and "pid" in obj:
@@ -2355,7 +2375,7 @@ class V1Left(Waits):
         def told(place, child):
             began(place, child)
             seen.append("keeper")
-        with mock.patch.object(run, "_write_json", written), \
+        with mock.patch.object(run, "write_json", written), \
                 mock.patch.object(places.Place, "began", told):
             self.run_job(self.box())
         self.assertEqual(seen[:2], ["keeper", "record"])
@@ -2399,8 +2419,8 @@ class K5Waits(Waits):
         for t in watchers:
             t.start()
         for t in watchers:
-            t.join(30)
-        self.assertEqual(lane.wait(20), 0)
+            t.join(scaled(30))
+        self.assertEqual(lane.wait(scaled(20)), 0)
         self.assertIn("- place.wait run=w1-01 label=part-1: waits for a place on box",
                       said_[()][1].splitlines())
         rows = [json.loads(x) for x in said_[("--json",)][1].splitlines()]
@@ -3060,7 +3080,7 @@ class S1Final(Waits):
         """(run.json, fanout.json, what the lane printed): a mend turn that resumes its session is
         500/50, its last write of run.json fails once where `fails`, and the lane runs the same
         round again, fresh."""
-        run, real, failed = mod("run"), mod("run")._write_json, []
+        run, real, failed = mod("run"), mod("run").write_json, []
         stub, mark = self.put("stub.py", STUB.replace("@PYTHON@", PYTHON)), os.path.join(self.tmp, "resumed")
         self.put("bin/claude", "#!%s\n" % PYTHON + (
             "import json, os, sys\n"
@@ -3080,7 +3100,7 @@ class S1Final(Waits):
         obj = self.box("implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
             [[["write", ["one.txt", "1\n"]], said(), result()],
              [["write", ["two.txt", "2\n"]], said("m3", 30, 5), result()]]])
-        with mock.patch.object(run, "_write_json", write), \
+        with mock.patch.object(run, "write_json", write), \
                 mock.patch.object(mod("probe"), "resume_verdict", lambda rec: True):
             _rc, out, err = self.go(obj)
         self.settled()
@@ -3108,7 +3128,7 @@ class S1Final(Waits):
         written to the first one's run.json once its last write failed, as on a full disk, so that
         record keeps the sum of its first turn alone; the second helper's counts are whole."""
         run, runs, failed = mod("run"), mod("fanout")._Run, []
-        real, rewrite = run._write_json, runs._rewrite_run
+        real, rewrite = run.write_json, runs._rewrite_run
 
         def write(path, rec):
             if path.endswith("f-01/run.json") and rec.get("ended") and len(rec["tokens_by_turn"]) == 2:
@@ -3121,7 +3141,7 @@ class S1Final(Waits):
         obj = self.box("implement", "implement", id="f", writing=True, check=K2Runs.CHECK, scripts=[
             [[["write", ["one.txt", "1\n"]], said(), result()], [said("m2", 30, 5), result()]],
             [[["write", ["two.txt", "2\n"]], said("m1", 7, 1), result()]]])
-        with mock.patch.object(run, "_write_json", write), \
+        with mock.patch.object(run, "write_json", write), \
                 mock.patch.object(runs, "_rewrite_run", full):
             _rc, out, err = self.go(obj)
         self.settled()

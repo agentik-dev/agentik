@@ -28,8 +28,8 @@ import os
 import re
 
 from . import ask, preferences, recover, tree
+from . import common
 from .common import Refusal, commit_texts, read_text, records_of
-from .format2_questions import _records
 from .ledger import display, format_of
 
 __all__ = ["cmd_prefer", "cmd_prefs", "problems", "stale", "above", "Hierarchy", "drawn_lines",
@@ -96,7 +96,7 @@ def _same(one, other):
     return tree.canonical(one) == tree.canonical(other)
 
 
-def _bare(message, verb):
+def bare_message(message, verb):
     """`message` without a leading `verb: `."""
     head = verb + ": "
     return message[len(head):] if message.startswith(head) else message
@@ -122,7 +122,7 @@ def above(path, verb):
                 continue
             events = preferences.read(log)
         except Refusal as exc:
-            notes.append("the %s's preferences give nothing: %s" % (scope, _bare(str(exc), verb)))
+            notes.append("the %s's preferences give nothing: %s" % (scope, bare_message(str(exc), verb)))
             continue
         levels.append(Level(scope, ledger, preferences.fold(events), log))
     return levels, notes
@@ -170,7 +170,7 @@ def events_of(log, verb, tail="; nothing written"):
     try:
         return preferences.read(log)
     except preferences.Unreadable as exc:
-        raise Refusal("%s: %s%s" % (verb, exc, tail))
+        raise Refusal("%s: %s%s" % (verb, exc, tail)) from exc
 
 
 def home_of(path, verb):
@@ -219,7 +219,7 @@ def event_of(args, events):
     else:
         ident = args.ident
     # c3 r1 B1: dated no earlier than the line ahead, so `lint` never refuses the line
-    date, ahead = ask.today(), preferences.fold(events).revised if events else None
+    date, ahead = common.today_iso(), preferences.fold(events).revised if events else None
     if isinstance(ahead, str) and preferences.DATE.match(ahead) and ahead > date:
         date = ahead
     event = {"event": "prefer", "id": ident, "kind": kind, "date": date}
@@ -286,7 +286,7 @@ def preview(out, target, events, event, warnings):
 def cmd_prefer(args, path, out, err):
     """R2, R3: one event appended to the log and the file rendered, both or neither; with
     `--preview`, what would be written, and nothing written."""
-    home, _asked = _records(path, "prefer")
+    home = records_of(os.path.dirname(os.path.abspath(path)), "prefer", write=True)
     target, log = paths(home)
     if args.preview:
         events, event, warnings = _built(args, log, path)
@@ -308,7 +308,7 @@ def cmd_prefer(args, path, out, err):
             try:
                 os.makedirs(folder, exist_ok=True)
             except OSError as exc:
-                raise Refusal("%s: unwritable: %s" % (folder, exc))
+                raise Refusal("%s: unwritable: %s" % (folder, exc)) from exc
             # review r1 B1: the file as rendered, in LF, even where it held CRLF
             commit_texts([(log, old + preferences.line(event) + "\n"), (target, text, True)],
                          journal=recover.path_of(home))
@@ -363,7 +363,7 @@ def _reversal(out, err, path, args):
     try:
         lines = drawn_lines(path, args.ident, "prefer")
     except Refusal as exc:
-        err.write("prefer: warning: %s\n" % _bare(str(exc), "prefer"))
+        err.write("prefer: warning: %s\n" % bare_message(str(exc), "prefer"))
         return 0
     out.writelines(line + "\n" for line in ([REVERSAL % args.ident] + lines if lines
                                             else [NO_STATEMENT % args.ident]))
@@ -415,17 +415,12 @@ def in_order(state):
                                 key=lambda i: int(i[1:]))]
 
 
-def _one_line(text):
-    """s4f2 R6: line breaks collapsed as the file collapses them, other blanks kept."""
-    return preferences._one_line(text)
-
-
 def entry(written, p):
     """d55's two lines of a preference, its identifier as `written`; d56 R2: a title that
     replaces a preference above ends as the render's does, `(in place of user:P<n>)`."""
     tail = " (in place of %s)" % p.replaces if p.replaces else ""
-    return "%s %s%s (%s)\n%s\n" % (written, _one_line(p.title), tail, p.section,
-                                   _one_line(p.text))
+    return "%s %s%s (%s)\n%s\n" % (written, preferences.one_line(p.title), tail, p.section,
+                                   preferences.one_line(p.text))
 
 
 def _effective(out, groups):
@@ -559,8 +554,8 @@ ONE_LEDGER = "prefs: this lists one ledger; run it in each repo that may draw fr
 
 def _accepted(path, verb):
     """[(N, Adr)] of the accepted ADRs of the ledger at `path`, by number, and the fold."""
-    from .format2 import _state, folder_of
-    state = _state(folder_of(path), verb)
+    from .format2 import read_state, folder_of
+    state = read_state(folder_of(path), verb)
     return [(number, state.adrs[number]) for number in sorted(state.adrs)
             if number in state.logged and state.status(number) == "accepted"], state
 
@@ -569,8 +564,8 @@ def drawn_lines(path, ident, verb):
     """d56 R5: for the ledger at `path`, each ADR in force whose `drawn-from` holds `ident`,
     matched as written, as `ADR N: Title`. c0 R4: an ADR in force is `accepted` or
     `imported` as the fold reads it, an ADR in prose and a released one among them."""
-    from .format2 import IN_FORCE, _state, folder_of
-    state = _state(folder_of(path), verb)
+    from .format2 import IN_FORCE, read_state, folder_of
+    state = read_state(folder_of(path), verb)
     return ["ADR %d: %s" % (number, parsed.title) for number, parsed in sorted(state.adrs.items())
             if number in state.logged and state.status(number) in IN_FORCE
             and ident in parsed.drawn_from]

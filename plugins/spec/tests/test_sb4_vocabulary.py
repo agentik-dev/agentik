@@ -96,10 +96,18 @@ class TheReader(unittest.TestCase):
                          vocab.parse_vocab_yaml(WINDOW)["retired"])
 
     def test_the_switches(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, FILE)
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(WINDOW)
         for name in vocab.NO_AUTO_VOCAB_VARS:
             for value, off in (("1", True), ("yes", True), ("0", False), ("false", False),
                                ("no", False), ("", False)):
-                self.assertEqual(vocab._auto_vocab_disabled({name: value}), off, (name, value))
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(vocab.discover_vocabulary(tmp.name, {name: value}),
+                                     None if off else path)
 
 
 class TheStore(Temp):

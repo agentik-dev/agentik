@@ -12,6 +12,7 @@ SIGTERM after it leaves none.
 Run as `python3 tests/test_tw35_fanout_cli.py [Class]`. No test starts the real claude: every
 turn and detached child is a stand-in, every home and state root a temp folder. Stdlib, 3.9.
 """
+import concurrent.futures
 import io
 import json
 import os
@@ -20,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -33,6 +35,7 @@ from apilane import check as C  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
 from apilane import fanout as F  # noqa: E402
 from apilane import runs as RUNS  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 SH = al28.SH
 LIB = os.path.dirname(os.path.dirname(os.path.realpath(F.__file__)))
@@ -73,6 +76,31 @@ class RunVerdictTest(_Starts):
 
 # -- n335: a kept pass goes only to a run of its own job -----------------------------------------
 class KeptForItsJobTest(_Starts):
+    def test_a_slow_earlier_plan_cannot_replace_a_later_one(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def start(argv, **kwargs):
+            calls.append(argv)
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(scaled(10)))
+            return {"exit": 0}
+
+        first = self.cjob({"commands": [[SH, "-c", "true"]]})
+        second = self.cjob({"commands": [[SH, "-c", "true"]]}, id="c2")
+        check = {"shards": [[[SH, "-c", "true"]]]}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+            slow = worker.submit(F.check_starts, first, self.roots, check, start=start, keep=True)
+            try:
+                self.assertTrue(entered.wait(scaled(10)))
+                F.check_starts(second, self.roots, check, start=start, keep=True)
+            finally:
+                release.set()
+            slow.result()
+        F.check_starts(second, self.roots, check, start=start)
+        self.assertEqual(len(calls), 2)
+
     def test_a_run_of_another_job_starts_again_and_drops_the_pass(self):
         self.plan(self.cjob({"commands": [[SH, "-c", "exit 0"]]}))
         self.assertEqual((len(self.started), len(F._STARTED)), (1, 1))
@@ -128,7 +156,7 @@ class SignalLeavesNoneTest(unittest.TestCase):
             env = dict(os.environ, TMPDIR=tmp)
             p = subprocess.run([sys.executable, "-I", "-c", CHILD, LIB, tmp, sig], env=env,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               timeout=60)
+                               timeout=scaled(60))
             self.assertEqual(p.returncode, -getattr(signal, sig), p.stderr)
             self.assertEqual([n for n in os.listdir(tmp) if n.startswith("apilane-start-")], [],
                              sig)

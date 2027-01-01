@@ -45,6 +45,7 @@ from .band import (
     patch_meter,
     read_meter,
     resolve_agy_next_move,
+    resolve_hook_workspace as _resolve_hook_workspace,
     session_dir,
     transcript_parent_cid,
     valid_conversation_id,
@@ -56,10 +57,11 @@ from .conversations_client import (
     successor_attach_command,
 )
 from .decisions_bridge import is_gated_path
+from .paths import resolve_launcher_cmd
 from .session_loop import bind_launch
 from .statusline import statusline_with_state
-from .vocabulary import check_files, check_text, discover_vocabulary, load_vocabulary_spec
-from .yaml_lite import load_merged_preferences, resolve_clean_workspace
+from .vocabulary import check_text, discover_vocabulary, load_vocabulary_spec
+from .yaml_lite import load_merged_preferences, preferences_or_defaults, safe_getcwd
 
 __all__ = [
     "build_handover_instruction",
@@ -104,37 +106,6 @@ def _save_meter_notifications(conversation_id, band_name, mark_name, env=None):
         env=env,
         create=False,
     )
-
-
-def _resolve_hook_workspace(payload, env=None):
-    payload = payload if isinstance(payload, dict) else {}
-    ws = payload.get("workspace") if isinstance(payload.get("workspace"), dict) else {}
-    cands = [
-        ws.get("project_dir"),
-        ws.get("current_dir"),
-        payload.get("cwd"),
-        payload.get("workspace_root"),
-        payload.get("workspaceRoot"),
-    ] + list(payload.get("workspacePaths") or [])
-    fallbacks = []
-    cid = str(payload.get("conversationId") or payload.get("conversation_id") or "")
-    if cid and valid_conversation_id(cid) and cid != "local":
-        cur_meter = read_meter(cid, env=env)
-        if cur_meter and cur_meter.get("workspace"):
-            fallbacks.append(cur_meter["workspace"])
-        parent_from_meter = meter_text((cur_meter or {}).get("parent_cid"))
-        if parent_from_meter and valid_conversation_id(parent_from_meter):
-            pmeter = read_meter(parent_from_meter, env=env)
-            if pmeter and pmeter.get("workspace"):
-                fallbacks.append(pmeter["workspace"])
-    pcid = extract_parent_cid(payload) or transcript_parent_cid(
-        cid, payload.get("transcriptPath"), env=env
-    )
-    if pcid:
-        pmeter = read_meter(pcid, env=env)
-        if pmeter and pmeter.get("workspace"):
-            fallbacks.append(pmeter["workspace"])
-    return resolve_clean_workspace(cands, env=env, fallback_workspaces=fallbacks)
 
 
 def _extract_payload_model(payload):
@@ -715,10 +686,6 @@ def _stale_wakeup_steps(pointer):
 def _handle_session_or_pre_invocation(event, payload, env=None):
     env = os.environ if env is None else env
     cwd = _resolve_hook_workspace(payload, env=env)
-    try:
-        pref_cwd = cwd or os.getcwd()
-    except OSError:
-        pref_cwd = "."
     contract = _hook_contract("agy", payload, env=env)
     cid = contract.session_id or "local"
     tpath = payload.get("transcriptPath")
@@ -746,7 +713,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         banner += " · " + format_meter(tokens, ceiling)
     band_name = band_info["band"]
     mark_name = ctx_info.get("mark", "OK")
-    prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
+    prefs, _ = preferences_or_defaults(cwd=cwd or None, env=env)
     ctx_cfg = prefs.get("context") or {}
     # Sessions that predate 0.2.3 get started_at_epoch here, at their first hook after the
     # upgrade; charters edited earlier in such a session do not count as fresh (a
@@ -923,11 +890,14 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
     }
 
 
-def _check_ask_question_args(args, cwd):
-    prefs, _ = load_merged_preferences(cwd=cwd)
+def _check_ask_question_args(args, cwd, env):
+    prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     ban_em_dash = bool((prefs.get("narrative") or {}).get("ban_em_dash", True))
-    vpath = discover_vocabulary(cwd)
-    spec = load_vocabulary_spec(vpath) if vpath else None
+    vpath = discover_vocabulary(cwd, env=env)
+    try:
+        spec = load_vocabulary_spec(vpath) if vpath else None
+    except (OSError, ValueError) as exc:
+        return "Cannot check project vocabulary: %s" % exc
 
     questions = args.get("questions") or []
     for idx, q in enumerate(questions, 1):
@@ -985,7 +955,9 @@ def _check_command_guards(cmd_line, cwd, env=None):
 
 def _handle_pre_tool_use(payload, env=None):
     env = os.environ if env is None else env
-    cwd = payload.get("cwd") or os.getcwd()
+    cwd = payload.get("cwd") or safe_getcwd()
+    if not cwd:
+        return {"decision": "deny", "reason": "Cannot check tool use without a working directory."}
     tool = payload.get("toolCall") or {}
     name = str(tool.get("name") or "")
     args = tool.get("args") or {}
@@ -1005,7 +977,7 @@ def _handle_pre_tool_use(payload, env=None):
                 }
 
     if name == "ask_question":
-        why = _check_ask_question_args(args, cwd)
+        why = _check_ask_question_args(args, cwd, env)
         if why:
             return {"decision": "deny", "reason": why}
 
@@ -1018,7 +990,8 @@ def _handle_pre_tool_use(payload, env=None):
             return {
                 "decision": "allow",
                 "overwrite": {
-                    "CommandLine": "agentik-harness run-bounded -- sh -c %s" % shlex.quote(cmd_line)
+                    "CommandLine": shlex.join([resolve_launcher_cmd(env=env), "run-bounded",
+                                               "--", "sh", "-c", cmd_line])
                 },
             }
 
@@ -1201,10 +1174,6 @@ def _handle_stop(payload, env=None):
     """
     env = os.environ if env is None else env
     cwd = _resolve_hook_workspace(payload, env=env)
-    try:
-        pref_cwd = cwd or os.getcwd()
-    except OSError:
-        pref_cwd = "."
     contract = _hook_contract("agy", payload, env=env)
     cid = contract.session_id
     tpath = payload.get("transcriptPath")
@@ -1249,7 +1218,7 @@ def _handle_stop(payload, env=None):
     is_child, _ = _is_child_conversation(cid, payload, meter, env=env)
     if is_child:
         return _stop_idle(cid, env)
-    prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
+    prefs, _ = preferences_or_defaults(cwd=cwd or None, env=env)
     ctx_cfg = prefs.get("context") or {}
     charter = resolve_handover_target(cwd, meter)
     fire, why = evaluate_stop_handover(payload, meter, ctx_cfg, env=env, charter=charter)
@@ -1291,8 +1260,10 @@ def handle_auggie_hook_event(event, payload, env=None):
     """Handle Auggie (`settings.json`) lifecycle events and emit the single-line status bar."""
     env = os.environ if env is None else env
     payload = dict(payload or {})
-    cwd = _resolve_hook_workspace(payload, env=env) or (payload.get("cwd") or os.getcwd())
+    cwd = _resolve_hook_workspace(payload, env=env) or (payload.get("cwd") or safe_getcwd())
 
+    if event == "PreToolUse" and not cwd:
+        return pretool.auggie_deny("Cannot check tool use without a working directory.")
     if event == "PreToolUse" and env.get("AGENTIK_AUGGIE_LAUNCH"):
         from .auggie_session import observe
         observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env, cwd)
@@ -1337,7 +1308,7 @@ def handle_auggie_hook_event(event, payload, env=None):
         mark = reading["mark"]
         opted_out = False
         if mark == "RESPAWN":
-            prefs, _ = load_merged_preferences(cwd=cwd, env=env)
+            prefs, _ = preferences_or_defaults(cwd=cwd, env=env)
             opted_out = _handover_opted_out(prefs.get("context"), "auto_handover_interactive")
         notice = ""
         if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "UserPromptSubmit"):
@@ -1399,7 +1370,6 @@ def handle_hook_event(event, payload, env=None, host="auto", driver=None):
         return _handle_post_invocation(payload, env=env)
     if event == "Stop":
         return _handle_stop(payload, env=env)
-    _ = check_files
     return {}
 
 

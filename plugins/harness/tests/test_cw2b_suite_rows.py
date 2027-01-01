@@ -19,6 +19,7 @@ from agentik_suite import inbox
 from agentik_suite import init as suite_init
 from agentik_suite import issues
 from agentik_suite.cli import main as suite_main
+from tests._timing import scaled
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIB = str(REPO_ROOT / "plugin" / "lib")
@@ -195,7 +196,7 @@ class InboxAnswerTest(Base):
             sys.exit(0)
         """)
         p = subprocess.run([sys.executable, "-B", "-c", probe], env=dict(self.env(), PYTHONPATH=LIB),
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         self.assertEqual(p.returncode, -signal.SIGTERM, p.stderr)
 
     def test_n323_a_sender_that_floods_stdout_and_exits_0_has_sent(self):

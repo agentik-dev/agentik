@@ -124,7 +124,8 @@ def revised(text, revision, *changes):
     """`text` at another revision with each (old, new) replaced once."""
     text = text.replace("revision: 2\n", "revision: %d\n" % revision, 1)
     for old, new in changes:
-        assert text.count(old) == 1, old
+        if text.count(old) != 1:
+            raise AssertionError(old)
         text = text.replace(old, new)
     return text
 
@@ -164,7 +165,7 @@ class Checkout(Temp):
         path = os.path.join(self.tmp, name)
         os.makedirs(path)
         subprocess.run(["git", "-C", path, "init", "-q"], env=self.env, check=True,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=30)
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=scaled(30))
         return path
 
     def run_tool(self, *argv, cwd=None, **more):
@@ -172,7 +173,7 @@ class Checkout(Temp):
         before = self.live_state() if argv[:1] == ("intake",) else None
         p = subprocess.run([LAUNCHER] + list(argv), cwd=cwd or self.repo,
                            env=dict(self.env, **more), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
         if before is not None:
             self.assertEqual(self.live_state(), before, "a live file changed")
         return p
@@ -423,7 +424,7 @@ class Row3Refusals(Checkout):
         p = self.refused(bad, 1)
         lint = subprocess.run([sys.executable, REQLINT, "requirements/loans.md", "--history",
                                "requirements/loans/intake.jsonl"], cwd=self.repo, env=self.env,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=scaled(60))
         self.assertEqual((p.stdout, p.stderr), (lint.stdout, b""))
         self.assertIn(" ".encode("utf-8"), p.stdout)
 
@@ -566,14 +567,14 @@ class Row3Refusals(Checkout):
         self.write(os.path.join(self.repo, ".hygiene-allow"), b"records: out\n")
         for argv in (["add", ".hygiene-allow"], ["commit", "-q", "-m", "out"]):
             subprocess.run(["git", "-C", self.repo] + argv, env=dict(self.env, **genv),
-                           check=True, stdin=subprocess.DEVNULL, timeout=30)
+                           check=True, stdin=subprocess.DEVNULL, timeout=scaled(30))
         self.write(self.live, desk(1))
         for state, value in (("unset", None), ("broken", "relative/folder")):
             with self.subTest(state=state):
                 if value:
                     subprocess.run(["git", "-C", self.repo, "config", "--local",
                                     "agentik.records", value], env=self.env, check=True,
-                                   timeout=30)
+                                   timeout=scaled(30))
                 before = self.snapshot()
                 p = self.run_tool("intake", "requirements/loans.md")
                 self.assertEqual((p.returncode, p.stdout), (2, b""), p.stderr)
@@ -636,7 +637,7 @@ class HolderOutside(Checkout):
         records = os.path.join(hq, "repos", "widget")
         os.makedirs(records)
         subprocess.run(["git", "-C", self.repo, "config", "--local", "agentik.records",
-                        records], env=self.env, check=True, timeout=30)
+                        records], env=self.env, check=True, timeout=scaled(30))
         self.hq_live = os.path.join(hq, "requirements", "loans.md")
         self.lives.append(self.hq_live)
 
@@ -809,7 +810,7 @@ class Row5StatusCheck(Checkout):
         p = self.run_tool("status", "--check")
         self.assertEqual(p.stdout, b"spec: requirements/big.md: front matter unreadable\n")
         module()
-        from spec import status
+        from spec import status_check
         read = []
 
         class Counted(io.FileIO):
@@ -827,11 +828,11 @@ class Row5StatusCheck(Checkout):
             self.assertEqual(mode, "rb")
             return io.BufferedReader(Counted(path, "r"))
 
-        with mock.patch.object(status, "open", counted_open, create=True):
-            self.assertIsNone(status.read_front(big))
+        with mock.patch.object(status_check, "open", counted_open, create=True):
+            self.assertIsNone(status_check.read_front(big))
             self.assertLessEqual(sum(read), 65536)
             read[:] = []
-            self.assertEqual(status.read_front(self.write(self.live, desk(1))).value("key"),
+            self.assertEqual(status_check.read_front(self.write(self.live, desk(1))).value("key"),
                              "loans")
             self.assertLessEqual(sum(read), 65536)
 
@@ -839,7 +840,7 @@ class Row5StatusCheck(Checkout):
         self.files()
         p = subprocess.run([sys.executable, "-B", "-c", AUDIT, os.path.join(ROOT, "plugin", "lib")],
                            cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
         self.assertEqual(p.returncode, 0)
         self.assertEqual(len(p.stdout.splitlines()), 5)
         started = p.stderr.decode().split()
@@ -850,7 +851,7 @@ class Row5StatusCheck(Checkout):
 class TheHelp(Temp):
     def test_the_first_line_says_what_the_tool_does_at_this_version(self):
         p = subprocess.run([LAUNCHER, "--help"], env=self.env, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
         first = p.stdout.decode().split("\n", 1)[0]
         self.assertRegex(first, r"^agentik-spec [0-9.]+: checks a requirements file's form, "
                          r"takes a ready revision in and keeps the spec store$")

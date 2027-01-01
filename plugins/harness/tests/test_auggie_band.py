@@ -7,9 +7,11 @@ from pathlib import Path
 import time
 from unittest import mock
 
+from agentik_harness import band, usage_auggie
 from agentik_harness.auggie_session import AuggieAdapter
 from agentik_harness.band import format_band_markdown, patch_meter
 from agentik_harness.session_loop import SessionSupervisor
+from agentik_harness.statusline import render_statusline
 from tests.test_harness import HarnessBase
 
 
@@ -211,6 +213,37 @@ class AuggieBandTest(HarnessBase):
         second.write_text(json.dumps(dict(b, updated_at_epoch=stamp)))
         self.assertEqual(self.snapshot()["context"]["mark"], "RESPAWN")
 
+    def test_invalid_ratios_do_not_report_credit(self):
+        for value in ("nan", float("inf"), 10 ** 500, False):
+            with self.subTest(value=value):
+                self.assertIsNone(band.normalize_auggie_usage({"usedRatio": value}))
+
+    def test_refresh_reads_only_the_selected_provider(self):
+        # Auggie's credit is read for Auggie alone. Every other host keeps the Antigravity usage
+        # read, so `band --refresh` under `defaults.host: claude` still refreshes it (hold 4).
+        for host in ("claude", "codex", "agy", "auggie"):
+            with self.subTest(host=host), \
+                    mock.patch.object(band, "read_auggie_usage", return_value={"used_ratio": 0.7}) as aug, \
+                    mock.patch.object(band, "read_agy_usage", return_value=(None, "unavailable")) as agy:
+                snap = band.collect_band_snapshot(cwd=self.repo, host=host, refresh=True)
+                self.assertEqual(aug.call_count, int(host == "auggie"))
+                self.assertEqual(agy.call_count, int(host != "auggie"))
+                if host != "auggie":
+                    self.assertIs(agy.call_args.kwargs["refresh"], True)
+                self.assertEqual(snap["probe_attempts"], [])
+
+    def test_statusline_cache_miss_never_probes(self):
+        self.credit.unlink()
+        env = dict(os.environ, AGY_BIN="absent-agy", AGENTIK_AUGGIE_BIN="absent-auggie")
+        env.pop("AGENTIK_AGY_USAGE_JSON", None)
+        for host in ("auggie", "agy", "claude"):
+            with self.subTest(host=host), \
+                    mock.patch("subprocess.run", side_effect=AssertionError("statusline ran a child")), \
+                    mock.patch.object(usage_auggie, "_probe_auggie_local_files", side_effect=AssertionError("scanned")):
+                line = render_statusline({"cwd": self.repo}, host=host, color=False, env=env)
+                if host != "claude":
+                    self.assertIn("band unknown", line)
+
     def test_only_the_selected_host_routes_work(self):
         os.environ.pop("AUGGIE_SESSION_ID")
         os.environ["AGY_BIN"] = os.path.join(self.home, "absent")
@@ -256,6 +289,17 @@ class AuggieBandTest(HarnessBase):
                                 self.assertIn("band `%s`" % want[0], message["metadata"]["user_markdown"])
                                 self.assertIn("build model `%s`, max workers %d" % want[2:4],
                                               message["systemMessage"])
+
+    def test_ascii_statusline_includes_paced_credits_without_unicode(self):
+        payload = dict(session_id="parent.1", cwd=self.repo, usage={"total_tokens": 1000},
+                       credits={"used_usd": 140, "monthly_limit_usd": 200})
+        for term_name, flag in (("dumb", False), ("xterm", True)):
+            with self.subTest(term_name=term_name):
+                line = render_statusline(payload, host="auggie", color=False, ascii_mode=flag,
+                                         env=dict(os.environ, TERM=term_name))
+                self.assertTrue(line.isascii(), line)
+                self.assertIn(" | band paced ($140/$200 mo | 70%)", line)
+                self.assertIn("ctx --------", line)
 
     def test_session_start_uses_the_same_credit_thresholds(self):
         self.write(str(self.credit), json.dumps({"used_ratio": 0.7}))

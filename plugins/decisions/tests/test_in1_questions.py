@@ -11,7 +11,6 @@ import sys
 from unittest import mock
 
 import decisions
-from decisions import ask
 from tests.hermetic import SAMPLE, Hermetic
 
 TITLE = "Where the hay goes"
@@ -51,7 +50,7 @@ class Read(Hermetic):
         self.bare = self.repo("bare")
         self.file = os.path.join(self.pear, "OPEN-QUESTIONS.md")
         shutil.copy(SAMPLE, os.path.join(self.pear, "DECISIONS.md"))
-        with mock.patch.object(ask, "today", lambda: DAY):
+        with mock.patch("decisions.common.today_iso", lambda: DAY):
             code, out, err = self.run_tool(*NEW + ["--ledger", os.path.join(self.pear,
                                                                              "DECISIONS.md")])
         self.assertEqual(code, 0, out + err)
@@ -162,7 +161,7 @@ class Json(Read):
         _repo, q = self.one()
         self.assertEqual((q["state"], q["typed"]), ("answered", "The barn"))
         self.write(self.file, self.clean)
-        base = next(l for l in self.clean.splitlines() if l.startswith("<!-- decisions: base"))
+        base = next(line for line in self.clean.splitlines() if line.startswith("<!-- decisions: base"))
         self.swap(base + "\n", "")
         _repo, q = self.one()
         self.assertEqual((q["state"], q["why"], q["base"], q["typed_above"]),
@@ -267,12 +266,12 @@ class Text(Read):
                                    "newest 2026-10-02")
         self.assertEqual(lines[1], "9  unreadable  %s  recommended: Barn; proposed %s; 1 options "
                                    "under the third label; 2 to 4 are asked" % (TITLE, DAY))
-        loose = [l for l in lines if l.startswith("problem  ")]
+        loose = [line for line in lines if line.startswith("problem  ")]
         self.assertEqual(len(loose), 1)
         self.assertRegex(loose[0], r"^problem  OPEN-QUESTIONS\.md:\d+  a line under `Answered` "
                                    r"that is not a `- ` bullet$")
         self.write(self.file, self.clean)
-        self.swap(next(l for l in self.clean.splitlines() if l.startswith("<!-- decisions: base"))
+        self.swap(next(line for line in self.clean.splitlines() if line.startswith("<!-- decisions: base"))
                   + "\n", "")
         self.assertIn("; no base line, or more than one\n", self.questions(self.pear))
 

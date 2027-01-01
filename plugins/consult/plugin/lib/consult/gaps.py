@@ -14,7 +14,12 @@ check's bounded runner (`Context`).
 import json
 import os
 import re
-import shutil
+from typing import TYPE_CHECKING
+
+from . import tools
+
+if TYPE_CHECKING:
+    from .discover import File
 
 CHECKER = "consult"
 # the kinds a host loads into a session's context, which these rules read and count (R4, R5)
@@ -48,8 +53,6 @@ PLUGIN = os.path.join(".claude-plugin", "plugin.json")
 # next word, a letter first
 COMMAND = re.compile(r"^agentik([- ])([A-Za-z]+(?:-[A-Za-z]+)*)\s+([A-Za-z][A-Za-z0-9-]*)(?=\s|$)")
 SUITE = "agentik"
-# n11: no suite command on PATH, as `verbs_rows` reads it
-ABSENT = object()
 DESCRIBE = "agentik.describe/1"
 # seconds a tool's `describe --json` may take before it gives no verdict
 DESCRIBE_WALL = 10
@@ -92,13 +95,13 @@ def ceiling(repo, f, size):
                 % (figure(size), figure(AGENTS_CEILING), figure(size - AGENTS_CEILING)))]
 
 
-class Context(object):
+class Context:
     """What R3 keeps across the repos of one `check` run: the environment `check` was given,
     the tops under review, check's runner, and each tool's describe, run once."""
 
-    def __init__(self, env, under=(), run=None, inside=None, child_env=None, timeout=None):
+    def __init__(self, env, under=(), run=None, child_env=None, timeout=None):
         self.env, self.under = env, list(under)
-        self.run, self.inside, self.child_env = run, inside, child_env
+        self.run, self.child_env = run, child_env
         # the exception the runner raises at its wall
         self.timeout = timeout or Exception
         self.described = {}
@@ -109,25 +112,18 @@ class Context(object):
         return home if os.path.isabs(home) else None
 
     def which(self, command):
-        exe = shutil.which(command, path=self.env.get("PATH"))
-        return os.path.abspath(exe) if exe else None
+        return tools.which(command, self.env)
 
     def verbs(self, command, repo):
-        """(the verbs `command`'s describe lists, None) or (None, why it gave no verdict)."""
-        # n12: the inside test is each referring repo's own, its top and records folder; the
-        # cache holds only the describe that ran
-        exe = self.which(command)
-        held = exe and self.inside(exe, [repo.top, repo.records] + self.under)
-        if held:
-            return None, "the %s found on PATH, %s, is inside the repo under review %s, so it " \
-                "is not run" % (command, exe, held)
+        """Check each referring repo before consulting the cache (n12)."""
+        tool = tools.resolve(command, self.env, [repo.top, repo.records, *self.under])
+        if not tool.exe:
+            return None, tool.refusal
         if command not in self.described:
-            self.described[command] = self._describe(command, repo, exe)
+            self.described[command] = self._describe(command, tool.exe, repo)
         return self.described[command]
 
-    def _describe(self, command, repo, exe):
-        if not exe:
-            return None, "%s is not on PATH" % command
+    def _describe(self, command, exe, repo):
         try:
             code, out, _ = self.run([exe, "describe", "--json"], repo.top,
                                     self.child_env(self.env), DESCRIBE_WALL)
@@ -169,7 +165,7 @@ def spans(text):
                 continue
         else:
             marker = opened.group(1) if opened else ""
-            if marker[:1] == fence[0] and len(marker) >= len(fence) and \
+            if opened and marker[:1] == fence[0] and len(marker) >= len(fence) and \
                     not line[opened.end():].strip():
                 fence = None
             continue
@@ -284,11 +280,12 @@ def verbs_rows(repo, ctx, commands):
             # gives no list of its verbs, a word no installed agentik-<word> matches is skipped;
             # with no suite command on PATH either, the form is the hyphen form's (n11)
             if suite is None:
-                suite = ABSENT if not ctx.which(SUITE) else ctx.verbs(SUITE, repo)[0]
-                suite = suite if suite is not None else False
+                present = bool(ctx.which(SUITE))
+                suite = present, ctx.verbs(SUITE, repo)[0] if present else None
             word = refs[0][4]
-            if suite is not ABSENT:
-                refs = [r for r in refs if not r[3] or (suite is not False and word not in suite)]
+            present, verbs = suite
+            if present:
+                refs = [r for r in refs if not r[3] or (verbs is not None and word not in verbs)]
             if not refs:
                 continue
         known, why = ctx.verbs(command, repo)
@@ -306,19 +303,18 @@ def verbs_rows(repo, ctx, commands):
 def check_repo(repo, ctx):
     """The rows of these rules for one repository, `ctx` the run's Context; each file of a
     LOADED kind gains its counts (`bytes`, `tokens`) and `consult` among its checkers."""
-    rows, commands = [], {}
+    rows = []
+    commands: dict[str, list[tuple[File, int, str, bool, str, str]]] = {}
     # a file is counted and read once by its real path (N9): a name that links to a file
     # already counted adds nothing to the totals, and R2 judges the file once, by the first
     # of its names that is an AGENTS.md; the name that is no link is the one counted
-    names = {}
+    names: dict[str, list[File]] = {}
     for f in loaded(repo):
         names.setdefault(os.path.realpath(f.path), []).append(f)
     for same in names.values():
         same.sort(key=lambda g: os.path.islink(g.path))
     for f in loaded(repo):
         same = names[os.path.realpath(f.path)]
-        if CHECKER not in f.read:
-            f.read.append(CHECKER)
         if f is not same[0]:
             continue
         data = read(f)
@@ -326,6 +322,9 @@ def check_repo(repo, ctx):
             rows.append(row(repo, f, "unknown", "%s cannot be read, so it is not counted"
                             % f.shown))
             continue
+        for alias in same:
+            if CHECKER not in alias.read:
+                alias.read.append(CHECKER)
         f.bytes, f.tokens = len(data), tokens(len(data))
         judged = [g for g in same if g.rel.split("/")[-1] == AGENTS_MD]
         rows += ceiling(repo, judged[0], f.bytes) if judged else []

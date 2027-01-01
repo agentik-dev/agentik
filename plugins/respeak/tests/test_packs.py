@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from _timing import scaled
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -323,7 +324,7 @@ class TestVerbs(unittest.TestCase):
 
     def cli(self, *args, cwd=None):
         return subprocess.run([LAUNCHER] + list(args), capture_output=True, text=True,
-                              env=self.env, cwd=cwd or self.tmp, timeout=60)
+                              env=self.env, cwd=cwd or self.tmp, timeout=scaled(60))
 
     def test_help_lists_the_three_verbs(self):
         r = self.cli("help")
@@ -450,7 +451,7 @@ class TestCommittedSelection(unittest.TestCase):
         e = dict(self.env)
         e.update(env)
         r = subprocess.run(["bash", CHECK, "--json"] + list(args), capture_output=True, text=True,
-                           env=e, cwd=self.proj, timeout=60)
+                           env=e, cwd=self.proj, timeout=scaled(60))
         try:
             files = {f["path"]: f["status"] for f in json.loads(r.stdout)["files"]}
         except ValueError:
@@ -473,7 +474,7 @@ class TestCommittedSelection(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(files, {"docs/a.md": "pass", "docs/b.md": "pass"})
         r = subprocess.run([LAUNCHER, "check", "--packs", "core-clarity"], capture_output=True,
-                           text=True, env=self.env, cwd=self.proj, timeout=60)
+                           text=True, env=self.env, cwd=self.proj, timeout=scaled(60))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_an_untracked_local_file_sets_no_packs(self):
@@ -484,7 +485,7 @@ class TestCommittedSelection(unittest.TestCase):
             self.assert_baseline(*self.check())
             # a blocked file's lines name the key the committed verdict dropped
             r = subprocess.run(["bash", CHECK], capture_output=True, text=True, env=self.env,
-                               cwd=self.proj, timeout=60)
+                               cwd=self.proj, timeout=scaled(60))
             self.assertRegex(r.stdout, r"ignored \S*config\.local\.yaml\S* style\.packs \(committed\)", text)
 
     def test_a_user_layers_extra_corpora_moves_no_verdict(self):
@@ -549,14 +550,14 @@ class TestEmptySelection(unittest.TestCase):
                 for form in (["--packs", val], ["--packs=" + val]):
                     args = [verb] + form + ([self.doc] if verb == "measure" else [])
                     r = subprocess.run([LAUNCHER] + args, capture_output=True, text=True,
-                                       env=self.env, cwd=self.tmp, timeout=60)
+                                       env=self.env, cwd=self.tmp, timeout=scaled(60))
                     self.assertEqual(r.returncode, 2, "%r: %s" % (args, r.stdout + r.stderr))
                     self.assertIn("no pack", r.stderr)
 
     def test_the_check_script_refuses_an_empty_packs_flag(self):
         for val in ("", ","):
             r = subprocess.run(["bash", CHECK, "--packs", val], capture_output=True, text=True,
-                               env=self.env, cwd=self.tmp, timeout=60)
+                               env=self.env, cwd=self.tmp, timeout=scaled(60))
             self.assertEqual(r.returncode, 2, "%r: %s" % (val, r.stdout + r.stderr))
 
 
@@ -580,7 +581,7 @@ class TestRenderSetup(unittest.TestCase):
         out = os.path.join(self.tmp, "out.md")
         r = subprocess.run([LAUNCHER, "render"] + list(packs) +
                            ["--mode", "technical", "--source", self.src, "--out", out],
-                           capture_output=True, text=True, env=self.env, cwd=self.tmp, timeout=60)
+                           capture_output=True, text=True, env=self.env, cwd=self.tmp, timeout=scaled(60))
         return r
 
     def assert_refused(self, r):

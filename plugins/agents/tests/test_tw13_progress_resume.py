@@ -78,7 +78,7 @@ def stand_parts(roots, alive=None, stop_in=None):
         run = "%s-%02d" % (fid, n)
         run_dir = os.path.join(roots.state, "runs", run)
         os.makedirs(run_dir, exist_ok=True)
-        RUN._write_json(os.path.join(run_dir, "run.json"), dict(
+        RUN.write_json(os.path.join(run_dir, "run.json"), dict(
             {"id": run, "type": shard.type, "state": "running"},
             **{x: y for x, y in (k.get("keep") or {}).items() if x in RUN.KEEP}))
         if k.get("note"):
@@ -193,10 +193,10 @@ class Fg(al21b.Checks):
         with open(path, "w") as fh:
             fh.write("".join(json.dumps(e) + "\n" for e in evs[:cut]))
         rp = os.path.join(self.roots.state, "runs", run, "run.json")
-        rec = RUNS._read_own(rp)
+        rec = RUNS.read_own(rp)
         rec.update(state="running", grant_usd=1.0)
         rec.pop("cost_usd", None)
-        RUN._write_json(rp, rec)
+        RUN.write_json(rp, rec)
 
     def ended_keys(self, fid="c1"):
         rc, row, err = self.one("status", fid, "--json")
@@ -599,7 +599,7 @@ class ResumedKillTest(al25.Resume):
             rec.pop(k, None)
         rec.update(state="running", grant_usd=1.0, checkpoint=dict(
             rec["checkpoint"], phase="turn", round=2))
-        al21b.RUN._write_json(path, rec)
+        al21b.RUN.write_json(path, rec)
         again, info = self.plan("c1-r2")
         self.assertEqual(again["id"], "c1-r3")
         s = again["shards"][0]
@@ -663,17 +663,17 @@ class ShapeTest(Fg):
         folder = RUNS.folder(self.roots, "c1")
         for name in (PROG.NAME, "job.json"):
             os.unlink(os.path.join(folder, name))
-        end = RUNS._read_own(os.path.join(folder, "fanout.json"))
+        end = RUNS.read_own(os.path.join(folder, "fanout.json"))
         for k in ("overlap", "trial", "resumed_from", "resumed_as"):
             end.pop(k, None)
         RUNS.write(self.roots, "c1", "fanout.json", end)
         for run in ("c1-01", "c1-02"):
             path = os.path.join(self.roots.state, "runs", run, "run.json")
-            rec = RUNS._read_own(path)
+            rec = RUNS.read_own(path)
             for k in ("stream", "checkpoint", "turns_sum", "from", "from_sha", "base_sha",
                       "session_id"):
                 rec.pop(k, None)
-            RUN._write_json(path, rec)
+            RUN.write_json(path, rec)
         for argv in (["status", "c1", "--json"], ["wait", "c1", "--json"]):
             rc, obj, err = self.one(*argv)
             self.assertEqual(rc, 1 if argv[0] == "wait" else 0, (argv, err))

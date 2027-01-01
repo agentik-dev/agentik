@@ -15,16 +15,18 @@ One of the agentik tools: [github.com/agentik-dev](https://github.com/agentik-de
 
 ## Status
 
-Status: version `0.7.19`. It has:
+Status: version `0.7.20`. It has:
 
-- `agentik consult check [PATH...] [--json]`: the suite's own checkers over each repository, one report (below);
+- `agentik consult check [PATH...] [--components] [--json]`: the suite's own checkers over each repository, one report (below);
 - `agentik consult review [PATH...] [--json] [--out DIR] [--dry-run] [--yes]`: a model's review of each instruction file and a proposed rewrite, and of a format-2 decision ledger with its proposals proved by the ledger tool, written outside the repository, on a person's command (below);
 - `agentik consult --help`, `--version` and `version`;
 - `agentik consult describe --json`, the one object the suite's own commands read;
 - `agentik consult doctor [--json]`: the interpreter at the 3.9 floor, the command on PATH, the marketplace and the plugin as `claude plugin` lists them, the three suite tools whose checkers `check` runs, and `agentik-harness exec`, which `review` runs; a row that cannot be read is unknown and exits 3;
-- `agentik consult install-cli [--prefix P]`, which places the command on the terminal's PATH.
+- `agentik consult install-cli [--prefix P] [--force]`, which places the command on the terminal's PATH.
 
 ## What check reads
+
+Each PATH (`.` by default) answers the top of its git working tree, a linked worktree its own; a folder whose direct children are checkouts answers each of them. The files are what `git ls-files -co --exclude-standard` lists there, and in the repository's records folder where its records are kept outside the clone. Each file gets one kind by its path, one of fourteen: `claude-md`, `agents-md`, `rule`, `ledger`, `requirements` (`requirements/<key>.md` at the top), `spec` (`SPEC.md` at the top and the files under `spec/`), `backlog`, `charter`, `packet`, `design`, `skill`, `agent`, `command` or `readme`. A file of the records folder is never of the kinds `requirements` or `spec`.
 
 Use `agentik consult check --components . --json` for a checkout with
 an indexed `components.tsv` (name, directory, source, separated by tabs).
@@ -36,8 +38,6 @@ If the private list is missing, unreadable or empty, a note names the
 scopes checked with generic rules only. The note leaves the exit code unchanged.
 This is a working-tree content check. The repository gate still owns
 Git metadata, edit guards and history. No review is submitted.
-
-Each PATH (`.` by default) answers the top of its git working tree, a linked worktree its own; a folder whose direct children are checkouts answers each of them. The files are what `git ls-files -co --exclude-standard` lists there, and in the repository's records folder where its records are kept outside the clone. Each file gets one kind by its path, one of fourteen: `claude-md`, `agents-md`, `rule`, `ledger`, `requirements` (`requirements/<key>.md` at the top), `spec` (`SPEC.md` at the top and the files under `spec/`), `backlog`, `charter`, `packet`, `design`, `skill`, `agent`, `command` or `readme`. A file of the records folder is never of the kinds `requirements` or `spec`.
 
 Each kind is read by the checker that owns its rules, and `check` holds none of those rules: the ledger tool's `render --lint --ceiling`, `render --check` and `audit` for the ledger and the CLAUDE.md beside it; its `backlog --check` for `HANDOFF.md`; the session tool's `charter check` for the newest charter; the spec tool's `lint --json` for each requirements file, with `--history` and `--proposals` naming the logs beside it where they exist, and its `render --check` once for a repository whose top holds `SPEC.md` or `spec/`; and the suite's scripts `recordlint`, `doclint`, `plugin-description-bytes`, `readme-top` and the public-hygiene scan, run in `check`'s own process from this plugin's copies of them: each one's own function is called and its verdict read as data, or its `main` where the verdict is reached only there (`plugin-description-bytes` and the hygiene scan), and one that raises is a single `fail` row naming it and the exception's class. A row's status is its checker's verdict; a checker that gives none, or whose command is not installed, is `unknown`, and a design record, which no checker reads, is a `note`. Nothing is written, and no model is started.
 
@@ -55,6 +55,8 @@ Each kind is read by the checker that owns its rules, and `check` holds none of 
 ```
 
 A clean repository prints its counting line alone, and the text form cuts a row's detail at 300 characters. A child of a folder of checkouts that cannot be read is one `unknown` row. The exit is 1 on a fail, else 3 on an unknown, else 0; 2 is a PATH in no repository. `--json` prints one `agentik.doctor/1` object with every row and every file, whole, and keeps the exit.
+
+In the JSON report, each file’s `checkers` list names the checks that returned a verdict for it, including findings. A skipped check adds neither a name nor a row. A failed read gets an `unknown` row, or a `fail` row if a script raises, and adds no name. A clean check gets an `ok` row. Hygiene scans the working tree and leaves external records to their own checkers.
 
 ## What review does
 
@@ -76,6 +78,10 @@ The model answers one JSON object: its findings, each the item's lines and first
 
 Every file of the repository that git lists is hashed before and after each file's run; a difference is a `fail` row naming the changed files, and the run stops. A reply that does not parse, or names a finding outside its rubric, is an `unknown` row, and the raw reply is kept beside the others. The report is one row a file, as `check`'s, and names the output folder once; `--json` prints one `agentik.doctor/1` object. The exit is 0 when every file was reviewed, 1 on a fail, 3 on an unknown, and 2 on a usage error, with nothing run.
 
+Review keeps reports and proposals until you remove them. Use a fresh output folder for each run. Reusing `--out` can replace matching files and leave earlier files alongside them. The folder must also be outside every external records folder under review. Dry runs create no output folder.
+
+A harness reply over 1 MiB or with invalid UTF-8 gets an `unknown` row. The adjacent `.reply.txt` keeps the first 1 MiB of stdout. For a nonzero exit it keeps up to 1 MiB each of stdout and stderr, in that order. A ledger audit over 1 MiB is marked incomplete and contributes only the prefix through the last complete character within that limit.
+
 ## A ledger's review
 
 A format-2 ledger file gets one prompt: the rubric `rubrics/ledger.md`, the ledger's path, `check`'s rows for the ledger's files, the output of the ledger tool's `audit --json` passed as text (or one line, `audit: <its sentence>`, where audit refuses or is missing), the questions of `OPEN-QUESTIONS.md` still open, and the ledger whole. The rubric reads each ADR in force, one paragraph of prose under its `ADR N: Title` heading, and judges only what the audit leaves to a reader: an ADR about process rather than the product, two ADRs that say one thing, an ADR that holds in fewer words, one to retire, and one a reader cannot act on; a released ledger's statements are in its spec store and are not reviewed here. The reply holds findings and proposals, each a question in four parts (a title, where things stand, the choice, its options and the recommended one) that the ledger tool's `new` proves, and never a rewrite: the rendered ledger is never rewritten, and the owner's answer, not this tool, drafts the ADR. A PATH under the records' folder, or `OPEN-QUESTIONS.md` or `PREFERENCES.md`, is refused naming the ledger file's path; a format-1 file PATH is refused with the line naming `migrate --plan`.
@@ -83,6 +89,8 @@ A format-2 ledger file gets one prompt: the rubric `rubrics/ledger.md`, the ledg
 Each proposal becomes one command of the ledger tool's `new`, and that tool proves it: review runs each proposal in its own temp copy, a new git repository in the system's temp folder, outside the output folder, holding the ledger's files and the `CLAUDE.md` beside it, so no proposal's answer changes another's, and runs `render --lint` in that copy after each proposal `new` accepts. The copy is built file by file and holds no symlink: a symlink among the ledger's files stops the proposals as an `unknown` row naming it, and a linked `CLAUDE.md` is copied by its content. Nothing runs in the repository under review, and each copy is removed when its proposal is done; a `.ledger-*` folder an older run left in the output folder is named on stderr and in the JSON's `stale`, never removed. Under the output folder, `<repo>/<ledger>.review.md` holds the findings, then each proposal's verdict, warnings, the kept files' paths, its `render --lint` line and the command to run at the repository's top; `<repo>/<ledger>.proposals/<n>/` keeps what proposal n's `new` changed: the draft record whole, and of each file it changed, such as `OPEN-QUESTIONS.md`, a unified diff against the copy's original that `git apply` takes; `<repo>/<ledger>.proposals.txt` lists the accepted commands, one a line, for a person to run. A proposal `new` refuses is a `refused` finding with its sentence. The row reads, for example, `3 findings, 2 proposals, 1 refused`; `--dry-run` adds the audit's command and whether that audit, which it runs and which writes nothing, answers for this format-2 ledger.
 
 ## Commands
+
+The `check` skill runs the suite’s checkers and helps you read the report before a commit.
 
 | command | what it does |
 |---|---|
@@ -93,7 +101,7 @@ Each proposal becomes one command of the ledger tool's `new`, and that tool prov
 
 ## Tests
 
-`make check` is the gate: the suite under the dev interpreter and again under `/usr/bin/python3`, the lint, the doc gate, the plugin's version and description checks, `claude plugin validate`, this README's top, the ledger's rendered blocks, and the hygiene scan. The tests use a temp home and a stub `claude`, and reach no network. `make acceptance`, in the check, runs the feature files of `features/` under both interpreters into a Cucumber JSON report in `dist/`; `make trace` has `agentik spec trace` read it, and fails where a statement reads `contradicted`.
+`make check` first compares the bundled checker copies with their sources (`copies`). It then runs the suite under the dev interpreter and again under `/usr/bin/python3`, the lint, the doc gate, the plugin's version and description checks, `claude plugin validate`, this README's top, the ledger's rendered blocks, and the hygiene scan. The tests use a temp home and a stub `claude`, and reach no network. `make acceptance`, in the check, runs the feature files of `features/` under both interpreters into a Cucumber JSON report in `dist/`; `make trace` has `agentik spec trace` read it, and fails where a statement reads `contradicted`.
 
 ## Layout
 

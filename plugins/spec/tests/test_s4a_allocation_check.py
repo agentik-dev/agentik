@@ -13,6 +13,7 @@ import subprocess
 from tests.test_s2_intake import LAUNCHER
 from tests.test_s4a_allocation_due import SENTENCES_AND_QUALITIES
 from tests.test_s4a_allocation_write import Desk, desk
+from tests._timing import scaled
 
 SCHEMA = "agentik.spec.allocation/1"
 RECORD_P1 = (b'{"against":["R1.3"],"date":"2026-12-01","format":"agentik.spec-proposal/1",'
@@ -256,6 +257,14 @@ class Row6Places(Check):
         self.usage("Not-a-key", said="is no key")
         self.usage("desk", "loans", said="--check takes one key or none")
 
+    def test_stored_and_serialized_statements_have_identical_indexes(self):
+        from spec import statement_lists
+        path = self.stmts("counter", ["1.1"], {
+            "1.2": {"record": 2, "kind": "retires", "statement": None}})
+        data = self.read(path)
+        self.assertEqual(statement_lists.index("the store", json.loads(data)),
+                         statement_lists.read_list(path, data))
+
     def test_each_bad_statements_file_exits_2_on_one_line(self):
         self.take(desk(1))
         good = self.stmts("counter", ["1.1"])
@@ -309,7 +318,7 @@ class Row6Places(Check):
             data = fh.read()
         p = subprocess.run([LAUNCHER, "allocation", "--check", "--statements", "-"],
                            cwd=self.repo, env=self.env, input=data, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         self.assertEqual((p.returncode, p.stderr), (0, b""))
         self.assertEqual(p.stdout.decode("utf-8"), closing("desk", 1, allocated=26, held=1))
 
@@ -321,7 +330,7 @@ class Row6TheCheckoutsOwnStore(Check):
         self.env.update({"GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester",
                          "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester"})
         subprocess.run(["git", "-C", self.repo, "symbolic-ref", "HEAD", "refs/heads/main"],
-                       env=self.env, check=True, timeout=30)
+                       env=self.env, check=True, timeout=scaled(30))
         self.take(desk(1))
         self.all_to("widget/1.1", ALL_BUT_HELD[1:])
         self.ok("desk", "R1.1", "--to", "widget/1.3")

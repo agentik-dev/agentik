@@ -94,6 +94,8 @@ class Gate(Hermetic):
             shutil.copytree(os.path.join(REPO, rel), os.path.join(self.root, rel),
                             ignore=shutil.ignore_patterns("__pycache__"))
         self.git("init", "-q", "-b", self.BRANCH)
+        self.git("config", "maintenance.auto", "false")  # no background repack while it is removed
+        self.git("config", "gc.auto", "0")
         if self.HARNESS_LATER:
             self.commit("base")
         os.makedirs(os.path.join(self.root, "tests"))
@@ -141,6 +143,21 @@ class NoMain(Gate):
 
 
 class OnMain(Gate):
+
+    def test_committed_gates_reject_both_broken_extensionless_scripts(self):
+        # The fixture committed the candidate harness. A working copy cannot
+        # replace it with a no-op, even when the scripts themselves are dirty.
+        revision = self.git("rev-parse", "HEAD")
+        self.write("tests/gates.py", "")
+        os.makedirs(os.path.join(self.root, "scripts"))
+        scripts = ("scripts/readme-render", "plugin/lib/agentik-decisions")
+        for path in scripts:
+            self.write(path, "if (\n")
+        run = self.make("gates")
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn("gates: tests/gates.py at " + revision, run.stdout)
+        for path in scripts:
+            self.assertIn("gate: %s is not 3.12-compatible" % path, run.stderr)
 
     def test_main_runs_the_harness_at_head(self):
         run = self.make("test")

@@ -134,7 +134,7 @@ class Base(unittest.TestCase):
         env = dict(self.env, **more)
         return subprocess.run([exe] + list(argv), env=env, cwd=cwd or self.home,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+                              stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(120))
 
     def check_json(self, *paths, **more):
         p = self.run_tool("check", "--json", *paths, **more)
@@ -688,7 +688,7 @@ class Riders(Base):
     def test_riders_describe_starts_no_process_and_writes_nothing_beside_the_code(self):
         p = subprocess.run([sys.executable, "-B", "-c", AUDIT, ROOT], env=dict(
             self.env, PYTHONPATH=LIB), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+            stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(30))
         self.assertEqual((p.returncode, p.stderr), (0, ""))
         self.assertEqual(json.loads(p.stdout)["schema"], "agentik.describe/1")
 

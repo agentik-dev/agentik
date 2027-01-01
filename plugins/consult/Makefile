@@ -101,14 +101,14 @@ ifeq ($(filter 1,$(AGENTIK_CPUS))$(shell [ -x "$(FLOOR)" ] || echo absent),)
 test: export SIDE_BY_SIDE := $(SIDE_BY_SIDE)
 test:
 	@PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) -I -c "$$SIDE_BY_SIDE" "$(PY)" "the floor, $(FLOOR)" \
-	"$(PY)" "$(FLOOR)" -m unittest discover -s tests -t .
+	"$(PY)" "$(FLOOR)" -W error::ResourceWarning -m unittest discover -s tests -t .
 else
 test:
 	@echo "test: $(PY)"
-	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) -m unittest discover -s tests -t .
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) -W error::ResourceWarning -m unittest discover -s tests -t .
 	@[ -x "$(FLOOR)" ] || { printf 'test: minimum-Python check skipped, %s not found. Retry with Python 3.9:\n    make test FLOOR=/path/to/python3.9\n' "$(FLOOR)" >&2; exit 2; }
 	@echo "test: the floor, $(FLOOR)"
-	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) -m unittest discover -s tests -t .
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) -W error::ResourceWarning -m unittest discover -s tests -t .
 endif
 
 # The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
@@ -141,6 +141,14 @@ lint:
 	@if $(PY) -m pyflakes --version >/dev/null 2>&1; then \
 	echo "lint: pyflakes"; $(PY) -m pyflakes plugin/lib/consult tests features/steps; \
 	else echo "lint: pyflakes unrun, not installed for $(PY)"; fi
+
+# Optional developer tools. The floor and the shipped plugin require only the standard library.
+.PHONY: ruff mypy
+ruff:
+	$(PY) -m ruff check plugin/lib/consult tests features/steps
+
+mypy:
+	$(PY) -m mypy --check-untyped-defs --no-incremental --cache-dir=/dev/null plugin/lib/consult
 
 # check runs this plugin's own copies of the five script checkers (packet c1-check R4):
 # `make checkers` writes them from scripts/, and `copies` fails with one line where one differs.

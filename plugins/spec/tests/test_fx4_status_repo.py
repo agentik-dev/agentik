@@ -18,9 +18,10 @@ import unicodedata
 from spec import record, speclog, store
 from tests import states_fixture
 from tests.sb2_fixture import make
-from tests.test_s2_intake import desk, file_of
+from tests.test_s2_intake import file_of
 from tests.test_s4d_status_json import KEY, Status, with_lists
 from tests.test_s4d_status_page import doc, section
+from tests._timing import scaled
 
 CHECK = (["--check"], ["--check", "--json"])
 LIB = os.path.join(states_fixture.ROOT, "plugin", "lib")
@@ -309,7 +310,7 @@ class Line4NothingOfTheWorkingFolder(Repo):
         script = self.write(os.path.join(self.tmp, "tool", "audited.py"), AUDIT)
         p = subprocess.run([sys.executable, script, LIB] + argv, cwd=cwd,
                            env=dict(self.env, PYTHONDONTWRITEBYTECODE="1"),
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         said = p.stderr.decode("utf-8").rsplit("\n", 2)
         return p.returncode, p.stdout, said[0], json.loads(said[1])
 
@@ -420,7 +421,7 @@ class NoCallAsksForTheWorkingFolder(Repo):
         script = self.write(os.path.join(self.tmp, "tool", "blind.py"), NO_CWD)
         p = subprocess.run([sys.executable, script, LIB] + argv, cwd=self.away,
                            env=dict(self.env, PYTHONDONTWRITEBYTECODE="1"),
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         return p.returncode, p.stdout, p.stderr
 
     def inside(self, argv, top):

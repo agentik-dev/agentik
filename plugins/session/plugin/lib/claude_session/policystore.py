@@ -32,4 +32,4 @@ def load_policy(env=None) -> Policy:
 def save_policy(policy: Policy, env=None) -> None:
     policy.validate()
     root = config.ensure_dirs(env)
-    store._write_private(root / POLICY_FILE, json.dumps(asdict(policy), indent=2))
+    store.write_private(root / POLICY_FILE, json.dumps(asdict(policy), indent=2))

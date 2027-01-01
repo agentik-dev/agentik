@@ -15,6 +15,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_plug  # noqa: E402
 import test_plug_rows  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 Case = test_plug.Case
 needs_yaml = test_plug_rows.needs_yaml
@@ -94,7 +95,7 @@ class DeepNesting(Case):
     def test_n12_the_explain_read_ends_without_a_signal(self):
         self.box.write(self.box.user_file, "a: " + "[" * 50000 + "]" * 50000 + "\n")
         p = subprocess.run(["bash", test_plug.WRAPPER, "explain"], cwd=self.box.proj, env=self.box.env(),
-                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         self.assertGreaterEqual(p.returncode, 0, p.stderr[-400:])
 
 
@@ -151,7 +152,7 @@ class MergeSize(unittest.TestCase):
 
 def _python_with_yaml():
     return subprocess.run(["python3", "-c", "import yaml"], stdin=subprocess.DEVNULL,
-                          capture_output=True, timeout=30).returncode == 0
+                          capture_output=True, timeout=scaled(30)).returncode == 0
 
 
 FAKE = """#!/bin/sh
@@ -188,7 +189,7 @@ class ReportBelowAList(unittest.TestCase):
                     "CLAUDE_CONFIG_DIR": os.path.join(self.work, "cfg"),
                     "CLAUDE_PLUGIN_ROOT": test_plug.PLUGIN})
         p = subprocess.run(["bash", RENDER, "--mode", "technical", "--source", self.source, "--out", self.out],
-                           cwd=self.work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                           cwd=self.work, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=scaled(60))
         self.assertEqual(p.returncode, 0, p.stderr)
         with open(self.out, encoding="utf-8") as f:
             return p, f.read()

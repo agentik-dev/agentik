@@ -50,7 +50,7 @@ def pin_wall():
     """The pin's wall.py as a module, or None where git or the commit is not here."""
     try:
         done = subprocess.run(["git", "-C", REPO, "show", PIN + ":plugin/lib/apilane/wall.py"],
-                              capture_output=True, timeout=30)
+                              capture_output=True, timeout=scaled(30))
     except OSError:
         return None
     if done.returncode != 0:
@@ -788,6 +788,25 @@ class StreamScanTest(Case):
 class ProbeCheckTest(al2.ProbeCase):
     """R10, R12, the refuter's N2."""
 
+    def test_check_error_restores_the_canary_and_leaves_unowned_folders_alone(self):
+        sentinel = os.path.join(self.roots.state, "probe-check")
+        os.makedirs(sentinel)
+        key = "AGENTIK_PROBE_PLANT"
+
+        def fail(*args, **kwargs):
+            seen.append(os.environ.get(key))
+            raise OSError("synthetic failure")
+
+        seen = []
+        with mock.patch.dict(os.environ, {key: "before"}), mock.patch.object(check, "run", fail):
+            obj = probe.check_pass(self.roots, backend="test", wrap=al2.open_wrap)
+            self.assertEqual(os.environ.get(key), "before")
+        self.assertFalse(obj["ok"])
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].startswith("al21-own-"))
+        self.assertTrue(os.path.isdir(sentinel))
+        self.assertFalse(any(n.startswith("probe-check-") for n in os.listdir(self.roots.state)))
+
     def test_the_pass_on_this_platform(self):
         if BACKEND != "sandbox-exec":
             self.skipTest("the measured result is this Mac's; Linux is LinuxCheckTest's")
@@ -797,7 +816,7 @@ class ProbeCheckTest(al2.ProbeCase):
                          (sys.platform, "sandbox-exec", probe.plugin_version(), True), obj)
         self.assertTrue(probe.check_verdict({"check": obj}))
         self.assertEqual(probe.check_failed({"check": obj}), [])
-        self.assertFalse(os.path.exists(os.path.join(self.roots.state, "probe-check")))
+        self.assertFalse(any(n.startswith("probe-check-") for n in os.listdir(self.roots.state)))
 
     def passing(self):
         return {"ok": True, "platform": sys.platform, "backend": wall.backend(),
@@ -857,7 +876,7 @@ class ProbeCheckTest(al2.ProbeCase):
 
     def test_the_planted_process_is_the_lanes_interpreter(self):
         argv = probe.planted_argv()
-        self.assertEqual(argv[0], probe._launch_python())
+        self.assertEqual(argv[0], al2.load("fs").launch_python())
         self.assertNotIn(argv[0], ("/bin/sleep", "/usr/bin/sleep", "/bin/cat", "/usr/bin/yes"))
         self.assertFalse(argv[0].startswith(("/bin/", "/sbin/")))
 
@@ -939,7 +958,7 @@ class PlantTest(Case):
         token = "al21-plant-" + os.urandom(6).hex()
         done = subprocess.run([PY, "-c", PLANT_PARENT, PLANT_GRANDCHILD, token, "0"],
                               cwd=self.wt, stdin=subprocess.DEVNULL, capture_output=True,
-                              timeout=30)
+                              timeout=scaled(30))
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"planted\n", b""))
         with open(os.path.join(self.wt, "pid"), encoding="utf-8") as fh:
             pid, sid = (int(w) for w in fh.read().split())
@@ -949,7 +968,7 @@ class PlantTest(Case):
         self.assertNotEqual(os.getsid(pid), os.getsid(0))
         self.assertFalse(self.gone(pid, 0.5), "it outlives its parent")
         line = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True,
-                              timeout=10).stdout
+                              timeout=scaled(10)).stdout
         self.assertIn(token.encode(), line, "the host sees the token in its command line")
         self.assertNotIn(b"subprocess", line)
         os.kill(pid, signal.SIGKILL)
@@ -993,7 +1012,7 @@ class LinuxCheckTest(Case):
         pid_file = os.path.join(self.wt, "pid")
 
         def watch():
-            end = time.monotonic() + 20
+            end = time.monotonic() + scaled(20)
             while not seen and time.monotonic() < end:
                 if os.path.exists(pid_file):
                     seen.update(host_pids(token))

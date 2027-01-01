@@ -26,7 +26,7 @@ GOTEST := go test $(strip -race $(GOTEST_P) -timeout 45m)
 JAVA ?= $(shell test -x /opt/homebrew/opt/openjdk/bin/java && echo /opt/homebrew/opt/openjdk/bin/java || command -v java)
 TLA_JAR = design/tla/.tools/tla2tools.jar
 
-.PHONY: help check check-unlocked test py-test acceptance trace vet fmt lint doclint hygiene descriptions validate binary-version-check build install doctor readme readme-status readme-stamp clean tla tla-tools
+.PHONY: help check check-unlocked test py-test acceptance trace vet fmt lint lint-extra doclint hygiene descriptions validate binary-version-check build install doctor readme readme-status readme-stamp clean tla tla-tools
 help:
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
 check:  ## the gate, bounded (conventions §5): one per tree (.check.lock), a 2520 s wall, held above load 4 x cores only when the CPU confirms the load
@@ -71,6 +71,14 @@ vet:  ## go vet, then the README's top (GUIDE §10)
 fmt:  ## gofmt: exit 2 naming the files it would change
 	@files=$$(gofmt -l cmd internal); if [ -n "$$files" ]; then echo "fmt: gofmt would change:"; echo "$$files"; exit 2; fi
 lint: vet  ## conventions §5 name for vet
+.PHONY: staticcheck ruff mypy
+lint-extra: lint staticcheck ruff mypy  ## optional local analyzers, with preinstalled tools
+staticcheck:
+	staticcheck ./...
+ruff:
+	ruff check --no-cache plugin/lib/relay_serve tests/serve
+mypy:
+	MYPYPATH=plugin/lib/_vendor mypy plugin/lib/relay_serve
 doclint:  ## the doc gate (conventions §5), its bytes pinned (conventions §6), then scripts/recordlint on HANDOFF.md and NICE_TO_HAVE.md (hq design/05 §4)
 	@echo "$(DOCLINT_SHA)  scripts/doclint" | shasum -a 256 -c --status || { echo "doclint: scripts/doclint is not conventions §6's copy"; exit 2; }
 	$(PY) -B scripts/doclint

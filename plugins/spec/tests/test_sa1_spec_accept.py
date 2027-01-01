@@ -13,8 +13,9 @@ import os
 import subprocess
 from unittest import mock
 
-from spec import config, status
+from spec import config, status, status_check
 from tests.test_s2_intake import Checkout, desk, file_of
+from tests._timing import scaled
 
 SERVICE = {"CLAUDE_SESSION_SERVICE": "svc-0001"}
 INTAKE = "spec:\n  accept: intake\n"
@@ -277,7 +278,7 @@ class Line4TheSender(Sender):
         os.makedirs(records)
         tool = self.checkout("tool")
         subprocess.run(["git", "-C", tool, "config", "--local", "agentik.records", records],
-                       env=self.env, check=True, timeout=30)
+                       env=self.env, check=True, timeout=scaled(30))
         self.settings(INTAKE, top=hq)
         live = self.write(os.path.join(hq, "requirements", "loans.md"), file_of("loans", 1))
         p = self.send(self.service, cwd=tool, **self.stand_in())
@@ -391,7 +392,7 @@ class Fix1EveryFailure(Sender):
         before = self.tree_hash()
         env = self.stand_in()
         os.chmod(self.write(os.path.join(self.bin, "agentik"), "#!/bin/sh\nexec sleep 5\n"), 0o755)
-        with mock.patch.object(status, "TIMEOUT", 0.5):
+        with mock.patch.object(status_check, "TIMEOUT", 0.5):
             code, _, err = self.in_process("--check", "--send", self.service, **env)
         self.assertEqual(code, 3)
         self.assertIn(b"timed out", err)
@@ -409,7 +410,7 @@ class Fix1EveryFailure(Sender):
             seen.append(os.path.exists(argv[5]))
             raise KeyboardInterrupt
 
-        with mock.patch.object(status.subprocess, "run", interrupted):
+        with mock.patch.object(status_check.subprocess, "run", interrupted):
             with self.assertRaises(KeyboardInterrupt):
                 self.in_process("--check", "--send", self.service, **env)
         self.assertEqual(seen, [True])
@@ -516,7 +517,7 @@ class Fix1Riding(Sender):
                 with open(name, "w", encoding="utf-8") as fh:
                     fh.write("another call's line\n")
 
-        with mock.patch.object(status.os, "makedirs", racing):
+        with mock.patch.object(status_check.os, "makedirs", racing):
             code, out, err = self.in_process("--check", "--send", self.service,
                                              **self.stand_in())
         self.assertEqual((code, err), (0, b""))
@@ -530,8 +531,8 @@ class Fix1Riding(Sender):
                          (3, b"status: no `agentik session` on PATH, so no line is sent\n"))
 
     def test_the_path_test_ends_at_the_end(self):
-        self.assertTrue(status.SAFE.match("/a/b.md"))
-        self.assertIsNone(status.SAFE.match("/a/b.md\n"))
+        self.assertTrue(status_check.SAFE.match("/a/b.md"))
+        self.assertIsNone(status_check.SAFE.match("/a/b.md\n"))
 
 
 ESCAPED = (('spec:\n  "\\x61ccept": notice\n', 2), ('spec:\n  "\\u0061ccept": notice\n', 2),
@@ -573,14 +574,23 @@ class Fix3Grammar(Accept):
         self.user("accept: intake\n")
         for text, line in FORMS:
             path = self.settings(text)
-            self.assertEqual(config.read_file(path, "spec"),
-                             (True, {}, [config._warning(None, "unreadable", path, line)]), text)
+            warning = {"key": None, "reason": "unreadable", "path": path,
+                       "line": line, "value": None}
+            self.assertEqual(config.read_file(path, "spec"), (True, {}, [warning]), text)
             self.assertEqual(config.limit(self.repo, env), ("notice", ("repo", path, line)), text)
         self.settings(INTAKE)
         for text, line in (('"\\x61ccept": notice\n', 1), ("accept: |\n  notice\n", 1),
                            ("\taccept: notice\n", 1), ("---\naccept: notice\n", 1)):
             path = self.user(text)
             self.assertEqual(config.limit(self.repo, env), ("notice", ("user", path, line)), text)
+
+    def test_reserved_keys_in_other_sections_close_service_intake(self):
+        self.user("accept: intake\n")
+        for key in ("accept", "spec"):
+            with self.subTest(key=key):
+                path = self.settings("other_tool:\n  %s: true\n" % key + INTAKE)
+                self.assertEqual(config.limit(self.repo, {"HOME": self.home}),
+                                 ("notice", ("repo", path, 2)))
 
     def test_the_plain_forms_read_as_written(self):
         env = {"HOME": self.home}

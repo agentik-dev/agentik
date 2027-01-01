@@ -97,7 +97,7 @@ def named(text, share):
     return names
 
 
-def remove(path):
+def remove(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
     else:
@@ -136,7 +136,7 @@ def prune(share, new, keep=3, ps="ps", ps_timeout=60, env=None):
     return 0, lines
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="prune-trees", description=__doc__.split("\n")[0])
     ap.add_argument("--share", required=True, type=Path)
     ap.add_argument("--new", required=True)

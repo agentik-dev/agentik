@@ -48,7 +48,8 @@ class Crate:
         self.tmp = tmp
         cfg = tmp / "gitconfig"
         cfg.write_text("[user]\n\tname = t\n\temail = t@" + "example.invalid\n"
-                       "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n")
+                       "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n"
+                       "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")  # no background repack while cloned
         self.order = tmp / ("order-" + name)
         self.env = {k: v for k, v in os.environ.items() if k not in SCRUB}
         self.env.update({"HOME": str(tmp), "XDG_STATE_HOME": str(tmp / "state"),

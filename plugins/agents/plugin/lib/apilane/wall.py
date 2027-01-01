@@ -234,6 +234,11 @@ _DATA_VOLUME = "/System/Volumes/Data"
 _DENIED = ("/Users", "/private/tmp", "/Volumes")
 
 
+def denied_root(real: str) -> bool:
+    """Whether a resolved path falls under a fixed macOS wall exclusion."""
+    return any(real == d or real.startswith(d + "/") for d in _DENIED)
+
+
 # The system services a check may look up, each needed by a toolchain's own small test behind this
 # profile (Python, Go, Node, `make` with `cc`, git; macOS 27.3): the first says who the user is,
 # the second lets `cc` and git's shim find a temporary folder they can write. Nothing else: not

@@ -36,7 +36,7 @@ class HelpGroups(Hermetic):
 
     def run_cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch("decisions.cli.locate", side_effect=AssertionError("unexpected locate")):
+        with mock.patch("decisions.cli.resolve_ledger", side_effect=AssertionError("unexpected locate")):
             code = decisions.main(list(argv), out=out, err=err)
         return code, out.getvalue(), err.getvalue()
 

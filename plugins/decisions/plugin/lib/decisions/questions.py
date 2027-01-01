@@ -36,7 +36,7 @@ import collections
 import hashlib
 import re
 
-from . import ledger
+from . import syntax
 
 __all__ = ["Block", "Questions", "parse", "replace_block", "remove_block", "add_answered",
            "option_label", "is_decided", "digest", "digests", "stamped", "MARK", "mark_of", "source", "is_rendered", "BASE", "HEAD", "DECIDED", "ANSWERED", "ANSWER", "LABELS",
@@ -245,7 +245,7 @@ def make_block(number, title, start, stop, lines):
         loose = answer is None
         if not loose:
             typed.append(line.strip())
-        label = next((l for l in LABELS if line.startswith("**%s**" % l)), None)
+        label = next((option for option in LABELS if line.startswith("**%s**" % option)), None)
         if label:
             labels.append(label)
             third, current, report = label == LABELS[2], label, False
@@ -291,7 +291,7 @@ def check_list(rows, name, problems, tail):
     for n, line in rows:
         if line.startswith("- "):
             bullets = True
-            if tail and not TAIL.search(ledger.final_parenthetical(line) or ""):
+            if tail and not TAIL.search(syntax.final_parenthetical(line) or ""):
                 problems.append((n, "a line under `%s` ends in `(YYYY-MM-DD; source)`" % name))
         elif LISTED.match(line) or (bullets and not line.startswith(" ")):
             problems.append((n, "a line under `%s` that is not a `- ` bullet" % name))
@@ -311,9 +311,8 @@ def parse(text):
         problems.append((1 if h1 is None else h1 + 1, "the first H1 does not start with `%s`"
                          % HEAD))
     blocks, decided, answered = [], [], []
-    # n268: a number's length is compared before it is converted, by migrate's bound: the
-    # most digits a number of the ledger holds; e2 R3: read from migrate, not copied
-    from .migrate import MAX_DIGITS as most  # migrate imports this module
+    # Check the shared limit before converting to int.
+    most = syntax.MAX_DIGITS
     for start, stop in zip(heads, heads[1:]):
         head = lines[start].rstrip()
         rows = [(i + 1, lines[i].rstrip()) for i in range(start + 1, stop) if lines[i].strip()]
@@ -336,7 +335,7 @@ def parse(text):
         numbered.add(block.number)
         if block.labels != list(LABELS):
             problems.append((n, "%s: the four labels in order: %s" % (where, ", ".join(
-                "**%s**" % l for l in LABELS))))
+                "**%s**" % option for option in LABELS))))
         if not OPTIONS_MIN <= len(block.options) <= OPTIONS_MAX:
             problems.append((n, "%s: %d options under the third label; 2 to 4 are asked"
                              % (where, len(block.options))))
@@ -379,7 +378,7 @@ def remove_block(text, block):
 def add_answered(text, line):
     """`text` with `line` last under `## Answered`, the section made at the end."""
     lines = text.splitlines(keepends=True)
-    at = next((i for i, l in enumerate(lines) if l.rstrip() == ANSWERED), None)
+    at = next((i for i, line in enumerate(lines) if line.rstrip() == ANSWERED), None)
     if at is None:
         return text.rstrip("\n") + "\n\n%s\n\n%s\n" % (ANSWERED, line)
     stop = next((i for i in range(at + 1, len(lines)) if lines[i].startswith("## ")),

@@ -3,7 +3,6 @@ package effects
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,19 +50,8 @@ func TmuxSocket(state string) (string, error) {
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := ensurePrivateDir(dir, "tmux"); err != nil {
 		return "", err
-	}
-	fi, err := os.Lstat(dir)
-	switch {
-	case err != nil:
-		return "", err
-	case fi.Mode()&fs.ModeSymlink != 0 || !fi.IsDir():
-		return "", fmt.Errorf("tmux: %s is not a dir of the relay's own (%s)", dir, fi.Mode())
-	case fi.Mode().Perm() != 0o700:
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return "", err
-		}
 	}
 	return filepath.Join(dir, "relay.sock"), nil
 }

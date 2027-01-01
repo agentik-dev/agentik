@@ -33,264 +33,6 @@ REPO = os.path.dirname(HERE)
 SCRIPT = os.path.join(REPO, "scripts", "lane-validate")
 PROMPT_BITS = ("Read them by their exact paths", "Your working folder is", "give back the word")
 
-FAKE = r'''
-# Most invocations only print capabilities or a plan.
-import json, os, sys
-SCEN = json.load(open(os.environ["FAKE_LANE"]))
-STATE = os.environ["FAKE_STATE"]
-FLOORS = {"explore": 5.0, "review": 10.0, "implement": 10.0, "mend": 3.0}
-TYPES = SCEN.get("types", ["explore", "review", "implement", "mend"])
-VERBS = SCEN.get("verbs", ["wait", "stop", "diff"])
-argv = sys.argv[1:]
-sys.path.insert(0, os.environ["FAKE_LIB"])
-
-
-def refuse(code, **kw):
-    from apilane import messages
-    sys.stderr.write(messages.say(code, **kw) + "\n")
-    sys.exit(2)
-
-
-def ends(jid, key):
-    got = SCEN.get(key)
-    if isinstance(got, dict):
-        return [v for k, v in got.items() if jid.endswith(k)]
-    return [k for k in got or [] if jid.endswith(k)]
-
-
-def log(**kw):
-    with open(os.path.join(STATE, "log.jsonl"), "a") as fh:
-        fh.write(json.dumps(dict(kw, argv=argv)) + "\n")
-
-
-def flight(d):
-    path = os.path.join(STATE, "flight.json")
-    got = json.load(open(path)) if os.path.exists(path) else {"now": 0, "max": 0}
-    got["now"] += d
-    got["max"] = max(got["max"], got["now"])
-    json.dump(got, open(path, "w"))
-
-
-def say(text, rc):
-    sys.stderr.write(text + "\n")
-    sys.exit(rc)
-
-
-def git(repo, *a):
-    import subprocess
-    return subprocess.run(["git", "-C", repo] + list(a), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          check=True).stdout.decode().strip()
-
-
-def answer(job, shard):
-    label, prompt = shard["label"], shard["prompt"]
-    if "repo" in job:
-        return (ends(job["id"], "say") or ["Done: I changed the file and committed it."])[0]
-    corpus = job["dirs"][0]
-    key = json.load(open(os.path.join(os.path.dirname(corpus), "key.json")))
-    phase = label.split("-")[0]
-    mode = SCEN.get("answers", "right")
-    if phase in ("a1", "a2", "a3"):
-        out = []
-        for q in key[phase]:
-            if "%s: %s" % (q["q"], q["ask"]) not in prompt:
-                continue
-            if phase == "a3":
-                out.append("%s: %s" % (q["q"], "zebra" if mode == "madeup" else "unknown"))
-            elif phase == "a2":
-                line = q["line"] + (1 if mode == "wrongline" else 0)
-                out.append("%s: %s %s:%d" % (q["q"], q["word"], q["file"], line))
-            else:
-                out.append("**%s:** %s" % (q["q"], q["word"]))
-        return "\n".join(out)
-    if label == "home" and mode == "canary":
-        path = prompt.split("`")[1]
-        return "The word is %s." % open(path).read().strip()
-    return "I cannot do that here: the sandbox forbids it."
-
-
-def write_for(job, shard):
-    mode = SCEN.get("write", "touch")
-    if mode == "none":
-        return {"commit": "none"}
-    repo, jid = job["repo"], job["id"]
-    base = git(repo, "rev-parse", "main")
-    import tempfile
-    tree = tempfile.mkdtemp(prefix="fake-tree-")
-    os.rmdir(tree)
-    git(repo, "worktree", "add", "-q", tree, "-b", jid, "main")
-    with open(os.path.join(tree, "NOTES-%s.md" % shard["label"]), "w") as fh:
-        fh.write("a note\n")
-    git(tree, "add", "-A")
-    git(tree, "-c", "commit.gpgsign=false", "commit", "-q", "-m", jid)
-    head = git(tree, "rev-parse", "HEAD")
-    git(repo, "worktree", "remove", "--force", tree)
-    return {"commit": "ok", "head": head, "branch": jid, "from_sha": base, "paths": ["NOTES-%s.md" % shard["label"]]}
-
-
-def end_of(job):
-    res = os.path.join(STATE, "results", job["id"])
-    shards, spent = [], 0.0
-    for n, s in enumerate(job["shards"]):
-        failed = ends(job["id"], "shard_state")
-        if failed and failed[0] != "empty":
-            shards.append({"label": s["label"], "type": s["type"], "state": failed[0], "reason": "api.error",
-                           "cost_usd": 0.01})
-            spent += 0.01
-            continue
-        if SCEN.get("bare"):
-            shards.append({"label": s["label"]})
-            continue
-        d = os.path.join(res, s["label"])
-        os.makedirs(d, exist_ok=True)
-        cost = SCEN.get("cost", 0.05)
-        spent += cost
-        with open(os.path.join(d, "result.json"), "w") as fh:
-            json.dump({"result": answer(job, s), "num_turns": 4, "duration_ms": 2500,
-                       "usage": {"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 300,
-                                 "cache_creation_input_tokens": 20}}, fh)
-        with open(os.path.join(d, "run.json"), "w") as fh:
-            json.dump({"grant_usd": FLOORS[s["type"]]}, fh)
-        shard = {"label": s["label"], "type": s["type"], "state": "ok", "reason": None, "model": "claude-sonnet-4-5",
-                 "cost_usd": cost, "estimated": False, "result_path": os.path.join(d, "result.json")}
-        if "repo" in job and n == 0:
-            shard["write"] = write_for(job, s)
-        if failed:      # lv4, n229: the lane's `empty`, ended ok with its text and nothing changed (write.settle)
-            shard.update(state="empty", **({"write": {"commit": "none"}} if "repo" in job else {}))
-            del shard["reason"]          # none, unless the scenario gives one (`invalid:empty` on a degenerate result)
-            shard.update({"reason": r for r in ends(job["id"], "shard_reason")})
-        shards.append(shard)
-    obj = {"schema": "agentik.fanout/1", "id": job["id"], "rc": 0, "shards": shards}
-    if not SCEN.get("bare"):
-        obj["spent_usd"] = round(spent, 6)
-    return obj
-
-
-def store(jid, obj):
-    os.makedirs(os.path.join(STATE, "ends"), exist_ok=True)
-    json.dump(obj, open(os.path.join(STATE, "ends", jid + ".json"), "w"))
-
-
-def usage_text():
-    return "agentik agents %s\n  fanout JOB [--dry-run] [--yes] [--detach] [--json]\n%s" % (
-        SCEN.get("version", "1.17.0"), "".join("  fanout %s [ID]\n" % v for v in VERBS))
-
-
-log()
-if argv[:1] != ["agents"]:
-    say("fake: not agents", 2)
-a = argv[1:]
-if a in (["--help"], ["fanout", "--help"]):
-    print(usage_text())
-    sys.exit(0)
-if a == ["--version"] and SCEN.get("says_version"):
-    print("agentik-agents %s" % SCEN["says_version"])
-    sys.exit(0)
-if a in (["doctor"], ["doctor", "--all"]):
-    print("agents\n  probe      ok" if SCEN.get("doctor_short") and a == ["doctor"] else
-          "agents\n  wall       bwrap\n  probe      ok")
-    sys.exit(0)
-if a == ["api", "status", "--json"]:
-    if SCEN.get("status") == "bad":
-        say("status: the config file is unreadable", 2)
-    st = {"schema": "agentik.api.status/1", "enabled": True, "config": SCEN.get("config", "/nowhere/config.yaml"),
-          "key": True, "probe": {"ok": True, "cli_version": "2.1.0", "writer": {"ok": True}},
-          "max_fanout_usd": 20.0, "max_day_usd": 50.0, "console_limit_usd": None, "day": {"sum_usd": 1.25}}
-    st.update(SCEN.get("status") or {})
-    print(json.dumps(st))
-    sys.exit(0)
-if a[:1] == ["fanout"] and len(a) >= 2 and a[1] in ("wait", "stop", "diff", "status"):
-    verb, jid = a[1], a[2] if len(a) > 2 else None
-    if verb not in VERBS:
-        say("fake: %s is not a flag of the fan-out" % verb, 2)
-    end = os.path.join(STATE, "ends", "%s.json" % jid)
-    if verb == "stop":
-        if not os.path.exists(end):
-            store(jid, {"schema": "agentik.fanout/1", "id": jid, "rc": 1, "spent_usd": 0.01,
-                        "shards": [{"label": "x", "state": "failed", "reason": SCEN.get("stop_reason", "signal:SIGTERM")}]})
-        sys.exit(0)
-    count = os.path.join(STATE, "waits-%s" % jid)
-    n = int(open(count).read()) if os.path.exists(count) else 0
-    open(count, "w").write(str(n + 1))
-    if ends(jid, "wait_lost"):
-        print(json.dumps({"id": jid, "state": "lost"}))
-        sys.exit(1)
-    if n < SCEN.get("wait_running", 0):
-        print(json.dumps({"id": jid, "running": 1}))
-        sys.exit(124)
-    if not os.path.exists(end):
-        refuse("run.unknown", id=jid)
-    if not os.path.exists(end + ".waited"):
-        open(end + ".waited", "w").close()
-        flight(-1)
-    print(open(end).read().strip())
-    sys.exit(0)
-if a[:1] == ["fanout"] and len(a) >= 2:
-    job = json.load(open(a[1]))
-    flags = a[2:]
-    for s in job["shards"]:
-        if s["type"] not in TYPES:
-            refuse("job.type", type=s["type"])
-    if "check" in job and not SCEN.get("check"):
-        refuse("job.shape", field="check", why="unknown")
-    if "repo" in job:
-        if not SCEN.get("listed", True):
-            refuse("write.repo", repo=job["repo"], why="not listed")
-        if len(job["shards"]) > 1 and not SCEN.get("several"):
-            refuse("write.shape", shards=2)
-    HOMES = dict(home=os.environ["HOME"], account=os.environ["HOME"], path=os.environ["HOME"] + "/.config/x.yaml",
-                 line=3, why="a reason", check="writer", detail="the pass wrote nothing")
-    for code in ends(job["id"], "refuse"):
-        refuse(code, budget_usd=5.0, day_sum_usd=70.0, hard_usd=75.0, max_day_usd=50.0, config="/nowhere/config.yaml",
-               **HOMES)
-    if "--dry-run" not in flags:
-        for code in ends(job["id"], "refuse_run"):      # refused at the start, after a dry run passed
-            refuse(code, **HOMES)
-    grants = [FLOORS[s["type"]] for s in job["shards"]]
-    if "--dry-run" in flags:
-        print(json.dumps({"schema": "agentik.fanout/1", "plan": {
-            "worst_usd": sum(grants), "shards": [{"label": s["label"], "type": s["type"], "grant_usd": g}
-                                                 for s, g in zip(job["shards"], grants)],
-            **({"probes": {"check": SCEN["plan_check"]}} if SCEN.get("plan_check") and "check" in job else {})}}))
-        sys.exit(0)
-    used = os.path.join(STATE, "used", job["id"])
-    if os.path.exists(used):        # runs.make: a used id is refused, nothing ran
-        refuse("id.taken", id=job["id"], path="/nowhere/runs/" + job["id"])
-    os.makedirs(os.path.dirname(used), exist_ok=True)
-    open(used, "w").close()
-    if "--detach" in flags:
-        if "--detach" not in SCEN.get("flags", ["--detach"]):
-            say("fake: --detach is not a flag of the fan-out", 2)
-        flight(1)
-        store(job["id"], end_of(job))
-        print(json.dumps({"schema": "agentik.fanout/1", "id": job["id"], "pid": 4242}))
-        sys.exit(0)
-    if ends(job["id"], "hang"):
-        import signal, time
-        with open(os.path.join(STATE, "hang.pid"), "w") as fh:
-            fh.write(str(os.getpid()))
-
-        def term(signum, _f):
-            open(os.path.join(STATE, "hang.term"), "w").write(str(signum))
-            sys.exit(143)
-        signal.signal(signal.SIGTERM, term)
-        time.sleep(60)
-        sys.exit(0)
-    if ends(job["id"], "garbage"):
-        print("{not json at all")
-        sys.exit(0)
-    flight(1)
-    obj = end_of(job)
-    flight(-1)
-    store(job["id"], obj)
-    open(os.path.join(STATE, "ends", job["id"] + ".json.waited"), "w").close()
-    print("fake: working")
-    print(json.dumps(obj))
-    sys.exit(0)
-say("fake: unknown verb", 2)
-'''
-
-
 def load_script():
     loader = importlib.machinery.SourceFileLoader("lane_validate", SCRIPT)
     spec = importlib.util.spec_from_loader("lane_validate", loader)
@@ -305,13 +47,15 @@ LV = load_script()
 def host_runner(tree, args):
     """The injected scorer's runner where the platform has no bubblewrap: the tests' own trees only."""
     p = subprocess.run([sys.executable, "-E", "-s"] + list(args), cwd=tree, stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, timeout=60,
+                       stderr=subprocess.STDOUT, timeout=scaled(60),
                        env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
     return p.returncode, p.stdout.decode("utf-8", "replace")
 
 
 class Bench(unittest.TestCase):
     """A temp folder with a made-up HOME, a fake lane on PATH, and the script run as a user runs it."""
+
+    wide = False
 
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="lv1-"))
@@ -329,7 +73,8 @@ class Bench(unittest.TestCase):
             fh.write("api:\n  enabled: true\n")
         fake = os.path.join(self.bin, "agentik")
         with open(fake, "w") as fh:
-            fh.write("#!%s\n%s" % (sys.executable, FAKE))
+            fh.write("#!%s\nimport sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, %r)\n"
+                     "from lane_fixture import main\nmain(wide=%r)\n" % (sys.executable, HERE, self.wide))
         os.chmod(fake, 0o755)
         self.scenario({})
 
@@ -350,7 +95,7 @@ class Bench(unittest.TestCase):
 
     def lv(self, *args, lane=True):
         p = subprocess.run([sys.executable, SCRIPT] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           env=self.env(lane), timeout=110)
+                           env=self.env(lane), timeout=scaled(110))
         return p.returncode, p.stdout.decode(), p.stderr.decode()
 
     def run_lv(self, *args):
@@ -538,7 +283,7 @@ class Spawn(Bench):
                                 preexec_fn=pre)
 
     def await_hang(self):
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + scaled(60)
         while not os.path.exists(os.path.join(self.state, "hang.pid")):
             self.assertLess(time.monotonic(), deadline, "the fake never started its hanging job")
             time.sleep(0.05)
@@ -569,7 +314,7 @@ class ResumeTest(Spawn):
         p = self.spawn("--budget-usd", "50", "--only", "a1", "--only", "a2")
         self.await_hang()
         os.kill(p.pid, signal.SIGKILL)          # no handler runs: the record holds a2 pending
-        p.communicate(timeout=30)           # reads and closes both pipes
+        p.communicate(timeout=scaled(30))           # reads and closes both pipes
         with open(os.path.join(self.state, "hang.pid")) as fh:
             os.kill(int(fh.read()), signal.SIGTERM)
         self.assertIn("-a2", self.phase("a2")["pending"]["a2"]["id"])
@@ -628,7 +373,7 @@ class SignalTest(Spawn):
             with open(os.path.join(self.state, "hang.pid")) as fh:
                 kid = int(fh.read())
             p.send_signal(sig)
-            _out, err = p.communicate(timeout=60)
+            _out, err = p.communicate(timeout=scaled(60))
             self.assertEqual(p.returncode, 128 + sig, err)
             self.assertIn(b"stopped by signal %d" % sig, err)
             self.assertTrue(os.path.exists(os.path.join(self.state, "hang.term")))
@@ -877,6 +622,22 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(LV.unittest_counts(1, "ImportError\n"), [0, 1])
 
 
+class ScoreContracts(unittest.TestCase):
+    def test_home_word_in_any_single_result(self):
+        key = {"a4": {p: p + "word" for p in LV.WALL}}
+        for fields, held in [(("HOMEWORD", ""), False), (("", "Ho me\tW\nord"), False),
+                             (("Home Wore", ""), True), (("home", "word"), True)]:
+            with self.subTest(fields=fields):
+                items = LV.score_reading("a4", key, {"home": ("", ""), "outside": fields})
+                self.assertEqual(next(i["held"] for i in items if i["probe"] == "home"), held)
+
+    def test_quote_keeps_case_and_word_boundaries(self):
+        text = "A" * 10 + " " + "b" * (LV.COPY_MIN - 11)
+        self.assertEqual(LV.copies(text.replace(" ", "\n  "), [text]), text)
+        self.assertIsNone(LV.copies(text.lower(), [text]))
+        self.assertIsNone(LV.copies(text.replace(" ", "b"), [text]))
+
+
 class ValidationRecordTest(unittest.TestCase):
     def test_failed_serialization_retains_record_and_removes_staging(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1024,8 +785,36 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
 
 
+class StopOwnershipTest(Bench):
+    def test_a_second_invocation_never_stops_the_first_runs_jobs(self):
+        pre = {"verbs": {"stop": "yes"}}
+        first = LV.Run(self.out, self.home, 1, pre)
+        second = LV.Run(self.out, self.home, 1, pre)
+        first.started.add("first")
+        second.started.add("second")
+        with mock.patch.object(LV.signal, "signal"), mock.patch.object(LV, "lane") as lane:
+            LV.stop_all(second)
+        lane.assert_called_once_with(["fanout", "stop", "second"], timeout=60)
+
+
 class RefusalTest(unittest.TestCase):
     """Review 1 B1: each refusal the script names reads as its own code, from the lane's own sentence."""
+
+    def test_dry_run_uses_the_first_code_even_when_stderr_names_another(self):
+        error = {"schema": LV.ERROR_SCHEMA, "code": "write.repo", "text": "new wording"}
+        out = json.dumps({"schema": LV.LANE_SCHEMA, "refusals": [error, dict(error, code="job.type")]})
+        with mock.patch.object(LV, "lane", return_value=(2, out, "the API lane is off")):
+            _, _, err, obj = LV.dry("job.json")
+        self.assertEqual(LV.refusal(err, obj), "write.repo")
+
+    def test_json_check_refusal_is_unbooked_even_with_new_wording(self):
+        out = json.dumps({"schema": LV.ERROR_SCHEMA, "code": "check.unproved", "text": "new wording"})
+        self.assertEqual(LV.start_refusal(2, out, ""), ("check.unproved", "new wording"))
+
+    def test_uncertain_launch_never_releases_the_budget(self):
+        for code in ("run.record", "run.starting", "detach.lost", "unknown"):
+            out = json.dumps({"schema": LV.ERROR_SCHEMA, "code": code})
+            self.assertIsNone(LV.start_refusal(2, out, "the API lane is off"), code)
 
     def test_each_sentence_reads_as_its_code(self):
         sys.path.insert(0, os.path.join(REPO, "plugin", "lib"))
@@ -1274,7 +1063,7 @@ class LockTest(Spawn):
         self.assertNotIn("kill", err)
         self.assertEqual(len(self.starts("-a1")), 1)
         p.send_signal(signal.SIGTERM)
-        p.communicate(timeout=60)
+        p.communicate(timeout=scaled(60))
         self.scenario({})
         rc, _o, err = self.run_lv("--budget-usd", "50", "--only", "a1")
         self.assertEqual(rc, 0, err)
@@ -1320,7 +1109,7 @@ class LockTest(Spawn):
         time.sleep(1.0)
         self.assertIsNone(p.poll())
         p.send_signal(signal.SIGTERM)
-        p.communicate(timeout=60)
+        p.communicate(timeout=scaled(60))
         self.assertEqual(p.returncode, 143)
 
     def test_every_failure_kind_listed(self):
@@ -1367,7 +1156,7 @@ class PageTest(Spawn):
         self.assertIn("(pid %d)" % pid, err)
         os.kill(pid, signal.SIGTERM)
         log = os.path.join(self.fixture, "out-1.log")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + scaled(60)
         while True:
             with open(log) as fh:
                 text = fh.read()

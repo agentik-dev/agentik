@@ -3,8 +3,9 @@
 import os
 import stat
 import sys
+import tracemalloc
 
-from agentik_harness.run_bounded import summarize
+from agentik_harness.run_bounded import run_bounded, summarize
 from tests.test_harness import HarnessBase
 
 CID = "conv-bounded-1"
@@ -114,6 +115,58 @@ class RunBoundedTest(HarnessBase):
         rc2, _, _ = self.run_cli("run-bounded", "--", "true")
         self.assertEqual(rc2, 2)
         self.assertFalse(os.path.exists(evil))
+
+    def test_large_spill_keeps_bounded_memory_and_exact_sections(self):
+        code = ("import sys\n"
+                "print('first')\n"
+                "print('x' * (6 * 1024 * 1024))\n"
+                "print('middle\\n' * 100000, end='')\n"
+                "print('ERROR details')\n"
+                "print('FAILED last', end='')\n"
+                "sys.exit(5)")
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            rc, text, path = run_bounded(self.py(code), head=1, tail=1, max_bytes=1024)
+            peak = tracemalloc.get_traced_memory()[1] - before
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertEqual(rc, 5)
+        self.assertLess(peak, 3 * 1024 * 1024)
+        self.assertGreater(os.path.getsize(path), 6 * 1024 * 1024)
+        self.assertIn(", 100004 lines, ", text)
+        self.assertIn("--- first 1 lines ---\nfirst\n--- 100002 lines elided; failure lines: ---\n"
+                      "ERROR details\n--- last 1 lines ---\nFAILED last\nfull log:", text)
+
+    def test_empty_edges_and_split_crlf(self):
+        code = r"import sys; sys.stdout.buffer.write(b'x' * 65535 + b'\r\nERROR here\rend')"
+        rc, text, _ = run_bounded(self.py(code), head=0, tail=0)
+        self.assertEqual(rc, 0)
+        self.assertIn("3 lines elided", text)
+        self.assertNotIn("failure lines:", text)
+
+    def test_negative_counts_stop_before_launch(self):
+        for flag in ("--head", "--tail"):
+            with self.subTest(flag=flag):
+                rc, _, err = self.run_cli("run-bounded", flag, "-1", "--", "true")
+                self.assertEqual(rc, 2)
+                self.assertIn("non-negative", err)
+                self.assertFalse(os.path.exists(self.logs))
+
+    def test_launch_errors_are_not_spill_errors(self):
+        exe = os.path.join(self.tmp, "bad-format")
+        self.write(exe, "no executable header\n")
+        os.chmod(exe, 0o700)
+        for command in (exe, self.tmp):
+            with self.subTest(command=command):
+                rc, out, err = self.run_cli("run-bounded", "--", command)
+                self.assertEqual(rc, 126, err)
+                self.assertIn("cannot execute", out)
+                self.assertNotIn("cannot write", err)
 
     def test_summarize_never_exceeds_cap(self):
         lines = ["z" * 1000 for _ in range(200)]

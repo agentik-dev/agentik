@@ -39,7 +39,7 @@ def pin_module(name):
     """The pin's `apilane/<name>.py` as a module, or None where git or the commit is not here."""
     try:
         done = subprocess.run(["git", "-C", REPO, "show", "%s:plugin/lib/apilane/%s.py" % (PIN, name)],
-                              capture_output=True, timeout=30)
+                              capture_output=True, timeout=scaled(30))
     except OSError:
         return None
     if done.returncode != 0:
@@ -211,7 +211,7 @@ class SignalTest(MacCase):
         for th in threads:
             th.start()
         for th in threads:
-            th.join(60)
+            th.join(scaled(60))
         for rec in out:
             self.assertEqual(rec["exit"], 0, rec)
             self.assertIn("other errno 1", rec["tail"], rec)
@@ -261,7 +261,7 @@ class SweepTest(MacCase):
         run_dir = self.home.mkdir("state", "run-pin")
         old = pin.run([[PY, "-I", "-S", "-c", "print('same')"]], worktree=self.wt, run_dir=run_dir,
                       dirs=[], wall_sec=30, memory_mb=1024, round_no=1, home=self.home.root,
-                      path="/usr/bin:/bin", grace_sec=1)[0]
+                      path="/usr/bin:/bin", grace_sec=1, python=probe.launch_python())[0]
         self.assertEqual(sorted(rec), sorted(list(old) + ["swept"]))
         for k in old:
             if k == "log":

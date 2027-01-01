@@ -335,7 +335,7 @@ class TheLock(Closes):
         # a close another writer appends under the lock is not written twice
         os.write(fd, close(1, 2, "2026-12-02", "taken", "R3.5"))
         fcntl.flock(fd, fcntl.LOCK_UN)
-        out, err = p.communicate(timeout=30)
+        out, err = p.communicate(timeout=scaled(30))
         self.assertEqual((p.returncode, err), (0, b""), out)
         self.assertEqual(self.read(self.plog), records()
                          + close(1, 2, "2026-12-02", "taken", "R3.5")

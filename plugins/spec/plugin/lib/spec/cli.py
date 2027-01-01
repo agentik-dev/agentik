@@ -575,7 +575,7 @@ def cmd_store(verb):
     def run(t, rest):
         from . import store
         t.flush()
-        return store.main(verb, rest, out=t.out.raw, err=t.err.raw)
+        return store.main(verb, rest, out=t.out.raw, err=t.err.raw, env=environment.current())
     return run
 
 
@@ -583,7 +583,7 @@ def cmd_proof(verb):
     def run(t, rest):
         from . import proof
         t.flush()
-        return proof.main(verb, rest, out=t.out.raw, err=t.err.raw)
+        return proof.main(verb, rest, out=t.out.raw, err=t.err.raw, env=environment.current())
     return run
 
 

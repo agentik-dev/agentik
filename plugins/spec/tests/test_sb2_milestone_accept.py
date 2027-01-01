@@ -355,6 +355,53 @@ class Line(Base):
         self.ok("render", "--check")
 
 
+class ReportImport(Base):
+    def report_at(self, *elements):
+        path = os.path.join(self.tmp, "report.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump([{"elements": list(elements)}], handle)
+        return path
+
+    @staticmethod
+    def element(line, *steps):
+        return {"location": "%s:%d:3" % (DIAG, line), "steps": list(steps)}
+
+    def test_location_with_hidden_hook_passes_both_views(self):
+        self.build_d()
+        step = {"result": {"status": "passed"}}
+        hidden = dict(step, hidden=True)
+        path = self.report_at(self.element(7, hidden, step), self.element(15, step))
+        self.assertIn("9.1   proven", self.ok("trace", "--results", path))
+        self.assertEqual(self.accepted("--results", path)["proven"], ["9.1"])
+
+    def test_nonpassing_results_contradict_and_prevent_acceptance(self):
+        self.build_d()
+        step = {"result": {"status": "passed"}}
+        ambiguous = {"result": {"status": "ambiguous"}}
+        for bad in (self.element(7, ambiguous), self.element(7, dict(step, hidden=True)),
+                    self.element(7, dict(ambiguous, hidden=True), step),
+                    self.element(7, dict(step, after=[ambiguous])),
+                    dict(self.element(7, step), status="failed"),
+                    self.element(7, {"result": {"status": "PASSED"}})):
+            with self.subTest(element=bad):
+                path = self.report_at(bad, self.element(15, step))
+                self.assertIn("9.1   contradicted", self.ok("trace", "--results", path))
+                self.assertIn(DIAG + ":7 did not pass", self.reasons("--results", path))
+
+    def test_missing_scenario_leaves_no_proof(self):
+        self.build_d()
+        path = self.report_at(self.element(40, {"result": {"status": "passed"}}))
+        self.assertIn("9.1   cited", self.ok("trace", "--results", path))
+        self.assertIn(DIAG + ":7 has no result", self.reasons("--results", path))
+
+    def test_malformed_step_result_refuses_both_reads(self):
+        self.build_d()
+        path = self.report_at(self.element(7, {"result": "passed"}))
+        for verb in (("trace",), ("milestone", "accept", "2", "--source", SOURCE)):
+            with self.subTest(verb=verb):
+                self.assertIn("result that is no object", self.refused(*verb, "--results", path))
+
+
 class Counting(Base):
     """Row 4."""
 

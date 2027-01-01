@@ -175,7 +175,7 @@ class Section(Tree):
         code, out, _ = self.run_cli("audit")
         self.assertIn("1 under Every session, 3 under Every session of the tree;", out)
         lines = out.splitlines()
-        start = next(i for i, l in enumerate(lines) if l.startswith("Every session of the tree"))
+        start = next(i for i, line in enumerate(lines) if line.startswith("Every session of the tree"))
         self.assertIn("the tree's", lines[start])
         self.assertTrue(lines[start + 1].startswith("4 Never commit  "), lines[start + 1])
 

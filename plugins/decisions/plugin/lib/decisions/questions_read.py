@@ -22,7 +22,7 @@ import re
 
 from . import answer, common, ledger, questions
 from .common import Refusal, git_top, ledger_top, records_of, records_prime, records_repo
-from .common import _shown as shown
+from .common import show_value as shown
 
 __all__ = ["cmd_questions", "read_repo", "SCHEMA"]
 
@@ -35,11 +35,6 @@ TYPED_ABOVE = "typed above the answer line"
 WORDS = {"answered": "typed, not entered"}
 NO_BASE = "no base line, or more than one"
 STAMP = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
-
-
-def today():
-    """Today's date as YYYY-MM-DD, read through `common.today` at call time (s4f5 R1)."""
-    return common.today().isoformat()
 
 
 def proposed_dates(path):
@@ -130,7 +125,7 @@ def read_repo(repo):
     if kept is not None:
         dates = kept[0]
     decided = bullets(parsed.decided)
-    now = today()
+    now = common.today_iso()
     stamps = [d for line in decided for d in STAMP.findall(line) if is_day(d) and d <= now]
     return {"repo": repo, "file": os.path.realpath(path),
             "questions": [question(b, parsed.problems, dates) for b in parsed.blocks],

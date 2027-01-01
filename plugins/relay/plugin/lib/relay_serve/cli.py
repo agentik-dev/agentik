@@ -3,6 +3,8 @@
 `install-cli`.
 The Go binary passes the four verbs here unchanged. Standard library only; Python 3.9."""
 
+from __future__ import annotations
+
 import errno
 import fcntl
 import json
@@ -12,6 +14,7 @@ import re
 import sys
 import time
 import uuid
+from typing import Callable, Mapping, TypedDict
 
 from agentik_runner import service as sv
 from agentik_runner import stream_host as sh
@@ -32,29 +35,46 @@ OK, REFUSED = 0, 2
 CODES = {"ended": 10, "crash": 11, "stalled": 12, "input_closed": 13, "spawn": 14}
 USAGE = ("usage: agentik-relay-serve serve <checkout> --profile service --foreground [--chain NAME] "
          "[--prompt TEXT] | ps [--json] | say <chain> TEXT | stop <chain> [--now] [--wait[=SECONDS]] | "
-         "describe config --json | doctor [--json] | install-cli [--prefix P] | --version")
+         "describe config --json [KEY] | doctor [--json] | install-cli [--prefix P] | --version")
 
 
 class Refused(Exception):
     pass
 
 
-def state_root(env):
+Env = Mapping[str, str]
+Clock = Callable[[], float]
+
+
+class StatusRow(TypedDict):
+    chain: str
+    state: str
+    session_id: str | None
+    pid: int | None
+    started: float | None
+    unanswered: int | None
+    last_event_age: float | None
+    cost_usd: float | None
+    lines_open: int | None
+    backoff_until: float | None
+
+
+def state_root(env: Env) -> str:
     xdg = env.get("XDG_STATE_HOME") or "~/.local/state"
     if xdg == "~" or xdg.startswith("~/"):
         xdg = os.path.join(env.get("HOME", ""), xdg[2:])
     return os.path.join(xdg, "agentik-relay", "serve")
 
 
-def home_of(env, chain):
+def home_of(env: Env, chain: str) -> str:
     return os.path.join(state_root(env), chain)
 
 
-def plain_chain(name):
+def plain_chain(name: str) -> bool:
     return isinstance(name, str) and len(name) <= CHAIN_MOST and bool(CHAIN.match(name))
 
 
-def held_by_other(path):
+def held_by_other(path: str) -> bool:
     """Whether another process holds the lock file's flock; an absent file is held by none."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -69,7 +89,7 @@ def held_by_other(path):
     return False
 
 
-def alive(pid):
+def alive(pid: object) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     try:
@@ -83,7 +103,7 @@ def alive(pid):
 
 # ---- R13 and the profile ------------------------------------------------------------------
 
-def allow_rules(checkout, env):
+def allow_rules(checkout: str, env: Env) -> None:
     """Refused where any of the three files holds an entry under permissions.allow. The user's
     file is under CLAUDE_CONFIG_DIR where that is set (review 1, N4)."""
     user = env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME", ""), ".claude")
@@ -106,7 +126,7 @@ def allow_rules(checkout, env):
                           "profile's list alone" % (path, len(allow), "y" if len(allow) == 1 else "ies"))
 
 
-def profile(checkout, env, keys):
+def profile(checkout: str, env: Env, keys: config.Settings):
     try:
         p = run_json(["agentik", "session", "profile", "service", "--json"], checkout, env, sources.WALL)
     except SourceError as e:
@@ -130,18 +150,18 @@ def profile(checkout, env, keys):
 # ---- the stop callable (R6, R8) -----------------------------------------------------------
 
 class Stopper:
-    def __init__(self, home, keys, clock):
+    def __init__(self, home: str, keys: config.Settings, clock: Clock):
         self.home, self.keys, self.clock = home, keys, clock
-        self.first = None                 # this Service's first session
-        self.sids = set()                 # the sessions this Service started; a stale state is not stuck
+        self.first: str | None = None                 # this Service's first session
+        self.sids: set[str] = set()                 # the sessions this Service started; a stale state is not stuck
         self.tail = sources.RecordTailer(home)
 
     @property
-    def sid(self):
+    def sid(self) -> str | None:
         return self.first
 
     @sid.setter
-    def sid(self, first):
+    def sid(self, first: str) -> None:
         """A Service's first session: the core's own restarts after it follow from the record."""
         self.first, self.sids = first, {first}
         self.tail = sources.RecordTailer(self.home, at_end=True)
@@ -154,13 +174,15 @@ class Stopper:
                     and isinstance(o.get("session_id"), str)):
                 self.sids.add(o["session_id"])
 
-    def __call__(self):
+    def __call__(self) -> str | None:
         self._follow()
         st = read_json(os.path.join(self.home, sv.STATE)) or {}
         req = read_json(os.path.join(self.home, STOP))
         now = self.clock()
         if isinstance(req, dict):
-            at = req.get("at") if isinstance(req.get("at"), (int, float)) else now
+            at = req.get("at")
+            if not isinstance(at, (int, float)):
+                at = now
             if (req.get("now") is True or now - at >= self.keys["stop_wait"]
                     or (st.get("state") == "idle" and st.get("unanswered") == 0)):
                 return "asked"
@@ -176,7 +198,7 @@ class Stopper:
 
 # ---- serve (R2, R3, R6) -------------------------------------------------------------------
 
-def serve(args, env, program, effects, clock):
+def serve(args: list[str], env: Env, program: str, effects: sv.ServiceEffects | None, clock: Clock) -> int:
     if "--foreground" not in args:
         term.Term(env=env).refusal_card(
             label="serve",
@@ -209,7 +231,7 @@ def serve(args, env, program, effects, clock):
               "--chain NAME" % (chain[:CHAIN_MOST + 1], CHAIN_MOST), file=sys.stderr)
         return REFUSED
     try:
-        ignored = []
+        ignored: list[tuple[str, str]] = []
         keys, where = config.load(checkout, env.get("HOME", ""), ignored)
         if not keys["enabled"]:
             raise Refused("this checkout is not served: set `serve: on` in the relay section of %s"
@@ -228,7 +250,8 @@ def serve(args, env, program, effects, clock):
         return REFUSED
 
 
-def _serve_locked(checkout, chain, prompt, keys, home, env, program, effects, clock):
+def _serve_locked(checkout: str, chain: str, prompt: str, keys: config.Settings, home: str, env: Env,
+                  program: str, effects: sv.ServiceEffects | None, clock: Clock) -> int:
     try:                                              # F6 of review 1: an OSError here is a refusal
         sources.private_dir(os.path.dirname(os.path.dirname(home)))
         sources.private_dir(os.path.dirname(home))
@@ -263,8 +286,8 @@ def _serve_locked(checkout, chain, prompt, keys, home, env, program, effects, cl
                                     allowed_tools=tools["allowed_tools"], disallowed_tools=tools["disallowed_tools"],
                                     effort=effort, chain=chain, profile="service")
             settings = sv.ServiceSettings(host=host, cwd=checkout, home=home, prompt=prompt, program=program, poll=POLL,
-                                          **{k: keys[k] for k in ("settle", "floor", "cap", "hold_max", "grace",
-                                                                  "init_wait")})
+                                          settle=keys["settle"], floor=keys["floor"], cap=keys["cap"],
+                                          hold_max=keys["hold_max"], grace=keys["grace"], init_wait=keys["init_wait"])
             stop.sid = host.session_id
             out = sv.Service(settings, work, stop=stop, effects=effects, trap=True).run()
             work.save()
@@ -286,13 +309,13 @@ def _serve_locked(checkout, chain, prompt, keys, home, env, program, effects, cl
 
 # ---- ps (R7) ------------------------------------------------------------------------------
 
-def rows(env, clock):
+def rows(env: Env, clock: Clock) -> list[StatusRow]:
     root = state_root(env)
     try:
         chains = sorted(os.listdir(root))
     except OSError:
         return []
-    out = []
+    out: list[StatusRow] = []
     for chain in chains:
         home = os.path.join(root, chain)
         if not os.path.isdir(home) or os.path.islink(home):
@@ -317,7 +340,7 @@ def rows(env, clock):
     return out
 
 
-def ps(args, env, clock):
+def ps(args: list[str], env: Env, clock: Clock) -> int:
     if args not in ([], ["--json"]):
         print(USAGE, file=sys.stderr)
         return REFUSED
@@ -337,7 +360,7 @@ def ps(args, env, clock):
 
 # ---- say and stop (R8) --------------------------------------------------------------------
 
-def _home_or_refuse(env, chain, verb):
+def _home_or_refuse(env: Env, chain: str, verb: str) -> str | None:
     if not plain_chain(chain):
         print("%s: %r is not a chain's name" % (verb, chain), file=sys.stderr)
         return None
@@ -348,7 +371,7 @@ def _home_or_refuse(env, chain, verb):
     return home
 
 
-def say(args, env, clock):
+def say(args: list[str], env: Env, clock: Clock) -> int:
     if len(args) != 2:
         print(USAGE, file=sys.stderr)
         return REFUSED
@@ -381,7 +404,7 @@ def say(args, env, clock):
     return OK
 
 
-def stop(args, env, clock, sleep):
+def stop(args: list[str], env: Env, clock: Clock, sleep: Callable[[float], None]) -> int:
     waits = [a for a in args if a == "--wait" or a.startswith("--wait=")]
     rest = [a for a in args if a != "--now" and a not in waits]
     if len(rest) != 1 or len(waits) > 1 or args.count("--now") > 1:

@@ -41,10 +41,9 @@ func TestRL1_9_ServePass(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	oldSelf, oldExec := selfPath, execServe
-	defer func() { selfPath, execServe = oldSelf, oldExec }()
-	selfPath = func() (string, error) { return link, nil }
-	execServe = func(bin string, argv []string) error {
+	app := systemCLI()
+	app.selfPath = func() (string, error) { return link, nil }
+	app.execServe = func(bin string, argv []string) error {
 		c := exec.Command(bin, argv[1:]...)
 		c.Stdout = &out
 		return c.Run()
@@ -59,7 +58,7 @@ func TestRL1_9_ServePass(t *testing.T) {
 	} {
 		out.Reset()
 		var stderr bytes.Buffer
-		if rc := run(args, strings.NewReader(""), &bytes.Buffer{}, &stderr); rc != 7 {
+		if rc := app.run(args, strings.NewReader(""), &bytes.Buffer{}, &stderr); rc != 7 {
 			t.Errorf("%v: exit %d, want the stand-in's 7 (%s)", args, rc, stderr.String())
 		}
 		want := "bin\n" + strings.Join(args, "\n") + "\n"
@@ -74,18 +73,28 @@ func TestRL1_9_ServePass(t *testing.T) {
 	// none beside: the first on PATH
 	os.Remove(filepath.Join(beside, serveName))
 	out.Reset()
-	if rc := run([]string{"ps"}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); rc != 7 || out.String() != "path\nps\n" {
+	if rc := app.run([]string{"ps"}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); rc != 7 || out.String() != "path\nps\n" {
 		t.Errorf("from PATH: exit %d, %q", rc, out.String())
 	}
 
 	// neither: copy-safe refusal naming make install, exit 3
 	os.Remove(filepath.Join(onPath, serveName))
 	var stderr bytes.Buffer
-	rc := run([]string{"say", "made-hq", "x"}, strings.NewReader(""), &bytes.Buffer{}, &stderr)
+	rc := app.run([]string{"say", "made-hq", "x"}, strings.NewReader(""), &bytes.Buffer{}, &stderr)
 	if rc != 3 || !strings.Contains(stderr.String(), "\n    make install\n") {
 		t.Errorf("no Python side: exit %d, %q; want 3 and copy-safe 4-space make install line", rc, stderr.String())
 	}
 
+	const config = "plugin/lib/agentik-tool.conf"
+	conf, err := os.ReadFile(filepath.Join(copyIn(t, "../..", config), config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, after, found := strings.Cut(string(conf), "\nremedy=")
+	remedy, _, _ := strings.Cut(after, "\n")
+	if !found || remedy == "" || !strings.Contains(stderr.String(), remedy) {
+		t.Errorf("expected remedy %q in %q", remedy, stderr.String())
+	}
 	var u bytes.Buffer
 	usage(&u)
 	for _, v := range []string{"serve ", "ps ", "say ", "stop    <chain>"} {

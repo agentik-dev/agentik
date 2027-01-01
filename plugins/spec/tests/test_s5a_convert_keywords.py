@@ -15,6 +15,7 @@ import subprocess
 
 from tests.test_s2_intake import LAUNCHER, Temp
 from tests.test_s5a_convert_page import section
+from tests._timing import scaled
 
 KEYWORD = re.compile(r"`((?:MUST|SHOULD)(?: NOT)?|MAY)`")
 HINT = "; agentik spec allocation --check"
@@ -56,7 +57,7 @@ class Case(Temp):
         os.makedirs(self.repo)
         for argv in (["init", "-q"], ["symbolic-ref", "HEAD", "refs/heads/main"]):
             subprocess.run(["git", "-C", self.repo] + argv, env=self.env, check=True,
-                           stdin=subprocess.DEVNULL, timeout=30)
+                           stdin=subprocess.DEVNULL, timeout=scaled(30))
         self.rows = table()
         self.assertEqual(len(self.rows), 8, sorted(self.rows))
 
@@ -69,7 +70,7 @@ class Case(Temp):
     def run_tool(self, *argv):
         return subprocess.run([LAUNCHER] + list(argv), cwd=self.repo, env=self.env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=60)
+                              stderr=subprocess.PIPE, timeout=scaled(60))
 
     def tool(self, *argv, code=0):
         p = self.run_tool(*argv)

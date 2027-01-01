@@ -10,6 +10,7 @@ import os
 import shlex
 import subprocess
 import time
+from unittest import mock
 
 import decisions
 import decisions.rows as rows_module
@@ -201,7 +202,7 @@ class H1(Burst):
         self.assertLessEqual(len(out.encode("utf-8")), 1536)
         lines = out.splitlines()
         self.assertTrue(lines[0].startswith("e1-many  to rule  "), lines[0])
-        shown = [l for l in lines if l.startswith("  F")]
+        shown = [line for line in lines if line.startswith("  F")]
         self.assertTrue(shown)
         for line in shown:
             self.assertEqual(len(line), 160, line)
@@ -289,7 +290,7 @@ class H1(Burst):
         self.assertEqual(code, 0, err)
         self.assertLessEqual(len(out.encode("utf-8")), 1536)
         lines = out.splitlines()
-        shown = [l for l in lines if l.startswith("  F")]
+        shown = [line for line in lines if line.startswith("  F")]
         self.assertTrue(0 < len(shown) < len(titles), out)
         self.assertEqual(lines[-1], "  and %d more" % (len(titles) - len(shown)))
 
@@ -315,6 +316,19 @@ class H1(Burst):
 
 class H2(Burst):
     """`--lines`: the ready rows' landing lines, one a line, repo by repo, the oldest first."""
+
+    def test_ready_age_is_read_inside_the_same_git_memo(self):
+        self.ready("a1-ready")
+        age = rows_module.age_of
+
+        def observe(row, git):
+            self.assertIsNotNone(decisions.common._GIT_MEMO.get())
+            return age(row, git)
+
+        with mock.patch.object(rows_module, "age_of", side_effect=observe) as observed:
+            code, out, err = self.rows("--lines")
+        self.assertEqual(code, 0, out + err)
+        observed.assert_called_once()
 
     def test_h2_lines(self):
         code, out, err = self.rows("--lines")
@@ -366,7 +380,7 @@ class H3(Burst):
 
     def no_train(self):
         code, out, err = self.rows("--lines")
-        self.assertEqual((code, out), (0, "".join(l + FLAGS + "\n" for l in self.landings())),
+        self.assertEqual((code, out), (0, "".join(line + FLAGS + "\n" for line in self.landings())),
                          err)
         code, out, err = self.rows("--json")
         self.assertEqual(json.loads(out)["trains"], [], err)
@@ -466,7 +480,7 @@ class H3(Burst):
         start = time.time()
         code, out, err = self.rows("--lines")
         self.assertLess(time.time() - start, scaled(3), "the probe outlived its bound")
-        self.assertEqual((code, out), (0, "".join(l + FLAGS + "\n" for l in self.landings())),
+        self.assertEqual((code, out), (0, "".join(line + FLAGS + "\n" for line in self.landings())),
                          err)
 
     def test_g3_branch_twice(self):
@@ -480,7 +494,7 @@ class H3(Burst):
         twin = os.path.join(self.folder("c1-twin"), "merge.txt")
         self.put(twin, "Merge b1-old: twin\n")
         code, out, err = self.rows("--lines")
-        self.assertEqual((code, out), (0, "".join(l + FLAGS + "\n" for l in (
+        self.assertEqual((code, out), (0, "".join(line + FLAGS + "\n" for line in (
             self.land(self.pear, "b1-old", *self.b), self.land(self.pear, "b1-old", tip, twin),
             self.land(self.pear, "a1-new", *self.a)))), err)
         self.assertEqual(self.probed(), [])
@@ -526,5 +540,5 @@ class H5(Burst):
         for flag in ("--handbacks", "--lines", "--root DIR"):
             self.assertIn(flag, out.getvalue())
         for text in (top, out.getvalue(), decisions.cli.__doc__, rows_module.__doc__):
-            self.assertTrue(all(len(l) <= 100 for l in text.splitlines()), text)
+            self.assertTrue(all(len(line) <= 100 for line in text.splitlines()), text)
         self.assertEqual(len(KEYS), 22)

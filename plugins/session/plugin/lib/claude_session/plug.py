@@ -289,7 +289,7 @@ class _Files:
             except (OSError, ValueError):
                 self.text[p], self.doc[p] = None, {}
         # the overlay as `set` keeps it (sessionconfig's reader; resolve has read it already)
-        self.ov_raw = _dict(sessionconfig.load_overlay(sid)) if sid else {}
+        self.ov_raw = _dict(sessionconfig.load_overlay(sid, env)) if sid else {}
         ov = self.ov_raw
         self.ov = {resolver.OVERLAY_RENAMES.get(k, k): v for k, v in ov.items()
                    if not k.startswith("_")

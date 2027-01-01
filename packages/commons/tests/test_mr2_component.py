@@ -35,6 +35,9 @@ class Repo:
         self.dir = self.top / sub if sub else self.top
         self.dir.mkdir(parents=True)
         self.git("init", "-q", "-b", "main")
+        # A commit then starts no `git maintenance run --auto --detach`, which repacked while a test cloned.
+        self.git("config", "maintenance.auto", "false")
+        self.git("config", "gc.auto", "0")
 
     def git(self, *args):
         p = subprocess.run(["git", "-C", str(self.top), *args], capture_output=True, text=True,
@@ -143,6 +146,8 @@ class RecordsInAComponent(unittest.TestCase):
         top = self.base / name
         top.mkdir()
         self.git(top, "init", "-q", "-b", "main")
+        self.git(top, "config", "maintenance.auto", "false")
+        self.git(top, "config", "gc.auto", "0")
         for rel, text in files.items():
             (top / rel).parent.mkdir(parents=True, exist_ok=True)
             (top / rel).write_text(text)
@@ -375,6 +380,8 @@ class RecordsStopAtTheTopByIdentity(unittest.TestCase):
     def repo(self, top, files):
         top.mkdir(parents=True)
         self.git(top, "init", "-q", "-b", "main")
+        self.git(top, "config", "maintenance.auto", "false")
+        self.git(top, "config", "gc.auto", "0")
         for rel, text in files.items():
             (top / rel).parent.mkdir(parents=True, exist_ok=True)
             (top / rel).write_text(text)

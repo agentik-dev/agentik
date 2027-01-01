@@ -117,6 +117,8 @@ class Base(unittest.TestCase):
         """A repository whose branch `work` is one commit past main: (work's sha, main's)."""
         self.git(self.tmp, "init", "-q", "-b", "main", "--object-format", self.object_format,
                  repo)
+        self.git(repo, "config", "maintenance.auto", "false")  # no background repack while it is cloned
+        self.git(repo, "config", "gc.auto", "0")
         text(os.path.join(repo, "a.txt"), "one\n")
         text(os.path.join(repo, ".gitignore"), IGNORE)
         self.git(repo, "add", "a.txt", ".gitignore")

@@ -537,7 +537,7 @@ def _modules():
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
-        "fill", "lines", "line_inbox", "waiter", "codex_record", "headroom", "recovery")}
+        "fill", "lines", "line_inbox", "waiter", "codex_record", "headroom", "recovery", "store")}
 
 
 def _state_env(d):
@@ -653,6 +653,8 @@ READERS = {
     ("hooks", "_load_json"): ("h.json", {"at": 1.0}, lambda m, d: m["hooks"]._load_json(d / "h.json")),
     ("hooks", "_small_json"): ("activity.json", {"at": 1.0},          # packet su4, R3
                                lambda m, d: m["hooks"]._small_json(d / "activity.json")),
+    ("store", "small_json"): ("activity.json", {"at": 1.0},          # the shared body of hooks._small_json
+                              lambda m, d: m["store"].small_json(d / "activity.json")),
     ("hooks", "_regular_json"): ("resolved.json", RESOLVED,           # packet nw3, brief 2 R2
                                  lambda m, d: m["hooks"]._regular_json(d / "resolved.json")),
     ("hooks", "_i3_read_bounded_json"): (                             # row s2-sessionstart-drift-spools, R3

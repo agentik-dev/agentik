@@ -471,7 +471,7 @@ class R7FormatTwo(d45.Base):
 
     def test_r7_the_readme_source_names_the_verbs_that_write_nothing(self):
         with open(self.SOURCE, encoding="utf-8") as handle:
-            line = next(l for l in handle if l.startswith("`format: 2` with `decisions/`"))
+            line = next(line for line in handle if line.startswith("`format: 2` with `decisions/`"))
         said = line[line.index("Any other but `1`"):]
         self.assertIn("exit 2 and write nothing", said)
         for verb in ("show", "find", "new", "ask", "answer", "reply", "render", "init",
@@ -494,7 +494,7 @@ class R7FormatTwo(d45.Base):
         """r1 N8: every verb that exits 2 over a format-3 ledger, past its usage check, and
         writes nothing is named in the README source's list, and the list names no other."""
         with open(self.SOURCE, encoding="utf-8") as handle:
-            line = next(l for l in handle if l.startswith("`format: 2` with `decisions/`"))
+            line = next(line for line in handle if line.startswith("`format: 2` with `decisions/`"))
         said = line[line.index("Any other but `1`"):]
         named = said[said.index("(") + 1:said.index(")")]
         listed = {w.strip(" `") for w in named.split(",")}

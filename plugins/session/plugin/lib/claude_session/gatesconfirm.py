@@ -15,9 +15,9 @@ session's process tree and environment that makes a terminal or drives one a per
 can still answer itself (RUNBOOK's open classes).
 
 eg5 R1 (the owner's three checks, before any code is made or printed): (1) refused at once
-where a variable of an agent's families is set (`CLAUDE_*` less `CLAUDE_CONFIG_DIR` (R8),
-`ANTIGRAVITY_*`, `GEMINI_*`, `AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE`, `CLAUDECODE`) or an
-ancestor is `claude`, `agy`, `antigravity` or `auggie`; (2) the open terminal's device
+where a variable of an agent's families is set (`CLAUDE_*` less the exact names of `OWNER_NAMES`
+(R8), `ANTIGRAVITY_*`, `GEMINI_*`, `AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE`, `CLAUDECODE`)
+or an ancestor is `claude`, `agy`, `antigravity` or `auggie`; (2) the open terminal's device
 (`os.ttyname`, or this process's row of the process table for `/dev/tty` itself) refused where
 a live agent process is attached to it (`ps -ax` with `tty` and `comm`); (3) the device shown to be a person's terminal session:
 a live `utmpx` `USER_PROCESS` entry of the user on it whose process sits on that device (R21)
@@ -60,8 +60,9 @@ import unicodedata
 
 SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
 AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")  # eg5 R1 (1): prefixes
-# eg5 R8, s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets
-OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+# eg5 R8, s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets;
+# s2-session-owner-tmpdir: Claude Code's temp folder, which the owner's login shell exports
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR", "CODEX_HOME")
 AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")             # eg5 R1: by base name
 # eg5 R1 (3), R11 D1, R12 F1: an accepted parent is named by its executable's path, which the
 # kernel gives (never argv[0], which its starter sets); never tmux, screen or an editor's panel
@@ -599,7 +600,8 @@ HOST = {"device": device_of, "procs": process_table, "utmp": utmp_entries,
 
 def agent_variable(env) -> str | None:
     """eg5 R1 (1), R8: the first variable of an agent's families set in `env`, or None; every
-    `CLAUDE_*` name counts, one a later release adds included, except `CLAUDE_CONFIG_DIR`."""
+    `CLAUDE_*` name counts, one a later release adds included, except the exact names of
+    `OWNER_NAMES` (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_TMPDIR`)."""
     for k in sorted(env):
         if k in OWNER_NAMES:
             continue

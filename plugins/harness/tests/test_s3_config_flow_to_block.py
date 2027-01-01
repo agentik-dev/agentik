@@ -18,6 +18,7 @@ from unittest import mock
 
 from agentik_suite import inbox
 from agentik_suite.cli import main as suite_main
+from tests._timing import scaled
 
 SESSION = Path(__file__).resolve().parents[2] / "session" / "plugin" / "lib"
 LAUNCHER = Path(__file__).resolve().parents[1] / "plugin" / "bin" / "agentik-harness"
@@ -219,7 +220,7 @@ class A4TheVerbs(Base):
         for verb in VERBS:
             self.put(OLD)
             got = subprocess.run([str(LAUNCHER)] + list(verb), cwd=self.repo, env=self.env(),
-                                 capture_output=True, text=True, timeout=60)
+                                 capture_output=True, text=True, timeout=scaled(60))
             self.assertEqual((got.returncode, self.get()), (0, NEW), got.stdout + got.stderr)
 
     def test_help_and_completion_name_the_flags(self):
@@ -755,7 +756,7 @@ class R7EveryList(Base):
                 " out=io.StringIO(), err=io.StringIO())\n"
                 "print(rc, sorted(m for m in sys.modules if m.startswith('claude_session')))" % (self.home, SYSTEM_PATH))
         got = subprocess.run([sys.executable, "-B", "-c", code], cwd=self.repo, capture_output=True, text=True,
-                             env=self.env(PYTHONPATH=str(LAUNCHER.parents[1] / "lib")), timeout=60)
+                             env=self.env(PYTHONPATH=str(LAUNCHER.parents[1] / "lib")), timeout=scaled(60))
         self.assertEqual((got.stdout, self.get()), ("0 []\n", NEW), got.stderr)
 
 

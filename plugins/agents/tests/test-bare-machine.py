@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from _timing import scaled
 
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 OLD = ("agentroute", "claude-agents", "claude-local", "localrig")
@@ -34,7 +35,7 @@ def git(*argv, cwd=REPO, **kw):
 def sandbox_applies():
     try:
         return subprocess.run(SANDBOX + ["/usr/bin/true"], capture_output=True,
-                              timeout=30).returncode == 0
+                              timeout=scaled(30)).returncode == 0
     except OSError:
         return False
 
@@ -74,7 +75,7 @@ class BareMachine(unittest.TestCase):
                 self.skipTest("sandbox-exec cannot deny the network here; the probe stays unrun")
             cmd = SANDBOX + cmd
         run = subprocess.run(cmd, cwd=self.cwd, env=self.env(home, path), capture_output=True,
-                             text=True, timeout=120)
+                             text=True, timeout=scaled(120))
         self.assertNotIn("decoy", run.stdout + run.stderr)
         return run
 
@@ -226,7 +227,7 @@ class BareMachine(unittest.TestCase):
     def make(self, home, *argv):
         return subprocess.run(["make", "-C", self.source(), "--no-print-directory", *argv],
                               env=self.make_env(home), capture_output=True, text=True,
-                              timeout=120)
+                              timeout=scaled(120))
 
     def test_7_make_install_and_uninstall(self):
         src = self.source()

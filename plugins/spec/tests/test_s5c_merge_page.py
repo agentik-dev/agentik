@@ -18,6 +18,7 @@ import unittest
 from tests import merge_fixture
 from tests.test_s2_intake import LAUNCHER, ROOT, Temp
 from tests.test_s5b_author_page import blocks, section
+from tests._timing import scaled
 
 PAGE = os.path.join(ROOT, "docs", "spec-merge.md")
 EXAMPLE = os.path.join(ROOT, "docs", "examples", "seeds.md")
@@ -67,7 +68,7 @@ class Example(Temp):
     def tool(self, *argv):
         return subprocess.run([LAUNCHER] + list(argv), cwd=self.repo, env=self.env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=60)
+                              stderr=subprocess.PIPE, timeout=scaled(60))
 
     def live(self):
         return read(os.path.join(self.repo, LIVE))
@@ -102,7 +103,7 @@ class TheFixture(Example):
         target = os.path.join(self.tmp, "by-script")
         script = os.path.join(ROOT, "tests", "merge_fixture.py")
         run = dict(env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                   stderr=subprocess.PIPE, timeout=60)
+                   stderr=subprocess.PIPE, timeout=scaled(60))
         p = subprocess.run(["/usr/bin/python3", script, target], **run)
         self.assertEqual((p.returncode, p.stderr), (0, b""))
         self.assertEqual(p.stdout, ("merge_fixture: made %s\n" % target).encode())

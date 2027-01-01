@@ -141,7 +141,7 @@ class Preview(Lane):
         argv = self.PICK + ("--text", "Pin 3.12.", "--area", "Build")
         code, out, _ = self.answer(*(argv + ("--preview",)))
         self.assertEqual(code, 0)
-        shown = next(l for l in out.splitlines() if l.startswith("9. **Pin"))
+        shown = next(line for line in out.splitlines() if line.startswith("9. **Pin"))
         code, _, err = self.answer(*argv)
         self.assertEqual(code, 0, err)
         self.assertIn(shown + "\n", self.read(self.ledger))
@@ -359,7 +359,7 @@ class Edits(Hermetic):
         rules = self.change("a rule file", ".claude/rules/style.md", "AGENTS.md")
         code, out, err = self.edits(self.base)
         self.assertEqual(code, 0, err)
-        rows = [l for l in out.splitlines() if re.match(r"^[0-9a-f]{7,} ", l)]
+        rows = [line for line in out.splitlines() if re.match(r"^[0-9a-f]{7,} ", line)]
         self.assertEqual([r.split()[0] for r in rows], [hand, settings, rules], out)
         self.assertIn("tighten the file by hand", rows[0])
         self.assertTrue(rows[0].endswith("CLAUDE.md"), rows[0])
@@ -475,9 +475,9 @@ class Skill(Hermetic):
 
     def test_the_where_table_reads_each_live_value(self):
         lines = read(INSTRUCT).splitlines()
-        head = next(i for i, l in enumerate(lines) if l.startswith("| name |"))
+        head = next(i for i, line in enumerate(lines) if line.startswith("| name |"))
         self.assertIn("| shown by |", lines[head])
-        rows = [l for l in lines[head + 2:] if l.startswith("|")]
+        rows = [line for line in lines[head + 2:] if line.startswith("|")]
         self.assertGreaterEqual(len(rows), 10)
         column = lines[head].split("|").index(" shown by ")
         for row in rows:
@@ -491,8 +491,8 @@ class Skill(Hermetic):
     def test_the_command_is_the_owners_alone(self):
         front, body = split_frontmatter(read(COMMAND))
         self.assertIn("disable-model-invocation: true", front)
-        self.assertTrue(any(l.startswith("argument-hint:") and "adopt <file>" in l
-                            and "where" in l for l in front), front)
+        self.assertTrue(any(line.startswith("argument-hint:") and "adopt <file>" in line
+                            and "where" in line for line in front), front)
         self.assertTrue(description_of(front))
 
     def test_the_descriptions_stay_under_the_ceiling(self):

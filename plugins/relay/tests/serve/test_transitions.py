@@ -10,6 +10,7 @@ import os
 import stat
 import sys
 import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -74,7 +75,7 @@ def through_review(state, key=A):
 class PlaceAndPurity(unittest.TestCase):  # R1
 
     def test_r1_imports_only_the_standard_library_it_names(self):
-        tree = ast.parse(open(MODULE).read())
+        tree = ast.parse(Path(MODULE).read_text(encoding="utf-8"))
         names = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -92,7 +93,7 @@ class PlaceAndPurity(unittest.TestCase):  # R1
         self.assertFalse(os.path.exists(os.path.join(package, "__main__.py")))
         for name in ("__init__.py", "transitions.py"):
             path = os.path.join(package, name)
-            self.assertNotIn("__main__", open(path).read())
+            self.assertNotIn("__main__", Path(path).read_text(encoding="utf-8"))
             self.assertFalse(os.stat(path).st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
 
 

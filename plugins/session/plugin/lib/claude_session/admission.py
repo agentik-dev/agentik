@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, resolver, rules, store
-from .hooks import _SID
+from .ids import SESSION_ID as _SID
 
 DIR = "admission"
 LEDGER = "ledger.jsonl"
@@ -1568,7 +1568,7 @@ def _save_carry(d: Path, old: dict, out: dict, now: datetime) -> None:
     while True:
         text = json.dumps({k: c[k] for k in keep}, allow_nan=False) + "\n"
         if len(text) <= BAND_MAX:
-            store._write_private(d / MIX_FILE, text)
+            store.write_private(d / MIX_FILE, text)
             return
         if len(keep) <= 1:
             return
@@ -1725,7 +1725,7 @@ def _build_band(d: Path, now: datetime, settings: dict, env=None) -> None:
     sub = subs(rows, now, settings["seeds"])        # packet al15c-band-words: each session's
     if sub:
         out = {**out, "subs": sub}
-    store._write_private(d / BAND, json.dumps(out, allow_nan=False) + "\n")
+    store.write_private(d / BAND, json.dumps(out, allow_nan=False) + "\n")
     if mx:
         try:
             _save_carry(d, settings["mix_carry"], settings["mix_out"], now)

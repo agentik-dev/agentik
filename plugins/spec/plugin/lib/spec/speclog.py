@@ -31,6 +31,7 @@ The library keeps the ledger tool's function and attribute names where it copies
 import json
 import os
 import re
+from typing import NamedTuple
 
 from . import record as rec
 
@@ -95,22 +96,23 @@ def read(path, blanks=None):
         try:
             raw = data.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise Unreadable(LOG, number, "not UTF-8 (byte %d)" % (exc.start + 1))
+            raise Unreadable(LOG, number, "not UTF-8 (byte %d)" % (exc.start + 1)) from exc
         if not raw.strip():
             if blanks is not None:
                 blanks.append(number)
             continue
-        events.append(_event(number, raw))
+        events.append(parse_event(number, raw))
     return events
 
 
-def _event(number, raw):
+def parse_event(number: int, raw: str) -> dict:
+    """Decode and validate one log line, reporting its one-based position."""
     try:
-        event = json.loads(raw, object_pairs_hook=_unique)
-    except _Twice as exc:
-        raise Unreadable(LOG, number, "the key %r is given twice" % exc.args[0])
+        event = json.loads(raw, object_pairs_hook=unique_fields)
+    except DuplicateKey as exc:
+        raise Unreadable(LOG, number, "the key %r is given twice" % exc.args[0]) from exc
     except ValueError as exc:
-        raise Unreadable(LOG, number, "not JSON (%s)" % exc)
+        raise Unreadable(LOG, number, "not JSON (%s)" % exc) from exc
     if not isinstance(event, dict):
         raise Unreadable(LOG, number, "not a JSON object")
     if event.get("event") in MILESTONE_EVENTS:
@@ -136,7 +138,7 @@ def _event(number, raw):
     return event
 
 
-def _count(value):
+def is_count(value: object) -> bool:
     """True when `value` is an integer from 0; a boolean is no integer."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
@@ -144,7 +146,7 @@ def _count(value):
 def _milestone(number, event):
     """A `milestone-open` or `milestone-accept` line, or `Unreadable` at `number`."""
     kind = event["event"]
-    if not _count(event.get("milestone")) or event["milestone"] > MILESTONE_MAX:
+    if not is_count(event.get("milestone")) or event["milestone"] > MILESTONE_MAX:
         raise Unreadable(LOG, number, "milestone must be an integer from 0 of at most 9 "
                          "digits, not %r" % (event.get("milestone"),))
     if not isinstance(event.get("date"), str):
@@ -162,7 +164,7 @@ def _milestone(number, event):
         raise Unreadable(LOG, number, "a milestone-accept line needs a `sha256:` digest")
     if not isinstance(event.get("source"), str):
         raise Unreadable(LOG, number, "a milestone-accept line needs a source")
-    if not _count(event.get("log")):
+    if not is_count(event.get("log")):
         raise Unreadable(LOG, number, "log must be an integer from 0, not %r"
                          % (event.get("log"),))
     commits = event.get("commits")
@@ -173,15 +175,15 @@ def _milestone(number, event):
     return event
 
 
-class _Twice(Exception):
+class DuplicateKey(Exception):
     """A JSON object that gives one key twice."""
 
 
-def _unique(pairs):
+def unique_fields(pairs):
     found = {}
     for key, value in pairs:
         if key in found:
-            raise _Twice(key)
+            raise DuplicateKey(key)
         found[key] = value
     return found
 
@@ -308,7 +310,7 @@ class State:
         return "accepted"
 
 
-def fold(folder):
+def fold(folder: str) -> State:
     """The `State` of `folder`: its `log.jsonl` and each `[0-9]*.md` directly in it, never
     `proposed/`. `Unreadable` for the log or a file that cannot be read, and
     `record.Malformed` for a file, are raised; a folder that does not exist is empty; two
@@ -317,14 +319,14 @@ def fold(folder):
     or lines; `lint` names each of these faults."""
     events = read(os.path.join(folder, LOG))
     records = {}
-    for _name, _data, parsed in _files(folder):
+    for _name, _data, parsed in record_files(folder):
         if isinstance(parsed, (rec.Malformed, Unreadable)):
             raise parsed
         records.setdefault(parsed.number, parsed)
-    return _fold(records, events)
+    return fold_events(records, events)
 
 
-def _files(folder):
+def record_files(folder):
     """(name, bytes, Record or Malformed or Unreadable) of each record file directly in
     `folder`, by name, read as bytes so the digest is over the bytes on disk."""
     found = []
@@ -347,7 +349,7 @@ def _files(folder):
     return found
 
 
-def _fold(records, events):
+def fold_events(records: dict[int, rec.Record], events: list[dict]) -> State:
     """The `State` of the parsed `records` and the log's `events`."""
     verdicts = {}
     for _line, event in numbered(events):
@@ -394,7 +396,7 @@ def before(state, count):
     first."""
     records = {number: rebuilt(parsed) if state.converted.get(number, 0) > count else parsed
                for number, parsed in state.records.items()}
-    return _fold(records, state.events[:count] + [
+    return fold_events(records, state.events[:count] + [
         event for event in state.events[count:]
         if event["event"] not in MILESTONE_EVENTS and kind(event) == "import"])
 
@@ -430,11 +432,11 @@ def _follow(ident, state, seen):
     return found
 
 
-def check_accept(state, parsed, batch=(), rules=None):
+def check_accept(state, parsed, *, rules=None):
     """Why record `parsed` cannot be accepted onto `state`, one sentence each, empty when it
     can. A record the log names already, or whose number a file in `spec/` holds, gets that
     refusal alone; so do `N.0` and a `## Coverage`, which only taking a ledger over writes.
-    `batch` is the numbers accepted at once with it; `rules` the vocabulary's refusing
+    `rules` holds the vocabulary's refusing
     rules, as `rec.precise` takes them."""
     number = parsed.number
     if number in state.logged:
@@ -468,10 +470,10 @@ def check_accept(state, parsed, batch=(), rules=None):
 def front_matter(text):
     """The front matter of `text`, its fences included, byte for byte; "" when none. A line
     ends at `\\n` alone."""
-    lines = rec._lines(text)
-    if not lines or rec._bare(lines[0]) != rec.FENCE:
+    lines = rec.split_lines(text)
+    if not lines or rec.bare(lines[0]) != rec.FENCE:
         return ""
-    close = next((i for i in range(1, len(lines)) if rec._bare(lines[i]) == rec.FENCE), None)
+    close = next((i for i in range(1, len(lines)) if rec.bare(lines[i]) == rec.FENCE), None)
     if close is None:
         return ""
     front = "".join(lines[:close + 1])
@@ -516,7 +518,7 @@ def lint(folder, view_text=None):
         return ["%s:%d: %s" % (LOG, exc.line, exc.message)]
     problems, records, texts, numbered_, owners = [], {}, {}, {}, {}
     broken = set()
-    for name, data, parsed in _files(folder):
+    for name, data, parsed in record_files(folder):
         if isinstance(parsed, (rec.Malformed, Unreadable)):
             number = _leading(name)
             broken.add(number)
@@ -534,12 +536,12 @@ def lint(folder, view_text=None):
         if not name.startswith("%04d-" % number):
             problems.append("spec record %d: the file %s must be named %04d-<slug>.md"
                             % (number, name, number))
-    problems += _against_the_log(records, texts, events, broken)
+    problems += record_problems(records, texts, events, broken)
     agree = not problems
     problems += _numbers(folder, numbered_, owners)
-    state = _fold(records, events)
-    problems += _removals(records, events)
-    problems += _milestones(events)
+    state = fold_events(records, events)
+    problems += removal_problems(records, events)
+    problems += milestone_problems(events)
     if view_text is not None:
         problems += first_number_problems(view_text)
     for number, parsed in sorted(records.items()):
@@ -561,8 +563,8 @@ FIRST_NUMBER = re.compile(r"^first-number[ \t]*:(.*)$")
 
 def first_number(view_text):
     """The value of `SPEC.md`'s `first-number` key as text, None where it has none."""
-    for raw in rec._lines(front_matter(view_text))[1:-1]:
-        match = FIRST_NUMBER.match(rec._bare(raw))
+    for raw in rec.split_lines(front_matter(view_text))[1:-1]:
+        match = FIRST_NUMBER.match(rec.bare(raw))
         if match:
             return match.group(1).strip(rec.BLANKS)
     return None
@@ -584,7 +586,7 @@ def _leading(name):
     return int(digits) if len(digits) <= rec.MAX_DIGITS else 0
 
 
-def _against_the_log(records, texts, events, broken):
+def record_problems(records, texts, events, broken) -> list[str]:
     """I1 and I2: one digest line a record, its file's digest, the line's lists its file's,
     a file for each line and a line for each file."""
     problems, lines, named = [], {}, set()
@@ -694,10 +696,10 @@ def _listed(event, parsed, at):
 
 
 def _ids(found):
-    return "[%s]" % ", ".join(sorted(found, key=_id_order)) if found else "none"
+    return "[%s]" % ", ".join(sorted(found, key=id_order)) if found else "none"
 
 
-def _id_order(ident):
+def id_order(ident):
     match = rec.IDENT.match(ident)
     return (0, rec.ident_key(ident), ident) if match else (1, (), ident)
 
@@ -730,7 +732,7 @@ def _numbers(folder, numbered_, owners):
     return problems
 
 
-def _removals(records, events):
+def removal_problems(records, events) -> list[str]:
     """I4: a statement is removed at most once, by another record, and the accept line of
     the record that added it comes before the line of the record that removes it."""
     accepted, rejected = {}, set()
@@ -780,22 +782,45 @@ def _removals(records, events):
     return problems
 
 
-def _milestones(events):
+class MilestoneRepeat(NamedTuple):
+    kind: str
+    milestone: int
+    line: int
+    first: int
+
+    def __str__(self) -> str:
+        verb = "opened" if self.kind == "milestone-open" else "accepted"
+        return ("%s:%d: milestone %d is %s again; its first %s line is line %d"
+                % (LOG, self.line, self.milestone, verb, self.kind, self.first))
+
+
+def _milestone_lines(events):
+    first = {}
+    for number, event in enumerate(events, 1):
+        kind = event["event"]
+        if kind in MILESTONE_EVENTS:
+            milestone = event["milestone"]
+            earlier = first.setdefault((kind, milestone), number)
+            repeat = MilestoneRepeat(kind, milestone, number, earlier) if earlier != number else None
+            yield number, event, repeat
+
+
+def duplicate_milestone_accepts(events: list[dict], number: int) -> list[MilestoneRepeat]:
+    """Each later acceptance of this milestone, in log order."""
+    return [repeat for _, _, repeat in _milestone_lines(events)
+            if repeat and repeat.kind == "milestone-accept" and repeat.milestone == number]
+
+
+def milestone_problems(events) -> list[str]:
     """A milestone opened twice or accepted twice, each at the later line; an accept line
     whose milestone no earlier line opens; an accept line whose `log` is not below its own
     line number."""
-    problems, first, opened = [], {}, set()
-    for number, event in enumerate(events, 1):
-        kind = event["event"]
-        if kind not in MILESTONE_EVENTS:
-            continue
+    problems, opened = [], set()
+    for number, event, repeat in _milestone_lines(events):
         milestone = event["milestone"]
-        verb = "opened" if kind == "milestone-open" else "accepted"
-        earlier = first.setdefault((kind, milestone), number)
-        if earlier != number:
-            problems.append("%s:%d: milestone %d is %s again; its first %s line is line %d"
-                            % (LOG, number, milestone, verb, kind, earlier))
-        if kind != "milestone-accept":
+        if repeat:
+            problems.append(str(repeat))
+        if event["event"] != "milestone-accept":
             opened.add(milestone)
             continue
         if milestone not in opened:

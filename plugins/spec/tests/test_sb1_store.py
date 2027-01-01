@@ -33,6 +33,7 @@ if LIB not in sys.path:
 from spec import record as rec  # noqa: E402
 from spec import speclog, store  # noqa: E402
 from tests.test_s2_intake import children_cpu  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 R1 = ("- 1.1 `spoold` MUST serve `Diag.Dump` only on the Unix socket `admin.sock`.\n"
       "- 1.2 `spoold` MUST refuse a peer whose UID is not in `admin_uids` with `not_admin`.\n")
@@ -71,12 +72,12 @@ class Temp(unittest.TestCase):
 
     def git(self, path, *args):
         subprocess.run(["git", "-C", path] + list(args), env=self.env, check=True,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=30)
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=scaled(30))
 
     def run_tool(self, *argv, cwd=None, **more):
         return subprocess.run([LAUNCHER] + list(argv), cwd=cwd or self.repo,
                               env=dict(self.env, **more), stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(60))
 
     def ok(self, *argv, **more):
         p = self.run_tool(*argv, **more)
@@ -324,7 +325,7 @@ class TheRefusals(Temp):
                                                    "admin-socket.md"))
         self.refused(["accept", "2", "--source", SOURCE], 2, "spec record 1: one number names")
         self.assertEqual(speclog.check_accept(
-            speclog._fold({2: rec.parse(self.read("spec", "0002-stray.md")
+            speclog.fold_events({2: rec.parse(self.read("spec", "0002-stray.md")
                                         .replace("spec: 1", "spec: 2")
                                         .replace("record 1:", "record 2:")
                                         .replace("- 1.", "- 2."))}, []),
@@ -599,7 +600,7 @@ class TheLock(Temp):
                                   cwd=self.repo, env=self.env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) for i in range(2)]
         for proc in procs:
-            proc.communicate(timeout=60)
+            proc.communicate(timeout=scaled(60))
             self.assertEqual(proc.returncode, 0)
         self.assertEqual(sorted(os.listdir(self.path("spec", "proposed"))),
                          ["0002-t0.md", "0003-t1.md"] if os.path.exists(
@@ -820,7 +821,7 @@ class TheSurface(Temp):
             events.append(speclog.record("accept", records[n], text, DATE, "s"))
         self.write("spec/log.jsonl", "".join(speclog.line(e) + "\n" for e in events))
         self.write("SPEC.md", speclog.live_view("---\nformat: spec/1\n---\n",
-                                                speclog._fold(records, events)))
+                                                speclog.fold_events(records, events)))
         cpu = children_cpu()
         p = self.run_tool("render", "--check")
         took = children_cpu() - cpu
@@ -829,6 +830,16 @@ class TheSurface(Temp):
 
 
 class TheParserAndTheLog(unittest.TestCase):
+    def test_store_callers_can_catch_batch_and_adoption_refusals(self):
+        from spec import accept, adopt
+        with self.assertRaises(store.Refusal) as repeated:
+            accept.Cut(None, [1, 1], [])
+        self.assertEqual(repeated.exception.exit, 1)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(store.Refusal) as missing:
+                adopt.read(os.path.join(folder, "missing"))
+        self.assertEqual(missing.exception.code, "bad_export")
+
     TEXT = ("---\nspec: 3\ntitle: T\nstatus: proposed\narea: A\ndate: 2026-12-01\n---\n"
             "# Spec record 3: T\n\n## Statements\n- 3.1 `x` MUST hold.\n")
 
@@ -892,7 +903,7 @@ class TheParserAndTheLog(unittest.TestCase):
             "- 2.1 `x` MUST hold.\n", "- 2.1 `x` MUST hold. (rewords 1.1)\n- retires 1.2\n"))
         events = [speclog.record("accept", one, "a", DATE), speclog.record("accept", two, "b",
                                                                             DATE)]
-        state = speclog._fold({1: one, 2: two}, events)
+        state = speclog.fold_events({1: one, 2: two}, events)
         self.assertEqual(speclog.resolve("1.1", state), {"2.1"})
         self.assertEqual(speclog.resolve("1.2", state), set())
         self.assertEqual(speclog.resolve(1, state), {"2.1"})

@@ -15,6 +15,7 @@ from tests.test_s2_intake import ROOT
 from tests.test_s5a_convert_skill import bullets, commands, frontmatter, problems, read
 from tests.test_s5b_author_page import FINAL, Holder
 from tests.test_sp1_skill_tools import TOOLS as SKILL_TOOLS
+from tests._timing import scaled
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "author", "SKILL.md")
 PAGE = os.path.join(ROOT, "docs", "spec-author.md")
@@ -61,7 +62,7 @@ class TheFrontmatter(unittest.TestCase):
         p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts",
                                                          "plugin-description-bytes"),
                             os.path.join(ROOT, "plugin")], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(30))
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         self.assertIn(b"  skill  author\n", p.stdout)
 
@@ -194,10 +195,10 @@ class AFileInAnotherCheckout(Holder):
         self.hq = os.path.join(self.tmp, "hq")
         os.makedirs(os.path.join(self.hq, "repos", "tool-library"))
         subprocess.run(["git", "-C", self.hq, "init", "-q"], env=self.env, check=True,
-                       stdin=subprocess.DEVNULL, timeout=30)
+                       stdin=subprocess.DEVNULL, timeout=scaled(30))
         subprocess.run(["git", "-C", self.repo, "config", "--local", "agentik.records",
                         os.path.join(self.hq, "repos", "tool-library")], env=self.env,
-                       check=True, stdin=subprocess.DEVNULL, timeout=30)
+                       check=True, stdin=subprocess.DEVNULL, timeout=scaled(30))
 
     def test_the_dry_run_names_the_holders_path_and_every_later_command_takes_it(self):
         text = flat(SKILL)

@@ -19,6 +19,7 @@ from tests.test_s2_intake import LAUNCHER, desk, module
 from tests.test_s4a_allocation_fixture import PROPOSALS
 from tests.test_s4a_allocation_write import Desk
 from tests.test_s4b_proposals_reader import props
+from tests._timing import scaled
 
 DATE = "2026-12-01"
 R1_4 = ("If the member already holds as many loans as the member's tier allows, then the desk "
@@ -296,7 +297,7 @@ class AtOnce(Raise):
     def ended(self, ps):
         found = []
         for p in ps:
-            out, err = p.communicate(timeout=60)
+            out, err = p.communicate(timeout=scaled(60))
             self.assertEqual((p.returncode, err), (0, b""), out)
             found.append(out.decode("utf-8").split(": ")[2].split(" ")[0])
         return found
@@ -378,7 +379,7 @@ class AtOnce(Raise):
         self.assertEqual([x["id"] for x in self.records()], ["P1"])
 
 
-def bounded(test, p, within=10):
+def bounded(test, p, within=scaled(10)):
     """`p`, whose `communicate` fails `test` where the call is still running `within` seconds
     after it is asked: a call that never ends cannot hang the suite."""
     talk = p.communicate
@@ -389,7 +390,7 @@ def bounded(test, p, within=10):
         except subprocess.TimeoutExpired:
             p.kill()
             try:
-                talk(timeout=5)
+                talk(timeout=scaled(5))
             except subprocess.TimeoutExpired:
                 pass
             test.fail("the call was still running after %d s" % within)

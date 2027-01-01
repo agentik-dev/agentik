@@ -108,6 +108,7 @@ class Base(unittest.TestCase):
         self.user_config("serve:\n  model: made-model\n")
         self.configure("serve:\n    enabled: on\n    floor: 0\n    settle: 0\n"
                        "    grace: 0.3\n    look: 5\n")
+        self.addCleanup(setattr, StandIn, "started", StandIn.started)
         StandIn.started = []
         self.addCleanup(setattr, cli, "POLL", cli.POLL)
         cli.POLL = 0.02
@@ -396,6 +397,12 @@ class Owner(Base):
         self.assertEqual(given, [cli.PROMPT, "owner (agentik relay say):\nhello from the owner"])
         # ended before `work` was asked again: the file stays, for the next start
         self.assertEqual(len(sources.say_names(self.chain_home())), 1)
+        # Relay owns acknowledgement. Resume with the actual pending file.
+        resumed = sources.Sources(self.chain_home(), self.checkout, "made-hq", self.keys(),
+                                  env=self.env, clock=Clock())
+        self.assertEqual(resumed(), given[1:])
+        self.assertEqual(resumed(), [])
+        self.assertEqual(sources.say_names(self.chain_home()), [])
 
 
 class LinesAndGates(Base):

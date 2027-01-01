@@ -455,6 +455,23 @@ def test_6_a_good_expect_writes_on_the_owners_code_and_keeps_the_mode(lane, caps
     assert stat.S_IMODE(lane.target.stat().st_mode) == 0o640
 
 
+def test_6_the_owners_tmpdir_still_writes_on_the_owners_code(lane, capsys, monkeypatch):
+    """Row s2-session-owner-tmpdir: the owner's login shell exports `CLAUDE_CODE_TMPDIR`; the
+    write still asks for the code and writes on it. Beside `CLAUDECODE` it is refused."""
+    tty = _owners_terminal(monkeypatch)
+    monkeypatch.setenv("CLAUDE_CODE_TMPDIR", str(lane.tmp))
+    h = _hash(_cli(capsys, "gates", "write", "CLAUDE.md", "--from", str(lane.draft))[1])
+    monkeypatch.setenv("CLAUDECODE", "1")
+    code, out, err = _cli(capsys, "gates", "write", "CLAUDE.md", "--from", str(lane.draft),
+                          "--expect", h)
+    assert code != 0 and tty.asked == 0 and "CLAUDECODE" in err, err
+    monkeypatch.delenv("CLAUDECODE")
+    code, out, err = _cli(capsys, "gates", "write", "CLAUDE.md", "--from", str(lane.draft),
+                          "--expect", h)
+    assert code == 0 and tty.asked == 1, err
+    assert lane.target.read_text() == lane.draft.read_text()
+
+
 def test_6_a_good_expect_alone_writes_nothing_on_a_gated_file_that_is_no_list(lane, capsys,
                                                                               monkeypatch):
     """eg5 R7: the hash alone, with no code typed back, writes nothing."""

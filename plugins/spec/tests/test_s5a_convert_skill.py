@@ -20,6 +20,7 @@ from tests.test_s2_intake import ROOT
 
 sys.path.insert(0, os.path.join(ROOT, "plugin", "lib"))
 from spec import cli  # noqa: E402
+from tests._timing import scaled  # noqa: E402
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "convert", "SKILL.md")
 PAGE = os.path.join(ROOT, "docs", "spec-convert.md")
@@ -157,7 +158,7 @@ class TheFrontmatter(unittest.TestCase):
         p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts",
                                                          "plugin-description-bytes"),
                             os.path.join(ROOT, "plugin")], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=scaled(30))
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         self.assertIn(b"  skill  convert\n", p.stdout)
 

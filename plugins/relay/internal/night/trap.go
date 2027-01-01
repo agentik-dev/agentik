@@ -100,7 +100,10 @@ func WatchGroups(fx effects.Effects, reg *effects.Groups, state, night, root str
 		}
 		doc := self
 		doc.Groups = gs
-		b, _ := json.Marshal(doc)
+		b, err := json.Marshal(doc)
+		if err != nil {
+			return
+		}
 		if fx.FS.WriteFile(file, append(b, '\n'), 0o600) == nil {
 			wrote = true
 		}
@@ -108,8 +111,8 @@ func WatchGroups(fx effects.Effects, reg *effects.Groups, state, night, root str
 	return func() {
 		reg.Watch(nil)
 		if len(reg.Live()) == 0 {
-			os.Remove(file)
-			os.Remove(dir) // only when empty: a night of its own keeps its files
+			_ = fx.FS.Remove(file)
+			_ = fx.FS.Remove(dir) // only when empty: a night of its own keeps its files
 		}
 	}
 }

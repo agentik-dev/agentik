@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 from tests.test_s2_intake import FIXTURES, INTERPRETERS, REQLINT, Checkout, module
+from tests._timing import scaled
 
 # the last commit whose lint had no proposals input; its lint is the baseline of the bytes
 BEFORE = "f4365e45caf66eea9cd5382b7a7d3ea6bb4ee9eb"
@@ -29,7 +30,7 @@ def earlier_lint(test):
     p = subprocess.run(["git", "-C", os.path.dirname(os.path.dirname(REQLINT)), "show",
                         BEFORE + ":plugin/lib/reqlint.py"], env=test.env,
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       timeout=30)
+                       timeout=scaled(30))
     if p.returncode != 0:
         test.skipTest("the history holds no commit %s" % BEFORE[:12])
     with open(path, "wb") as fh:
@@ -57,7 +58,7 @@ class Fixtures(Checkout):
     def lint(self, *words, exe=None):
         p = subprocess.run([exe or sys.executable, REQLINT] + list(words), cwd=self.fx,
                            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
 
     def put(self, name, data):
@@ -92,6 +93,29 @@ class TheOption(Fixtures):
         self.assertEqual([x["id"] for x in lines], ["P1", "P2", "P1", "P2"])
         self.assertEqual(reqlint.lint(doc, None, lines), reqlint.lint(doc))
         self.assertEqual(reqlint.read_proposals(b""), [])
+
+    def test_both_readers_refuse_duplicate_fields(self):
+        lint = module()
+        from spec import proposals
+        raw = proposals.record_bytes("loans", "P1", 1, "2026-10-01", "remark", [],
+                                     "reader", "Clarify.", None)
+        for reader, error in ((lint.read_proposals, lint.Usage),
+                              (proposals.read_lines, proposals.Refusal)):
+            with self.subTest(reader=reader):
+                self.assertEqual(reader(raw, "loans")[0]["id"], "P1")
+                with self.assertRaisesRegex(error, "line 1 is not JSON"):
+                    reader(b'{"id":"P2",' + raw[1:], "loans")
+
+    def test_only_the_writer_needs_complete_record_history_and_dates(self):
+        lint = module()
+        from spec import proposals
+        for ident, date in (("P2", "2026-10-01"), ("P1", "2026-02-30")):
+            with self.subTest(ident=ident, date=date):
+                raw = proposals.record_bytes("loans", ident, 1, date, "remark", [],
+                                             "reader", "Clarify.", None)
+                self.assertEqual(lint.read_proposals(raw, "loans")[0]["id"], ident)
+                with self.assertRaises(proposals.Refusal):
+                    proposals.read_lines(raw, "loans")
 
     def test_the_option_given_twice_or_with_no_log_is_a_usage_error(self):
         for words in (("desk/2.md", "--proposals", "desk/proposals.jsonl", "--proposals",
@@ -334,7 +358,7 @@ class TheAnswers(Fixtures):
                 history = reqlint.read_history(fh.read(), "kiln")
             shut = {x["id"] for x in lines if "closed" in x}
             records = {x["id"]: x for x in lines if "closed" not in x and x["id"] not in shut}
-            lint = {p: at for p, (at, _answer) in reqlint._earlier(history, records).items()}
+            lint = {p: at for p, (at, _answer) in reqlint.earlier_answers(history, records).items()}
             owed = {c["id"]: c["revision"] for c in intake.owed_closes(history, lines)
                     if c["closed"] != "removed"}
             with self.subTest(name):

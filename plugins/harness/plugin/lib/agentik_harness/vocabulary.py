@@ -1,10 +1,10 @@
 """Deterministic zero-token project vocabulary scanner (`.agentik/vocabulary.yaml`)."""
 
 import fnmatch
-import json
 import os
 import re
 
+from .term_io import refuse, term_from_args
 from .yaml_lite import find_git_top, load_yaml_file
 
 __all__ = [
@@ -60,6 +60,13 @@ def discover_vocabulary(start_dir, env=None):
 
 def load_vocabulary_spec(path):
     raw = load_yaml_file(path)
+    try:
+        return _compile_vocabulary(raw, path)
+    except (re.error, TypeError, RecursionError, OverflowError) as exc:
+        raise ValueError(f"{path}: invalid vocabulary rule ({exc})") from exc
+
+
+def _compile_vocabulary(raw, path):
     rules_cfg = raw.get("rules") if isinstance(raw.get("rules"), dict) else {}
     compiled = []
 
@@ -186,8 +193,14 @@ def check_text(text, spec, rel_path="", owner_facing=False):
                     continue
             elif not _scope_matches(rule["scopes"], rel_path):
                 continue
+            # A permitted phrase exempts only the occurrence it contains.
+            spans = sorted(match.span() for ex in rule["exceptions"] for match in ex.finditer(cleaned))
+            index, covered = 0, -1
             for m in rule["rx"].finditer(cleaned):
-                if any(ex.search(cleaned) for ex in rule["exceptions"]):
+                while index < len(spans) and spans[index][0] <= m.start():
+                    covered = max(covered, spans[index][1])
+                    index += 1
+                if covered >= m.end():
                     continue
                 hits.append({
                     "line": lineno,
@@ -199,12 +212,12 @@ def check_text(text, spec, rel_path="", owner_facing=False):
     return hits
 
 
-def check_files(paths, repo=None, vocab_file=None):
+def check_files(paths, repo=None, vocab_file=None, env=None):
     base_dir = os.path.abspath(repo) if repo else (
         os.path.dirname(os.path.abspath(paths[0])) if paths else os.getcwd()
     )
-    vpath = os.path.abspath(vocab_file) if vocab_file else discover_vocabulary(base_dir)
-    if not vpath or not os.path.isfile(vpath):
+    vpath = os.path.abspath(vocab_file) if vocab_file else discover_vocabulary(base_dir, env=env)
+    if not vpath:
         return {"ok": True, "vocabulary": None, "files": [], "errors": 0, "warnings": 0}
     spec = load_vocabulary_spec(vpath)
     top = find_git_top(base_dir) or os.path.dirname(os.path.dirname(vpath))
@@ -233,19 +246,27 @@ def check_files(paths, repo=None, vocab_file=None):
 
 
 def cmd_vocabulary(args, out, err):
-    report = check_files(args.files, repo=args.repo, vocab_file=args.vocabulary)
+    t = term_from_args(args, out=out, err=err)
+    try:
+        report = check_files(args.files, repo=args.repo, vocab_file=args.vocabulary,
+                             env=getattr(args, "_env", None))
+    except (OSError, ValueError) as exc:
+        if args.json:
+            t.json({"ok": False, "error": str(exc)})
+            return 2
+        return refuse(t, "vocabulary", str(exc))
     if args.json:
-        out.write(json.dumps(report, indent=2) + "\n")
+        t.json(report)
     else:
         if not report["vocabulary"]:
-            out.write("vocabulary: no .agentik/vocabulary.yaml found; 0 findings\n")
+            t.out.put("vocabulary: no .agentik/vocabulary.yaml found; 0 findings\n")
             return 0
         for item in report["files"]:
             for h in item["hits"]:
-                out.write("%s:%d: [%s] %r: %s\n" % (
+                t.out.put("%s:%d: [%s] %r: %s\n" % (
                     item["rel"], h["line"], h["severity"], h["match"], h["fix"]
                 ))
-        out.write("vocabulary: %d errors, %d warnings (%s)\n" % (
+        t.out.put("vocabulary: %d errors, %d warnings (%s)\n" % (
             report["errors"], report["warnings"], report["vocabulary"]
         ))
     return 0 if report["ok"] else 1

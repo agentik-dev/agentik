@@ -37,21 +37,17 @@ PROG=$(basename -- "$0"); SELF=$0
 RIG="agentik agents rig"   # the form a printed next step names (agentik-r1 4.2)
 command -v readlink >/dev/null 2>&1 && SELF=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
 HERE=$(cd -- "$(dirname -- "$SELF")" && pwd)   # its siblings and share/ sit beside it
-# migrated NEW OLD: agentik-r1 6.3, the new folder when it exists, else the old one when it
-# exists, else the new; writers use it too, so old and new code share the old folder until
-# the cold window moves it.
-migrated() { if [ -e "$1" ]; then printf '%s' "$1"; elif [ -e "$2" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+source "$HERE/local-settings.sh"
+local_settings LOCALRIG_ "$HERE"
 _state_home=${XDG_STATE_HOME:-$HOME/.local/state}
 _config_home=${XDG_CONFIG_HOME:-$HOME/.config}
 STATE=${AGENTROUTE_STATE_DIR:-$(migrated "$_state_home/agentik-agents/route" "$_state_home/agentroute")}
 CONF_DIR=$(migrated "$_config_home/agentik/agents/route" "$_config_home/agentroute")
 BACKENDS=$CONF_DIR/backends.json
-OLLAMA_URL=${LOCALRIG_OLLAMA_URL:-http://127.0.0.1:11434}
 # Resolve the GGUF from Ollama's manifest rather than hardcoding a content hash: a
 # re-published tag changes the digest, and a hardcoded one then fails with "not found".
-Q8_TAG=${LOCALRIG_Q8_TAG:-qwen3.8:27b-mtp-q8_0}
 resolve_q8_blob() {
-    [[ -n "${LOCALRIG_Q8_BLOB:-}" ]] && { printf '%s' "$LOCALRIG_Q8_BLOB"; return; }
+    [[ -n "$Q8_OVERRIDE" ]] && { printf '%s' "$Q8_OVERRIDE"; return; }
     "$PY" -I - "$HOME/.ollama" "$Q8_TAG" <<'PY' 2>/dev/null || true
 import json, pathlib, sys
 root, tag = pathlib.Path(sys.argv[1]), sys.argv[2]
@@ -59,24 +55,17 @@ name, _, ver = tag.partition(":")
 man = root / "models/manifests/registry.ollama.ai/library" / name / (ver or "latest")
 if man.exists():
     layers = json.loads(man.read_text()).get("layers", [])
-    big = max((l for l in layers if l.get("mediaType", "").endswith(".model")),
-              key=lambda l: l.get("size", 0), default=None)
+    big = max((layer for layer in layers if layer.get("mediaType", "").endswith(".model")),
+              key=lambda layer: layer.get("size", 0), default=None)
     if big:
         print(root / "models/blobs" / big["digest"].replace("sha256:", "sha256-"))
 PY
 }
 Q8_BLOB=$(resolve_q8_blob)
 TEMPLATE=$HERE/share/qwen3.8-chat_template.jinja
-LLAMA_PORT=${LOCALRIG_LLAMA_PORT:-8081}
 # `flash`: the Unsloth Dynamic GGUF downloaded by hand into ~/models (2026-09-06), served on the
 # same port as `llama` because the two are alternatives on this box, never co-resident (53 GB).
-FLASH_GGUF=${LOCALRIG_FLASH_GGUF:-$HOME/models/qwen3.8-flash-next/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf}
-FLASH_MMPROJ=${LOCALRIG_FLASH_MMPROJ:-$HOME/models/qwen3.8-flash-next/mmproj-F16.gguf}
-# The key store lives outside the repo: $AGENTIK_AGENTS_SECRETS, else
-# ${XDG_CONFIG_HOME:-$HOME/.config}/agentik/agents/secrets. LOCALRIG_SECRETS_FILE overrides the file.
-SECRETS=${LOCALRIG_SECRETS_FILE:-${AGENTIK_AGENTS_SECRETS:-${XDG_CONFIG_HOME:-$HOME/.config}/agentik/agents/secrets}/local-backends.sops.yaml}
-UNSLOTH_PORT=${LOCALRIG_UNSLOTH_PORT:-8888}
-MLX_TAG=${LOCALRIG_MLX_TAG:-qwen3.8:27b-mxfp8}
+# Defaults for both launchers are in local-settings.tsv.
 ROUTER_LISTEN=${AGENTROUTE_LISTEN:-127.0.0.1:8787}
 mkdir -p -- "$STATE" "$CONF_DIR"; chmod 700 "$STATE" "$CONF_DIR"   # BSD chmod rejects a bare --
 
@@ -262,7 +251,7 @@ up_unsloth() {
   export PATH="$HOME/.local/bin:$PATH"; command -v unsloth >/dev/null || die "unsloth not installed (curl -fsSL https://unsloth.ai/install.sh | sh)"
   if answering "http://127.0.0.1:$UNSLOTH_PORT/v1/models"; then note "unsloth already answering on :$UNSLOTH_PORT"; else
     note "starting unsloth run on :$UNSLOTH_PORT (first run downloads ~29 GB; log: $STATE/unsloth.log)"
-    "$PY" -I -B "$HERE/rig_process.py" start "$STATE" --model "${LOCALRIG_UNSLOTH_MODEL:-unsloth/Qwen3.8-27B-GGUF}" --gguf-variant "${LOCALRIG_UNSLOTH_VARIANT:-UD-Q8_K_XL}" \
+    "$PY" -I -B "$HERE/rig_process.py" start "$STATE" --model "$UNSLOTH_MODEL" --gguf-variant "$UNSLOTH_VARIANT" \
         -H 127.0.0.1 -p "$UNSLOTH_PORT" --api-only -np 2 --max-seq-length 65536 --speculative-type off --disable-tools \
         --api-key-name agentroute --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
     wait_answering "http://127.0.0.1:$UNSLOTH_PORT/v1/models" 600 || die "unsloth did not come up; see $STATE/unsloth.log"
@@ -274,7 +263,7 @@ up_unsloth() {
   Set one with:  $RIG keys set unsloth      (or capture a running server's:  $RIG keys sync-unsloth)"
   # the model id appears only once the download + load finish; the key goes over stdin, not argv
   [[ "$key" != *[[:cntrl:]]* ]] || die "Unsloth key contains a control character"
-  local want="${LOCALRIG_UNSLOTH_MODEL:-unsloth/Qwen3.8-27B-GGUF}"
+  local want="$UNSLOTH_MODEL"
   local model="" end=$(( $(date +%s) + 3600 ))
   while [[ -z "$model" ]]; do
     # match the model we asked for: /v1/models also lists unrelated models left in the

@@ -16,6 +16,7 @@ import unittest
 
 from tests.test_s2_intake import LAUNCHER, ROOT, Temp
 from tests.test_s6_rows_check import Rows
+from tests._timing import scaled
 
 USAGE = "agentik spec allocation --check [<key>] [--statements FILE]... --rows FILE [--json]"
 COMMAND = "agentik decisions rows --json --closed"
@@ -73,7 +74,7 @@ class TheHelp(Temp):
     def test_the_usage_lines_and_the_help_name_the_option_the_line_and_the_keys(self):
         p = subprocess.run([LAUNCHER, "allocation", "--help"], env=self.env, cwd=self.tmp,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+                           stderr=subprocess.PIPE, timeout=scaled(60))
         self.assertEqual(p.returncode, 0, p.stderr)
         help_ = flat(p.stdout.decode("utf-8"))
         for words in (USAGE, "agentik spec allocation --check [<key>] [--statements FILE]... "
@@ -189,7 +190,7 @@ class TheCommandsObject(Rows):
     def run_stdin(self, data, *argv):
         return subprocess.run([LAUNCHER, "allocation", "--check"] + list(argv), cwd=self.repo,
                               env=self.env, input=data, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=60)
+                              stderr=subprocess.PIPE, timeout=scaled(60))
 
     def test_an_object_of_the_commands_shape_is_read(self):
         obj = measured([("count-shown", "open", ["counter/2.1"]), ("count-sent", "ready", [])],

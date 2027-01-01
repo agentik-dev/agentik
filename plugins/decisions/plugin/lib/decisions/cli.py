@@ -3,7 +3,7 @@ questions and its records. Six verbs serve the ledger: show, find, new, ask, ans
 render, plus init, doctor and the reads and writes of a repo's records.
 
 `agentik decisions --help` is one line a verb, the verbs `describe --json` lists, and the
-paragraphs of LEDGER and EXIT_SUMMARY; each verb's own `--help` gives its forms and
+ledger guidance. Each verb's own `--help` gives its forms and
 paragraph from DETAIL, its flags, and its exit codes from EXITS (packet ux13-decisions-help).
 An unknown verb names the nearest one, as the door does (GUIDE section 10).
 """
@@ -27,11 +27,11 @@ from .reply import cmd_reply
 from .expire import cmd_expire
 from .ask import cmd_new
 from .selector import cmd_ask
-from .common import VERSION, Refusal, records_reset
+from .common import VERSION, Refusal, records_memo
 from .doctor import cmd_doctor
 from .init import cmd_init
 from . import batchaccept, format2, format2_ask, format2_prefs, format2_questions, migrate
-from .ledger import FormatRefusal, display, format_guard, locate
+from .ledger import display, format_guard, resolve_ledger
 from .lookup import cmd_find, cmd_show
 from .plug import answer_failure, cmd_describe
 from .plug import schema_of as plug_schema
@@ -59,14 +59,6 @@ the ledger and the records:
   refuses. --ledger, --into, --root and --order still name their own paths.
   The tool is `agentik-decisions`, run as `agentik decisions`; the old name `decisions`
   runs it until 2026-12-31 and, with stderr a terminal, says so in one line (agentik-r1 4.3).
-"""
-
-EXIT_SUMMARY = """\
-exit codes:
-  0  done
-  1  a check said no
-  2  usage, an unknown verb, a refusal or a failed precondition
-  each verb's --help gives its own cases
 """
 
 # ux13 R2: each verb's forms and paragraph, the top help's at 7ca7b76, for its own --help
@@ -425,9 +417,6 @@ GROUPS = (
      "propose, accept and reject a format-2 ledger's ADRs and preferences"),
 )
 
-JSON_VERBS = frozenset(("doctor", "backlog", "questions", "expire", "analyze", "audit",
-                        "rows", "describe"))
-
 
 def exits_text(name):
     """A verb's epilog: `exit codes:`, then each code's case, wrapped within 100."""
@@ -538,7 +527,7 @@ def group_help(group_name):
 
 def all_help(parser):
     """Level-3 help: complete reference manual for all groups, verbs, flags, and exit codes."""
-    sub_map = parser.verb_parsers
+    sub_map = parser.verbs.choices
     lines = [
         "agentik-decisions: complete reference",
         "",
@@ -570,6 +559,13 @@ class _UsageRefusal(Exception):
         self.prog = prog
 
 
+class _Arguments(argparse.Namespace):
+    """Invocation settings shared by verb handlers."""
+
+    def __init__(self, terminal: term.Term, flags: dict[str, bool]):
+        super().__init__(_term=terminal, _flags=flags, _no_input=flags["no_input"])
+
+
 class _Parser(argparse.ArgumentParser):
     """Parser subclass routing help and errors through agentik_term."""
 
@@ -592,16 +588,16 @@ class _Parser(argparse.ArgumentParser):
 
     # d53 R1: groups the usage shows as required, whose check a verb of one format makes
     # once the ledger's format is known
-    _shown_required = ()
+    shown_required = ()
 
     @contextlib.contextmanager
     def _showing(self):
-        for group in self._shown_required:
+        for group in self.shown_required:
             group.required = True
         try:
             yield
         finally:
-            for group in self._shown_required:
+            for group in self.shown_required:
                 group.required = False
 
     def format_usage(self):
@@ -663,7 +659,7 @@ def unknown_verb(word, err, term_obj=None):
     t = term_obj if term_obj is not None else term.Term(err=err, env=os.environ)
     if PLAIN.match(word):
         why = "agentik decisions: no verb '%s'" % word
-        near = difflib.get_close_matches(word, list(VERBS), n=1, cutoff=NEAR)
+        near = difflib.get_close_matches(word, ALL_VERBS, n=1, cutoff=NEAR)
     else:
         why = "agentik decisions: no verb by that name"
         near = []
@@ -681,9 +677,11 @@ def build_parser(term_obj=None):
     subs = parser.add_subparsers(dest="verb", metavar="<verb>",
                                  parser_class=_Parser)
 
-    parser.verb_parsers = subs.choices
+    parser.verbs = subs
+    parser.verb_help = {}
 
     def add_verb(name, **kwargs):
+        parser.verb_help[name] = kwargs.get("help", "")
         sub = subs.add_parser(name, description=DETAIL[name], epilog=exits_text(name),
                               formatter_class=argparse.RawDescriptionHelpFormatter, **kwargs)
         sub._term_out = term_obj
@@ -748,7 +746,7 @@ def build_parser(term_obj=None):
     # d53 R1: required in the usage; format 1 checks it once the ledger is located, since
     # format 2 needs none of the three
     lands = answer.add_mutually_exclusive_group()
-    answer._shown_required = (lands,)
+    answer.shown_required = (lands,)
     lands.add_argument("--area", default=None, metavar="A",
                        help="entry N last under ### A: an exact name, else a unique prefix, a "
                        "leading \"The\" left out; a name no heading matches is a new area")
@@ -1082,7 +1080,7 @@ def _handle_builtin_help(rest, t):
         if topic in _group_map():
             t.help_page(group_help(topic), version=VERSION, tool_name="agentik decisions")
             return 0
-        subs = parser.verb_parsers
+        subs = parser.verbs.choices
         if topic in subs:  # e7 R2: every verb the parser adds, format 2's among them
             t.help_page(subs[topic].format_help(), version=VERSION, tool_name="agentik decisions")
             return 0
@@ -1159,7 +1157,7 @@ def _split_global_flags(argv, env):
             if parser is None:
                 parser = build_parser()
             if active is None:
-                active = parser.verb_parsers.get(first_word(rest[:-1]))
+                active = parser.verbs.choices.get(first_word(rest[:-1]))
             if _requires_value(active or parser, rest[-1]):
                 rest[-1] += "=" + arg
                 continue
@@ -1172,6 +1170,7 @@ def _split_global_flags(argv, env):
     return flags, rest
 
 
+@records_memo()
 def main(argv=None, out=None, err=None):
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
@@ -1203,7 +1202,6 @@ def main(argv=None, out=None, err=None):
         ascii_mode=flags["ascii_mode"],
         accessible=flags["accessible"],
     )
-    records_reset()  # rr4: each call resolves a repo's records afresh
     word = first_word(rest)
     # s4f1 R4: `--title ---`; review r1 N1: only for a verb that takes --title, so every
     # other verb's usage error names the words as given
@@ -1213,7 +1211,7 @@ def main(argv=None, out=None, err=None):
         return _handle_builtin_help(rest, t)
     if word == "version":
         return _handle_builtin_version(rest, t)
-    if word is not None and word not in VERBS and word not in VERBS2:
+    if word is not None and word not in ALL_VERBS:
         return unknown_verb(word, err, term_obj=t)
     try:
         # argparse prints --help and its usage errors through _Parser / _Top onto `t`.
@@ -1222,7 +1220,7 @@ def main(argv=None, out=None, err=None):
             # rw2 review 1 F1: `rows` takes its words and options in any order; every
             # other verb's leftover words are refused as `parse_args` refuses them. ak6:
             # `describe config --json KEY` too.
-            args, extra = parser.parse_known_args(rest)
+            args, extra = parser.parse_known_args(rest, _Arguments(t, flags))
             words = args.verb in ("rows", "describe")
             if extra and words and not any(w.startswith("-") for w in extra):
                 args.words = list(args.words or []) + extra
@@ -1242,12 +1240,9 @@ def main(argv=None, out=None, err=None):
         return 2 if exc.code else 0
     if not args.verb:
         t.refusal_card(label="decisions", state="no verb given",
-                       why="name a verb: %s" % ", ".join(VERBS),
+                       why="name a verb: %s" % ", ".join(ALL_VERBS),
                        fix="agentik decisions help")
         return 2
-    args._term = t
-    args._flags = flags
-    args._no_input = flags["no_input"]
     if args.verb == "install-cli":
         return cmd_install_cli(args, out, err)
     try:
@@ -1288,31 +1283,34 @@ def main(argv=None, out=None, err=None):
             # dc2 R1: each target names its ledger, so no default ledger is looked for
             return batchaccept.cmd_accept_batch(args, out, err)
         named = getattr(args, "ledger", None)
-        if args.verb == "answer" and args.area is None and args.amends is None \
-                and not args.no_entry and not _format2_at(named):
-            # d53 R1: argparse's own refusal, made here as it made it before the format;
-            # s4f2 review r1: above `locate`, so it holds outside any ledger too
+        needs_landing = (args.verb == "answer" and args.area is None
+                         and args.amends is None and not args.no_entry)
+        cwd = os.getcwd()
+        try:
+            ref = resolve_ledger(named, cwd)
+            path = ref.path
+            if ref.version == format2.FORMAT:
+                if args.verb == "migrate":
+                    flag = "--import" if getattr(args, "import_", False) else "--plan"
+                    migrate.already_format2(path, cwd, flag)
+                format2.require_folder(path, named)
+        except Refusal:
+            # d53 R1: a missing landing is a usage error even outside any ledger.
+            if not needs_landing:
+                raise
+        else:
+            if ref.version == format2.FORMAT:
+                return dispatch2(args, path, out, err)
+        if needs_landing:
             t.refusal_card(label="decisions", state="usage", why=LANDS_REQUIRED,
                            fix="agentik decisions answer --help")
             return 2
-        try:
-            path = locate(named, os.getcwd())
-        except FormatRefusal:
-            # d47 R1: a format-2 ledger has its own verbs; any other format keeps d45's refusal
-            if args.verb == "migrate":
-                # d64 R1: one line says the ledger is format 2 already
-                migrate.refuse_format2(named, os.getcwd(), "--import" if getattr(
-                    args, "import_", False) else "--plan")
-            path = format2.located(named, os.getcwd(), refuse=True)
-            if path is None:
-                raise
-            return dispatch2(args, path, out, err)
         format1_only(args, path)
         if args.verb in ("new", "answer") or (
                 args.verb == "render" and getattr(args, "fold_tails", False)) or (
                 args.verb == "migrate" and getattr(args, "import_", False)):
             # e2 R1: a verb that may write the format-1 ledger file refuses a front matter a
-            # YAML reader reads as format 2; a read verb keeps the guard `locate` ran, and
+            # YAML reader reads as format 2; a read verb keeps the dispatch guard, and
             # `ask` is guarded on its write-back of the ledger alone (r1 B2)
             format_guard(path, os.getcwd(), write=True)
         return VERBS[args.verb](args, path, out, err)
@@ -1374,15 +1372,6 @@ def dispatch2(args, path, out, err):
     return verb(args, path, out, err)
 
 
-def _format2_at(named):
-    """True when `named` from here is a format-2 ledger, whose `answer` takes no landing
-    flag; False where there is none, or it is another format."""
-    try:
-        return format2.located(named, os.getcwd()) is not None
-    except Refusal:
-        return False
-
-
 def format1_only(args, path):
     """d47 R1: `log`, `show --full` and `find --log` read a format-2 ledger alone."""
     if args.verb == "ask" and any(isinstance(n, str) for n in args.numbers):
@@ -1431,6 +1420,9 @@ VERBS2 = {"show": format2.cmd_show, "find": format2.cmd_find, "render": format2.
           "ask": format2_ask.cmd_ask, "prefer": format2_prefs.cmd_prefer,
           "prefs": format2_prefs.cmd_prefs,
           "audit": cmd_audit}  # c7 R2: `audit` reads a format-2 ledger too
+# Keep the historical format-1 order for the bare command and the public VERBS table.
+ALL_VERBS = tuple(dict.fromkeys((*VERBS, *VERBS2)))
+
 # d53 R1: format 1's `answer` names where its entry lands, as argparse once required
 LANDS_REQUIRED = "one of the arguments --area --amends --no-entry is required"
 # d48: the verbs that write a format-2 ledger, in no help list as `log` is in none

@@ -29,6 +29,7 @@ import test_tw40_check_group as tw40  # noqa: E402  (a check group's record)
 from test_tw16_resume_next import RUNS  # noqa: E402
 from apilane import cli as CLI  # noqa: E402
 from apilane import messages as MSG  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 
 class _Tty(io.StringIO):
@@ -75,7 +76,7 @@ class AskTest(tw40.Base):
         self.assertEqual(rc, 0, err)
         self.assertIn(MSG.say("ask.end").rstrip("\n"), err)
         self.assertIn("; %s-trial's check left process group %d: ended." % (job.id, kid.pid), err)
-        self.assertIsNotNone(kid.wait(5))
+        self.assertIsNotNone(kid.wait(scaled(5)))
 
     def test_n368_with_no_terminal_it_refuses_as_the_other_prompts(self):
         job, kid = self.trial()
@@ -102,7 +103,7 @@ class AskTest(tw40.Base):
         self.assertEqual((rc, json.loads(lines[0])["code"]), (0, "resume.done"), err)
         self.assertNotIn(MSG.say("ask.end").rstrip("\n"), err)
         self.assertIn("; %s-trial's check left process group %d: ended." % (job.id, kid.pid), err)
-        self.assertIsNotNone(kid.wait(5))
+        self.assertIsNotNone(kid.wait(scaled(5)))
 
     def test_n368_with_no_group_left_nothing_is_asked(self):
         self.no_check()

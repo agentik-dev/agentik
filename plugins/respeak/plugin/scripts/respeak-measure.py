@@ -665,7 +665,7 @@ def _str_list(val, where):
     return val
 
 
-def selected_packs(packs_opt, config):
+def selected_packs(packs_opt, config, *, shared_root=None):
     """The pack folders a run reads: --packs, else $RESPEAK_PACKS, else the
     configuration's style.packs, else the plugin's; then style.extra_corpora."""
     style = (config or {}).get("style") if isinstance(config, dict) else None
@@ -674,20 +674,25 @@ def selected_packs(packs_opt, config):
         names = _str_list(packs_opt, "--packs")
         if not names:
             raise SetupError("--packs names no pack")
-    elif os.environ.get(PACKS_ENV):
+    elif shared_root is None and os.environ.get(PACKS_ENV):
         names = _str_list(os.environ[PACKS_ENV], PACKS_ENV)
         if not names:
             raise SetupError("$%s names no pack" % PACKS_ENV)
     elif "packs" in style:
         names = _str_list(style["packs"] or [], "style.packs")
     else:
-        plug = load_yaml(os.path.join(plugin_root(), "config", "respeak.config.yaml"))
+        plug = load_yaml(os.path.join(shared_root or plugin_root(), "config", "respeak.config.yaml"))
         pstyle = plug.get("style") if isinstance(plug, dict) else None
         names = _str_list((pstyle or {}).get("packs") or [], "the plugin's style.packs")
     extra = _str_list(style.get("extra_corpora") or [], "style.extra_corpora")
     if not names + extra:
         # A selection of no pack would measure against no rules and pass.
         raise SetupError("the selection names no pack: style.packs and style.extra_corpora are empty")
+    if shared_root is not None:
+        # Portable reviews cannot depend on personal pack directories or cwd.
+        if any(not n.strip() or "/" in n or n.strip().startswith((".", "~")) for n in names + extra):
+            raise SetupError("shared review requires shipped pack names")
+        return [os.path.join(shared_root, "corpus", "packs", n.strip()) for n in names + extra]
     return [pack_dir(n) for n in names + extra]
 
 
@@ -854,9 +859,10 @@ def apply_baseline(result, baseline_path, corpus, allow_regexes, max_sentence_wo
     result["budget_failures_introduced"] = sum(1 for b in result["budgets"].values() if b["worsened"])
 
 
-def measure(doc_path, corpus, config, max_sentence_words, baseline_path=None, vocab_entries=None):
+def measure(doc_path, corpus, config, max_sentence_words, baseline_path=None, vocab_entries=None,
+            *, source=None):
     eff_corpus = corpus_with_vocabulary(corpus, vocab_entries, doc_path)
-    text = strip_exempt(read_doc(doc_path))
+    text = strip_exempt(read_doc(doc_path) if source is None else source)
     allow_regexes = get_allow(config)
     result = {"doc": "<stdin>" if doc_path == "-" else doc_path}
     result.update(scan_text(text, eff_corpus, allow_regexes, max_sentence_words))
@@ -1005,6 +1011,22 @@ def _help_text():
         "  --max-sentence-words N      Sentence word threshold (default: 25)",
         "  --baseline PATH             Classify hits as introduced vs pre-existing",
         "  --vocabulary PATH           Project vocabulary YAML (.agentik/vocabulary.yaml)",
+        "  --review shared|effective   Advisory JSON for one file. Use --json and --genre NAME.",
+        "  --genre NAME                Reader task or document form, such as a first-use guide",
+        "  --audience NAME             Intended readers (default: resolved profile)",
+        "  --judgment FILE             Review object completed by an independent evaluator",
+        "",
+        "advisory review:",
+        "  Use one saved file. Shared reads shipped packs and project and folder policy.",
+        "  Effective includes personal settings. Keep its output private.",
+        "  Give judges the document, brief and shared report. Save just the review object.",
+        "  Keep schema and binding. Set evaluator with name, version and method.",
+        "  In assessments, rate reader_fit, order, wording and voice separately.",
+        "  Each decision (keep or edit) needs reason, confidence (0 to 1), first_line,",
+        "  last_line and quote (complete lines, 1-based inclusive, LF, no final LF).",
+        "  For edit, supply the smallest change in edit. Omit unreviewed axes.",
+        "  For facts or reader_success use passed or failed and add evidence.",
+        "  These claims come from the judge. They never change gate results.",
         "",
         "commands:",
         "  version, --version          Print tool version (zero I/O)",
@@ -1090,6 +1112,18 @@ def main(argv=None):
     # the gate", so an uncaught traceback (which CPython exits 1 for) would
     # turn a broken corpus into a blocked file.
     try:
+        options = rest[:rest.index("--")] if "--" in rest else rest
+        if any(arg.split("=", 1)[0] == "--review" for arg in options):
+            import respeak_review
+            if not flags["json_mode"]:
+                raise SetupError("--review requires --json")
+            parser = _MeasureParser(prog="respeak-measure", add_help=False, allow_abbrev=False)
+            try:
+                report = respeak_review.assess(parser, rest, sys.modules[__name__])
+            except ValueError as exc:
+                raise SetupError(str(exc)) from exc
+            t.json(report)
+            return
         args = ap.parse_args(rest)
         config = load_yaml(args.config) if args.config else None
         if config is not None and not isinstance(config, dict):

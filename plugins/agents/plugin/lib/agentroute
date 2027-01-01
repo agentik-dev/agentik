@@ -35,19 +35,17 @@ is silent for 300 s), a chars/4 answer for count_tokens, and one JSON ledger lin
 request recording the prompt SHAPE (sizes, tool names, agent ids, usage) and never
 content or credentials. Upstream requests are relayed untouched.
 
-Stdlib only. `agentroute --check` is the preflight; `agentroute --serve` runs it.
+Use `agentik agents route --check` for preflight and `agentik agents route --serve` to run.
 See design/01-local-agent-lane.md and design/64.
 """
 from __future__ import annotations
 
-import argparse
 import datetime as dt
 import errno
 import http.client
 import http.server
 import json
 import os
-import pathlib
 import re
 import signal
 import socket
@@ -64,53 +62,11 @@ if _HERE not in sys.path:
 from agentik_term import term  # noqa: E402
 import agents_cli  # noqa: E402
 import agents_providers  # noqa: E402
+import route_config  # noqa: E402
+from route_config import HOST, UPSTREAM_FIX, Upstream, ip6  # noqa: E402
 
 VERSION = "0.4.0"
 
-
-def env(name: str, default: str) -> str:
-    v = os.environ.get("AGENTROUTE_" + name)
-    return default if v is None or v == "" else v
-
-
-def migrated(new: pathlib.Path, old: pathlib.Path) -> pathlib.Path:
-    """agentik-r1 6.3 (c17, c19): the new folder when it exists, else the old one when it
-    exists, else the new. Writers use what this returns, so until the cold window moves a
-    folder, old and new code share the old one."""
-    if new.exists():
-        return new
-    return old if old.exists() else new
-
-
-def env_num(name: str, default: str, cast=int):
-    """A malformed number in the environment must not kill the process at import."""
-    raw = env(name, default)
-    try:
-        return cast(raw)
-    except (TypeError, ValueError):
-        print(f"agentroute: AGENTROUTE_{name}={raw!r} is not a number; using {default}", file=sys.stderr)
-        return cast(default)
-
-
-LISTEN = env("LISTEN", "127.0.0.1:8787")
-LOCAL_MODELS = {m.strip() for m in env("LOCAL_MODELS", "").split(",") if m.strip()}
-# The test harness's defaults under AGENTROUTE_BACKENDS (R7): each applies where an entry
-# names no such limit, only while the harness's variable is set, and never to the provider
-# table. Unset (empty, 0), none is applied.
-LOCAL_DEFAULT_EFFORT = env("LOCAL_DEFAULT_EFFORT", "")
-LOCAL_MAX_EFFORT = env("LOCAL_MAX_EFFORT", "")
-LOCAL_MAX_TOKENS = env_num("LOCAL_MAX_TOKENS", "0")
-LOCAL_CONCURRENCY = max(1, env_num("LOCAL_CONCURRENCY", "1"))
-LOCAL_STRIP_TOKEN_REMINDER = env("LOCAL_STRIP_TOKEN_REMINDER", "1") not in ("0", "off", "false")
-TABLE = agents_providers.load()
-PROVIDERS = TABLE.providers
-PING_AFTER_S = env_num("PING_AFTER_S", "20", float)
-PING_EVERY_S = env_num("PING_EVERY_S", "15", float)
-TIMEOUT_S = env_num("TIMEOUT_S", "1800", float)
-STATE_HOME = pathlib.Path(os.environ.get("XDG_STATE_HOME") or (pathlib.Path.home() / ".local" / "state"))
-STATE_DIR = pathlib.Path(env("STATE_DIR", str(
-    migrated(STATE_HOME / "agentik-agents" / "route", STATE_HOME / "agentroute"))))
-LOG_PATH = pathlib.Path(env("LOG", str(STATE_DIR / "requests.jsonl")))
 
 UNKNOWN_BACKEND = object()   # sentinel: model named local/<name> for an undeclared <name>
 NO_DEFAULT = object()        # sentinel: a local model that goes to local_default, with none
@@ -136,74 +92,6 @@ def url_path(url: str) -> str:
     return "" if u is None else u.path.rstrip("/")
 
 
-class Upstream:
-    """The upstream's address, as read_upstream gives it: what is wrong with it (`fault`, "" for
-    an accepted one), and the parts every connection, request and printed word is built from."""
-
-    def __init__(self, fault: str = "", extra: bool = False):
-        self.fault, self.extra = fault, extra      # extra: refused for a query or a fragment, so --serve does not start
-        self.scheme = self.host = self.netloc = self.path = self.shown = ""
-        self.port = 0
-
-
-# What a host may be, for the upstream and the listen address: a name or an IPv4 address, or
-# an IPv6 address in brackets (its inside is then read by ip6).
-HOST = r"(?P<host>[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:.]+\])"
-# The one form of the upstream's address: these parts in this order, the whole text. Beside
-# each stands what is wrong with a text whose first misfit is in that part.
-UPSTREAM_FORM = (
-    (r"(?P<scheme>[Hh][Tt][Tt][Pp][Ss]?)://", "opens with neither http:// nor https://"),
-    (HOST,
-     "names no host (a name of ASCII letters, digits, -, _ and ., an IPv4 address, or an IPv6 address in brackets)"),
-    (r"(?::(?P<port>[0-9]*))?(?=/|\Z)", "has after its host neither a port from 1 to 65535 nor a path"),
-    (r'(?P<path>/[!"$->@-~]*)?\Z', "has a path with a space or a character that is not printable ASCII"),
-)
-UPSTREAM_FIX = "give AGENTROUTE_UPSTREAM as scheme://host[:port][/path], a port from 1 to 65535"
-LOGIN = ("holds a login before its host, and a login does not belong in the address: the router sends "
-         "the session's own credential")
-
-
-def ip6(text: str) -> bool:
-    try:
-        socket.inet_pton(socket.AF_INET6, text)
-    except (OSError, ValueError):
-        return False
-    return True
-
-
-def read_upstream(text: str) -> Upstream:
-    """The one reader of the upstream's address. A text in UPSTREAM_FORM is accepted, and the
-    parts given here are all the router dials, asks for and prints; every other text has a
-    `fault` and no part, so nothing is dialled. A fault says what is wrong and never holds the
-    text. An empty port is the scheme's own."""
-    if re.match(r"[^/?#]*//[^/?#]*@", text):       # user information, refused and never shown (R37)
-        return Upstream(LOGIN)
-    if text != text.rstrip(" \t\r\n"):
-        return Upstream("ends in a line break or a space, as a value read from a file may; give it without")
-    if agents_providers.split(text.rstrip("/")) is not None and agents_providers.url_extra(text.rstrip("/")):
-        return Upstream("carries a query or a fragment", extra=True)
-    form, m = "", None
-    for part, wrong in UPSTREAM_FORM:
-        form += part
-        m = re.match(form, text)
-        if m is None:
-            return Upstream(wrong)
-    host, digits = m["host"], (m["port"] or "").lstrip("0")
-    if host.startswith("[") and not ip6(host[1:-1]):
-        return Upstream(UPSTREAM_FORM[1][1])
-    if m["port"] and not (0 < len(digits) < 6 and int(digits) < 65536):
-        return Upstream(UPSTREAM_FORM[2][1])
-    up, at = Upstream(), host + (f":{m['port']}" if m["port"] else "")
-    up.scheme, up.host = m["scheme"].lower(), host.strip("[]").lower()
-    up.port = int(digits) if digits else (443 if up.scheme == "https" else 80)
-    up.path = (m["path"] or "").rstrip("/")
-    up.netloc, up.shown = at, f"{m['scheme']}://{at}{up.path}"
-    return up
-
-
-UPSTREAM = read_upstream(env("UPSTREAM", "https://api.anthropic.com"))
-
-
 def read_listen(text: str) -> tuple:
     """(host, port, what is wrong or ""): the one reader of AGENTROUTE_LISTEN, for --serve and
     --check. The host is what stands before the last colon; localhost is 127.0.0.1, which alone
@@ -216,14 +104,12 @@ def read_listen(text: str) -> tuple:
         return "", 0, "must be host:port with an IPv4 host: the router listens on 127.0.0.1 alone"
     if not re.fullmatch(HOST, host):
         return "", 0, "must be host:port, and what stands before its last colon is no host"
-    if not (port.isascii() and port.isdigit() and int(port) <= 65535):
+    digits = port.lstrip("0") or "0"
+    if not (port.isascii() and port.isdigit() and len(digits) <= 5 and int(digits) <= 65535):
         return "", 0, "must be host:port, and its port is no number from 1 to 65535"
-    return ("127.0.0.1" if host.lower() == "localhost" else host), int(port), ""
+    return ("127.0.0.1" if host.lower() == "localhost" else host), int(digits), ""
 
 
-LISTEN_HOST, LISTEN_PORT, LISTEN_FAULT = read_listen(LISTEN)
-if not LISTEN_FAULT:
-    LISTEN = f"{LISTEN_HOST}:{LISTEN_PORT}"        # as it is opened, asked for and printed
 LISTEN_FIX = "give AGENTROUTE_LISTEN as host:port, a loopback host and a port from 1 to 65535"
 
 
@@ -242,42 +128,59 @@ def server_of(url: str) -> tuple:
     return scheme, (u.hostname or "").lower(), port or (443 if scheme == "https" else 80)
 
 
-# Each server gets one semaphore, sized by the smallest max_concurrency its endpoint providers
-# declare (a misdeclared entry's value counts as well, and a value that is itself wrong counts
-# as 1); a server none of whose providers declares one is 1 (the harness's default under its
-# variable).
-SERVER_SIZES: dict = {}
-for _p in PROVIDERS.values():
-    if _p.kind == "endpoint" and isinstance(_p.entry.get("url"), str):
-        _k = server_of(_p.url)
-        if "max_concurrency" in _p.entry:
-            _n = count_of(_p.entry["max_concurrency"]) or 1
-            SERVER_SIZES[_k] = min(SERVER_SIZES.get(_k, _n), _n)
-for _p in PROVIDERS.values():
-    if _p.kind == "endpoint" and isinstance(_p.entry.get("url"), str):
-        SERVER_SIZES.setdefault(server_of(_p.url), LOCAL_CONCURRENCY if TABLE.harness else 1)
-SERVER_SEMS = {_k: threading.BoundedSemaphore(_n) for _k, _n in SERVER_SIZES.items()}
+class Router:
+    """One invocation's settings, providers and shared admission limits."""
+    def __init__(self, environ):
+        self.settings = route_config.settings(environ, warn=lambda text: print(text, file=sys.stderr))
+        self.host, self.port, self.fault = read_listen(self.settings.listen)
+        self.listen = self.settings.listen if self.fault else f"{self.host}:{self.port}"
+        self.table = agents_providers.load(env=environ)
+        self.providers = self.table.providers
+        # Each server uses the smallest declared limit, including misdeclared
+        # endpoints. No declaration means one, or the harness's own default.
+        fallback = self.settings.local_concurrency if self.table.harness else 1
+        sizes = {}
+        for provider in self.providers.values():
+            if provider.kind != "endpoint" or not isinstance(provider.entry.get("url"), str):
+                continue
+            key = server_of(provider.url)
+            current = sizes.setdefault(key, None)
+            if "max_concurrency" in provider.entry:
+                limit = count_of(provider.entry["max_concurrency"]) or 1
+                sizes[key] = min(current or limit, limit)
+        self.sizes = {key: limit or fallback for key, limit in sizes.items()}
+        self.sems = {key: threading.BoundedSemaphore(n) for key, n in self.sizes.items()}
+
+
+runtime: Router
+
+
+def configure(environ=None) -> Router:
+    """Install the process's router before creating its server or checking it."""
+    global runtime
+    runtime = Router(dict(os.environ if environ is None else environ))
+    return runtime
 
 
 def limits_of(p) -> tuple:
     """(default effort, max effort, max_tokens): the provider's own where it declares one,
     else the harness's under its variable, else None: a limit not declared is not applied."""
-    e, h = p.entry, TABLE.harness
-    d = e.get("default_effort") or (LOCAL_DEFAULT_EFFORT if h else "") or None
-    m = e.get("max_effort") or (LOCAL_MAX_EFFORT if h else "") or None
+    e, h = p.entry, runtime.table.harness
+    d = e.get("default_effort") or (runtime.settings.local_default_effort if h else "") or None
+    m = e.get("max_effort") or (runtime.settings.local_max_effort if h else "") or None
     if "max_output_tokens" in e:
         mt = count_of(e["max_output_tokens"])
     else:
-        mt = LOCAL_MAX_TOKENS if h and LOCAL_MAX_TOKENS > 0 else None
+        mt = runtime.settings.local_max_tokens if h and runtime.settings.local_max_tokens > 0 else None
     return d, m, mt
 
 
 def sem_of(p):
-    return SERVER_SEMS.get(server_of(p.url)) or threading.BoundedSemaphore(1)
+    return runtime.sems.get(server_of(p.url)) or threading.BoundedSemaphore(1)
 
 
 def concurrency_of(p) -> int:
-    return SERVER_SIZES.get(server_of(p.url), 1)
+    return runtime.sizes.get(server_of(p.url), 1)
 
 
 def put_headers(h: dict, extra: dict) -> dict:
@@ -320,25 +223,25 @@ def resolve_local(model):
         return None
 
     def default(m):
-        d = TABLE.default()
+        d = runtime.table.default()
         return (d, m or d.model) if d else (NO_DEFAULT, model)
     if model.startswith("local/"):
         rest = model[len("local/"):]
         head, _, tail = rest.partition("/")
         if head == "default":
             return default(tail)
-        if head in PROVIDERS:
-            return PROVIDERS[head], (tail or PROVIDERS[head].model)
-        if tail and rest not in LOCAL_MODELS:
+        if head in runtime.providers:
+            return runtime.providers[head], (tail or runtime.providers[head].model)
+        if tail and rest not in runtime.settings.local_models:
             # local/<name>/<rest> with <name> undeclared names a provider that is not there,
             # whatever <rest> holds (R20), unless the whole rest is a listed local model (R23)
             return UNKNOWN_BACKEND, head
-        if ":" in rest or rest in LOCAL_MODELS:
+        if ":" in rest or rest in runtime.settings.local_models:
             return default(rest)
         # An undeclared provider name is a MISTAKE, not a request for the default. Silently
         # serving the default here made a whole measurement run report the wrong model.
         return UNKNOWN_BACKEND, head
-    if model in LOCAL_MODELS:
+    if model in runtime.settings.local_models:
         return default(model)
     # A colon means a tag -- but a Claude model id may carry a colon too (a Bedrock-form id
     # ending in a version, or ":beta"), so a name holding "claude" or "anthropic" wins.
@@ -349,9 +252,9 @@ def resolve_local(model):
 
 def no_default_why() -> str:
     """Why no endpoint provider is the local default, in words."""
-    if not TABLE.local_default:
+    if not runtime.table.local_default:
         return "local_default is not set"
-    return f"local_default names {TABLE.local_default!r}, which is not a declared provider of kind endpoint"
+    return f"local_default names {runtime.table.local_default!r}, which is not a declared provider of kind endpoint"
 
 
 def text_of(content) -> str:
@@ -375,7 +278,7 @@ def adjust_local_body(body: dict, backend_model: str, fold_system: bool = False,
         keep = []
         for m in body["messages"]:
             is_sys = isinstance(m, dict) and m.get("role") == "system"
-            if is_sys and LOCAL_STRIP_TOKEN_REMINDER and REMINDER_RE.match(text_of(m.get("content"))):
+            if is_sys and runtime.settings.local_strip_token_reminder and REMINDER_RE.match(text_of(m.get("content"))):
                 stripped += 1
             elif is_sys and fold_system:
                 # Fold into the top-level system array: position is lost, content is kept.
@@ -451,11 +354,11 @@ def shape(body) -> dict:
 # --------------------------------------------------------------------------- ledger
 def write_ledger(rec: dict) -> None:
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(STATE_DIR, 0o700)
+        runtime.settings.state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(runtime.settings.state_dir, 0o700)
         line = (json.dumps(rec, separators=(",", ":")) + "\n").encode()
         with LOG_LOCK:
-            fd = os.open(LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            fd = os.open(runtime.settings.log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(fd, line)
             finally:
@@ -589,12 +492,12 @@ def why_of(exc) -> str:
 def dial(scheme: str, host: str, port: int):
     """The connection object, to these parts and no other; nothing is sent here."""
     if scheme == "https":
-        return http.client.HTTPSConnection(host, port, timeout=TIMEOUT_S, context=ssl.create_default_context())
-    return http.client.HTTPConnection(host, port, timeout=TIMEOUT_S)
+        return http.client.HTTPSConnection(host, port, timeout=runtime.settings.timeout_s, context=ssl.create_default_context())
+    return http.client.HTTPConnection(host, port, timeout=runtime.settings.timeout_s)
 
 
 def connect(to):
-    """(a connection to a server, the parts of its address). `to` is UPSTREAM, whose parts
+    """(a connection to a server, the parts of its address). `to` is runtime.settings.upstream, whose parts
     read_upstream gave, or a table entry's url, whose port agents_providers.port_of alone reads.
     An upstream with a fault, or a url whose port that reader refuses, raises ValueError: it is
     never dialled."""
@@ -694,18 +597,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         hit = resolve_local(body.get("model")) if isinstance(body, dict) else None
         if hit and hit[0] in (UNKNOWN_BACKEND, NO_DEFAULT):
             if hit[0] is UNKNOWN_BACKEND:
-                declared = ", ".join(sorted(PROVIDERS)) or "none"
+                declared = ", ".join(sorted(runtime.providers)) or "none"
                 msg = (f"agentroute: no provider named {hit[1]!r}. Declared: {declared}. "
-                       f"Declare it under providers in {TABLE.source}, then restart the router.")
+                       f"Declare it under providers in {runtime.table.source}, then restart the router.")
                 if "/" in body["model"][len("local/"):]:
                     msg += (" To send a model id that holds a slash to the default provider, "
                             "name it local/default/<model id>.")
                 route_name, backend = "local-unknown-backend", hit[1]
             else:
                 msg = (f"agentroute: {hit[1]!r} goes to the provider local_default names, and "
-                       f"{no_default_why()}. Write {agents_providers.two_lines(TABLE)}, "
+                       f"{no_default_why()}. Write {agents_providers.two_lines(runtime.table)}, "
                        "then restart the router.")
-                route_name, backend = "local-no-default", TABLE.local_default
+                route_name, backend = "local-no-default", runtime.table.local_default
             self._send_json(404, {"type": "error", "error": {"type": "not_found_error", "message": msg}})
             rec.update({"route": route_name, "status": 404, "model_in": body.get("model"),
                         "backend": backend, "error": msg, "wall_s": round(time.time() - t0, 3)})
@@ -756,7 +659,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if isinstance(body, dict):
             rec["model_in"] = rec["model_out"] = body.get("model")
             rec.update(shape(body))
-        if UPSTREAM.path and not self.path.startswith("/"):
+        if runtime.settings.upstream.path and not self.path.startswith("/"):
             # joined to the upstream's path, such a target would reach outside it
             msg = "agentroute: a request target must open with / where the upstream's url carries a path"
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
@@ -764,7 +667,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "wall_s": round(time.time() - t0, 3)})
             write_ledger(rec)
             return
-        self._relay(UPSTREAM, UPSTREAM.path + self.path, raw if self.command == "POST" else None, body, rec, t0,
+        self._relay(runtime.settings.upstream, runtime.settings.upstream.path + self.path, raw if self.command == "POST" else None, body, rec, t0,
                     self._upstream_headers)
 
     # ---- header policies
@@ -797,7 +700,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _keep_alive(self, responded, gone, committed, conn):
         try:
-            if responded.wait(PING_AFTER_S):
+            if responded.wait(runtime.settings.ping_after_s):
                 return
             self.send_response(200)
             self.send_header("content-type", "text/event-stream; charset=utf-8")
@@ -806,7 +709,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("connection", "close")
             self.end_headers()
             committed["yes"] = True
-            while not responded.wait(PING_EVERY_S):
+            while not responded.wait(runtime.settings.ping_every_s):
                 self._chunk(b'event: ping\ndata: {"type": "ping"}\n\n')
                 committed["pings"] += 1
         except OSError:
@@ -820,7 +723,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     pass
 
     def _relay(self, to, path: str, raw, body, rec: dict, t0: float, hdr_fn, sem=None, secrets=()) -> None:
-        """to: what connect takes, UPSTREAM or the entry's url.
+        """to: what connect takes, runtime.settings.upstream or the entry's url.
         sem: the semaphore a local request waits on; None (upstream) waits on nothing.
         secrets: the entry's credentials, hidden in every answer and row of the server's the router writes."""
         streaming = isinstance(body, dict) and body.get("stream") is True and self.command == "POST"
@@ -848,7 +751,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 conn, u = connect(to)
                 conn.request(self.command, path, body=raw, headers=hdr_fn(u.netloc, raw))
-                if streaming and PING_AFTER_S > 0:
+                if streaming and runtime.settings.ping_after_s > 0:
                     pt = threading.Thread(target=self._keep_alive,
                                           args=(responded, gone, committed, conn), daemon=True)
                     pt.start()
@@ -1008,7 +911,7 @@ def check(as_json: bool = False, t=None) -> int:
     a failed probe is fail (exit 1); ok/warn pass (exit 0).
     as_json: the same probes and exit, printed as one object {"ok", "rows": [{state, what,
     detail}]} (packet ak7), the doctor read's source. The router's row alone may carry
-    "not_started": true, where nothing answers a connect on LISTEN (row ak7b-router-note).
+    "not_started": true, where nothing answers a connect on runtime.listen (row ak7b-router-note).
     """
     if t is None:
         t = agents_cli.make_term({"json_mode": as_json})
@@ -1021,37 +924,37 @@ def check(as_json: bool = False, t=None) -> int:
 
     # 1. router
     try:
-        if LISTEN_FAULT:
-            row("fail", "router", f"the router cannot listen: AGENTROUTE_LISTEN {LISTEN_FAULT}", LISTEN_FIX)
-        elif not LISTEN_PORT:
-            row("fail", "router", f"AGENTROUTE_LISTEN is {LISTEN}: port 0 is the system's choice, "
+        if runtime.fault:
+            row("fail", "router", f"the router cannot listen: AGENTROUTE_LISTEN {runtime.fault}", LISTEN_FIX)
+        elif not runtime.port:
+            row("fail", "router", f"AGENTROUTE_LISTEN is {runtime.listen}: port 0 is the system's choice, "
                 "so there is no router here to ask", LISTEN_FIX)
         else:
-            st, _ = _ask(dial("http", LISTEN_HOST, LISTEN_PORT), LISTEN, "/api/hello", 2.0, "HEAD")
-            row("ok" if st == 200 else "fail", "router", f"http://{LISTEN} answered {st}",
-                "" if st == 200 else "agentroute --serve")
+            st, _ = _ask(dial("http", runtime.host, runtime.port), runtime.listen, "/api/hello", 2.0, "HEAD")
+            row("ok" if st == 200 else "fail", "router", f"http://{runtime.listen} answered {st}",
+                "" if st == 200 else "agentik agents route --serve")
     except (TimeoutError, socket.timeout) as exc:
-        row("unknown", "router", f"http://{LISTEN} {why_of(exc)}", "agentroute --serve")
+        row("unknown", "router", f"http://{runtime.listen} {why_of(exc)}", "agentik agents route --serve")
     except (OSError, http.client.HTTPException) as exc:
-        row("fail", "router", f"http://{LISTEN} not answering ({why_of(exc)}); start with `agentroute --serve`",
-            "agentroute --serve",
+        row("fail", "router", f"http://{runtime.listen} not answering ({why_of(exc)}); start with `agentik agents route --serve`",
+            "agentik agents route --serve",
             **({"not_started": True} if isinstance(exc, ConnectionRefusedError) else {}))
     except ValueError as exc:                       # the resolver's, for a name with an empty or a long label
-        row("fail", "router", f"--check cannot reach http://{LISTEN}: {why_of(exc)}", LISTEN_FIX)
+        row("fail", "router", f"--check cannot reach http://{runtime.listen}: {why_of(exc)}", LISTEN_FIX)
     # 2. upstream reachability (no credential is sent; any HTTP answer proves the path)
-    shown = UPSTREAM.shown
+    shown = runtime.settings.upstream.shown
     try:
-        if UPSTREAM.extra:
+        if runtime.settings.upstream.extra:
             row("fail", "upstream", "AGENTROUTE_UPSTREAM carries a query or a fragment; "
                 "give it as scheme://host[:port][/path]")
-        elif UPSTREAM.fault:                        # connect refuses it as well: nothing is dialled
-            row("fail", "upstream", f"the router cannot reach its upstream: AGENTROUTE_UPSTREAM {UPSTREAM.fault}", UPSTREAM_FIX)
+        elif runtime.settings.upstream.fault:                        # connect refuses it as well: nothing is dialled
+            row("fail", "upstream", f"the router cannot reach its upstream: AGENTROUTE_UPSTREAM {runtime.settings.upstream.fault}", UPSTREAM_FIX)
         else:
-            conn, u = connect(UPSTREAM)
+            conn, u = connect(runtime.settings.upstream)
             st, _ = _ask(conn, u.netloc, u.path + "/api/hello", 5.0, "HEAD")
             row("ok", "upstream", f"{shown} reachable (HEAD /api/hello status {st})")
-            if UPSTREAM.path.lower().endswith("/v1"):
-                row("warn", "upstream", v1_words(shown, UPSTREAM.path))
+            if runtime.settings.upstream.path.lower().endswith("/v1"):
+                row("warn", "upstream", v1_words(shown, runtime.settings.upstream.path))
     except (TimeoutError, socket.timeout) as exc:
         row("unknown", "upstream", f"{shown} {why_of(exc)}")
     except OSError as exc:
@@ -1061,33 +964,33 @@ def check(as_json: bool = False, t=None) -> int:
     except http.client.HTTPException as exc:
         row("fail", "upstream", f"{shown} gave no HTTP answer ({why_of(exc)})")
     # 3. the provider table, the retired inputs, the local default
-    if TABLE.fault:
-        f = TABLE.fault
+    if runtime.table.fault:
+        f = runtime.table.fault
         row("fail", "providers", f"{f.place()}: {f.why}",
             "fix the file, then restart the router" if f.path else
             "run the router as the account whose home holds the user file, with HOME unset or that home")
-    elif TABLE.harness:
+    elif runtime.table.harness:
         row("ok", "providers", "read from AGENTROUTE_BACKENDS, the test harness's override; no file is read")
     else:
-        row("ok", "providers", f"{len(PROVIDERS)} declared in {TABLE.path}")
+        row("ok", "providers", f"{len(runtime.providers)} declared in {runtime.table.path}")
     old = agents_providers.retired()
     if old:
         row("warn", "retired", f"{', '.join(old)} {'is' if len(old) == 1 else 'are'} not read; the router "
             f"reads the provider table: providers and local_default in "
-            f"{TABLE.path or agents_providers.USER_FILE_WORDS}",
+            f"{runtime.table.path or agents_providers.USER_FILE_WORDS}",
             "remove them, and declare providers in the user file")
-    if not TABLE.fault:
-        d = TABLE.default()
+    if not runtime.table.fault:
+        d = runtime.table.default()
         if d is None:
             row("fail", "local default", f"{no_default_why()}, so local/default is refused; write "
-                f"{agents_providers.two_lines(TABLE)}", "declare a provider and name it in local_default")
+                f"{agents_providers.two_lines(runtime.table)}", "declare a provider and name it in local_default")
         else:
             row("ok", "local default", f"local_default names {d.name}: local/default goes there")
     # 4. every provider: its limits, its model list, its model
-    for name, p in PROVIDERS.items():
+    for name, p in runtime.providers.items():
         label = f"provider {name}"
-        bad = "fail" if name == TABLE.local_default else "warn"   # only the default gates a session
-        unk = "unknown" if name == TABLE.local_default else "warn"
+        bad = "fail" if name == runtime.table.local_default else "warn"   # only the default gates a session
+        unk = "unknown" if name == runtime.table.local_default else "warn"
         if p.faults:
             row(bad, label, p.words(), "fix the entry, then restart the router")
             continue
@@ -1115,7 +1018,7 @@ def check(as_json: bool = False, t=None) -> int:
             row(unk, label, f"could not list models at {shown_url(lu)}: {why_of(exc)}")
             continue
         except (OSError, ValueError, http.client.HTTPException) as exc:
-            opt = "" if name == TABLE.local_default else f" (optional provider; local/{name} returns 502 until up)"
+            opt = "" if name == runtime.table.local_default else f" (optional provider; local/{name} returns 502 until up)"
             row(bad, label, f"{shown_url(lu)} unreachable ({why_of(exc)}){opt}")
             continue
         hint = "" if mu else "; name the entry's models_url where this server lists its models"
@@ -1136,17 +1039,17 @@ def check(as_json: bool = False, t=None) -> int:
             continue
         listed = hide(", ".join(sorted(str(n) for n in names if n)), p.secrets())   # R8: a list may echo the key
         row("ok", label, f"Messages API server at {url}, models listed at {lu}: {listed[:80]}")
-        want = {p.model} | (LOCAL_MODELS if name == TABLE.local_default else set())
+        want = {p.model} | (runtime.settings.local_models if name == runtime.table.local_default else set())
         missing = sorted(w for w in want if w not in names)
         row(bad if missing else "ok", "model",
             f"missing on {name}: {', '.join(missing)}" if missing
             else f"{', '.join(sorted(want))} present on {name}",
             fix="load the missing model on the provider's server" if missing else "")
     # 5. policy summary
-    row("ok", "local policy", f"strip_reminder={'on' if LOCAL_STRIP_TOKEN_REMINDER else 'off'}; "
-                              f"providers={', '.join(PROVIDERS) or 'none'}; "
-                              f"local_default={TABLE.local_default or 'none'}")
-    row("ok", "ledger", str(LOG_PATH))
+    row("ok", "local policy", f"strip_reminder={'on' if runtime.settings.local_strip_token_reminder else 'off'}; "
+                              f"providers={', '.join(runtime.providers) or 'none'}; "
+                              f"local_default={runtime.table.local_default or 'none'}")
+    row("ok", "ledger", str(runtime.settings.log))
     rc = term.grade_exit([s for s, _, _, _ in rows])
     if as_json:
         agents_cli.emit_json(t, {
@@ -1178,29 +1081,29 @@ def check(as_json: bool = False, t=None) -> int:
 def serve(t=None) -> int:
     if t is None:
         t = agents_cli.make_term()
-    if LISTEN_FAULT:
-        agents_cli.refuse(t, label="listen", thing="AGENTROUTE_LISTEN", state=LISTEN_FAULT,
+    if runtime.fault:
+        agents_cli.refuse(t, label="listen", thing="AGENTROUTE_LISTEN", state=runtime.fault,
                           why="the router opens one loopback host and port", fix=LISTEN_FIX)
         return 2
-    if LISTEN_HOST != "127.0.0.1":
-        agents_cli.refuse(t, label="listen", thing=LISTEN_HOST, state="is not 127.0.0.1",
+    if runtime.host != "127.0.0.1":
+        agents_cli.refuse(t, label="listen", thing=runtime.host, state="is not 127.0.0.1",
                           why="this router relays the seat credential and stays on loopback, at 127.0.0.1 alone")
         return 2
-    if UPSTREAM.extra:
+    if runtime.settings.upstream.extra:
         agents_cli.refuse(t, label="upstream", thing="AGENTROUTE_UPSTREAM", state="carries a query or a fragment",
                           why="the router asks for the url's path followed by each request's own path and query",
                           fix="give AGENTROUTE_UPSTREAM as scheme://host[:port][/path]")
         return 2
-    if TABLE.fault:
-        f = TABLE.fault
+    if runtime.table.fault:
+        f = runtime.table.fault
         agents_cli.refuse(t, label="providers", thing=f.place(), state=f.why,
                           why="a fault of the user file stops the router",
                           fix="fix the file, then start the router")
         return 2
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(STATE_DIR, 0o700)
-    srv = Server((LISTEN_HOST, LISTEN_PORT), Handler)
-    (STATE_DIR / "agentroute.pid").write_text(str(os.getpid()))
+    runtime.settings.state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(runtime.settings.state_dir, 0o700)
+    srv = Server((runtime.host, runtime.port), Handler)
+    (runtime.settings.state_dir / "agentroute.pid").write_text(str(os.getpid()))
 
     def stop(*_):
         threading.Thread(target=srv.shutdown, daemon=True).start()
@@ -1208,14 +1111,14 @@ def serve(t=None) -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
-        summary = ", ".join(f"{n}: {shown_url(p.url)} {p.model}" for n, p in PROVIDERS.items())
-        to = UPSTREAM.shown or f"refused (AGENTROUTE_UPSTREAM {UPSTREAM.fault})"
-        print(f"agentroute {VERSION} on http://{LISTEN}  upstream={to}  providers={{{summary}}}  ledger={LOG_PATH}", flush=True)
+        summary = ", ".join(f"{n}: {shown_url(p.url)} {p.model}" for n, p in runtime.providers.items())
+        to = runtime.settings.upstream.shown or f"refused (AGENTROUTE_UPSTREAM {runtime.settings.upstream.fault})"
+        print(f"agentroute {VERSION} on http://{runtime.listen}  upstream={to}  providers={{{summary}}}  ledger={runtime.settings.log}", flush=True)
         srv.serve_forever()
     finally:
         srv.server_close()
         try:
-            (STATE_DIR / "agentroute.pid").unlink()
+            (runtime.settings.state_dir / "agentroute.pid").unlink()
         except OSError:
             pass
     return 0
@@ -1261,25 +1164,27 @@ def main(argv=None) -> int:
     as_json = bool(a.json or flags.get("json_mode"))
     if as_json and not a.check:
         ap.error("--json goes with --check")
+    if a.check or a.local_default or a.serve:
+        configure()
     if a.check:
         return check(as_json, t=t)
     if a.local_default:
-        d = TABLE.default() if not TABLE.fault else None
+        d = runtime.table.default() if not runtime.table.fault else None
         if d is not None and d.faults:
             # R19: the launcher's refusal does not rest on a preflight a variable skips
             agents_cli.refuse(t, label="local default", thing=f"local_default: {d.name}",
                               state=d.words(), why="a misdeclared provider is never served",
-                              fix=f"fix the entry {d.name} in {TABLE.source}")
+                              fix=f"fix the entry {d.name} in {runtime.table.source}")
             return 1
         if d is not None:
             t.out.write(d.name)
             t.flush()
             return 0
-        why = (f"{TABLE.fault.place()}: "
-               f"{TABLE.fault.why}") if TABLE.fault else no_default_why()
+        why = (f"{runtime.table.fault.place()}: "
+               f"{runtime.table.fault.why}") if runtime.table.fault else no_default_why()
         agents_cli.refuse(t, label="local default", thing="local/default", state=why,
                           why="a local request goes to the provider local_default names",
-                          fix=f"write {agents_providers.two_lines(TABLE)}")
+                          fix=f"write {agents_providers.two_lines(runtime.table)}")
         return 1
     if a.serve:
         return serve(t=t)

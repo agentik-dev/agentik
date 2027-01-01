@@ -22,12 +22,26 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_ux12_verbs as U  # noqa: E402
+from _timing import scaled  # noqa: E402
 
 LIB, PY = U.LIB, U.PY
 sys.path.insert(0, LIB)
 SESSION = "s-made-up"
 VERBS = (["fanout", "status"], ["fanout", "status", "--all"], ["fanout", "status", "--json"],
          ["fanout", "status", "--all", "--json"])
+
+
+class SharedEntryTest(unittest.TestCase):
+    def test_broken_pipe_closes_the_extra_descriptor(self):
+        import agents_common
+        stdout = mock.Mock()
+        stdout.fileno.return_value = 1
+        stdout.flush.side_effect = BrokenPipeError()
+        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(os, "open", return_value=77), \
+                mock.patch.object(os, "dup2") as dup, mock.patch.object(os, "close") as close:
+            self.assertEqual(agents_common.closed_pipe(lambda: 0), 141)
+        dup.assert_called_once_with(77, 1)
+        close.assert_called_once_with(77)
 
 
 class Lane(U.Home):
@@ -65,7 +79,7 @@ class Lane(U.Home):
     def devnull(self, argv):
         """argv's own code, its stdout the null device."""
         return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              env=self.env, cwd=self.home, timeout=60).returncode
+                              env=self.env, cwd=self.home, timeout=scaled(60)).returncode
 
     def one_byte(self, argv):
         """argv's stdout a pipe whose reader takes one byte and leaves: (rc, stderr)."""
@@ -74,7 +88,7 @@ class Lane(U.Home):
                              cwd=self.home)
         first = p.stdout.read(1)
         p.stdout.close()
-        rc = p.wait(timeout=60)
+        rc = p.wait(timeout=scaled(60))
         err.seek(0)
         text = err.read().decode()
         err.close()

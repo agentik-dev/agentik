@@ -75,6 +75,8 @@ def _repo_and_worktree(tmp_path):
     repo, tree = tmp_path / "main", tmp_path / "tree"
     repo.mkdir()
     _git("init", "-q", cwd=repo)
+    _git("config", "maintenance.auto", "false", cwd=repo)  # no background repack while cloned
+    _git("config", "gc.auto", "0", cwd=repo)
     _git("commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
     _git("worktree", "add", "-q", "-b", "side", str(tree), cwd=repo)
     return repo, tree

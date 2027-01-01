@@ -85,7 +85,7 @@ func TestAR23_StopOutsideSitting(t *testing.T) {
 	if w := ar23Written(t, env); len(w) != 0 {
 		t.Fatalf("Stop outside a sitting wrote %v", w)
 	}
-	path := statePath(env, "s23")
+	path := statePath(env, "s23", OS{}.Exists)
 	old := startJSON("abc", 0)
 	if err := (OS{}).WriteFile(path, old); err != nil {
 		t.Fatal(err)
@@ -155,7 +155,7 @@ func TestAR23_StartOutsideSitting(t *testing.T) {
 	if got := ar23Hook(t, "SessionStart", repo, env); got != "{}" {
 		t.Fatalf("SessionStart in a sitting = %s, want {}", got)
 	}
-	if w := ar23Written(t, env); len(w) != 1 || w[0] != statePath(env, "s23") {
-		t.Fatalf("SessionStart in a sitting wrote %v, want only %s", w, statePath(env, "s23"))
+	if w := ar23Written(t, env); len(w) != 1 || w[0] != statePath(env, "s23", OS{}.Exists) {
+		t.Fatalf("SessionStart in a sitting wrote %v, want only %s", w, statePath(env, "s23", OS{}.Exists))
 	}
 }

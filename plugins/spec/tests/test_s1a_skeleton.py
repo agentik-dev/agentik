@@ -98,7 +98,7 @@ class Home(unittest.TestCase):
         env = dict(self.env, **more)
         return subprocess.run([exe] + list(argv), env=env, cwd=self.home, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=60)
+                              universal_newlines=True, timeout=scaled(60))
 
     def files(self, root=None):
         root = self.home if root is None else root
@@ -236,7 +236,7 @@ class Row2Describe(Home):
         # review 1 N3: an audit hook names any process the verb would start
         p = subprocess.run([sys.executable, "-B", "-I", "-c", AUDIT, LIB], env=self.env,
                            cwd=self.home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(60))
         self.assertEqual((p.returncode, p.stderr), (0, ""))
         self.assertEqual(json.loads(p.stdout)["schema"], "agentik.describe/1")
 
@@ -381,7 +381,7 @@ class Row4Install(Home):
         prefix = os.path.join(self.tmp, "pfx")
         p = subprocess.run(["make", "-s", "install", "PREFIX=" + prefix, "PY=" + sys.executable],
                            cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=scaled(60))
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertIn("install: refused", p.stderr)
         self.assertFalse(os.path.exists(prefix))
@@ -427,7 +427,7 @@ class Stamp(Home):
         return subprocess.run(["make", "-s", "stamp", "PY=" + sys.executable] + list(more),
                               cwd=self.repo, env=self.genv, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=60)
+                              universal_newlines=True, timeout=scaled(60))
 
     def changed_lines(self):
         diff = self.git("diff", "-U0", "HEAD")

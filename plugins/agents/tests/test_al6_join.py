@@ -23,6 +23,7 @@ from apilane import cli, config, paths  # noqa: E402
 # al17 B1: this suite's jobs sit under the floors and test the pool and the ceilings at the
 # pin's sums, so the floors are zero here; tests/test_al17_lane_budgets.py tests them.
 from apilane import types as _floors  # noqa: E402
+from _timing import scaled  # noqa: E402
 _floors.FLOORS.update(dict.fromkeys(_floors.FLOORS, 0.0))
 
 OFF = ('agentik agents fanout: the API lane is off on this machine. To turn it on, add "api:" '
@@ -72,7 +73,7 @@ def user_temp():
     if got.returncode != 0 or not root or not os.path.isdir(root):
         return None
     real = wall._canon(root)
-    if any(real == d or real.startswith(d + "/") for d in wall._DENIED):
+    if wall.denied_root(real):
         return None
     return real
 
@@ -681,7 +682,7 @@ class EndToEndTest(Lane):
                 rows = report.rows(self.roots)
             finally:
                 self.let_go()
-                th.join(120)
+                th.join(scaled(120))
         self.assertTrue(held, err.getvalue())
         self.assertFalse(th.is_alive())
         self.assertEqual(box.get("rc"), 0, err.getvalue())
@@ -759,7 +760,7 @@ class KillTest(Lane):
         finally:
             if child.poll() is None:
                 os.kill(child.pid, signal.SIGKILL)
-            child.wait(30)
+            child.wait(scaled(30))
         self.assertTrue(reserved, child.stderr.read().decode())
         child.stderr.close()
         self.assertEqual(child.returncode, -signal.SIGKILL)

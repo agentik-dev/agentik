@@ -36,6 +36,7 @@ import secrets
 import subprocess
 
 from . import adrlog, format2, recover
+from . import common
 from .common import Refusal, commit_texts, read_text, records_of
 from .ledger import display, format_of, where
 
@@ -47,8 +48,9 @@ LOG_KIND, DRAFT_KIND = "log", "draft"
 # R3, from gatesconfirm (eg5 R1 check 1, R8, R13): an agent's variables and process names
 SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
 AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")
-# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets
-OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets;
+# s2-session-owner-tmpdir: Claude Code's temp folder, which the owner's login shell exports
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR", "CODEX_HOME")
 AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")
 PS = "/bin/ps"                              # by full path: no PATH entry chooses it
 WALL = 10.0                                 # seconds for the one ps call
@@ -117,7 +119,7 @@ def _ledger(target, cwd):
         text = read_text(path)
     except Refusal:
         raise Refusal("accept: %s: no ledger at %s; nothing written"
-                      % (target.word, target.ledger))
+                      % (target.word, target.ledger)) from None
     if format_of(text) != format2.FORMAT:
         raise Refusal("accept: %s: %s is format 1, and the batch form accepts the drafts of "
                       "format-2 ledgers alone; nothing written" % (target.word, target.ledger))
@@ -129,7 +131,7 @@ def _ledger(target, cwd):
 
 
 def _home(path):
-    """The real path of the records folder whose `.new.lock` `format2._lock` takes."""
+    """The real path of the records folder whose `.new.lock` `format2.write_lock` takes."""
     return os.path.realpath(records_of(os.path.dirname(os.path.abspath(path)), VERB,
                                        write=True))
 
@@ -172,12 +174,12 @@ def _plan(resolved, date):
     for target, path, _home_ in resolved:
         try:
             format2.main_tree_only(path, VERB)
-            format2._sound(path, VERB)
+            format2.require_sound(path, VERB)
             batch = format2.Batch(path, target.numbers, VERB, date)
         except Refusal as exc:
             said = str(exc)
             said = said[len(VERB) + 2:] if said.startswith(VERB + ": ") else said
-            raise Refusal("%s: %s: %s" % (VERB, target.word, said))
+            raise Refusal("%s: %s: %s" % (VERB, target.word, said)) from exc
         if batch.refusals:
             raise Refusal("accept: %s: %s Nothing written." % (target.word,
                                                                " ".join(batch.refusals)))
@@ -205,11 +207,11 @@ def digest(planned):
                 data = handle.read()
         except FileNotFoundError:
             if kind != LOG_KIND:
-                raise Refusal("accept: %s is gone; nothing written" % display(path))
+                raise Refusal("accept: %s is gone; nothing written" % display(path)) from None
             data = None
         except OSError as exc:
             raise Refusal("accept: %s cannot be read (%s); nothing written"
-                          % (display(path), exc.strerror or exc))
+                          % (display(path), exc.strerror or exc)) from exc
         h.update(("%s %s %s\n" % (kind, real, "-" if data is None else len(data)))
                  .encode("utf-8"))
         h.update(data or b"")
@@ -221,16 +223,15 @@ def _show(planned, out, err):
     for target, path, batch in planned:
         out.write("ledger %s (%s)\n" % (target.ledger, target.word))
         format2.preview(path, batch, format2.vocabulary(path), out)
-        format2._warn(err, VERB, format2.preference_warnings(path, format2._batch_adrs(batch),
+        format2.warn(err, VERB, format2.preference_warnings(path, format2.batch_adrs(batch),
                                                              VERB))
 
 
 def cmd_accept_batch(args, out, err):
     """R1, R2: the batch form of `accept`."""
-    from .ask import today
     targets = _targets(args)
     resolved = _resolved(targets, os.getcwd())
-    date = today()
+    date = common.today_iso()
     planned = _plan(resolved, date)
     _show(planned, out, err)
     previewed = digest(planned)
@@ -257,7 +258,7 @@ def cmd_accept_batch(args, out, err):
 def _lock_all(resolved, err, stack):
     """R5: every ledger's `_lock`, taken in the real-path order of the records folders."""
     for _target, path, _home_ in sorted(resolved, key=lambda found: found[2]):
-        stack.enter_context(format2._lock(path, VERB, err))
+        stack.enter_context(format2.write_lock(path, VERB, err))
 
 
 def _again(resolved, date, previewed):
@@ -277,7 +278,7 @@ def _write(planned, source, date, err, burn=None):
     first ledger names those written and those not. [(path, batch, staged, warnings)]."""
     made = []
     for target, path, batch in planned:
-        warnings = format2.preference_warnings(path, format2._batch_adrs(batch), VERB)
+        warnings = format2.preference_warnings(path, format2.batch_adrs(batch), VERB)
         texts, staged = format2.accepted_texts(path, batch, source, date)
         made.append((target, path, batch, texts, staged, warnings))
     written = []
@@ -285,16 +286,16 @@ def _write(planned, source, date, err, burn=None):
         drafts = [draft for _number, draft, _text, _parsed in batch.items]
         try:
             commit_texts(texts, journal=recover.path_of(_home(path)), removes=drafts,
-                         on_remove_error=format2._warn_unlink(VERB, err),
+                         on_remove_error=format2.warn_unlink(VERB, err),
                          on_commit=None if written else burn)
         except (Refusal, OSError) as exc:
             said = str(exc)
             said = said[len(VERB) + 2:] if said.startswith(VERB + ": ") else said
             if not written:
-                raise Refusal("accept: %s: %s; nothing written" % (target.ledger, said))
+                raise Refusal("accept: %s: %s; nothing written" % (target.ledger, said)) from exc
             raise Refusal("accept: wrote %s; not written: %s (%s: %s)" % (
                 ", ".join(t.ledger for t, _p, _b, _s, _w in written),
-                ", ".join(found[0].ledger for found in made[k:]), target.ledger, said))
+                ", ".join(found[0].ledger for found in made[k:]), target.ledger, said)) from exc
         written.append((target, path, batch, staged, warnings))
     return written
 
@@ -304,9 +305,9 @@ def _written(written, out, err):
     its warnings and the gate lists that hold its files."""
     from .render import gate_said
     for _target, path, batch, staged, warnings in written:
-        format2._said(out, VERB, path, staged)
+        format2.report_views(out, VERB, path, staged)
         format2.recorded(out, batch)
-        format2._warn(err, VERB, warnings)
+        format2.warn(err, VERB, warnings)
         gate_said(out, VERB, format2.list_gates(path, err, VERB, preferences=True))
 
 
@@ -363,13 +364,13 @@ def challenge(verb, rule, prompt, tail="nothing written"):
         raise Refusal("%s, and eg5 check 3 refuses this terminal (%s): a terminal multiplexer "
                       "(tmux), screen or an editor's terminal panel is no terminal session of a "
                       "person's own (spec 19.1): run the line in a plain terminal window; %s"
-                      % (rule, exc, tail))
+                      % (rule, exc, tail)) from exc
     except Attached as exc:
         raise Refusal("%s, and this terminal is not one of your own (%s): run the line in a "
-                      "terminal of your own; %s" % (rule, exc, tail))
+                      "terminal of your own; %s" % (rule, exc, tail)) from exc
     except OSError as exc:
         raise Refusal("%s, and there is no terminal to ask at (/dev/tty: %s): run the line "
-                      "in a terminal of your own; %s" % (rule, exc.strerror or exc, tail))
+                      "in a terminal of your own; %s" % (rule, exc.strerror or exc, tail)) from exc
     try:
         with term:
             code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
@@ -377,7 +378,7 @@ def challenge(verb, rule, prompt, tail="nothing written"):
             answer = term.readline(ANSWER_CAP)
     except OSError as exc:
         raise Refusal("%s: the terminal could not be read (%s); %s"
-                      % (verb, exc.strerror or exc, tail))
+                      % (verb, exc.strerror or exc, tail)) from exc
     if not answer:
         raise Refusal("%s: end of input at the terminal, and no code typed; %s" % (verb, tail))
     if not secrets.compare_digest(answer.strip(), code.encode("ascii")):
@@ -577,7 +578,8 @@ def open_tty():
 
 def agent_variable(env):
     """The first variable of an agent's families set in `env`, or None; every `CLAUDE_*`
-    name counts, one a later release adds included, except `CLAUDE_CONFIG_DIR`."""
+    name counts, one a later release adds included, except the exact names of `OWNER_NAMES`
+    (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_TMPDIR`)."""
     for key in sorted(env):
         if key in OWNER_NAMES:
             continue

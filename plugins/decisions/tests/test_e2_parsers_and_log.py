@@ -3,7 +3,7 @@ matter that a YAML reader reads as `format: 2` while `format_of` reads format 1 
 the guard of a verb that writes, naming the file and the line; the read guard is unchanged.
 R2 (n217 N14): a blank line in `decisions/log.jsonl` is skipped by every reader and is one
 problem of `render --check`. R3 (n280 N1, N4): both `next_number`s compare a number's length
-before they convert it, and `questions.parse` takes `migrate.MAX_DIGITS`. R4 (n280 N2):
+before they convert it, and `questions.parse` takes `syntax.MAX_DIGITS`. R4 (n280 N2):
 `expire` writes its temp file with `common.TEMP_PREFIX`. Temp homes and temp repos only; the
 fixture is the made-up spool daemon `spoold`."""
 
@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from decisions import adrlog, ask, common, expire, format2, ledger, migrate, questions
+from decisions import adrlog, ask, common, expire, format2, ledger, questions, syntax
 from decisions import selector
 from decisions.common import Refusal
 from tests.test_d45_format_guard import EMPTY, NEW, QUESTIONS, snapshot
@@ -299,11 +299,11 @@ class R3(D45Base):
 
     def test_r3_a_heading_of_4299_digits_counts(self):
         text = QUESTIONS.replace("## 8.", "## %s." % ("8" * 4299), 1)
-        self.assertEqual(migrate.MAX_DIGITS, 4299)
+        self.assertEqual(syntax.MAX_DIGITS, 4299)
         self.assertEqual(ask.next_number(ledger.parse(EMPTY), text, EMPTY), int("8" * 4299) + 1)
 
     def test_r3_parse_takes_the_bound_of_migrate(self):
-        with mock.patch.object(migrate, "MAX_DIGITS", 3):
+        with mock.patch.object(syntax, "MAX_DIGITS", 3):
             parsed = questions.parse(QUESTIONS.replace("## 8.", "## 1234.", 1))
         self.assertEqual(parsed.blocks, [])
         self.assertIn((3, "a question heading's number has 4 digits, more than the 3 a number "

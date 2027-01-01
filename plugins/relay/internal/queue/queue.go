@@ -43,7 +43,7 @@ type Row struct {
 	// MeasureSeconds is the measure's budget on main, defaults only (§3,
 	// §15; AR38 act 1): 60 to 14400 seconds, 0 unset. `--measure-seconds`
 	// outranks it; unset, night.DefaultMeasureSeconds.
-	MeasureSeconds int `yaml:"measure_seconds"`
+	MeasureSeconds int
 	// Harness is the verify line's harness as the queue names it (AR20
 	// act 2, ADV11-4): repo-relative paths the gate and the merge lay over
 	// the branch's tree as they are on main, and guard in the touch set;
@@ -371,7 +371,7 @@ func edges(r Row) []string {
 func (q *Queue) ExternalOf(r Row) []string {
 	var out []string
 	for _, id := range edges(r) {
-		if !q.Has(id) && !contains(out, id) {
+		if !q.Has(id) && !slices.Contains(out, id) {
 			out = append(out, id)
 		}
 	}
@@ -384,7 +384,7 @@ func (q *Queue) External() []string {
 	var out []string
 	for _, r := range q.Rows {
 		for _, id := range q.ExternalOf(r) {
-			if !contains(out, id) {
+			if !slices.Contains(out, id) {
 				out = append(out, id)
 			}
 		}
@@ -392,23 +392,26 @@ func (q *Queue) External() []string {
 	return out
 }
 
-func contains(ids []string, id string) bool {
-	for _, x := range ids {
-		if x == id {
-			return true
-		}
-	}
-	return false
-}
-
 // Order returns the rows' ids so that every row follows its in-queue
 // depends_on and base; among ready rows the queue's order wins. A cycle is
 // an error naming the rows on it.
 func (q *Queue) Order() ([]string, error) {
+	order, loop := q.order()
+	if len(loop) != 0 {
+		return order, loop
+	}
+	return order, nil
+}
+
+type cycleError []string
+
+func (loop cycleError) Error() string { return "cycle: " + strings.Join(loop, " -> ") }
+
+func (q *Queue) order() ([]string, cycleError) {
 	var ids []string
 	pre := map[string][]string{}
 	for _, r := range q.Rows {
-		if contains(ids, r.ID) {
+		if slices.Contains(ids, r.ID) {
 			continue
 		}
 		ids = append(ids, r.ID)
@@ -436,7 +439,7 @@ func (q *Queue) Order() ([]string, error) {
 			}
 		}
 		if next == "" {
-			return out, fmt.Errorf("cycle: %s", strings.Join(cycle(ids, pre, placed), " -> "))
+			return out, cycle(ids, pre, placed)
 		}
 		placed[next] = true
 		out = append(out, next)
@@ -557,10 +560,10 @@ func (q *Queue) Validate() []Problem {
 		}
 	}
 	ps = append(ps, q.orchestratorQueueProblems()...)
-	if _, err := q.Order(); err != nil {
-		loop := strings.Split(strings.TrimPrefix(err.Error(), "cycle: "), " -> ")
+	if _, loop := q.order(); len(loop) != 0 {
+		msg := loop.Error()
 		for _, row := range loop[:len(loop)-1] {
-			ps = append(ps, Problem{row, err.Error()})
+			ps = append(ps, Problem{row, msg})
 		}
 	}
 	return ps
@@ -620,7 +623,7 @@ func (q *Queue) orchestratorQueueProblems() []Problem {
 		if sitting.MatchString(r.ID) {
 			ps = append(ps, Problem{r.ID, fmt.Sprintf("id %q: the name of a session of %s", r.ID, orch)})
 		}
-		if r.Parked == "" && (contains(r.DependsOn, orch) || r.Base == orch) {
+		if r.Parked == "" && (slices.Contains(r.DependsOn, orch) || r.Base == orch) {
 			ps = append(ps, Problem{r.ID, fmt.Sprintf("depends on the orchestrator row %s; no row does", orch)})
 		}
 	}

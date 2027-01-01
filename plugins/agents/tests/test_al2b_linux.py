@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al2_wall as al2  # noqa: E402  (its fakes, its builders, its temp home)
+from _timing import scaled  # noqa: E402
 
 REPO = al2.REPO
 LIB = os.path.join(REPO, "plugin", "lib")
@@ -61,7 +62,7 @@ class BwrapCase(unittest.TestCase):
                         home=self.home.root)
         base = {"PATH": "/usr/bin:/bin", "HOME": self.home.root}
         base.update(env or {})
-        return subprocess.run(cmd, capture_output=True, text=True, env=base, cwd="/", timeout=60)
+        return subprocess.run(cmd, capture_output=True, text=True, env=base, cwd="/", timeout=scaled(60))
 
     def refused(self, run, text):
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -217,12 +218,12 @@ class DoubtTest(BwrapCase):
                         read=[], write=[out], net="all", home=self.home.root)
         child = subprocess.Popen(cmd, env={"PATH": "/usr/bin:/bin", "HOME": self.home.root},
                                  cwd="/", start_new_session=True)
-        deadline = time.time() + 20
+        deadline = time.time() + scaled(20)
         while not os.path.exists(tick) and time.time() < deadline:
             time.sleep(0.1)
         self.assertTrue(os.path.exists(tick), "the walled child never wrote")
         os.killpg(child.pid, signal.SIGKILL)
-        child.wait(10)
+        child.wait(scaled(10))
         time.sleep(1.0)
         before = os.stat(tick).st_mtime_ns
         time.sleep(1.5)

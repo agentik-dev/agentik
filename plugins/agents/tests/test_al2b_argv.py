@@ -13,6 +13,7 @@ here, in a temp folder. Every key is made up; the stub binds loopback.
 
 import json
 import os
+from pathlib import Path
 import shutil
 import socket
 import subprocess
@@ -26,6 +27,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import test_al2_wall as al2  # noqa: E402  (its fakes, its builders, its temp home)
+from _timing import scaled  # noqa: E402
 
 REPO = al2.REPO
 LIB = os.path.join(REPO, "plugin", "lib")
@@ -416,7 +418,7 @@ class WalledShTest(unittest.TestCase):
     def sh(self, script, *args, env=None):
         return subprocess.run(["/bin/sh", "-c", script, "sh", APILANE] + list(args),
                               env=env or {"PATH": "/usr/bin:/bin"}, capture_output=True,
-                              text=True, stdin=subprocess.DEVNULL, timeout=10)
+                              text=True, stdin=subprocess.DEVNULL, timeout=scaled(10))
 
     def walled(self, sandbox_exec, bwrap):
         run = self.sh('. "$1/walled.sh"; apilane_sandbox_exec=$2; apilane_bwrap=$3; '
@@ -483,10 +485,10 @@ class LauncherTest(unittest.TestCase):
             "py": al2.FAKE_PY, "mode": mode, "record": record, "version": al2.VERSION}, 0o755)
 
     def launch(self, cli_argv, reads, out, env, stdin=""):
-        cmd = [probe._launch_python(), "-I", "-c", probe._LAUNCH, LIB, out, ",".join(env)] \
+        cmd = [al2.load("fs").launch_python(), "-I", "-c", probe._LAUNCH, LIB, out, ",".join(env)] \
             + reads + ["--"] + cli_argv
         return subprocess.run(cmd, env=env, input=stdin, capture_output=True, text=True,
-                              timeout=60, cwd=self.home.root)
+                              timeout=scaled(60), cwd=self.home.root)
 
     def test_the_stub_first_the_cli_unchanged_and_its_exit(self):
         record = self.home.path("stdin.json")
@@ -549,7 +551,7 @@ class LauncherTest(unittest.TestCase):
                         wrap=passing, inside=True)
         self.assertEqual({c["name"]: c["ok"] for c in rec["checks"]},
                          dict.fromkeys(al2.CHECKS, True), rec)
-        (seen,) = [json.load(open(os.path.join(rec_dir, n))) for n in os.listdir(rec_dir)]
+        (seen,) = [json.loads(Path(rec_dir, n).read_bytes()) for n in os.listdir(rec_dir)]
         got = {kind: (kw, out) for kind, kw, out in calls}
         argv_kw, argv_out = got["argv"]
         env_kw, env_out = got["env"]
@@ -565,7 +567,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(len(wrap_kw["write"]), 2)
         stub_dir = wrap_kw["write"][1]
         at = wrapped.index("--")
-        self.assertEqual(wrapped[:5], [probe._launch_python(), "-I", "-c", probe._LAUNCH,
+        self.assertEqual(wrapped[:5], [al2.load("fs").launch_python(), "-I", "-c", probe._LAUNCH,
                                        os.path.realpath(LIB)])
         self.assertTrue(within(wrapped[5], stub_dir), wrapped[5])
         self.assertEqual(wrapped[6], ",".join(sorted(env_out)))

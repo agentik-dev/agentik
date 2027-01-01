@@ -148,7 +148,7 @@ def keep(home, sid, v) -> None:
         except FileNotFoundError:
             pass
         return
-    store._write_private(p, json.dumps({"session": sid, KEY: v}) + "\n")
+    store.write_private(p, json.dumps({"session": sid, KEY: v}) + "\n")
 
 
 def hand(home, state, prev, sid, now):
@@ -166,6 +166,6 @@ def hand(home, state, prev, sid, now):
         return None
     cur = overlay(state, sid)
     cur[KEY] = v
-    store._write_private(Path(state) / "overlays" / f"{sid}.json", json.dumps(cur, indent=2))
+    store.write_private(Path(state) / "overlays" / f"{sid}.json", json.dumps(cur, indent=2))
     keep(home, sid, v)
     return v

@@ -23,8 +23,8 @@ from pathlib import Path
 
 from . import admission, meter, models, resolver
 from .admission import Shape, context, items, number, only, rate_limits
-from .hooks import _SID
-from .store import _write_private
+from .ids import SESSION_ID as _SID
+from .store import write_private
 
 MEASURE = models.MEASURE
 KEYS = ("context", "rateLimits", "cost", "changed")
@@ -93,7 +93,7 @@ def record(sid, text: str, env, now: datetime | None = None) -> Path:
     at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds")
     body = {"at": at, **{k: obj.get(k) for k in KEYS}}
     path = sdir / MEASURE
-    _write_private(path, json.dumps(body, ensure_ascii=False, allow_nan=False) + "\n")
+    write_private(path, json.dumps(body, ensure_ascii=False, allow_nan=False) + "\n")
     n = models.engine_window(sdir)
     if n is not None:
         resolver.rewindow(sdir, n)

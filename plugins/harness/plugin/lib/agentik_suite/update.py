@@ -41,7 +41,7 @@ import urllib.parse
 
 import agentik_install
 
-from agentik_harness.yaml_lite import _config_home, find_git_top, load_yaml_file
+from agentik_harness.yaml_lite import config_home, find_git_top, load_yaml_file
 
 from . import apply, checkouts, doctor, plan, prog, term, tools
 
@@ -872,7 +872,7 @@ class Update:
                     found[name] = (checkouts._expand_path(raw, home), path)
         except Unread as e:
             self.refuse("no-record", str(e), "so nothing says where a source checkout is")
-        path = os.path.join(_config_home(self.env), "agentik", "config.yaml")
+        path = os.path.join(config_home(self.env), "agentik", "config.yaml")
         if not os.path.lexists(path):
             return found
         try:

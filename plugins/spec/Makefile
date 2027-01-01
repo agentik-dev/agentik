@@ -46,7 +46,7 @@ lint:
 	PYTHONDONTWRITEBYTECODE=1 $(PY) -c 'import ast, sys; [ast.parse(open(f, encoding="utf-8").read(), f) for f in sys.argv[1:]]' plugin/lib/agentik-spec scripts/stamp scripts/test-suite
 	PYTHONDONTWRITEBYTECODE=1 $(PY) -c 'import os, sys; [compile(open(os.path.join(d, f), encoding="utf-8").read(), os.path.join(d, f), "exec") for top in sys.argv[1:] for d, _, fs in os.walk(top) for f in fs if f.endswith(".py")]' plugin/lib tests
 	@if $(PY) -m pyflakes --version >/dev/null 2>&1; then \
-	echo "lint: pyflakes"; $(PY) -m pyflakes plugin/lib/spec plugin/lib/reqlint.py tests; \
+	echo "lint: pyflakes"; $(PY) -m pyflakes plugin/lib/spec plugin/lib/reqlint.py tests scripts/stamp scripts/test-suite plugin/lib/agentik-spec; \
 	else echo "lint: pyflakes unrun, not installed for $(PY)"; fi
 
 # scripts/doclint stays byte-identical across the repos (GUIDE section 6), held by its sum.

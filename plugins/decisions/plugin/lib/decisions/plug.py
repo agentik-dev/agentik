@@ -14,14 +14,12 @@ object on stdout and exits 2, never a traceback.
 
 import json
 import os
-import re
-
-from agentik_term import term
 
 from . import format2
-from .common import VERSION, Refusal, git_top, read_text
+from .output import term_of
+from .common import VERSION, Refusal, git_top
 from .doctor import PLUGIN
-from .ledger import IN_FORCE_CAP, FormatRefusal, locate
+from .ledger import IN_FORCE_CAP, FormatRefusal, resolve_ledger
 from .rows import ROOT
 from .speak import RENDER, has_renderer, respeak_root
 from .tree import CEILINGS
@@ -87,12 +85,12 @@ SCHEMAS = {"doctor": "agentik.doctor/1", "backlog": "agentik.decisions.backlog/1
 
 def _parser():
     # cli imports this module, so its parser is read late
-    from .cli import VERBS, build_parser
-    return VERBS, build_parser()
+    from .cli import build_parser
+    return build_parser()
 
 
 def _subparsers(parser):
-    return next(a for a in parser._actions if a.__class__.__name__ == "_SubParsersAction")
+    return parser.verbs
 
 
 def verbs(parser, names=None):
@@ -100,10 +98,9 @@ def verbs(parser, names=None):
     whether it is top. e6 R1 (n285): the list is the parser's own, so a verb dispatched
     outside format 1's table (`propose`, `accept`, `prefs`) is listed too; `names`, the
     table cli's top help still passes, is not read."""
-    subs = _subparsers(parser)
-    helps = {a.dest: a.help or "" for a in subs._choices_actions}
+    helps = parser.verb_help
     return [{"name": name, "summary": _clause(helps.get(name, "")), "top": name in TOP}
-            for name in subs.choices]
+            for name in parser.verbs.choices]
 
 
 def _clause(help_line):
@@ -118,7 +115,7 @@ def _clause(help_line):
 def describe():
     return {"schema": "agentik.describe/1", "ok": True, "tool": TOOL, "version": VERSION,
             "summary": SUMMARY, "repo": REPO, "plugin": PLUGIN, "needs": NEEDS,
-            "verbs": verbs(_parser()[1]), "reads": READS}
+            "verbs": verbs(_parser()), "reads": READS}
 
 
 def _setting(key, kind, value, default=None, layer="default", command=None, note=None,
@@ -147,18 +144,15 @@ def settings(cwd, env, key=None):
     ledger does not set (s4e r1 R7)."""
     form = unread = None
     try:
-        found = locate(None, cwd)
-    except FormatRefusal as guarded:
-        try:
-            # d47 R10: format 2 is read; e3 R4: a format-2 file with no decisions/ is refused
-            # with doctor's line, not d45's
-            found = form = format2.located(None, cwd, refuse=True)
-        except Refusal as folderless:
-            found, guarded = None, folderless
-        if found is None:
-            if key is None or key in LEDGER_KEYS:
-                raise guarded  # d45 R4: the contract's failure object, as for any refusal
-            unread = True
+        ref = resolve_ledger(None, cwd)
+        found = ref.path
+        if ref.version == format2.FORMAT:
+            format2.require_folder(found, None)
+            form = ref
+    except FormatRefusal:
+        if key is None or key in LEDGER_KEYS:
+            raise
+        found, unread = None, True
     except Refusal:
         found = None
     home = env.get("HOME") or os.path.expanduser("~")
@@ -173,7 +167,7 @@ def settings(cwd, env, key=None):
     layered = ([{"layer": "default", "value": shipped}] if shipped else []) + (
         [{"layer": "env", "value": named}] if named else [])
     top = _top(cwd)
-    days = _subparsers(_parser()[1]).choices["expire"].get_default("days")
+    days = _parser().verbs.choices["expire"].get_default("days")
     rows = [_setting("ledger", "launch", found, command="agentik decisions --ledger VALUE show 1",
                      note=FLAG),
             _setting("respeak.root", "launch", root,
@@ -195,25 +189,17 @@ def settings(cwd, env, key=None):
     return rows
 
 
-def _format_setting(path):
+def _format_setting(ref):
     """c4 R3: `format` as the front matter of the ledger at `path` sets it: the repo layer,
     the line it stands on, and an edit of that line as its change."""
-    value, line = int(format2.FORMAT), _front_line(path, "format")
+    path = ref.path
+    value, line = int(ref.version), format2.front_field(ref.text, "format")[0]
     row = _setting("format", "edit", value, 1, layer="repo", note=FORMAT_NOTE,
                    values=[{"layer": "default", "value": 1},
                            {"layer": "repo", "value": value, "path": path, "line": line}])
     row["source"] = {"layer": "repo", "path": path, "line": line}
     row["change"].update(path=path, block="format: %s" % format2.FORMAT)
     return row
-
-
-def _front_line(path, key):
-    """The 1-based line of the first `key:` line of the front matter of the file at `path`,
-    as `format2.front_value` finds it; None when there is none."""
-    lines = read_text(path).splitlines()
-    close = format2._fence(lines) or 0
-    found = re.compile(r"%s[ \t]*:" % re.escape(key))
-    return next((i + 1 for i in range(1, close) if found.match(lines[i])), None)
 
 
 def config(key=None, cwd=None, env=None):
@@ -266,7 +252,7 @@ def answer_failure(schema, exc, out):
 
 def cmd_describe(args, out, err):
     words = list(getattr(args, "words", None) or [])
-    t = getattr(args, "_term", None) or term.Term(out=out, err=err, env=os.environ)
+    t = term_of(args, out, err)
     if not getattr(args, "json", False) or (words and words[0] != "config") or len(words) > 2:
         t.refusal_card(
             label="describe",

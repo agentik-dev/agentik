@@ -111,7 +111,7 @@ class Unread(Orchard):
                    (3, "hq", "waiting: someone, later"))
         code, out, err = self.check()
         self.assertEqual(code, 0, out + err)
-        unread = [l for l in out.splitlines() if l.startswith("unread")]
+        unread = [line for line in out.splitlines() if line.startswith("unread")]
         self.assertEqual(unread, [UNREAD + "1, 3"], out)
         self.assertEqual(out.splitlines()[-1], "checked 3 rows of HANDOFF.md: 0 stale")
 
@@ -151,7 +151,7 @@ class AsAtThePin(Orchard):
                    (7, "plum", "building p1"), (8, "pear", "done %s %s" % (DATE, self.side[:7])))
         code, out, err = self.check()
         self.assertEqual(code, 1, err)
-        self.assertEqual(out, "".join(l + "\n" for l in (
+        self.assertEqual(out, "".join(line + "\n" for line in (
             "2  building p2-done  stale: landed %s %s" % (self.p2_merge[:7], DATE),
             "3  building p9-none  stale: branch gone",
             "4  waiting: owner 4  answered",

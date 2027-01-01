@@ -135,7 +135,7 @@ def shape(block):
     has an effect, the answer line, the numbers, the choice's closing `?`, a text in each
     prose part, and the lines no part takes."""
     lines = block.text.splitlines()
-    return (block.number, block.title, [BOLD.match(l).group(0) for l in lines if BOLD.match(l)],
+    return (block.number, block.title, [BOLD.match(line).group(0) for line in lines if BOLD.match(line)],
             [(label, marked, bool(effect)) for label, marked, effect in block.options],
             block.answer,
             sorted(NUMBER.findall(block.text)),
@@ -281,14 +281,7 @@ def respeak_config(where):
             probe = here
             break
         probe = os.path.dirname(probe)
-    top = probe
-    while True:
-        found = os.path.join(here, speak.CONFIG)
-        if os.path.isdir(found):
-            return found
-        if here == top or os.path.dirname(here) == here:
-            return None
-        here = os.path.dirname(here)
+    return speak.config_under(here, probe)
 
 
 def render_tag(where, version):

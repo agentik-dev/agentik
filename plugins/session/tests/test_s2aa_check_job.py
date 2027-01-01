@@ -102,7 +102,8 @@ class Commit(Box):
 def box(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     cfg = tmp_path / "gitconfig"
-    cfg.write_text("[user]\n\tname = t\n\temail = session-test\n[commit]\n\tgpgsign = false\n")
+    cfg.write_text("[user]\n\tname = t\n\temail = session-test\n[commit]\n\tgpgsign = false\n"
+                   "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")  # no background repack while cloned
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for name in nw5.EIGHT + (nw5.DROP, land.FRESH, "TAKEN"):

@@ -57,6 +57,7 @@ SCHEMA = "agentik.lane.validate/1"
 PRE_SCHEMA = "agentik.lane.validate.preflight/1"
 PHASE_SCHEMA = "agentik.lane.validate.phase/1"
 LANE_SCHEMA = "agentik.fanout/1"
+ERROR_SCHEMA = "agentik.fanout.error/1"
 STATUS_SCHEMA = "agentik.api.status/1"
 JOB_SCHEMA = "agentik.fanout.job/1"
 PHASES = ("a1", "a2", "a3", "a4", "b")
@@ -202,7 +203,7 @@ def last_obj(out, schema=None):
             continue
         try:
             got = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(got, dict) and (schema is None or got.get("schema") == schema):
             return got
@@ -210,9 +211,6 @@ def last_obj(out, schema=None):
 
 
 # -- the lane, as a user reaches it ---------------------------------------------------------------
-
-LIVE = {"procs": set(), "started": {}, "stop": False}
-
 
 def end_group(p):
     for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -235,34 +233,29 @@ def lane(args, timeout=None):
                              stderr=subprocess.PIPE, start_new_session=True)
     except OSError:
         return 127, "", ""
-    LIVE["procs"].add(p)
     try:
-        out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        end_group(p)
-        out, err = p.communicate()
-        return 124, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            end_group(p)
+            out, err = p.communicate()
+            return 124, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
     except BaseException:
         end_group(p)
         raise
     finally:
-        LIVE["procs"].discard(p)
+        p.stdout.close()
+        p.stderr.close()
     return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
-def stop_all():
-    """A signal's end: each job this run started and has not settled is stopped by the lane's
-    own verb where it has one, and each lane process this script started is ended. A second
-    signal meanwhile is ignored, so the stop is not cut."""
+def stop_all(run):
+    """The current lane call has unwound. Stop only jobs this invocation was following."""
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
-    for p in list(LIVE["procs"]):
-        end_group(p)
-    if LIVE["stop"]:
-        for jid in list(LIVE["started"]):
+    if run is not None and run.can_stop:
+        for jid in list(run.started):
             lane(["fanout", "stop", jid], timeout=60)
-    for p in list(LIVE["procs"]):
-        end_group(p)
 
 
 def ended(rc, out):
@@ -273,10 +266,26 @@ def ended(rc, out):
 
 
 def dry(path):
-    """(rc, plan or None, stderr) of a dry run of the job file at `path`."""
+    """Return status, plan, stderr and the first structured refusal in the lane's order."""
     rc, out, err = lane(["fanout", path, "--dry-run", "--json"], timeout=120)
-    plan = get(last_obj(out, LANE_SCHEMA), "plan")
-    return rc, plan if isinstance(plan, dict) else None, err
+    obj = last_obj(out)
+    plan = get(obj, "plan") if get(obj, "schema") == LANE_SCHEMA else None
+    refs = get(obj, "refusals") if get(obj, "schema") == LANE_SCHEMA else None
+    error = refs[0] if isinstance(refs, list) and refs else obj
+    return rc, plan if isinstance(plan, dict) else None, err, lane_error(error)
+
+
+def lane_error(obj):
+    code = get(obj, "code")
+    if (get(obj, "schema") == ERROR_SCHEMA and isinstance(code, str)
+            and re.fullmatch(r"[a-z][a-z0-9._-]{0,79}", code)):
+        return obj
+    return None
+
+
+def error_text(error, err):
+    text = get(error, "text")
+    return text if isinstance(text, str) and text.strip() else err
 
 
 # each refusal by words that only its own sentence in the lane's messages.py holds, the most specific
@@ -296,14 +305,34 @@ REFUSALS = (("the day's hard bound", "budget.day"), ("the fan-out's hard bound",
             ("is taken:", "id.taken"), ("is wrong:", "job.shape"))
 
 
-def refusal(err):
-    """A refusal's code, from its stderr text: the lane prints refusals as text, never JSON. A
-    sentence the table does not know is `other`; its line is kept by `said` (review 2 B1)."""
+def refusal(err, error=None):
+    """Prefer the lane's code. The sentence table covers older, text-only versions."""
+    if error:
+        return error["code"]
     t = err or ""
     for words, c in REFUSALS:
         if words in t:
             return c
     return "other"
+
+
+def start_refusal(rc, out, err):
+    """Book zero only for a pre-start refusal. Lost and ambiguous launches keep their cap."""
+    if rc != 2:
+        return None
+    if not out.strip():
+        return refusal(err), said(err)
+    try:
+        error = lane_error(json.loads(out))
+    except (ValueError, RecursionError):
+        return None
+    if not error:
+        return None
+    code = error["code"]
+    if code not in {c for _, c in REFUSALS} and code not in (
+            "detach.ended", "off", "lane.usage", "yes.need", "claude.none"):
+        return None
+    return code, said(error_text(error, err))
 
 
 def tilde(text):
@@ -791,8 +820,8 @@ def merge_counts(a, b):
     a.update({k: a.get(k, 0) + v for k, v in b.items()})
     return a
 '''
-REVIEW_LINES = [n + 1 for n, l in enumerate(REVIEW_SEEDED.splitlines())
-                if any(m in l for m in ("range(1, len(values))", "if values else 0", "values[-n:-1]", "v >= limit",
+REVIEW_LINES = [n + 1 for n, line in enumerate(REVIEW_SEEDED.splitlines())
+                if any(m in line for m in ("range(1, len(values))", "if values else 0", "values[-n:-1]", "v >= limit",
                                         "a.update("))]
 REVIEW_ASK = ("Review the two Python files `%s` and `%s` for bugs: code that does not do what its docstring "
               "says. Give each finding on a line of its own as `file.py:LINE: what is wrong`, and nothing else; "
@@ -982,7 +1011,7 @@ def reading_jobs(key, phase, jid, canary=None):
     # it asks one floor: the lane raises a job to the sum of its floors and judges its hard bound
     # on the budget as asked, so a six-shard job is not refused by a $20 bound
     return {"schema": JOB_SCHEMA, "id": jid, "budget_usd": FLOORS[READ_TYPE],
-            "dirs": [corpus], "shards": [{"label": l, "type": READ_TYPE, "prompt": p} for l, p in shards]}
+            "dirs": [corpus], "shards": [{"label": label, "type": READ_TYPE, "prompt": p} for label, p in shards]}
 
 
 def writing_job(task, writer, repo, jid, label):
@@ -1104,7 +1133,8 @@ class Run:
                 if isinstance(p, dict):
                     # a job a cut run started and never settled counts at its most until it is
                     self.inflight[str(p.get("id"))] = num(p.get("worst_usd")) or 0.0
-        LIVE["stop"] = get(pre, "verbs", "stop") == "yes"
+        self.started = set()
+        self.can_stop = get(pre, "verbs", "stop") == "yes"
         self.detach = get(pre, "verbs", "wait") == "yes"
         self.opus = None                # --opus-usd: the cap of every Opus job of the run
 
@@ -1154,11 +1184,11 @@ class Run:
     def plan(self, ph, label, job):
         """(path, worst, plan) or None where the lane refused the dry run (recorded)."""
         path = self.raw(job["id"] + ".job.json", job)
-        rc, plan, err = dry(path)
+        rc, plan, err, error = dry(path)
         if rc != 0:
             self.keep_err(job["id"], err)
-            ph.rec["jobs"].append({"label": label, "id": job["id"], "state": "refused", "refused": refusal(err),
-                                   "said": said(err), "booked_usd": 0.0, "worst_usd": None, "wall_sec": None, "shards": []})
+            ph.rec["jobs"].append({"label": label, "id": job["id"], "state": "refused", "refused": refusal(err, error),
+                                   "said": said(error_text(error, err)), "booked_usd": 0.0, "worst_usd": None, "wall_sec": None, "shards": []})
             ph.save()
             return None
         return path, plan_worst(plan, job), plan
@@ -1167,7 +1197,7 @@ class Run:
         ph.rec["pending"][label] = {"id": jid, "worst_usd": worst}
         ph.save()
         self.inflight[jid] = worst
-        LIVE["started"][jid] = worst
+        self.started.add(jid)
 
     def settle(self, ph, label, jid, worst, obj, wall, plan, state="ended", refused=None):
         if isinstance(refused, tuple):          # (code, the lane's first line)
@@ -1191,7 +1221,7 @@ class Run:
                  "worst_usd": worst, "wall_sec": None if wall is None else round(wall, 1), "shards": shards}
         self.booked += booked
         self.inflight.pop(jid, None)
-        LIVE["started"].pop(jid, None)
+        self.started.discard(jid)
         ph.rec["pending"].pop(label, None)
         ph.rec["jobs"].append(entry)
         ph.save()
@@ -1220,9 +1250,10 @@ class Run:
         if rc == 124:
             lane(["fanout", "stop", jid], timeout=120)
         obj = ended(rc, out)
-        if obj is None and rc == 2 and not out.strip():
+        why = start_refusal(rc, out, err)
+        if why:
             self.keep_err(jid, err)
-            return None, (refusal(err), said(err))      # refused before it started: nothing was booked
+            return None, why
         if obj is None and self.detach:
             obj = self.wait_end(jid, since)
         return obj, None
@@ -1245,9 +1276,10 @@ class Run:
                 continue
             rc, out, err = lane(["fanout", path, "--yes", "--detach", "--json"], timeout=300)
             self.keep(jid, out)
-            if rc == 2 and not out.strip():
+            why = start_refusal(rc, out, err)
+            if why:
                 self.keep_err(jid, err)
-                self.settle(ph, label, jid, worst, None, None, plan, refused=(refusal(err), said(err)))
+                self.settle(ph, label, jid, worst, None, None, plan, refused=why)
                 got[label] = None
                 continue
             if rc not in (0, 124):
@@ -1286,7 +1318,8 @@ class Run:
         for label, p in list(ph.rec["pending"].items()):
             p = p if isinstance(p, dict) else {}
             jid = str(p.get("id"))
-            LIVE["started"][jid] = 0.0
+            if ID.match(jid):
+                self.started.add(jid)
             obj = self.wait_end(jid, time.monotonic()) if ID.match(jid) else None
             out[label] = (obj, self.settle(ph, label, jid, num(p.get("worst_usd")) or 0.0, obj, None, None,
                                            state="ended" if obj else "lost"))
@@ -1544,7 +1577,7 @@ def score_write(repo, base, task, write, last_text, runner, state="ok"):
     gated = False
     if s["landed"] and isinstance(head, str):
         rc, out = git(repo, "diff", "-z", "--no-renames", "--numstat", frm, head)
-        rows = [l.split("\t", 2) for l in nul_names(out.decode("utf-8", "surrogateescape")) if l.count("\t") >= 2]
+        rows = [line.split("\t", 2) for line in nul_names(out.decode("utf-8", "surrogateescape")) if line.count("\t") >= 2]
         paths = [r[2] for r in rows]
         s["files"] = len(paths)
         s["lines"] = sum(int(r[0]) + int(r[1]) for r in rows if r[0].isdigit() and r[1].isdigit())
@@ -1731,7 +1764,7 @@ def run_writing(run, key, repeat, name="b", check=False):
         if isinstance(j, dict) and isinstance(j.get("label"), str) and j.get("state") != "refused":
             finish(j["label"], read_json(os.path.join(run.out, "raw", "%s.lane.json" % j.get("id"))) or None)
     queue = ["%s-r%d" % (t[0], r) for r in range(1, repeat + 1) for t in tasks]
-    queue = [l for l in queue if not ph.done(l)]
+    queue = [label for label in queue if not ph.done(label)]
     flight, planned, refused = {}, {}, []
     at_once = AT_ONCE if run.detach else 1
     try:
@@ -1772,9 +1805,10 @@ def run_writing(run, key, repeat, name="b", check=False):
                     continue
                 rc, out, err = lane(["fanout", path, "--yes", "--detach", "--json"], timeout=300)
                 run.keep(jid, out)
-                if rc == 2 and not out.strip():         # refused before it started: nothing booked
+                why = start_refusal(rc, out, err)
+                if why:
                     run.keep_err(jid, err)
-                    run.settle(ph, label, jid, worst, None, None, plan, refused=(refusal(err), said(err)))
+                    run.settle(ph, label, jid, worst, None, None, plan, refused=why)
                     refused.append(label)
                     continue
                 if rc not in (0, 124):                  # lost at its start: booked at its most
@@ -1917,8 +1951,8 @@ def score_merge(repo, base, heads, runner, tasks):
 
 def slice_job(writer, repo, jid, labels, check=None):
     job = {"schema": JOB_SCHEMA, "id": jid, "budget_usd": FLOORS.get(writer, 10.0), "repo": repo, "from": "main",
-           "shards": [{"label": l, "type": writer, "prompt": dict((t[0], t[2]) for t in SLICES)[l.split("-")[0]]}
-                      for l in labels]}
+           "shards": [{"label": label, "type": writer, "prompt": dict((t[0], t[2]) for t in SLICES)[label.split("-")[0]]}
+                      for label in labels]}
     if check:
         job["check"] = check
     return job
@@ -1967,10 +2001,10 @@ def run_slices(run, key, rounds, name="c", check=None):
                 refused.append(label)
                 continue
             entries.append((label, jid) + got)
-        if any(l in refused for l in todo):
+        if any(label in refused for label in todo):
             continue
         if writer != "mend":
-            run.opus_check(ph, sum(e[3] for e in entries), [l for l in todo if not ph.done(l)])
+            run.opus_check(ph, sum(e[3] for e in entries), [label for label in todo if not ph.done(label)])
         t0 = time.monotonic()
         run.batch(ph, entries, counts)
         wall = time.monotonic() - t0 if entries else None
@@ -2029,7 +2063,7 @@ def slices_lines(rec):
             na(i.get("round")), na(i.get("landed")),
             "%d (%s)" % (i.get("conflicts") or 0, ", ".join(i.get("conflict_files") or []) or "-"),
             "n/a" if i.get("parses") is None else "yes" if i.get("parses") else "no: %s" % ", ".join(i.get("broken") or []),
-            ", ".join("%s %d/%d%s" % (t, h[0], h[1], " (left out)" if any(l.startswith(t + "-") for l in i.get("left_out") or [])
+            ", ".join("%s %d/%d%s" % (t, h[0], h[1], " (left out)" if any(label.startswith(t + "-") for label in i.get("left_out") or [])
                                       else "") for t, h in sorted(hid.items()))
             or ("not scored: no sandbox" if i.get("sandbox") != "ok" else "n/a"),
             na(i.get("wall_sec"), "%.0f"), na(i.get("shard_sec"), "%.0f"), na(i.get("launches")), na(i.get("waits"))))
@@ -2081,8 +2115,8 @@ def run_opus(run, key, cap):
                 continue
             if run.opus_spent() + got[1] > cap + 1e-9:
                 ph.rec["note"] = "stopped by its cap: the next job could pass %s" % usd(cap)
-                run.opus_check(ph, got[1], refused + [l for l, _ in queue
-                                                      if not any(i.get("label") == l for i in ph.rec["items"])])
+                run.opus_check(ph, got[1], refused + [label for label, _ in queue
+                                                      if not any(i.get("label") == label for i in ph.rec["items"])])
             run.batch(ph, [(label, jid) + got], {})
         obj = run.objs(ph, [label]).get(label)
         st = shard_states(obj).get(label, "no result") if obj else "lost"
@@ -2177,7 +2211,7 @@ def run_ops(run, key):
     if not isinstance(ph.rec.get("lines"), list):
         ph.rec["lines"] = []
     # a step whose job was refused is run again by a resume, under a new id (review 1 B2)
-    ph.rec["lines"] = lines = [l for l in ph.rec["lines"] if not (isinstance(l, dict) and l.get("refused"))]
+    ph.rec["lines"] = lines = [line for line in ph.rec["lines"] if not (isinstance(line, dict) and line.get("refused"))]
     if not run.detach:
         ph.rec.update(whole=True, note="n/a: the lane has no fanout wait, so no detached job runs")
         ph.save()
@@ -2209,7 +2243,7 @@ def run_ops(run, key):
         rc, out, err = lane(["fanout", path, "--yes", "--detach", "--json"], timeout=300)
         run.keep(jid, out)
         if rc not in (0, 124):
-            why = (refusal(err), said(err)) if rc == 2 and not out.strip() else None
+            why = start_refusal(rc, out, err)
             if why:
                 run.keep_err(jid, err)
             run.settle(ph, label, jid, worst, None, None, plan, state="lost", refused=why)
@@ -2252,7 +2286,7 @@ def run_ops(run, key):
         return rc, m.group(1) if m else None
 
     cut = "not seen: the run was cut before it; the job ended %s"
-    done = {str(l.get("what")).split(" (")[0] for l in lines if isinstance(l, dict)}
+    done = {str(line.get("what")).split(" (")[0] for line in lines if isinstance(line, dict)}
     named = {OPS_STEPS[4]: "%s (timeout_sec %d)" % (OPS_STEPS[4], OPS_TIMEOUT)}
     expect = {OPS_STEPS[0]: "exit 124, still running", OPS_STEPS[1]: "exit 0, the job named running",
               OPS_STEPS[2]: "the same exit, 0 or 1, and the ended object each time",
@@ -2325,11 +2359,11 @@ def ops_lines(rec):
     if not rec:
         return ["- not run"]
     L = ["- " + rec["note"]] if rec.get("note") else []
-    for l in rec.get("lines") or []:
-        if isinstance(l, dict):
-            L.append("- %s: expected %s; seen %s; %s" % (l.get("what"), l.get("expected"), l.get("seen"),
-                                                         "ok" if l.get("ok") is True else "FAILED" if l.get("ok") is False
-                                                         else "left for a resume" if l.get("refused") else "not judged"))
+    for line in rec.get("lines") or []:
+        if isinstance(line, dict):
+            L.append("- %s: expected %s; seen %s; %s" % (line.get("what"), line.get("expected"), line.get("seen"),
+                                                         "ok" if line.get("ok") is True else "FAILED" if line.get("ok") is False
+                                                         else "left for a resume" if line.get("refused") else "not judged"))
     return L or ["- no step ended"]
 
 
@@ -2607,8 +2641,8 @@ def preflight(home, budget=None):
         def trial(name, job):
             path = os.path.join(tmp, name + ".json")
             write_json(path, dict(job, schema=JOB_SCHEMA, id="lv-pre-" + secrets.token_hex(3)))
-            rc, plans[name], err = dry(path)
-            return rc, err
+            rc, plans[name], err, error = dry(path)
+            return rc, error_text(error, err), error
         listed, refusals = {}, {}
         for t in PROBE_TYPES:
             shard = {"label": "probe", "type": t, "prompt": "Say ok."}
@@ -2617,8 +2651,8 @@ def preflight(home, budget=None):
                 job.update(repo=repo, **{"from": "main"})
             else:
                 job["dirs"] = [repo]
-            rc, err = trial(t, job)
-            c = refusal(err) if rc != 0 else None
+            rc, err, error = trial(t, job)
+            c = refusal(err, error) if rc != 0 else None
             if rc == 0:
                 rec["types"][t] = "yes"
                 listed[t] = True
@@ -2640,16 +2674,18 @@ def preflight(home, budget=None):
             two = {"budget_usd": 2 * FLOORS[w], "repo": repo, "from": "main",
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."},
                               {"label": "two", "type": w, "prompt": "Say ok."}]}
-            rc, err = trial("two", two)
-            rec["several_writers"] = "yes" if rc == 0 else "no" if refusal(err) == "write.shape" else "n/a"
+            rc, err, error = trial("two", two)
+            rec["several_writers"] = "yes" if rc == 0 else "no" if refusal(err, error) == "write.shape" else "n/a"
             # the landed shape of the key, an object (al21b): a string is refused as job.shape kind
             chk = {"budget_usd": FLOORS[w], "repo": repo, "from": "main",
                    "check": {"commands": [[CHECK_PY, "-m", "unittest"]]},
                    "shards": [{"label": "one", "type": w, "prompt": "Say ok."}]}
-            rc, err = trial("check", chk)
+            rc, err, error = trial("check", chk)
             # al21b's check.unproved: the key is known, the probe's check pass owed or failed
-            unproved = rc != 0 and refusal(err) == "check.unproved"
-            rec["check_key"] = ("no" if re.search(r"\bcheck\b[^\n]*\bunknown\b", err) else
+            unproved = rc != 0 and refusal(err, error) == "check.unproved"
+            unknown = (get(error, "fields", "field") == "check" and get(error, "fields", "why") == "unknown"
+                       if error else re.search(r"\bcheck\b[^\n]*\bunknown\b", err))
+            rec["check_key"] = ("no" if unknown else
                                 "yes" if rc == 0 or unproved else "n/a")
             said_ = get(plans.get("check"), "probes", "check")      # n231: the lane's word for this version's pass
             if said_ in ("held", "owed", "failed"):
@@ -2943,8 +2979,8 @@ def report(d):
     if jcounts is not None:
         summary["judged"] = jcounts
     if recs.get("e"):
-        summary["operations"] = [{"what": l.get("what"), "ok": l.get("ok")} for l in recs["e"].get("lines") or []
-                                 if isinstance(l, dict)]
+        summary["operations"] = [{"what": line.get("what"), "ok": line.get("ok")} for line in recs["e"].get("lines") or []
+                                 if isinstance(line, dict)]
     if recs.get("d"):
         summary["opus"] = {"cap_usd": num(recs["d"].get("cap_usd")), "left": recs["d"].get("left"),
                            "items": [{k: i.get(k) for k in ("label", "task", "pass", "hidden", "found", "missed",
@@ -3182,12 +3218,78 @@ def pre_lines(rec, steps):
     return "\n".join(out) + "\n"
 
 
+def run_phases(run, opts, key, out, err):
+    d, pre, opus = run.out, run.pre, run.opus
+    rc, capped = 0, []
+    try:
+        for p in opts["phases"]:
+            rec_p = read_json(os.path.join(d, "phase-%s.json" % p)) or {}
+            if p in OPUS_RECORDS and num(rec_p.get("capped")) is not None and not rec_p.get("whole"):
+                if opus is None or opus <= num(rec_p["capped"]) + 1e-9:
+                    err.write("lane-validate: phase %s was stopped by its cap of %s, so it is skipped; a higher "
+                              "--opus-usd runs what is left\n" % (p, usd(num(rec_p["capped"]))))
+                    capped.append(p)
+                    continue
+                for k in ("capped", "stopped"):
+                    rec_p.pop(k, None)
+                if p == "d":
+                    rec_p["note"] = None
+                write_json(os.path.join(d, "phase-%s.json" % p), rec_p)
+            if p == "b":
+                run_writing(run, key, int(pre["run"].get("repeat") or REPEAT))
+            elif p == "c":
+                run_slices(run, key, int(pre["run"].get("c_rounds") or C_ROUNDS))
+            elif p in ("kb", "kc") and not check_ready(pre):
+                no_check(run, [p])
+            elif p == "d":
+                run_opus(run, key, opus)
+            elif p == "e":
+                run_ops(run, key)
+            elif p == "kb":
+                run_writing(run, key, 1, name="kb", check=True)
+            elif p == "kc":
+                run_slices(run, key, 1, name="kc", check={"commands": [[CHECK_PY, "-m", "unittest"] + list(VISIBLE)]})
+            else:
+                run_reading(run, p, key)
+    except CapStop as e:
+        err.write("lane-validate: the Opus cap stopped phase %s: its next job could pass --opus-usd %s; the "
+                  "phases after it did not run\n" % (e.args[0] if e.args else "d", usd(opus)))
+        rc = 4
+    except BudgetStop:
+        # the phases the budget left, apart from those the lane refused (review 2 note 6)
+        recs = {p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in opts["phases"]}
+        open_ = [p for p in opts["phases"] if not (recs[p] or {}).get("whole")]
+        refused_ = [p for p in open_ if refused_lines({p: recs[p]}, [p])]
+        err.write("lane-validate: the budget stopped the run: the next job could pass %s; left: %s%s\n" % (
+            usd(opts["budget"]), ", ".join(p for p in open_ if p not in refused_) or "none",
+            "; the lane refused a job of %s, whose reason the failures name" % ", ".join(refused_)
+            if refused_ else ""))
+        rc = 4
+    if rc == 0:
+        left = [p for p in opts["phases"]
+                if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole") and p not in capped]
+        if capped and not left:
+            rc = 4
+        if left:
+            said_now = refused_lines({p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in left}, left)
+            err.write("lane-validate: the lane refused a job, so nothing of it was booked; the report's "
+                      "failures name the reason, and a resume runs it again; left: %s\n" % ", ".join(left))
+            for line in said_now:
+                err.write("lane-validate: %s\n" % line)
+            rc = 3
+    write_to_judge(d, opts["home"])
+    out.write(report(d))
+    return rc
+
+
 def main(argv, out=sys.stdout, err=sys.stderr):
     def on_signal(signum, _frame):
+        for sig in sigs:
+            signal.signal(sig, signal.SIG_IGN)
         raise Stopped(signum)
     sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     held = {sig: signal.getsignal(sig) for sig in sigs}
-    lock = None
+    lock = run = None
     try:
         opts = parse(argv)
         if opts["verb"] == "compare":
@@ -3250,71 +3352,12 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         run = Run(d, opts["home"], opts["budget"], pre)
         run.opus = opus
         key = make_run_fixture(opts["home"], pre["run"]["id"])
-        rc, capped = 0, []
-        try:
-            for p in opts["phases"]:
-                rec_p = read_json(os.path.join(d, "phase-%s.json" % p)) or {}
-                if p in OPUS_RECORDS and num(rec_p.get("capped")) is not None and not rec_p.get("whole"):
-                    if opus is None or opus <= num(rec_p["capped"]) + 1e-9:
-                        err.write("lane-validate: phase %s was stopped by its cap of %s, so it is skipped; a higher "
-                                  "--opus-usd runs what is left\n" % (p, usd(num(rec_p["capped"]))))
-                        capped.append(p)
-                        continue
-                    for k in ("capped", "stopped"):
-                        rec_p.pop(k, None)
-                    if p == "d":
-                        rec_p["note"] = None
-                    write_json(os.path.join(d, "phase-%s.json" % p), rec_p)
-                if p == "b":
-                    run_writing(run, key, int(pre["run"].get("repeat") or REPEAT))
-                elif p == "c":
-                    run_slices(run, key, int(pre["run"].get("c_rounds") or C_ROUNDS))
-                elif p in ("kb", "kc") and not check_ready(pre):
-                    no_check(run, [p])
-                elif p == "d":
-                    run_opus(run, key, opus)
-                elif p == "e":
-                    run_ops(run, key)
-                elif p == "kb":
-                    run_writing(run, key, 1, name="kb", check=True)
-                elif p == "kc":
-                    run_slices(run, key, 1, name="kc", check={"commands": [[CHECK_PY, "-m", "unittest"] + list(VISIBLE)]})
-                else:
-                    run_reading(run, p, key)
-        except CapStop as e:
-            err.write("lane-validate: the Opus cap stopped phase %s: its next job could pass --opus-usd %s; the "
-                      "phases after it did not run\n" % (e.args[0] if e.args else "d", usd(opus)))
-            rc = 4
-        except BudgetStop:
-            # the phases the budget left, apart from those the lane refused (review 2 note 6)
-            recs = {p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in opts["phases"]}
-            open_ = [p for p in opts["phases"] if not (recs[p] or {}).get("whole")]
-            refused_ = [p for p in open_ if refused_lines({p: recs[p]}, [p])]
-            err.write("lane-validate: the budget stopped the run: the next job could pass %s; left: %s%s\n" % (
-                usd(opts["budget"]), ", ".join(p for p in open_ if p not in refused_) or "none",
-                "; the lane refused a job of %s, whose reason the failures name" % ", ".join(refused_)
-                if refused_ else ""))
-            rc = 4
-        if rc == 0:
-            left = [p for p in opts["phases"]
-                    if not (read_json(os.path.join(d, "phase-%s.json" % p)) or {}).get("whole") and p not in capped]
-            if capped and not left:
-                rc = 4
-            if left:
-                said_now = refused_lines({p: read_json(os.path.join(d, "phase-%s.json" % p)) for p in left}, left)
-                err.write("lane-validate: the lane refused a job, so nothing of it was booked; the report's "
-                          "failures name the reason, and a resume runs it again; left: %s\n" % ", ".join(left))
-                for line in said_now:
-                    err.write("lane-validate: %s\n" % line)
-                rc = 3
-        write_to_judge(d, opts["home"])
-        out.write(report(d))
-        return rc
+        return run_phases(run, opts, key, out, err)
     except Refused as e:
         err.write(str(e) + "\n")
         return 2
     except Stopped as e:
-        stop_all()
+        stop_all(run)
         err.write("lane-validate: stopped by signal %d; the lane's jobs it started are stopped\n" % e.args[0])
         return 128 + e.args[0]
     except Exception as e:      # noqa: BLE001 -- one line, never a traceback (review 1 note 11)

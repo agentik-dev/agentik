@@ -14,10 +14,8 @@ package hooks
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +28,8 @@ import (
 
 // Effects is every effect a hook has, so a test can fake them all.
 type Effects interface {
+	Exists(path string) bool
+	PidDir() (string, error)
 	StatusPorcelain(dir string) (string, error)
 	Head(dir string) (string, error)
 	ReadFile(path string) ([]byte, error)
@@ -61,7 +61,7 @@ func answer(event string, stdin io.Reader, env func(string) string, fx Effects) 
 	var r any
 	switch event {
 	case "PreToolUse":
-		r = preToolUse(b, env)
+		r = preToolUse(b, env, fx.PidDir)
 	case "Stop":
 		r = stop(b, env, fx)
 	case "SessionStart":
@@ -112,7 +112,7 @@ func postToolUse(b []byte, env func(string) string, fx Effects) any {
 	if !inSitting(env) || json.Unmarshal(b, &in) != nil {
 		return nil
 	}
-	path := SoftPath(env, in.SessionID)
+	path := softPath(env, in.SessionID, fx.Exists)
 	if path == "" {
 		return nil
 	}
@@ -138,11 +138,11 @@ type state struct {
 
 // statePath is ${XDG_STATE_HOME:-~/.local/state}/agent-relay/sessions/<id>/start.json;
 // "" when the session id is unsafe as a path segment or no base is known.
-func statePath(env func(string) string, session string) string {
+func statePath(env func(string) string, session string, exists func(string) bool) string {
 	if session == "" || session == "." || session == ".." || strings.ContainsAny(session, `/\`) {
 		return ""
 	}
-	root := stateRoot(env)
+	root := stateRoot(env, exists)
 	if root == "" {
 		return ""
 	}
@@ -153,7 +153,11 @@ func statePath(env func(string) string, session string) string {
 // <state>/sessions/<id>/soft.json, written by the relay at its soft line
 // and read by the PostToolUse hook; "" when statePath is.
 func SoftPath(env func(string) string, session string) string {
-	p := statePath(env, session)
+	return softPath(env, session, OS{}.Exists)
+}
+
+func softPath(env func(string) string, session string, exists func(string) bool) string {
+	p := statePath(env, session, exists)
 	if p == "" {
 		return ""
 	}
@@ -175,19 +179,12 @@ func stateBase(env func(string) string) string {
 // stateRoot is <stateBase>/agentik-relay, else the old agent-relay when
 // only it exists: the relay's state root as effects.StateDir resolves it;
 // "" when no base is known.
-func stateRoot(env func(string) string) string {
+func stateRoot(env func(string) string, exists func(string) bool) string {
 	base := stateBase(env)
 	if base == "" {
 		return ""
 	}
-	return newElseOld(filepath.Join(base, stateNames[0]), filepath.Join(base, stateNames[1]))
-}
-
-// newElseOld is §6.3's rule for a renamed path, as effects.NewElseOld
-// reads it on the real file system (hooks imports nothing of the relay but
-// the stdlib-only xdg).
-func newElseOld(nw, old string) string {
-	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	nw, old := filepath.Join(base, stateNames[0]), filepath.Join(base, stateNames[1])
 	if !exists(nw) && exists(old) {
 		return old
 	}
@@ -215,7 +212,21 @@ func saveState(fx Effects, path string, st state) error {
 }
 
 // OS is the real Effects: git on PATH, the filesystem, the wall clock.
-type OS struct{}
+type OS struct {
+	AccountDir func() (string, error)
+}
+
+func (fx OS) PidDir() (string, error) {
+	if fx.AccountDir == nil {
+		return "", nil
+	}
+	return fx.AccountDir()
+}
+
+func (OS) Exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
 
 func (OS) StatusPorcelain(dir string) (string, error) {
 	out, err := exec.Command("git", "-C", dir, "status", "--porcelain").Output()
@@ -237,52 +248,3 @@ func (OS) WriteFile(path string, b []byte) error {
 }
 
 func (OS) Now() time.Time { return time.Now() }
-
-// Fake is the test Effects: porcelain and head per directory, files by path.
-// A directory absent from Porcelain or Heads fails as git would outside a repo.
-type Fake struct {
-	Porcelain map[string]string
-	Heads     map[string]string
-	Files     map[string][]byte
-	WriteErr  error
-	Clock     time.Time
-}
-
-var errNotRepo = errors.New("fake: not a git repository")
-
-func (f *Fake) StatusPorcelain(dir string) (string, error) {
-	p, ok := f.Porcelain[dir]
-	if !ok {
-		return "", errNotRepo
-	}
-	return p, nil
-}
-
-func (f *Fake) Head(dir string) (string, error) {
-	h, ok := f.Heads[dir]
-	if !ok {
-		return "", errNotRepo
-	}
-	return h, nil
-}
-
-func (f *Fake) ReadFile(path string) ([]byte, error) {
-	b, ok := f.Files[path]
-	if !ok {
-		return nil, fs.ErrNotExist
-	}
-	return b, nil
-}
-
-func (f *Fake) WriteFile(path string, b []byte) error {
-	if f.WriteErr != nil {
-		return f.WriteErr
-	}
-	if f.Files == nil {
-		f.Files = map[string][]byte{}
-	}
-	f.Files[path] = append([]byte(nil), b...)
-	return nil
-}
-
-func (f *Fake) Now() time.Time { return f.Clock }

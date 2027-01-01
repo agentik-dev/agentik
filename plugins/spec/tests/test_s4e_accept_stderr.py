@@ -21,6 +21,7 @@ from unittest import mock
 
 from tests.test_s2_intake import LAUNCHER
 from tests.test_s4e_accept_check import REWORD_2, Accepting
+from tests._timing import scaled
 
 
 class Refusing:
@@ -98,7 +99,7 @@ class TheLinesOwnWrite(Accepting):
         """`accept argv` in `top`, its descriptor 2 closed before it starts: exit and stdout."""
         p = subprocess.run(["/bin/sh", "-c", 'exec "$0" "$@" 2>&-', LAUNCHER, "accept"] + argv,
                            cwd=top, env=self.env, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, timeout=60)
+                           stdout=subprocess.PIPE, timeout=scaled(60))
         return p.returncode, p.stdout
 
     def broken(self, argv, top):
@@ -108,7 +109,7 @@ class TheLinesOwnWrite(Accepting):
         try:
             p = subprocess.run([LAUNCHER, "accept"] + argv, cwd=top, env=self.env,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=w,
-                               timeout=60)
+                               timeout=scaled(60))
         finally:
             os.close(w)
         return p.returncode, p.stdout

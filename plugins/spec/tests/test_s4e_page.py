@@ -8,7 +8,9 @@ import re
 import subprocess
 import unittest
 
+from tests.surface import surface_files
 from tests.test_s4d_status_page import doc, section
+from tests._timing import scaled
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-spec")
@@ -17,11 +19,8 @@ NOT_BUILT = re.compile(r"check is not built|not built in this version")
 
 class TheSurface(unittest.TestCase):
     def test_no_tracked_file_under_plugin_or_docs_says_the_check_is_not_built(self):
-        names = subprocess.run(["git", "-C", ROOT, "ls-files", "-z", "plugin", "docs"],
-                               stdout=subprocess.PIPE, check=True, timeout=30,
-                               env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
-                                    "GIT_CONFIG_GLOBAL": os.devnull}).stdout
-        files = [n for n in names.decode("utf-8").split("\0") if n]
+        files = surface_files(ROOT, {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+                                     "GIT_CONFIG_GLOBAL": os.devnull})
         self.assertTrue(files)
         for name in files:
             with open(os.path.join(ROOT, name), "rb") as fh:
@@ -50,7 +49,7 @@ class TheSurface(unittest.TestCase):
 
     def test_accepts_help_names_the_line(self):
         p = subprocess.run([LAUNCHER, "accept", "--help"], stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60, stdin=subprocess.DEVNULL)
+                           stderr=subprocess.PIPE, timeout=scaled(60), stdin=subprocess.DEVNULL)
         self.assertEqual(p.returncode, 0, p.stderr)
         help_ = p.stdout.decode("utf-8")
         for words in ("accept: allocation: suspect by this batch:", "not checked:",

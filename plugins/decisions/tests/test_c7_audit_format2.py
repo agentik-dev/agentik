@@ -154,7 +154,7 @@ class R2Base(Base):
         repo = self.build(cites=False)
         path = os.path.join(repo, "DECISIONS" + ".md")
         self.write(path, FRONT.replace("---\n", "---\n" + keys, 1) + "# Decisions\n")
-        state = format2._state(format2.folder_of(path), "audit")
+        state = format2.read_state(format2.folder_of(path), "audit")
         block = render.block(format2.View(read_text(path), state), path,
                              os.path.join(repo, "CLAUDE.md"))
         self.write(os.path.join(repo, "CLAUDE.md"), "# spoold\n\n" + block)
@@ -322,7 +322,7 @@ class R2Audit(R2Base):
         self.assertIn("`accept N --preview` shows it before the owner's yes", flat)
 
     def test_r2_the_guide_lists_audit(self):
-        line = next(l for l in read(SOURCE).splitlines() if l.startswith("`format: 2`"))
+        line = next(line for line in read(SOURCE).splitlines() if line.startswith("`format: 2`"))
         self.assertIn("`audit` reads them", line)
 
 

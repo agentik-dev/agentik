@@ -121,16 +121,16 @@ def git(top, *args):
     try:
         return common.bounded(GIT + list(args), common.GIT_TIMEOUT, cwd=top)
     except subprocess.TimeoutExpired:
-        raise TimedOut(args[0])
+        raise TimedOut(args[0]) from None
     except OSError as exc:
-        raise Refusal("analyze: cannot run git: %s" % exc)
+        raise Refusal("analyze: cannot run git: %s" % exc) from exc
 
 
 def day(text, flag):
     try:
         return datetime.datetime.strptime(text, "%Y-%m-%d")
     except ValueError:
-        raise Refusal("analyze: %s %s is no date" % (flag, text))
+        raise Refusal("analyze: %s %s is no date" % (flag, text)) from None
 
 
 def window(since, until, now=None):

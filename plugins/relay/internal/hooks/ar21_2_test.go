@@ -15,9 +15,11 @@ func TestAR21_2_PidDirDoor(t *testing.T) {
 	tmp := t.TempDir()
 	account, xdg, home := filepath.Join(tmp, "account"), filepath.Join(tmp, "xdg"), filepath.Join(tmp, "home")
 	pidDir := filepath.Join(account, ".local", "state", "agent-relay")
-	old := PidDir
-	t.Cleanup(func() { PidDir = old })
-	PidDir = func() (string, error) { return pidDir, nil }
+	resolve := func() (string, error) { return pidDir, nil }
+	fileSays := func(t *testing.T, env func(string) string, tool, cwd, path string) string {
+		t.Helper()
+		return fileSaysWithPid(t, env, tool, cwd, path, resolve)
+	}
 	env := func(k string) string {
 		return map[string]string{"RELAY_ROW": "ar21-fixes-adv12", "XDG_STATE_HOME": xdg, "HOME": home}[k]
 	}
@@ -58,7 +60,7 @@ func TestAR21_2_PidDirDoor(t *testing.T) {
 			t.Errorf("root %s, Write %s = %q, want state-root", c.root, c.path, got)
 		}
 	}
-	PidDir = func() (string, error) { return filepath.Join(link, "p"), nil }
+	resolve = func() (string, error) { return filepath.Join(link, "p"), nil }
 	if got := fileSays(t, env, "Write", tmp, filepath.Join(real, "p", "relay.pid")); got != "pid-dir" {
 		t.Errorf("the pid dir through its link: %q, want pid-dir", got)
 	}

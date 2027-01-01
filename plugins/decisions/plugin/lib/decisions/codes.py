@@ -32,6 +32,7 @@ import secrets
 import stat
 import time
 
+from . import common
 from .common import Refusal
 
 __all__ = ["HOST", "LIFE", "CODE_RECORDS", "folder", "mint", "take", "cmd_challenge"]
@@ -115,10 +116,9 @@ def mint(action, digest_):
 def _preview_accept(args, shown):
     """The batch `accept`'s preview, as `accept --preview` prints it; its digest."""
     from . import batchaccept
-    from .ask import today
     targets = list(args.targets)
     resolved = batchaccept._resolved(targets, os.getcwd())
-    planned = batchaccept._plan(resolved, today())
+    planned = batchaccept._plan(resolved, common.today_iso())
     batchaccept._show(planned, shown, shown)
     return batchaccept.digest(planned)
 
@@ -168,10 +168,10 @@ def cmd_challenge(args, out, err):
         term = HOST["tty"]()
     except batchaccept.Attached as exc:
         raise Refusal("%s, and this terminal is not one of your own (%s); nothing written"
-                      % (rule, exc))
+                      % (rule, exc)) from exc
     except OSError as exc:
         raise Refusal("%s, and there is no terminal (/dev/tty: %s); nothing written"
-                      % (rule, exc.strerror or exc))
+                      % (rule, exc.strerror or exc)) from exc
     with term:
         shown = io.StringIO()
         if args.action == "accept":
@@ -203,7 +203,7 @@ class Burn:
             os.unlink(self.path)
         except FileNotFoundError:
             raise Refusal("%s: the code was used by another run first; nothing written"
-                          % self.verb)
+                          % self.verb) from None
 
 
 def _record(path):

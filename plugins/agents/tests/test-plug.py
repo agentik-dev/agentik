@@ -68,7 +68,7 @@ def read(name):
 def sandbox_applies():
     try:
         return subprocess.run(SANDBOX + ["/usr/bin/true"], capture_output=True,
-                              timeout=30).returncode == 0
+                              timeout=scaled(30)).returncode == 0
     except OSError:
         return False
 
@@ -175,7 +175,7 @@ class Plug(unittest.TestCase):
     def run_a(self, *argv, **extra):
         start, before = time.monotonic(), self.child_cpu()
         run = subprocess.run(SANDBOX + [A, *argv], cwd=self.t, env=self.env(**extra),
-                             capture_output=True, timeout=60)
+                             capture_output=True, timeout=scaled(60))
         run.seconds, run.cpu = time.monotonic() - start, self.child_cpu() - before
         return run
 
@@ -243,7 +243,7 @@ class Plug(unittest.TestCase):
         run = subprocess.run(SANDBOX + [sys.executable, "-c", R9_WRAPPER, self.home, sys.executable,
                                         os.path.join(LIB, "agents_plug.py"), "0.0.0-test",
                                         "describe", "config", "--json"],
-                             cwd=self.t, env=env, capture_output=True, timeout=60)
+                             cwd=self.t, env=env, capture_output=True, timeout=scaled(60))
         self.assertEqual(run.returncode, 0, run.stderr[-400:])
         doc = json.loads(run.stdout.decode("utf-8"))
         by = self.by_key(doc)
@@ -333,7 +333,7 @@ class Plug(unittest.TestCase):
         by = self.by_key(doc)
         # R22: the harness's limit variables are no row; a route variable's default is still
         # the script's own, read from it
-        held = float(re.search(r'env_num\("TIMEOUT_S", "(\d+)", float\)', read("agentroute")).group(1))
+        held = float(re.search(r'env_num\("TIMEOUT_S", "(\d+)", float\)', read("route_config.py")).group(1))
         self.assertEqual(by["route.timeout_s"]["value"], held)
         self.assertEqual(by["route.timeout_s"]["default"], held)
         for key in HARNESS_LIMIT_KEYS:
@@ -380,18 +380,61 @@ class Plug(unittest.TestCase):
         self.assertNotIn(WORD.encode(), run.stdout + run.stderr)
         self.unchanged(before)
 
+    def test_upstream_config_never_echoes_refused_login_or_query(self):
+        for url in ("http://user:" + WORD + "@localhost", "https://localhost/?q=" + WORD):
+            with self.subTest(url=url):
+                doc = self.config_read("route.upstream", AGENTROUTE_UPSTREAM=url)
+                self.assertNotIn(WORD, json.dumps(doc))
+                self.assertIsNone(self.by_key(doc)["route.upstream"]["value"])
+
+    def test_upstream_config_shows_a_valid_address(self):
+        url = "https://upstream.example:8443"
+        doc = self.config_read("route.upstream", AGENTROUTE_UPSTREAM=url)
+        self.assertEqual(self.by_key(doc)["route.upstream"]["value"], url)
+
+    def test_closed_stdout_closes_substitute(self):
+        plug = load_plug()
+        sink = io.StringIO()
+        with mock.patch.object(plug.sys, "stdout", None), \
+                mock.patch.object(plug, "open", return_value=sink, create=True), \
+                mock.patch.object(plug, "lane_set_up", return_value=True):
+            self.assertEqual(plug.main(["0.0.0-test", "lane"], err=io.StringIO()), 0)
+        self.assertTrue(sink.closed)
+
     # 5
     def test_5_every_variable_both_ways(self):
         before = self.snapshot()
         by = self.by_key(self.config_read())
         keys = set(by)
         self.assertEqual(by["route.local_default"]["change"]["kind"], "file")
-        route = (set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("agentroute"))) - {"BACKENDS"}
+        route = (set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("route_config.py"))) - {"BACKENDS"}
                  - {n[len("AGENTROUTE_"):] for n in HARNESS_LIMITS})        # R22
-        local = set(re.findall(r'(?m)^[A-Za-z_]+="?\$\{(CLAUDE_LOCAL_[A-Z0-9_]+):-',
-                               read("claude-local")))
-        rig = set(re.findall(r"\$\{(LOCALRIG_[A-Z0-9_]+):-", read("localrig")))
+        variables = [line.split("\t")[0] for line in read("local-settings.tsv").splitlines()]
+        self.assertEqual(len(variables), len(set(variables)))
+        local = {v for v in variables if v.startswith("CLAUDE_LOCAL_")}
+        rig = {v for v in variables if v.startswith("LOCALRIG_")}
+        self.assertEqual(rig, {"LOCALRIG_" + k for k in (
+            "OLLAMA_URL", "Q8_TAG", "Q8_BLOB", "LLAMA_PORT", "FLASH_GGUF", "FLASH_MMPROJ",
+            "SECRETS_FILE", "UNSLOTH_PORT", "MLX_TAG", "LLAMA_CTX", "LLAMA_SLOTS",
+            "LLAMA_CACHE_RAM", "LLAMA_THINK_BUDGET", "FLASH_CTX", "FLASH_SLOTS",
+            "UNSLOTH_MODEL", "UNSLOTH_VARIANT")})
         self.assertEqual(local, {"CLAUDE_LOCAL_SUBAGENT", "CLAUDE_LOCAL_EXPLORE"})
+        # review-b-agents-2 note 1: a launcher that reads a setting of these two families outside
+        # the table would show in no report, so every read of one in plugin/lib and plugin/bin is
+        # a row of the table; the debug switch CLAUDE_LOCAL_NO_PREFLIGHT is the one name beside it
+        reads = set()
+        for folder in (LIB, os.path.dirname(A)):
+            for name in sorted(os.listdir(folder)):
+                path = os.path.join(folder, name)
+                if not os.path.isfile(path) or name == "local-settings.tsv":
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+                reads |= set(re.findall(r"\$\{?((?:LOCALRIG|CLAUDE_LOCAL)_[A-Z0-9_]+)", text))
+                reads |= set(re.findall(r"""environ(?:\.get\(|\[)\s*["']((?:LOCALRIG|CLAUDE_LOCAL)_[A-Z0-9_]+)""",
+                                        text))
+        self.assertIn("CLAUDE_LOCAL_NO_PREFLIGHT", reads)
+        self.assertEqual(reads - set(variables) - {"CLAUDE_LOCAL_NO_PREFLIGHT"}, set())
         for group, names, cut in (("route", route, ""), ("local", local, "CLAUDE_LOCAL_"),
                                   ("rig", rig, "LOCALRIG_")):
             want = {"%s.%s" % (group, n[len(cut):].lower()) for n in names}
@@ -400,6 +443,27 @@ class Plug(unittest.TestCase):
             self.assertTrue(want, group)
             self.assertEqual(have, want, group)
         self.unchanged(before)
+
+    def test_shell_and_report_agree_on_every_setting(self):
+        script = r"""
+set -eu
+source "$1/local-settings.sh"
+local_settings CLAUDE_LOCAL_ "$1"
+local_settings LOCALRIG_ "$1"
+while IFS=$'\t' read -r name target base value; do
+    printf '%s\0%s\0' "$name" "${!target}"
+done < "$1/local-settings.tsv"
+"""
+        for extra in ({}, {"LOCALRIG_LLAMA_PORT": "1234", "CLAUDE_LOCAL_EXPLORE": "inherit",
+                           "AGENTIK_AGENTS_SECRETS": "/tmp/a b", "LOCALRIG_Q8_BLOB": "$HOME/a*"}):
+            rows = self.by_key(self.config_read(**extra))
+            output = subprocess.check_output(["/bin/bash", "-c", script, "sh", LIB], env=self.env(**extra))
+            pairs = output.decode().split("\0")[:-1]
+            self.assertEqual(len(pairs), 2 * len(read("local-settings.tsv").splitlines()))
+            for name, value in zip(pairs[::2], pairs[1::2]):
+                key = name.replace("LOCALRIG_", "rig.").replace("CLAUDE_LOCAL_", "local.").lower()
+                got = rows[key]["value"]
+                self.assertEqual(value, "" if got is None else str(got), key)
 
     # 6
     def test_6_keyed_and_unreadable(self):
@@ -424,8 +488,8 @@ class Plug(unittest.TestCase):
     # 7
     def test_7_route_check_json(self):
         argv = SANDBOX + [sys.executable, os.path.join(LIB, "agentroute"), "--check"]
-        text = subprocess.run(argv, env=self.env(), capture_output=True, timeout=60)
-        run = subprocess.run(argv + ["--json"], env=self.env(), capture_output=True, timeout=60)
+        text = subprocess.run(argv, env=self.env(), capture_output=True, timeout=scaled(60))
+        run = subprocess.run(argv + ["--json"], env=self.env(), capture_output=True, timeout=scaled(60))
         doc = self.answer(run, text.returncode)
         self.assertEqual(set(doc), {"ok", "rows"})
         self.assertIs(doc["ok"], text.returncode == 0)
@@ -642,7 +706,7 @@ class Plug(unittest.TestCase):
                 with self.subTest(broken=broken is not None, argv=argv):
                     run = subprocess.run(SANDBOX + [os.path.join(copy, "lib", "agentik-agents")]
                                          + argv, cwd=self.t, env=self.env(), capture_output=True,
-                                         timeout=60)
+                                         timeout=scaled(60))
                     doc = self.strict(run, 2)
                     self.assertEqual((doc["schema"], doc["ok"], doc["error"]["code"]),
                                      ("agentik.%s/1" % schema, False, "unreadable"))
@@ -662,7 +726,7 @@ class Plug(unittest.TestCase):
             handle.write('raise RuntimeError("made-up")\n' + body)
         run = subprocess.run(SANDBOX + [os.path.join(copy, "lib", "agentik-agents"), "doctor"],
                              cwd=self.t, env=self.env(AGENTROUTE_LISTEN="127.0.0.1:9"),
-                             capture_output=True, timeout=60)
+                             capture_output=True, timeout=scaled(60))
         self.assertEqual(run.returncode, 0, run.stderr)
         out = run.stdout.decode()
         self.assertNotIn("no local lane is set up here", out)
@@ -679,9 +743,10 @@ class Plug(unittest.TestCase):
     def test_13_derived(self):
         before = self.snapshot()
         base = self.by_key(self.config_read())
-        names = set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("agentroute"))) - {"BACKENDS"}
+        names = set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("route_config.py"))) - {"BACKENDS"}
         names = {"AGENTROUTE_" + n for n in names}
-        for script in ("claude-local", "localrig"):
+        names.update(line.split("\t")[0] for line in read("local-settings.tsv").splitlines())
+        for script in ("claude-local", "localrig", "local-settings.sh"):
             names |= set(re.findall(r"\$\{((?:CLAUDE_LOCAL|LOCALRIG|AGENTIK)_[A-Z0-9_]+)",
                                     read(script)))
         self.assertIn("AGENTIK_AGENTS_SECRETS", names)
@@ -919,7 +984,7 @@ class Plug(unittest.TestCase):
         if argv[0] == sys.executable:
             argv = [self.shim] + argv[1:]
         return subprocess.run(LOOPBACK + argv, cwd=self.t, env=self.env(**extra),
-                              capture_output=True, timeout=60)
+                              capture_output=True, timeout=scaled(60))
 
     def answering(self, status):
         """A listener on a loopback port that answers every request with `status`."""

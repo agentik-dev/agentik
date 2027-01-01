@@ -36,7 +36,7 @@ func sessionStart(b []byte, env func(string) string, fx Effects) any {
 	}
 	packet := env("RELAY_PACKET")
 	sitting := inSitting(env)
-	if path := statePath(env, in.SessionID); sitting && path != "" {
+	if path := statePath(env, in.SessionID, fx.Exists); sitting && path != "" {
 		st := state{Cwd: in.Cwd, Started: fx.Now().UTC().Format(time.RFC3339), Packet: packet}
 		old, ok := loadState(fx, path)
 		if ok && old.Head != "" && (in.Source == "resume" || in.Source == "compact") {

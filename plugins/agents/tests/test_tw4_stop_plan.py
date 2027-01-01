@@ -74,7 +74,7 @@ class StopTest(unittest.TestCase):
         self.roots = make_roots(self._td.name)
 
     def test_a_stop_books_what_a_finished_turn_billed_and_the_grant_of_one_that_was_not(self):
-        both = threading.Barrier(2, timeout=10)
+        both = threading.Barrier(2, timeout=scaled(10))
 
         def run_shard(shard, **kw):
             if shard.label == "one":    # its result line was read: the CLI's figure is known
@@ -114,7 +114,7 @@ class ProbeLockTest(unittest.TestCase):
             json.dump({"schema": PROBE.SCHEMA, "ok": True}, fh)
 
     def test_four_jobs_started_together_make_one_pass(self):
-        made, go = [], threading.Barrier(4, timeout=10)
+        made, go = [], threading.Barrier(4, timeout=scaled(10))
 
         def check_pass(roots, wrap=None):
             made.append(1)
@@ -135,7 +135,7 @@ class ProbeLockTest(unittest.TestCase):
             for t in threads:
                 t.start()
             for t in threads:
-                t.join(10)
+                t.join(scaled(10))
         self.assertEqual((len(made), failed), (1, [[]] * 4))
 
     def test_a_state_folder_with_no_lock_runs_the_pass_as_before(self):

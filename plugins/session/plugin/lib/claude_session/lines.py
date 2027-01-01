@@ -79,6 +79,7 @@ import unicodedata
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
+from .ids import SESSION_ID as _SID
 from . import gate, records
 
 DIR = "lines"
@@ -108,7 +109,6 @@ CHILD_ENTRYPOINTS = ("sdk-cli", "sdk-ts", "sdk-py")
 # another id, so it marks no child.
 SERVICE_VAR = "CLAUDE_SESSION_SERVICE"
 ID = re.compile(r"^[0-9a-f]{12}\Z")
-_SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 
 SERVICE_REFUSED = ("agentik-session: this session's CLAUDE_SESSION_SERVICE names its own id, "
@@ -124,7 +124,7 @@ def _marked(env, sid) -> bool:
     """rs1 R1: `CLAUDE_SESSION_SERVICE` is a well-formed session id and equals `sid`, the
     session's own. rs2 R5: a relay row or a started sitting (`RELAY_ROW` set, or
     `CLAUDE_SESSION_DEPTH` 1 or more or unparsable) is never marked: the mark is not read, as
-    `gate._env_chain` reads it (`state.main_sitting`, its helper's test aside)."""
+    `gate.sitting_chain` reads it (`state.main_sitting`, its helper's test aside)."""
     from . import state as statefile
     if not statefile.main_sitting({**env, "CLAUDE_SESSION_HELPER": ""}):
         return False

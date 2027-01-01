@@ -52,7 +52,7 @@ class Fixture(unittest.TestCase):
     def git(self, path, *args):
         subprocess.run(["git", "-C", path] + list(args), env=self.env, check=True,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=30)
+                       stderr=subprocess.DEVNULL, timeout=scaled(30))
 
     def path(self, *parts):
         return os.path.join(self.repo, *parts)
@@ -290,7 +290,7 @@ class TwoStores(Fixture):
     def run_tool(self, cwd, *argv):
         return subprocess.run([LAUNCHER] + list(argv), cwd=cwd, env=self.env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=60)
+                              stderr=subprocess.PIPE, timeout=scaled(60))
 
     def ok(self, cwd, *argv):
         p = self.run_tool(cwd, *argv)

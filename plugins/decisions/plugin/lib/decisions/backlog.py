@@ -27,6 +27,7 @@ import subprocess
 
 from agentik_term import term
 
+from .output import term_of
 from .common import (GIT_TIMEOUT, Refusal, bounded, commit_texts, disk_text, git_top,
                      ledger_top, read_text, records_of, records_prime, records_repo)
 
@@ -440,11 +441,6 @@ def as_text(v):
     return lines
 
 
-def _term_of(args, out, err):
-    existing = getattr(args, "_term", None)
-    return existing if existing is not None else term.Term(out=out, err=err, env=os.environ)
-
-
 def _style_backlog_line(t, line):
     if t.out.mode.surface != term.SURFACE_SCREEN:
         return line
@@ -462,7 +458,7 @@ def cmd_backlog(args, out, err):
         raise Refusal("backlog: --write takes --check")
     if getattr(args, "check", False):
         return cmd_check(args, out, err)
-    t = _term_of(args, out, err)
+    t = term_of(args, out, err)
     names = list(getattr(args, "repos", None) or [])
     if not names:
         here = os.getcwd()
@@ -595,9 +591,9 @@ class Git(object):
             code, out = bounded(["git", "-C", self.repo, "-c", "log.showSignature=false"]
                                 + list(argv), GIT_TIMEOUT)
         except subprocess.TimeoutExpired:
-            raise Refusal("git timed out after %d s in %s" % (GIT_TIMEOUT, self.repo))
+            raise Refusal("git timed out after %d s in %s" % (GIT_TIMEOUT, self.repo)) from None
         except OSError as exc:
-            raise Refusal("git cannot run in %s: %s" % (self.repo, exc))
+            raise Refusal("git cannot run in %s: %s" % (self.repo, exc)) from exc
         return out.strip() if code == 0 else None
 
     def commit(self, rev):
@@ -730,7 +726,7 @@ def moved(path, results):
     lines = disk_text(path).splitlines(True)  # r1 F4: numbered as `build_order` numbers
     done = os.path.join(os.path.dirname(path), DONE_FILE)
     old = disk_text(done)
-    last = next((l for l in reversed(old.splitlines()) if l.strip()), "")
+    last = next((line for line in reversed(old.splitlines()) if line.strip()), "")
     bullet = "- " if last.startswith("- ") else ""
     added = []
     for r in sorted(landed, key=lambda r: r["line"], reverse=True):
@@ -748,7 +744,7 @@ def moved(path, results):
 def cmd_check(args, out, err):
     """`backlog --check --order FILE [REPO...] [--write] [--json]` (d39): exit 1 on a stale
     cell left, 0 on none; a REPO absent is no usage error, its rows are skipped."""
-    t = _term_of(args, out, err)
+    t = term_of(args, out, err)
     order_file = getattr(args, "order", None)
     if order_file is None:
         raise Refusal("backlog: --check takes --order FILE")

@@ -111,7 +111,7 @@ func TestAR21_2_SecondNightRefused(t *testing.T) {
 		return map[string]string{"RELAY_ROW": "r1", "HOME": home, "XDG_STATE_HOME": filepath.Join(home, "xdg")}[k]
 	}
 	var b bytes.Buffer
-	hooks.Run("PreToolUse", bytes.NewReader(in), &b, env, nil)
+	hooks.Run("PreToolUse", bytes.NewReader(in), &b, env, hooks.OS{AccountDir: night.PidDir})
 	if !strings.Contains(b.String(), `"permissionDecision":"deny"`) || !strings.Contains(b.String(), "relay: pid-dir: ") {
 		t.Errorf("Write %s in a sitting: %s", filepath.Join(dir, night.PidFileName), b.String())
 	}

@@ -55,7 +55,7 @@ class Base(Hermetic):
         self.ledger = os.path.join(self.tmp, "DECISIONS.md")
         self.questions = os.path.join(self.tmp, "OPEN-QUESTIONS.md")
         shutil.copy(SAMPLE, self.ledger)
-        patcher = mock.patch.object(ask, "today", lambda: "2026-09-28")
+        patcher = mock.patch("decisions.common.today_iso", lambda: "2026-09-28")
         patcher.start()
         self.addCleanup(patcher.stop)
 

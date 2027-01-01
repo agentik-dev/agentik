@@ -131,6 +131,42 @@ class Lane(unittest.TestCase):
         got = srv.hear(sec)
         return time.monotonic() - t0, got["result"]["content"][0]["text"]
 
+    def test_large_response_survives_short_reads_and_pipe_writes(self):
+        payload = "x" * (192 * 1024) + " last line"
+        self.serve.work = lambda *args: (payload, False)
+        short = """import os
+read, write = os.read, os.write
+os.read = lambda fd, size: read(fd, min(1021, size))
+os.write = lambda fd, data: write(fd, data[:997 if fd == 1 else 17])
+"""
+        with mock.patch.object(CT, "SERVER", short + CT.SERVER):
+            server = self.live(own_ms=5000)
+        self.assertEqual(self.call(server, 5, [0])[1], payload)
+
+    def test_failed_turn_releases_open_directory(self):
+        self.serve.close()
+        opened = []
+        real_open = os.open
+
+        def record(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if path == self.dir:
+                opened.append(fd)
+            return fd
+
+        with mock.patch.object(os, "open", record), mock.patch.object(RUN, "write_json", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.serve.turn()
+        self.assertIsNone(self.serve.fd)
+        with self.assertRaises(OSError):
+            os.fstat(opened[-1])
+
+    def test_failed_answer_leaves_no_temporary(self):
+        with mock.patch.object(os, "replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                CT.write_at(self.serve.fd, "response-1.json", b"answer")
+        self.assertEqual(os.listdir(self.dir), [])
+
     def blocking(self):
         """A work that runs until its stop is set; (started, ended) events."""
         go, done = threading.Event(), threading.Event()
@@ -171,7 +207,7 @@ os.write = lambda fd, data: write(fd, data[:997 if fd == 1 else 17])
             return fd
 
         with mock.patch.object(os, "open", record), \
-                mock.patch.object(RUN, "_write_json", side_effect=OSError):
+                mock.patch.object(RUN, "write_json", side_effect=OSError):
             with self.assertRaises(OSError):
                 self.serve.turn()
         self.assertIsNone(self.serve.fd)
@@ -274,14 +310,14 @@ class CancelTest(Lane):
         go, done = self.blocking()
         request(self.dir, 1)
         self.serve.tick()
-        self.assertTrue(go.wait(5))
+        self.assertTrue(go.wait(scaled(5)))
         self.cancel(1, "other")       # a cancel without the request's nonce ends nothing
         self.serve.tick()
         self.assertFalse(done.wait(0.3))
         self.cancel(1)
         self.serve.tick()
-        self.assertTrue(done.wait(5))
-        self.serve.thread.join(5)
+        self.assertTrue(done.wait(scaled(5)))
+        self.serve.thread.join(scaled(5))
         self.assertIsNone(response(self.dir, 1))
         self.assertEqual((self.serve.expected, self.serve.calls), (2, 1))
         self.serve.work = lambda idx, stop, n, *a: (self.ran.append(idx), ("ran", False))[1]
@@ -316,10 +352,10 @@ class CancelTest(Lane):
         srv.hear()
         srv.say({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                  "params": {"name": "check", "arguments": {"commands": [0]}}})
-        self.assertTrue(go.wait(10))
+        self.assertTrue(go.wait(scaled(10)))
         srv.say({"jsonrpc": "2.0", "method": "notifications/cancelled",
                  "params": {"requestId": 5, "reason": "timed out"}})
-        self.assertTrue(done.wait(5))
+        self.assertTrue(done.wait(scaled(5)))
         self.assertTrue(wait_for(lambda: not self.serve.thread.is_alive()))
         self.assertIsNone(response(self.dir, 1))
         self.serve.work = lambda idx, stop, n, *a: (self.ran.append(idx), ("ran", False))[1]
@@ -436,14 +472,14 @@ class StepTest(Lane):
         self.serve.work = work
         request(self.dir, 1)
         self.serve.tick()
-        self.assertTrue(go.wait(5))
+        self.assertTrue(go.wait(scaled(5)))
         put(self.dir, "cancel-1.json", json.dumps({"n": 1, "nonce": "n0"}))
         self.serve.tick()
         request(self.dir, 2)
         self.serve.tick()
         self.assertEqual(response(self.dir, 2)["text"], "refused: busy: a cancelled check of "
                          "yours is being ended; call again shortly")
-        self.assertTrue(done.wait(5))
+        self.assertTrue(done.wait(scaled(5)))
 
 
 # -- n181 --------------------------------------------------------------------------------------

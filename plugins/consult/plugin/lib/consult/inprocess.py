@@ -28,7 +28,7 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKERS = os.path.join(HERE, "checkers")
-LOADED = {}
+LOADED: dict[str, types.ModuleType] = {}
 
 
 class NotStarted(Exception):

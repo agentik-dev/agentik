@@ -17,6 +17,7 @@ from unittest import mock
 from tests.test_s2_intake import desk
 from tests.test_s4a_allocation_check import ALL_BUT_HELD
 from tests.test_s4a_allocation_write import Desk
+from tests._timing import scaled
 
 HINT = "; agentik spec allocation --check"
 R1 = ("- 1.1 The desk MUST record each loan.\n"
@@ -35,7 +36,7 @@ class Accepting(Desk):
         self.env.update({"GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester",
                          "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester"})
         subprocess.run(["git", "-C", self.repo, "symbolic-ref", "HEAD", "refs/heads/main"],
-                       env=self.env, check=True, timeout=30)
+                       env=self.env, check=True, timeout=scaled(30))
         self.take(desk(1))
         self.twins = 0
 
