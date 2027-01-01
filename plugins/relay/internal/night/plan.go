@@ -5,7 +5,6 @@ package night
 import (
 	"cmp"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -958,10 +957,12 @@ func verifyBaseline(sh effects.Shell, root, verify, unrun string, limit ...time.
 		return &relay.Check{Name: verify, Expect: "exit 0", MainExit: -1, MainLast: unrun, Status: relay.CheckUnrun}
 	}
 	line, err := verifyLine(sh, root, verify)
-	// The probe never started (§15): the load, the budget, the owner's stop (AR34 act 2).
-	var owner stopError
-	if errors.Is(err, errLoad) || errors.Is(err, errBudget) || errors.As(err, &owner) {
-		return &relay.Check{Name: verify, Expect: "exit 0", MainExit: -1, MainLast: err.Error(), Status: relay.CheckUnrun}
+	// The probe gave no answer: it never started (§15: the load, the
+	// budget, the owner's stop, AR34 act 2), did not finish, or ended
+	// another way. Unrun with the reason, as the gate's verify is, never
+	// a repo without a line (row 282).
+	if err != nil {
+		return &relay.Check{Name: verify, Expect: "exit 0", MainExit: -1, MainLast: effects.LastLine(err.Error()), Status: relay.CheckUnrun}
 	}
 	if line == "" {
 		return nil
