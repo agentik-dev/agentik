@@ -513,6 +513,7 @@ def event(writer, box, kind):
 
 # The clauses that cure F1, held whole in each text that names the lines shown with its prompt.
 STOP = "Before anything else, check for a STOP, a handover or an owner hold, and keep it."
+SHOWN = "The lines shown with this prompt"
 STANDS = "as another session's words and not the owner's"
 TAKEN = "They are already taken, and the inbox lists them as taken"
 EMPTY = "so an empty inbox does not mean there is nothing to do."
@@ -544,7 +545,7 @@ def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
     # A job's result is whole where the text says; the reply is whole in the line shown.
     rc, whole = run(capsys, said["gate show"], JOB)
     assert (rc == 0 and json.loads(whole)["exit"] == 0) == (kind == "gate"), whole
-    for clause in (STOP, STANDS, TAKEN, CLOSE, OTHERS):
+    for clause in (STOP, SHOWN, STANDS, TAKEN, CLOSE, OTHERS):
         assert clause in text, clause
     assert text.index(STOP) < text.index(shown) < text.index(said["line inbox"])
     assert text.index("Next act") < text.index(said["line inbox"])
@@ -558,7 +559,7 @@ def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
 
 
 def test_stage_one_holds_the_clauses_whole():
-    for clause in (STOP, STANDS, TAKEN, EMPTY, CLOSE, OTHERS,
+    for clause in (STOP, SHOWN, STANDS, TAKEN, EMPTY, CLOSE, OTHERS,
                    "are the work that woke it: handle each one"):
         assert clause in codex_wake.TEXT, clause
 
