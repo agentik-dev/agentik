@@ -6,7 +6,6 @@ wrote twice (n297). The fixture is d48's: temp git repos made by `git init` and 
 `BaseException` raised from a wrapped call at its k-th call, as a signal or a killed process
 ends a write. Rows R1 to R9 are the row's."""
 
-import contextlib
 import hashlib
 import io
 import json
@@ -260,15 +259,20 @@ class R1Journal(Fixture):
         self.assertEqual(temps_in(repo), [])
         self.ok("render", "--check")
 
-    def failing_restore(self, then):
-        """Row 283: `os.replace` with the second target's replacement failing for a full disk,
-        and each restoring rename after it doing `then()`."""
-        real, seen = os.replace, {}
+    def failing_restore(self, then, aside=lambda: None):
+        """Row 283: `os.replace` with the replacement of the second file that existed before
+        the write failing for a full disk; each rename of a file already replaced aside to
+        its temp name doing `aside()` first, and each restoring rename `then()`."""
+        real, seen, existed = os.replace, {}, []
 
         def replace(src, dst, *args, **kwargs):
+            if src in seen:
+                aside()
             seen[dst] = seen.get(dst, 0) + 1
-            if len([d for d in seen if not d.endswith(JOURNAL)]) == 2 and seen[dst] == 1:
-                raise OSError(28, "No space left on device")
+            if seen[dst] == 1 and not dst.endswith(JOURNAL) and os.path.exists(dst):
+                existed.append(dst)
+                if len(existed) == 2:
+                    raise OSError(28, "No space left on device")
             if seen[dst] == 2:
                 then()
             return real(src, dst, *args, **kwargs)
@@ -289,7 +293,7 @@ class R1Journal(Fixture):
         said = flat(out + err)
         self.assertEqual(code, 2, said)
         self.assertIn("the rollback failed part-way", said)
-        held = re.findall(r"(\S+) holds the new text, its previous text is in (\S+)", said)
+        held = re.findall(r"(\S+) holds the new text, its previous text is in ([^\s;]+)", said)
         self.assertEqual(len(held), 1, said)
         kept = held[0][1]
         self.assertTrue(os.path.isfile(kept), said)
@@ -306,22 +310,22 @@ class R1Journal(Fixture):
         self.assertEqual(temps_in(repo), [])
 
     def test_row283_a_stop_during_the_rollback_then_the_repair(self):
-        """Row 283 R4: a stop after a failed replacement, as the rollback keeps the new text or
-        restores a file; the journal stays and the repair completes the write."""
+        """Row 283 R4: a stop after a failed replacement, as the rollback renames a file's new
+        bytes aside or its previous bytes back, the file then missing; the journal stays and
+        the repair completes the write."""
         argv = ["accept", "9", "10", "--source", "s"]
         want = self.whole(*argv)
-        for at in ("link", "replace"):
+        for at in ("aside", "restore"):
             with self.subTest(at=at):
                 repo = self.ledger("stop-in-rollback-" + at)
 
                 def stop():
-                    raise Stop("replace")
-                patches = [self.failing_restore(stop if at == "replace" else lambda: None)]
-                if at == "link":
-                    patches.append(stopping("link", 1)[0])
-                with patches[0], contextlib.ExitStack() as stack:
-                    for patch in patches[1:]:
-                        stack.enter_context(patch)
+                    raise Stop(at)
+                if at == "aside":
+                    patch = self.failing_restore(lambda: None, stop)
+                else:
+                    patch = self.failing_restore(stop)
+                with patch:
                     with self.assertRaises(Stop):
                         self.run_cli(*argv)
                 self.assertTrue(os.path.isfile(self.journal(repo)))

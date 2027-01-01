@@ -160,8 +160,10 @@ class Write(Hermetic):
 
 NO_SPACE = 28  # errno.ENOSPC, the full disk a second failure meets
 PART_WAY = "the rollback failed part-way"
-HELD = re.compile(r"(\S+) holds the new text, (?:its previous text is in (\S+)|it did not exist "
+HELD = re.compile(r"(\S+) holds the new text, (?:its previous text is in ([^\s;]+)|it did not exist "
                   r"before)")
+MISSING = re.compile(r"(\S+) is missing, its new text is in ([^\s;]+) and its previous text in "
+                     r"([^\s;]+)")
 
 
 def failing(name, pick, holder=os):
@@ -280,7 +282,9 @@ class RollBack(Hermetic):
             self.assertEqual(listing, {n for n, old in self.OLD.items() if old}, said)
             return
         held = {path: kept for path, kept in HELD.findall(said)}
-        self.assertTrue(held, said)
+        missing = {path: (temp, kept) for path, temp, kept in MISSING.findall(said)}
+        self.assertTrue(held or missing, said)
+        self.assertTrue(journal or not missing, said)
         self.assertIn("remove each kept copy", said)
         for name, old in self.OLD.items():
             path = os.path.join(folder, name)
@@ -296,12 +300,23 @@ class RollBack(Hermetic):
                 with open(kept, "rb") as handle:
                     self.assertEqual(handle.read(), old[0], said)
                 self.assertEqual(stat.S_IMODE(os.stat(kept).st_mode), old[1], said)
+            elif path in missing:
+                # R4: a restoring rename and the rename back both failed; the journal's
+                # temp holds the new bytes, which the repair puts in place
+                self.assertFalse(os.path.lexists(path), said)
+                temp, kept = missing[path]
+                with open(temp, "rb") as handle:
+                    self.assertEqual(handle.read(), self.NEW[name].encode(), said)
+                with open(kept, "rb") as handle:
+                    self.assertEqual(handle.read(), old[0], said)
+                self.assertEqual(stat.S_IMODE(os.stat(kept).st_mode), old[1], said)
             elif old is None:
                 self.assertFalse(os.path.lexists(path), said)
             else:
                 with open(path, "rb") as handle:
                     self.assertEqual(handle.read(), old[0], said)
-        kept = {os.path.basename(kept) for kept in held.values() if kept}
+        kept = {os.path.basename(kept) for kept in held.values() if kept} | \
+            {os.path.basename(kept) for _temp, kept in missing.values()}
         there = {name for name in self.ORDER if os.path.lexists(os.path.join(folder, name))}
         others = {name for name in listing if not name.startswith(".decisions-")}
         if not journal:
@@ -353,28 +368,30 @@ class RollBack(Hermetic):
                     self.assertNotIn(PART_WAY, said)
                     self.judge(folder, said, journal)
 
-    def restores(self, folder, fail, restore_fails, link_fails=()):
+    def restores(self, folder, fail, restore_fails, aside_fails=(), back_fails=()):
         """Patches: the replacement of `fail` fails; the restoring rename of each name in
-        `restore_fails` fails (an unlink for the file that was new); each `os.link` onto a
-        journal temp of a name in `link_fails` fails."""
+        `restore_fails` fails (for the file that was new, its removal: an unlink, or with a
+        journal the rename aside). With a journal, each file is first renamed aside to its
+        temp name, which fails for each of `aside_fails`, and where its restoring rename
+        fails it is renamed back, which fails for each of `back_fails`."""
         paths = {os.path.join(folder, name): name for name in self.ORDER}
+        aside = set(aside_fails) | {name for name in restore_fails if self.OLD[name] is None}
         seen = []
 
         def replace(n, args):
+            if paths.get(os.fspath(args[0])) in aside:
+                return True
             name = paths.get(os.fspath(args[1]))
             if name is None:
                 return False
             seen.append(name)
-            first = seen.count(name) == 1
-            return (first and name == fail) or (not first and name in restore_fails)
+            count = seen.count(name)
+            return (count == 1 and name == fail) or (count == 2 and name in restore_fails) \
+                or (count == 3 and name in back_fails)
 
         def unlink(n, args):
             return paths.get(os.fspath(args[0])) in restore_fails
-
-        def link(n, args):
-            return paths.get(os.fspath(args[0])) in link_fails
-        return [failing("replace", replace)[0], failing("unlink", unlink)[0],
-                failing("link", link)[0]]
+        return [failing("replace", replace)[0], failing("unlink", unlink)[0]]
 
     def test_a_failed_replacement_with_each_failed_restoration(self):
         """R2, R3, R4: the k-th replacement fails, then any set of the restoring renames."""
@@ -390,24 +407,25 @@ class RollBack(Hermetic):
                         self.assertEqual(PART_WAY in said, bool(broken), said)
                         self.assertTrue(said.startswith(os.path.join(folder, fail)), said)
 
-    def test_a_link_that_fails_keeps_the_new_text_another_way(self):
-        """R4: with a journal, a restoration first keeps the new bytes at the journal's temp
-        name; where `os.link` cannot, they are written there, and the rollback is whole."""
+    def test_a_file_that_cannot_be_renamed_aside_stays_new(self):
+        """R4: with a journal, a file whose new bytes cannot be renamed aside to the journal's
+        temp name for them is left new, so the journal stays whole and the repair can
+        complete it."""
         folder = self.fresh()
-        said = self.write(folder, True, self.restores(folder, "b.md", (), ("c.md", "a.md")))
-        self.assertNotIn(PART_WAY, said)
-        self.judge(folder, said, True)
-
-    def test_new_text_that_cannot_be_kept_is_not_restored(self):
-        """R4: where the new bytes can be kept at no temp name, that file is left new, so the
-        journal stays whole and the repair can complete it."""
-        folder = self.fresh()
-        patches = self.restores(folder, "b.md", (), ("a.md",))
-        patches.append(failing("mkstemp", lambda n, a: n > 6, tempfile)[0])
-        said = self.write(folder, True, patches)
+        said = self.write(folder, True, self.restores(folder, "b.md", (), ("a.md",)))
         self.assertIn(PART_WAY, said)
         self.judge(folder, said, True)
         self.assertIn(os.path.join(folder, "a.md") + " holds the new text", said)
+        self.assertNotIn("c.md", said.split(PART_WAY)[1])
+
+    def test_a_restoration_and_the_rename_back_that_both_fail(self):
+        """R3, R4: with a journal, the file is missing, its new bytes lie at the journal's
+        temp name and its previous bytes in a kept copy, and the Refusal says so."""
+        folder = self.fresh()
+        said = self.write(folder, True, self.restores(folder, "b.md", ("a.md",), (),
+                                                       ("a.md",)))
+        self.assertIn(os.path.join(folder, "a.md") + " is missing", said)
+        self.judge(folder, said, True)
 
     def test_a_link_as_a_target_stays_a_link(self):
         """R2: a target written through a link is restored through it."""
@@ -432,14 +450,14 @@ class RollBack(Hermetic):
                     self.assertEqual(stat.S_IMODE(os.stat(link).st_mode), 0o640)
 
     def test_two_targets_that_are_one_file_are_refused(self):
-        """R5: by path, by a spelling of it, by a symbolic and by a hard link; nothing written."""
+        """R5: by path, by a spelling of it and by a symbolic link; nothing written. A hard
+        link is two names that each rename parts, as before (test_linked_agents_md)."""
         folder = self.fresh()
         a = os.path.join(folder, "a.md")
         os.symlink("a.md", os.path.join(folder, "soft.md"))
         os.link(a, os.path.join(folder, "hard.md"))
         before = sorted(os.listdir(folder))
-        for other in (a, os.path.join(folder, ".", "a.md"), os.path.join(folder, "soft.md"),
-                      os.path.join(folder, "hard.md")):
+        for other in (a, os.path.join(folder, ".", "a.md"), os.path.join(folder, "soft.md")):
             for journal in (None, os.path.join(folder, ".new.journal")):
                 with self.subTest(other=other, journal=journal):
                     with self.assertRaises(Refusal) as caught:
