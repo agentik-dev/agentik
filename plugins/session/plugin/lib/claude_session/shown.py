@@ -24,11 +24,13 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from . import store
+from . import harness, store
 
 DIR = "showing"
 CODEX_WALL = 25.0           # Codex's generated file names no limit; a hook of 30 s was seen live
-SPARE = 1.0                 # a mark goes only where its hook ended this far inside the limit
+# A mark goes only where its hook ended this far inside the limit: the hook's own margin, so that
+# one that ends before its own deadline, with its output taken, shows its line once (review 10, F2).
+SPARE = harness.HOOK_MARGIN
 SLACK = 10.0                # past the limit, a hook whose process id still answers is over
 _NAME = re.compile(r"([0-9a-f]{12})\.json\Z")
 _READ = 1024

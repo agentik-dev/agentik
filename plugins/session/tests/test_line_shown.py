@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from claude_session import gate, hooks, line_inbox, lines, shown, stranded, waiter
+from claude_session import gate, harness, hooks, line_inbox, lines, shown, stranded, waiter
 from test_in3_line import checkout, send, state
 
 SID = "01234567-89ab-cdef-0123-456789abcdef"
@@ -38,6 +38,14 @@ elif step == "moved":
     dies(lines, "take", True)
 elif step == "output":
     dies(shown, "done", False)
+elif step.startswith("late-"):
+    import time
+    real = shown.done
+    def done(*a, **k):
+        if shown._RUN:                  # the hook ends this many seconds after its start
+            shown._RUN[0].began = time.monotonic() - float(step[5:])
+        real(*a, **k)
+    shown.done = done
 elif step == "silent":
     real = lines.take
     def take(*a, **k):
@@ -208,6 +216,21 @@ def test_the_limit_runs_from_the_shims_start(two):
     line = begun(two[0])
     shown.done(json.dumps(line), Out())
     assert marks(two[0]) == [lid]
+
+
+@pytest.mark.parametrize("took", [4.05, 4.45])
+def test_a_hook_that_ends_inside_its_deadline_shows_its_line_once(two, took):
+    """Review 10, F2: Claude takes a prompt hook's output up to 5 s, and the hook's own deadline is
+    half a second inside that. One that ends between 4.0 and 4.5 s takes its mark off, and the next
+    prompt shows the next line."""
+    alpha = two[0]
+    first = text(alpha, "the first")
+    old(alpha, first)
+    second = text(alpha, "the second")
+    assert first in hook(alpha, step=f"late-{took}") and marks(alpha) == []
+    out = hook(alpha)
+    assert second in out and first not in out
+    assert shown.SPARE is harness.HOOK_MARGIN           # one number, the hook's own
 
 
 def test_a_mark_that_cannot_be_written_moves_nothing(two, monkeypatch):
