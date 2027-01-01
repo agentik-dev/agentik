@@ -272,3 +272,15 @@ def test_ending_shapes():
     for bad in ("- limit ended: Delay release;", "- limit ended: Delay release; covers row 1;",
                 "- limit ended: ; evidence", "- limit ended: x; covers ; evidence", "- ended: x; y"):
         assert lw.ending(bad) is None, bad
+
+
+@pytest.mark.parametrize("ended, warned", [
+    ("```md\n" + SHORT + "\n```", True),
+    ("~~~\n## Handover\n" + SHORT + "\n~~~", True),
+    ("```md\n## Limits\n" + ROW1 + "\n```", True),
+    ("```md\n## Other\n```\n" + SHORT, False),
+    ("```sample```\n" + SHORT, False),
+])
+def test_a_fenced_example_is_no_ending(old, ended, warned):
+    save(old, note(ROW1))
+    assert bool(lw.dropped(old, note(ended=ended), None)) == warned

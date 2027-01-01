@@ -70,6 +70,8 @@ STALLED_RED = "STALLED without its parts"
 REDS = (RED, STALLED_RED)
 # Packet in2: the seventh part, optional, and its one line shape besides `- none`.
 LIMITS = "## Limits"
+# A heading that ends a section: level one or two, as the Next act reads it.
+_HEADING = re.compile(r"^ {0,3}#{1,2}(?:[ \t]|$)")
 WAITS = "## Waits on the owner"
 HAND = "- hand: "
 HAND_SHAPE = "'- hand: <what>; `<command>`'"
@@ -153,11 +155,21 @@ def waits_parts(raw: bytes) -> list[list[tuple[int, str]]]:
 
 
 def _sections(raw: bytes, heading: str) -> list[list[tuple[int, str]]]:
-    """Nonblank lines with original spacing, including duplicate sections."""
+    """Nonblank lines with original spacing and their line numbers, including duplicate
+    sections. A fenced example is no heading and no line: the lines that continuity's reader
+    hides from the Next act (its fences and checklists) are skipped, and a section ends at a
+    heading of level one or two, as the Next act's does."""
+    from agentik_core import continuity
+    text = raw.decode("utf-8", "replace")
+    hidden: set = set()
+    for _ in continuity._items(text, hidden):
+        pass
     parts: list = []
     cur = None
-    for i, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
-        if line.startswith("## "):
+    for i, line in enumerate(text.splitlines(), 1):
+        if i in hidden:
+            continue
+        if _HEADING.match(line):
             cur = [] if line.rstrip() == heading else None
             if cur is not None:
                 parts.append(cur)
@@ -328,7 +340,7 @@ def _next_act_lines(text: str):
         if line.rstrip() == NEXT_ACT:
             break
     for line in lines:
-        if re.match(r"^ {0,3}#{1,2}(?:[ \t]|$)", line):
+        if _HEADING.match(line):
             break
         yield line
 

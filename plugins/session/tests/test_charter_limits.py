@@ -49,3 +49,22 @@ def test_open_and_show(tmp_path):
 
 def test_continuity_rule_is_shared():
     assert "word for word" in rules.WORK
+
+
+# ---- Review 3's follow-up to B2: a fenced example is no limit and no heading ---------------
+
+FENCE_CASES = {
+    "example limit": ("```md\n## Limits\n" + OWNER + "\n```\n", None),
+    "example body": ("## Limits\n~~~\n" + OWNER + "\n~~~\n- none\n", []),
+    "example heading": ("## Limits\n~~~\n## Other\n~~~\n" + OWNER + "\n", [(5, OWNER)]),
+    "inline span": ("```sample```\n## Limits\n" + OWNER + "\n", [(3, OWNER)]),
+    "real heading ends": ("## Limits\n" + OWNER + "\n# Later\n- prose\n", [(2, OWNER)]),
+}
+
+
+@pytest.mark.parametrize("label", FENCE_CASES)
+def test_fenced_examples_are_no_limits(label):
+    body, expected = FENCE_CASES[label]
+    raw = (body + "\n## Next act\nRESPAWN: work\n").encode()
+    assert charter.limits(raw) == expected
+    assert charter.limit_shape(raw) == []
