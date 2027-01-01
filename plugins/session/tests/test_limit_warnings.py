@@ -238,3 +238,37 @@ def test_launch_pin_never_takes_a_sibling(tmp_path):
     assert lw._launch_pin(folder, 1, tmp_path, fixed) is None          # not the selected name
     assert lw._launch_pin(folder, 2, tmp_path, fixed) is None          # another generation
     assert not lw.dropped(fixed, note(), ("0" * 40, "OVERNIGHT.md", "0" * 40))
+
+
+# ---- Review 3's B2: one ending for one limit -----------------------------------------------
+
+ROW1 = "- Delay release; covers row 1; by owner, 2026-12-01; until standing"
+ROW2 = ROW1.replace("row 1", "row 2")
+SHORT = "- limit ended: Delay release; owner lifted row 1"
+SCOPED = "- limit ended: Delay release; covers row 1; owner lifted row 1"
+
+
+@pytest.mark.parametrize("prior, held, ended, missing", [
+    (ROW1, "- none", SHORT, []),                                   # unique: the short form
+    (ROW1 + "\n" + ROW2, "- none", SHORT, [ROW1, ROW2]),           # ambiguous: ends neither
+    (ROW1 + "\n" + ROW2, ROW1, SHORT, [ROW2]),                     # counted before the held
+    (ROW1 + "\n" + ROW2, "- none", SCOPED, [ROW2]),
+    (ROW1 + "\n" + ROW2, ROW1, SCOPED, [ROW2]),                    # the wrong row
+    (ROW1 + "\n" + ROW2, ROW2, SCOPED, []),
+    (ROW1 + "\n" + ROW2, "- none", SCOPED.rpartition(";")[0] + ";", [ROW1, ROW2]),
+    (ROW1 + "\n" + ROW1.replace("12-01", "12-02"), "- none", SCOPED,
+     [ROW1, ROW1.replace("12-01", "12-02")]),                     # still two lines: warn each
+])
+def test_one_ending_for_one_limit(old, prior, held, ended, missing):
+    save(old, note(prior))
+    found = lw.dropped(old, note(held, ended=ended), None)
+    assert found == ["Limits dropped without an ending record: " + x for x in missing]
+
+
+def test_ending_shapes():
+    assert lw.ending(SHORT) == ("Delay release", None)
+    assert lw.ending(SCOPED) == ("Delay release", "row 1")
+    assert lw.ending(SCOPED + "; with a; in it") == ("Delay release", "row 1")
+    for bad in ("- limit ended: Delay release;", "- limit ended: Delay release; covers row 1;",
+                "- limit ended: ; evidence", "- limit ended: x; covers ; evidence", "- ended: x; y"):
+        assert lw.ending(bad) is None, bad

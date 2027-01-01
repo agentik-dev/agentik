@@ -121,6 +121,39 @@ def _previous(folder, name, rev, latest, raw):
     return candidate
 
 
+ENDED = "- limit ended: "
+
+
+def ending(line: str):
+    """B2: `(restriction, scope)` of a Handover line `- limit ended: <what>; <evidence>` (scope
+    None) or `- limit ended: <what>; covers <scope>; <evidence>`; None without evidence."""
+    line = line.rstrip()
+    if not line.startswith(ENDED):
+        return None
+    what, *rest = line[len(ENDED):].split(";")
+    scope = None
+    if rest and re.match(r"covers(?:\s|$)", rest[0].strip()):
+        scope = rest.pop(0).strip()[len("covers"):].strip()
+        if not scope:
+            return None
+    if not what.strip() or not ";".join(rest).strip():
+        return None
+    return what.strip(), scope
+
+
+def endings(raw):
+    """Every ending recorded in the charter's Handover."""
+    return [found for part in charter._sections(raw, "## Handover") for _, line in part
+            for found in (ending(line),) if found]
+
+
+def _restriction(line):
+    try:
+        return charter.limit_fields(line)
+    except ValueError:
+        return line.partition(";")[0].removeprefix("- ").strip(), None
+
+
 def _same_charter(name, selected):
     """A pin names the selected charter: the same fixed name, or a dated one of its group."""
     if not continuity._NAME.fullmatch(selected):
@@ -149,21 +182,23 @@ def dropped(path, raw, pin):
         sources = [source, latest]
     else:
         sources = [_previous(folder, path.name, rev, latest, raw)]
-    held = {line for _, line in charter.limits(raw) or []}
-    ended = set()
-    for part in charter._sections(raw, "## Handover"):
-        for _, line in part:
-            match = re.fullmatch(r"- limit ended: ([^;]+); (.*\S)\s*", line)
-            if match:
-                ended.add(match[1].strip())
-    result = []
+    priors = []                    # B2: distinct prior lines across the pin and the last commit
     for prior in sources:
-        if prior:
-            for _, line in charter.limits(prior[2]) or []:
-                if line not in held and line.partition(";")[0].removeprefix("- ").strip() not in ended:
-                    result.append("Limits dropped without an ending record: " + line)
-                    held.add(line)
-    return result
+        for _, line in (charter.limits(prior[2]) or []) if prior else ():
+            if line not in priors:
+                priors.append(line)
+    keyed = [(line, *_restriction(line)) for line in priors]
+    excused = set()
+    for what, scope in endings(raw):
+        # A short ending ends a restriction that is unique; a scoped one names its line. An
+        # ending that still matches several lines ends none of them.
+        found = [line for line, name, covers in keyed
+                 if name == what and (scope is None or covers == scope)]
+        if len(found) == 1:
+            excused.add(found[0])
+    held = {line for _, line in charter.limits(raw) or []}
+    return ["Limits dropped without an ending record: " + line
+            for line in priors if line not in held and line not in excused]
 
 
 def _launch_pin(folder, gen, root, path):
