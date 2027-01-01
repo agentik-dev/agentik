@@ -105,6 +105,9 @@ defaults:
   pacing: {enabled: true, fallback: 1800, waiting: 3, meter_line_minutes: 30}
   respeak: {narrative: tech}
   relay: {enabled: auto, queue: relay/queue.yaml, merge: merge-on-green}
+  # `helpers.fable` (row s2-fable-reviews-under-opus): `off` where unset, or `review`, where a
+  # session of a lower family may start a read-only Fable reviewer, at most `fable_max` (2 where
+  # unset) in its life. The user's defaults and a profile's body set them; a repo's file cannot.
   helpers: {wait: allow}
   # `lines.wake` (packet lr5-wake): `on`, a line wakes an idle session, at most four times an hour.
   # Lowest first: this, the user's `defaults`, the user's profile, the repo's file, the local one.

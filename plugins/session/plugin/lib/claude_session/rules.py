@@ -290,7 +290,7 @@ def clause(session, ttl=None, fill=None) -> str:
     return ("; " + "; ".join(out) + tail)[:BLOCK_MAX]
 
 
-def render(session, life=None, fill=None, *, private=False) -> str:
+def render(session, life=None, fill=None, *, private=False, fable_used=0) -> str:
     """What `agentik session rules` prints: both parts as resolved, and with pacing on, item
     6: the prompt cache's lifetime `life`, `(ttl, why)` from `lifetime` (unknown when None).
     `fill`, fill.line's, is the last line (packet FW1b R4)."""
@@ -319,6 +319,7 @@ def render(session, life=None, fill=None, *, private=False) -> str:
     work = PRIVATE_WORK + " For a checkpoint, " + PRIVATE_STEPS + "." if private else WORK
     lines += [work, MESSAGES, BOUND]
     lines.append(house_line(session))
+    lines.append(fable_line(session, fable_used))
     if isinstance(fill, str):                  # packet FW1b R4: fill.line's, the last line
         lines.append(fill)
     return "\n".join(lines) + "\n"
@@ -360,6 +361,26 @@ def house_line(session) -> str:
     why = why if isinstance(why, str) and why else "the default"
     return (f"house rules: {state} ({why}): the Workflow denial and the rule that a helper "
             "runs at or below its session's model family")
+
+
+def fable_line(session, used) -> str:
+    """Row s2-fable-reviews-under-opus: `helpers.fable` and `helpers.fable_max` as resolved,
+    the count this session used (None: not read), and who sets them. A section with none
+    reads as off and 2, which is what the hook holds."""
+    s = session if isinstance(session, dict) else {}
+    h = s.get("helpers") if isinstance(s.get("helpers"), dict) else {}
+    state = "review" if h.get("fable") == "review" else "off"
+    top = h.get("fable_max")
+    top = top if isinstance(top, int) and not isinstance(top, bool) and top >= 0 else 2
+    why = s.get("helpers_fable_source")
+    why = why if isinstance(why, str) and why else "the default"
+    n = "count not read" if used is None else f"{used} of {top} used"
+    what = ("a session of a lower family may start a Fable helper only as a read-only "
+            "reviewer" if state == "review" else
+            "a Fable helper starts only under a Fable session")
+    return (f"fable helpers: {state}, {n} ({why}): {what}; only the user file and the "
+            "session's profile set helpers.fable and helpers.fable_max, a repository's "
+            "file cannot")
 
 
 def _truthy(v) -> bool:

@@ -1592,7 +1592,7 @@ def _house_rules_off(payload: dict, env) -> bool:
         return False
 
 
-def _spawn_rule(payload: dict, env) -> str | None:
+def _spawn_rule(payload: dict, env, said: list | None = None) -> str | None:
     """The one line that denies this spawn, else None. Packet wfd: every Workflow call is
     denied, first and unconditionally, its call unread (no script, no path, no name), so the
     rule cannot raise and cannot fail open. Packet wfg R5: a Fable helper on Agent or Task
@@ -1601,7 +1601,10 @@ def _spawn_rule(payload: dict, env) -> str | None:
     denied too; a session not known, or of no ranked family, denies a Fable helper alone.
     Packet sr1b G4: after the Workflow denial and before the family rule, `_pin_rule`'s line
     where the session's profile pins its helpers. Packet ux-answers-hooks R1: where
-    `_house_rules_off`, the Workflow denial and the family rule are off; the pin rule holds."""
+    `_house_rules_off`, the Workflow denial and the family rule are off; the pin rule holds.
+    Row s2-fable-reviews-under-opus: where the session's `helpers.fable` is `review`,
+    `_fable_review` rules on a main thread's Fable helper under a ranked lower family; a call it
+    passes appends its `Fable review n of m` line to `said`."""
     from . import tiers
     tool = payload.get("tool_name")
     if tool == "Workflow":
@@ -1633,6 +1636,12 @@ def _spawn_rule(payload: dict, env) -> str | None:
                 f"Name model: '{parent}' on the call.")
     if parent == "fable":
         return None
+    review = _fable_review(payload, env, ti, parent)    # row s2-fable-reviews-under-opus
+    if review is not None:
+        line, note = review
+        if note is not None and said is not None:
+            said.append(note)
+        return line
     runs = MODEL_UNKNOWN if parent is None else f"this one runs {parent}"
     if not named:                                       # h5 R3: the type named it
         return ("agentik-session: a Fable helper starts only under a Fable session: "
@@ -1640,6 +1649,126 @@ def _spawn_rule(payload: dict, env) -> str | None:
                 f"{_token(model)}. Name model: 'opus' on the call.")
     return ("agentik-session: a Fable helper starts only under a Fable session: "
             + runs + ". Name model: 'opus', or use an agent type that names its own model.")
+
+
+# Row s2-fable-reviews-under-opus: the tools whose presence in an agent type's own `tools:` list
+# makes it no reviewer (each edits a file of the checkout or starts another helper), the state
+# file that keeps the session's count and its lock.
+FABLE_WRITERS = ("Edit", "MultiEdit", "NotebookEdit", "Agent", "Task", "Workflow", "*")
+FABLE_COUNT = "fable.json"
+FABLE_LOCK = ".fable.lock"
+FABLE_SETTING = ("the setting helpers.fable_max is raised only by the person, in the user "
+                 "file's defaults or the session's profile (a repository's file cannot set it), "
+                 "and holds from the next session")
+
+
+def _fable_setting(sdir) -> tuple:
+    """(`helpers.fable`, `helpers.fable_max`) of the session's resolved file; ("off", 2) where
+    neither is read, which is the rule as at the base."""
+    s = _regular_json(sdir / "resolved.json").get("session") if sdir else None
+    h = s.get("helpers") if isinstance(s, dict) else None
+    h = h if isinstance(h, dict) else {}
+    top = h.get("fable_max")
+    top = top if isinstance(top, int) and not isinstance(top, bool) and top >= 0 else 2
+    return ("review" if h.get("fable") == "review" else "off"), top
+
+
+def fable_used(sdir) -> int | None:
+    """The Fable helpers this session started under `helpers.fable: review`: 0 with no file or
+    no session folder, None where the file is there and holds no whole number 0 or more."""
+    if sdir is None or not os.path.lexists(sdir / FABLE_COUNT):
+        return 0
+    n = _regular_json(sdir / FABLE_COUNT).get("used")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
+
+
+def _fable_take(sdir: Path, top: int):
+    """Under the session's lock: (True, the number this call takes, 1 to `top`), (False, the
+    number used) where none is left, or a str saying why the count is not read. Two calls of one turn run their hooks at once; the lock makes one of them
+    read the other's write, so they cannot both take the last one."""
+    fd = os.open(sdir / FABLE_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        until = time.monotonic() + 2.0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    return "its count's lock was held for 2 s"
+                time.sleep(0.005)
+        used = fable_used(sdir)
+        if used is None:
+            return f"its count, {FABLE_COUNT} in the session's folder, cannot be read"
+        if used >= top:
+            return False, used
+        tmp = sdir / f".{FABLE_COUNT}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps({"used": used + 1}) + "\n")
+        os.replace(tmp, sdir / FABLE_COUNT)
+        return True, used + 1
+    finally:
+        os.close(fd)
+
+
+def _fable_reviewer(ti: dict, payload: dict, env) -> str | None:
+    """None where the call's agent type is a reviewer: each definition that claims it gives a
+    `tools:` list and none of FABLE_WRITERS is in it (a `Tool(...)` entry counts as its tool).
+    Else the words for what it is not."""
+    typ = ti.get("subagent_type")
+    if not isinstance(typ, str) or not typ:
+        return "the call names no agent type, and a built-in type has no tools list to read"
+    t = _token(typ)
+    try:
+        hits = _agent_hits(typ, payload, env)
+    except Exception:                                   # noqa: BLE001  (no reviewer)
+        hits = []
+    if not hits:
+        return f"agent type {t} has no definition that can be read"
+    for g in hits:
+        if not g[3]:
+            return f"agent type {t} has a definition with no tools list"
+        bad = [w for w in g[3] if w.split("(", 1)[0] in FABLE_WRITERS]
+        if bad:
+            return f"agent type {t} lists {_token(bad[0].split('(', 1)[0])} among its tools"
+    return None
+
+
+def _fable_review(payload: dict, env, ti: dict, parent) -> tuple | None:
+    """Row s2-fable-reviews-under-opus: for a Fable helper under a session whose family ranks
+    below Fable, (line, None) that refuses it or (None, note) that passes it, where the
+    session's `helpers.fable` is `review`; None everywhere else (a helper's own call, a session
+    of no ranked family, the setting off or not read), which leaves the family rule's line as
+    at the base. It passes a reviewer type while the count holds, taking one under the lock;
+    a call that the role rule, the budget posture, another hook or the person refuses after it
+    passed has still used one, and none is given back."""
+    from . import tiers
+    if payload.get("agent_id") or parent not in tiers.ORDER:
+        return None
+    try:
+        sdir = _session_dir(payload.get("session_id"), env, fallback=False)
+    except Exception:                                   # noqa: BLE001  (nw7, as the rest)
+        return None
+    fable, top = _fable_setting(sdir)
+    if fable != "review":
+        return None
+    head = f"agentik-session: a Fable helper under this {parent} session starts only as a reviewer"
+    why = _fable_reviewer(ti, payload, env)
+    if why is not None:
+        return (f"{head}, and {why}. Name model: 'opus' on the call, or use an agent type whose "
+                "own tools list holds none of Edit, MultiEdit, NotebookEdit, Agent, Task and "
+                "Workflow."), None
+    try:
+        got = _fable_take(sdir, top)
+    except OSError as e:
+        got = f"its count could not be kept ({type(e).__name__})"
+    if isinstance(got, str):
+        return (f"agentik-session: no Fable review starts: {got}, and a count not read "
+                "refuses. Name model: 'opus' on the call."), None
+    taken, n = got
+    if taken:
+        return None, f"agentik-session: Fable review {n} of {top} (helpers.fable: review)."
+    return (f"agentik-session: this session has started {n} of its {top} Fable reviews "
+            f"(helpers.fable_max: {top}). Name model: 'opus' on the call; {FABLE_SETTING}."), None
 
 
 _TYPE_PART = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -2741,7 +2870,8 @@ def _pre_tool_use(payload: dict, env) -> dict:
     warn = None
     if tool in SPAWNING_TOOLS:       # wfd, wfg: any posture, a helper's too, no call opened
         try:
-            line = _spawn_rule(payload, os.environ if env is None else env)
+            fable_note = []          # row s2-fable-reviews-under-opus: a pass's count line
+            line = _spawn_rule(payload, os.environ if env is None else env, fable_note)
         except Exception as e:                          # noqa: BLE001  (wfg r1: R6 too)
             line = (f"agentik-session: {_token(tool)} denied before launch: the guard failed "
                     f"({type(e).__name__}) and fails closed. Retry once; if it repeats, "
@@ -2755,6 +2885,8 @@ def _pre_tool_use(payload: dict, env) -> dict:
             return _deny(warn, f"agentik-session: denied a {_token(tool)} spawn before launch.")
         if posture not in ("signal", "ask"):
             warn = None
+        if fable_note:               # said with the launch, as the role rule's warning is
+            warn = (warn + " " if warn else "") + fable_note[0]
     if tool == "Bash":               # rc1 R1: any posture, a helper's too, no call opened
         if _gated(tool, "_background_close", _background_close, payload):   # Q5: fails closed
             return _deny(BACKGROUND_CLOSE_DENY,

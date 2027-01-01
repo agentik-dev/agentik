@@ -1,0 +1,286 @@
+"""Row s2-fable-reviews-under-opus: an Opus session may start a Fable reviewer (items 1 to 5).
+
+1: `helpers.fable` (off or review) and `helpers.fable_max` (2), set by the user's file and the
+profile alone. 2: under review, a main thread's Fable helper passes as a reviewer type alone.
+3: the count, under a lock, in the session's folder. 4: the words. 5: off is the base.
+
+Every state is under conftest's temp HOME and state root; the project and the user's config
+folder are under tmp_path, with made-up type names. No test starts a `claude` or a `make`.
+"""
+import json
+import os
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from claude_session import config, hooks, plug, resolver, rules
+
+SID = "fable-rev-0000-1111-2222"
+OPUS, FABLE = "claude-opus-5-5", "claude-fable-5-2"
+READER = "Read, Grep, Glob, Write, Bash"
+
+
+@pytest.fixture(autouse=True)
+def world(tmp_path, monkeypatch):
+    for k in ("CLAUDE_SESSION_CONFIG", "CLAUDE_SESSION_PROFILE", "CLAUDE_PROJECT_DIR",
+              "CLAUDE_CODE_SUBAGENT_MODEL", "AGENTIK_SECURITY_RUN"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SID)
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config.ensure_dirs()
+    return SimpleNamespace(tmp=tmp_path, cfg=cfg, repo=repo)
+
+
+def sdir():
+    d = hooks._session_dir(SID, os.environ)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def session(model=OPUS, fable="review", top=2, **more):
+    for name in ("model.json", "meter.json"):
+        (sdir() / name).write_text(json.dumps({"model": model}))
+    h = {"wait": "allow", **({} if fable is None else {"fable": fable, "fable_max": top})}
+    (sdir() / "resolved.json").write_text(json.dumps({"session": {"helpers": h, **more}}))
+
+
+def agent(w, name, model="fable", tools=READER):
+    p = w.repo / ".claude" / "agents" / f"{name}.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line = "" if tools is None else f"tools: {tools}\n"
+    p.write_text(f"---\nname: {name}\ndescription: d\nmodel: {model}\n{line}---\nbody\n")
+
+
+def call(w, ti, **extra):
+    payload = {"tool_name": "Agent", "session_id": SID, "cwd": str(w.repo),
+               "tool_input": {"prompt": "p", "description": "d", **ti}, **extra}
+    return hooks.pre_tool_use(payload, os.environ)
+
+
+def reason(out):
+    hso = out.get("hookSpecificOutput") or {}
+    return hso.get("permissionDecisionReason") if hso.get("permissionDecision") == "deny" \
+        else None
+
+
+def used():
+    return json.loads((sdir() / hooks.FABLE_COUNT).read_text())["used"]
+
+
+# ---- 1: the setting -----------------------------------------------------------------------
+
+def _user_file(text):
+    p = Path(os.environ["HOME"]) / ".claude" / "agentik" / "profiles.yaml"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+def _resolve(w, user=None, repo=None, local=None):
+    if user is not None:
+        _user_file(user)
+    for name, text in (("config.yaml", repo), ("config.local.yaml", local)):
+        if text is not None:
+            d = w.repo / ".claude" / "agentik"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / name).write_text(text)
+    r = resolver.resolve(w.repo, SID, dict(os.environ), profile="frontier")
+    return r.sections["session"]
+
+
+def test_1_as_it_ships_off_and_two(world):
+    s = _resolve(world)
+    assert s["helpers"] == {"wait": "refuse"} and "helpers_fable_source" not in s   # the base
+    assert hooks._fable_setting(None) == ("off", 2)
+    assert "fable helpers: off, 0 of 2 used (the default)" in rules.render(s)
+
+
+def test_1_the_users_defaults_and_profile_set_it(world):
+    s = _resolve(world, "defaults:\n  helpers: {fable: review, fable_max: 3}\n")
+    assert (s["helpers"]["fable"], s["helpers"]["fable_max"]) == ("review", 3)
+    assert s["helpers_fable_source"] == "the user file's defaults"
+    s = _resolve(world, "profiles:\n  frontier:\n    helpers: {fable: review}\n")
+    assert s["helpers"]["fable"] == "review"
+    assert s["helpers_fable_source"] == "the user file's profile frontier"
+
+
+@pytest.mark.parametrize("where", ["repo", "local"])
+def test_1_a_repositorys_file_cannot_set_either(world, where):
+    text = "session:\n  helpers: {fable: review, fable_max: 40}\n"
+    s = _resolve(world, **{where: text})
+    assert "fable" not in s["helpers"] and "fable_max" not in s["helpers"], s["helpers"]
+    s = _resolve(world, "defaults:\n  helpers: {fable_max: 1}\n", **{where: text})
+    assert (s["helpers"]["fable"], s["helpers"]["fable_max"]) == ("off", 1)
+
+
+@pytest.mark.parametrize("body", ["{fable: maybe}", "{fable_max: -1}", "{fable_max: true}"])
+def test_1_a_bad_value_refuses_the_resolve(world, body):
+    with pytest.raises(resolver.ResolveError, match=r"helpers\.fable"):
+        _resolve(world, f"defaults:\n  helpers: {body}\n")
+
+
+def test_1_rules_status_and_describe_show_both_and_the_count(world):
+    s = _resolve(world, "defaults:\n  helpers: {fable: review}\n")
+    text = rules.render(s, fable_used=1)
+    assert ("fable helpers: review, 1 of 2 used (the user file's defaults): a session of a "
+            "lower family may start") in text
+    assert "a repository's file cannot" in text
+    assert "fable helpers: off, count not read (the default)" in rules.fable_line({}, None)
+    d, rc = plug.config_read(str(world.repo), dict(os.environ), "helpers.fable")
+    assert rc == 0, d
+    row = d["settings"][0]
+    assert row["value"] == "review", row
+    assert "a repo's file" in json.dumps(row), row
+    d, rc = plug.config_read(str(world.repo), dict(os.environ), "helpers.fable_max")
+    assert rc == 0 and d["settings"][0]["value"] == 2, d
+
+
+def test_1_status_prints_the_line(world, capsys):
+    from claude_session import cli
+    session(fable="review", top=2, helpers_fable_source="the user file's defaults")
+    (sdir() / hooks.FABLE_COUNT).write_text('{"used": 1}\n')
+    from claude_session import meter
+    (sdir() / "meter.json").write_text(json.dumps({"model": OPUS}))
+    if meter.load(sdir()) is None:
+        pytest.skip("status needs a full meter")
+    cli.main(["status"])
+    assert "fable helpers: review, 1 of 2 used" in capsys.readouterr().out
+
+
+# ---- 2: the rule ----------------------------------------------------------------------------
+
+def test_2_a_reviewer_type_passes_and_says_its_count(world):
+    session()
+    agent(world, "checker")
+    out = call(world, {"subagent_type": "checker"})
+    assert reason(out) is None, out
+    assert "Fable review 1 of 2" in out.get("systemMessage", ""), out
+    assert used() == 1
+
+
+def test_2_a_call_naming_fable_with_a_reviewer_type_passes(world):
+    session()
+    agent(world, "checker", model="opus")
+    assert reason(call(world, {"subagent_type": "checker", "model": "fable"})) is None
+
+
+@pytest.mark.parametrize("tool", ["Edit", "MultiEdit", "NotebookEdit", "Agent", "Task",
+                                  "Workflow", "Edit(src/**)"])
+def test_2_a_type_that_can_edit_or_spawn_is_no_reviewer(world, tool):
+    session()
+    agent(world, "builder", tools=f"Read, {tool}, Bash")
+    r = reason(call(world, {"subagent_type": "builder"}))
+    assert r and "starts only as a reviewer" in r and tool.split("(")[0] in r, r
+    assert "Name model: 'opus'" in r
+    assert not (sdir() / hooks.FABLE_COUNT).exists()
+
+
+def test_2_no_tools_list_no_type_or_a_missing_type_is_no_reviewer(world):
+    session()
+    agent(world, "plain", tools=None)
+    assert "no tools list" in reason(call(world, {"subagent_type": "plain"}))
+    assert "no agent type" in reason(call(world, {"model": "fable"}))
+    assert "no definition" in reason(call(world, {"subagent_type": "ghost", "model": "fable"}))
+
+
+def test_2_a_helpers_own_call_is_refused_as_now(world):
+    session()
+    agent(world, "checker")
+    r = reason(call(world, {"subagent_type": "checker"}, agent_id="a1", agent_type="x"))
+    assert r and "starts only under a Fable session" in r, r
+
+
+def test_2_a_profiles_pin_still_wins(world):
+    session(helpers_pin=None)
+    d = json.loads((sdir() / "resolved.json").read_text())
+    d["session"]["helpers"]["model"] = OPUS
+    (sdir() / "resolved.json").write_text(json.dumps(d))
+    agent(world, "checker")
+    assert "pins every helper" in reason(call(world, {"subagent_type": "checker"}))
+
+
+# ---- 3: the count ---------------------------------------------------------------------------
+
+def test_3_the_count_refuses_past_its_max_and_names_the_setting(world):
+    session()
+    agent(world, "checker")
+    for _ in range(2):
+        assert reason(call(world, {"subagent_type": "checker"})) is None
+    r = reason(call(world, {"subagent_type": "checker"}))
+    assert "started 2 of its 2 Fable reviews (helpers.fable_max: 2)" in r, r
+    assert "user file's defaults or the session's profile" in r
+    assert used() == 2
+
+
+def test_3_the_count_survives_a_resume(world):
+    session()
+    agent(world, "checker")
+    assert reason(call(world, {"subagent_type": "checker"})) is None
+    session()                                   # SessionStart writes its file again
+    assert reason(call(world, {"subagent_type": "checker"})) is None
+    assert reason(call(world, {"subagent_type": "checker"}))
+    assert used() == 2
+
+
+def test_3_two_calls_at_once_cannot_both_take_the_last(world, monkeypatch):
+    session(top=1)
+    agent(world, "checker")
+    read = hooks.fable_used
+
+    def slow(d):                                # widen the read-then-write window
+        n = read(d)
+        threading.Event().wait(0.05)
+        return n
+    monkeypatch.setattr(hooks, "fable_used", slow)
+    outs = []
+    ts = [threading.Thread(target=lambda: outs.append(call(world, {"subagent_type": "checker"})))
+          for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(20)
+    assert sum(reason(o) is None for o in outs) == 1, outs
+    assert used() == 1
+
+
+@pytest.mark.parametrize("bad", ["garbage", '{"used": -1}', '{"used": true}', "dir"])
+def test_3_a_state_that_cannot_be_read_refuses(world, bad):
+    session()
+    agent(world, "checker")
+    p = sdir() / hooks.FABLE_COUNT
+    p.mkdir() if bad == "dir" else p.write_text(bad)
+    r = reason(call(world, {"subagent_type": "checker"}))
+    assert r and "cannot be read" in r and "Name model: 'opus'" in r, r
+
+
+# ---- 5: off, nothing set, and every other family, as at the base ----------------------------
+
+BASE_TYPE = ("agentik-session: a Fable helper starts only under a Fable session: this one runs "
+             "opus, and agent type checker names fable. Name model: 'opus' on the call.")
+BASE_NAMED = ("agentik-session: a Fable helper starts only under a Fable session: this one runs "
+              "opus. Name model: 'opus', or use an agent type that names its own model.")
+
+
+@pytest.mark.parametrize("fable", [None, "off"])
+def test_5_off_or_nothing_set_gives_the_base_lines(world, fable):
+    session(fable=fable)
+    agent(world, "checker")
+    assert reason(call(world, {"subagent_type": "checker"})) == BASE_TYPE
+    assert reason(call(world, {"model": "fable"})) == BASE_NAMED
+    assert not (sdir() / "fable.json").exists()   # at the base too
+
+
+@pytest.mark.parametrize("ti", [{"model": "opus"}, {"model": "haiku"}, {"model": "sonnet"},
+                                {"subagent_type": "checker"}])
+def test_5_under_review_another_familys_answer_is_the_base_one(world, ti):
+    agent(world, "checker", model="opus")
+    outs = []
+    for fable in ("off", "review"):
+        session(model="claude-sonnet-5", fable=fable)
+        outs.append(call(world, ti))
+    assert outs[0] == outs[1], outs

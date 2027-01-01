@@ -50,7 +50,8 @@ TYPES = {"checkpoint_at": "number", "tools": "list", "plugins": "list", "verify"
          "ceilings.context": "integer", "ceilings.turns": "integer",
          "launch.back": "number", "launch.narrow.points": "number",
          "launch.narrow.alone": "number", "helpers.heavy": "list",
-         "helpers.heavy_read": "integer", "gate.reclaim_unattended": "list"}
+         "helpers.heavy_read": "integer", "gate.reclaim_unattended": "list",
+         "helpers.fable_max": "integer"}
 
 # R9: one sentence each, under 100 characters; a pattern's `*` is one segment or more.
 SUMMARIES = {
@@ -61,6 +62,8 @@ SUMMARIES = {
                        "session.",
     "posture": "What the budget guard does at a ceiling: off, signal, ask or deny.",
     "helpers.wait": "A helper's second wait on one job, or long sleep: allow, say or refuse.",
+    "helpers.fable": "Whether a session below Fable may start a read-only Fable reviewer: off or review.",
+    "helpers.fable_max": "The Fable reviewers one session may start in its life under review.",
     "helpers.heavy": "Command patterns a helper is told to queue through the gate, not run.",
     "helpers.heavy_read": "The tellings of the tree's log read clean; from 20, a listed run is refused.",
     "lines.wake": "Whether a line wakes an idle session by itself, at most four times an hour: on or off.",
@@ -344,6 +347,10 @@ class _Files:
             return self._profile_rows(us, rp, lc)
         if key == ("house_rules",):     # ux-hr-source R1: the layers resolver._house_rules reads
             return self._house_rows(docs[:4])
+        if key in (("helpers", "fable"), ("helpers", "fable_max")):   # resolver._fable's layers
+            return [r for layer, doc, path, pre in docs[:4]
+                    for found, v in [_get(doc, key)] if found and v is not None
+                    for r in [self._row(layer, v, path, pre + key)]]
         out = []
         for layer, doc, path, pre in docs:
             found, v = _get(doc, key)
@@ -508,6 +515,8 @@ def _choices(key, f) -> list | None:
         return list(sessionconfig.PERMISSION_MODES)
     if key == "house_rules":
         return list(resolver.HOUSE_RULES)
+    if key == "helpers.fable":
+        return list(resolver.HELPER_FABLES)
     if key == "profile":
         return sorted(resolver._profiles(f.doc[f.shipped], f.doc[f.user])[1])
     return None
@@ -546,6 +555,12 @@ def _change(f, key, path, layer, value) -> tuple[dict, bool]:
                 "note": f"A profile that states house_rules: {resolver.HOUSE_KEEP} holds them "
                         "on whatever this says; a profile body, a repo's file or an overlay "
                         "cannot set it. It holds from the next session."}, False
+    if key in ("helpers.fable", "helpers.fable_max"):   # row s2-fable-reviews-under-opus
+        return {**none, "kind": "edit", "path": f.user,
+                "block": _block(("defaults",) + path, value),
+                "note": "The user file's defaults or the session's profile body sets it; a "
+                        "repo's file, an overlay or a launch word cannot. It holds from the "
+                        "next session."}, False
     file = {"user-defaults": f.user, "user": f.user, "repo": f.repo,
             "local": f.local_file}.get(layer, f.user)
     if key.startswith("gate."):
