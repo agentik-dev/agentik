@@ -5,8 +5,8 @@ remotes=...)` turns what the caller read (the union of the gate patterns of main
 worktree's, the worktree's tracked paths, the machine's state folder, the worktree's git
 directory, the common git directory and the worktree's remotes) into a `Compiled`: the settings
 document and the git configuration: the block on each remote's push URL, then
-`repack.updateServerInfo=false`, since `<git_common_dir>/info` is denied and the server-info
-files serve a plain HTTP fetch alone. It reads no file and runs no command;
+`maintenance.auto=false` and `gc.auto=0`: the worker's git starts no maintenance, since
+pruning and log expiry write main's files and are main's work. It reads no file and runs no command;
 the calls that touch the disk are `os.path.realpath`, so the document names real paths, one
 `os.listdir` of `<git_common_dir>/worktrees`, which names the other registrations, and one
 `os.path.isdir` of `<git_common_dir>/logs/refs/heads`.
@@ -109,9 +109,7 @@ LINEGUARD_DENY = (
 # design/57 section 5.2 rule 5: each remote's push URL is one no transport takes.
 PUSHURL_KEY = "remote.%s.pushurl"
 PUSHURL_VALUE = "agentik-denies-push"
-# After the push block: git's own maintenance would write `info/refs` in the denied `info`
-# folder and print an error; the file serves a plain HTTP fetch alone.
-MAINTENANCE_CONFIG = (("repack.updateServerInfo", "false"),)
+MAINTENANCE_CONFIG = (("maintenance.auto", "false"), ("gc.auto", "0"))
 
 LIST_REL = ".claude/edit-gates"
 # The worktree's git entry: a pointer file in a linked worktree, a folder in a checkout. A

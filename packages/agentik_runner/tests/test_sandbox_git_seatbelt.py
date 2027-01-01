@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from agentik_runner import sandbox_settings as ss
@@ -500,36 +501,75 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         self._quiet_ok(["git", "switch", "-q", "work"])
 
         # Git's own maintenance, due and run in the foreground so that all it says is seen.
-        for key, value in (("gc.auto", "1"), ("gc.autoDetach", "false"),
-                           ("maintenance.autoDetach", "false")):
-            self._git(self.repo, "config", key, value)
-        packs = os.path.join(self.git_common, "objects", "pack")
-        self.assertFalse([f for f in os.listdir(packs) if f.endswith(".pack")])
+        self._due()
+        self.assertFalse(self._packs())
         self._plant_loose_objects("17", 2, "first")
         before = self._git(self.wt, "rev-parse", "refs/heads/work").strip()
         self._change("d.txt")
         res = self._sandboxed(["git", "commit", "-q", "-m", "d"])
         self.assertEqual(res.returncode, 0)
         self.assertNotEqual(self._git(self.wt, "rev-parse", "refs/heads/work").strip(), before)
-        made = sorted(f for f in os.listdir(packs) if f.endswith(".pack"))
-        self.assertTrue(made, "git's own maintenance did not run")
+        self.assertTrue(self._packs(), "git's own maintenance did not run")
         # The control, without the compiled git configuration: the repack's server-info
-        # update writes `C/info/refs`, and `C/info` is denied (hq ADR 157). That one line is
-        # all it prints; the entries of brief 3 add none.
+        # update writes `C/info/refs`, and `C/info` is denied (hq ADR 157).
         self.assertEqual(res.stderr.decode("utf-8", "replace"),
                          "error: unable to update %s: Operation not permitted\n"
                          % os.path.join(self.git_common, "info", "refs"))
-        # With the compiled git configuration in the worker's environment, as a launcher
-        # would give it, the maintenance commit prints nothing.
+        # With the compiled git configuration, as a launcher would give it, a commit that is
+        # due for maintenance starts none and prints nothing (review 2 F3, HQ's ruling).
+        self._due_commit_is_quiet("second")
+
+    def _due(self, **more):
+        for key, value in (("gc.auto", "1"), ("gc.autoDetach", "false"),
+                           ("maintenance.autoDetach", "false")) + tuple(more.items()):
+            self._git(self.repo, "config", key, value)
+
+    def _packs(self):
+        packs = os.path.join(self.git_common, "objects", "pack")
+        return sorted(f for f in os.listdir(packs) if f.endswith(".pack"))
+
+    def _with_compiled_config(self):
         self.env["GIT_CONFIG_COUNT"] = str(len(self.git_config))
         for n, (key, value) in enumerate(self.git_config):
             self.env["GIT_CONFIG_KEY_%d" % n] = key
             self.env["GIT_CONFIG_VALUE_%d" % n] = value
-        self._plant_loose_objects("17", 2, "second")
-        self._change("e.txt")
-        self._quiet_ok(["git", "commit", "-q", "-m", "e"])
-        self.assertNotEqual(sorted(f for f in os.listdir(packs) if f.endswith(".pack")), made,
-                            "git's own maintenance did not run a second time")
+
+    def _due_commit_is_quiet(self, salt):
+        """Behind the profile and with the compiled git configuration, a commit whose store is
+        due for maintenance exits 0, prints nothing and starts no maintenance."""
+        self._with_compiled_config()
+        self._plant_loose_objects("17", 2, salt)
+        packs = self._packs()
+        self._quiet_ok(["git", "commit", "-q", "--allow-empty", "-m", salt])
+        self.assertEqual(self._packs(), packs, "the worker's git started maintenance")
+
+    # Review 2 F3: the three states in which the worker's maintenance printed errors.
+    def test_r3_a_due_commit_is_quiet_beside_a_stale_registration(self):
+        self._due()
+        shutil.rmtree(self.other)
+        reg = os.path.join(self.git_common, "worktrees", "other")
+        old = time.time() - 300 * 86400
+        for top, _dirs, files in os.walk(reg):
+            for f in files:
+                os.utime(os.path.join(top, f), (old, old))
+        self._due_commit_is_quiet("stale")
+        self.assertTrue(os.path.isdir(reg))
+
+    def test_r3_a_due_commit_is_quiet_with_old_entries_in_the_worktree_log(self):
+        self._due()
+        sha = self._git(self.repo, "rev-parse", "main").strip()
+        prev, old = "0" * 40, int(time.time()) - 200 * 86400
+        with open(os.path.join(self.git_dir, "logs", "HEAD"), "w", encoding="utf-8") as fh:
+            for i in range(150):
+                fh.write("%s %s Sandbox Worker <worker> %d +0000\tcommit: %d\n"
+                         % (prev, sha, old + i, i))
+                prev = sha
+        self._due_commit_is_quiet("old-log")
+
+    def test_r3_each_due_commit_is_quiet_with_the_gc_strategy(self):
+        self._due(**{"maintenance.strategy": "gc"})
+        self._due_commit_is_quiet("gc-first")
+        self._due_commit_is_quiet("gc-second")
 
     def test_r3_a_bare_common_folder_with_no_logs_still_commits(self):
         # Review 2 F2: a bare common folder has no `logs` until a worktree's first commit.
