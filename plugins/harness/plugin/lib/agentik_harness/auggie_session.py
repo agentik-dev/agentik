@@ -125,6 +125,47 @@ def _rests_after_handover(doc, now):
             and now - doc.get("event_at", now) >= IDLE_SECONDS)
 
 
+def last_key(tty_fd):
+    """The time of the last key at the client's terminal, or None where that cannot be asked."""
+    try:
+        return os.stat(os.ttyname(tty_fd)).st_atime if tty_fd is not None else None
+    except OSError:
+        return None
+
+
+def _confirmed(doc):
+    return doc.get("submitted", doc.get("tool_observed"))
+
+
+def reopen_refusal(doc, log, now, key_at, child=None):
+    """Why this session may not be reopened now, as the number of the condition of design/73, section
+    5, and its reason in words, or None. `child` says whether the client is the supervisor's own
+    child; the look just before the signal leaves that one out with None."""
+    if doc.get("unknown"):
+        return 1, "it is not known whether a turn is open"
+    if doc.get("turns"):
+        return 1, "a turn is open"
+    if doc.get("tools"):
+        return 1, "a tool call is open"
+    if doc.get("background"):
+        return 1, "the agent has started a process in the background"
+    if key_at is None:
+        return 2, "its terminal cannot be asked for the last key"
+    if now - key_at < IDLE_SECONDS:
+        return 2, "a key was typed in the last %d seconds" % IDLE_SECONDS
+    if doc.get("handover_state"):
+        return 3, "a handover is recorded"
+    if doc.get("closed") or doc.get("expected") and not _confirmed(doc):
+        return 3, "a rotation is under way"
+    if child is False or child and doc.get("supervisor_pid") != str(os.getpid()):
+        return 5, "the client is not this supervisor's own"
+    if log.path is None:
+        return 4, "its log cannot be used: %s" % log.reason
+    if now - log.mtime < IDLE_SECONDS:
+        return 1, "its log has grown in the last %d seconds" % IDLE_SECONDS
+    return None
+
+
 def _open(doc, kind, name, now):
     calls = doc.setdefault(kind, [])
     if len(calls) < MAX_OPEN:
@@ -143,6 +184,11 @@ def _tool_name(payload):
     tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     return (_host_id(payload, ("tool_use_id", "tool_call_id"))
             or _digest("name:%s" % (payload.get("tool_name") or tool.get("name") or ""))[:16])
+
+
+def _starts_background(payload):
+    given = payload.get("tool_input")
+    return isinstance(given, dict) and given.get("wait") is False
 
 
 def _tool_closes(doc, payload):
@@ -222,6 +268,8 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
                 _count_turn(doc, payload, prompt)
             elif not denied:
                 _open(doc, "tools", _tool_name(payload), now)
+                if _starts_background(payload):
+                    doc["background"] = True
             # The first explicit prompt supersedes any provisional tool evidence.
             if doc.get("expected") and prompt is not None:
                 doc.setdefault("submitted", _digest(prompt) == doc["expected"])
@@ -409,8 +457,7 @@ class AuggieAdapter:
         return self.key, path, doc
 
     def unconfirmed(self, doc):
-        confirmed = doc.get("submitted", doc.get("tool_observed"))
-        return self.expected and (not confirmed or doc.get("session_id") == self.previous)
+        return self.expected and (not _confirmed(doc) or doc.get("session_id") == self.previous)
 
     def failure(self):
         return ("Auggie successor did not confirm the initial prompt. Check its work and hooks "

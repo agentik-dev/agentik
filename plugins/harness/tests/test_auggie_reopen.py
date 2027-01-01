@@ -1,10 +1,11 @@
 """An Auggie session asked for its handover at a tool call, then by reopening (design/73, part A).
 Local fake hosts only. No account, service or real session is used."""
 import os
+import pty
 import time
 from unittest import mock
 
-from agentik_harness import auggie_session
+from agentik_harness import auggie_meter, auggie_session
 from agentik_harness.auggie_session import AuggieAdapter
 from agentik_harness.hooks import handle_auggie_hook_event
 from agentik_harness.meter import patch_meter, read_meter
@@ -279,3 +280,101 @@ class RequestAtAToolCallTest(LaunchCase):
                 with self.subTest(name=name, event=event):
                     self.assertIn("respawn --handover FILE", self.context(event, user_prompt="one"))
             self.assertIsNone(self.context())
+
+
+class MayReopenTest(LaunchCase):
+    """design/73, section 5: the five conditions, each with its reason in words."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = _auggie_host.write_log(self.home, self.repo, FULL)
+        self.say("PromptSubmit", user_prompt="one")
+        self.say("Stop")
+        self.now += 400
+        self.key = self.now - 300
+        self.still(300)
+
+    def still(self, seconds):
+        os.utime(self.log, (self.now - seconds, self.now - seconds))
+
+    def refusal(self, child=None, **changes):
+        doc = dict(self.doc(), **changes)
+        log = auggie_meter.read_log(self.repo, SID, self.env)
+        return auggie_session.reopen_refusal(doc, log, self.now, self.key, child)
+
+    def refused(self, number, words, **changes):
+        got = self.refusal(**changes)
+        self.assertIsNotNone(got, words)
+        self.assertEqual(got[0], number)
+        self.assertIn(words, got[1])
+
+    def test_all_five_hold(self):
+        for child in (None, True):
+            self.assertIsNone(self.refusal(child=child))
+
+    def test_1_no_turn_is_open(self):
+        self.refused(1, "a turn is open", turns=[[None, 1]])
+        self.refused(1, "a tool call is open", tools=[["x", 1]])
+        self.refused(1, "not known", unknown=True)
+        self.refused(1, "in the background", background=True)
+        for seconds in (299, 0, -60):
+            self.still(seconds)
+            self.refused(1, "its log")
+
+    def test_2_no_key(self):
+        for ago in (299, 0, -60):
+            self.key = self.now - ago
+            self.refused(2, "a key")
+        self.key = None
+        self.refused(2, "cannot be asked")
+
+    def test_3_no_handover_and_no_rotation(self):
+        self.refused(3, "a handover is recorded", handover_state="completed")
+        self.refused(3, "a rotation is under way", closed=True)
+        self.refused(3, "a rotation is under way", expected="x")
+        self.refused(3, "a rotation is under way", expected="x", submitted=False, tool_observed=True)
+        self.assertIsNone(self.refusal(expected="x", submitted=True))
+        self.assertIsNone(self.refusal(expected="x", tool_observed=True))
+
+    def test_4_the_log_where_the_reader_finds_it(self):
+        other = _auggie_host.write_log(self.home, os.path.join(self.tmp, "b"), 1)
+        aside = str(self.log) + ".aside"
+        os.rename(self.log, aside)
+        found = self.refusal()
+        self.assertNotEqual((found or (0,))[0], 4, "one other folder holds the log")
+        _auggie_host.write_log(self.home, os.path.join(self.tmp, "c"), 1)
+        self.refused(4, "more than one session log")
+        os.unlink(other)
+        os.unlink(_auggie_host.folder(self.home, os.path.join(self.tmp, "c")) / (SID + ".jsonl"))
+        self.refused(4, "missing session log")
+        os.symlink(aside, self.log)
+        self.refused(4, "session log")
+
+    def test_5_the_supervisors_own_client(self):
+        self.refused(5, "not this supervisor's own", child=False)
+        self.refused(5, "not this supervisor's own", child=True, supervisor_pid="0")
+
+    def test_a_call_that_starts_a_process_in_the_background(self):
+        self.say("PreToolUse", tool_name="launch-process", tool_input={"command": "x", "wait": True})
+        self.say("PostToolUse", tool_name="launch-process")
+        self.now += 400
+        self.key = self.now - 300
+        self.assertIsNone(self.refusal())
+        self.say("PreToolUse", tool_name="launch-process", tool_input={"command": "x", "wait": False})
+        self.say("PostToolUse", tool_name="launch-process")
+        self.refused(1, "in the background")
+
+    def test_the_last_key_is_the_terminals_access_time(self):
+        self.assertIsNone(auggie_session.last_key(None))
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        self.assertIsNone(auggie_session.last_key(r))
+        master, tty = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, tty)
+        os.utime(os.ttyname(tty), (1000, 1000))
+        self.assertEqual(auggie_session.last_key(tty), 1000)
+        os.write(master, b"k\n")
+        os.read(tty, 2)
+        self.assertGreater(auggie_session.last_key(tty), time.time() - 60)
