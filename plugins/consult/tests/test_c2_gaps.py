@@ -219,6 +219,25 @@ class References(Base):
             self.assertIsNone(gaps.plugin_root(discover.File(top, rel, rel)), rel)
         self.assertEqual(gaps.plugin_root(discover.File(top, "a/b.md", "a/b.md")), top)
 
+    def test_a_skill_that_links_to_a_shared_file_keeps_its_own_plugin(self):
+        text = "---\nname: s\ndescription: Go.\n---\n\nRun `scripts/go.sh`, `scripts/gone.sh`.\n"
+        top = self.repo(files={"a/" + gaps.PLUGIN: "{}\n", "a/scripts/go.sh": "#!/bin/sh\n",
+                               "shared/SKILL.md": text, "b/keep": "x\n"})
+        skill = "a/skills/s/SKILL.md"
+        os.makedirs(os.path.dirname(os.path.join(top, skill)))
+        os.symlink("../../../shared/SKILL.md", os.path.join(top, skill))
+        self.assertEqual(gaps.plugin_root(discover.File(top, skill, skill)),
+                         os.path.join(top, "a"))
+        self.assertIsNone(gaps.plugin_root(discover.File(top, "shared/SKILL.md", "s")))
+        # a folder linked from inside the repository reads as where it is listed
+        os.symlink("../a/skills", os.path.join(top, "b/skills"))
+        self.assertIsNone(gaps.plugin_root(discover.File(top, "b/skills/s/SKILL.md", "s")))
+        self.git(top, "add", "-A")
+        _, got = self.check_json(top)
+        rows = [r for r in consult(got) if skill in r[1]]
+        self.assertEqual([r for r in rows if "go.sh" in r[1]], [])
+        self.assertEqual(len([r for r in rows if "gone.sh" in r[1]]), 1, got)
+
     def test_references_only_the_ruled_bases_resolve(self):
         # B3: a stale path is caught though a file elsewhere in the repo ends with its parts
         text = "# W\n\n`docs/gone.md`, `gone.md`, `skills/paint/SKILL.md`\n"

@@ -214,15 +214,18 @@ def path_of(token, kind=None, bases=()):
 
 def plugin_root(f):
     """The plugin root that holds `f`: the nearest folder above it, up to its base, with a
-    `.claude-plugin/plugin.json`, looked for with `os.path.exists` alone; None where none."""
+    `.claude-plugin/plugin.json`, looked for with `os.path.exists` alone; None where none.
+    The climb is by the path as listed, so a file that is a link keeps its own plugin; the real
+    paths are its bound, so a folder that leads out of the base is never climbed."""
     base = os.path.realpath(f.base)
-    folder = os.path.dirname(os.path.realpath(f.path))
-    if os.path.commonpath((base, folder)) != base:
-        return None
+    folder = os.path.dirname(f.path)
     while True:
+        real = os.path.realpath(folder)
+        if os.path.commonpath((base, real)) != base:
+            return None
         if os.path.exists(os.path.join(folder, PLUGIN)):
             return folder
-        if folder == base:
+        if real == base:
             return None
         folder = os.path.dirname(folder)
 
