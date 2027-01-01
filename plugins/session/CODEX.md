@@ -257,12 +257,23 @@ new messages while `session.wake.codex` is off, as it ships. A wake is offered
 for one message, the oldest that has waited a minute and may wake the session.
 The turn it starts shows that message with the wake's prompt and marks it taken;
 any others stay in the inbox, and the next idle turn is woken for the next one.
-A text then leaves the inbox; a request stays listed as taken. Where a wake is
-refused, cannot be sent or does not arrive, its message waits for another: a
-minute later after a refusal; after a wake that was lost, ten minutes later at
-the soonest and once more for the same idle turn. An hour has four wakes at
-most. However late a wake arrives, the trusted hooks accept one at most for each
-idle turn. A missing registration cannot tell whether an unregistered terminal
+A text then leaves the inbox; a request stays listed as taken. The prompt hook
+puts `agentik wake accepted` with the wake's own tag first beside the prompt, and
+the prompt asks for nothing without it. A hook that failed or is gone costs
+one short turn and no work, after a STOP too. No wake is then offered until a
+prompt you type has ended and its Stop hook has run, and the message waits.
+
+An idle turn has two wakes at most and an hour four. The second comes a minute
+after the first was refused, or ten minutes after it was lost, with its message
+waiting again. However late a wake arrives, the trusted hooks accept one at most
+for each idle turn. A turn you interrupted is not woken from. A turn that ended
+in an error is, ten minutes later; a spent usage window holds wakes until its
+reset. Where the woken turn itself ended in an error, its message is given back.
+No wake is offered within five minutes of a key pressed, or where the terminal
+cannot be asked. The chain's `chain.log` says once for each idle turn why a
+waiting message gets no wake.
+
+A missing registration cannot tell whether an unregistered terminal
 is running.
 
 The `agentik session line show ID` receipt is optional for a reply. If the
