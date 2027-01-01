@@ -1062,8 +1062,8 @@ def swarm_names(args):
 
 
 def _swarm_action(args):
-    action = str(args.get("action") or "")
-    return "add" if action.strip().casefold() == "add" else action
+    """The call's action, trimmed and case-folded, so a cased `kill` leaves as a cased `add` enters."""
+    return str(args.get("action") or "").strip().casefold()
 
 
 def _guard_swarm_call(payload, args, cwd, env):

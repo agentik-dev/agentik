@@ -573,6 +573,32 @@ class SwarmWaveGuardTest(HookHandoverBase):
         self.seed(tokens=245000)
         self.assertEqual(self.swarm("Add", "held")["decision"], "deny")
 
+    def test_a_cased_kill_leaves_the_roster_as_a_cased_add_enters_it(self):
+        # review 1 F1: `ADD` then `Kill` leaves no roster, and Stop hands over at RESPAWN.
+        self.seed(tokens=100000)
+        self.assertEqual(self.swarm("ADD", "w"), {"decision": "allow"})
+        self.assertEqual(self.swarm("Kill", "w"), {"decision": "allow"})
+        meter = read_meter(CID)
+        self.assertEqual(meter["swarm_worker_names"], [])
+        self.assertFalse(meter["swarm_active"])
+        self.seed(tokens=330000)
+        self.assertEqual(evaluate_stop_handover(self.stop_payload(), read_meter(CID), {}, env={}),
+                         (True, "respawn"))
+        # `kill` in other cases, beside an `add` in lower case.
+        for kill in ("KILL", "kIlL", " kill", "kill\n", "\tKill\t"):
+            with self.subTest(kill=kill):
+                self.seed(tokens=100000)
+                self.swarm("add", "v")
+                self.assertEqual(read_meter(CID)["swarm_worker_names"], ["v"])
+                self.assertEqual(self.swarm(kill, "v"), {"decision": "allow"})
+                self.assertEqual(read_meter(CID)["swarm_worker_names"], [])
+        # Every other action, in any case, leaves the roster as it is.
+        self.swarm("add", "u")
+        for other in ("status", "Status", "POST", "", "killall", "add-more"):
+            with self.subTest(other=other):
+                self.assertEqual(self.swarm(other, "u"), {"decision": "allow"})
+                self.assertEqual(read_meter(CID)["swarm_worker_names"], ["u"])
+
     def test_failed_add_leaves_no_phantom_worker(self):
         self.seed(tokens=100000)
         self.swarm("add", "dup", error="worker dup already exists")
