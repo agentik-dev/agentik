@@ -117,14 +117,14 @@ House rules: by default the plugin denies `Workflow` and a helper above its sess
 - Codex and agy [session styles](../../RUNBOOK.md#session-styles) use `--style`.
 - `run --harness` (alias `--host`) takes `claude` (default), `codex`, `agy` or `auggie`. Native args follow `--`.
 - Claude Code gets a new `--session-id` after confirmed RESPAWN, idle `settle` and 10 s. Cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` sets `run.model` and `run.prompt` defaults. `draft.json` delays exit for recovery.
-- `run --harness agy` and `run --harness auggie` use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
+- `run --harness agy` and `auggie` use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
 - The spawn gate (PreToolUse hook), by posture: `off` is silent; `signal` (default) speaks, never blocks; `ask` asks from wind-down on; `deny` also refuses a spawn in the reserve.
 - `agentik session status` prints the one-line meter. `report` reads the SessionEnd ledger, `<state>/ledger.jsonl`, a row per ended session (if resumed, its last); `--chains` prints a chain's restart and stop lines. `report --hooks` prints only this plugin's hooks, per event: count, p50, p95, nonzero exits (`hooks.jsonl`), then `claude_md_bytes`.
 
 ## Priority and pacing
 
 - Two session keys: `session.priority` (S1 harm, S2 blocks the goal, S3 the build order, S4 the rest) and `session.pacing` (the wakeup rides the act's last tool call; a pending helper is the wake; a wait says `WAITING <n>: <what>; <how to tell>; by <who>; est <zoned time|none>`, `STALLED` at `waiting`; fill off).
-- SessionStart's line carries both in one block of at most 320 bytes; `agentik session rules` prints both whole, as resolved.
+- SessionStart's line carries both in at most 320 bytes; `agentik session rules` prints both whole, as resolved.
 - Any layer overrides them, field by field; `set` does not. A level's text is quoted, since it holds ": ". No hook enforces either.
 
 ## Sharing the resolved configuration
@@ -136,7 +136,6 @@ SessionStart writes the result to `${XDG_STATE_HOME:-~/.local/state}/agentik-ses
 A dependent plugin takes `session_id` from hook stdin or `$CLAUDE_CODE_SESSION_ID`, accepts the file only with `provider.version` in range, reads but never writes its own section, and runs alone without one. `agentik session config show --resolved` prints this session's file.
 
 The sibling plugins `decisions`, `respeak` and `relay` are optional, in any version; `agentik session doctor` notes an absent one and what it adds.
-
 
 ## The charter
 
@@ -167,7 +166,7 @@ Gates queue one per repo. See RUNBOOK §5 for `gate.load_ceiling`, `gate.load_ho
 
 `agentik session unattended run <repo> [--rows a,b] [--until HH:MM] [--max-rows N] [--land PATH]` runs `relay/queue.yaml`'s rows in order, a `claude -p` builder each in its worktree, never beside a relay run.
 
-- After each turn the packet's acceptance lines run in a fresh tree; a failing line resumes the session, naming it, twice at most, then the row is red `acceptance`. The builder's `--effort` is the row's `effort`, else the `builder` profile's, else `high`.
+- After each turn the packet's acceptance lines run in a fresh tree; a failing line resumes the session in a continuation that names it, two at most, then the row is red `acceptance`. The builder's `--effort` is the row's `effort`, else the `builder` profile's, else `high`.
 - A `merge-on-green` row lands as one gate job through `--land` or `<repo>/scripts/land`; a verdict other than the log's `ok` or `red <step>` reads red `gate-unrun`.
 - Exit 0 at the queue's end, `--until` or `--max-rows`; 3 on a limit, an auth error or the run's `stop` file; `status` and `report` read its ledger.
 
