@@ -4542,7 +4542,10 @@ def build_parser() -> argparse.ArgumentParser:
     style.set_defaults(func=cmd_style)
 
     rn = sub.add_parser("run", help="start a supervised session (default claude)",
-                        description="Start Claude, Codex, agy or Auggie. For agy and Auggie "
+                        description="Start Claude, Codex, agy or Auggie. With no prompt of "
+                                    "yours, each gets run.prompt, which reads the newest "
+                                    "charter, where the repo has a charter folder. "
+                                    "For agy and Auggie "
                                     "the harness switches after an idle handoff. Use --cap and "
                                     "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",

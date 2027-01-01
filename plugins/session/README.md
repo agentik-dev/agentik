@@ -117,7 +117,7 @@ House rules: by default, the plugin denies `Workflow` and denies a helper that r
 - Codex and agy [session styles](RUNBOOK.md#session-styles) use `--style`.
 - `run --harness` (alias `--host`) takes `claude` (default), `codex`, `agy` or `auggie`. Native args follow `--`.
 - Claude Code gets a new `--session-id` after confirmed RESPAWN, idle `settle` and 10 s. Cap, floor and `respawn/[<chain>/]STOP` guard restarts. `--profile NAME` sets `run.model` and `run.prompt` defaults. `draft.json` delays exit for recovery.
-- `agentik session run --harness agy` and `agentik session run --harness auggie` use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
+- `agentik session run --harness agy` and `agentik session run --harness auggie` start on `run.prompt`, unless you give a prompt or resume a conversation, and use Harness and hooks for idle handoff. `--cap` limits daily switches. `--settle` sets quiet seconds.
 - The spawn gate (a PreToolUse hook) acts by posture: `off` stays silent; `signal` (the default) speaks but never blocks; `ask` asks first from wind-down onward; `deny` also refuses a spawn in the reserve zone.
 - `agentik session status` prints the one-line meter. `report` reads the SessionEnd ledger, `<state>/ledger.jsonl`, with a row per ended session (if resumed, its last row). `--chains` prints a chain's restart and stop lines. `report --hooks` prints only this plugin's hooks, per event: count, p50, p95, and nonzero exits (`hooks.jsonl`), then `claude_md_bytes`.
 

@@ -541,7 +541,8 @@ def build_parser():
     )
     p_sess.add_argument(
         "-i", "--prompt", default=None, metavar="PROMPT",
-        help="initial interactive prompt passed cleanly to the target host",
+        help="initial interactive prompt passed cleanly to the target host (agentik session run "
+             "gives agy and Auggie its run.prompt where nothing else names the work)",
     )
     p_sess.add_argument(
         "--park", action="store_true",
