@@ -5,11 +5,11 @@ remotes=...)` turns what the caller read (the union of the gate patterns of main
 worktree's, the worktree's tracked paths, the machine's state folder, the worktree's git
 directory, the common git directory and the worktree's remotes) into a `Compiled`: the settings
 document and the git configuration: the block on each remote's push URL, then
-`maintenance.auto=false` and `gc.auto=0`: the worker's git starts no maintenance, since
-pruning and log expiry write main's files and are main's work. It reads no file and runs no command;
-the calls that touch the disk are `os.path.realpath`, so the document names real paths, one
-`os.listdir` of `<git_common_dir>/worktrees`, which names the other registrations, and one
-`os.path.isdir` of `<git_common_dir>/logs/refs/heads`.
+`maintenance.auto=false` and `gc.auto=0`: pruning and log expiry write main's files and are
+main's work. It reads no file and runs no command; the calls that touch the disk are
+`os.path.realpath`, so the document names real paths, one `os.listdir` of
+`<git_common_dir>/worktrees`, which names the other registrations, and one `os.path.isdir` of
+`<git_common_dir>/logs/refs/heads`.
 The same inputs give the same bytes of `json.dumps(settings, sort_keys=True)`.
 
 The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
@@ -20,19 +20,17 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   (the worktree's own whether tracked or not); each tracked `features/*.feature` at any depth
   (hq ADR 137); a literal pattern for an absent file as its path; the worktree's own `.git`
   entry, the pointer file or the folder, so a worker cannot point the worktree at another git
-  folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `commondir` (git reads it
-  in main's git folder too), `info`, `packed-refs`,
-  `HEAD`, `index` (main's), `shallow`, `refs/heads/main`, `refs/tags`, `refs/replace`,
-  `logs/refs/heads/main` (main's log, where
-  `logs/refs/heads` stands: the move-blocking rules refuse the creation of each folder above a
-  denied path, so a worker could not make its own branch's log, and a log is a record that git
-  never runs), `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: git's
-  own maintenance writes `packs` there), and each registration under `worktrees/` but the
-  worker's own, as it stands when the document is compiled (a link there whose target is the
-  worker's git folder or worktree, above one or inside one, as itself alone); and in
-  `git_dir`, `config`,
-  `config.worktree`, `commondir`, `gitdir`, `hooks` (a worktree's live hooks folder where the
-  worktree's configuration points `core.hooksPath` there) and `locked`. `HEAD` and `ORIG_HEAD`
+  folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `commondir`, `info`,
+  `packed-refs`, `HEAD`, `index`, `shallow`, `refs/heads/main`, `refs/tags`, `refs/replace`,
+  `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: git's
+  own maintenance writes `packs` there), `logs/refs/heads/main` where `logs/refs/heads` stands
+  (the move-blocking rules refuse the creation of each folder above a denied path, so a worker
+  could not make its own branch's log; a log is a record that git never runs), and each
+  registration under `worktrees/` but the worker's own, as it stands when the document is
+  compiled, a link whose target is the worker's git folder or worktree, above one or inside
+  one, as itself alone; and in `git_dir`, `config`, `config.worktree`, `commondir`, `gitdir`,
+  `hooks` (a worktree's live hooks folder where the worktree's configuration points
+  `core.hooksPath` there) and `locked`. `HEAD` and `ORIG_HEAD`
   of `git_dir` stay writable (`git switch -c`, a detached commit and `git reset` write them),
   and so does a new registration under `worktrees/`, which a list of paths cannot deny without
   denying the worker's own. A denied path that is a link is denied as itself and as its target;
@@ -250,10 +248,9 @@ def _deny_paths(root, rels):
 
 
 def _other_registrations(common, gdir, root):
-    """The paths to deny under `<common>/worktrees`, the worker's own registration left out: a
-    name whose real path is `gdir` or `root`, a folder above one or a path inside one, as
-    itself alone; any other whole. None where the folder is absent; a folder that cannot be
-    listed, or a name the settings cannot carry, fails closed."""
+    """The paths to deny under `<common>/worktrees`, as the module's text gives them; none where
+    the folder is absent. A folder that cannot be listed, or a name the settings cannot carry,
+    fails closed."""
     folder = os.path.join(common, REGISTRATIONS)
     try:
         names = os.listdir(folder)
