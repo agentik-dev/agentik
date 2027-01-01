@@ -427,6 +427,8 @@ def make(w, check_dirs=None, home=None, lock=None, held=False):
 # `same` compares it before the lane starts git in the worktree again. A process that outlives
 # the check step and swaps the worktree between `same` and git's start is outside the lane's
 # stated threat (n405), so that race is not closed here.
+# `git worktree repair` that rewrites the worktree's two files to the other path style, relative or
+# absolute, beside a live run reads as a change: the shard is refused, and its commits stand.
 IDENT = "ident"         # the key in `w`; never a record's (`bare`)
 IDENT_CAP = 4096        # a recorded file is read this much at most
 NO_RECORD = ("the lane holds no record of this worktree's identity, and a check may have run "

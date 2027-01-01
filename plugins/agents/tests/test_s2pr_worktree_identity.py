@@ -158,6 +158,24 @@ class MismatchTest(unittest.TestCase):
         self.assertEqual(write._folder_id(self.ident["registration"]),
                          self.ident["registration_id"])
 
+    def test_a_link_to_the_moved_folder_at_a_folders_path(self):
+        for key in ("top", "registration", "common"):   # the same inode, reached by a link
+            with self.subTest(key):
+                p = self.ident[key]
+                os.rename(p, p + ".real")
+                os.symlink(p + ".real", p)
+                try:
+                    self.assertIn("was moved, replaced or removed", write.same(self.w) or "")
+                finally:
+                    os.remove(p)
+                    os.rename(p + ".real", p)
+        self.assertIsNone(write.same(self.w))
+
+    def test_same_refuses_a_shard_with_no_record_for_itself(self):
+        for ident in ({}, {write.IDENT: None}, {write.IDENT: {}}):
+            w = dict({k: v for k, v in self.w.items() if k != write.IDENT}, **ident)
+            self.assertEqual(write.same(w), write.NO_RECORD)
+
     def test_no_record_on_a_check_path(self):
         w = dict(self.w)
         del w[write.IDENT]
