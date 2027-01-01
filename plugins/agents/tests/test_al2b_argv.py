@@ -64,7 +64,8 @@ def mounts(pairs):
     return [(kinds[n], a[-1]) for n, a in pairs if n in kinds]
 
 
-class BwrapArgvTest(unittest.TestCase):
+class ArgvCase(unittest.TestCase):
+    """The argv `wall.wrap` returns with the backend forced to "bwrap", over a temp home."""
 
     def setUp(self):
         self.home = al2.Home(self)
@@ -92,6 +93,9 @@ class BwrapArgvTest(unittest.TestCase):
     def wrap(self, argv=("/bin/cat", "x"), read=(), write=(), net="all"):
         return wall.wrap([self.fake] + list(argv), read=list(read), write=list(write), net=net,
                          home=self.home.root)
+
+
+class BwrapArgvTest(ArgvCase):
 
     def test_the_wrapper_its_flags_and_the_command(self):
         cmd = self.wrap(["/bin/echo", "a b", "it's"])
@@ -347,6 +351,132 @@ class BwrapArgvTest(unittest.TestCase):
 
 
 STAND_IN = "#!/bin/sh\nprintf '%%s\\n' \"$@\" >> '%(log)s'\n%(body)s\n"
+
+
+class HoldTest(ArgvCase):
+    """Row s2-sandbox-parent-rename, slice (a): each folder above a worktree that lies inside a
+    `write` folder is a mount of its own, since Linux refuses the move of a mount point alone; and
+    no such bind opens a folder that was covered, emptied or read-only without it."""
+
+    def setUp(self):
+        super().setUp()
+        self.w = self.home.mkdir("wt")
+        self.tree = self.home.mkdir("wt", "a", "b", "tree")
+        self.home.write("wt/a/b/tree/.git", "gitdir: /made/up\n")
+        self.a, self.b = self.home.path("wt", "a"), self.home.path("wt", "a", "b")
+        self.git = os.path.join(self.tree, ".git")
+
+    def both(self, **kw):
+        """The mounts with the held folders, and the mounts where there are none to hold."""
+        with mock.patch.object(wall, "_held_folders", lambda writes: []):
+            bare = mounts(ops(self.wrap(**kw))[0])
+        return mounts(ops(self.wrap(**kw))[0]), bare
+
+    def kind(self, got, path):
+        """What `path` lies on once every mount is made: the last one over it."""
+        return [k for k, d in got if within(path, d)][-1]
+
+    def assertNoneOpened(self, got, bare):
+        """Each folder and file of the home is on the same kind of mount with the holds."""
+        seen = 0
+        for top, folders, files in os.walk(self.home.root):
+            for p in [os.path.join(top, n) for n in folders + files]:
+                self.assertEqual(self.kind(got, p), self.kind(bare, p), p)
+                seen += 1
+        self.assertGreater(seen, 5)
+
+    # item 1: the binds
+    def test_each_folder_between_is_bound_on_itself_the_shallower_first(self):
+        for write in ([self.tree, self.w], [self.w, self.tree]):
+            got, bare = self.both(write=write)
+            at = got.index(("rw", self.w))
+            self.assertEqual(got[at:at + 5], [("rw", self.w), ("rw", self.a), ("rw", self.b),
+                                              ("rw", self.tree), ("ro", self.git)])
+            self.assertEqual([m for m in got if m not in (("rw", self.a), ("rw", self.b))], bare)
+            self.assertNoneOpened(got, bare)
+
+    def test_both_systems_hold_the_same_folders(self):
+        write = [self.w, self.tree, self.home.mkdir("run")]
+        got, _ = self.both(write=write)
+        held = wall._held_folders(write)
+        self.assertEqual(sorted(held), [self.w, self.a, self.b, self.tree])
+        for folder in held:
+            self.assertEqual(got.count(("rw", folder)), 1, folder)
+
+    def test_a_folder_that_is_a_mount_already_gets_no_second_one(self):
+        got, bare = self.both(write=[self.w, self.a, self.tree])
+        self.assertEqual([d for _, d in got].count(self.a), 1)
+        self.assertEqual([m for m in got if m != ("rw", self.b)], bare)
+
+    def test_the_lanes_own_lists_get_no_new_bind(self):
+        run, check = self.home.mkdir("run"), self.home.mkdir("run", "check")
+        stub = self.home.mkdir("stub")
+        for write in ([run], [run, self.tree], [self.tree, check], [run, self.tree, stub]):
+            got, bare = self.both(read=[self.home.path("wt")], write=write)
+            self.assertEqual(got, bare)
+
+    # item 2: no folder becomes writable by it
+    def test_a_folder_between_inside_a_read_folder_stays_read_only(self):
+        for read in (self.a, self.b):       # above a folder between, and at one
+            got, bare = self.both(read=[read], write=[self.w, self.tree])
+            self.assertEqual(self.kind(got, self.b), "ro")
+            self.assertNotIn(("rw", self.b), got)
+            self.assertNoneOpened(got, bare)
+
+    def test_a_folder_between_inside_an_emptied_folder_stays_empty(self):
+        self.home.write("wt/a/b/hidden.txt", "made-up\n")
+        for emptied in (self.a, self.b):
+            with mock.patch.object(wall, "_BWRAP_EMPTY_IF", (emptied,)):
+                got, bare = self.both(write=[self.w, self.tree])
+            self.assertEqual(self.kind(got, os.path.join(self.b, "hidden.txt")), "empty")
+            self.assertNotIn(("rw", self.b), got)
+            self.assertNoneOpened(got, bare)
+
+    def test_a_folder_between_inside_a_git_folder_stays_read_only(self):
+        top = self.home.mkdir("repo")
+        self.home.mkdir("repo", ".git", "x", "tree", ".git")
+        got, bare = self.both(write=[top, os.path.join(top, ".git", "x", "tree")])
+        self.assertEqual(self.kind(got, os.path.join(top, ".git", "x")), "ro")
+        self.assertEqual(got, bare)
+
+    def test_a_secret_root_beside_the_worktree_stays_covered(self):
+        self.home.mkdir(".config", "sops")
+        self.home.write(".config/x/tree/.git", "gitdir: /made/up\n")
+        config, x = self.home.path(".config"), self.home.path(".config", "x")
+        got, bare = self.both(write=[config, os.path.join(x, "tree")])
+        self.assertIn(("rw", x), got)
+        self.assertEqual(self.kind(got, self.home.path(".config", "sops")), "empty")
+        self.assertNoneOpened(got, bare)
+
+    # item 3: the state folders, covered and then opened again
+    def state(self, *names):
+        folder = self.home.mkdir(".local", "state", "agentik-agents", *names)
+        self.home.write(".local/state/agentik-agents/other/file.txt", "made-up\n")
+        return folder
+
+    def test_a_folder_between_inside_a_state_folder_is_held_after_the_cover(self):
+        tree = self.state("runs", "a", "tree")
+        self.home.write(".local/state/agentik-agents/runs/a/tree/.git", "gitdir: /made/up\n")
+        between = os.path.dirname(tree)
+        runs = os.path.dirname(between)
+        cover = os.path.dirname(runs)
+        got, bare = self.both(read=[self.home.root], write=[tree, runs])
+        at = len(got) - got[::-1].index(("empty", cover))
+        self.assertEqual(got[at:at + 4], [("rw", runs), ("rw", between), ("rw", tree),
+                                          ("ro", os.path.join(tree, ".git"))])
+        self.assertNoneOpened(got, bare)
+
+    def test_a_folder_the_cover_hides_is_not_opened_by_a_hold(self):
+        # the `write` folder is above the state folder: between the cover and the worktree
+        # nothing was handed, so what lies there stays covered
+        tree = self.state("a", "tree")
+        self.home.write(".local/state/agentik-agents/a/tree/.git", "gitdir: /made/up\n")
+        self.home.write(".local/state/agentik-agents/a/hidden.txt", "made-up\n")
+        between = os.path.dirname(tree)
+        got, bare = self.both(write=[self.home.path(".local"), tree])
+        self.assertEqual(self.kind(got, os.path.join(between, "hidden.txt")), "empty")
+        self.assertEqual(self.kind(got, tree), "rw")
+        self.assertNoneOpened(got, bare)
 
 
 class TrialTest(unittest.TestCase):
