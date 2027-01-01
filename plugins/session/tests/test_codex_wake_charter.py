@@ -526,6 +526,56 @@ def test_a_charter_of_an_earlier_launch_wakes_nobody_until_it_is_adopted(first, 
     assert looks(first, 1) == [True]
 
 
+def unattended(s):
+    s.doc.update(unattended=True)
+    (s.home / "launch.json").write_text(json.dumps(s.doc))
+    s.offers = codex_wake.Offers(codex_wake.launch_id(s.name, s.doc), work=True)
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
+@pytest.mark.parametrize("gen", [1, 2, 3])
+@pytest.mark.parametrize("argv", [(), ("--continue",)], ids=["open", "continue"])
+@pytest.mark.parametrize("act", ["ready", "named"])
+def test_each_generation_is_woken_for_the_charter_it_opened(two, plain, capsys, alone, gen, argv,
+                                                            act):
+    """Review 6's item 3, with fix brief 7: by `open` and by `--continue`, which takes up the
+    predecessor's charter of today."""
+    s = First(two[0])
+    if gen > 1:
+        successor(s, WAIT, name=f"{charter.today()}-1.md", gen=gen)
+    if alone:
+        unattended(s)
+    s.open(*argv)
+    path = printed(capsys, s.cwd)[0]
+    assert (os.path.basename(path) == f"{charter.today()}-1.md") is (gen == 1 or bool(argv))
+    if act == "ready":
+        acts(path, "READY: the parser")
+        assert looks(s, 1) == [True]
+    else:
+        acts(path, wait_on(JOB))
+        assert s.poll() is None
+        result()
+        assert "waits for" in s.poll() and s.sent()["ids"] == [JOB]
+
+
+@pytest.mark.parametrize("how", ["a respawn", "started again"])
+def test_continue_takes_up_the_handed_charter_whole_and_wakes_for_its_act(first, capsys, how):
+    first.open()
+    f = printed(capsys, first.cwd)[0]
+    acts(f, OLD)
+    was = text(f)
+    if how == "a respawn":
+        _handed(first, os.path.relpath(f, first.cwd))
+    else:
+        relaunched(first)
+    assert first.own() is None and looks(first, 1) == [False]
+    first.open("--continue")
+    assert printed(capsys, first.cwd)[0] == f
+    value = codex_work.value(codex_work.mark(first.child(), first.dir), os.path.basename(f))
+    assert text(f) == ROW.sub(f"| chain | {value} |\n", was) != was
+    assert looks(first, 1) == [True]
+
+
 @pytest.mark.parametrize("later", [
     None, "another chain's", "no mark", "an older mark", "two marks", "a link", "no text", "a folder",
     "the same number", "before the first day"])
@@ -844,3 +894,17 @@ def test_a_command_of_the_chains_own_child_marks_it(box, monkeypatch, alone):  #
     launch = json.loads((c.home / "launch.json").read_text())
     assert codex_work.own(c.home, launch, T1) == os.path.join(
         os.path.realpath(box["crate"]), out.strip())
+
+
+def test_a_start_without_the_flag_in_between_wakes_for_nothing_of_before(first, capsys):
+    """Fix brief 7, item 4: that start leaves no value, so the next one makes another."""
+    first.open()
+    f = printed(capsys, first.cwd)[0]
+    acts(f, "READY: the first start's")
+    relaunched(first, chain_key="d" * 64)
+    assert first.own() is None and looks(first) == [False] * 4
+    first.open("--continue")
+    new = printed(capsys, first.cwd)[0]
+    assert new != f and first.own() == new and text(f).endswith("READY: the first start's\n")
+    acts(new, WAIT)
+    assert looks(first) == [False] * 4
