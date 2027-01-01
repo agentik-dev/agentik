@@ -312,10 +312,52 @@ def test_a_new_launch_removes_the_marker(box, monkeypatch):
     from test_codex_chain import _chain
     writer = Writer(box)
     writer.end()
-    assert writer.marker.exists()
+    writer.submit("go on")
+    writer.end("turn-2")
+    assert writer.marker.exists() and prompted(writer)
     writer.launch.unlink()
     assert _chain(box, "quit")[0] == 0
-    assert not writer.marker.exists()
+    assert not writer.marker.exists() and prompted(writer) is None
+
+
+# ---- brief 14, item 1: which turn the prompt hook last ran for ----------------------------------
+
+def prompted(writer):
+    f = writer.home / "prompt-turn.json"
+    return json.loads(f.read_text()) if f.exists() else None
+
+
+def test_the_prompt_hook_leaves_its_thread_and_turn(writer):
+    """Any prompt that goes through, and an accepted wake; a refused wake leaves it as it was."""
+    writer.end()
+    assert prompted(writer) is None
+    text = writer.offer()
+    writer.submit("please look at the tests", "turn-2")
+    assert prompted(writer) == {"thread": SID, "turn": "turn-2"}
+    assert blocked(writer.submit(text, "turn-3"))
+    assert prompted(writer) == {"thread": SID, "turn": "turn-2"}
+    writer.end("turn-2")
+    assert not blocked(writer.submit(writer.offer(), "turn-4"))
+    assert prompted(writer) == {"thread": SID, "turn": "turn-4"}
+    other = "01234567-89ab-cdef-0123-456789abcdee"      # a new thread of the same client
+    writer.env["CODEX_THREAD_ID"] = other
+    codex_hooks.handle("UserPromptSubmit", {"session_id": other, "cwd": writer.cwd,
+                                            "prompt": "a new task", "turn_id": "b-1"}, writer.env)
+    assert prompted(writer) == {"thread": other, "turn": "b-1"}
+
+
+def test_a_helper_or_a_key_that_is_off_leaves_no_prompt(writer, monkeypatch):
+    writer.end()
+    writer.submit("a helper's own prompt", agent_id="helper-1")
+    assert prompted(writer) is None and writer.marker.exists()
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
+    writer.submit("go on")
+    assert prompted(writer) is None and not writer.marker.exists()
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: True)
+    writer.submit("go on", "turn-3")
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
+    writer.submit("go on", "turn-4")                   # one left from before goes, and none is new
+    assert prompted(writer) is None
 
 
 RACE = """import json, os, sys, time

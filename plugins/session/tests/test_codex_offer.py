@@ -77,7 +77,13 @@ class Sup:
     def idle(self, turn):
         """A turn with a prompt ended, and its Stop hook ran."""
         self.record.end(turn)
+        self.prompted(turn)
         self.mark(turn)
+
+    def prompted(self, turn, thread=None):
+        """The prompt hook of `thread` ran for `turn` (brief 14, item 1)."""
+        (self.home / "prompt-turn.json").write_text(
+            json.dumps({"thread": thread or self.thread, "turn": turn}))
 
     def mark(self, turn):
         (self.home / "idle-turn.json").write_text(json.dumps({"thread": self.thread, "turn": turn}))
@@ -586,6 +592,8 @@ def used(sup):
 def accept(sup, began=None):
     """The hook's acceptance, cut before it wrote which turn it began where `began` is None."""
     done = sup.home / "wake-accepted.json"
+    if began:
+        sup.prompted(began)
     os.rename(sup.home / "idle-turn.json", done)
     if began:
         done.write_text(json.dumps(dict(json.loads(done.read_text()), began=began)))
@@ -828,6 +836,8 @@ def fresh(sup, *ended, mark=None):
     now = time.time()
     for turn, how, prompt in ended:
         sup.record.end(turn, how, prompt=prompt, at=now)
+        if prompt:
+            sup.prompted(turn)
     sup.mark(mark) if mark else (sup.home / "idle-turn.json").unlink()
     return now
 
@@ -1182,3 +1192,105 @@ def test_a_whole_wake_with_no_acceptance_is_a_failed_hook(sup, two, tmp_path, fo
 BEFORE = ("Messages may be waiting for this session. Before anything else, check for a STOP, a "
           "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
           "inbox`. If there is nothing to do, end the turn.")
+
+
+# ---- brief 14, item 1: no wake for a thread the owner has left ----------------------------------
+
+T3 = "01234567-89ab-cdef-0123-456789abcde3"     # a second thread of the same client
+
+
+def hook_env(sup, thread):
+    return dict(sup.env, AGENTIK_CHAIN=sup.name, AGENTIK_CHAIN_GEN="1", CODEX_THREAD_ID=thread,
+                **{codex_chain.CHAIN_VAR: sup.name, codex_wake.LAUNCH_VAR: sup.offers.issued})
+
+
+def prompt(sup, thread, turn, text="a task of the owner's"):
+    """The real prompt hook's first part, in `thread` of the client; its refusal or None."""
+    return codex_wake.submitted(hook_env(sup, thread), {
+        "prompt": text, "session_id": thread, "cwd": sup.cwd, "turn_id": turn})
+
+
+def stop(sup, thread, turn):
+    """The real Stop hook's marker, in `thread`."""
+    codex_wake.ended(hook_env(sup, thread), {"session_id": thread, "cwd": sup.cwd, "turn_id": turn})
+
+
+@pytest.mark.parametrize("new", ["open", "ended"])
+@pytest.mark.parametrize("how", ["clean", "error"])
+def test_no_wake_for_a_thread_the_owner_has_left(sup, two, how, new):
+    """Review 10, F1: thread A's last turn ends; the owner opens thread B in the same client and
+    gives it a task, and a line arrives. The supervisor follows A's record, and wakes nothing."""
+    a, b = two
+    now = time.time()
+    assert prompt(sup, T1, "t-2") is None
+    sup.record.end("t-2", how, at=now)
+    if how == "clean":
+        stop(sup, T1, "t-2")
+    assert prompt(sup, T3, "b-1") is None
+    if new == "ended":
+        stop(sup, T3, "b-1")
+    send(b, a)
+    for after in (1, 601, 1200, 3000):
+        sup.poll(at=now + after)
+    assert sup.fx.queued == [] and marker(sup) in (None, "b-1"), sup.whys
+
+
+def test_an_owners_turn_ended_by_an_error_is_still_woken(sup, two):
+    a, b = two
+    now = time.time()
+    assert prompt(sup, T1, "t-2") is None
+    sup.record.end("t-2", "error", at=now)
+    send(b, a)
+    assert sup.poll(at=now + 599) is None and not sup.fx.queued
+    assert sup.poll(at=now + 601) and sup.fx.queued[0][0] == T1 and sup.sent()["turn"] == "t-2"
+
+
+def test_a_woken_turn_ended_by_an_error_is_still_woken(sup, two):
+    a, b = two
+    lid = send(b, a)
+    assert sup.poll()
+    assert prompt(sup, T1, "w-1", sup.fx.queued[0][1]) is None          # accepted
+    take(a, lid)
+    sup.record.end("w-1", "error", sup.sent()["digest"])
+    assert sup.poll() == "the wake was accepted"
+    now = sup.record.last["at"]
+    assert "error" in sup.poll(at=now + 1) and used(sup) == set()
+    assert sup.poll(at=now + 601) and len(sup.fx.queued) == 2 and sup.sent()["turn"] == "w-1"
+
+
+@pytest.mark.parametrize("raw", [None, "", '{"thread": "' + T1, "[]", '{"thread": 1, "turn": "t-2"}',
+                                 "folder", json.dumps({"thread": T1, "turn": "t-1"})],
+                         ids=["missing", "empty", "torn", "no object", "no thread", "a folder",
+                              "another turn"])
+def test_a_prompt_turn_that_cannot_be_read_writes_no_marker(sup, two, raw):
+    a, b = two
+    now = fresh(sup, ("t-2", "error", True))
+    f = sup.home / "prompt-turn.json"
+    f.unlink()
+    if raw == "folder":
+        f.mkdir()
+    elif raw is not None:
+        f.write_text(raw)
+    send(b, a)
+    assert sup.poll(at=now + 601) is None and not sup.fx.queued and marker(sup) is None
+
+
+@pytest.mark.parametrize("when", ["before the marker", "after the second look"])
+def test_a_prompt_in_another_thread_while_the_marker_is_written(sup, two, monkeypatch, when):
+    """The hook writes its turn first and spends the marker after, with the lock or without it;
+    the supervisor looks before it writes the marker and again after, and takes it back where the
+    turn has changed. Either order of the two ends with no marker and no wake."""
+    a, b = two
+    now = fresh(sup, ("t-2", "error", True))
+    send(b, a)
+    real, looks = codex_wake.prompted, []
+
+    def look(home):
+        seen = real(home)
+        looks.append(seen)
+        if len(looks) == (1 if when == "before the marker" else 2):
+            assert prompt(sup, T3, "b-1") is None
+        return seen
+    monkeypatch.setattr(codex_wake, "prompted", look)
+    assert sup.poll(at=now + 601) is None and not sup.fx.queued and marker(sup) is None
+    assert len(looks) == 2 and looks[0] == {"thread": T1, "turn": "t-2"}

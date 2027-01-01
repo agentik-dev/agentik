@@ -29,6 +29,7 @@ IDLE = codex_chain.IDLE
 ACCEPTED = "wake-accepted.json"
 REFUSED = "wake-refused.json"
 SPENT = "idle-spent.json"            # a marker the owner's input spent without the lock
+PROMPT = codex_chain.PROMPT_TURN
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _MAX = 4096
 # The prompt hook's first line for a wake it accepted, with the wake's own tag. TEXT asks for
@@ -208,6 +209,30 @@ def refused_turns(folder) -> list:
     return []
 
 
+def _prompted(folder, payload):
+    """Which thread and turn the prompt hook runs for, first of its writes: the supervisor writes
+    a marker after an error only for the turn this names (review 10, F1). One it cannot write
+    goes, where it can, so that no older one names a turn that is no longer the last."""
+    turn = payload.get("turn_id")
+    doc = {"thread": payload.get("session_id"),
+           "turn": turn if isinstance(turn, str) and _ID.match(turn) else None}
+    try:
+        store.write_private(folder / PROMPT, json.dumps(doc))
+    except OSError:
+        with suppress(OSError):
+            (folder / PROMPT).unlink()
+
+
+def prompted(folder):
+    """{thread, turn} of the prompt the hook last ran for; None where there is no file, or it
+    cannot be read or names no turn."""
+    with suppress(OSError, ValueError, RecursionError):
+        doc = read_json(folder / PROMPT)
+        if doc and all(isinstance(doc.get(k), str) and _ID.match(doc[k]) for k in ("thread", "turn")):
+            return {"thread": doc["thread"], "turn": doc["turn"]}
+    return None
+
+
 def _offered(folder, tag) -> dict:
     """The supervisor's record of the offer `tag` is of; {} where its last one is another's."""
     doc = read_json(folder / OFFER)
@@ -240,7 +265,13 @@ def submitted(env, payload):
             # Owner input: wait up to LOCK_WAIT for the lock, then go through regardless. A lock
             # that cannot be had still spends the marker, by one rename without it, so no wake
             # queued behind this turn is accepted for the idle turn that has passed. With the key
-            # off, only a marker that is there: a chain with none gets no lock file.
+            # off, only a marker that is there: a chain with none gets no lock file. The turn it
+            # runs for is written first, and with the key off none, and one from before goes.
+            if on and folder.is_dir():
+                _prompted(folder, payload)
+            elif not on and os.path.lexists(folder / PROMPT):
+                with suppress(OSError):
+                    (folder / PROMPT).unlink()
             if folder.is_dir() if on else os.path.lexists(folder / IDLE):
                 try:
                     with codex_chain.transition(folder, LOCK_WAIT):
@@ -261,6 +292,7 @@ def submitted(env, payload):
             if (idle is None or idle["thread"] != payload.get("session_id")
                     or digest(name, launch, idle) != tag[1]):
                 raise ValueError("the idle turn it was offered for has passed")
+            _prompted(folder, payload)
             # One step spends the marker and records the acceptance: a second copy finds none.
             os.rename(folder / IDLE, folder / ACCEPTED)
             # Then which turn it began, since another copy may begin one with no hook.
@@ -492,12 +524,19 @@ class Offers:
         """Whether the marker names the turn to be woken: the last that held a prompt, or the last
         that ended, where a Stop hook ran in one with none. A compaction is a turn of its own, with
         no prompt and no hook. A turn that an error ended ran no Stop hook: its marker is written
-        here, once, and taken back where a turn has begun by then."""
+        here, once, only where the prompt hook last ran for that turn of this record's thread, and
+        taken back where a turn has begun by then or the hook has run for another prompt since:
+        the owner may have opened another thread in the same client (review 10, F1)."""
         turns, asked = (record.last["turn"], record.asked["turn"]), record.asked
         idle = idle_turn(chain.home)
         if idle is not None and idle["turn"] in turns:
             return True
         if asked["how"] != "error" or asked["turn"] in (None, self.marked):
+            return False
+        # Looked at before the marker is written and again after: the hook writes it before it
+        # spends the marker, and may do that without the lock.
+        seen = prompted(chain.home)
+        if seen != {"thread": (record.meta or {}).get("id"), "turn": asked["turn"]}:
             return False
         with codex_chain.transition(chain.home):
             # The hook that takes this marker takes the lock too, or moves the marker without it.
@@ -509,6 +548,7 @@ class Offers:
                 begun = record.turn_open or record.partial or record.last["turn"] != turns[0]
             except codex_record.Unread:
                 begun = True
+            begun = begun or prompted(chain.home) != seen
             if begun:
                 (chain.home / IDLE).unlink(missing_ok=True)
             else:

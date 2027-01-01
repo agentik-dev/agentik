@@ -194,6 +194,7 @@ def handoff_path(folder, gen):
 
 TRANSITION = "transition.lock"
 IDLE = "idle-turn.json"            # design/71 section 4: the marker of an idle turn
+PROMPT_TURN = "prompt-turn.json"     # the thread and turn the prompt hook last ran for
 # What became of one `codex queue` (design/71 section 5), its wait, and the ID it prints.
 QUEUED, NOT_QUEUED, UNKNOWN = "queued", "not queued", "unknown"
 QUEUE_WAIT = 30
@@ -646,8 +647,10 @@ class Chain:
                 kid[codex_wake.LAUNCH_VAR] = self._issued
             try:
                 store.write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
-                # design/71 section 4: a new launch removes any marker it finds.
+                # design/71 section 4: a new launch removes any marker it finds, and the
+                # turn a prompt hook ran for in the launch before.
                 (self.home / IDLE).unlink(missing_ok=True)
+                (self.home / PROMPT_TURN).unlink(missing_ok=True)
             except OSError as e:
                 return self._cannot(f"cannot advance launch.json: {e}")
             argv = command(program, self.options, f"{text} {self.tag}")
