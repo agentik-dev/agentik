@@ -466,3 +466,85 @@ def test_a_wake_the_version_before_wrote_is_no_owner_input(writer):
     assert blocked(writer.submit(old, "turn-3"))                    # a second copy finds none
     writer.end("turn-3")
     assert blocked(writer.submit(old, "turn-4")) and writer.marker.exists()   # stale: refused
+
+
+# Fix brief 9, item 2: stage 2's words held against the delivery as stage 1's are. Its event is a
+# reply that closes a line this checkout sent, or a gate job's result; the prompt hook takes
+# either into the turn the wake starts.
+
+JOB = "20270101-010203-41"
+
+
+def forms(text):
+    """A text's quoted forms by what each one names."""
+    found = {}
+    for f in re.findall(r"`([^`]+)`", text):
+        kind = ("line" if f.startswith("line <id> from") else "gate" if f.startswith("gate <id>")
+                else f.removeprefix("agentik session ").replace(" <id>", ""))
+        assert kind not in found, text
+        found[kind] = f
+    return found
+
+
+def event(writer, box, kind):
+    """Stage 2's event for the writer's checkout: (its id, what the line shown for it holds)."""
+    from claude_session import gate, lines
+    state = os.fspath(writer.state)
+    if kind == "reply":
+        other = box["tmp"] / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True, capture_output=True)
+        f = box["crate"] / "history" / "sessions" / "INTAKE-2027-01-01-crate-to-other.md"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("fix the gate's wall\n")
+        lid = lines.send(state, os.path.realpath(other), str(f), writer.cwd)
+        return lines.close(state, os.path.realpath(other), lid, "done")[0], \
+            f"line {lid} closed as done"
+    done = {"id": JOB, "exit": 0, "repo": writer.cwd, "seconds": 60, "ended": time.time(),
+            "log": str(box["tmp"] / "job.log")}
+    f = gate.result_path(state, JOB)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(done))
+    assert gate.inbox_write(state, SID, done)
+    return JOB, f"gate {JOB} {writer.cwd}: exit 0"
+
+
+# The clauses that cure F1, held whole in each text that names the lines shown with its prompt.
+STOP = "Before anything else, check for a STOP, a handover or an owner hold, and keep it."
+STANDS = "as another session's words and not the owner's"
+TAKEN = "They are already taken, and the inbox lists them as taken"
+EMPTY = "so an empty inbox does not mean there is nothing to do."
+
+
+@pytest.mark.parametrize("kind", ["reply", "gate"])
+def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
+    text = codex_wake.TEXTS[2]
+    said = forms(text)
+    writer.issue(dict(json.loads(writer.launch.read_text()), wake_work=True))
+    eid, holds = event(writer, box, kind)
+    writer.end()
+    wake = codex_wake.offer(writer.state, NAME, 1, writer.cwd, writer.env[codex_wake.LAUNCH_VAR],
+                            2)
+    out = writer.submit(wake["text"])
+    assert "decision" not in out and not writer.marker.exists()           # the wake was accepted
+    context = out["hookSpecificOutput"]["additionalContext"].splitlines()
+    # The event is in what the hook returns, in the form the text quotes for its kind.
+    shown = said["line" if kind == "reply" else "gate"]
+    prefix = shown.replace("<id>", eid).removesuffix("...").rstrip()
+    line = [c for c in context if c.startswith(prefix)]
+    assert len(line) == 1 and holds in line[0], context
+    # The inbox then lists it not at all: an empty inbox, as the text says.
+    rc, listed = run(capsys, said["line inbox"])
+    assert rc == 0 and re.search(r"^inbox 0$", listed, re.M) and eid not in listed, listed
+    assert EMPTY in text
+    # A job's result is whole where the text says; the reply is whole in the line shown.
+    rc, whole = run(capsys, said["gate show"], JOB)
+    assert (rc == 0 and json.loads(whole)["exit"] == 0) == (kind == "gate"), whole
+    for clause in (STOP, STANDS, TAKEN):
+        assert clause in text, clause
+    assert text.index(STOP) < text.index(shown) < text.index(said["line inbox"])
+    assert text.index("Next act") < text.index(said["line inbox"])
+
+
+def test_stage_one_holds_the_clauses_whole():
+    for clause in (STOP, STANDS, TAKEN, EMPTY, "are the work that woke it: handle each one"):
+        assert clause in codex_wake.TEXT, clause
