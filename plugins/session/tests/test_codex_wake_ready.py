@@ -417,6 +417,17 @@ def test_a_chain_at_its_eight_started_again(sup, how):
     assert had == int(how in ("by hand", "respawn")), how
 
 
+@pytest.mark.parametrize("change, most", [(False, 2), (True, 8)], ids=["no progress", "progress"])
+def test_one_start_by_hand_clears_the_count_once(sup, change, most):
+    """Review 5's F4: the launch stays marked `by_hand`, and its two and its eight still hold."""
+    had, at = wakes(sup, sup.t0 + 30 * MIN, most, change)
+    assert had == most
+    restarted(sup, False, by_hand=True)
+    sup.end(at + MIN)
+    had, _ = wakes(sup, at + 31 * MIN, most + 4, change)
+    assert had == most
+
+
 def test_the_fourth_and_fifth_wake_in_an_hour_over_a_start_by_hand(sup, two):
     a, b = two
     at = sup.t0 + 30 * MIN

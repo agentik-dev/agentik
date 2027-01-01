@@ -2,12 +2,20 @@
 
 Every sender is a double, over a temporary state folder, checkout and charter; no Codex runs."""
 import json
+import os
+import pty
+import select
+import shlex
+import sys
+import time
 
 import pytest
 
-from claude_session import codex_chain, codex_wake
+from _timing import scaled
+
+from claude_session import codex_chain, codex_wake, resolver
 from test_codex_chain import Fx as ChainFx, _run, box as _box
-from test_codex_wake_setting import OFF, on
+from test_codex_wake_setting import OFF, ON, on
 
 box = _box
 
@@ -46,6 +54,41 @@ def test_a_start_by_hand_is_marked_on_its_first_launch_alone(box, hand):
     assert [d.get("by_hand") for d in docs] == [True if hand else None, None]
     docs, _ = _supervised(box, "quit", by_hand=hand)
     assert "by_hand" not in docs[0]
+
+
+@pytest.mark.parametrize("more, hand", [("", True), (" --no-input", None)], ids=["plain", "no input"])
+def test_the_command_at_a_terminal_marks_a_start_by_hand(box, more, hand):
+    """Review 5's F4: the one `run` of a new pseudo-terminal, by the command itself."""
+    on(box)
+    log = box["tmp"] / "launches"
+    doc = codex_chain.home(box["state"], "crate-none-codex") / "launch.json"
+    (box["stubs"] / "codex").write_text(
+        f"#!/bin/sh\ncat {shlex.quote(str(doc))} >> {shlex.quote(str(log))}\n")
+    line = (f"{shlex.quote(sys.executable)} -m claude_session run --harness codex --wake-work "
+            f"--chain crate-none-codex{more}")
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(box["crate"])
+        os.execve("/bin/sh", ["/bin/sh", "-c", f"exec {line}"], {**box["env"], "TERM": "dumb"})
+    out, until = b"", time.monotonic() + scaled(20)
+    try:
+        while time.monotonic() < until:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    block = os.read(master, 4096)
+                except OSError:                     # its last writer is gone
+                    break
+                if not block:
+                    break
+                out += block
+    finally:
+        if os.waitpid(pid, os.WNOHANG) == (0, 0):
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+        os.close(master)
+    assert log.exists(), out.decode(errors="replace")
+    docs = [json.loads(x) for x in log.read_text().splitlines()]
+    assert [(d["wake_work"], d.get("by_hand")) for d in docs] == [(True, hand)], out
 
 
 def test_without_the_flag_the_launch_record_is_as_before(box):
@@ -141,6 +184,20 @@ def test_the_sentence_is_in_the_length_limit(box):
                               grace=2, kill_grace=2, record_wait=5, wake_work=work)
         assert (c.run() == 0) is fits, work
     assert [s for s in fx.said if "exceeds the character limit" in s]
+
+
+def test_the_command_counts_the_sentence_in_the_length_limit(box):
+    """Review 5's F4: the command refuses what the chain would, before the first start."""
+    tag = len(codex_chain.tag("crate-none-codex"))
+    room = codex_chain.PROMPT_MAX - 1 - tag - len(codex_chain.prompt("x")) + 1
+    on(box)
+    conf = box["crate"] / resolver.REPO_DIR / "config.yaml"
+    for size, flag, fits in ((room, [], True), (room, ["--wake-work"], False),
+                             (room - len(codex_chain.READY_WORK), ["--wake-work"], True)):
+        conf.write_text(f"{ON}  run: {{prompt: \"{'x' * size}\"}}\n")
+        rc, out, err = _run(box, "run", "--harness", "codex", *flag, "-n")
+        assert (rc == 0) is fits, (size, flag, err)
+        assert fits or "run.prompt is longer than" in err
 
 
 def test_the_unattended_work_text_is_told(box, monkeypatch):
