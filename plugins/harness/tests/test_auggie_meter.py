@@ -455,6 +455,9 @@ class LogWindowTest(HarnessBase):
         self.assertEqual(self.read(1000000, 304768).window, 304768)
         log = self.read(304768, tail=count)
         self.assertEqual((log.tokens, log.window), (9, 304768), "the count is of a newer line")
+        detail = json.dumps({"message": {"detailedContextUsage": {"maxContextTokens": 200000}}}) + "\n"
+        log = self.read(1000000, tail=detail)
+        self.assertEqual((log.tokens, log.window), (5, 200000), "the count is of an older line")
         for bad in (True, None, "304768", -1, 0, 1, 304768.0, 2**53 + 1, [304768]):
             with self.subTest(bad=bad):
                 self.assertIsNone(self.read(bad).window)

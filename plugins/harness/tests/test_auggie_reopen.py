@@ -55,10 +55,13 @@ class TurnsTest(LaunchCase):
     def test_a_late_stop_closes_the_turn_before(self):
         """The refuter's P1: the Stop of turn 1 lands after turn 2 has begun its tool."""
         self.say("PromptSubmit", user_prompt="one")
+        self.now += 60
         self.say("PromptSubmit", user_prompt="two")
         self.say("PreToolUse", tool_name="launch-process", tool_input={"command": "make test"})
+        second = self.doc()["turns"][1]
         self.say("Stop", agent_stop_cause="end_turn")
         self.assertFalse(self.at_rest())
+        self.assertEqual(self.doc()["turns"], [second])
         self.say("PostToolUse", tool_name="launch-process")
         self.assertFalse(self.at_rest(), "turn 2 is open, though its tool call has ended")
         self.now += 60
@@ -290,11 +293,14 @@ class RequestAtAToolCallTest(LaunchCase):
                 self.assertIsNone(self.context(event, user_prompt="one"))
         for name, env in (("no launch", {"AGENTIK_AUGGIE_LAUNCH": None}),
                           ("the supervisor has ended", {"AGENTIK_SUPERVISOR_PID": "0"})):
+            self.launch()
             self.env.update(env)
             self.env = {k: v for k, v in self.env.items() if v is not None}
             for event in ("SessionStart", "PromptSubmit"):
                 with self.subTest(name=name, event=event):
-                    self.assertIn("respawn --handover FILE", self.context(event, user_prompt="one"))
+                    # Such a launch is not metered, so this reading is the payload's.
+                    self.assertIn("respawn --handover FILE", self.context(
+                        event, user_prompt="one", usage={"total_tokens": FULL}))
             self.assertIsNone(self.context())
 
 
@@ -425,6 +431,7 @@ def ended(*_):
     time.sleep(plan.get("slow", 0))
     os._exit(plan.get("signal_exit", 0))
 signal.signal(signal.SIGTERM, ended)
+time.sleep(plan.get("waits", 0))
 say("SessionStart")
 if plan.get("prompt", True):
     last = [arg for arg in sys.argv[1:] if arg != "--"][-1:] or ["the owner's first"]
@@ -450,10 +457,6 @@ for other in plan.get("logs_in", ()):
     host.write_log(os.environ["HOME"], other, 179999, sid)
 if "logs_in" in plan:
     (host.folder(os.environ["HOME"], here) / name).unlink()
-if plan.get("late_prompt"):
-    time.sleep(plan["late_prompt"])
-    say("PromptSubmit", user_prompt=sys.argv[-1])
-    say("Stop", turn_id="late")
 end = time.time() + plan.get("lives", 20)
 while time.time() < end:
     time.sleep(0.02)
@@ -709,10 +712,27 @@ class ReopenTest(HarnessBase):
             self.assertNotIn("agentik harness", words[0])
             self.assertLess(err.index(words[0]), err.index("--reopen"), "the line comes at its end alone")
             with self.subTest("the text comes late, and the session goes on as one that was confirmed"):
-                code, _, err = self.run_host({}, {"prompt": False, "late_prompt": 1, "handover": True},
+                code, _, err = self.run_host({}, {"waits": 1, "handover": True, "lives": 9, "exit": 9},
                                              {"sid": "fresh", "total": 5, "lives": 0})
                 self.assertEqual((code, len(self.starts())), (0, 3), err)
+                self.assertEqual(err.count("is not confirmed"), 1)
                 self.assertNotIn("--reopen", err)
+
+    def test_the_confirmations_clock_starts_with_the_reopened_client(self):
+        with mock.patch.object(auggie_session, "START_TIMEOUT", 2):
+            code, _, err = self.run_host({"waits": 2.2}, {"waits": 0.3, "lives": 1})
+        self.assertEqual((code, len(self.starts())), (0, 2))
+        self.assertNotIn("is not confirmed", err)
+
+    def test_the_text_confirms_after_another_prompt(self):
+        adapter = AuggieAdapter([])
+        sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.reopen(SID, "/log")
+        adapter.prepare(sup)
+        for text, unconfirmed in (("typed first", True), (auggie_session.HANDOVER_REQUEST, False)):
+            handle_auggie_hook_event("PromptSubmit", _auggie_host.payload(self.repo, user_prompt=text),
+                                     sup.child_env())
+            self.assertEqual(adapter.unconfirmed(read_meter(adapter.key, sup.env)), unconfirmed)
 
     def test_row_5_the_reopened_turn_ends_with_no_handover(self):
         code, _, err = self.run_host({}, {"lives": 1, "turns": ["more"]})
