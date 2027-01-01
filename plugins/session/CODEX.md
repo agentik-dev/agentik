@@ -280,10 +280,10 @@ A session is woken only for the charter it opened in this start. Under `--wake-w
 in the session's own thread writes one more row in the charter's table, `chain`: digests that
 stand for the chain, for this start and thread, and for the file's name, so a row copied or renamed
 counts as none. It writes the checkout alone, so it needs no approval. Each start's text says to
-run `charter open --continue` first: it takes up the day's newest charter where that holds this chain's
-row, and opens a new one otherwise. A rewrite of the file must keep the row. A later charter in the
-folder without another chain's row stops these wakes until the session opens its own. The charter
-must be open, a regular file right in the charter folder, and no link.
+run `charter open --continue` first: it opens a new charter at each start and leaves the handed one
+alone, and run twice in one start it gives the same one. A rewrite of the file must keep the row.
+A later charter in the folder without another chain's row stops these wakes until the session opens
+its own. The charter must be open, a regular file right in the charter folder, and no link.
 Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
 Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
 Starting the chain again at a terminal, attended, counts as typing, also where a script starts it
