@@ -143,16 +143,29 @@ def test_1_rules_status_and_describe_show_both_and_the_count(world):
     assert rc == 0 and d["settings"][0]["value"] == 2, d
 
 
-def test_1_status_prints_the_line(world, capsys):
+def metered():
+    """A whole meter.json, which `status` needs, from the meter's own fixture."""
+    from claude_session import meter
+    fx = Path(__file__).parent / "fixtures" / "meter" / "under-80.jsonl"
+    m = meter.parse(fx, {}, meter.limits_for(sdir(), os.environ)).as_dict()
+    (sdir() / "meter.json").write_text(json.dumps({**m, "model": OPUS}))
+
+
+def said(w, monkeypatch, capsys, verb):
+    """The `fable helpers:` line that `rules` or `status` prints; a traceback fails the test."""
     from claude_session import cli
+    monkeypatch.chdir(w.repo)
+    capsys.readouterr()
+    assert cli.main([verb]) == 0
+    line, = [x for x in capsys.readouterr().out.splitlines() if x.startswith("fable helpers: ")]
+    return line
+
+
+def test_1_status_prints_the_line(world, monkeypatch, capsys):
     session(fable="review", top=2, helpers_fable_source="the user file's defaults")
     (sdir() / hooks.FABLE_COUNT).write_text('{"used": 1}\n')
-    from claude_session import meter
-    (sdir() / "meter.json").write_text(json.dumps({"model": OPUS}))
-    if meter.load(sdir()) is None:
-        pytest.skip("status needs a full meter")
-    cli.main(["status"])
-    assert "fable helpers: review, 1 of 2 used" in capsys.readouterr().out
+    metered()
+    assert "fable helpers: review, 1 of 2 used (the user" in said(world, monkeypatch, capsys, "status")
 
 
 # ---- 2: the rule ----------------------------------------------------------------------------
@@ -572,6 +585,46 @@ def test_f2_rules_and_status_say_the_chains_count(world, monkeypatch, capsys):
     assert "fable helpers: off, 1 of 2 used today by chain night (the default)" in \
         capsys.readouterr().out
     assert hooks._fable_day() == day and re.fullmatch(r"\d{4}-\d\d-\d\d", day)
+
+
+# ---- fix 2, item 1: a count that cannot be reached is None, and ends no verb in a traceback ---
+
+@pytest.mark.parametrize("fable", [None, "review"])
+@pytest.mark.parametrize("where,mode", [("parent", 0), ("parent", 0o400), ("home", 0)])
+def test_r1_a_chains_count_out_of_reach_is_not_read_and_no_traceback(
+        world, monkeypatch, capsys, where, mode, fable):
+    session(fable=fable)
+    metered()
+    agent(world, "checker")
+    home = chained(monkeypatch)
+    (home / hooks.FABLE_COUNT).write_text(json.dumps({"days": {hooks._fable_day(): 1}}))
+    shut = home.parent if where == "parent" else home
+    shut.chmod(mode)
+    try:
+        for verb in ("rules", "status"):
+            assert ", count not read (" in said(world, monkeypatch, capsys, verb), verb
+        for row in _rows(world):
+            assert row["used"] is None and "count not read" in row["change"]["note"], row
+        r = reason(call(world, {"subagent_type": "checker"}))
+    finally:
+        shut.chmod(0o700)
+    assert r, "the launch passed"
+    if fable == "review":
+        assert "PermissionError" in r, r
+
+
+def test_r1_the_sessions_own_count_out_of_reach_is_not_read(world):
+    sdir().chmod(0)
+    try:
+        assert hooks.fable_used(sdir_path(), os.environ) == (None, None)
+    finally:
+        sdir_path().chmod(0o700)
+    assert hooks.fable_used(sdir_path(), os.environ) == (0, None)           # a missing file is 0
+    assert hooks.fable_used(sdir_path() / "gone", os.environ) == (0, None)  # and a missing folder
+
+
+def sdir_path():
+    return hooks._session_dir(SID, os.environ)
 
 
 # ---- 5: off, nothing set, and every other family, as at the base ----------------------------

@@ -1703,12 +1703,16 @@ def _fable_place(sdir, env) -> tuple:
 
 
 def _fable_read(folder: Path, day) -> int | None:
-    """The count kept in `folder`: 0 with no file, None where the file is there and cannot be
-    read as one. A session's file holds `used`; a chain's holds `days`, a count for each local
+    """The count kept in `folder`: 0 with no file, None where the file cannot be reached (a
+    folder that cannot be searched) or cannot be read as one. Never raises. A session's file holds `used`; a chain's holds `days`, a count for each local
     day, and the count for `day` is the highest of that day's and every later one's, so a clock
     set back gives no new count."""
-    if not os.path.lexists(folder / FABLE_COUNT):
+    try:
+        os.lstat(folder / FABLE_COUNT)
+    except FileNotFoundError:
         return 0
+    except (OSError, ValueError):
+        return None
     d = _regular_json(folder / FABLE_COUNT)
     if day is None:
         return d.get("used") if _whole(d.get("used")) else None
@@ -1722,11 +1726,15 @@ def _fable_read(folder: Path, day) -> int | None:
 def fable_used(sdir, env) -> tuple:
     """(count, chain) for `rules`, `status` and `describe config`: the Fable helpers used under
     `helpers.fable: review` by this session, or by the chain it is in today; None for a count
-    that is not read."""
+    that is not read, the chain's folder missing or out of reach. Never raises."""
     folder, day, name = _fable_place(sdir, env)
     if name is None:
         return (0 if folder is None else _fable_read(folder, None)), None
-    return (_fable_read(folder, day) if folder is not None and folder.is_dir() else None), name
+    try:
+        there = folder is not None and folder.is_dir()
+    except OSError:                                     # its parent cannot be searched
+        there = False
+    return (_fable_read(folder, day) if there else None), name
 
 
 def _fable_take(folder: Path, day, top: int):
