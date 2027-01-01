@@ -288,6 +288,266 @@ def test_continue_elsewhere_writes_nothing_to_the_file(first, capsys, monkeypatc
     assert same and after == was and os.stat(f).st_mtime_ns == at and not err
 
 
+# ---- which charter a chain reads (item 3) ------------------------------------------------------
+
+WAIT = "WAITING 1: the review; its line; by the owner; est none"
+OLD = "RESPAWN: READY: build the parser"
+DID = "a wake is offered for ready work"
+
+
+def woken(s, at):
+    """One look at `at`; a wake offered there is accepted, and its turn ends a minute on."""
+    had = len(s.fx.queued)
+    s.poll(at=at)
+    if len(s.fx.queued) == had:
+        return False
+    s.accept(at + 2)
+    s.idle(f"turn-{len(s.fx.queued) + 1}")
+    s.record.ended_at = at + 60
+    return True
+
+
+def looks(s, n=4):
+    """Whether each of `n` looks, half an hour and more apart, woke it."""
+    t = time.time() + HALF
+    return [woken(s, t + k * 32 * 60) for k in range(n)]
+
+
+def successor(s, line=OLD, name="2026-12-30-9.md", gen=2, mark=True):
+    """The chain's next generation, begun by the handoff of a charter whose Next act is `line`."""
+    s.note(line, name, record=mark)
+    _handed(s, f"{charter.DEFAULT_DIR}/{name}", gen=gen)
+
+
+def test_a_successor_that_opened_its_own_reads_that_alone(first, capsys):
+    """Review 5's q1 and its control q1b."""
+    successor(first)
+    first.open()
+    path = printed(capsys, first.cwd)[0]
+    acts(path, WAIT)
+    assert first.act() == WAIT and looks(first) == [False] * 4
+    acts(path, "READY: build the lexer")
+    assert looks(first, 1) == [True]
+
+
+def test_no_wake_for_the_job_a_predecessor_waited_for(first, capsys):
+    """Review 5's b7."""
+    successor(first, wait_on(JOB))
+    first.open()
+    acts(printed(capsys, first.cwd)[0], WAIT)
+    result()
+    assert first.poll() is None and not first.fx.queued
+
+
+def test_the_second_open_of_one_start_is_the_one_read(first, capsys):
+    """Review 5's q2."""
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
+    first.open()
+    acts(printed(capsys, first.cwd)[0], WAIT)
+    assert first.act() == WAIT and looks(first) == [False] * 4
+
+
+def test_continue_after_another_chains_open_wakes_for_its_own_alone(two, plain, capsys):
+    """Review 5's q3 and q8."""
+    a, b = First(two[0]), First(two[0], "beta-codex", T2)
+    a.open()
+    acts(printed(capsys, a.cwd)[0], WAIT)
+    b.open()
+    hers = printed(capsys, b.cwd)[0]
+    acts(hers, "READY: build the lexer")
+    a.open("--continue")
+    mine = printed(capsys, a.cwd)[0]
+    assert mine != hers and codex_work.own(a.home, a.doc) == mine
+    assert looks(a) == [False] * 4
+    acts(hers, "READY: build the lexer, part 2")                # beta's own progress
+    assert looks(a) == [False] * 4 and codex_work.own(b.home, b.doc) == hers
+    assert looks(b, 1) == [True]
+
+
+def test_two_chains_are_each_woken_for_their_own_alone(two, plain, capsys):
+    a, b = First(two[0]), First(two[0], "beta-codex", T2)
+    a.open()
+    mine = printed(capsys, a.cwd)[0]
+    b.open()
+    hers = printed(capsys, b.cwd)[0]
+    for ready, waits, yes, no in ((mine, hers, a, b), (hers, mine, b, a)):
+        acts(ready, "READY: build it")
+        acts(waits, WAIT)
+        assert looks(no, 2) == [False] * 2 and looks(yes, 1) == [True]
+
+
+def test_continue_after_midnight_opens_one_and_that_is_read(first, capsys, monkeypatch):
+    """Review 5's q4."""
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
+    monkeypatch.setattr(charter, "today", lambda: "2099-01-01")
+    first.open("--continue")
+    path = printed(capsys, first.cwd)[0]
+    assert os.path.basename(path) == "2099-01-01-1.md" == os.path.basename(
+        codex_work.own(first.home, first.doc))
+    acts(path, WAIT)
+    assert looks(first) == [False] * 4
+
+
+@pytest.mark.parametrize("gen", [1, 2], ids=["the same number", "the next"])
+def test_a_charter_of_an_earlier_launch_wakes_nobody_until_it_is_adopted(first, capsys, gen):
+    """A chain started again: no handoff came in."""
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
+    relaunched(first, gen)
+    assert codex_work.own(first.home, first.doc) is None and looks(first) == [False] * 4
+    first.open("--continue")
+    assert looks(first, 1) == [True]
+
+
+@pytest.mark.parametrize("later, woke", [
+    (None, True), ("another chain's", True), ("no mark", False), ("an older mark", False),
+    ("two marks", False), ("a link", False), ("no text", False), ("a folder", False),
+    ("the same number", False), ("before the first day", False)])
+def test_a_successor_that_opened_none_reads_the_handoffs(two, plain, later, woke):
+    """Only while no later charter may be its own."""
+    a, b = First(two[0]), First(two[0], "beta-codex", T2)
+    old = a.row
+    successor(a, name="2026-12-29-9.md" if later == "before the first day" else "2026-12-31-5.md")
+    f = a.dir / {"the same number": "2026-12-31-5-row.md",
+                 "before the first day": "2026-12-30-1.md"}.get(later, "2026-12-31-6.md")
+    if later == "a folder":
+        f.mkdir()
+    elif later:
+        (b if later == "another chain's" else a).note(WAIT, f.name, record=later == "another chain's")
+        if later in ("an older mark", "two marks"):
+            row = old + (b.row if later == "two marks" else "")
+            f.write_text(f.read_text().replace("|---|---|\n", "|---|---|\n" + row))
+        elif later == "a link":
+            os.rename(f, a.dir / "kept")
+            f.symlink_to("kept")
+        elif later == "no text":
+            f.write_bytes(f.read_bytes() + b"\xff")
+    assert looks(a, 1) == [woke]
+
+
+def test_a_charter_written_anew_from_the_predecessors_text(first, capsys):
+    """Its own, the predecessor's whole text in it, its old mark and its old act too."""
+    successor(first, name=f"{charter.today()}-1.md")
+    old = text(first.dir / f"{charter.today()}-1.md")
+    first.open()
+    path = printed(capsys, first.cwd)[0]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(old)
+    assert ROW.search(old) and first.act() is None and looks(first) == [False] * 4
+    first.open("--continue")                                    # the way back
+    assert printed(capsys, first.cwd)[0] == path and looks(first, 1) == [True]
+
+
+def test_an_older_mark_in_a_later_charter_hides_the_launchs_first(first, capsys):
+    """Two opened in one start, the second written anew from the predecessor's text."""
+    successor(first)
+    old = text(first.dir / "2026-12-30-9.md")
+    first.open()
+    acts(printed(capsys, first.cwd)[0], "READY: build the lexer")
+    first.open()
+    with open(printed(capsys, first.cwd)[0], "w", encoding="utf-8") as f:
+        f.write(old)
+    assert first.act() is None and looks(first) == [False] * 4
+
+
+def test_a_handoffs_charter_that_another_chain_adopted_since(two, plain, capsys):
+    a, b = First(two[0]), First(two[0], "beta-codex", T2)
+    name = f"{charter.today()}-1.md"
+    successor(a, name=name, mark=False)
+    assert a.act() == OLD
+    b.open("--continue")
+    assert os.path.basename(printed(capsys, b.cwd)[0]) == name
+    assert a.act() is None and looks(a, 2) == [False] * 2 and looks(b, 1) == [True]
+
+
+def test_its_own_charter_gone_does_not_bring_back_the_handoffs(first, capsys):
+    """As by a switch of the branch."""
+    successor(first)
+    first.open()
+    path = printed(capsys, first.cwd)[0]
+    acts(path, WAIT)
+    assert looks(first, 1) == [False]
+    os.unlink(path)
+    assert looks(first) == [False] * 4
+
+
+def with_mark(how, row):
+    """A charter's text with `row` where `how` says, and ready work."""
+    title, table = "# Sitting 2026-12-31-5: made up\n\n", "| item | value |\n|---|---|\n| goal | x |\n"
+    return {
+        "in the table": title + table + row,
+        "in prose": title + table + "\nIts row was " + row,
+        "in a fence": title + table + "\n```\n" + table + row + "```\n",
+        "in a fence first": "```\n" + title + table + row + "```\n" + title + table,
+        "in a second table": title + table + "\n" + table + row,
+        "after prose": title + "words\n\n" + table + row,
+        "twice": title + table + row + row,
+        "beside another's": title + table + row + f"| chain | {'0' * 12} {'0' * 16} |\n",
+        "indented": title + "    " + (table + row).replace("\n", "\n    ").rstrip(" "),
+        "with no title": table + row,
+        "with no rule": title + "| item | value |\n| goal | x |\n" + row,
+        "with a word more": title + table + row.replace(" |\n", " x |\n"),
+        "cut short": title + table + row[:-4] + " |\n",
+    }[how] + "\n## Next act\n\nREADY: build the parser\n"
+
+
+@pytest.mark.parametrize("how", [
+    "in the table", "in prose", "in a fence", "in a fence first", "in a second table", "after prose",
+    "twice", "beside another's", "indented", "with no title", "with no rule", "with a word more",
+    "cut short"])
+def test_the_mark_counts_once_and_in_the_table_under_the_title_alone(first, how):
+    (first.dir / "2026-12-31-5.md").write_text(with_mark(how, first.row))
+    assert looks(first, 1) == [how == "in the table"]
+
+
+def test_a_charter_is_read_again_only_where_it_changed(first, capsys, monkeypatch):
+    for day in ("2026-12-28", "2026-12-30"):
+        first.note(WAIT, f"{day}-3.md", record=False)
+    first.note(WAIT, "2026-12-31-1.md", record=False)
+    first.open()
+    path = printed(capsys, first.cwd)[0]
+    acts(path, WAIT)
+    real, seen = charter._read_regular, []
+    monkeypatch.setattr(charter, "_read_regular",
+                        lambda p: (seen.append(os.path.basename(p)), real(p))[1])
+    for k in range(3):
+        assert first.poll(after=HALF + 2 * k) is None
+    mine = os.path.basename(path)
+    assert sorted(seen) == sorted({"2026-12-31-1.md", mine})
+    acts(path, "READY: build the parser")
+    assert first.poll(after=HALF + 8) == DID and seen[2:] == [mine]
+
+
+def test_a_marked_charter_through_a_handoff(box, capsys):
+    """`checkpoint --respawn` of the charter that a wake-work chain's session opened."""
+    from test_codex_wake import NAME, SID, Writer
+    on(box)
+    w = Writer(box)
+    w.issue(dict(json.loads(w.launch.read_text()), wake_work=True))
+    recorded(w.env, w.cwd, SID, f"made-up start prompt {codex_chain.tag(NAME)}")
+    env = {k: w.env[k] for k in ("AGENTIK_HOST", "AGENTIK_CHAIN", "AGENTIK_CHAIN_GEN",
+                                 codex_chain.CHAIN_VAR, codex_wake.LAUNCH_VAR, "CODEX_THREAD_ID")}
+    said = []
+    for more in ({}, {"CODEX_THREAD_ID": ""}):                  # marked, and then a plain one
+        rc, out, err = _run(box, "charter", "open", "made-up goal", env={**env, **more})
+        assert rc == 0 and not err
+        path = out.strip()
+        f = os.path.join(w.cwd, path)
+        assert bool(ROW.search(text(f))) is not more
+        acts(f, "RESPAWN: READY: build the parser")
+        check = _run(box, "charter", "check", path, env=env)
+        w.handoff.unlink(missing_ok=True)
+        rc, out, err = _run(box, "checkpoint", "--commit", path, "--respawn", "--charter", path,
+                            env=env)
+        assert rc == 0, err
+        said.append([x.replace(path, "PATH") for x in (*check[1:], err)])
+        assert json.loads(w.handoff.read_text())["charter_path"] == path
+        assert codex_chain.verified(w.home, 1, w.cwd)
+    assert said[0] == said[1]
+
+
 # ---- what is kept, and for whom ---------------------------------------------------------------
 
 def test_the_path_is_kept_in_the_chains_home_alone_and_owner_only(first, capsys):
@@ -301,29 +561,6 @@ def test_the_path_is_kept_in_the_chains_home_alone_and_owner_only(first, capsys)
     assert stat.S_IMODE(first.kept.stat().st_mode) == 0o600
     assert json.loads(first.kept.read_text()) == {
         "launch": codex_wake.launch_id(first.name, first.doc), "thread": T1, "path": path}
-
-
-@pytest.mark.parametrize("gen", [1, 2], ids=["the same number", "the next"])
-def test_a_path_kept_by_an_earlier_launch_is_not_used(first, capsys, gen):
-    first.open()
-    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
-    first.gen = gen
-    first.doc.update(gen=gen, started=first.doc["started"] + 1)
-    (first.home / "launch.json").write_text(json.dumps(first.doc))
-    first.offers = codex_wake.Offers(codex_wake.launch_id(first.name, first.doc), work=True)
-    assert codex_work.own(first.home, first.doc, T1) is None
-    assert first.poll(after=HALF) is None and not first.fx.queued
-    first.open("--continue")                            # adopted by the launch that stands
-    assert first.poll(after=HALF) == "a wake is offered for ready work"
-
-
-def test_a_path_kept_by_an_earlier_generation_gives_way_to_the_handoffs(first, capsys):
-    first.open()
-    acts(printed(capsys, first.cwd)[0], "READY: build the parser")
-    first.note("WAITING 1: the review; its line; by me; est none", "2026-12-31-9.md", record=False)
-    _handed(first, f"{charter.DEFAULT_DIR}/2026-12-31-9.md")
-    assert first.act().startswith("WAITING")
-    assert first.poll(after=HALF) is None and not first.fx.queued
 
 
 @pytest.mark.parametrize("how", ["no flag", "a torn launch", "wake.codex off", *OTHERS])
@@ -362,7 +599,7 @@ def test_an_open_in_another_folder_leaves_the_path_kept(first, two, capsys, tmp_
     assert "| chain |" not in text(printed(capsys, two[1])[0])
     first.open("--dir", str(tmp_path / "away"))
     assert "| chain |" not in text(printed(capsys, first.cwd)[0])
-    assert codex_work.own(first.home, first.doc, T1) == path
+    assert codex_work.own(first.home, first.doc) == path
 
 
 def test_a_home_that_cannot_be_written_lets_the_open_through_and_says_so_once(first, capsys):
@@ -374,29 +611,6 @@ def test_a_home_that_cannot_be_written_lets_the_open_through_and_says_so_once(fi
     path, err = printed(capsys, first.cwd)
     assert os.path.isfile(path) and not first.kept.exists()
     assert err.startswith("note: charter open: ") and err.count("\n") == 1
-
-
-@pytest.mark.parametrize("argv", [(), ("--dir", charter.DEFAULT_DIR)], ids=["plain", "dir"])
-def test_the_act_the_note_names_keeps_the_charter_just_opened(first, capsys, argv):
-    """An attended chain's shell cannot write the state folder until the session asks."""
-    os.chmod(first.home, 0o500)
-    try:
-        first.open(*argv, goal="build the parser's\nlexer")
-    finally:
-        os.chmod(first.home, 0o700)
-    path, err = printed(capsys, first.cwd)
-    assert err.count("\n") == 1 and "request approval" in err and "state folder" in err
-    act = shlex.split(err[err.index("agentik session charter open"):])
-    assert act == ["agentik", "session", "charter", "open", "--continue", *argv,
-                   "build the parser's lexer"]
-    acts(path, "READY: build the parser")
-    assert first.poll(after=HALF) is None and not first.fx.queued
-    held = open(path, "rb").read()
-    first.run(*act[2:])
-    assert printed(capsys, first.cwd) == (path, "")
-    assert os.listdir(first.dir) == [os.path.basename(path)] and open(path, "rb").read() == held
-    assert json.loads(first.kept.read_text())["path"] == path
-    assert first.poll(after=HALF) == "a wake is offered for ready work"
 
 
 # ---- over the chain itself ----------------------------------------------------------------------
@@ -420,5 +634,5 @@ def test_a_command_of_the_chains_own_child_keeps_it(box, monkeypatch, alone):  #
     (rc, out, err), = seen
     assert rc == 0 and not err, err
     launch = json.loads((c.home / "launch.json").read_text())
-    assert codex_work.own(c.home, launch, T1) == os.path.join(
+    assert codex_work.own(c.home, launch) == os.path.join(
         os.path.realpath(box["crate"]), out.strip())

@@ -307,6 +307,7 @@ class Offers:
         self.issued = issued
         self.work = work            # the launch opted in to stages 2 and 3
         self.asked = None           # the idle turn ready work was offered for last
+        self.charters = None        # the charters read for its work, kept between looks
         self.told = None            # the limit on ready work said last
         self.sent = None            # the offer out: thread, turn, digest, ids, at
         self.quiet = 0.0            # s judged with no turn open since it was sent
@@ -418,7 +419,9 @@ class Offers:
         from . import codex_work, lines, waiter
         launch = codex_chain._launch(chain.home, chain.gen, chain.cwd)
         _work(launch, True)
-        work, stage = codex_work.Work(chain, launch, checkout, thread, self.issued), 1
+        self.charters = self.charters or codex_work.Texts()
+        work = codex_work.Work(chain, launch, checkout, thread, self.issued, self.charters)
+        stage = 1
         payload = {"cwd": checkout, "session_id": thread, "_agentik_host": "codex"}
         if found is None and lines.taker(payload, chain.env) == checkout:
             if event := work.event(now, record.ended_at, self.asked):

@@ -5,6 +5,7 @@ Every sender is a double, over a temporary state folder, two checkouts and a cha
 runs and no gate does."""
 import json
 import os
+import re
 import time
 
 import pytest
@@ -17,6 +18,7 @@ from test_in3_line import checkout, send, state, two  # noqa: F401
 from test_lr3_standing import made_up, plain  # noqa: F401
 
 NOTE = "2026-12-31-4.md"
+DAY = time.mktime((2026, 12, 31, 0, 0, 1, 0, 0, -1))     # the launch's first day: NOTE's
 JOB, OTHER = "20261231-010203-41", "20261231-010203-42"
 
 
@@ -28,31 +30,35 @@ class Work(Sup):
         self.file = file
         self.dir = co / charter.DEFAULT_DIR
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.doc.update(wake_work=True, charter_dir=charter.DEFAULT_DIR, incoming=False)
+        self.doc.update(wake_work=True, charter_dir=charter.DEFAULT_DIR, incoming=False, started=DAY)
         (self.home / "launch.json").write_text(json.dumps(self.doc))
         self.offers = codex_wake.Offers(codex_wake.launch_id(name, self.doc), work=True)
         self.record.ended_at = time.time()
 
     def note(self, line, name=None, more="", record=True):
-        """The charter `name`, its own by default, written; and recorded as the session's own,
+        """The charter `name`, its own by default, written; and marked as the session's own,
         unless `record` is False."""
         f = self.dir / (name or self.file)
-        f.write_text(f"# Sitting 2026-12-31-4: made up\n\n## Next act\n\n{line}\n{more}")
+        f.write_text(f"# Sitting 2026-12-31-4: made up\n\n| item | value |\n|---|---|\n"
+                     f"| goal | made up |\n\n## Next act\n\n{line}\n{more}")
         if record:
             self.opened(f)
 
+    @property
+    def row(self):
+        """The `chain` row of a charter this launch opens (fix brief 6)."""
+        return f"| chain | {' '.join(codex_work._mark(self.home, self.doc))} |\n"
+
     def opened(self, f):
-        """The charter it opened, as `charter open` keeps it for this launch in the chain's home
-        (fix brief 5, item 6)."""
+        """The charter it opened, as `charter open` marks it for this launch."""
         self.mine = f
-        (self.home / codex_work.KEPT).write_text(json.dumps(
-            {"launch": codex_wake.launch_id(self.name, self.doc), "thread": self.thread,
-             "path": os.path.abspath(f)}) + "\n")
+        text = re.sub(r"\| chain \|.*\n", "", f.read_text())
+        f.write_text(text.replace("|---|---|\n", "|---|---|\n" + self.row))
 
     def act(self):
         """The Next act the supervisor reads for this session now."""
         return codex_work.act(self.cwd, self.doc["charter_dir"],
-                              codex_work.own(self.home, self.doc, self.thread))
+                              codex_work.own(self.home, self.doc))
 
     def accept(self, at=None):
         os.rename(self.home / "idle-turn.json", self.home / "wake-accepted.json")
@@ -328,11 +334,11 @@ def _handed(sup, rel, gen=2):
 def test_a_handoffs_charter_then_one_opened(sup):
     result()
     sup.note(wait_on(JOB), record=False)
-    sup.note("WAITING 1: the build; its line; by me; est none", "2026-12-31-9.md", record=False)
-    assert sup.poll() is None                                       # gen 1: no record, no handoff
+    assert sup.poll() is None                                       # gen 1: no mark, no handoff
     _handed(sup, f"{charter.DEFAULT_DIR}/{NOTE}")
     assert sup.poll()
     sup.fx.queued.clear()
+    sup.note("WAITING 1: the build; its line; by me; est none", "2026-12-31-9.md", record=False)
     _handed(sup, f"{charter.DEFAULT_DIR}/2026-12-31-9.md", gen=3)
     assert sup.poll() is None
     sup.note(wait_on(OTHER), "2026-12-31-7.md")                     # opened: it wins
@@ -340,51 +346,35 @@ def test_a_handoffs_charter_then_one_opened(sup):
     assert sup.poll() and sup.sent()["ids"] == [OTHER]
 
 
-@pytest.mark.parametrize("how", ["outside", "a link", "gone", "relative", "not a charter's name",
-                                 "torn", "no path", "a link to the record", "a folder",
-                                 "another thread's", "another user's"])
-def test_a_record_that_cannot_be_the_sessions_charter_is_none(sup, tmp_path, monkeypatch, how):
-    """None: never the handoff's, never the newest."""
+@pytest.mark.parametrize("how", ["another number", "no number", "no path", "torn", "gone", "a link",
+                                 "outside", "another folder", "no handoff came in"])
+def test_a_handoff_that_names_no_charter_of_the_folder(sup, two, tmp_path, how):
+    """None: the newest is never taken in its place."""
     result()
-    sup.note(wait_on(JOB), "2026-12-31-9.md", record=False)
-    _handed(sup, f"{charter.DEFAULT_DIR}/2026-12-31-9.md")
-    rec = sup.home / codex_work.KEPT
-    if how == "outside":
-        (tmp_path / "away").mkdir()
-        f = tmp_path / "away" / NOTE
-        f.write_text(f"# Sitting\n\n## Next act\n\n{wait_on(JOB)}\n")
-        sup.opened(f)
-    elif how == "a link":
-        sup.note(wait_on(JOB), "2026-12-31-8.md", record=False)
-        (sup.dir / NOTE).symlink_to("2026-12-31-8.md")
-        sup.opened(sup.dir / NOTE)
+    sup.note(wait_on(JOB), record=False)
+    _handed(sup, f"{charter.DEFAULT_DIR}/{NOTE}")
+    assert sup.act() == wait_on(JOB)
+    f = codex_chain.handoff_path(sup.home, 1)
+    doc = json.loads(f.read_text())
+    if how in ("another number", "no number", "no path"):
+        doc.update({"another number": {"gen": 2}, "no number": {"gen": None},
+                    "no path": {"charter_path": None}}[how])
+        f.write_text(json.dumps(doc))
+    elif how == "torn":
+        f.write_text('{"gen": 1, ')
     elif how == "gone":
-        sup.note(wait_on(JOB))
-        (sup.dir / NOTE).unlink()
-    elif how in ("relative", "not a charter's name", "torn", "no path"):
-        sup.note(wait_on(JOB), "notes.md" if how == "not a charter's name" else None)
-        if how == "relative":
-            rec.write_text(json.dumps(dict(json.loads(rec.read_text()),
-                                           path=f"{charter.DEFAULT_DIR}/{NOTE}")))
-        elif how == "torn":
-            rec.write_text('{"path": ')
-        elif how == "no path":
-            rec.write_text(json.dumps({k: v for k, v in json.loads(rec.read_text()).items()
-                                       if k != "path"}))
-    elif how == "a link to the record":
-        sup.note(wait_on(JOB))
-        os.rename(rec, tmp_path / "rec.json")
-        rec.symlink_to(tmp_path / "rec.json")
-    elif how == "a folder":
-        rec.mkdir()
+        f.unlink()
+    elif how == "a link":
+        os.rename(f, tmp_path / "handoff")
+        f.symlink_to(tmp_path / "handoff")
+    elif how in ("outside", "another folder"):
+        away = tmp_path / "away" if how == "outside" else sup.dir.parent / "away"
+        away.mkdir()
+        (away / NOTE).write_text((sup.dir / NOTE).read_text())
+        f.write_text(json.dumps(dict(doc, charter_path=os.path.relpath(away / NOTE, sup.cwd))))
     else:
-        sup.note(wait_on(JOB))
-        assert sup.act() == wait_on(JOB)
-        if how == "another thread's":
-            rec.write_text(json.dumps(dict(json.loads(rec.read_text()), thread=T2)))
-        else:
-            uid = os.getuid()
-            monkeypatch.setattr(os, "getuid", lambda: uid + 1)
+        sup.doc["incoming"] = False
+        (sup.home / "launch.json").write_text(json.dumps(sup.doc))
     assert sup.act() is None
     assert sup.poll() is None and not sup.fx.queued
 

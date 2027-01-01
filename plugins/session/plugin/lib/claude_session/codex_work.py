@@ -46,32 +46,83 @@ _CHAIN = re.compile(r" {0,3}\|[ \t]*chain[ \t]*\|[ \t]*([0-9a-f]{12}) ([0-9a-f]{
 _LINE = re.compile(r"(?<![\w-])[0-9a-f]{12}(?![\w-])")                      # as lines.ID
 
 
-def own(home, launch, thread) -> str | None:
-    """The charter this chain's session reads as its own (fix brief 5, items 3 and 6): the path
-    `keep` left for this launch and thread; where none is kept for this launch, the
-    `charter_path` of the handoff that began this generation; else None. A record that cannot be
-    read, is a link or another user's, is not whole, or is another thread's is "", which names
-    no charter. The newest of the folder is never taken. As written there: `act` holds the
-    guards."""
-    try:
-        doc = codex_wake.read_json(home / KEPT, mine=True)
-    except (OSError, ValueError, RecursionError):
-        return ""
-    if doc is not None:
-        issued, path = doc.get("launch"), doc.get("path")
-        if not (isinstance(issued, str) and isinstance(path, str) and os.path.isabs(path)):
-            return ""
-        if issued == codex_wake.launch_id(home.name, launch):
-            return path if doc.get("thread") == thread else ""
-    gen = launch.get("gen")
-    if launch.get("incoming") is True and type(gen) is int and gen > 1:
+class Texts:
+    """Charters as they stand: each is read again only where its size or its times changed, since
+    the supervisor looks every two seconds."""
+
+    def __init__(self):
+        self.held = {}
+        self.opened = False         # a charter with the launch's own mark was found at a look
+
+    def __call__(self, path) -> str | None:
+        """None for a link, no regular file in bounds, or no UTF-8."""
         try:
-            doc = codex_wake.read_json(codex_chain.handoff_path(home, gen - 1)) or {}
-        except (OSError, ValueError, RecursionError):
-            return ""
-        path = doc.get("charter_path")
-        return path if doc.get("gen") == gen - 1 and isinstance(path, str) else ""
-    return None
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            was = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if self.held.get(path, (None,))[0] != was:
+                self.held[path] = was, charter._read_regular(path)[0]
+            return self.held[path][1].decode("utf-8")
+        except (OSError, ValueError):
+            return None
+
+
+def own(home, launch, read=None) -> str | None:
+    """The charter this chain's session reads as its own (fix brief 6, item 3), of those right in
+    the launch's folder:
+
+    - the last by date and number that holds this launch's mark;
+    - where none does, the one of the handoff that began this generation, while the folder holds
+      no later one, those with another chain's mark left out: a later one with no mark may be
+      this session's own, written anew from an older one;
+    - else None, as wherever it cannot be told: two with one date and number, a later one that
+      holds an earlier launch's mark of this chain, or one of this launch that is gone.
+
+    A charter dated before the launch's first day is not read, the handoff's aside. `act` holds
+    the guards on what is found."""
+    read = read or Texts()
+    try:
+        chain, issued = _mark(home, launch)
+        cwd, directory = launch["cwd"], launch["charter_dir"]
+        if not charter.codex_directory(cwd, directory):
+            return None
+        folder = Path(cwd).resolve() / directory
+        day = time.strftime("%Y-%m-%d", time.localtime(launch["started"]))
+        at = {n: (m[1], int(m[2])) for n in os.listdir(folder) if (m := charter.NAME.match(n))}
+    except (KeyError, OSError, OverflowError, TypeError, ValueError):
+        return None
+    handed = _handed(home, launch, folder)
+    marks = {n: _marks(read(folder / n)) for n in at if at[n][0] >= day or n == handed}
+    mine = [n for n in marks if marks[n] == [(chain, issued)]]
+    read.opened = read.opened or bool(mine)
+    found = max(mine, key=at.get) if mine else handed
+    if found not in at or read.opened and not mine:
+        return None
+    for n in at:
+        if n == found or at[n] < at[found]:
+            continue
+        chains = [c for c, _ in marks.get(n, [])]
+        if (chain in chains and n != handed) if mine else (len(chains) != 1 or chains[0] == chain):
+            return None
+    if not mine and any(c != chain for c, _ in marks[found]):
+        return None                             # another chain has made it its own since
+    return str(folder / found)
+
+
+def _handed(home, launch, folder) -> str | None:
+    """The name of the charter in `folder` that the handoff which began this generation names."""
+    gen = launch.get("gen")
+    if launch.get("incoming") is not True or type(gen) is not int or gen < 2:
+        return None
+    try:
+        doc = codex_wake.read_json(codex_chain.handoff_path(home, gen - 1)) or {}
+        if doc.get("gen") != gen - 1:
+            return None
+        path = Path(os.path.abspath(Path(launch["cwd"]) / doc["charter_path"]))
+        return path.name if Path(os.path.realpath(path.parent)) == folder else None
+    except (KeyError, OSError, TypeError, ValueError, RecursionError):
+        return None
 
 
 def _mark(home, launch) -> tuple:
@@ -133,22 +184,12 @@ def _marks(text) -> list:
     return [m.groups() for i in rows if (m := _CHAIN.match(lines[i]))]
 
 
-def _text(path) -> str | None:
-    """A charter's text; None where it is a link, no regular file in bounds, or no UTF-8."""
-    try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return None
-        return charter._read_regular(path)[0].decode("utf-8")
-    except (OSError, ValueError):
-        return None
-
-
 def adopt(path, value) -> bool:
     """`charter open --continue` of the charter at `path`, for the launch whose mark is `value`
     (fix brief 6, item 2): its `chain` row is set, and the rest keeps its bytes. False, with
     nothing written, where it holds another chain's mark or more than one: open a new charter.
     One with no table under its title, or that cannot be written, is adopted with no new mark."""
-    text = _text(path)
+    text = Texts()(path)
     marks, chain = _marks(text), value.split()[0]
     if len(marks) > 1 or marks and marks[0][0] != chain:
         return False
@@ -178,7 +219,7 @@ def keep(env, path):
             {"launch": env[codex_wake.LAUNCH_VAR], "thread": env["CODEX_THREAD_ID"], "path": path}))
 
 
-def act(cwd, directory, path) -> str | None:
+def act(cwd, directory, path, read=None) -> str | None:
     """The first Next act line of the charter at `path` (absolute, or under `cwd`), or the line
     after it where it is the RESPAWN mark alone. None where there is no path, the file is not
     a charter's name right inside the launch's `directory`, is a link, is not a regular file in
@@ -191,10 +232,10 @@ def act(cwd, directory, path) -> str | None:
         if (not charter.NAME.match(f.name) or f.is_symlink()
                 or Path(os.path.realpath(f.parent)) != folder):
             return None
-        text = charter._read_regular(f)[0].decode("utf-8")
     except (OSError, ValueError):
         return None
-    if any(line.startswith(charter.EXIT_MARK) for line in text.splitlines()):
+    text = (read or Texts())(f)
+    if text is None or any(x.startswith(charter.EXIT_MARK) for x in text.splitlines()):
         return None
     line = charter.next_act_line(text)
     return _after_mark(text) if line and _mark_alone(line) else line
@@ -414,12 +455,13 @@ def ended(home, started):
 class Work:
     """One look at the work of a launch that opted in, under the checkout's lock."""
 
-    def __init__(self, chain, launch, checkout, thread, issued):
+    def __init__(self, chain, launch, checkout, thread, issued, read=None):
         self.cwd, self.directory = chain.cwd, launch.get("charter_dir")
         self.state, self.checkout, self.thread = chain.state, checkout, thread
         self.unbound = launch.get("unattended") is True
-        self.own = lambda: own(chain.home, launch, thread)
-        self.line = act(self.cwd, self.directory, self.own())
+        read = read or Texts()
+        self.look = lambda: act(self.cwd, self.directory, own(chain.home, launch, read), read)
+        self.line = self.look()
         self.idle = codex_wake.idle_turn(chain.home)
         self.count = Count(chain.home, launch, issued, self.idle, self.line)
         self.held = None            # the limit that held ready work back at this look
@@ -446,4 +488,4 @@ class Work:
 
     def stands(self) -> bool:
         """Read again just before the wake is recorded and sent."""
-        return act(self.cwd, self.directory, self.own()) == self.line
+        return self.look() == self.line
