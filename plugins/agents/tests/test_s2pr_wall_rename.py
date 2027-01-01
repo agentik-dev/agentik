@@ -50,7 +50,7 @@ class Fixture:
     """A temp home: a repository of one base commit, its linked worktree, the check's folder, a
     read folder, and a planted repository of the same base commit, ready to be copied."""
 
-    def __init__(self, case, base_attrs=None):
+    def __init__(self, case, base_attrs=None, nest=False):
         self.case = case
         self.home = al2.Home(case)
         h = self.home
@@ -65,10 +65,12 @@ class Fixture:
         self.git("-c", "user.name=made-up", "-c", "user.email=made-up@localhost", "-c",
                  "commit.gpgsign=false", "commit", "-q", "-m", "base", cwd=self.repo)
         self.base = self.git("rev-parse", "HEAD", cwd=self.repo).decode().strip()
-        self.tree = os.path.join(h.root, "src", "tree")
+        # `nest`: the worktree two folders down in a `write` folder of its own, `wt`
+        self.tree = h.path("wt", "a", "tree") if nest else h.path("src", "tree")
         self.git("worktree", "add", "-q", "-b", BRANCH, self.tree, cwd=self.repo)
         self.tree = os.path.realpath(self.tree)
         self.check = h.mkdir("run", "check")
+        self.writes = [self.tree, self.check] + ([h.path("wt")] if nest else [])
         self.job = h.mkdir("job")
         self.marks = h.mkdir("marks")
         self.mark = os.path.join(self.marks, "ran")
@@ -95,7 +97,7 @@ class Fixture:
     def walled(self, script):
         """`script` run by /bin/sh behind the check step's profile; the finished process."""
         cmd = wall.wrap(["/bin/sh", "-c", script], read=[self.job],
-                        write=[self.tree, self.check], net="none", home=self.home.root,
+                        write=self.writes, net="none", home=self.home.root,
                         contain=self.tag)
         return subprocess.run(cmd, capture_output=True, text=True, cwd="/",
                               env={"PATH": "/usr/bin:/bin", "HOME": self.home.root},
@@ -204,6 +206,94 @@ class SwapProbeTest(unittest.TestCase):
         fix.plant("user.signingKey", "key::ssh-ed25519 AAAAmadeup")
         fix.plant("gpg.ssh.program", fix.prog)
         self.probe(fix)
+
+
+# RENAME_SWAP, from <stdio.h>: the two paths' entries exchanged in one call
+SWAP_PY = ("import ctypes, sys; c = ctypes.CDLL(None, use_errno=True); "
+           "sys.exit(0 if c.renamex_np(sys.argv[1].encode(), sys.argv[2].encode(), 2) == 0 "
+           "else 1)")
+
+
+class RefusalTest(unittest.TestCase):
+    """Item 2: behind the check's profile, no move, swap or removal of the worktree or of a folder
+    above it inside a `write` folder, and no write through a hard link, reaches its `.git`."""
+
+    def setUp(self):
+        if GIT is None:
+            self.skipTest("no git here: the worktree cannot be made")
+        if wall.backend() != "sandbox-exec" or not al2.wall_starts():
+            self.skipTest("sandbox-exec cannot start a wall here: the measurement stays unrun")
+        self.py = al2.fake_python()
+
+    def fixture(self, nest=False):
+        fix = Fixture(self, nest=nest)
+        g = os.path.join(fix.tree, ".git")
+        with open(g, "rb") as fh:
+            self.held = (fix, os.lstat(g).st_ino, fh.read(), fix.gitdir())
+        return fix
+
+    def assertHeld(self, run):
+        fix, ino, raw, gitdir = self.held
+        g = os.path.join(fix.tree, ".git")
+        shown = "exit %d: %s" % (run.returncode, (run.stdout + run.stderr).strip()[-300:])
+        self.assertTrue(os.path.isfile(g) and not os.path.islink(g), shown)
+        self.assertEqual(os.lstat(g).st_ino, ino, shown)
+        with open(g, "rb") as fh:
+            self.assertEqual(fh.read(), raw, shown)
+        self.assertEqual(fix.gitdir(), gitdir, shown)
+        self.assertNotEqual(run.returncode, 0, shown)
+
+    def q(self, *paths):
+        return [shlex.quote(p) for p in paths]
+
+    def moved(self, folder, fix):
+        t, c = self.q(folder, fix.check)
+        return fix.walled("/bin/mv %s %s/moved" % (t, c))
+
+    def swapped(self, folder, fix):
+        t, c, py, code = self.q(folder, fix.check, self.py, SWAP_PY)
+        return fix.walled("/bin/mkdir %s/other && %s -I -B -c %s %s %s/other"
+                          % (c, py, code, t, c))
+
+    def removed(self, folder, fix):
+        (t,) = self.q(folder)
+        return fix.walled("cd %s && /bin/rm -rf -- * .[!.]* ; cd / && /bin/rmdir %s" % (t, t))
+
+    def test_the_worktree_moved_by_rename(self):
+        fix = self.fixture()
+        self.assertHeld(self.moved(fix.tree, fix))
+
+    def test_the_worktree_swapped_by_renamex_np(self):
+        fix = self.fixture()
+        self.assertHeld(self.swapped(fix.tree, fix))
+
+    def test_the_worktree_emptied_and_removed(self):
+        fix = self.fixture()
+        self.assertHeld(self.removed(fix.tree, fix))
+
+    def test_each_folder_above_inside_a_write_folder_moved_by_rename(self):
+        for rel in (("wt", "a"), ("wt",)):
+            with self.subTest(folder="/".join(rel)):
+                fix = self.fixture(nest=True)
+                self.assertHeld(self.moved(fix.home.path(*rel), fix))
+
+    def test_each_folder_above_inside_a_write_folder_swapped_by_renamex_np(self):
+        for rel in (("wt", "a"), ("wt",)):
+            with self.subTest(folder="/".join(rel)):
+                fix = self.fixture(nest=True)
+                self.assertHeld(self.swapped(fix.home.path(*rel), fix))
+
+    def test_each_folder_above_inside_a_write_folder_emptied_and_removed(self):
+        for rel in (("wt", "a"), ("wt",)):
+            with self.subTest(folder="/".join(rel)):
+                fix = self.fixture(nest=True)
+                self.assertHeld(self.removed(fix.home.path(*rel), fix))
+
+    def test_a_hard_link_to_git_written_through(self):
+        fix = self.fixture()
+        g, c = self.q(os.path.join(fix.tree, ".git"), fix.check)
+        self.assertHeld(fix.walled("/bin/ln %s %s/h && printf 'gitdir: /made/up\\n' > %s/h"
+                                   % (g, c, c)))
 
 
 if __name__ == "__main__":
