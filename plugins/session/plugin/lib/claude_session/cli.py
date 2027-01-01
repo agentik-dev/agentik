@@ -2831,6 +2831,54 @@ def _status_codex(args) -> int:
     return code
 
 
+# The run's first prompt as Harness reads it, which alone knows whether it may be placed. An
+# environment name and no option: an older Harness ignores it and starts as it did.
+HARNESS_PROMPT = "AGENTIK_START_PROMPT"
+
+
+def harness_prompt(host, cwd, env) -> tuple:
+    """For a run on agy or Auggie: (the run.prompt to send, None), or (None, why none goes).
+    Neither host needed these settings to start, so a refused one costs the prompt alone."""
+    if not agentik_setup(cwd):
+        return None, None
+    try:
+        text = start_prompt(cwd, env)
+    except resolver.ResolveError as e:
+        return None, f"session run: {e}; {host} starts with no first prompt"
+    if text.startswith("-") or "\0" in text:
+        return None, (f"session run: run.prompt starts with a dash or holds a NUL character, so it is "
+                      f"not sent; {host} starts with no first prompt")
+    return text, None
+
+
+# The options of agy and Auggie as Harness reads them (its session_loop.py, _names_no_work).
+_HARNESS_TOLD = frozenset((
+    "-i", "--prompt-interactive", "-p", "--print", "--prompt", "-r", "--resume", "--conversation",
+    "--conversation-id", "--session-id", "-c", "--continue", "--help", "-h", "--version"))
+_HARNESS_VALUED = frozenset((
+    "-m", "--model", "--mode", "--add-dir", "--cwd", "--workspace", "--output-format",
+    "--input-format"))
+_HOST_VALUED = {
+    "agy": _HARNESS_VALUED | {"--project-id", "--environment-id", "--permission-mode",
+                              "--settings", "--effort"},
+    "auggie": _HARNESS_VALUED | {"--workspace-root", "--rules", "--print-file"}}
+
+
+def _harness_places(host, words) -> bool:
+    """Whether Harness places the start prompt beside these native arguments: they hold no
+    prompt, resume nothing and ask for no help. Harness decides; this is what `run` says."""
+    words = iter(words)
+    for word in words:
+        name, inline, _ = word.partition("=")
+        if word == "--":
+            return next(words, None) is None
+        if not word.startswith("-") or name in _HARNESS_TOLD or word[:2] in _HARNESS_TOLD:
+            return False
+        if name in _HOST_VALUED[host] and not inline:
+            next(words, None)
+    return True
+
+
 def _run_harness(args) -> int:
     """Give the existing interactive supervisor the terminal and the host's arguments."""
     import shutil
@@ -2847,6 +2895,10 @@ def _run_harness(args) -> int:
             argv.extend([flag, str(_respawn_flag(name, value))])
     style = getattr(args, "style", None)
     env = dict(os.environ)
+    env.pop(HARNESS_PROMPT, None)
+    prompt, unsent = harness_prompt(host, os.getcwd(), env)
+    if not _harness_places(host, args.claude_args):
+        unsent = None
     if style:
         from . import style_args
         try:
@@ -2887,6 +2939,10 @@ def _run_harness(args) -> int:
         argv.extend([f"--session-style={style}:{selected.version}", "--", *args.claude_args])
     env.update(AGENTIK_HOST=host, AGENTIK_DRIVER=host, AGENTIK_SESSION_MODE="interactive")
     env[key] = executable
+    if prompt is not None:
+        env[HARNESS_PROMPT] = prompt
+    if unsent:
+        print(unsent, file=sys.stderr)
     try:
         os.execve(binary, argv, env)
     except OSError as exc:

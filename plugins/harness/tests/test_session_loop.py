@@ -870,6 +870,19 @@ signal.pause()
                 self.assertEqual(call["argv"], want)
                 self.assertIsNone(call["start"])
 
+    def test_arguments_that_name_no_work(self):
+        """The same lines as in Session's test_run_harness.py, whose dry run says what goes."""
+        named = (
+            ["mine"], ["--", "mine"], ["--model", "m", "mine"], ["-i", "mine"],
+            ["--prompt-interactive=mine"], ["-p", "mine"], ["--print=mine"], ["--prompt", "mine"],
+            ["-r", "id"], ["--resume=id"], ["--conversation", "id"], ["--conversation-id", "id"],
+            ["--session-id", "id"], ["-c"], ["--continue"], ["-rid"], ["--help"])
+        none = ([], ["--model", "m"], ["--model=m", "--debug"], ["--add-dir", "/w"], ["--debug", "--"])
+        for host in ("agy", "auggie"):
+            for words in named + none:
+                with self.subTest(host=host, words=words):
+                    self.assertEqual(session_loop._names_no_work(words, host), words in none)
+
     def test_start_prompt_is_sent_once_over_a_handover_and_not_headless(self):
         self.set_plan([{"cid": "conv-a", "successor": "conv-b"}, {"cid": "conv-b"}])
         os.environ["AGENTIK_START_PROMPT"] = "Read the newest charter."

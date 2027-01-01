@@ -140,3 +140,98 @@ def test_other_hosts_keep_their_launchers(host):
         else:
             with pytest.raises(RuntimeError, match="Claude"):
                 cli.main(argv)
+
+
+PROMPT = "Read the newest charter under history/sittings and act from its Next act."
+START = "AGENTIK_START_PROMPT"
+NOT_SENT = "run.prompt, which reads the newest charter there, is not sent"
+NAMES_WORK = [
+    ["mine"], ["--", "mine"], ["--model", "m", "mine"], ["-i", "mine"], ["--prompt-interactive=mine"],
+    ["-p", "mine"], ["--print=mine"], ["--prompt", "mine"], ["-r", "id"], ["--resume=id"],
+    ["--conversation", "id"], ["--conversation-id", "id"], ["--session-id", "id"], ["-c"],
+    ["--continue"], ["-rid"], ["--help"]]
+NAMES_NONE = [[], ["--model", "m"], ["--model=m", "--debug"], ["--add-dir", "/w"], ["--debug", "--"]]
+
+
+@pytest.fixture
+def place(tmp_path):
+    """A repository with an empty home, stand-in hosts, and a harness that records its start."""
+    repo, stubs, home = tmp_path / "repo", tmp_path / "stubs", tmp_path / "home"
+    for folder in (repo, stubs, home):
+        folder.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=12)
+    harness = stubs / "agentik-harness"
+    harness.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys
+with open(os.environ["HOME"] + "/call", "w") as out:
+    json.dump([sys.argv[1:], os.environ.get("AGENTIK_START_PROMPT")], out)
+""")
+    for host in ("agy", "auggie"):
+        (stubs / host).write_text("#!/bin/sh\nexit 42\n")
+    for program in stubs.iterdir():
+        program.chmod(0o755)
+    env = dict(HOME=str(home), XDG_STATE_HOME=str(tmp_path / "state"),
+               PATH=f"{stubs}{os.pathsep}/usr/bin:/bin", GIT_CEILING_DIRECTORIES=str(tmp_path))
+
+    def configure(text):
+        folder = repo / ".claude/agentik"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "config.yaml").write_text(f"session:\n  run:\n    prompt: {text}\n")
+
+    def run(host, *options, **extra):
+        """(exit, stdout, stderr, None or what the harness got), at a terminal."""
+        tool = Path(cli.__file__).resolve().parents[1] / "agentik-session"
+        master, slave = os.openpty()
+        quiet = "-n" in options or "--preview" in options
+        try:
+            done = subprocess.run([sys.executable, str(tool), "run", "--harness", host, *options],
+                                  cwd=repo, env=dict(env, **extra), stdin=slave,
+                                  stdout=subprocess.PIPE if quiet else slave,
+                                  stderr=subprocess.PIPE, text=True, timeout=30)
+        finally:
+            os.close(slave)
+            os.close(master)
+        call = home / "call"
+        got = json.loads(call.read_text()) if call.exists() else None
+        call.unlink(missing_ok=True)
+        return done.returncode, done.stdout, done.stderr, got
+
+    place = mock.Mock(repo=repo, run=run, configure=configure, sittings=repo / "history/sittings")
+    place.sittings.mkdir(parents=True)
+    return place
+
+
+@pytest.mark.parametrize("host", ["agy", "auggie"])
+def test_the_start_prompt_goes_to_the_harness_beside_its_arguments(place, host):
+    """An older harness reads the arguments alone, so they stay as they were."""
+    plain = ["session", "--driver", host, "--auto-rotate"]
+    assert place.run(host, **{START: "the caller's"}) == (0, None, "", [plain, PROMPT])
+    place.configure('"Go on."')
+    assert place.run(host, "--", "--model", "m")[2:] == ("", [plain + ["--", "--model", "m"], "Go on."])
+
+
+@pytest.mark.parametrize("host", ["agy", "auggie"])
+def test_no_start_prompt_without_a_charter_folder(place, host):
+    place.sittings.rmdir()
+    rc, _, _, got = place.run(host, **{START: "the caller's"})
+    assert rc == 0 and got == [["session", "--driver", host, "--auto-rotate"], None]
+
+
+@pytest.mark.parametrize("host", ["agy", "auggie"])
+@pytest.mark.parametrize("text,said", [
+    ('""', "run.prompt is empty"), ('"-x"', "starts with a dash"), ('"a\\u0000b"', "NUL character")])
+def test_a_refused_start_prompt_is_named_and_the_host_still_starts(place, host, text, said):
+    place.configure(text)
+    rc, _, err, got = place.run(host)
+    assert rc == 0 and got == [["session", "--driver", host, "--auto-rotate"], None]
+    assert said in err and f"{host} starts with no first prompt" in err and err.count("\n") == 1
+    assert place.run(host, "--", "mine")[:3] == (0, None, "")
+
+
+@pytest.mark.parametrize("host", ["agy", "auggie"])
+def test_session_says_what_harness_places(host):
+    """The same lines as in Harness's test of its own reading, in its test_session_loop.py."""
+    for words in NAMES_WORK:
+        assert not cli._harness_places(host, words), words
+    for words in NAMES_NONE:
+        assert cli._harness_places(host, words), words
