@@ -171,6 +171,17 @@ def _claim_observation(path):
         os.close(fd)
 
 
+def _opted_in(env, payload) -> bool:
+    """Whether this hook's launch opted in to wakes, whatever the key says now; False where
+    that cannot be read."""
+    from . import codex_wake
+    try:
+        _, folder, gen = codex_wake.where(env)
+        return codex_chain._launch(folder, gen, payload.get("cwd") or os.getcwd()).get("wake") is True
+    except Exception:   # noqa: BLE001 - an unknown launch keeps the start as it was
+        return False
+
+
 def handle(event, payload, env):
     if event not in EVENTS:
         raise ValueError("unsupported Codex hook event")
@@ -179,10 +190,15 @@ def handle(event, payload, env):
         raise ValueError("missing or inconsistent Codex thread")
     env = dict(env, CODEX_THREAD_ID=sid)
     # `_agentik_wake` is an accepted wake's tag and `_agentik_line` the line it was offered for,
-    # each set by `submitted` alone.
+    # each set by `submitted` alone; `_agentik_replay_only` is set here alone.
     payload = dict(payload, session_id=sid, _agentik_host="codex", _agentik_line=None,
-                   _agentik_wake=None)
+                   _agentik_wake=None, _agentik_replay_only=False)
     payload.pop("transcript_path", None)
+    if event == "SessionStart" and _opted_in(env, payload):
+        # Live run 4, finding 1: Codex runs SessionStart before the prompt hook of the first turn
+        # after a compaction, so a line it took would go to a wake not yet judged. It shows a
+        # second showing alone; the prompt hook takes a line that waits (design/71 section 8).
+        payload["_agentik_replay_only"] = True
     if event == "UserPromptSubmit":
         from . import codex_wake
         # design/71 section 8: before any handler that takes inbox lines, since another hook's

@@ -981,13 +981,16 @@ def _claim(b: Path, p: Path, dest: Path, ptr: dict, line: str) -> bool:
     return False
 
 
-def _turn(b: Path, start: bool, named, cuts):
-    """(a line's file, the folder it is shown from), in the order of the take; `cuts` wait again."""
+def _turn(b: Path, start: bool, named, cuts, waiting=True):
+    """(a line's file, the folder it is shown from), in the order of the take; `cuts` wait again.
+    With `waiting` False, only the second showings of a start."""
     def first(ps):
         return sorted(ps, key=lambda p: named is None or p.stem != named)
     if start:
         for p in first(_oldest(b / TAKEN)):
             yield p, b / AGAIN              # `_claim` leaves one that waits again to what follows
+    if not waiting:
+        return
     for p in first(_waiting(b, cuts)):
         yield p, b / TAKEN if p.parent == b else p.parent
 
@@ -998,7 +1001,9 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
     then marked and claimed by a rename (`_claim`), and the hook takes the mark off. A pointer that is no
     pointer's goes aside, at most ASIDE_MOST a hook, and the next is tried. Before all that,
     in both folders, one not closed that this session sent (`by`) is passed over, unchecked. The
-    waiting line an accepted Codex wake was offered for goes before an older one."""
+    waiting line an accepted Codex wake was offered for goes before an older one. A Codex start in
+    a launch that opted in to wakes (`_agentik_replay_only`) shows second showings alone: Codex
+    runs it before the prompt hook that judges a wake (live run 4, finding 1)."""
     t = taker(payload, env)
     if t is None:
         return None
@@ -1007,8 +1012,10 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
     if not b.is_dir():
         return None
     aside = 0
-    named = payload.get("_agentik_line") if payload.get("_agentik_host") == "codex" else None
-    for p, dest in _turn(b, start, named, _unseens(b, _void(b))):
+    codex = payload.get("_agentik_host") == "codex"
+    named = payload.get("_agentik_line") if codex else None
+    waiting = not (start and codex and payload.get("_agentik_replay_only") is True)
+    for p, dest in _turn(b, start, named, _unseens(b, _void(b)), waiting):
         try:
             ptr = _load(p, taking=True)
         except BlockingIOError:

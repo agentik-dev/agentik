@@ -3,6 +3,7 @@
 Every launch here is a hand-written `launch.json` in a temporary state folder; no Codex runs."""
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -634,3 +635,93 @@ def test_a_wake_the_version_before_wrote_is_no_owner_input(writer):
     assert blocked(writer.submit(old, "turn-3"))                    # a second copy finds none
     writer.end("turn-3")
     assert blocked(writer.submit(old, "turn-4")) and writer.marker.exists()   # stale: refused
+
+
+# ---- brief 14, item 2: Codex's SessionStart takes no waiting line where the launch opted in ------
+
+def dispatched(writer, event, **data):
+    """One hook from Codex's entry point, as its host reads it."""
+    payload = {"session_id": SID, "cwd": writer.cwd, "hook_event_name": event, **data}
+    was, out = sys.stdin, io.StringIO()
+    sys.stdin = io.StringIO(json.dumps(payload))
+    try:
+        with contextlib.redirect_stdout(out):
+            assert codex_hooks.dispatch(event) == 0
+    finally:
+        sys.stdin = was
+    return json.loads(out.getvalue() or "{}")
+
+
+def compacted(writer, prompt, turn="turn-2"):
+    """The first turn after a compaction (live run 4): SessionStart's lines, then the prompt's
+    hook's output."""
+    return shown(dispatched(writer, "SessionStart", source="compact")), dispatched(
+        writer, "UserPromptSubmit", prompt=prompt, turn_id=turn)
+
+
+def state_of(writer, lid):
+    from claude_session import lines
+    return lines.show(str(writer.state), lid)["state"]
+
+
+def test_an_accepted_wake_after_a_compaction_shows_its_line_under_its_acceptance(writer, sent):
+    lid, _ = sent("text")
+    writer.end()
+    text = writer.offer()
+    at_start, out = compacted(writer, text)
+    assert at_start == [] and shown(out) == [lid]
+    assert context(out).splitlines()[0] == accepted_line(text)
+
+
+@pytest.mark.parametrize("why", ["a STOP", "the key turned off"])
+def test_a_refused_wake_after_a_compaction_leaves_its_line_waiting(writer, sent, monkeypatch, why):
+    """Live run 4, case 9 after a `/compact`: the refused turn took the line, and no wake could
+    follow for it. The launch opted in, whatever the key says by then."""
+    lid, _ = sent("text")
+    writer.end()
+    text = writer.offer()
+    if why == "a STOP":
+        (writer.home / "STOP").touch()
+    else:
+        monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: False)
+    at_start, out = compacted(writer, text)
+    assert at_start == [] and blocked(out) and state_of(writer, lid) == "waiting"
+    (writer.home / "STOP").unlink(missing_ok=True)
+    monkeypatch.setattr(codex_wake, "enabled", lambda *a, **k: True)
+    later = time.time() + 3600
+    assert codex_wake.messages(writer.state, writer.cwd, SID, writer.env, later)[1] == [lid]
+    again = writer.offer()
+    out = dispatched(writer, "UserPromptSubmit", prompt=again, turn_id="turn-3")
+    assert shown(out) == [lid] and context(out).splitlines()[0] == accepted_line(again)
+
+
+def test_an_owners_prompt_after_a_compaction_shows_a_line_once(writer, sent):
+    lid, _ = sent("text")
+    writer.end()
+    at_start, out = compacted(writer, "go on")
+    assert at_start == [] and shown(out) == [lid]
+    writer.end("turn-2")
+    assert compacted(writer, "go on", "turn-3") == ([lid], {})       # its second showing, once
+
+
+def test_a_line_due_for_its_second_showing_gets_it(writer, sent):
+    lid, _ = sent("text")
+    writer.end()
+    assert shown(dispatched(writer, "UserPromptSubmit", prompt="go on", turn_id="turn-2")) == [lid]
+    writer.end("turn-2")
+    at_start, out = compacted(writer, "go on", "turn-3")
+    assert at_start == [lid] and shown(out) == []
+
+
+@pytest.mark.parametrize("launch", ["not opted in", "none"])
+def test_with_no_launch_that_opted_in_the_start_takes_a_line_as_before(writer, sent, launch):
+    lid, _ = sent("text")
+    if launch == "none":
+        writer.launch.unlink()
+    else:
+        writer.drift(wake=False)
+    before = sorted(p.name for p in writer.home.iterdir())
+    # The host's payload does not set the take's switch.
+    out = dispatched(writer, "SessionStart", source="compact", _agentik_replay_only=True)
+    assert shown(out) == [lid]
+    assert sorted(p.name for p in writer.home.iterdir()) == before
