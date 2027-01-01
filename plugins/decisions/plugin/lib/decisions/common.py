@@ -819,12 +819,13 @@ def _rolled_back(said, targets, temps, replaced, backups, journaled=None):
                               % (said, journaled[0], exc.strerror or exc, _repair())) from None
         _gone(*(temps + backups))
         raise Refusal(said)
-    held = []
+    held, any_kept = [], False
     for index in sorted(left + missing):
         path, real, _text = targets[index]
         if backups[index] is None:
             held.append("%s holds the new text, it did not exist before" % path)
             continue
+        any_kept = True
         kept = _kept(real, backups[index])
         backups[index] = None
         kept += " (a temp name: copy it before a repair)" \
@@ -841,8 +842,9 @@ def _rolled_back(said, targets, temps, replaced, backups, journaled=None):
     else:
         tail = ("; %s names the write, `%s` completes it, and every other write is refused "
                 "until then" % (journaled[0], _repair()))
-    raise PartWritten("%s; the rollback failed part-way: %s; remove each kept copy by hand once it "
-                  "is not needed%s" % (said, "; ".join(held), tail))
+    kept = "; remove each kept copy by hand once it is not needed" if any_kept else ""
+    raise PartWritten("%s; the rollback failed part-way: %s%s%s"
+                      % (said, "; ".join(held), kept, tail))  # fix 1 R5: where one is kept
 
 
 def _repair():

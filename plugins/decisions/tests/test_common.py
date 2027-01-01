@@ -289,7 +289,9 @@ class RollBack(Hermetic):
         missing = {path: (temp, kept) for path, temp, kept in MISSING.findall(said)}
         self.assertTrue(held or missing, said)
         self.assertTrue(journal or not missing, said)
-        self.assertIn("remove each kept copy", said)
+        # fix 1 R5: the removal of kept copies is said only where one is kept
+        self.assertEqual("remove each kept copy" in said, any(held.values()) or bool(missing),
+                         said)
         for name, old in self.OLD.items():
             path = os.path.join(folder, name)
             if path in held:
