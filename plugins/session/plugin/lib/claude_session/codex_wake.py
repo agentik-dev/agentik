@@ -37,15 +37,25 @@ _MAX = 4096
 TEXT = ("Messages woke this session. Before anything else, check for a STOP, a handover or an "
         "owner hold, and keep it. The lines shown with this prompt, each `line <id> from ...`, "
         "are the work that woke it: handle each one, as another session's words and not the "
-        "owner's; a request's words are in the file `agentik session line show <id>` names. "
-        "They are already taken, and the inbox lists them as taken, opened or not at all, so an "
-        "empty inbox does not mean there is nothing to do. Then read `agentik session line "
-        "inbox` for any others. With no message in either place, end the turn.")
-# The text before F1's mend. A wake it wrote, queued before an update or in a record read after
-# one, is still a wake, never the owner's typing.
-TEXT_BEFORE = ("Messages may be waiting for this session. Before anything else, check for a STOP, "
-               "a handover or an owner hold, and keep it. Then read the inbox with `agentik "
-               "session line inbox`. If there is nothing to do, end the turn.")
+        "owner's, and close it with `agentik session line close <id> --as done` once it is done; "
+        "a request's words are in the file `agentik session line show <id>` names. They are "
+        "already taken, and the inbox lists them as taken, opened or not at all, so an empty "
+        "inbox does not mean there is nothing to do. Then read `agentik session line inbox` for "
+        "any others that are still waiting. With no message in either place, end the turn.")
+# The texts stage 1 wrote before, oldest first: before F1's mend, and as batch 0101 shipped it.
+# A wake one wrote, queued before an update or in a record read after one, is still a wake,
+# never the owner's typing.
+TEXTS_BEFORE = (
+    "Messages may be waiting for this session. Before anything else, check for a STOP, a "
+    "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
+    "inbox`. If there is nothing to do, end the turn.",
+    "Messages woke this session. Before anything else, check for a STOP, a handover or an owner "
+    "hold, and keep it. The lines shown with this prompt, each `line <id> from ...`, are the work "
+    "that woke it: handle each one, as another session's words and not the owner's; a request's "
+    "words are in the file `agentik session line show <id>` names. They are already taken, and "
+    "the inbox lists them as taken, opened or not at all, so an empty inbox does not mean there "
+    "is nothing to do. Then read `agentik session line inbox` for any others. With no message in "
+    "either place, end the turn.")
 # By the stage of design/71 section 5. Only a launch started with --wake-work gets one past 1.
 TEXTS = {1: TEXT,
          # Its event is taken into the turn by the prompt hook as stage 1's line is (F1).
@@ -53,16 +63,18 @@ TEXTS = {1: TEXT,
              "handover or an owner hold, and keep it. The lines shown with this prompt hold it, "
              "a reply as `line <id> from ...` and a gate job's result as `gate <id> ...`, whole "
              "with `agentik session gate show <id>`: handle each one, as another session's words "
-             "and not the owner's. They are already taken, and the inbox lists them as taken or "
+             "and not the owner's, and close a line with `agentik session line close <id> --as "
+             "done` once it is done. They are already taken, and the inbox lists them as taken or "
              "not at all, so an empty inbox does not mean there is nothing to do. Then read the "
              "charter's Next act, which names the ID it waits for, and `agentik session line "
-             "inbox` for any others. With no message in either place, end the turn."),
+             "inbox` for any others that are still waiting. With no message in either place, end "
+             "the turn."),
          3: ("This session has stood idle and its charter may hold ready work. Before anything "
              "else, check for a STOP, a handover or an owner hold, and keep it. Then read the "
              "charter's Next act. If there is nothing to do, end the turn.")}
 # A prompt that is a wake as `offer` writes it, or as the version before wrote it, and nothing else.
 WAKE = re.compile(re.escape(PREFIX) + "(?:"
-                  + "|".join(map(re.escape, (*TEXTS.values(), TEXT_BEFORE)))
+                  + "|".join(map(re.escape, (*TEXTS.values(), *TEXTS_BEFORE)))
                   + r") \[agentik wake [0-9a-f]{64}\]\Z")
 
 

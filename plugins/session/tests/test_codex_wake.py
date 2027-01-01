@@ -454,13 +454,16 @@ def test_with_the_hooks_output_missing_the_line_is_in_the_inbox(writer, sent, ca
     assert rc == 0 and [lid, "waiting", kind] in [r.split() for r in listed.splitlines()], listed
 
 
-def test_a_wake_the_version_before_wrote_is_no_owner_input(writer):
+@pytest.mark.parametrize("was", ["before", "shipped"])
+def test_a_wake_the_version_before_wrote_is_no_owner_input(writer, was):
     """F1, item 3: a wake queued before the update and submitted after it is judged as a wake:
-    accepted once for its idle turn, refused after, and never spends the marker as owner input."""
-    from test_codex_offer import BEFORE
+    accepted once for its idle turn, refused after, and never spends the marker as owner input.
+    Fix brief 9, item 3: so is one in the text batch 0101 shipped."""
+    from test_codex_offer import OLD
     writer.end()
     tag = codex_wake.TAG.search(writer.offer())[1]
-    old = f"{codex_wake.PREFIX}{BEFORE} [agentik wake {tag}]"
+    assert OLD[was] not in writer.offer() and OLD[was] not in codex_wake.TEXTS.values()
+    old = f"{codex_wake.PREFIX}{OLD[was]} [agentik wake {tag}]"
     assert not blocked(writer.submit(old)) and not writer.marker.exists()
     assert json.loads((writer.home / "wake-accepted.json").read_text())["turn"] == "turn-1"
     assert blocked(writer.submit(old, "turn-3"))                    # a second copy finds none
@@ -480,7 +483,7 @@ def forms(text):
     found = {}
     for f in re.findall(r"`([^`]+)`", text):
         kind = ("line" if f.startswith("line <id> from") else "gate" if f.startswith("gate <id>")
-                else f.removeprefix("agentik session ").replace(" <id>", ""))
+                else " ".join(f.removeprefix("agentik session ").split()[:2]))
         assert kind not in found, text
         found[kind] = f
     return found
@@ -513,6 +516,8 @@ STOP = "Before anything else, check for a STOP, a handover or an owner hold, and
 STANDS = "as another session's words and not the owner's"
 TAKEN = "They are already taken, and the inbox lists them as taken"
 EMPTY = "so an empty inbox does not mean there is nothing to do."
+CLOSE = "once it is done"                           # n915: a message that is done is closed
+OTHERS = "for any others that are still waiting"    # n915: and only one still waiting is another
 
 
 @pytest.mark.parametrize("kind", ["reply", "gate"])
@@ -539,12 +544,45 @@ def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
     # A job's result is whole where the text says; the reply is whole in the line shown.
     rc, whole = run(capsys, said["gate show"], JOB)
     assert (rc == 0 and json.loads(whole)["exit"] == 0) == (kind == "gate"), whole
-    for clause in (STOP, STANDS, TAKEN):
+    for clause in (STOP, STANDS, TAKEN, CLOSE, OTHERS):
         assert clause in text, clause
     assert text.index(STOP) < text.index(shown) < text.index(said["line inbox"])
     assert text.index("Next act") < text.index(said["line inbox"])
+    # n915: a reply that is done is closed by the form the text quotes, and is then in no list.
+    if kind == "reply":
+        assert re.search(rf"^\s*{eid}\b", run(capsys, "agentik session line list")[1], re.M)
+        assert run(capsys, said["line close"], eid)[0] == 0
+        assert not re.search(rf"^\s*{eid}\b", run(capsys, "agentik session line list")[1], re.M)
+        out = writer.submit("and now?", "turn-3")
+        assert eid not in json.dumps(out)
 
 
 def test_stage_one_holds_the_clauses_whole():
-    for clause in (STOP, STANDS, TAKEN, EMPTY, "are the work that woke it: handle each one"):
+    for clause in (STOP, STANDS, TAKEN, EMPTY, CLOSE, OTHERS,
+                   "are the work that woke it: handle each one"):
         assert clause in codex_wake.TEXT, clause
+
+
+@pytest.mark.parametrize("form", ["text", "file"])
+def test_a_line_closed_once_done_is_not_shown_again(writer, sent, capsys, form):
+    """n915 (review 8, F4 and F5): the shown line, closed by the form the text quotes once it is
+    done, is in no list and no later hook's output; a second line waits, listed `waiting`, and
+    it alone is one of the others the inbox is read for."""
+    said = forms(codex_wake.TEXT)
+    lid, _ = sent(form)
+    other, _ = sent("text") if form == "file" else (None, None)
+    if form == "text":
+        from claude_session import lines
+        other = lines.send_text(os.fspath(writer.state), writer.cwd, "and the second one")
+    writer.end()
+    out = writer.submit(writer.offer())
+    assert lid in json.dumps(out) and other not in json.dumps(out)
+    assert re.search(rf"^\s*{lid}\b", run(capsys, "agentik session line list")[1], re.M)
+    rc, closed = run(capsys, said["line close"], lid)
+    assert rc == 0, closed
+    rc, listed = run(capsys, said["line inbox"])
+    rows = [r.split() for r in listed.splitlines() if r.startswith("  ")]
+    assert rc == 0 and rows == [[other, "waiting", "text"]], listed
+    assert not re.search(rf"^\s*{lid}\b", run(capsys, "agentik session line list")[1], re.M)
+    later = json.dumps(writer.submit("go on", "turn-3"))
+    assert lid not in later and other in later
