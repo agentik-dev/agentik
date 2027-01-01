@@ -59,9 +59,14 @@ def _number(tok: str):
     return f if _FLOAT.fullmatch(tok) else None
 
 
-def _unquoted(text: str, ln: int | None = None):
-    """Yield positions outside quoted spans, leaving the scalar escapes intact."""
+def _unquoted(text: str, ln: int | None = None, flow: bool = False):
+    """Yield positions outside quoted spans, leaving the scalar escapes intact.
+
+    A quote opens a span only where a scalar starts: at the line's start, after `- ` there, after
+    `: `, and in a flow collection (`flow`: `text` is the inside of one) after its bracket or a
+    comma. In the middle of a plain scalar it is a character, as in `it's`."""
     quote = None
+    start = True
     i = 0
     while i < len(text):
         ch = text[i]
@@ -71,10 +76,18 @@ def _unquoted(text: str, ln: int | None = None):
                 continue
             if ch == quote:
                 quote = None
-        elif ch in "\"'":
-            quote = ch
+        elif start and ch in "\"'":
+            quote, start = ch, False
         else:
             yield i, ch
+            if ch in "-:" and text[i + 1:i + 2] in ("", " ", "\t"):
+                start = start or ch == ":"
+            elif start and ch in "[{":
+                flow = True
+            elif ch == ",":
+                start = flow
+            elif ch not in " \t":
+                start = False
         i += 1
     if quote and ln is not None:
         raise YAMLSubsetError(ln, "unterminated quote")
@@ -92,7 +105,7 @@ def _split_flow(body: str, ln: int) -> list[str]:
     """Split `a, b, "c, d"` at top-level commas; refuse nesting."""
     parts: list[str] = []
     start = 0
-    for i, ch in _unquoted(body, ln):
+    for i, ch in _unquoted(body, ln, flow=True):
         if ch in "[]{}":
             raise YAMLSubsetError(ln, "nested flow collection")
         elif ch == ",":
