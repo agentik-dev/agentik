@@ -101,6 +101,64 @@ class TurnsTest(LaunchCase):
                 self.say("PromptSubmit", sid="another", user_prompt="x", **mark)
             self.assertTrue(self.at_rest())
 
+    def test_a_late_stop_leaves_what_a_refused_event_made_unknown(self):
+        """Review 4, F6. Turn 2 runs in another folder, so its events are refused, and then the late
+        Stop of turn 1 lands."""
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        for event in ("PromptSubmit", "PreToolUse"):
+            with self.subTest(event=event):
+                self.launch()
+                self.say("PromptSubmit", user_prompt="one")
+                self.now += 60
+                self.say(event, cwd=other, user_prompt="two", tool_name="view")
+                self.say("Stop")
+                self.assertEqual(self.doc()["turns"], [])
+                self.assertFalse(self.at_rest())
+                self.now += 400
+                log = auggie_meter.Log(None, None, None, "/log", self.now - 300)
+                self.assertEqual(auggie_session.reopen_refusal(self.doc(), log, self.now, 0)[0], 1)
+                # A turn that began after the refused event, and its Stop, make the state known again.
+                self.say("PromptSubmit", user_prompt="three")
+                self.now += 60
+                self.say("Stop")
+                self.assertTrue(self.at_rest())
+        with self.subTest("a Stop that says busy is over with the next one, and hides no refused event"):
+            self.launch()
+            self.say("PromptSubmit", user_prompt="one")
+            self.now += 60
+            self.say("Stop", agent_state="working")
+            self.assertFalse(self.at_rest())
+            self.now += 60
+            self.say("Stop")
+            self.assertTrue(self.at_rest())
+            self.say("PromptSubmit", user_prompt="two")
+            self.now += 60
+            self.say("PreToolUse", cwd=other, tool_name="view")
+            self.say("Stop", agent_state="working")
+            self.now += 60
+            self.say("Stop")
+            self.assertFalse(self.at_rest())
+
+    def test_a_refused_event_holds_the_handover_for_five_minutes_alone(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        self.say("PromptSubmit", user_prompt="write it")
+        self.now += 5
+        self.say("PreToolUse", cwd=other, tool_name="view")
+        patch_meter(self.adapter.key, {"handover_state": "completed", "handed_over_at": self.now},
+                    env=self.env, create=False)
+        self.now += 5
+        for busy, want in (True, "working"), (False, "idle"):
+            self.say("Stop", **({"agent_state": "working"} if busy else {}))
+            self.assertEqual(self.adapter.successor(self.env)[2]["agent_state"], "working")
+            self.now += 301
+            self.assertEqual(self.adapter.successor(self.env)[2]["agent_state"], want)
+        self.say("PreToolUse", cwd=other, tool_name="view")
+        self.now += 301
+        self.assertEqual(self.adapter.successor(self.env)[2]["agent_state"], "working",
+                         "no Stop has come since this event")
+
     def test_a_stop_that_comes_twice_closes_one_turn(self):
         for fields, later in ({}, 1), ({"turn_id": "t1"}, 3600):
             with self.subTest(fields=fields):

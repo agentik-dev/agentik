@@ -117,16 +117,18 @@ def _count_turn(doc, payload, prompt):
 
 
 def at_rest(doc):
-    """No turn and no tool call is open, and no event since the last Stop was refused."""
-    return not (doc.get("turns") or doc.get("tools") or doc.get("unknown"))
+    """No turn and no tool call is open, and neither a busy Stop nor a refused event hides one."""
+    return not (doc.get("turns") or doc.get("tools") or doc.get("unknown") or doc.get("busy"))
 
 
 def _rests_after_handover(doc, now):
     """An interrupted turn may send no Stop, and a refused call no end. Five minutes without an event
     end the wait for a call where no turn is open and a Stop has come since it began, and the wait
-    for all that began before the handover where a Stop has come since that."""
+    for all that began before the handover where a Stop has come since that. They end the wait for a
+    refused event too, where a Stop has come since."""
     since, last = doc.get("handed_over_at"), (doc.get("last_stop") or {}).get("at", 0)
-    if since is None or doc.get("unknown") or now - doc.get("event_at", now) < IDLE_SECONDS:
+    if (since is None or doc.get("busy") or doc.get("unknown", 0) > last
+            or now - doc.get("event_at", now) < IDLE_SECONDS):
         return False
     turns, calls = doc.get("turns") or [], doc.get("tools") or []
     return (not turns and all(began <= last for _, began in calls)
@@ -149,7 +151,7 @@ def reopen_refusal(doc, log, now, key_at, child=None):
     """Why this session may not be reopened now, as the number of the condition of design/73, section
     5, and its reason in words, or None. `child` says whether the client is the supervisor's own
     child; the look just before the signal leaves that one out with None."""
-    if doc.get("unknown"):
+    if doc.get("unknown") or doc.get("busy"):
         return 1, "it is not known whether a turn is open"
     if doc.get("turns"):
         return 1, "a turn is open"
@@ -214,11 +216,13 @@ def _stop_closes(doc, payload, busy, now):
     if mark == last.get("mark") and (name or now - last.get("at", 0) < REPEAT_SECONDS):
         return
     doc["last_stop"] = {"mark": mark, "at": now}
+    doc["busy"] = bool(busy)
     if busy:
-        doc["unknown"] = True
         return
-    doc.pop("unknown", None)
     turns = doc.get("turns")
+    # A refused event since this turn began may be of the next one, whose own Stop is still to come.
+    if not turns or doc.get("unknown", 0) < turns[0][1]:
+        doc.pop("unknown", None)
     if turns:
         began = turns.pop(0)[1]
         if not turns:
@@ -264,8 +268,8 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
             doc.pop("reopening", None)
         if not _owns(doc, key, sid, workspace, env):
             # From another folder, or another conversation of the same client, or too late. What
-            # this client does now is not known.
-            doc["unknown"] = True
+            # this client does now is not known since this time.
+            doc["unknown"] = now
             return doc if doc.get("session_id") else None
         doc["session_id"] = sid
         doc["workspace"] = workspace
