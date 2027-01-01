@@ -580,7 +580,7 @@ class ReopenTest(HarnessBase):
         if self.calls.exists():
             self.calls.unlink()
         os.environ["TEST_PLAN"] = json.dumps(plan)
-        out, err = io.StringIO(), io.StringIO()
+        out, err = io.StringIO(), kwargs.pop("err", None) or io.StringIO()
         self.adapter = kwargs.pop("adapter", None) or AuggieAdapter(list(flags))
         self.sup = SessionSupervisor(kwargs.pop("args", list(flags)), agy_bin=os.environ["AUGGIE_BIN"],
                                      adapter=self.adapter, auto_rotate=True, out=out, err=err,
@@ -817,6 +817,31 @@ class ReopenTest(HarnessBase):
         with self.subTest("no pending work"):
             code, _, err = self.run_host({"done": True, "lives": 0, "exit": 3, "total": 5})
             self.assertEqual((code, err), (3, ""))
+
+    def test_a_signal_to_the_supervisor(self):
+        """It names no prompt as unconfirmed where the prompt was confirmed."""
+        for name, plan, words in (("confirmed", {"total": 5}, ""),
+                                  ("unconfirmed", {"total": 5, "prompt": False}, "did not confirm")):
+            with self.subTest(name=name):
+                adapter = AuggieAdapter([])
+                args, sent = adapter.seed(str(self.note())), []
+
+                def look(poll=SessionSupervisor.successor):
+                    got = poll(self.sup)
+                    if got[2].get("last_stop") and not sent:
+                        sent.append(os.kill(os.getpid(), signal.SIGTERM))
+                    return got
+
+                self.err = io.StringIO()
+                with mock.patch.object(SessionSupervisor, "successor", lambda _: look()), \
+                        self.assertRaises(SystemExit) as end:
+                    self.run_host(plan, adapter=adapter, args=args, err=self.err)
+                self.assertEqual(end.exception.code, 128 + signal.SIGTERM)
+                self.assertEqual(len(sent), 1)
+                if words:
+                    self.assertIn(words, self.err.getvalue())
+                else:
+                    self.assertEqual(self.err.getvalue(), "")
 
     def test_row_3_it_lives_and_nothing_is_confirmed(self):
         with mock.patch.object(auggie_session, "START_TIMEOUT", 0.4):

@@ -665,6 +665,6 @@ class AuggieAdapter:
 
     def owes(self, env):
         """Whether the supervisor, as it stops, has to name what this launch was started for."""
-        if self.signalled or self.reopened:
-            return self.signalled or self.unconfirmed(read_meter(self.key, env) or {})
-        return bool(self.source)
+        if self.signalled:
+            return True
+        return bool((self.reopened or self.source) and self.unconfirmed(read_meter(self.key, env) or {}))
