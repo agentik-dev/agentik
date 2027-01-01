@@ -388,3 +388,23 @@ def test_a_whole_wake_with_no_acceptance_is_still_a_failed_hook(sup, two, tmp_pa
     assert sup.record.wakes_seen == {sup.sent()["digest"]}
     assert "a hook failed" in sup.poll()
     assert sup.offers.deaf is not None
+
+
+# The text the version before F1's mend wrote, byte for byte (5780f8f09).
+BEFORE = ("Messages may be waiting for this session. Before anything else, check for a STOP, a "
+          "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
+          "inbox`. If there is nothing to do, end the turn.")
+
+
+def test_a_wake_the_version_before_wrote_is_still_a_wake_in_the_record(sup, two, tmp_path):
+    """F1, item 3: a record read after the update knows the old text's wake as a wake, as the
+    version before did; an edit of it is still the owner's."""
+    a, b = two
+    send(b, a)
+    assert sup.poll()
+    old = f"{codex_wake.PREFIX}{BEFORE} [agentik wake {sup.sent()['digest']}]"
+    assert old != sup.fx.queued[0][1] and codex_wake.WAKE.match(old)
+    assert _seen(tmp_path, old.replace("end the turn.", "end the turn, and say so.")) == set()
+    sup.record.wakes_seen |= _seen(tmp_path, old)
+    assert sup.record.wakes_seen == {sup.sent()["digest"]}
+    assert "a hook failed" in sup.poll()

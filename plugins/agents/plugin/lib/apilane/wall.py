@@ -19,12 +19,21 @@ all under it where it is a folder; read once by `lstat`, never followed; where i
 ends inside a `write` folder, its end by its real path gets the same rule, by what that end is,
 and each step of its reading inside a `write` folder, each folder on the way and each link of a
 chain, gets the path alone, so no step is moved, removed, replaced or repointed),
-then denies the secret roots under the home last, so a later rule keeps a secret root inside a
+then, by the move rule, denies the unlink of each `write` folder that holds a `.git` and of each
+folder above it that lies inside a `write` folder, by the path alone: the kernel asks it of a
+rename's and a swap's (`renamex_np`) source and of an `rmdir`, so none of them is moved, swapped
+or removed and no copy with another `.git` is put in its place, while what lies in each is still
+made, renamed and removed and its own mode and times are still set (measured, row
+s2-sandbox-parent-rename; after sandbox-runtime's move-blocking rules, Apache-2.0, which deny
+`file-write-create` too: here each such folder is there when the profile is built and cannot be
+taken away, so none is needed); a `write` folder that holds no `.git` when the profile is built
+gets no such rule and is still moved, swapped and removed, then denies the secret roots under the home last, so a later rule keeps a secret root inside a
 re-allowed folder denied. The suite's state folders are denied before the `.git` rule, and what
 the lane handed that lies inside one (the run folder, its check's, the probe's) is opened again
 straight after, to the read or the write it was handed, with the metadata of the folders above a
 `write` one. So a shard writes its `write` folders and nothing else, for every type, and cannot
-repoint its worktree's link at another repository. `net="loopback"` denies the network and
+repoint its worktree's link at another repository, neither through `.git` nor by moving a folder
+that holds it. `net="loopback"` denies the network and
 re-allows loopback alone, so no request can leave the machine. `net="loopback:<port>"`, for a
 worker whose endpoint is on this machine, re-allows a TCP connect to that one port of 127.0.0.1
 and ::1 and nothing else: no other port, no listener of its own and no Unix socket; the
@@ -57,7 +66,9 @@ system list below (`_BWRAP_KEEP`); it binds back read-only what a CLI needs insi
 nix store, and a trust file that `/etc/ssl` links into `/var`), the `read` folders and the
 folder of the command's own path, and read-write the `write` folders, at their own paths, the
 shallower mount first, so a deeper one wins; a `write` folder's own `.git`, where one is there,
-is bound read-only over itself after the folder (the `.git` rule); and last it covers each
+is bound read-only over itself after the folder (the `.git` rule), and a mount point is not
+renamed or removed in its own namespace, so the worktree and its `.git` stay where they are,
+unless a folder above it moves (below); and last it covers each
 secret root a shard could still see by its real path, a folder by an empty one, a file by
 `/dev/null`. The secret roots are
 the list below and the platform's keyring. `net="loopback"` gives the command a network
@@ -74,7 +85,9 @@ What it does not hide, said once: the system list's folders (`/etc`, `/usr`, `/o
 bind does not stop a connect: one under `/usr`, `/opt`, `/etc`, `/snap` or the nix store, and
 one inside a `read` or `write` folder; under `net="all"` the resolver's own sockets in its folder
 and the host's abstract sockets; a plaintext secret inside a job dir; and a hard link inside a
-job dir to a file outside it. The emptied folders are writable inside and thrown away after.
+job dir to a file outside it; and, read from the source and not measured, the move of a folder
+that lies inside a `write` folder above a worktree, which is no mount point (the macOS move rule
+has no Linux twin). The emptied folders are writable inside and thrown away after.
 `contain` changes nothing here: the process namespace already holds the check's processes.
 """
 
@@ -385,11 +398,32 @@ def _link_steps(w, writes):
         return steps, (end, "folder")
 
 
+def _held_folders(writes):
+    """Each `write` folder that holds a `.git`, and each folder above it that lies inside a `write`
+    folder: the folders whose move, swap or removal would take a `.git` from its place and let
+    another be put there (row s2-sandbox-parent-rename)."""
+    out = []
+    for w in writes:
+        if _git_kind(w) is None:
+            continue
+        p = w
+        while p not in ("/", ""):
+            if p not in out and any(_within(p, x) for x in writes):
+                out.append(p)
+            p = os.path.dirname(p)
+    return out
+
+
 def _git_rules(writes):
-    """The `.git` rule's filters for the `write` folders: a literal for each `.git`, a subpath too
-    where it is a folder; where it is a link, a literal for each step of its reading inside a
-    `write` folder, then, where it ends inside one, the same rule again on its end; '' where none
-    holds one."""
+    """The `.git` rule's lines for the `write` folders; [] where none holds a `.git`. The first
+    denies every write to its filters: a literal for each `.git`, a subpath too where it is a
+    folder; where it is a link, a literal for each step of its reading inside a `write` folder,
+    then, where it ends inside one, the same rule again on its end. The second denies the unlink
+    of each of `_held_folders`, by its literal path: the kernel asks it of a rename's and a swap's
+    source and of an `rmdir`, so none of those folders moves, is swapped or is removed, while
+    what lies in it is still made, renamed and removed, and its own mode and times still set."""
+    rules = []
+    folders = _held_folders(writes)
     out = []
     for w in writes:
         kind = _git_kind(w)
@@ -409,7 +443,11 @@ def _git_rules(writes):
             out.append(_filters([end[0]], "literal"))
             if end[1] == "folder":
                 out.append(_filters([end[0]]))
-    return " ".join(out)
+    if out:
+        rules.append("(deny file-write* %s)" % " ".join(out))
+    if folders:
+        rules.append("(deny file-write-unlink %s)" % _filters(folders, "literal"))
+    return rules
 
 
 def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
@@ -440,9 +478,7 @@ def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
                     or (kind == "literal" and _is_place(p, state))]
             if back:
                 rules.append("(allow %s %s)" % (verbs, _filters(back, kind)))
-    gits = _git_rules(writes)
-    if gits:
-        rules.append("(deny file-write* %s)" % gits)
+    rules += _git_rules(writes)
     rules.append("(deny file-read* file-write* %s)" % _place_filters(secret))
     if contain is not None:
         # mc2: signals and process reads stay in the check's own sandbox (a new-session child of
