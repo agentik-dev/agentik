@@ -837,13 +837,14 @@ class ReopenTest(HarnessBase):
     def test_a_recorded_handover_and_an_end_with_an_error(self):
         """Review 4, F3. No session follows it, so its file is named, with the line that does."""
         ends = {"handover": True, "lives": 0, "exit": 3}
-        first = {"sid": "first", "total": 5}
+        first = {"sid": "first", "total": 5, "lives": 0}
         # After a hop, the successor's own handover is named, and not the one that it was started with.
         for name, plan, hops in (("a first session", [dict(ends, total=5)], 0),
                                  ("a reopened one", [{}, ends], 0),
                                  ("a successor", [dict(first, handover=True), dict(ends, total=5)], 1)):
             with self.subTest(name=name):
-                code, _, err = self.run_host(*plan)
+                # The quiet time is long, so each client ends by itself and is not ended.
+                code, _, err = self.run_host(*plan, quiet_seconds=30)
                 self.assertEqual((code, len(self.starts()), len(self.sup.rotations)), (3, len(plan), hops))
                 path = os.path.join(os.getcwd(), "handover.md")
                 self.assertEqual(err.splitlines()[-1],
