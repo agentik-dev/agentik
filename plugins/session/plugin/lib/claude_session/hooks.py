@@ -1651,10 +1651,11 @@ def _spawn_rule(payload: dict, env, said: list | None = None) -> str | None:
             + runs + ". Name model: 'opus', or use an agent type that names its own model.")
 
 
-# Row s2-fable-reviews-under-opus: the tools whose presence in an agent type's own `tools:` list
-# makes it no reviewer (each edits a file of the checkout or starts another helper), the state
-# file that keeps the session's count and its lock.
-FABLE_WRITERS = ("Edit", "MultiEdit", "NotebookEdit", "Agent", "Task", "Workflow", "*")
+# Row s2-fable-reviews-under-opus: every tool an agent type's own `tools:` list may hold for the
+# type to be a reviewer (fix 1 item 1: any other word, whatever it does, refuses); the state file
+# that keeps the session's count and its lock.
+FABLE_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "Bash", "BashOutput", "KillShell",
+               "Write", "TaskStop", "WebFetch", "WebSearch")
 FABLE_COUNT = "fable.json"
 FABLE_LOCK = ".fable.lock"
 FABLE_SETTING = ("the setting helpers.fable_max is raised only by the person, in the user "
@@ -1710,10 +1711,85 @@ def _fable_take(sdir: Path, top: int):
         os.close(fd)
 
 
+_FT_KEY = re.compile(r"([A-Za-z][A-Za-z0-9_-]*)[ \t]*:(?:[ \t]+(.*))?")
+_FT_ODD = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufffd]")   # a break or a lost byte
+# another key's value that ends on its own line, or whose next lines are indented
+_FT_VALUE = re.compile(r"""[^"'\[{&!*%@`].*|(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'"""
+                       r"""|\[[^\[\]{}"'#]*\])(?:[ \t]+\#.*)?""")
+_FT_ENTRY = re.compile(r"""([^()]*)(?:\([^()\[\]{}"'#]*\))?""")
+
+
+def _fable_tools(path: str) -> str | None:
+    """None where the agent file at `path` states one `tools:` line that is read for certain and
+    each entry, `Tool` or `Tool(...)`, is one of FABLE_TOOLS; else the words for what is wrong.
+    Its own reader, stricter than `_front`, whose answer its other callers keep: the frontmatter
+    is a run of `key: value` lines, and a form that another reader might take further (a comment
+    in the list, a block or folded form, a value that goes on, a second list) refuses."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return "has a definition that is no regular file"
+            text = fh.read(_FM_BOUND).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return "has a definition that cannot be read"
+    unsure = "has a definition whose frontmatter is not read for certain: "
+    text = (text[1:] if text.startswith("\ufeff") else text).replace("\r\n", "\n")
+    m = _FM_OPEN.match(text)
+    end = _FM_CLOSE.search(text, m.end()) if m else None
+    if end is None:
+        return unsure + "it has no opening or no closing line"
+    body = text[m.end():end.start()]
+    if "---" in body or _FT_ODD.search(body):
+        return unsure + "it holds `---` or a control character"
+    value, last = None, None                    # the `tools:` value, and the key read last
+    for line in body.split("\n"):
+        line = line.rstrip(" \t")
+        if not line or line[0] == "#":
+            continue
+        if line[0] in " \t":
+            if last == "tools":
+                return "has a tools list that goes on past its own line"
+            continue
+        k = _FT_KEY.fullmatch(line)
+        if k is None:
+            return unsure + "a line is no `key: value`"
+        last, v = k.group(1), k.group(2) or ""
+        if last == "tools":
+            if value is not None:
+                return "has a definition that states tools twice"
+            value = v
+        elif v and not _FT_VALUE.fullmatch(v):
+            return unsure + f"the value of {_token(last)} may not end on its line"
+    if value is None or value.lower() in ("", "null", "~", "[]"):
+        return "has a definition with no tools list on one line"
+    if "#" in value:
+        return "has a tools list with a comment in it"
+    if value[0] in "|>":
+        return "has a tools list in a block form"
+    if value[0] == "[" or value[-1] == "]":
+        if not (value[0] == "[" and value[-1] == "]"):
+            return "has a tools list with a bracket left open"
+        words = [_unquoted(w.strip(" \t")) for w in value[1:-1].split(",")]
+    else:
+        words = [w.strip(" \t") for w in _unquoted(value).split(",")]
+    for w in words:
+        e = _FT_ENTRY.fullmatch(w)
+        if e is None or e.group(1) not in FABLE_TOOLS:
+            w = re.sub(r"[^A-Za-z0-9_.:*() -]", "", e.group(1) if e else w)[:64]
+            return f"lists {w or 'an empty entry'} among its tools"
+    return None
+
+
+def _unquoted(v: str) -> str:
+    """`v` without one pair of quotes round the whole of it; any other quote stays, and no
+    tool's name holds one."""
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+
+
 def _fable_reviewer(ti: dict, payload: dict, env) -> str | None:
-    """None where the call's agent type is a reviewer: each definition that claims it gives a
-    `tools:` list and none of FABLE_WRITERS is in it (a `Tool(...)` entry counts as its tool).
-    Else the words for what it is not."""
+    """None where the call's agent type is a reviewer: each definition that claims it passes
+    `_fable_tools`. Else the words for what it is not."""
     typ = ti.get("subagent_type")
     if not isinstance(typ, str) or not typ:
         return "the call names no agent type, and a built-in type has no tools list to read"
@@ -1725,11 +1801,9 @@ def _fable_reviewer(ti: dict, payload: dict, env) -> str | None:
     if not hits:
         return f"agent type {t} has no definition that can be read"
     for g in hits:
-        if not g[3]:
-            return f"agent type {t} has a definition with no tools list"
-        bad = [w for w in g[3] if w.split("(", 1)[0] in FABLE_WRITERS]
-        if bad:
-            return f"agent type {t} lists {_token(bad[0].split('(', 1)[0])} among its tools"
+        why = _fable_tools(g[4])
+        if why is not None:
+            return f"agent type {t} {why}"
     return None
 
 
@@ -1751,12 +1825,12 @@ def _fable_review(payload: dict, env, ti: dict, parent) -> tuple | None:
     fable, top = _fable_setting(sdir)
     if fable != "review":
         return None
-    head = f"agentik-session: a Fable helper under this {parent} session starts only as a reviewer"
     why = _fable_reviewer(ti, payload, env)
     if why is not None:
-        return (f"{head}, and {why}. Name model: 'opus' on the call, or use an agent type whose "
-                "own tools list holds none of Edit, MultiEdit, NotebookEdit, Agent, Task and "
-                "Workflow."), None
+        return (f"agentik-session: a Fable helper under this {parent} session starts only as a "
+                f"reviewer, and {why}. Name model: '{parent}' on the call, or use an agent type "
+                "whose own definition gives `tools:` on one line, each of them one of "
+                f"{', '.join(FABLE_TOOLS)}."), None
     try:
         got = _fable_take(sdir, top)
     except OSError as e:
@@ -1834,7 +1908,7 @@ def _front(path: str, want: str | None = None) -> tuple:
 
 
 def _scan(folder: Path, nested: bool, want: str) -> list:
-    """[(type, stem, model, tools)] for each regular `*.md` in an agents folder: the type its
+    """[(type, stem, model, tools, path)] for each regular `*.md` in an agents folder: the type its
     frontmatter `name:`, else the file's stem, a plugin's subfolders its namespace
     (`team:drafter`, review 1 R1); at most `_LIST_BOUND` entries and that depth. A file
     whose stem is not `want` is parsed only when its bytes hold `want`."""
@@ -1860,7 +1934,8 @@ def _scan(folder: Path, nested: bool, want: str) -> list:
             stem = e.name[:-3]
             name, model, tools = _front(e.path,
                                         None if stem.casefold() == want.casefold() else want)
-            out.append((":".join(ns + (name or stem,)), ":".join(ns + (stem,)), model, tools))
+            out.append((":".join(ns + (name or stem,)), ":".join(ns + (stem,)), model, tools,
+                        e.path))
     return out
 
 

@@ -258,6 +258,84 @@ def test_3_a_state_that_cannot_be_read_refuses(world, bad):
     assert r and "cannot be read" in r and "Name model: 'opus'" in r, r
 
 
+# ---- fix 1, item 1: the list of reviewer tools, and only a form read for certain -------------
+
+def raw(w, front, name="checker"):
+    p = w.repo / ".claude" / "agents" / f"{name}.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(f"---\nname: checker\nmodel: fable\n{front}\n---\nbody\n".encode())
+
+
+@pytest.mark.parametrize("front", [
+    "tools: Read, Grep, Glob, LS, NotebookRead, Bash, BashOutput, KillShell, Write, TaskStop, "
+    "WebFetch, WebSearch", "tools: Read", "tools: [Read, Grep]",
+    "tools: ['Read', \"Bash\"]", 'tools: "Read, Grep"', "tools: Read, Bash(git log:*)",
+    "description: 'it''s one'\ntools: Read\nskills: [a, b]\nhooks:\n  Stop: x\n# note",
+    "tools: Read\r"])
+def test_f1_a_list_of_reviewer_tools_passes(world, front):
+    session()
+    raw(world, front)
+    assert reason(call(world, {"subagent_type": "checker"})) is None
+
+
+@pytest.mark.parametrize("front,says", [
+    ("tools: # the list\n  - Read\n  - Edit", "goes on past its own line"),
+    ("tools: [Read,\n  Edit, Agent]", "goes on past its own line"),
+    ("tools: [Read,\nEdit, Agent]", "a line is no `key: value`"),
+    ("tools: Read, Grep,\n  Edit, Agent", "goes on past its own line"),
+    ("tools: Read, Grep,\n\n  Edit, Agent", "goes on past its own line"),
+    ("tools: >\n  Read, Edit, Agent", "goes on past its own line"),
+    ("tools: |", "block form"), ("tools: >-", "block form"),
+    ("tools:\n  - Read", "goes on past its own line"),
+    ("tools:\n- Read", "a line is no `key: value`"),
+    ("tools: null", "no tools list"), ("tools: ~", "no tools list"), ("tools:", "no tools list"),
+    ("tools: []", "no tools list"), ("description: d", "no tools list"),
+    ("tools: Read\ntools: Read, Edit", "states tools twice"),
+    ("tools: Read\n\"tools\": Read, Edit", "a line is no `key: value`"),
+    ("tools: Read # Edit", "a comment in it"), ("tools: # none", "a comment in it"),
+    ("tools: [Read, Grep", "bracket left open"),
+    ("tools: '*'", "lists * among"), ("tools: *", "lists * among"),
+    ("tools: Read, edit, agent", "lists edit among"), ("tools: read", "lists read among"),
+    ("tools: Read, mcp__fs__edit_file", "lists mcp__fs__edit_file among"),
+    ("tools: Read, mcp__*", "lists mcp__* among"), ("tools: Read, Skill", "lists Skill among"),
+    ("tools: Read, Edit\ndisallowedTools: Edit", "lists Edit among"),
+    ("tools: Read Edit", "lists Read Edit among"), ("tools: Read,", "lists an empty entry among"),
+    ("tools: Read(a, Edit)", "lists Read(a among"),
+    ("description: \"a\ntools: Read\nb\"", "the value of description may not end"),
+    ("description: a ---\ntools: Read", "holds `---`"),
+    ("description: a\u2028tools: Read", "control character")])
+def test_f1_any_other_word_or_form_refuses_and_is_named(world, front, says):
+    session()
+    raw(world, front)
+    r = reason(call(world, {"subagent_type": "checker"}))
+    assert r and "starts only as a reviewer" in r and says in r, r
+    assert not (sdir() / hooks.FABLE_COUNT).exists()
+
+
+def test_f1_this_repositorys_two_reviewers_pass_and_its_builder_does_not(world):
+    plugins = Path(__file__).resolve().parents[2]
+    (world.cfg / "plugins").mkdir()
+    (world.cfg / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {
+        f"{n}@m": [{"installPath": str(plugins / n / "plugin")}] for n in ("relay", "session")}}))
+    session()
+    for typ in ("relay:adversary", "session:security-reviewer"):
+        assert reason(call(world, {"subagent_type": typ, "model": "fable"})) is None, typ
+    r = reason(call(world, {"subagent_type": "relay:builder", "model": "fable"}))
+    assert "lists Edit among its tools" in r, r
+
+
+def test_f5_each_definition_in_one_folder_is_judged(world):       # G3
+    session()
+    raw(world, "tools: Read", "one")
+    raw(world, "tools: Read", "two")
+    assert reason(call(world, {"subagent_type": "checker"})) is None
+    for name in ("one", "two"):                 # whichever the folder lists first
+        raw(world, "tools: Read", "one")
+        raw(world, "tools: Read", "two")
+        raw(world, "tools: Edit", name)
+        assert "lists Edit" in reason(call(world, {"subagent_type": "checker"})), name
+
+
 # ---- 5: off, nothing set, and every other family, as at the base ----------------------------
 
 BASE_TYPE = ("agentik-session: a Fable helper starts only under a Fable session: this one runs "
