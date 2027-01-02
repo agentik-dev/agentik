@@ -44,17 +44,19 @@ def git_argv(folder, args, owner=False):
     return cmd
 
 
-def git_env(env=None, keep=()):
+def git_env(env=None, keep=(), owner=False):
     """A copy of `env` (the process's where None) without `GIT_LOCATION_VARS`, but for the
     names in `keep`, which the caller sets on purpose. A name outside the list is refused.
     `GIT_NO_LAZY_FETCH=1` (git 2.44; an older git ignores it): a read asks no remote for a
-    missing object in a partial clone."""
+    missing object in a partial clone. `owner`, for a call that writes for the owner (the
+    commit, `worktree add`): it may fetch, as before, so the variable is the caller's own."""
     stray = set(keep) - set(GIT_LOCATION_VARS)
     if stray:
         raise ValueError("not a git location variable: " + ", ".join(sorted(stray)))
     base = os.environ if env is None else env
     out = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS or k in keep}
-    out["GIT_NO_LAZY_FETCH"] = "1"
+    if not owner:
+        out["GIT_NO_LAZY_FETCH"] = "1"
     return out
 
 

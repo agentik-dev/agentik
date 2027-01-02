@@ -85,6 +85,11 @@ class Env(unittest.TestCase):
         self.assertEqual(gitguard.git_env(self.BASE)["GIT_NO_LAZY_FETCH"], "1")
         self.assertEqual(gitguard.git_env({"GIT_NO_LAZY_FETCH": "0"})["GIT_NO_LAZY_FETCH"], "1")
 
+    def test_an_owner_call_may_fetch_as_its_caller_lets_it(self):
+        self.assertNotIn("GIT_NO_LAZY_FETCH", gitguard.git_env(self.BASE, owner=True))
+        self.assertEqual(gitguard.git_env({"GIT_NO_LAZY_FETCH": "1"}, owner=True),
+                         {"GIT_NO_LAZY_FETCH": "1"})
+
     def test_no_environment_reads_the_process(self):
         import os
         from unittest import mock

@@ -164,9 +164,9 @@ def _held():
 _CALLER_GIT = None     # in a commit job: its caller's git config pairs, for git alone (R8)
 
 
-def _env(index=None) -> dict:
+def _env(index=None, owner=False) -> dict:
     from agentik_core import gitguard
-    env = gitguard.git_env()
+    env = gitguard.git_env(owner=owner)
     if _CALLER_GIT is not None:         # the job's own git calls read its caller's config
         from . import land
         env = {k: v for k, v in env.items() if not land.git_config_env(k)}
@@ -198,9 +198,10 @@ def _run_git(cwd, args, *, stdin=None, index=None, timeout=None):
     hooks, so it takes the settings that leave those alone."""
     from agentik_core import gitguard
     limit = gitinfo.WRITE_TIMEOUT if timeout is None else timeout
-    argv = gitguard.git_argv(None, args, owner=args[:1] == ("commit",))
+    owner = args[:1] == ("commit",)
+    argv = gitguard.git_argv(None, args, owner=owner)
     try:
-        return gitinfo.run_git(argv, cwd=cwd, env=_env(index), input=stdin,
+        return gitinfo.run_git(argv, cwd=cwd, env=_env(index, owner), input=stdin,
                                stdin=None if stdin is not None else DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                timeout=limit, grace=gitinfo.END_GRACE)

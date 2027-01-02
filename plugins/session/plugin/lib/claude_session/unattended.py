@@ -492,10 +492,11 @@ def _git(cwd, *args) -> subprocess.CompletedProcess:
     """D1's settings (row s1-git-embedded-bare-repository): git refuses a planted folder of a
     repository's shape (way W1). `worktree add` keeps the owner's hooks, as a commit does."""
     from agentik_core import gitguard
-    argv = gitguard.git_argv(str(cwd), args, owner=args[0] == "worktree")
+    owner = args[0] == "worktree"      # `worktree add` may fetch a blob in a partial clone
+    argv = gitguard.git_argv(str(cwd), args, owner=owner)
     limit = gitinfo.WRITE_TIMEOUT if args[0] in SLOW_VERBS else gitinfo._TIMEOUT
     try:
-        return gitinfo.run_git(argv, env=gitguard.git_env(), capture_output=True, text=True,
+        return gitinfo.run_git(argv, env=gitguard.git_env(owner=owner), capture_output=True, text=True,
                                timeout=limit)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(argv, LATE, "", "git timed out")
