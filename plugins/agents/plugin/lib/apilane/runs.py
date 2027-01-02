@@ -602,13 +602,16 @@ def inspect(path):
 
 
 def _write_shards(roots, run):
-    """[(label, type, write record)] of a run's writing shards: its end's, else its shard's
+    """[(label, type, write record, the shard's run name)] of a run's writing shards: its end's,
+    each named by its place in the job (`<id>-<nn>`, as the lane names it), else its shard's
     run.json while the run has none."""
-    out = [(s.get("label"), s.get("type"), dict(s["write"], state=s.get("state")))
-           for s in (run["end"] or {}).get("shards") or []
+    out = [(s.get("label"), s.get("type"), dict(s["write"], state=s.get("state")),
+            "%s-%02d" % (run["id"], n))
+           for n, s in enumerate((run["end"] or {}).get("shards") or [], 1)
            if isinstance(s, dict) and isinstance(s.get("write"), dict)]
     if not out and not run["end"]:
-        out = [(rec.get("label"), rec.get("type"), rec) for rec in _write_recs(roots, run["id"])]
+        out = [(rec.get("label"), rec.get("type"), rec, name)
+               for name, rec in _run_named(roots, run["id"]) if rec.get("worktree")]
     return out
 
 
@@ -633,12 +636,12 @@ def diff(roots, word, *, session, alive=None):
     shards = _write_shards(roots, run)
     if not shards:
         raise RunError("diff.read", id=run["id"])
-    if not any(w.get("commit") == "ok" for _label, _kind, w in shards):
-        label, _kind, w = next(s for s in shards if s[2].get("commit") != "ok")
+    if not any(w.get("commit") == "ok" for _label, _kind, w, _name in shards):
+        label, _kind, w, _name = next(s for s in shards if s[2].get("commit") != "ok")
         raise RunError("diff.commit", id=run["id"], label=label or "-",
                        commit=w.get("commit") or "none")
     out = []
-    for label, kind, w in shards:
+    for label, kind, w, name in shards:
         tree, base, head = w.get("worktree"), w.get("from_sha"), w.get("head")
         state = w.get("state") if isinstance(w.get("state"), str) else "unknown"
         if w.get("commit") != "ok":
@@ -648,6 +651,13 @@ def diff(roots, word, *, session, alive=None):
                         "commit": w.get("commit") or "none", "ready": False, "gate": None})
             continue
         where = tree if isinstance(tree, str) and os.path.isdir(tree) else w.get("repo")
+        unread = _unread(roots, name, w) if where == tree else None
+        if unread:      # review 7: a worker's code may have had it, so no git starts there
+            out.append({"label": label, "type": kind, "worktree": tree, "branch": w.get("branch"),
+                        "base": base, "head": head, "files": [], "stat": [],
+                        "inspect_before_check": [], "state": state, "commit": w.get("commit"),
+                        "ready": False, "gate": None, "unread": unread})
+            continue
         span = "%s..%s" % (base, head)
         if not isinstance(where, str) or not isinstance(base, str) or not isinstance(head, str):
             raise RunError("diff.git", base=base, head=head, path=tree, why="the record names none")
@@ -671,6 +681,18 @@ def diff(roots, word, *, session, alive=None):
                     "gate": "agentik session gate run %s --check" % shlex.quote(tree)
                     if ready else None})
     return run["id"], out
+
+
+def _unread(roots, name, w):
+    """Why the worktree of run `name`, its record `w`, is not read, in `write.lost`'s words;
+    None where it is still the one the lane made."""
+    from apilane import write as _write
+    rec = known(roots, name, w)
+    why = _write.same(rec)
+    if not why:
+        return None
+    ours = rec.get(_write.IDENT) is None or _write._ours(rec[_write.IDENT])
+    return "%s. %s" % (why, _write.hands_off(rec, ours))
 
 
 def _settles(roots):

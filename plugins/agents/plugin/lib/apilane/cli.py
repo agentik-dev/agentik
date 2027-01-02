@@ -1378,8 +1378,9 @@ def watch(roots, word, since, session, as_json, parts, stdout, err):
 
 def show_diff(roots, word, session, as_json, stdout, err):
     """`fanout diff` (al19 D1): 0 with each writing shard's diff, 1 where a shard's commit is not
-    ok (each shard still listed where another committed, al20 review 2 B2), 2 where no run or no
-    writing shard is named or git cannot diff."""
+    ok or its worktree is not the lane's and was not read (each shard still listed where another
+    committed, al20 review 2 B2), 2 where no run or no writing shard is named or git cannot
+    diff."""
     from apilane import messages, runs
     try:
         fid, shards = runs.diff(roots, word, session=session)
@@ -1388,7 +1389,7 @@ def show_diff(roots, word, session, as_json, stdout, err):
             fanout_error(stdout, e.code, e.fields)
         err(messages.say(e.code, **e.fields))
         return 1 if e.code == "diff.commit" else 2
-    rc = 0 if all(s["commit"] == "ok" for s in shards) else 1
+    rc = 0 if all(s["commit"] == "ok" and not s.get("unread") for s in shards) else 1
     if as_json:
         stdout.write(json.dumps({"schema": RUNS_SCHEMA, "ok": True, "tool": "agents", "id": fid,
                                  "shards": shards}) + "\n")
@@ -1397,11 +1398,16 @@ def show_diff(roots, word, session, as_json, stdout, err):
             stdout.write("%s %s (%s): %s, branch %s, %s..%s, state %s, commit %s\n" % (
                 fid, s["label"], s["type"], s["worktree"], s["branch"], str(s["base"])[:12],
                 str(s["head"])[:12], s["state"], s["commit"]))
+            if s.get("unread"):
+                stdout.write(messages.say("write.unread", worktree=s["worktree"],
+                                          why=s["unread"]) + "\n")
             for line in s["stat"]:
                 stdout.write(line + "\n")
             if s["inspect_before_check"]:
                 stdout.write("inspect_before_check: %s\n" % ", ".join(s["inspect_before_check"]))
-            if s["commit"] != "ok":
+            if s.get("unread"):
+                why = "none: the shard's worktree was not read, so nothing of it is offered to check"
+            elif s["commit"] != "ok":
                 why = ("none: the shard's commit is %s, not ok; nothing of it was committed to "
                        "check" % s["commit"])
             else:

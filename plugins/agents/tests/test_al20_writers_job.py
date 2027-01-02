@@ -443,6 +443,12 @@ class FifoTest(Writers):
 # -- 11: fanout diff and the README -------------------------------------------------------------
 
 class DiffTest(Writers):
+    def fan(self, job, **kw):
+        """The job's folder made first, as the launcher makes it, so the lane keeps each
+        worktree's identity there and `fanout diff` reads the worktree (review 7)."""
+        RUNS.make(self.roots, job.id)
+        return Writers.fan(self, job, **kw)
+
     def plant(self, fid, shards):
         d = os.path.join(self.roots.state, "fanouts", fid)
         os.makedirs(d, exist_ok=True)

@@ -295,6 +295,59 @@ class MovedTest(Planted, al25.Resume):
         self.unmarked(tree)
 
 
+# -- the fix of review 7, 3: `fanout diff` ----------------------------------------------------------
+
+class DiffTest(Planted, al25.Resume):
+    """Job c1, lost, both helpers committed: `fanout diff` reads each one's worktree."""
+
+    def diff(self, *words):
+        out, err = io.StringIO(), io.StringIO()
+        rc = CLI.main(["fanout", "diff", "c1", *words], roots=self.roots, stdout=out, stderr=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_an_honest_worktree_is_diffed_byte_for_byte_as_before(self):
+        self.first()
+        for words in ((), ("--json",)):
+            got = self.diff(*words)
+            with mock.patch.object(W, "same", return_value=None):
+                self.assertEqual(got, self.diff(*words))
+            self.assertEqual(got[0], 0, got)
+            self.assertNotIn("not read", got[1])
+            self.assertIn("b.txt", got[1])
+
+    def refused(self, tree, why):
+        rc, out, err = self.diff()
+        self.assertEqual((rc, err), (1, ""))
+        self.assertIn("fixed.txt", out)                             # the next shard goes on
+        self.assertIn("gate: agentik session gate run %s --check\n" % self.trees[1], out)
+        self.assertIn("worktree left: %s; not read: %s" % (tree, why), out)
+        self.assertIn("Run no git in that folder", out)
+        self.assertEqual(out.count("gate: agentik session gate run"), 1)
+        self.assertNotIn("b.txt", out)
+        rc, out, err = self.diff("--json")
+        self.assertEqual((rc, err), (1, ""))
+        s1, s2 = json.loads(out)["shards"]
+        self.assertNotIn("unread", s1)
+        self.assertEqual((s1["files"], s1["ready"]), (["fixed.txt"], True))
+        self.assertEqual((s2["files"], s2["stat"], s2["ready"], s2["gate"]), ([], [], False, None))
+        self.assertIn(why, s2["unread"])
+        self.assertNotIn("registration_id", out)
+        if hasattr(self, "mark"):
+            self.unmarked(tree, control=False)
+        return s2
+
+    def test_a_planted_repository_at_a_worktrees_path_is_not_diffed(self):
+        self.first()
+        self.swap(self.trees[2])
+        self.refused(self.trees[2], "the worktree's top folder")
+        self.unmarked(self.trees[2])
+
+    def test_a_run_of_an_older_lane_is_not_diffed(self):
+        self.first()
+        os.remove(RUNS.tree_at(self.roots, "c1-02"))
+        self.refused(self.trees[2], W.NO_RECORD)
+
+
 # -- item 5: the trial --------------------------------------------------------------------------------
 
 class TrialTest(Planted, al23.Several):
