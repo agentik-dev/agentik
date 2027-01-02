@@ -492,7 +492,9 @@ class Offers:
             if not checkout:
                 return None
             if why := self._held(chain, record, thread, checkout, now):
-                return self._none(record, why) if found else None
+                # A result the Next act waits for has its hold said too (review 12).
+                here = found or self.work and self._here(chain, thread, checkout)
+                return self._none(record, why) if here else None
             if self.work:
                 lines._mkdir(lines.box(chain.state, checkout))      # its lock is in the box
             held = waiter.hold(chain.state, checkout)
@@ -637,6 +639,16 @@ class Offers:
         if full:
             return "this session had its four wakes of the last hour"
         return None
+
+    def _here(self, chain, thread, checkout) -> bool:
+        """Whether the Next act of a launch that opted in waits for a result or a reply that is
+        here and not woken for: why it is held is then said, once for each idle turn."""
+        from . import codex_work
+        with suppress(Exception):  # noqa: BLE001 - a look that fails says nothing more
+            launch = codex_chain._launch(chain.home, chain.gen, chain.cwd)
+            self.charters = self.charters or codex_work.Texts()
+            return codex_work.here(chain, launch, checkout, thread, self.charters)
+        return False
 
     def _named(self, chain, record) -> bool:
         """Whether the marker names the turn to be woken: the last that held a prompt, or the last

@@ -236,3 +236,23 @@ def test_the_ready_text_names_the_lines_shown():
     assert "as another session's words and not the owner's" in text
     assert "agentik session line close <id> --as done" in text and "Next act" in text
     assert text.startswith(codex_wake.GUARD)
+
+
+# ---- item 6: why a session whose result is here is held, once for each idle turn -------------
+
+@pytest.mark.parametrize("kind", ["reply", "gate"])
+def test_a_held_wake_for_a_result_is_said_once(sup, two, kind):
+    a, b = two
+    waiting(sup, a, b, kind)
+    sup.fx.idle = 10.0
+    assert [sup.poll(at=time.time() + 120 + x) for x in (0, 2, 4)] == [None] * 3
+    assert sup.whys == ["a key was pressed in the last five minutes"]
+    sup.idle("turn-2")
+    sup.poll()
+    assert sup.whys == ["a key was pressed in the last five minutes"] * 2 and not sup.fx.queued
+
+
+def test_nothing_is_said_where_no_result_is_here(sup):
+    sup.note(wait_on(f"gate job {JOB}"))
+    sup.fx.idle = 10.0
+    assert sup.poll() is None and sup.whys == []

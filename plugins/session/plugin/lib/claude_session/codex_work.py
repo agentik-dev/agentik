@@ -281,6 +281,14 @@ def reply(state, checkout, name) -> str | None:
     return None
 
 
+def here(chain, launch, checkout, thread, read) -> bool:
+    """Whether the Next act waits for an event of stage 2 that is here and not woken for."""
+    line = act(chain.cwd, launch.get("charter_dir"), own(chain.home, launch, thread, read), read)
+    name = named(line)
+    return bool(name) and name not in waiter.used(chain.state, checkout, thread) \
+        and arrived(chain.state, checkout, name)
+
+
 def _answered(state, checkout, reply) -> bool:
     """By the closed line itself, in the box of the checkout that closed it, which sent `reply`."""
     lid = reply["closes"]
