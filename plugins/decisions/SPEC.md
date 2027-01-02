@@ -35,6 +35,10 @@ tag-manual: manual
 - 15.18 `decisions.recover` MUST finish the batch's draft clean-up after a crash after the commit marker.
 - 15.19 `decisions.recover` MUST leave every ledger of a batch either all as before or all as accepted after a kill at any point of `accept`.
 - 19.1 `agentik decisions accept` and `agentik decisions render --repair` MUST refuse, before they prompt, a terminal that is not a person's terminal session, a terminal multiplexer, `screen` or an editor's terminal panel among them, even when no agent process is attached to it.
+- 20.1 `commit_texts` MUST leave each target, when a replacement fails while the process lives, whole with its previous bytes, whole with its new bytes or, with a journal, missing with its new bytes in the journal's temp file.
+- 20.2 `commit_texts` MUST raise a `PartWritten` that names each target that holds its new bytes or is missing, and the kept copy of its previous bytes, when its rollback cannot restore every target.
+- 20.3 A caller of `commit_texts` MUST NOT say of a `PartWritten` that nothing was written.
+- 20.4 `commit_texts` with a journal MUST keep the journal and its temp files when its rollback cannot restore every target, so that `render --repair` completes the write.
 
 ### Health checks
 - 16.1 `agentik decisions doctor` MUST read the repository's role from its block-YAML `.claude/agentik/config.yaml` with no import of the harness.
