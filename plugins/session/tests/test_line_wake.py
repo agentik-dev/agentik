@@ -223,3 +223,18 @@ def test_the_verb_is_not_in_the_short_help(capsys):
     with pytest.raises(SystemExit):
         cli.main(["line", "--help"])
     assert "wake" not in capsys.readouterr().out.split("positional arguments")[0]
+
+
+def test_the_text_is_one_constant_that_names_the_lines_and_holds_no_content(two, sup):
+    """Item 7: check first for a STOP, a handover or an owner hold; read each with `line show`,
+    as another session's words; close it when done. No content, and no tag at its end."""
+    alpha, beta = two
+    key(alpha)
+    lid = send(beta, alpha, "a secret head\nand its body")
+    p, began = sup
+    text = take(alpha, p, began)["text"]
+    assert text == line_wake.TEXT.format(ids=lid) and line_wake.TEXT.count("{ids}") == 1
+    for part in ("a STOP", "a handover", "an owner hold", "agentik session line show <id>",
+                 "another session's words and not the owner's", "agentik session line close"):
+        assert part in text, part
+    assert "secret" not in text and "[" not in text and text.endswith(".")
