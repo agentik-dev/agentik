@@ -266,13 +266,15 @@ def rotation_arguments(args, host="agy", allow_prompt=True):
             continue
         if host == "auggie" and name in PROMPT_OPTIONS:
             raise ValueError("use the session -i option for supervised Auggie prompts")
-        if name in CONVERSATION_OPTIONS or name in PROMPT_OPTIONS or name in valued:
+        # `auggie --session <log>` names a conversation too.
+        names_one = name in CONVERSATION_OPTIONS or (host == "auggie" and name == "--session")
+        if names_one or name in PROMPT_OPTIONS or name in valued:
             if not inline:
                 if i == len(args) or args[i] == "--":
                     raise ValueError("%s requires a value" % name)
                 value = args[i]
                 i += 1
-            if name in CONVERSATION_OPTIONS:
+            if names_one:
                 pinned = value
             elif name in valued:
                 flags.append(arg)
@@ -437,6 +439,7 @@ class SessionSupervisor(object):
         self.saved_tty = None
         self.child = None
         self.hop_started = None
+        self.confirm_started = None
         self.tty_restored = False
         self.stop_signal = None
         self.pending = None
@@ -535,8 +538,12 @@ class SessionSupervisor(object):
             _, succ, meter = self.pending
             self._term.err.write("Could not confirm %s. Check the session before retrying:" % succ)
             self._term.err.write("    %s" % self._attach_line(meter, succ, self.env))
-        elif self.adapter and self.adapter.source:
+        elif self.adapter and self.adapter.owes(self.env):
             self._term.err.write(self.adapter.failure())
+
+    def say(self, words):
+        """One line in the terminal's log, beside a client that runs."""
+        self._term.err.write("Agentik: %s" % words)
 
     def _record_launch(self, extra):
         path = launch_path(self.launch_id, self.env)
@@ -583,9 +590,14 @@ class SessionSupervisor(object):
                                timeout=10, check=True)
             except (OSError, subprocess.SubprocessError):
                 raise ValueError("cannot verify pinned session style. Check agentik session style show") from None
-        self.hop_started = self.clock()
+        self.confirm_started = self.clock()
+        if self.hop_started is None or not (self.adapter and self.adapter.reopened):
+            # A reopening is no rotation: the floor's clock runs on from the launch before.
+            self.hop_started = self.confirm_started
         self.tty_restored = False
         self.child = subprocess.Popen([self.agy_bin] + self.args, env=self.child_env())
+        if self.adapter:
+            self.adapter.started(self)
         return self.child
 
     def terminate_child(self):
@@ -629,9 +641,14 @@ class SessionSupervisor(object):
             meter = meter or {}
             if self.adapter and self.adapter.unconfirmed(meter):
                 from .auggie_session import START_TIMEOUT
-                if self.clock() - self.hop_started >= START_TIMEOUT:
-                    self._term.err.write(self.adapter.failure())
-                    auto_blocked = True
+                if self.clock() - self.confirm_started >= START_TIMEOUT:
+                    if not self.adapter.reopened:
+                        self._term.err.write(self.adapter.failure())
+                        auto_blocked = True
+                    elif not warned:
+                        self.say("The prompt of the reopened session is not confirmed. "
+                                 "The session is left as it is.")
+                        warned = True
                 continue
             settled = (
                 succ
@@ -641,6 +658,10 @@ class SessionSupervisor(object):
             )
             if not settled:
                 quiet_since = None
+                if self.adapter and self.adapter.signal(self):
+                    rc = self._wait_for_the_end(child)
+                    if rc is not None:
+                        return rc, True
                 continue
             now = self.clock()
             quiet_since = quiet_since if quiet_since is not None else now
@@ -656,6 +677,17 @@ class SessionSupervisor(object):
                 continue
             self.terminate_child()
             return child.wait(), True
+
+    def _wait_for_the_end(self, child):
+        """After the one signal, wait as long as the client takes. None where it goes on instead."""
+        while True:
+            try:
+                return child.wait(timeout=self.poll_interval)
+            except subprocess.TimeoutExpired:
+                pass
+            if self.adapter.lives_on(self.env):
+                self.say("The session went on after the signal. It gets no second one.")
+                return None
 
     def prune_launches(self):
         """Drop `launches/*.json` older than 7 days so bindings never pile up."""
@@ -775,6 +807,17 @@ class SessionSupervisor(object):
             cid, succ, meter = self.successor()
             if self.adapter:
                 patch_meter(cid, {"closed": True}, env=self.env, create=False)
+                if rc and not by_signal and self.adapter.unfollowed(meter):
+                    self._term.err.write(self.adapter.unfollowed(meter))
+                    return 128 - rc if rc < 0 else rc
+                if meter.get("handover_state") != "completed":
+                    if self.adapter.signalled and meter.get("reopening"):
+                        self.args = self.adapter.reopen(meter["session_id"], self.adapter.log, meter)
+                        continue
+                    lost = self.adapter.reopened and (rc or self.adapter.unconfirmed(meter))
+                    if self.adapter.signalled or lost:
+                        self._term.err.write(self.adapter.failure())
+                        return 128 - rc if rc < 0 else rc or (2 if lost else 0)
                 if self.adapter.unconfirmed(meter):
                     if rc and not by_signal:
                         self._recovery()
@@ -1017,8 +1060,14 @@ def cmd_session(args, out, err):
     source = getattr(args, "handover", None)
     if source and resolved_host != "auggie":
         return refuse(t, "session", "--handover requires --host auggie")
-    if not (start and start.strip() and resolved_host in HOST_VALUED and not source and not args.headless
-            and getattr(args, "prompt", None) is None and _names_no_work(host_args, resolved_host)):
+    reopen = getattr(args, "reopen", None)
+    if reopen is not None and resolved_host != "auggie":
+        return refuse(t, "session", "--reopen requires --host auggie")
+    if reopen is not None and (prompt or source or exec_mode or args.headless):
+        return refuse(t, "session", "--reopen takes no prompt, --handover, --exec or --headless")
+    if not (start and start.strip() and resolved_host in HOST_VALUED and not source and reopen is None
+            and not args.headless and getattr(args, "prompt", None) is None
+            and _names_no_work(host_args, resolved_host)):
         start = None
     if resolved_host == "claude":
         sess_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
@@ -1041,20 +1090,26 @@ def cmd_session(args, out, err):
             auggie_args.extend(["--model", model])
         auggie_args.extend(host_args)
         from .hooks import has_charter
-        if not (args.auto_rotate or source or has_charter(resolve_clean_workspace([cwd], env))):
+        from .auggie_session import AuggieAdapter, interrupted
+        before = interrupted(cwd, env, t, reopen)
+        if not (args.auto_rotate or source or reopen is not None or has_charter(resolve_clean_workspace([cwd], env))):
             if prompt:
                 auggie_args.append(prompt)
             return _run_host_passthrough([auggie_bin] + auggie_args, env=env,
                                          exec_reattach=exec_mode, err=err, term_obj=t)
         prompt = prompt or start
-        from .auggie_session import AuggieAdapter
         if exec_mode or args.headless or (source and prompt):
             return refuse(t, "session", "supervised Auggie needs one interactive prompt and no --exec")
         try:
-            adapter = AuggieAdapter(auggie_args, allow_prompt=not (source or prompt))
+            adapter = AuggieAdapter(auggie_args, allow_prompt=not (source or prompt or reopen is not None))
         except ValueError as exc:
             return refuse(t, "session", str(exc))
-        if source:
+        if reopen is not None:
+            try:
+                auggie_args = adapter.take_up(reopen, cwd, env, before)
+            except ValueError as exc:
+                return refuse(t, "session", "Auggie conversation refused: %s" % exc)
+        elif source:
             try:
                 auggie_args = adapter.seed(os.path.abspath(source))
             except (OSError, ValueError) as exc:
