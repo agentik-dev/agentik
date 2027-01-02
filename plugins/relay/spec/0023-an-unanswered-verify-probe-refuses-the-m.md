@@ -1,9 +1,10 @@
 ---
 spec: 23
 title: An unanswered verify probe refuses the merge, and a signal ends the load wait
-status: proposed
+status: accepted
 area: The gate
 date: 2027-01-01
+source: hq ruling of 2027-01-01 on rows 282 and 283, after the release that holds their code (hq ADRs 173, 175)
 ---
 # Spec record 23: An unanswered verify probe refuses the merge, and a signal ends the load wait
 

@@ -67,7 +67,6 @@ tag-manual: manual
 - 10.4 `gate.Run` MUST read a verify line cut at its limit red with the reason `verify-cut` (`relay.VerifyCut`) and the detail `verify cut at <n> s`.
 - 15.1 `relay.Decide` MUST return `FailedResult` with `StreamError` for a gathered gate with no `Unrun` cause when the child's result was missing or its `is_error` was true.
 - 15.2 `relay.Decide` MUST return `GreenResult` only when the child made a commit, its tree is clean, and the verify check's status is one that `passes` accepts.
-- 15.3 `verifyLine` MUST resolve the queue's `verify: auto` to `make check` when `make -n check` exits 0 in the repo root.
 - 15.4 `verify` in `internal/gate/gate.go` MUST mark a verify line cut at its limit `CheckRed`, whatever the line's exit on main.
 - 15.5 `verify` in `internal/gate/gate.go` MUST mark a failing verify line `CheckSameAsMain` when its exit and last line equal its baseline's on main.
 - 15.6 `passes` MUST accept `CheckSameAsMain` as a pass.
@@ -81,6 +80,9 @@ tag-manual: manual
 - 15.14 `pauseFor` MUST set the wake of a limit that names no reset to the hit plus `FallbackWait` (30 minutes).
 - 15.15 `relay.NightStep` MUST move a `NightPaused` run to `NightRunning` on `OnWake`.
 - 15.16 `ResumeBlock` MUST list the commits since the cut and the uncommitted paths and end with `resumeSentence`, which tells the child to continue from the first act its commits do not cover.
+- 23.1 `verifyLine` MUST resolve the queue's `verify: auto` to `make check` when its dry run of `make check` in the repo root exits 0, to no verify line only where the root holds no makefile or make says in the C locale that it has no rule for the target `check` itself, and to an error that names the exit and make's last line in every other case.
+- 23.2 `MergeIfGreen` MUST refuse the merge, naming the reason, when the probe that resolves `verify: auto` gave an error.
+- 23.3 `agentik-relay plan`, `gate` and `run` MUST end a measured line's wait for the machine's load on SIGTERM, SIGINT or SIGHUP, exit 1 naming the signal and start no measured line after it.
 
 ### The guards
 - 8.1 `hooks.segments` MUST read each Bash command through `treeSegments`, which parses it with `mvdan.cc/sh/v3/syntax` under each grammar of `dialects` (`syntax.LangBash` and `syntax.LangZsh`).

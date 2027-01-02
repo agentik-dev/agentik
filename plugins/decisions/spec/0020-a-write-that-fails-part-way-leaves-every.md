@@ -1,9 +1,10 @@
 ---
 spec: 20
 title: A write that fails part-way leaves every file whole
-status: proposed
+status: accepted
 area: Batch acceptance
 date: 2027-01-01
+source: hq ruling of 2027-01-01 on rows 282 and 283, after the release that holds their code (hq ADRs 173, 175)
 ---
 # Spec record 20: A write that fails part-way leaves every file whole
 
