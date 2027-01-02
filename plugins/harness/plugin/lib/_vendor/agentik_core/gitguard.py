@@ -262,6 +262,8 @@ def identity_read(root, env, timeout):
     base = os.environ if env is None else env
     run_env = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS}
     run_env["LC_ALL"] = "C"
+    # A git before 2.44 refuses `--no-lazy-fetch` (129) and ignores the variable.
+    run_env["GIT_NO_LAZY_FETCH"] = "1"
     cwd = root
     expected = None
     selection = []
@@ -289,7 +291,7 @@ def identity_read(root, env, timeout):
         if expected is not None:
             # The checkout's own .git does not count as an enclosing repository.
             _, check_bare = _context(root, real, expected)
-    cmd = ["git", "--no-optional-locks", "-C", cwd, "--no-lazy-fetch",
+    cmd = ["git", "--no-optional-locks", "-C", cwd,
            "-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false",
            "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
            "-c", "log.showSignature=false", *selection, "rev-parse"]
