@@ -151,9 +151,9 @@ def _work(launch, work):
 
 
 def bounded(launch) -> bool:
-    """Whether the wakes for lines and results have four an hour. An unattended chain has no
-    person at it, so Session ADR 28 sets it no limit (design/71 section 5); ready work keeps its
-    own (`codex_work.Count.why_not`)."""
+    """n880: whether the chain's wakes for lines and results have four an hour. An unattended
+    chain has no person at it, so Session ADR 28 sets it no limit (design/71 section 5); ready
+    work keeps its own (`codex_work.Count.why_not`). The one place where such a limit would go."""
     return launch.get("unattended") is not True
 
 
@@ -523,12 +523,15 @@ class Offers:
             sent.update(ids=ids, at=now, checkout=checkout)
             if stage > 1:
                 sent["stage"] = stage
-            # The offer and its events are recorded first: one not recorded is not sent.
-            if work is not None:
-                try:
+            # The offer and its events are recorded first: one not recorded is not sent. COUNT
+            # in the chain's folder holds the hour's wakes of every launch (n880).
+            try:
+                if work is not None:
                     work.count.spend(stage, now)
-                except OSError:
-                    return self._none(record, "it cannot be recorded")
+                else:
+                    codex_work.stamp(chain.home, self.issued, now)
+            except (OSError, ValueError, RecursionError):
+                return self._none(record, "it cannot be recorded")
             if not waiter.record(chain.state, checkout, thread, now, ids, here):
                 return self._none(record, "it cannot be recorded")
             try:
@@ -582,7 +585,7 @@ class Offers:
         and spends the marker after: named before this look, it is seen here; named after it, the
         spending is later still and takes that marker, with the lock or without it, so the wake
         is not offered, or is refused."""
-        from . import waiter
+        from . import codex_work, waiter
         last, asked = record.last, record.asked
         if not enabled(chain.env, chain.cwd):
             return "wake.codex is off or cannot be read"
@@ -607,8 +610,8 @@ class Offers:
             return "the terminal cannot be asked when a key was last pressed"
         if quiet < QUIET:
             return "a key was pressed in the last five minutes"
-        if bounded(_launch(chain)) and waiter._spent(
-                waiter._wakes(chain.state, checkout, thread)["at"], now):
+        if bounded(_launch(chain)) and codex_work.spent(
+                chain.home, waiter._wakes(chain.state, checkout, thread)["at"], now):
             return "this session had its four wakes of the last hour"
         return None
 

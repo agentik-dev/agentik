@@ -403,6 +403,26 @@ def _stamp(d, stage, now):
     d["at"] = [[at, s] for at, s in d["at"] if abs(now - at) < waiter.HOUR][-15:] + [[now, stage]]
 
 
+def spent(home, at, now) -> bool:
+    """n880: whether the chain had its four wakes of the last hour. COUNT in the chain's folder
+    keeps them for every launch, opted in to --wake-work or not, so a respawn and a supervisor
+    started again go on counting. `at` is the thread's own record in `wakes/`, a part of the
+    same count, read so that the wakes kept before COUNT held them count too. Raises where
+    COUNT cannot be read."""
+    held = codex_wake.read_json(home / COUNT)
+    kept = [v for v, _ in _whole(held)["at"]] if held is not None else []
+    return waiter._spent(kept + [v for v in at if v not in kept], now)
+
+
+def stamp(home, issued, now):
+    """A wake of a launch that did not opt in: kept in COUNT as a launch that did keeps it, a
+    wake of stage 1. Raises OSError or ValueError where it cannot be."""
+    held = codex_wake.read_json(home / COUNT)
+    d = _whole(held) if held is not None else _fresh(issued)
+    _stamp(d, 1, now)
+    store.write_private(home / COUNT, json.dumps(d))
+
+
 def _digest(act):
     return act and hashlib.sha256(act.encode("utf-8", "surrogatepass")).hexdigest()
 

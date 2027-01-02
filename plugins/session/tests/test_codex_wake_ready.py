@@ -351,10 +351,13 @@ def test_four_waiting_lines_hold_ready_work_and_no_line_after_them(sup, two):
         sup.end(sup.t0 + (n + 2) * MIN + 4)
     f = waiter._wakes_file(state(), str(a.resolve()), T1)
     f.write_text(json.dumps({"session": T1, "at": [], "ids": sorted(used(a))}))
-    assert "four wakes" in sup.poll(at=sup.t0 + 50 * MIN)    # the fifth would be stage 3's
+    assert sup.poll(at=sup.t0 + 50 * MIN) is None            # the fifth would be stage 3's
     assert len(sup.fx.queued) == 4
-    send(b, a, "one more word")                              # ADR 28's own count is stage 1's
-    assert "waiting line" in sup.poll(at=sup.t0 + 51 * MIN)
+    # n880: the chain's count is the one for lines too, whatever the thread's record says.
+    send(b, a, "one more word")
+    assert sup.poll(at=sup.t0 + 51 * MIN) is None and len(sup.fx.queued) == 4
+    assert "four wakes" in sup.whys[-1]
+    assert "waiting line" in sup.poll(at=sup.t0 + 63 * MIN)
 
 
 def test_the_ninth_wake_in_a_launch_waits_for_the_owner(sup):
