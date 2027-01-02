@@ -207,6 +207,7 @@ HOLD_MAX = 1200                         # a guard's hold of one entry, at most (
 GUARDS = ("load", "pressure", "disk")
 GRANT_ENV = ("AGENTIK_CPUS", "AGENTIK_MEM_MB", "GOMAXPROCS")   # B5; no digest counts them
 TIME_FACTOR = "AGENTIK_TEST_TIME_FACTOR"    # a test's own bounds, lengthened (row 236)
+FACTOR_CALM, FACTOR_LOADED = 3, 4       # the gate's factor at or under the ceiling, and over it
 HOLDS = "holds.json"                    # the runner's word on what holds each entry, since when
 FLAKE, NOT_RERUN = "load", "load, not rerun"
 GROUP_LOOKS, GROUP_LOOK = 40, 0.05      # the looks for a job's group to be gone, and between them
@@ -2174,6 +2175,8 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
         else:
             result.update({"flake": FLAKE, "rerun": rerun["id"]})
     result.update(_marks(e))
+    if isinstance(e.get("time_factor"), dict):       # row 236, item 1: the factor and the load
+        result["time_factor"] = e["time_factor"]
     _target_read(fx, e)                               # the last git call before the result
     _write_private(result_path(root, gid), json.dumps(result, indent=1) + "\n")
     if flake:                                         # its line waits for the rerun's (F3)
@@ -2652,6 +2655,32 @@ def grant_env(e: dict) -> dict:
     return env
 
 
+def time_factor(e: dict, ceiling) -> dict | None:
+    """Row 236, item 1: the test time factor of a check's job (`_check_like`), read at its
+    start: the one its caller set, which stands, else `FACTOR_CALM` where the judged load
+    (`e["load_judged"]`) is at or under `ceiling` and `FACTOR_LOADED` over it or where the
+    load was not read. {"value", "load", "ceiling", "set"}, `set` "caller" or "gate"; None
+    for any other job, which gets no factor. The factor lengthens a test's own bounds alone,
+    so no proof compares it (`land.env_digest`)."""
+    if not _check_like(e.get("command")):
+        return None
+    judged = e.get("load_judged") if _number(e.get("load_judged")) else None
+    top = ceiling if _number(ceiling) else None
+    held = e.get("env") if isinstance(e.get("env"), dict) else {}
+    if isinstance(held.get(TIME_FACTOR), str):
+        return {"value": held[TIME_FACTOR], "load": judged, "ceiling": top, "set": "caller"}
+    calm = judged is not None and top is not None and judged <= top
+    return {"value": FACTOR_CALM if calm else FACTOR_LOADED, "load": judged, "ceiling": top,
+            "set": "gate"}
+
+
+def _factor_line(tf: dict) -> str:
+    """The job log's line of `time_factor`'s answer."""
+    load = "not read" if tf["load"] is None else tf["load"]
+    return (f"{TIME_FACTOR}={tf['value']}, set by the {tf['set']}: judged load {load}, "
+            f"ceiling {tf['ceiling']}")
+
+
 def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
     """Spawn one entry into the set. Its id goes to runner.json first, its `pgid` null until
     the spawn answers, so a runner that dies in between leaves the entry named and the next
@@ -2693,11 +2722,19 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
     started = fx.now()
     q = e.get("queued")
     e["waited"] = round(max(0.0, started - q), 1) if _number(q) and _number(started) else None
+    ceiling = _ceiling(cfg, fx)
+    tf = time_factor(e, ceiling)                                          # row 236, item 1
+    env = grant_env(e)
+    if tf is not None:
+        e["time_factor"] = tf
+        env[TIME_FACTOR] = str(tf["value"])
     with _open_log(d / "log") as log:
         log.write(f"gate {gid}: {e['repo']}: {shlex.join(e['command'])}\n".encode())
+        if tf is not None:
+            log.write(f"gate {gid}: {_factor_line(tf)}\n".encode())
         log.flush()
         try:
-            p = fx.popen(e["command"], cwd=commit[2] if commit else e["repo"], env=grant_env(e),
+            p = fx.popen(e["command"], cwd=commit[2] if commit else e["repo"], env=env,
                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True, close_fds=True)
         except (OSError, ValueError, subprocess.SubprocessError) as err:
@@ -2709,7 +2746,7 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
         return
     # hw5 F3: what a flake's second test reads, kept on the entry in memory: the ceiling at
     # the start, and every job that ran beside it, at its start or after.
-    e["ceiling"] = _ceiling(cfg, fx)
+    e["ceiling"] = ceiling
     e["alongside"] = list(e["beside"])
     for c in s.running:
         c.e.setdefault("alongside", []).append(gid)
