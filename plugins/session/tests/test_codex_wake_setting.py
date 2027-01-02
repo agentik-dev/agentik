@@ -27,9 +27,10 @@ def on(box):
 
 def test_shipped_off_in_every_profile(box):
     defaults, profiles = resolver.load_profiles({"HOME": "/nonexistent"})
-    assert defaults["wake"] == {"codex": "off"} and defaults["lines"] == {"wake": "on"}
+    assert defaults["wake"] == {"codex": "off", "auggie": "off"} and defaults["lines"] == {"wake": "on"}
     assert not codex_wake.enabled(box["env"], str(box["crate"]))
     assert plug._choices("wake.codex", None) == ["on", "off"] and plug.SUMMARIES["wake.codex"]
+    assert plug._choices("wake.auggie", None) == ["on", "off"] and plug.SUMMARIES["wake.auggie"]
 
 
 def test_off_the_launch_does_not_opt_in(box):

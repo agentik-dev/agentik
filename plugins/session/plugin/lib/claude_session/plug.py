@@ -72,6 +72,7 @@ SUMMARIES = {
     "helpers.heavy_read": "The tellings of the tree's log read clean; from 20, a listed run is refused.",
     "lines.wake": "Whether a line wakes an idle session by itself, at most four times an hour: on or off.",
     "wake.codex": "Whether a waiting line wakes an idle Codex session of an opted-in launch: on or off.",
+    "wake.auggie": "Whether a waiting line wakes an idle Auggie session of a supervised launch: on or off.",
     "launch.back": "The points of the context ceiling a hand-back costs, for a kind with under ten measured.",
     "launch.narrow.points": "The room after a launch under which it is narrow and must fit a wait.",
     "launch.narrow.alone": "The minutes a narrow launch may take when no helper is out, or every one out is overdue.",
@@ -540,7 +541,7 @@ def _choices(key, f) -> list | None:
         return list(resolver.POSTURES)
     if key == "helpers.wait":
         return list(resolver.HELPER_WAITS)
-    if key in ("lines.wake", "wake.codex"):
+    if key in ("lines.wake", "wake.codex", "wake.auggie"):
         return list(resolver.LINES_WAKES)
     if key == "permission_mode":
         return list(sessionconfig.PERMISSION_MODES)
