@@ -601,9 +601,33 @@ def _held_words(held):
     return ("its client in %s is still ending" if held[1] else "another session of it lives in %s") % held[0]
 
 
-def interrupted(cwd, env, term, chosen=None):
+def _last_purpose(conversation, env):
+    """What the newest record of this conversation was reopened for, or None."""
+    root, newest = os.path.join(state_dir(env), "sessions"), (0, None)
+    try:
+        names = [name for name in os.listdir(root) if name.startswith("auggie-")]
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(root, name, "meter.json")
+        doc = auggie_meter.read_snapshot(path)
+        if doc.get("session_id") != conversation:
+            continue
+        try:
+            at = os.stat(path).st_mtime
+        except OSError:
+            continue
+        mark = doc.get("reopening") if isinstance(doc.get("reopening"), dict) else {}
+        if at >= newest[0]:
+            newest = at, mark.get("purpose") or doc.get("purpose")
+    return newest[1]
+
+
+def interrupted(cwd, env, term, chosen=None, session_bin=None):
     """Name once each conversation of this checkout whose supervisor ended between its signal and the
-    next start. Returns the records of `chosen`, which this launch takes up and so does not name."""
+    next start. Returns the records of `chosen`, which this launch takes up and so does not name.
+    A wake that a record of this checkout, or of `chosen`, names and whose supervisor has ended is
+    given back (design/73, section 7)."""
     here, root, mine = os.path.realpath(cwd), os.path.join(state_dir(env), "sessions"), []
     here = find_git_top(here) or here
     try:
@@ -614,6 +638,12 @@ def interrupted(cwd, env, term, chosen=None):
         path = os.path.join(root, key, "meter.json")
         doc = auggie_meter.read_snapshot(path)
         mark, folder, sid = doc.get("reopening"), doc.get("workspace"), doc.get("session_id")
+        place = folder if isinstance(folder, str) else doc.get("folder")
+        if (isinstance(doc.get("wake"), dict) and (
+                sid == chosen and chosen is not None
+                or isinstance(place, str) and (find_git_top(place) or place) == here)
+                and not _lives(doc, "supervisor", path)):
+            give_back_named(session_bin, [key], env)
         if (not isinstance(mark, dict) or not mark.get("signalled_at") or not isinstance(folder, str)
                 or not valid_conversation_id(sid) or (find_git_top(folder) or folder) != here
                 or _lives(doc, "supervisor", path)):
@@ -714,7 +744,11 @@ class AuggieAdapter:
         if held:
             raise ValueError(_held_words(held) + (
                 ". The same line may be typed again later" if held[1] else ""))
-        args = self.reopen(conversation, log.path)
+        if _last_purpose(conversation, env) == "message":
+            # Its last reopening showed a message: the conversation goes on with no text of ours.
+            args = self.reopen(conversation, log.path, purpose="message", text=None)
+        else:
+            args = self.reopen(conversation, log.path)
         # Until its first event binds the workspace, this names the folder of the record.
         self.carried["folder"] = os.path.realpath(cwd)
         self.before = list(before)

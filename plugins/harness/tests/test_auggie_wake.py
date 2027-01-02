@@ -392,6 +392,59 @@ def load_tests(loader, tests, pattern):
     """The tests of this file alone: the cases it borrows from part A's file run there."""
     import unittest
     suite = unittest.TestSuite()
-    for case in (PurposeTest, WakeLookTest, WakeRunTest):
+    for case in (PurposeTest, WakeLookTest, WakeRunTest, WakeGivenBackTest):
         suite.addTests(case(name) for name in sorted(vars(case)) if name.startswith("test"))
     return suite
+
+
+class WakeGivenBackTest(WakeRunTest):
+    """Item 4: `--reopen` after a message's reopening, and a wake whose supervisor has ended."""
+
+    def record(self, name, **fields):
+        doc = dict(session_id=SID, workspace=os.path.realpath(self.repo), supervisor_pid="999999999")
+        patch_meter("auggie-" + name, dict(doc, **fields), env=os.environ)
+
+    def test_reopen_after_a_message_sends_no_handover_request(self):
+        reopen_idle(self, "on")
+        self.record("old", purpose="message", closed=True)
+        _auggie_host.write_log(self.home, os.getcwd(), 5)
+        os.environ["TEST_PLAN"] = json.dumps([{"prompt": False, "total": 5, "lives": 0}])
+        code, _, err = self.run_cli("session", "--host", "auggie", "--reopen", SID)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.starts()[0]["args"], ["--session", self.log_path()])
+        self.assertEqual(self.records()[0]["purpose"], "message")
+
+    def test_reopen_after_a_handover_asks_for_it_as_at_the_base(self):
+        self.record("old", purpose="handover", closed=True)
+        _auggie_host.write_log(self.home, os.getcwd(), 5)
+        os.environ["TEST_PLAN"] = json.dumps([{"total": 5, "lives": 0}])
+        code, _, err = self.run_cli("session", "--host", "auggie", "--reopen", SID)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.starts()[0]["args"][-1], auggie_session.HANDOVER_REQUEST)
+
+    def test_a_start_in_the_checkout_and_reopen_give_back_a_named_wake(self):
+        self.record("dead", wake={"id": "w1", "dir": self.repo})
+        self.record("alive", wake={"id": "w2", "dir": self.repo}, supervisor_pid=str(os.getpid()))
+        self.record("elsewhere", session_id="other", workspace=self.tmp, wake={"id": "w3", "dir": self.tmp})
+        os.environ["TEST_PLAN"] = json.dumps([{"total": 5, "lives": 0}] * 3)
+        sub = os.path.join(self.repo, "sub")
+        os.makedirs(sub)
+        os.chdir(sub)
+        code, _, err = self.run_cli("session", "--host", "auggie", "--auto-rotate")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([one[-1] for one in acts(self, "return")], ["w1"])
+        self.assertNotIn("wake", read_meter("auggie-dead", os.environ))
+        self.assertEqual(read_meter("auggie-alive", os.environ)["wake"]["id"], "w2")
+        os.chdir(self.tmp)
+        self.record("there", session_id="other", workspace=self.tmp, wake={"id": "w4", "dir": self.tmp},
+                    closed=True)
+        os.chdir(self.repo)
+        _auggie_host.write_log(self.home, os.getcwd(), 5, "other")
+        self.record("elsewhere", session_id="other", workspace=self.tmp, wake={"id": "w3", "dir": self.tmp})
+        os.environ["TEST_PLAN"] = json.dumps([{"sid": "other", "total": 5, "lives": 0}])
+        self.calls.unlink()
+        code, _, err = self.run_cli("session", "--host", "auggie", "--quiet-seconds", "0", "--reopen", "other")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([one[-1] for one in acts(self, "return")][1:], ["w3", "w4"])
+        for name in ("elsewhere", "there"):
+            self.assertNotIn("wake", read_meter("auggie-" + name, os.environ))

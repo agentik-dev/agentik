@@ -1101,7 +1101,8 @@ def cmd_session(args, out, err):
         auggie_args.extend(host_args)
         from .hooks import has_charter
         from .auggie_session import AuggieAdapter, interrupted
-        before = interrupted(cwd, env, t, reopen)
+        wake_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
+        before = interrupted(cwd, env, t, reopen, wake_bin)
         if not (args.auto_rotate or source or reopen is not None or has_charter(resolve_clean_workspace([cwd], env))):
             if prompt:
                 auggie_args.append(prompt)
@@ -1115,7 +1116,7 @@ def cmd_session(args, out, err):
         except ValueError as exc:
             return refuse(t, "session", str(exc))
         # Session's own command judges a waiting message, under the profile of this launch.
-        adapter.session_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
+        adapter.session_bin = wake_bin
         adapter.profile = profile
         if reopen is not None:
             try:
