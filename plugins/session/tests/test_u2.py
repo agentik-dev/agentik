@@ -251,10 +251,10 @@ def test_n1_a_failed_pin_tree_never_prunes_another_tree(box, monkeypatch):
 
     real_git = unattended._git
 
-    def no_remove(cwd, *args):
+    def no_remove(cwd, *args, **kw):
         if args[:2] == ("worktree", "remove"):
             return subprocess.CompletedProcess(args, 1, "", "fatal: cannot remove")
-        return real_git(cwd, *args)
+        return real_git(cwd, *args, **kw)
     monkeypatch.setattr(unattended, "_git", no_remove)
     main = _git(box.repo, "rev-parse", "main")
     got = unattended.pin_baseline(box.repo, main, lines, dict(os.environ))

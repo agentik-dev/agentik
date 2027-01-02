@@ -508,14 +508,15 @@ def _git(cwd, *args, named=False) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(argv, LATE, "", "git timed out")
 
 
-def _out(cwd, *args) -> str | None:
-    r = _git(cwd, *args)
+def _out(cwd, *args, named=False) -> str | None:
+    """git's answer, or None; `named` as `_git`'s (review 15, F1)."""
+    r = _git(cwd, *args, named=named)
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def _read(cwd, *args) -> str | None:
+def _read(cwd, *args, named=False) -> str | None:
     """`_out`, but GitLate where git did not answer in time."""
-    r = _git(cwd, *args)
+    r = _git(cwd, *args, named=named)
     if r.returncode == LATE:
         raise GitLate(f"git {args[0]} did not answer in time")
     return r.stdout.strip() if r.returncode == 0 else None
@@ -1170,7 +1171,7 @@ def _drop_records(repo: Path, inside: str) -> None:
     """Second review N1: the repo's worktree entries whose `gitdir` file points under
     `inside`, read from each entry, never guessed by name, removed; every other record is
     left as it is, since the loop never removes or prunes a tree it did not make."""
-    common = _out(repo, "rev-parse", "--git-common-dir")
+    common = _out(repo, "rev-parse", "--git-common-dir", named=True)
     if not common:
         return
     d = Path(common) if os.path.isabs(common) else Path(repo) / common
@@ -1758,7 +1759,7 @@ class _Run:
             return None
         if self.max_rows is not None and self.spawned >= self.max_rows:
             return "max-rows"
-        pin = _out(self.repo, "rev-parse", "--verify", "--quiet", "main^{commit}")
+        pin = _out(self.repo, "rev-parse", "--verify", "--quiet", "main^{commit}", named=True)
         wt, head = stage(self.repo, p["id"], "main", self.unlinked)   # a landed base is on main
         if wt is None:
             self.log(f"{p['id']}: stage: {head}")
