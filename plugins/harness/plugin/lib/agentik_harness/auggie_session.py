@@ -130,14 +130,17 @@ def _rests_after_handover(doc, now):
     """An interrupted turn may send no Stop, and a refused call no end. Five minutes without an event
     end the wait for a call where no turn is open and a Stop has come since it began, and the wait
     for all that began before the handover where a Stop has come since that. They end the wait for a
-    refused event too, where a Stop has come since."""
-    since, last = doc.get("handed_over_at"), (doc.get("last_stop") or {}).get("at", 0)
+    refused event too, where a Stop has come since. Where that Stop is also the newest event, they end
+    the wait for all that is open, whenever it began: main ends it there after the quiet seconds."""
+    since, stop = doc.get("handed_over_at"), doc.get("last_stop") or {}
+    last = stop.get("at", 0)
     if (since is None or doc.get("busy") or doc.get("unknown", 0) > last
             or now - doc.get("event_at", now) < IDLE_SECONDS):
         return False
     turns, calls = doc.get("turns") or [], doc.get("tools") or []
     return (not turns and all(began <= last for _, began in calls)
-            or last >= since and all(began <= since for _, began in turns + calls))
+            or last >= since and (all(began <= since for _, began in turns + calls)
+                                  or "acts" in stop and stop["acts"] == doc.get("acts", 0)))
 
 
 def last_key(tty_fd):
@@ -223,7 +226,7 @@ def _stop_closes(doc, payload, busy, now):
     mark = name or _digest(json.dumps(payload, sort_keys=True))[:16]
     if mark == last.get("mark") and (name or now - last.get("at", 0) < REPEAT_SECONDS):
         return
-    doc["last_stop"] = {"mark": mark, "at": now}
+    doc["last_stop"] = {"mark": mark, "at": now, "acts": doc.get("acts", 0)}
     doc["busy"] = bool(busy)
     if busy:
         return
@@ -282,6 +285,10 @@ def observe(event, payload, sid, mark, env, workspace, denied=False):
         doc["session_id"] = sid
         doc["workspace"] = workspace
         doc["event_at"] = now
+        if event != "Stop":
+            # Counted, since a Stop sent twice moves `event_at` and not `last_stop`: the Stop keeps the
+            # count it saw, so an equal count says that nothing but a Stop came after it.
+            doc["acts"] = doc.get("acts", 0) + 1
         if mark:
             doc["mark"] = mark
         if model:

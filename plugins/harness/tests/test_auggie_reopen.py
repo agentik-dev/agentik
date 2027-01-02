@@ -296,8 +296,98 @@ class TurnsTest(LaunchCase):
             handover()
             self.say("PreToolUse", tool_name="view")
             self.say("Stop")
-            self.now += 301
-            self.assertEqual(state(), "working", "this call began after the handover")
+            self.now += 299
+            self.assertEqual(state(), "working")
+            self.now += 2
+            self.assertEqual(state(), "idle", "the newest event is a Stop since the handover")
+
+    def handed_over(self):
+        """A turn that writes its handover at a call, and the end of that call and of that turn."""
+        self.launch()
+        self.say("PromptSubmit", user_prompt="write it")
+        self.say("PreToolUse", tool_name="launch-process")
+        self.now += 5
+        patch_meter(self.adapter.key, {"handover_state": "completed", "handed_over_at": self.now},
+                    env=self.env, create=False)
+        self.now += 1
+        self.say("PostToolUse", tool_name="launch-process")
+        self.now += 1
+        self.say("Stop", n=1)
+
+    def states(self):
+        """The state the supervisor reads 31 s, 301 s and a day after the last event."""
+        start, said = self.now, []
+        for wait in (31, 301, 86400):
+            self.now = start + wait
+            said.append(self.adapter.successor(self.env)[2]["agent_state"])
+        self.now = start
+        return said
+
+    def test_after_the_handover_a_last_stop_ends_the_wait_for_all_that_is_open(self):
+        """Review 5, F1. An Esc sends no Stop, so each later Stop closes the turn before its own. With a
+        handover recorded, a Stop since it that is the newest event and five still minutes end the wait
+        for all that is open, as main ends it after the quiet seconds."""
+        def interrupted():
+            self.now += 5
+            self.say("PromptSubmit", user_prompt="interrupted")
+
+        def with_a_call():
+            interrupted()
+            self.now += 1
+            self.say("PreToolUse", tool_name="launch-process", tool_input={"command": "make test"})
+
+        for name, opens in ("a turn interrupted", interrupted), ("an interrupted turn with a call", with_a_call):
+            for twice in (False, True):
+                with self.subTest(name, twice=twice):
+                    self.handed_over()
+                    opens()
+                    self.now += 15
+                    self.say("PromptSubmit", user_prompt="a whole turn")
+                    self.now += 40
+                    self.say("Stop", n=2)
+                    if twice:
+                        self.now += 2
+                        self.say("Stop", n=2)
+                    self.assertEqual(self.states(), ["working", "idle", "idle"])
+                    self.assertFalse(self.at_rest(), "a reopening still wants nothing open")
+        with self.subTest("a call begun after the handover beside an older turn that never stopped"):
+            self.launch()
+            self.say("PromptSubmit", user_prompt="interrupted")
+            self.say("PromptSubmit", user_prompt="write it")
+            self.now += 5
+            patch_meter(self.adapter.key, {"handover_state": "completed", "handed_over_at": self.now},
+                        env=self.env, create=False)
+            self.now += 5
+            self.say("PreToolUse", tool_name="view")
+            self.now += 1
+            self.say("Stop", n=1)
+            self.now += 20
+            self.say("PromptSubmit", user_prompt="a whole turn")
+            self.now += 40
+            self.say("Stop", n=2)
+            self.assertEqual(self.states(), ["working", "idle", "idle"])
+
+    def test_after_the_handover_what_came_since_the_last_stop_holds_the_wait(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        cases = (
+            ("a turn open with one call running", [("PromptSubmit", dict(user_prompt="b")),
+                                                   ("PreToolUse", dict(tool_name="launch-process"))]),
+            ("a turn open with no call", [("PromptSubmit", dict(user_prompt="b"))]),
+            ("a busy Stop", [("PromptSubmit", dict(user_prompt="c")), ("PromptSubmit", dict(user_prompt="d")),
+                             ("Stop", dict(n=2, agent_state="working"))]),
+            ("a refused event after the Stop", [("PromptSubmit", dict(user_prompt="c")),
+                                                ("PromptSubmit", dict(user_prompt="d")),
+                                                ("Stop", dict(n=2)),
+                                                ("PreToolUse", dict(cwd=other, tool_name="view"))]),
+        )
+        for name, events in cases:
+            with self.subTest(name):
+                self.handed_over()
+                for event, fields in events:
+                    self.now += 20
+                    self.say(event, **fields)
+                self.assertEqual(self.states(), ["working"] * 3)
 
     def test_the_lists_stay_short(self):
         for _ in range(300):
