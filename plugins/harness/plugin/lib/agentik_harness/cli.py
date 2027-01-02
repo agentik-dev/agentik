@@ -522,8 +522,9 @@ def build_parser():
             "after a 315K RESPAWN handover (/exit, --auto-rotate, or --exec). On Claude Code, "
             "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`. "
             "For automatic handoffs, use agentik session run --host agy or "
-            "agentik session run --host auggie. An idle Auggie session at RESPAWN is reopened once in "
-            "the same conversation with the request for its handover."
+            "agentik session run --host auggie. With context.auggie_reopen_idle on (off by default), an "
+            "idle Auggie session at RESPAWN is reopened once in the same conversation with the "
+            "request for its handover."
         ),
     )
     _add_driver_flag(

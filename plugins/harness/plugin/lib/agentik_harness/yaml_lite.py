@@ -69,6 +69,7 @@ DEFAULT_PREFERENCES = {
         "swarm_drain_ceiling_tokens": 450000,
         "auto_handover_unattended": True,
         "auto_handover_interactive": True,
+        "auggie_reopen_idle": False,
         "auto_rotate_tui": False,
         "auto_rotate_quiet_seconds": 30,
         "bounded_output_max_bytes": 4096,

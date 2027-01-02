@@ -22,6 +22,12 @@ from tests.test_harness import HarnessBase
 SID = _auggie_host.SID
 
 
+def reopen_idle(case, word="on"):
+    """The owner's own settings turn the idle reopening on: it is off where no file names it."""
+    case.write(os.path.join(case.config, "agentik", "config.yaml"),
+               "context:\n  auggie_reopen_idle: %s\n" % word)
+
+
 class LaunchCase(HarnessBase):
     def setUp(self):
         super().setUp()
@@ -490,6 +496,7 @@ class MayReopenTest(LaunchCase):
 
     def setUp(self):
         super().setUp()
+        reopen_idle(self)
         self.log = _auggie_host.write_log(self.home, self.repo, FULL)
         self.say("PromptSubmit", user_prompt="one")
         self.say("Stop")
@@ -686,6 +693,7 @@ sys.exit(plan.get("exit", 0))
 class ReopenTest(HarnessBase):
     def setUp(self):
         super().setUp()
+        reopen_idle(self)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.repo)
         self.calls = Path(self.tmp) / "calls"
@@ -770,14 +778,44 @@ class ReopenTest(HarnessBase):
                 code, _, err = self.run_host(dict(plan, lives=0.6))
                 self.assertEqual((code, err, len(self.starts())), (0, "", 1))
 
+    def test_off_unless_its_own_setting_is_on(self):
+        """Batch 0101-4, review 1, F1: the supervisor ends an idle client only where both are on."""
+        settings = Path(self.config) / "agentik" / "config.yaml"
+        for name, text, starts in (
+                ("no settings file", None, 1),
+                ("the old setting alone", "context:\n  auto_handover_interactive: on\n", 1),
+                ("off", "context:\n  auggie_reopen_idle: off\n", 1),
+                ("no word for on", "context:\n  auggie_reopen_idle: soon\n", 1),
+                ("no value", "context:\n  auggie_reopen_idle:\n", 1),
+                ("a list", "context:\n  auggie_reopen_idle: [on]\n", 1),
+                ("no settings in it", "context: text\n", 1),
+                ("on", "context:\n  auggie_reopen_idle: on\n", 2),
+                ("true", "context:\n  auggie_reopen_idle: true\n", 2),
+                ("on, and automatic handover off",
+                 "context:\n  auggie_reopen_idle: on\n  auto_handover_interactive: off\n", 1)):
+            with self.subTest(name=name):
+                settings.unlink() if text is None else self.write(settings, text)
+                code, _, err = self.run_host({"lives": 0.6 if starts == 1 else 20}, {"lives": 0})
+                self.assertEqual((code, len(self.starts())), (0, starts), err)
+                self.assertEqual("reopened in the same conversation" in err, starts == 2)
+
+    def test_the_request_at_a_tool_call_needs_no_reopening(self):
+        reopen_idle(self, "off")
+        code, _, err = self.run_host({"tools": 2, "lives": 0.6})
+        self.assertEqual((code, err, len(self.starts())), (0, "", 1))
+        said = [json.loads(line) for line in self.contexts.read_text().splitlines()]
+        self.assertEqual([one and one["additionalContext"] for one in said],
+                         [auggie_session.HANDOVER_REQUEST, None])
+
     def test_settings_that_cannot_be_read_end_no_supervisor(self):
         path = Path(self.repo) / ".agentik" / "config.yaml"
         path.parent.mkdir()
         doc, log = {"workspace": self.repo}, auggie_meter.Log(FULL, None, None, "/log", 0)
         self.assertTrue(auggie_session._at_respawn(doc, log, os.environ))
-        # A file that is no settings file leaves the defaults, as for the hooks.
+        # A file with no settings in it leaves the owner's; one that is no text leaves the defaults alone,
+        # and the reopening is off there.
         for raw, asked in ((b"context:\n  respawn_pct: none of it\n", False), (b"context: text\n", True),
-                           (b"context:\n  a: \xff\n", True)):
+                           (b"context:\n  a: \xff\n", False)):
             with self.subTest(raw=raw):
                 path.write_bytes(raw)
                 self.assertEqual(auggie_session._at_respawn(doc, log, os.environ), asked)
@@ -1038,6 +1076,15 @@ class ReopenTest(HarnessBase):
             self.assertNotIn("reopening", read_meter("auggie-" + name, os.environ))
 
     def test_reopen_starts_a_supervisor_on_the_conversation(self):
+        for word in ("on", "off"):
+            with self.subTest(auggie_reopen_idle=word):
+                reopen_idle(self, word)
+                self.typed_reopen()
+
+    def typed_reopen(self):
+        for path in (self.calls, self.contexts):
+            if path.exists():
+                path.unlink()
         _auggie_host.write_log(self.home, os.getcwd(), FULL)
         os.environ["TEST_PLAN"] = json.dumps([{"tools": 1, "handover": True},
                                               {"sid": "fresh", "total": 5, "lives": 0}])

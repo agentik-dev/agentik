@@ -1,7 +1,8 @@
 """Auggie handovers for the terminal supervisor. Each spawn gets a new private meter.
 
-A handover's successor is a new session. An idle session at RESPAWN may also be ended and started
-again in the same conversation, once, with the request for its handover (design/73, part A)."""
+A handover's successor is a new session. Where `context.auggie_reopen_idle` is on, an idle session at
+RESPAWN may also be ended and started again in the same conversation, once, with the request for its
+handover (design/73, part A)."""
 
 import calendar
 import hashlib
@@ -27,6 +28,7 @@ IDLE_SECONDS = 300
 # The host ends a hook after 8 seconds, so two runs of one event land within that time.
 REPEAT_SECONDS = 8
 MAX_OPEN = 100
+_TRUE_WORDS = ("true", "yes", "on", "1")
 # Beside the five conditions of design/73, section 5: another session of this conversation lives.
 HELD = 6
 _PS = next((path for path in ("/bin/ps", "/usr/bin/ps") if os.access(path, os.X_OK)), "ps")
@@ -446,12 +448,14 @@ def record(args, env, out, err):
 
 
 def _at_respawn(doc, log, env):
-    """Whether this conversation is at RESPAWN with automatic handover on. The log says it, and where
-    it cannot be read, the last event that read it. Settings that cannot be read say no."""
+    """Whether this conversation is at RESPAWN with automatic handover and the idle reopening both on.
+    The log says it, and where it cannot be read, the last event that read it. The reopening is off
+    unless `context.auggie_reopen_idle` says on, and settings that cannot be read say no."""
     from .hooks import _handover_opted_out
     try:
         context = preferences_or_defaults(cwd=doc.get("workspace"), env=env)[0].get("context") or {}
-        if _handover_opted_out(context, "auto_handover_interactive"):
+        if (str(context.get("auggie_reopen_idle")).strip().lower() not in _TRUE_WORDS
+                or _handover_opted_out(context, "auto_handover_interactive")):
             return False
         if log.tokens is None:
             return doc.get("mark") == "RESPAWN"
