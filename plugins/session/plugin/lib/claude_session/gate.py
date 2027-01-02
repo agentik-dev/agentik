@@ -3633,12 +3633,31 @@ def show(root, gid: str) -> dict | None:
     e = None if r is not None else _load(_queue(root) / f"{gid}.json")
     if e is None:
         r = r or _load(result_path(root, gid))              # it ended between the two reads
-        return None if r is None else {k: v for k, v in r.items() if k != "env"}
+        if r is None:
+            return None
+        return {**{k: v for k, v in r.items() if k != "env"}, **_check_times(root, gid, r)}
     env, repo = e.get("env"), e.get("repo")
     return {**{k: v for k, v in e.items() if k not in ("env", "withheld")},
             "env_names": sorted(env) if isinstance(env, dict) else [],
             "withheld": _withheld_names(e),
             "head": _head(repo) if isinstance(repo, str) and os.path.isabs(repo) else None}
+
+
+def _check_times(root, gid: str, result: dict) -> dict:
+    """Row 236: a done check's `component_seconds`, the longest first, and `not_reached`, from
+    its record beside the result; {} for a cut run, no record, an older one, or one not of
+    that form."""
+    from . import land
+    rec = _load(entry_dir(root, gid) / land.CHECK_FILE)
+    if result.get("cut") is not None or not isinstance(rec, dict) or rec.get("cut") is not None:
+        return {}
+    times, left = rec.get("component_seconds"), rec.get("not_reached")
+    if not isinstance(times, list) or not isinstance(left, list) or not all(
+            isinstance(t, dict) and isinstance(t.get("name"), str)
+            and isinstance(t.get("seconds"), (int, float)) for t in times):
+        return {}
+    return {"component_seconds": sorted(times, key=lambda t: -t["seconds"]),
+            "not_reached": [n for n in left if isinstance(n, str)]}
 
 
 def _wait_text(why) -> str | None:

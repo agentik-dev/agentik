@@ -64,3 +64,22 @@ class VersionScreenTest(Graph):
             (self.tmp / "Makefile").write_text(text)
             self.assertEqual(SCRIPT.has_target(self.tmp, "plugin-version-check"), want, text)
         self.assertFalse(SCRIPT.has_target(self.tmp / "nowhere", "plugin-version-check"))
+
+
+class SecondsTest(Graph):
+    """Row 236 item 4: after each component's check, one line with its seconds and its exit,
+    the red one that ends the run included; none for a component not reached."""
+
+    def test_each_component_ran_has_its_seconds_and_exit(self):
+        commit(self.mono, {PREFIX["b"] + "/Makefile": "check:\n\t@echo b-check; exit 4\n",
+                           "scripts/x": "x\n"}, "b red")
+        out = self.run_script(AFFECTED, "--run")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        ran = [ln for ln in out.stderr.splitlines() if ln.startswith("check-affected: ran ")]
+        self.assertEqual(len(ran), 2, out.stderr)
+        for line, (i, name, code) in zip(ran, ((1, "a", 0), (2, "b", 2))):
+            head, _, tail = line.partition(" in ")
+            self.assertEqual(head, "check-affected: ran %d/4 %s" % (i, name))
+            secs, _, rest = tail.partition(" s, exit ")
+            self.assertGreaterEqual(float(secs), 0.0)
+            self.assertEqual(rest, str(code))

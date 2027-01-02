@@ -405,6 +405,8 @@ def _recorded(tree, env, path, rec, root, gid, log, chosen, made=None):
         if rec is not None and code is not None:
             end_dirt = _dirt(tree) if made is None else made.changed()
             rec.update(chosen.fields())
+            if cut is None:
+                rec.update(chosen.times())
             rec.update(ended=time.time(), exit=code, cut=cut,
                        clean=start_dirt == [] and end_dirt == [] and rec["head"] is not None
                        and final_head() == rec["head"])
@@ -1008,6 +1010,33 @@ def completed(log, begin, names, code):
     return names[:max(0, at - 1)]
 
 
+_RAN = re.compile(r"check-affected: ran (\d+)/(\d+) (\S+) in (\d+(?:\.\d+)?) s, exit (-?\d+)\Z")
+
+
+def component_seconds(log, begin, names):
+    """Row 236: [{name, seconds, exit}] of those of `names`, what `make check` selects in its
+    order, that `SELECTOR` ran, read from the job's `log` from `begin` on: the line it writes
+    after each, whole, its number, count and name as they must be, the red one that ended the
+    run included. None where the log cannot be read."""
+    if log is None or begin is None:
+        return None
+    got = []
+    try:
+        with open(log, "rb") as fh:
+            fh.seek(begin)
+            for line in fh:
+                if not line.startswith(b"check-affected: ran "):
+                    continue
+                m = _RAN.match(line.rstrip(b"\r\n").decode("utf-8", "replace"))
+                at = len(got)
+                if m and at < len(names) and (int(m[1]), int(m[2]), m[3]) == \
+                        (at + 1, len(names), names[at]):
+                    got.append({"name": m[3], "seconds": float(m[4]), "exit": int(m[5])})
+    except OSError:
+        return None
+    return got
+
+
 class Selection:
     """What one check of the commit `sha` covers, with main at `main`, by `since` or `over`'s
     answer now: `need`, the components that asks for; `first`, those `make check` selects itself;
@@ -1018,7 +1047,7 @@ class Selection:
         self.repo, self.sha = repo, sha
         self.base, self.why, self.own = over(repo, sha, main) if since is None else since
         self.fault, self.need, self.first, self.done, self.folders = "", None, [], [], {}
-        self.log = self.begin = None
+        self.log = self.begin = self.timed = None
         if sha is None:
             return
         try:
@@ -1047,6 +1076,16 @@ class Selection:
             self.log = str(path.parent / "log")
             self.begin = log_size(self.log)
 
+    def times(self):
+        """Row 236: `component_seconds` and `not_reached`, those of `first` with no seconds, where
+        `make check` selected components itself and its log was read after it ended; {} else,
+        so that a cut run, a log not read and a check with no components add nothing."""
+        if self.need is None or not self.first or self.timed is None:
+            return {}
+        reached = {t["name"] for t in self.timed}
+        return {"component_seconds": list(self.timed),
+                "not_reached": [n for n in self.first if n not in reached]}
+
     def stopped(self):
         """The check was cut: what `make check` had completed, where that is not read yet."""
         self.done = self.done or completed(self.log, self.begin, self.first, CUT)
@@ -1058,6 +1097,7 @@ class Selection:
         if self.need is None:
             return code
         self.done = completed(self.log, self.begin, self.first, code)
+        self.timed = component_seconds(self.log, self.begin, self.first)
         if code != 0 or not self.own:
             return code
         if self.fault:
