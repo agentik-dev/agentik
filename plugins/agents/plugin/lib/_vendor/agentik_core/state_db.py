@@ -920,8 +920,8 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
     path, only where git exits 128 with `not a git repository` and no `.git` entry is at the
     root or above it. Any other outcome raises `RepoUnreadable`; a root or a path that is not
     UTF-8 or holds a NUL raises `InvalidEncoding`. git runs with the caller's environment
-    (`env`, else `os.environ`, not changed) less `GIT_LOCATION_VARS`, under `LC_ALL=C`, for at
-    most `timeout` seconds (`IDENTITY_TIMEOUT` where None)."""
+    (`env`, else `os.environ`, not changed) less `GIT_LOCATION_VARS`, under `LC_ALL=C` and
+    `GIT_NO_LAZY_FETCH=1`, for at most `timeout` seconds (`IDENTITY_TIMEOUT` where None)."""
     if timeout is None:
         timeout = IDENTITY_TIMEOUT
     root = os.fspath(root)

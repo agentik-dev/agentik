@@ -449,11 +449,15 @@ MARKETPLACE_LIMIT = 1048576
 
 def _git_work_top(start):
     """Git's own top of `start`'s work tree (`git rev-parse --show-toplevel`, hq ruling R2a
-    rule 1), a linked work tree's own top; None outside a work tree. An exported `GIT_DIR` or
-    `GIT_WORK_TREE` is dropped for this call, so that the start folder alone decides."""
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    rule 1), a linked work tree's own top; None outside a work tree. An exported location
+    variable (`GIT_DIR`, `GIT_WORK_TREE` and their kin) is dropped for this call, so that the start
+    folder alone decides. D1's settings (`gitguard.git_argv`): git refuses a planted folder of a
+    repository's shape (way W1), which answers None as a folder outside a work tree does; a
+    rewritten `.git` file (way W2) is not closed here."""
+    from agentik_core import gitguard
+    env = gitguard.git_env()
     try:
-        out = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], env=env,
+        out = subprocess.run(gitguard.git_argv(start, ["rev-parse", "--show-toplevel"]), env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=30)
     except (OSError, ValueError, subprocess.SubprocessError):

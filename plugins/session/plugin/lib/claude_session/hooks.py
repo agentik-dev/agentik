@@ -2749,12 +2749,13 @@ def _session_start_drift(payload: dict, env) -> str | None:
         if not isinstance(cwd, str) or not os.path.isdir(cwd):
             return None
         cwd_real = os.path.realpath(cwd)
-        git_env = _i3_clean_git_env(env)
+        from agentik_core import gitguard   # D1: git refuses a planted folder (way W1)
+        git_env = gitguard.git_env(_i3_clean_git_env(env))
         is_git = False
         repo_root = cwd_real
         try:
             top_proc = subprocess.run(
-                ["git", "--no-optional-locks", "-C", cwd, "rev-parse", "--show-toplevel"],
+                gitguard.git_argv(cwd, ["--no-optional-locks", "rev-parse", "--show-toplevel"]),
                 capture_output=True, text=True, env=git_env, timeout=3.0,
             )
             if top_proc.returncode == 0 and top_proc.stdout.strip():
@@ -2830,8 +2831,8 @@ def _session_start_drift(payload: dict, env) -> str | None:
                     tracked = False
                     if is_git:
                         ls_proc = subprocess.run(
-                            ["git", "--no-optional-locks", "-C", repo_root, "ls-files",
-                             "--error-unmatch", "--", gates_rel],
+                            gitguard.git_argv(repo_root, ["--no-optional-locks", "ls-files",
+                                                          "--error-unmatch", "--", gates_rel]),
                             capture_output=True, text=True, env=git_env, timeout=3.0,
                         )
                         tracked = ls_proc.returncode == 0

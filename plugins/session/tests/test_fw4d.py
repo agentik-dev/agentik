@@ -400,6 +400,15 @@ def test_fw4d_r1_f2_sigint_in_the_post_commit_hook_the_commit_stands(repo):
     assert git(repo.path, "status", "--porcelain") == ""
 
 
+
+def _words(argv):
+    """argv less gitguard's settings before the verb (`-C dir`, `-c key=value`), as a tuple."""
+    argv = list(argv)
+    i = 1
+    while i < len(argv) and argv[i] in ("-C", "-c"):
+        i += 2
+    return tuple(argv[:1] + argv[i:])
+
 def snapshot(where):
     return where / "agentik-commit.index"
 
@@ -426,7 +435,7 @@ def test_timeout_after_staging_keeps_snapshot(repo, monkeypatch, when):
     run_git = verb.gitinfo.run_git
 
     def slow(argv, **kwargs):
-        if (argv[1] == "commit" if when == "commit" else argv[1:3] == ("ls-files", "-s")):
+        if (_words(argv)[1] == "commit" if when == "commit" else _words(argv)[1:3] == ("ls-files", "-s")):
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return run_git(argv, **kwargs)
 
@@ -443,7 +452,7 @@ def test_timeout_after_git_committed_does_not_recommend_replacing_index(repo, mo
 
     def late(argv, **kwargs):
         result = run_git(argv, **kwargs)
-        if argv[1] == "commit":
+        if _words(argv)[1] == "commit":
             assert result.returncode == 0
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return result
@@ -494,7 +503,7 @@ def test_the_commit_has_the_calls_wall_and_git_add_the_write_limit(repo, monkeyp
     run_git, limits = verb.gitinfo.run_git, {}
 
     def spy(argv, **kwargs):
-        limits.setdefault(argv[1], set()).add(kwargs["timeout"])
+        limits.setdefault(_words(argv)[1], set()).add(kwargs["timeout"])
         return run_git(argv, **kwargs)
 
     limit(monkeypatch, 4321)
@@ -571,7 +580,7 @@ def test_an_add_ended_at_its_limit_is_restored_unless_a_lock_is_left(repo, monke
 
     def slow(argv, **kwargs):
         result = run_git(argv, **kwargs)
-        if argv[1:3] == ("add", "-N"):
+        if _words(argv)[1:3] == ("add", "-N"):
             if left:
                 (gd / "index.lock").touch()
             exc = subprocess.TimeoutExpired(argv, kwargs["timeout"])

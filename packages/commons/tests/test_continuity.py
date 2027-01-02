@@ -112,3 +112,83 @@ class TestRestartChecklists(unittest.TestCase):
     def test_ordinary_text_is_unchanged(self):
         for line in ("  RESPAWN: inspect", "  RESPAWNING - [ ] plain", "  Say RESPAWN: - [ ] plain"):
             self.assertEqual(continuity.prose(self.header + line), self.header + line)
+
+
+class TestPlantedFolder(unittest.TestCase):
+    """Row s1-git-embedded-bare-repository, review 14 F2: `_git` starts through gitguard, so a
+    folder of a bare repository's shape in a charter's folder (way W1) is refused and the
+    program its config names runs for no verb."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.marks = base / "marks"
+        self.marks.mkdir()
+        run = base / "run"
+        run.write_text('#!/bin/sh\necho "$0 $*" >> %s/ran\ncat\n' % self.marks)
+        run.chmod(0o755)
+        p = base / "top" / "p"
+        p.parent.mkdir()
+        self.git("init", "-q", "--bare", "--template=", str(p))
+        self.tree = p / "tree"
+        self.tree.mkdir()
+        (self.tree / "c.md").write_text("one\n")
+        inner = ["--git-dir=" + str(p), "--work-tree=" + str(self.tree)]
+        self.git(*inner, "config", "core.bare", "false")
+        self.git(*inner, "config", "core.worktree", "tree")
+        self.git(*inner, "add", "c.md")
+        self.git(*inner, "commit", "-q", "-m", "1")
+        (self.tree / "c.md").write_text("two\n")
+        self.git(*inner, "commit", "-q", "-am", "2")
+        for k, v in (("core.fsmonitor", run), ("filter.x.clean", run), ("diff.x.textconv", run),
+                     ("diff.external", run), ("hook.x.command", run),
+                     ("hook.x.event", "reference-transaction")):
+            self.git(*inner, "config", k, str(v))
+        (self.tree / ".gitattributes").write_text("* filter=x diff=x\n")
+        subprocess.run(["git", "-C", str(self.tree), "--literal-pathspecs", "diff-tree", "-r",
+                        "--relative", "HEAD~1", "HEAD"], capture_output=True,
+                       env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        self.assertTrue((self.marks / "ran").exists(), "the control: the plant did not run")
+        (self.marks / "ran").unlink()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@x", *args],
+                       capture_output=True, check=True)
+
+    def test_each_verb_refuses_and_runs_nothing(self):
+        t = str(self.tree)
+        for args in (("rev-parse", "HEAD"), ("ls-tree", "-z", "-l", "HEAD", "--", "."),
+                     ("log", "-1", "--format=%H", "HEAD", "--", "c.md"),
+                     ("diff-tree", "-r", "--relative", "--no-renames", "HEAD~1", "HEAD"),
+                     ("cat-file", "blob", "HEAD:c.md")):
+            with self.subTest(args=args[0]):
+                with self.assertRaises(ValueError):
+                    continuity._git(t, *args)
+                self.assertFalse((self.marks / "ran").exists())
+
+    def test_keeps_its_own_settings(self):
+        seen = {}
+
+        def fake(argv, **kw):
+            seen.update(argv=argv, env=kw["env"])
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        real = continuity.subprocess.run
+        continuity.subprocess.run = fake
+        try:
+            os.environ["GIT_DIR"] = "/elsewhere"
+            os.environ["GIT_CONFIG_PARAMETERS"] = "'x.y=z'"
+            continuity._git(str(self.tree), "rev-parse", "HEAD")
+        finally:
+            continuity.subprocess.run = real
+            os.environ.pop("GIT_DIR")
+            os.environ.pop("GIT_CONFIG_PARAMETERS")
+        self.assertIn("safe.bareRepository=explicit", seen["argv"])
+        self.assertEqual(seen["argv"][-3:], ["--literal-pathspecs", "rev-parse", "HEAD"])
+        env = seen["env"]
+        self.assertEqual((env["GIT_NO_REPLACE_OBJECTS"], env["GIT_GRAFT_FILE"], env["LC_ALL"],
+                          env["GIT_NO_LAZY_FETCH"]), ("1", os.devnull, "C", "1"))
+        self.assertEqual(sorted(k for k in env if k.startswith("GIT_")),
+                         ["GIT_GRAFT_FILE", "GIT_NO_LAZY_FETCH", "GIT_NO_REPLACE_OBJECTS"])
