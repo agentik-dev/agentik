@@ -54,6 +54,27 @@ def load_tool(path=os.path.join(LIB, "claude-agents"), name="claude_agents_al15"
     return mod
 
 
+@contextlib.contextmanager
+def in_zone(zone):
+    """Run the block under the time zone `zone`, then restore the one before."""
+    try:
+        with mock.patch.dict(os.environ, {"TZ": zone}):
+            time.tzset()
+            yield
+    finally:
+        time.tzset()
+
+
+def just_past_midnight(past=300):
+    """A fixed-offset POSIX zone whose local time now is `past` seconds after midnight."""
+    off = (past - int(time.time()) % 86400) % 86400    # local = UTC + off
+    if off > 43200:
+        off -= 86400
+    sign = "-" if off >= 0 else "+"                     # POSIX counts west of UTC as positive
+    off = abs(off)
+    return "XXX%s%d:%02d:%02d" % (sign, off // 3600, off // 60 % 60, off % 60)
+
+
 def stamp(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
@@ -423,10 +444,19 @@ class ListTest(Home):
                              ended)
         line = cli.status_line(row(started=start, ended=NOW + 3600), now=NOW)
         self.assertEqual(line, "rv-auth ended  14:00  -  2h00m  $0.41 of $2.00  session -  tag -")
-        now = time.time()
-        self.plant("bb-odd", now - 600, end=0, ended=1e300)
-        line = self.status("bb-odd")
-        self.assertEqual(line.split()[3:5], ["2/2", "-"], line)
+        for zone in ("UTC", just_past_midnight()):    # the second: a start on the day before
+            with self.subTest(zone=zone), in_zone(zone):
+                shutil.rmtree(self.roots.state, True)
+                now = time.time()
+                self.plant("bb-odd", now - 600, end=0, ended=1e300)
+                line = self.status("bb-odd")
+                got, began = line.split(), time.localtime(now - 600)
+                if began[:3] == time.localtime(now)[:3]:
+                    want = time.strftime("%H:%M", began)
+                else:                                   # another day: `Mon DD HH:MM`
+                    got[2:5] = [" ".join(got[2:5])]
+                    want = time.strftime("%b %d %H:%M", began)
+                self.assertEqual(got[2:5], [want, "2/2", "-"], line)
 
 
 if __name__ == "__main__":
