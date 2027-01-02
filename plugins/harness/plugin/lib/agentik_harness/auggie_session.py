@@ -1003,10 +1003,14 @@ class AuggieAdapter:
     def failure(self, env):
         """The words for a launch that did not do what it was started for. For a message, they
         follow this launch's record: a reopened client that confirmed the message took it, and
-        a record that cannot be read says neither that it was taken nor that it was given back."""
+        a record that cannot be read says neither that it was taken nor that it was given back.
+        A signalled wake has no launch of its own yet, and its message was given back: the record is
+        the earlier launch's and is not read."""
         if (self.reopened or self.signalled) and self.purpose == "message":
-            doc = read_meter(self.key, env) if self.key else None
-            if doc is None:
+            doc = read_meter(self.key, env) if self.key and not self.signalled else None
+            if self.signalled:
+                said = "was reopened for a waiting message, which it has not taken; the message is given back."
+            elif doc is None:
                 said = ("was reopened for a waiting message, and its launch record cannot be read, so "
                         "it is not known whether it took the message.")
             elif self.reopened and not self.unconfirmed(doc):
