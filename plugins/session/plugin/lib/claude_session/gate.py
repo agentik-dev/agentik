@@ -2677,7 +2677,9 @@ def time_factor(e: dict, ceiling) -> dict | None:
     """Row 236, item 1: the test time factor of a check's job (`_check_like`), read at its
     start: the one its caller set, which stands, else `FACTOR_CALM` where the judged load
     (`e["load_judged"]`) is at or under `ceiling` and `FACTOR_LOADED` over it or where the
-    load was not read. {"value", "load", "ceiling", "set"}, `set` "caller" or "gate"; None
+    load was not read. A typed value that `factor_of` does not take, as `_timing.scaled` would
+    not, counts as unset (review 1, F3), and `typed` holds it. {"value", "load", "ceiling",
+    "set"[, "typed"]}, `set` "caller" or "gate"; None
     for any other job, which gets no factor. The factor lengthens a test's own time bounds,
     which some tests assert, so a proof compares one over `FACTOR_LOADED` (`land.env_digest`,
     `factor_compared`)."""
@@ -2686,18 +2688,23 @@ def time_factor(e: dict, ceiling) -> dict | None:
     judged = e.get("load_judged") if _number(e.get("load_judged")) else None
     top = ceiling if _number(ceiling) else None
     held = e.get("env") if isinstance(e.get("env"), dict) else {}
-    if isinstance(held.get(TIME_FACTOR), str):
-        return {"value": held[TIME_FACTOR], "load": judged, "ceiling": top, "set": "caller"}
+    typed = held.get(TIME_FACTOR)
+    if isinstance(typed, str) and factor_of(typed) is not None:
+        return {"value": typed, "load": judged, "ceiling": top, "set": "caller"}
     calm = judged is not None and top is not None and judged <= top
-    return {"value": FACTOR_CALM if calm else FACTOR_LOADED, "load": judged, "ceiling": top,
-            "set": "gate"}
+    tf = {"value": FACTOR_CALM if calm else FACTOR_LOADED, "load": judged, "ceiling": top,
+          "set": "gate"}
+    if isinstance(typed, str):
+        tf["typed"] = typed
+    return tf
 
 
 def _factor_line(tf: dict) -> str:
     """The job log's line of `time_factor`'s answer."""
     load = "not read" if tf["load"] is None else tf["load"]
+    typed = f"; the typed {tf['typed'][:40]!r} was not a factor" if "typed" in tf else ""
     return (f"{TIME_FACTOR}={tf['value']}, set by the {tf['set']}: judged load {load}, "
-            f"ceiling {tf['ceiling']}")
+            f"ceiling {tf['ceiling']}{typed}")
 
 
 def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
