@@ -562,7 +562,8 @@ def build_parser():
                         help="start fresh Auggie work from a handover's Next act")
     p_sess.add_argument("--reopen", metavar="CONVERSATION",
                         help="supervise this Auggie conversation again, with the request for its handover "
-                             "as its first prompt (requires --host auggie)")
+                             "as its first prompt, or with none where its last reopening showed a waiting "
+                             "message (requires --host auggie)")
     p_sess.add_argument("--session-style", help=argparse.SUPPRESS)
     p_sess.add_argument("--auto-rotate", action="store_true",
                         help="also switch hands-free after the handover sits idle (default: "

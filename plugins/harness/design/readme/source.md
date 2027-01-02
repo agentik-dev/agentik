@@ -80,7 +80,7 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `spawn [PROMPT] [-p TEXT] [-f FILE] [--title T] [--model M] [--dry-run]` | creates a new Antigravity conversation in the active project via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `respawn (--charter FILE \| --ephemeral \| --handover FILE) [--mode interactive\|unattended] [--state FILE] [--archive] [--force] [--dry-run] [--json]` | starts a successor conversation via `ConversationService/CreateConversation` (a prompt that summarizes, then runs `Next act`, pausing only on an owner's decision, or the unattended `Next act` prompt), tags the predecessor `handed-over`, and links both in `meter.json`; an unreachable server keeps the handover and prints a fallback launch line | new local conversation and `sessions/<cid>/meter.json` (nothing under `--dry-run`) |
 | `run-bounded [--max-bytes N] [--head N] [--tail N] [--label L] -- CMD...` | runs a noisy command, spills its merged output to a log, and prints at most 4,096 B, keeping the command's exit code | `sessions/<cid>/logs/<step>-<slug>.log` (0600) |
-| `session [--host auto\|agy\|claude\|auggie] [--exec] [--auto-rotate] [--headless] [--quiet-seconds N] [--max-rotations N] [--agy BIN] [--reopen CONVERSATION] [-- HOST-ARGS]` | launches the configured host session (`--host`, `$AGENTIK_HOST`, or `defaults.host`); on `agy`, re-attaches in the same tab to `agy -r <successor_cid>` after a `RESPAWN` handover (`/exit`, `--auto-rotate`, or `--exec`), and on `claude` delegates to `agentik-session run` or `claude`; `--reopen` supervises an Auggie conversation again and asks it for its handover | `launches/<launch_id>.json` |
+| `session [--host auto\|agy\|claude\|auggie] [--exec] [--auto-rotate] [--headless] [--quiet-seconds N] [--max-rotations N] [--agy BIN] [--reopen CONVERSATION] [-- HOST-ARGS]` | launches the configured host session (`--host`, `$AGENTIK_HOST`, or `defaults.host`); on `agy`, re-attaches in the same tab to `agy -r <successor_cid>` after a `RESPAWN` handover (`/exit`, `--auto-rotate`, or `--exec`), and on `claude` delegates to `agentik-session run` or `claude`; `--reopen` supervises an Auggie conversation again and asks it for its handover, or sends no text where its last reopening showed a waiting message | `launches/<launch_id>.json` |
 | `statusline [--host auto\|agy\|claude\|auggie] [--no-color]` | renders the unified single-line TUI status bar across Antigravity, Claude Code, and Auggie from `stdin` JSON | `sessions/<cid>/meter.json` (`agy`) or `statusline/` (`auggie`) |
 | `hook [--host auto\|agy\|auggie] <SessionStart\|PromptSubmit\|UserPromptSubmit\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity and Auggie lifecycle hook handler reading JSON on `stdin` and emitting JSON on `stdout`; `UserPromptSubmit` is read as Auggie's `PromptSubmit` | `sessions/<cid>/meter.json` or `statusline/` |
 | `describe --json \| describe config --json [KEY] \| describe sources --json` | emits `agentik.describe/1`, `agentik.config/1`, or `agentik.sources/1` | nothing |
@@ -153,10 +153,20 @@ the end of a tool call. A second request is off unless `context.auggie_reopen_id
 session then stands idle with no handover, the supervisor says so in one line, ends the client and
 starts it again in the same conversation with the same request. It does that once, and only after five
 minutes with no open turn or tool call, no growth of the session log and no key at the terminal. A
-draft that was not sent is lost. Where that key is off, each later prompt repeats the request.
+draft that was not sent is lost. A client that ends within 30 seconds of that signal is started again
+even where a prompt came between. Where that key is off, each later prompt repeats the request.
 `context.auto_handover_interactive: off` turns both requests off. If the
 reopened session ends without an answer, the supervisor prints the line that starts one on that
 conversation again, `agentik harness session --host auggie --reopen CONVERSATION`. A handover's successor is always a new session.
+
+A waiting message from another session reopens an idle supervised Auggie session in the same way,
+in the same conversation, with Session's text that names the message IDs. Session judges the
+message under the launch's profile: `lines.wake` and `wake.auggie` must both be on, `wake.auggie`
+ships off, and it does not depend on `context.auggie_reopen_idle`. The supervisor asks at most once
+in 30 seconds, under the same conditions, never at `RESPAWN` and never in a linked worktree. A
+message that is not shown, since the reopened client does not start or ends before its prompt, or
+the old client goes on after the signal, is given back to the inbox, and the supervisor prints the
+`--reopen CONVERSATION` line, which after a message sends no handover request.
 
 With pending work, record the next step in `## Next act`. Otherwise write
 `Wait for the next user request.` to keep the terminal ready. Use `agentik harness respawn --done`
