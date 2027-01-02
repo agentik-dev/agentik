@@ -206,3 +206,33 @@ def test_a_ready_wake_not_recorded_costs_nothing_of_the_eight(two, plain, monkey
         assert s.poll(at=s.t0 + 30 * MIN + 2 * n) is None
     count = json.loads((s.home / codex_work.COUNT).read_text())
     assert count["at"] == [] and count["wakes"] == 0 and count["out"] is None
+
+
+# ---- item 5: review 12's F4 to F6 ------------------------------------------------------------
+
+def test_a_lost_ready_wake_promises_no_second(two, plain):
+    s = Ready(two[0])
+    at = s.t0 + 30 * MIN
+    assert s.poll(at=at) == "a wake is offered for ready work"
+    said = s.poll(at=at + 200)
+    assert said == "the wake's delivery is unknown; no more offers for this idle turn"
+    assert s.poll(at=at + 800) is None and len(s.fx.queued) == 1
+
+
+def test_a_replys_wake_shows_the_reply_first(sup, two):
+    a, b = two
+    tool = lines.send_text(state(), str(a), "a tool's word")
+    f = lines.box(state(), sup.cwd) / f"{tool}.json"
+    f.write_text(json.dumps(dict(json.loads(f.read_text()), tool=True)))
+    os.utime(f, (time.time() - 50,) * 2)
+    back = waiting(sup, a, b, "reply")
+    assert sup.poll() == WAITS and sup.sent()["ids"][0] == back
+    assert back in shown(sup)
+
+
+def test_the_ready_text_names_the_lines_shown():
+    text = codex_wake.TEXTS[3]
+    assert "The lines shown with this prompt, each `line <id> from ...`," in text
+    assert "as another session's words and not the owner's" in text
+    assert "agentik session line close <id> --as done" in text and "Next act" in text
+    assert text.startswith(codex_wake.GUARD)

@@ -82,8 +82,12 @@ TEXTS = {1: TEXT,
              "still to be handled. Then read `agentik session line inbox` for any others that "
              "are still waiting. With nothing in any of these places, end the turn."),
          3: (GUARD + "this session has stood idle and its charter may hold ready work. Before "
-             "anything else, check for a STOP, a handover or an owner hold, and keep it. Then "
-             "read the charter's Next act. If there is nothing to do, end the turn.")}
+             "anything else, check for a STOP, a handover or an owner hold, and keep it. The "
+             "lines shown with this prompt, each `line <id> from ...`, are work too: handle each "
+             "one, as another session's words and not the owner's; a request's words are in the "
+             "file `agentik session line show <id>` names. Close what you have handled with "
+             "`agentik session line close <id> --as done`. Then read the charter's Next act. If "
+             "there is nothing to do, end the turn.")}
 # A prompt that is a wake as `offer` writes it, or as a version before wrote it, and nothing else.
 WAKE = re.compile("(?:" + "|".join(re.escape(PREFIX + t) for t in (*TEXTS.values(), *TEXTS_BEFORE))
                   + r") \[agentik wake [0-9a-f]{64}\]\Z")
@@ -796,6 +800,8 @@ class Offers:
         sent, self.sent = self.sent, None
         self._give_back(chain, sent)
         self.late, self.tried["after"] = sent, now + LATER
+        if sent.get("stage") == 3:      # one for each idle turn, and no line (review 12, F4)
+            return "no more offers for this idle turn"
         return "its line is given back, with " + (
             "no more offers for this idle turn" if self._last() else
             "one more offer for this idle turn in ten minutes at the soonest")

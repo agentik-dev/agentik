@@ -487,8 +487,11 @@ def test_a_wake_that_a_failed_hook_let_through_counts(sup):
     assert sup.poll(at=at)
     sup.record.end("w-1", wake=sup.sent()["digest"], at=at + 1)
     assert "a hook failed" in sup.poll(at=at + 2)
-    assert json.loads((sup.home / codex_work.COUNT).read_text())["out"]["started"] is True
     assert sup.poll(at=at + HALF) is None and len(sup.fx.queued) == 1
+    # The next look, at the idle turn after it, counts it as accepted (review 12, F7).
+    look = codex_work.Count(sup.home, sup.doc, sup.offers.issued, {"thread": T1, "turn": "w-1"},
+                            READY)
+    assert look.doc["idle"] == 1 and look.doc["out"] is None
 
 
 @pytest.mark.parametrize("how", ["torn", "wrong", "a folder", "unwritable"])

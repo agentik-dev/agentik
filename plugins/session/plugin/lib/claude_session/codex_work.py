@@ -524,7 +524,7 @@ class Work:
                 if arrived(self.state, self.checkout, name):
                     return 2, [name]
             elif back := reply(self.state, self.checkout, name):
-                return 2, [name, back]
+                return 2, [back, name]          # the hook shows the first (review 12, F5)
         if (ready(self.line) and idle is not None and idle["turn"] != asked
                 and ended_at is not None and now - ended_at >= IDLE_FOR):
             self.held = self.count.why_not(3, now)
