@@ -520,6 +520,41 @@ def bare(w):
     return {k: v for k, v in w.items() if k != IDENT}
 
 
+def kept(w):
+    """What outlives the run of `w`'s identity (brief 6), for a file of the lane's own folder
+    (`runs.keep_tree`): the repository and the identity; None where nothing was recorded."""
+    return {"repo": w["repo"], IDENT: w[IDENT]} if isinstance(w.get(IDENT), dict) else None
+
+
+def known(rec, got):
+    """An old run's record `rec` (its `worktree` and `repo`) with the identity `got`, `kept`'s
+    object as read back, where that is this worktree's; else with none, so `same` refuses it. An
+    identity `rec` itself names is never taken: a helper's turn writes its `run.json`. A volume's
+    device number is the machine's own start's and not kept over a restart, so each folder is held
+    by its inode alone: a folder of another device at the same path would need a mount. Each
+    path is resolved now, on both sides, so a folder above the worktree that was moved and linked
+    since is the same place (review 7, F1); the worktree's own last name is kept as written, so a
+    link put in its place is still `same`'s to refuse."""
+    rec = bare(rec)
+
+    def here(path):
+        return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    try:
+        ident, tree = dict(got[IDENT]), rec["worktree"]
+        if (os.path.realpath(got["repo"]) != os.path.realpath(rec["repo"])
+                or here(ident["top"]) != here(tree)):
+            return rec
+        for key, _what in IDENT_FOLDERS:
+            _dev, ino = ident[key + "_id"]
+            now = _folder_id(ident[key])
+            if now is not None:
+                ident[key + "_id"] = [now[0], ino]
+    except (KeyError, TypeError, ValueError):
+        return rec
+    rec[IDENT] = ident
+    return rec
+
+
 def same(w):
     """None where the worktree is still the one `record` saw, else the reason, for a person.
     It starts no git and follows no link: `lstat` and capped plain reads alone. A thing that is
@@ -546,14 +581,34 @@ def same(w):
     return None
 
 
-def refusal(w, why, last=None):
+def hands_off(w, ours=True):
+    """The refusal's words for a person: no git in the folder, and how it is removed. `ours` False:
+    the repository's own git folder is not the one recorded either."""
+    repo, tree = (shown(shlex.quote(w[k])) for k in ("repo", "worktree"))
+    return ("Run no git in that folder%s: git reads the configuration of whatever its .git names "
+            "now. Read its files, then remove it with `git -C %s worktree remove --force %s`, or "
+            "where git refuses, with `rm -rf %s` and `git -C %s worktree prune`" % (
+                "" if ours else ", nor in the repository before you have read its git folder",
+                repo, tree, tree, repo))
+
+
+def _ours(got):
+    """True where the repository's git folder is still the one the identity `got` names."""
+    return isinstance(got, dict) and _folder_id(got.get("common") or "") == got.get("common_id")
+
+
+AGAIN = ". Then start the shard again with `agentik agents fanout resume` and the job's id"
+
+
+def refusal(w, why, last=None, then=AGAIN):
     """The record's keys for a worktree that is no longer the lane's (`why`, from `same`): `last`,
     the lane's last commit on the branch (None: it made none), as the head, and that commit's
     paths, read with git in the repository and never in the worktree; where the repository's own
-    git folder is not the one recorded either, no git starts there and the words say so."""
+    git folder is not the one recorded either, no git starts there and the words say so. `then`,
+    the words' end: what a person does next (the trial's has none)."""
     base, got, paths = w.get("from_sha"), w.get(IDENT), None
     last = last or base
-    ours = isinstance(got, dict) and _folder_id(got.get("common") or "") == got.get("common_id")
+    ours = _ours(got)
     if last == base:
         stands, paths = "the lane committed nothing", []
     else:
@@ -562,14 +617,8 @@ def refusal(w, why, last=None):
         stands += ", its paths were not read" if paths is None else ", %d path%s" % (
             len(paths), "" if len(paths) == 1 else "s")
     paths = paths or []
-    repo, tree = (shown(shlex.quote(w[k])) for k in ("repo", "worktree"))
-    words = ("%s; %s, and the folder is left as it is. Run no git in that folder%s: git reads the "
-             "configuration of whatever its .git names now. Read its files, then remove it with "
-             "`git -C %s worktree remove --force %s`, or where git refuses, with `rm -rf %s` and "
-             "`git -C %s worktree prune`. Then start the shard again with `agentik agents fanout "
-             "resume` and the job's id" % (
-                 why, stands, "" if ours else ", nor in the repository before you have read its "
-                 "git folder", repo, tree, tree, repo))
+    words = "%s; %s, and the folder is left as it is. %s%s" % (why, stands, hands_off(w, ours),
+                                                               then)
     return {"commit": "refused:worktree", "error": words, "head": last, "refused": [],
             "paths": sorted(shown(p) for p in paths), "ignored": [],
             "check": check_paths(paths, [])}
@@ -1596,12 +1645,23 @@ def lost(rec, home=None, key=None):
     """A writing run that left its worktree uncommitted (F19): its changed paths, and the two
     lines a person runs, or the removal alone where a path would be refused as `settle`
     refuses it: nested, gated, a control character, anything but a regular file, or a file
-    holding a key. The leak scan looks for the key's value where the caller holds one, and for
+    holding a key. `rec` holds the identity `make` recorded (an old run's by `runs.known`): where
+    the worktree is another one now, or nothing was recorded, no git starts in it, and it is named
+    with `unread`, why it was not read, no paths and the removal alone, or no line at all where
+    the repository's own git folder is not the recorded one. The leak scan looks for the key's value where the caller holds one, and for
     an age key's prefix always; the doctor and `fanout status` hold no key, so there the prefix
     scan alone runs. A record `settle` refused as a leak stays refused."""
     tree, repo = rec.get("worktree"), rec.get("repo")
     if not tree or not repo or not os.path.isdir(tree):
         return None
+    remove = "git -C %s worktree remove --force %s" % (shlex.quote(repo), shlex.quote(tree))
+    why = same(rec)
+    if why:         # brief 6: a worker's code may have run there, so it is compared first
+        ours = rec.get(IDENT) is None or _ours(rec[IDENT])
+        # review 7: where the repository's own git folder is not the recorded one either, no
+        # line that starts git there stands under the words that say to read it first
+        return {"worktree": tree, "repo": repo, "paths": [], "lines": [remove] if ours else [],
+                "refused": True, "unread": "%s. %s" % (why, hands_off(rec, ours))}
     blind = False   # n306: no base read and a filter configured, so no plain status runs
     src = rec.get("head") or rec.get("from_sha") or "HEAD"
     if src == "HEAD" and git(tree, "rev-parse", "-q", "--verify", "HEAD")[0] != 0:
@@ -1621,7 +1681,6 @@ def lost(rec, home=None, key=None):
         kind, leak = kinds(tree, changed, key)
         refused = bool(nested(tree, changed, ignored) or gits or gated(tree, repo, home, changed)
                        or kind or leak or strange)
-    remove = "git -C %s worktree remove --force %s" % (shlex.quote(repo), shlex.quote(tree))
     lines = [remove]
     if changed and not refused:
         g = " ".join(["git"] + [shlex.quote(a) for a in G(tree)[1:]])

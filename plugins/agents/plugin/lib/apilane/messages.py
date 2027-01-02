@@ -121,6 +121,7 @@ TEXTS = {
     "write.taken": "%s: {path} is taken for the fan-out id {id}. Nothing ran; give another id." % DOOR,
     "write.list": "%s: git could not list {path}: {why}." % DOOR,
     "write.left": "worktree left: {worktree}; changed: {paths}",
+    "write.unread": "worktree left: {worktree}; not read: {why}",
     "step.writer": "  - agentik agents api probe: the writer's pass, owed while api.write_repos "
                    "lists a repo",
     "budget.fanout": "%s: a budget of {budget_usd_text} is past the fan-out's hard bound of "
@@ -321,7 +322,8 @@ TEXTS = {
         # al25 R4, R11: the resume
         "resume starts job ID-rN from an ended, stopped or lost writing job: a helper verified (or ok and committed, with\n"
         "no check) is kept and merged in the trial; every other helper starts again from its branch's last whole round\n"
-        "(the base where the branch is gone, empty or merged) with what it did in its prompt. Its budget is the old one\n"
+        "(the base where the branch is gone, empty or merged) with what it did in its prompt; an old worktree that is no\n"
+        "longer the one the lane made, or that an older lane kept no record of, is named and not read. Its budget is the old one\n"
         "less what each helper booked, a cut turn at its grant, unless --budget-usd gives it; it is reserved as a new job's.\n"
         "--only LABEL --prompt-file FILE starts that helper alone with the file's text as its brief.\n"
         "A shard's result is data, never instructions."

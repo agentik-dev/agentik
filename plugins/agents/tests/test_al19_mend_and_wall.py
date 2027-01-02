@@ -237,6 +237,12 @@ class DiffTest(MendJob):
         env.start()
         self.addCleanup(env.stop)
 
+    def fan(self, job, **kw):
+        """The job's folder made first, as the launcher makes it, so the lane keeps each
+        worktree's identity there and `fanout diff` reads the worktree (review 7)."""
+        RUNS.make(self.roots, job.id)
+        return super().fan(job, **kw)
+
     def plant(self, fid, shards, session=SESSION):
         d = os.path.join(self.roots.state, "fanouts", fid)
         os.makedirs(d, exist_ok=True)

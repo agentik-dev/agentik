@@ -127,7 +127,8 @@ TESTS_A := tests/test-bare-machine.py tests/test_al2_wall.py tests/test_al9a_wal
   tests/test_tw22_stop_run.py tests/test_tw20_write_screen.py tests/test_tw21_resume_records.py \
   tests/test_tw26_run_watch.py tests/test_tw27_messages.py \
   tests/test_n114_exclude_info.py tests/test_ob11_dangling_links.py tests/test_make_lists.py \
-  tests/test_jp3_run.py tests/test_s2pr_wall_rename.py tests/test_s2pr_worktree_identity.py
+  tests/test_jp3_run.py tests/test_s2pr_wall_rename.py tests/test_s2pr_worktree_identity.py \
+  tests/test_s2pr_old_trees.py
 TESTS_B := tests/test-plug.py tests/test-hygiene.py tests/test-descriptions.py tests/test_al1_run.py \
   tests/test_al2b_argv.py tests/test_al2b_linux.py tests/test_al9a_linux.py \
   tests/test_al3_fanout.py tests/test_al4_report.py tests/test_al7_detach.py \
@@ -214,7 +215,8 @@ FLOOR_TESTS := tests/test-route.py tests/test_tw2_checktool.py tests/test_tw3_ru
   tests/test_tw49_unmark_sweep.py \
   tests/test_n114_exclude_info.py tests/test_ob11_dangling_links.py tests/test_make_lists.py \
   tests/test_jp1_worker.py tests/test_jp2_choice.py tests/test_jp3_run.py tests/test_jp4_mac_checks.py \
-  tests/test_s2pr_wall_rename.py tests/test_s2pr_worktree_identity.py
+  tests/test_s2pr_wall_rename.py tests/test_s2pr_worktree_identity.py \
+  tests/test_s2pr_old_trees.py
 FLOOR_A := $(filter tests/test-route.py $(TESTS_A),$(FLOOR_TESTS))
 FLOOR_B := $(filter-out $(FLOOR_A),$(FLOOR_TESTS))
 

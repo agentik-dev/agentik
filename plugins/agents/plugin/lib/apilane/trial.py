@@ -6,7 +6,9 @@ repository, never in a helper's worktree, and returns the record's `overlap`: ea
 more helpers changed, the helpers, whether two of their base ranges meet, and the headings they
 share. `run(...)` makes `<repo>/.claude/worktrees/<id>-trial` on a new branch `<id>-trial` at the
 base, merges each committed helper's branch in shard order, and runs the job's own check on the
-merged tree with no mend turn; it returns the record's `trial`. Every git here is `write.G`:
+merged tree with no mend turn; it returns the record's `trial`. That check runs the merged code, so
+the worktree is compared with what it was at its making before git starts in it again
+(`write.same`), and another one ends the trial, `refused:worktree`. Every git here is `write.G`:
 hooks and the fsmonitor off. The lane pushes and removes nothing. Nothing here prints.
 """
 import contextlib
@@ -412,6 +414,10 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
         mode = 0
     if not stat.S_ISREG(mode):
         return skip("worktree", error=".git is not a regular file")
+    w = {"repo": repo, "worktree": tree, "branch": name, "from_sha": from_sha}
+    why = _write.record(w)      # its identity, before any of the merged code runs; never `rec`'s
+    if why:
+        return skip("worktree", error=why)
     keys = routed(tree)     # a conditional include reads the trial's own path and branch
     if keys:
         return skip("config", keys=keys)
@@ -451,7 +457,7 @@ def _run(rec, tried, *, job, repo, from_sha, helpers, lock, home, key, ctx, chec
     elif not check:
         rec["verify"] = _verify("no-check")
     else:
-        rec["verify"] = _checked(rec, tree, repo, home, key, ctx, check, run_dir, halt)
+        rec["verify"] = _checked(rec, w, home, key, ctx, check, run_dir, halt)
 
 
 def _merge_one(rec, tree, branch, lock):
@@ -495,10 +501,12 @@ def _merge_raised(rec, tree, branch, e):
     rec["conflicts"].append({"branch": branch, "paths": [], "error": why})
 
 
-def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):
+def _checked(rec, w, home, key, ctx, commands, run_dir, halt):
     """Ruling 5: the merged tree screened, the job's commands run on it once, no mend turn, and
-    what the check left screened as a check's is."""
+    what the check left screened as a check's is. `w`, the worktree with its identity: where the
+    check left another one at its path, no git starts there and `rec["error"]` says so."""
     from apilane import verify as _v, write as _write
+    tree, repo = w["worktree"], w["repo"]
     try:
         _changed, ignored, _d = _write.listing(tree)
         paths = _write.branch_paths(tree, rec["from_sha"]) or []
@@ -531,6 +539,11 @@ def _checked(rec, tree, repo, home, key, ctx, commands, run_dir, halt):
         return _verify(halt() or "stopped", 1, results)
     if code is not None:
         return _verify("check-refused:%s" % code, 1, results)
+    moved = _write.same(w)      # brief 6: the commands ran the merged code
+    if moved:
+        # `trial_lines` cuts an error's first word, its type
+        rec["error"] = "worktree:" + _write.refusal(w, moved, rec["head"], then="")["error"]
+        return _verify("refused:worktree", 1, results)
     try:
         changed, ignored, _d = _write.listing(tree)
     except _write.WriteError:
