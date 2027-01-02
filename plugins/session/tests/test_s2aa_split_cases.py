@@ -12,6 +12,7 @@ the worktree alone (in place), or with it the sha and the repository's common di
 repository, queue, home and cache is made up, under the test's temp folder, as in
 `test_s2aa_check_job.py`."""
 import os
+import re
 import subprocess
 import time
 from collections import namedtuple
@@ -35,6 +36,8 @@ BINARY = b"\0\nthe %s tool\n"
 
 # What a `check` gave: the job's (or make's) exit, the recipe's own, and what the recipe printed.
 Answer = namedtuple("Answer", "exit own said")
+# The line check-affected ends a component with: its seconds are the clock's, never the tree's.
+TIMED = re.compile(r"^(check-affected: ran \d+/\d+ \S+ in )\d+\.\d( s, exit -?\d+)$", re.M)
 
 
 # ---- the recipe, and the three places it runs in ------------------------------------------------
@@ -93,12 +96,44 @@ def split(box, here, there, more=None):
     return was, now
 
 
+def timeless(got):
+    return got._replace(said=TIMED.sub(r"\1-\2", got.said))
+
+
 def same(box, want, more=None):
-    """(b): the gate's answer is the clean clone's, word for word, and that is `want`."""
+    """(b): the gate's answer is the clean clone's, word for word but for check-affected's seconds,
+    and that is `want`."""
     theirs, ours = clean_clone(box), by_checkout(box, more)
-    assert ours == theirs
+    assert timeless(ours) == timeless(theirs)
     assert ours.own == want, ours
     return ours
+
+
+SAID = ("commons\nrunner\ncheck-affected: run 1/2 commons\nran commons\n"
+        "check-affected: ran 1/2 commons in 0.1 s, exit 0\ncheck-affected: run 2/2 runner\n"
+        "check-affected: ran 2/2 runner in 12.0 s, exit 2\n")
+
+
+@pytest.mark.parametrize("old, new, equal", [
+    ("in 0.1 s", "in 0.0 s", True),
+    ("in 12.0 s", "in 9.9 s", True),
+    ("exit 0", "exit 1", False),
+    ("ran 1/2 commons in", "ran 1/2 relay in", False),
+    ("ran 1/2 commons in", "ran 1/3 commons in", False),
+    ("ran commons", "ran relay", False),
+    ("in 0.1 s, exit 0", "in 0.0 s, exit 0 more", False),
+    ("ran 1/2 commons in 0.1 s", "root-tests: commons in 0.0 s", False)])
+def test_same_leaves_out_check_affecteds_seconds_alone(monkeypatch, old, new, equal):
+    """Two runs of one commit differ in the seconds that check-affected prints, and in no word."""
+    assert SAID.count(old) == 1
+    ours, theirs = Answer(2, 2, SAID), Answer(2, 2, SAID.replace(old, new))
+    monkeypatch.setitem(globals(), "by_checkout", lambda box, more=None: ours)
+    monkeypatch.setitem(globals(), "clean_clone", lambda box: theirs)
+    if equal:
+        assert same(None, 2) == ours
+    else:
+        with pytest.raises(AssertionError):
+            same(None, 2)
 
 
 # ---- the tree -----------------------------------------------------------------------------------
