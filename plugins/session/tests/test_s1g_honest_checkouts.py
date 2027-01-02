@@ -134,3 +134,26 @@ def test_commits_private_index_keeps_the_owner_hooks_and_signing(tmp_path, monke
     assert git(top, "log", "-1", "--format=%s") == "by the owner"
     assert git(top, "status", "--porcelain") == "?? b.txt"
     assert got == [git(top, "rev-parse", "HEAD")]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_unattended_gets_its_worktree_from_a_bare_repository(tmp_path, linked):
+    """Review 14, F4 (build 23 item 3): at f2b2d7a09 a run in a bare repository the owner works
+    in, or in a linked worktree of one, got its worktree; D4: the call names the repository."""
+    from claude_session import unattended
+    seed = tmp_path / "seed"
+    checkout(seed)
+    bare = tmp_path / "own.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(bare, "fetch", "-q", str(seed), "HEAD:refs/heads/main")
+    git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+    repo = bare
+    if linked:
+        repo = tmp_path / "own-wt"
+        git(bare, "worktree", "add", "-q", "-b", "side", str(repo), "main")
+    wt, head = unattended.stage(repo, "r1", "main")
+    assert wt == repo / ".claude" / "worktrees" / "r1" and head, head
+    sha = git(bare, "rev-parse", "main").strip()
+    got, why = unattended.sha_lines(repo, sha, [], {})
+    assert why is None and got == []
+    assert "unattended-sha-" not in git(bare, "worktree", "list")

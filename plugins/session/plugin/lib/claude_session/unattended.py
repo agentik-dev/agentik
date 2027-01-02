@@ -488,18 +488,27 @@ class GitLate(Exception):
     """A read git did not answer in time: nothing is known of the tree, neither way."""
 
 
-def _git(cwd, *args) -> subprocess.CompletedProcess:
+def _git(cwd, *args, named=False) -> subprocess.CompletedProcess:
     """D1's settings (row s1-git-embedded-bare-repository): git refuses a planted folder of a
-    repository's shape (way W1). `worktree add` keeps the owner's hooks, as a commit does."""
+    repository's shape (way W1). `worktree add` keeps the owner's hooks, as a commit does.
+    `named`: `cwd` is the run's repository, which the owner names; where it is itself a bare
+    repository, the call names it with `--git-dir` (D4), as the base entered it by folder."""
     from agentik_core import gitguard
     owner = args[0] == "worktree"      # `worktree add` may fetch a blob in a partial clone
-    argv = gitguard.git_argv(str(cwd), args, owner=owner)
+    lead = ("--git-dir=" + os.path.abspath(cwd),) if named and _bare_repo(cwd) else ()
+    argv = gitguard.git_argv(str(cwd), lead + args, owner=owner)
     limit = gitinfo.WRITE_TIMEOUT if args[0] in SLOW_VERBS else gitinfo._TIMEOUT
     try:
         return gitinfo.run_git(argv, env=gitguard.git_env(owner=owner), capture_output=True, text=True,
                                timeout=limit)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(argv, LATE, "", "git timed out")
+
+
+def _bare_repo(repo) -> bool:
+    """The folder itself holds a repository's shape, `HEAD` with `objects` and `refs`: a bare
+    repository. A checkout holds `.git` there, and a linked worktree a `.git` file."""
+    return all(os.path.lexists(os.path.join(repo, n)) for n in ("HEAD", "objects", "refs"))
 
 
 def _out(cwd, *args) -> str | None:
@@ -565,7 +574,8 @@ def stage(repo: Path, rid: str, base: str, note: Callable | None = None
         except GitLate as e:
             return None, f"{e} in {wt}"
     else:
-        r = _git(repo, "worktree", "add", str(Path(".claude") / "worktrees" / rid), "-b", rid, base)
+        r = _git(repo, "worktree", "add", str(Path(".claude") / "worktrees" / rid), "-b", rid, base,
+                 named=True)
         if r.returncode != 0:
             return None, _git_why(r, "git worktree add")
     link_venvs(repo, wt, note)
@@ -1130,13 +1140,14 @@ def sha_lines(repo: Path, sha: str, lines: list, env: dict, pick=None,
     top = tempfile.mkdtemp(prefix=prefix)
     tree = Path(top) / "tree"
     try:
-        r = _git(repo, "worktree", "add", "--detach", str(tree), sha)
+        r = _git(repo, "worktree", "add", "--detach", str(tree), sha, named=True)
         if r.returncode != 0:
             return None, _git_why(r, "git worktree add")
         link_venvs(repo, tree, note)
         return run_lines(tree, lines, env, pick), None
     finally:
-        removed = _git(repo, "worktree", "remove", "--force", str(tree)).returncode == 0
+        removed = _git(repo, "worktree", "remove", "--force", str(tree),
+                       named=True).returncode == 0
         mine = os.path.realpath(top) + os.sep
         shutil.rmtree(top, ignore_errors=True)
         if not removed:                 # never a prune: it drops other sittings' trees (N1)
