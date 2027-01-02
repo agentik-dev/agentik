@@ -883,7 +883,7 @@ class Chain:
                 continue
             try:
                 self.g = self.guards()                  # again before each restart
-            except resolver.ResolveError as e:          # row 287 R2: the last good read holds
+            except (resolver.ResolveError, OSError) as e:   # row 287 R2: the last good read
                 err = str(e)                            # never `why`: the record's reason
                 if err not in self._kept_said:
                     self._kept_said.add(err)

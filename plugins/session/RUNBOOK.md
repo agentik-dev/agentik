@@ -1443,8 +1443,9 @@ Replace the ID, date, time, lists and path. Codex checkpoints omit `--state`.
   that never lifts ends with the sitting: exit it, and the chain stops with
   that reason: a cap, STOP file or `not-respawn` hold that the last
   poll saw stays the reason, even where it lifted since. Settings that stop
-  resolving hold nothing: the restart uses those of the last good read and
-  says so once, after the sitting's exit. The floor is the
+  resolving or cannot be read hold nothing: the restart uses those of the last
+  good read and says so once for each error, at the restart itself; a stop, a
+  hang-up or a mended file says nothing of it. The floor is the
   exception: the launcher waits out the rest of it and restarts. A helper or
   an unsent prompt that held the end holds nothing once the sitting has
   exited 0.

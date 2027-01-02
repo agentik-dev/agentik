@@ -1182,8 +1182,8 @@ class Chain:
         self.budget = RestartBudget(self.fx, self.state, self.name)
         self.g = dict(DEFAULTS)
         self.started = 0.0
-        self._kept_said: set = set()    # row 287 R3: the resolve errors said, by their text
-        self._kept_due: list = []       # and those waiting for the terminal (§3.7)
+        self._kept_said: set = set()    # row 287 R3: the failed reads' texts said, by their text
+        self._kept_err: str | None = None   # the last read's error; a read that succeeds clears it
         self._said: str | None = None   # the reason held.json names; "" before a watch (S37)
         self._by: list = []             # nw6 R3: the labels held.json names for the helpers
         self._since = None              # and since when they hold
@@ -1383,7 +1383,6 @@ class Chain:
             rc, ended_by, held = self._watch(proc, sid, start)
             cut = len(self.got)                  # the signals taken while the child ran
             self.fx.tty_restore(attrs)                     # §3.7: before anything prints
-            self._say_kept()                     # row 287 R3: a read kept while the child ran
             for what, past in (("a stale helper call", [s for s in self.went_past
                                                         if not s.get("ceiling")]),
                                ("a helper call at the ceiling",      # nw6b Y3
@@ -1437,6 +1436,7 @@ class Chain:
                     self._reconcile()             # R2: after the restart line, before the successor
                     reason = self._halted()       # R2's review fold, F1: a stop in the pass
                     if reason is None:
+                        self._say_kept()          # row 287 R3: at the restart itself alone
                         prev, sid, args, back = sid, nxt, succ, None
                         continue
             self._stop(sid, reason, code, seconds)
@@ -1583,14 +1583,16 @@ class Chain:
         if held == "not-respawn" and not fresh:
             return held, seen, False             # F1: only the main thread's confirm lifts it
         if held is not None:
-            self._resolve()                      # F4: a config edit counts on a hold
+            if self._resolve():                  # F4: a config edit counts on a hold
+                self._say_guards()
         if fresh or held is not None:
             held = self._checks(sdir, sid, start, now)
             if held:
                 return held, seen, False
         if not self._ready(sdir, now):
             return None, seen, False
-        self._resolve()                          # §4: a config edit counts before the signal
+        if self._resolve():                      # §4: a config edit counts before the signal
+            self._say_guards()
         held = self._checks(sdir, sid, start, now)           # N4: again, right before
         if held is None:
             self.went_past = list(self._stale)       # u1 R1: said once the terminal is back
@@ -1611,27 +1613,26 @@ class Chain:
             return
         self._guards_said = doc
 
-    def _resolve(self) -> None:
-        """The guards resolved again (§4). Row 287 R2: a ResolveError keeps the guards of the
-        last read that succeeded, and its line waits for the terminal (§3.7, `_say_kept`)."""
+    def _resolve(self) -> bool:
+        """The guards resolved again (§4); False where the read failed. Row 287 R2: a later
+        read that raises ResolveError or OSError keeps the guards of the last read that
+        succeeded; its text is kept for `_say_kept`, and a read that succeeds clears it."""
         try:
-            self.g = self.guards()
-        except resolver.ResolveError as e:
-            self._kept(str(e))
-            return
-        self._say_guards()
-
-    def _kept(self, why: str) -> None:
-        """Row 287 R3: one line for each distinct error text, said by `_say_kept`."""
-        if why not in self._kept_said:
-            self._kept_said.add(why)
-            self._kept_due.append(why)
+            g = self.guards()
+        except (resolver.ResolveError, OSError) as e:
+            self._kept_err = str(e)
+            return False
+        self.g, self._kept_err = g, None
+        return True
 
     def _say_kept(self) -> None:
-        """The lines `_kept` holds, once the terminal is back."""
-        for why in self._kept_due:
+        """Row 287 R3: at the restart itself, after the last check that could still stop the
+        chain, the last read's error if it failed: once for each text in the chain's life.
+        A hang-up, a stop or a mended file says nothing (review 1, F2 and F3)."""
+        why = self._kept_err
+        if why is not None and why not in self._kept_said:
+            self._kept_said.add(why)
             self.fx.say(f"{self.name}: {why}; the restart uses the settings of the last good read")
-        self._kept_due = []
 
     def _holders(self, sdir, now) -> list | None:
         """nw6 Z1: what holds the respawn on this poll, by label, read as `_ready`'s helper
@@ -1821,11 +1822,7 @@ class Chain:
         has exited."""
         sdir = resolver.session_dir(self.state, sid)
         if "e" in which:                     # the launcher's own end resolved before it
-            try:
-                self.g = self.guards()                       # §4: again before each restart
-            except resolver.ResolveError as e:               # row 287 R2: the last good read
-                self._kept(str(e))
-            self._say_kept()                                 # the child has exited
+            self._resolve()                                  # §4: again before each restart
         marker = _json(sdir / hooks.MARKER)
         now = self.fx.now()
         reason = self._checks(sdir, sid, start, now, which)
