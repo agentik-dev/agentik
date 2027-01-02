@@ -1182,7 +1182,8 @@ class Chain:
         self.budget = RestartBudget(self.fx, self.state, self.name)
         self.g = dict(DEFAULTS)
         self.started = 0.0
-        self.config_error: str | None = None   # a resolve that failed while a child ran
+        self._kept_said: set = set()    # row 287 R3: the resolve errors said, by their text
+        self._kept_due: list = []       # and those waiting for the terminal (§3.7)
         self._said: str | None = None   # the reason held.json names; "" before a watch (S37)
         self._by: list = []             # nw6 R3: the labels held.json names for the helpers
         self._since = None              # and since when they hold
@@ -1382,6 +1383,7 @@ class Chain:
             rc, ended_by, held = self._watch(proc, sid, start)
             cut = len(self.got)                  # the signals taken while the child ran
             self.fx.tty_restore(attrs)                     # §3.7: before anything prints
+            self._say_kept()                     # row 287 R3: a read kept while the child ran
             for what, past in (("a stale helper call", [s for s in self.went_past
                                                         if not s.get("ceiling")]),
                                ("a helper call at the ceiling",      # nw6b Y3
@@ -1580,16 +1582,15 @@ class Chain:
         fresh, seen = conf != seen, conf
         if held == "not-respawn" and not fresh:
             return held, seen, False             # F1: only the main thread's confirm lifts it
-        if held is not None and not self._resolve():
-            return "config", seen, False         # F4: a config edit counts on a hold
+        if held is not None:
+            self._resolve()                      # F4: a config edit counts on a hold
         if fresh or held is not None:
             held = self._checks(sdir, sid, start, now)
             if held:
                 return held, seen, False
         if not self._ready(sdir, now):
             return None, seen, False
-        if not self._resolve():                  # §4: a config edit counts before the signal
-            return "config", seen, False
+        self._resolve()                          # §4: a config edit counts before the signal
         held = self._checks(sdir, sid, start, now)           # N4: again, right before
         if held is None:
             self.went_past = list(self._stale)       # u1 R1: said once the terminal is back
@@ -1610,19 +1611,27 @@ class Chain:
             return
         self._guards_said = doc
 
-    def _resolve(self) -> bool:
-        """The guards resolved again (§4); False on a ResolveError. Its text is kept when
-        it first appears and cleared once the config resolves again (Amendment 1, F4);
-        §3.7: nothing printed while a child runs, the error prints at the stop (N1)."""
+    def _resolve(self) -> None:
+        """The guards resolved again (§4). Row 287 R2: a ResolveError keeps the guards of the
+        last read that succeeded, and its line waits for the terminal (§3.7, `_say_kept`)."""
         try:
             self.g = self.guards()
         except resolver.ResolveError as e:
-            if self.config_error is None:
-                self.config_error = str(e)
-            return False
-        self.config_error = None
+            self._kept(str(e))
+            return
         self._say_guards()
-        return True
+
+    def _kept(self, why: str) -> None:
+        """Row 287 R3: one line for each distinct error text, said by `_say_kept`."""
+        if why not in self._kept_said:
+            self._kept_said.add(why)
+            self._kept_due.append(why)
+
+    def _say_kept(self) -> None:
+        """The lines `_kept` holds, once the terminal is back."""
+        for why in self._kept_due:
+            self.fx.say(f"{self.name}: {why}; the restart uses the settings of the last good read")
+        self._kept_due = []
 
     def _holders(self, sdir, now) -> list | None:
         """nw6 Z1: what holds the respawn on this poll, by label, read as `_ready`'s helper
@@ -1800,8 +1809,6 @@ class Chain:
         if not ended_by and rc != 0:
             return "crash", code, None, 0
         if held and held != "floor":         # as the last poll saw it; the floor is judged again
-            if held == "config" and self.config_error:
-                self.fx.say(f"{self.name}: {self.config_error}")
             return held, code, None, 0
         # Recheck the restart count even after our own signal.
         reason, marker, count = self._judge(sid, start, "bc" if ended_by else "abcde")
@@ -1816,9 +1823,9 @@ class Chain:
         if "e" in which:                     # the launcher's own end resolved before it
             try:
                 self.g = self.guards()                       # §4: again before each restart
-            except resolver.ResolveError as e:
-                self.fx.say(f"{self.name}: {e}")
-                return "config", None, 0
+            except resolver.ResolveError as e:               # row 287 R2: the last good read
+                self._kept(str(e))
+            self._say_kept()                                 # the child has exited
         marker = _json(sdir / hooks.MARKER)
         now = self.fx.now()
         reason = self._checks(sdir, sid, start, now, which)

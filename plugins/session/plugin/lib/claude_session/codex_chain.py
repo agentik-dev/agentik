@@ -487,6 +487,7 @@ class Chain:
         self.model = None
         self.limits = None
         self._said: set = set()
+        self._kept_said: set = set()    # row 287 R3: the resolve errors said, for the chain's life
         self._taken: set = set()     # the records this chain's starts made
         self.tag = tag(name)
         self.notice = Notice(self.state, name, self.cwd)
@@ -882,11 +883,12 @@ class Chain:
                 continue
             try:
                 self.g = self.guards()                  # again before each restart
-            except resolver.ResolveError as e:
-                self.notice.clear()
-                why = str(e)
-                self._once("why", f"{why}; this sitting is not restarted")
-                continue
+            except resolver.ResolveError as e:          # row 287 R2: the last good read holds
+                err = str(e)                            # never `why`: the record's reason
+                if err not in self._kept_said:
+                    self._kept_said.add(err)
+                    self.fx.say(f"{self.name}: {err}; the restart uses the settings of the "
+                                "last good read")
             if self._capped(now):
                 self.notice.show(*status, "restart cap")
                 self._once("cap", "restart cap reached or ledger unreadable. "
