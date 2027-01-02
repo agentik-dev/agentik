@@ -277,8 +277,9 @@ a STOP too. No wake is then offered until a prompt you type has ended and its
 Stop hook has run, and the message waits. With `wake.codex` on, run no Claude
 session in the same checkout, since both may be woken for one message.
 
-An idle turn has two wakes at most, and an attended chain four in an hour, counted
-over its restarts in the chain's folder. The second comes a minute
+An idle turn has two wakes at most, and a chain four in an hour, attended or not,
+counted over its restarts in the chain's folder; only an unattended chain started
+with `--wake-work` has no such bound (below). The second comes a minute
 after the first was refused, or ten minutes after it was lost, with its message
 waiting again. However late a wake arrives, the trusted hooks accept one at most
 for each idle turn. A turn you interrupted is not woken from. A turn that ended
@@ -336,8 +337,9 @@ Wakes for ready work stop after two in a row with no progress, or eight, until t
 Starting the chain again at a terminal, attended, counts as typing, also where a script starts it
 there; a restart does not.
 Progress is a changed Next act that is ready, or a commit by `agentik session checkpoint`. With one
-among them, there are at most four wakes an hour. Otherwise an attended chain has at most four
-wakes an hour for lines and results, over its restarts, and an unattended chain has no such bound. Turning
+among them, there are at most four wakes an hour. Otherwise a chain has at most four wakes
+an hour for lines and results, over its restarts, attended or not; an unattended chain started
+with `--wake-work` has no such bound. Turning
 `wake.codex` off stops every wake at once.
 These two cases follow the rules above for a message: the turn does nothing without the accepted
 line beside its prompt, a refused or lost wake may have a second offer, and no wake goes to a
