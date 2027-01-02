@@ -2655,13 +2655,32 @@ def grant_env(e: dict) -> dict:
     return env
 
 
+def factor_of(text) -> float | None:
+    """The test time factor `text` gives, as the tests' `_timing.scaled` reads it: a number of
+    at least 1, not infinite; None where `scaled` would not take it and uses its default."""
+    try:
+        factor = float(text)
+    except (TypeError, ValueError):
+        return None
+    return factor if 1 <= factor < float("inf") else None
+
+
+def factor_compared(text) -> bool:
+    """Review 1, F4: whether a test time factor sets two checks apart, one over
+    `FACTOR_LOADED`, since some tests assert a bound the factor lengthens; a factor at most it,
+    or one that reads as the default, proves the same as the landing's own."""
+    factor = factor_of(text)
+    return factor is not None and factor > FACTOR_LOADED
+
+
 def time_factor(e: dict, ceiling) -> dict | None:
     """Row 236, item 1: the test time factor of a check's job (`_check_like`), read at its
     start: the one its caller set, which stands, else `FACTOR_CALM` where the judged load
     (`e["load_judged"]`) is at or under `ceiling` and `FACTOR_LOADED` over it or where the
     load was not read. {"value", "load", "ceiling", "set"}, `set` "caller" or "gate"; None
-    for any other job, which gets no factor. The factor lengthens a test's own bounds alone,
-    so no proof compares it (`land.env_digest`)."""
+    for any other job, which gets no factor. The factor lengthens a test's own time bounds,
+    which some tests assert, so a proof compares one over `FACTOR_LOADED` (`land.env_digest`,
+    `factor_compared`)."""
     if not _check_like(e.get("command")):
         return None
     judged = e.get("load_judged") if _number(e.get("load_judged")) else None

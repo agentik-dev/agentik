@@ -192,15 +192,28 @@ def check_env(tree, drop):
 
 
 def env_digest(env):
-    """Each name of `env` but the job's mark, its grant (`gate.GRANT_ENV`, hw6 B5) and the
-    test time factor (`gate.TIME_FACTOR`, row 236: it lengthens a test's own bounds and never
-    changes what a test asserts, whoever set it), mapped to its value's SHA-256, 16 hex digits:
-    the record holds no value (brief 2, R2)."""
+    """Each name of `env` but the job's mark, its grant (`gate.GRANT_ENV`, hw6 B5) and a test
+    time factor (`gate.TIME_FACTOR`, row 236) at most `gate.FACTOR_LOADED` or one that reads as
+    the default, mapped to its value's SHA-256, 16 hex digits: the record holds no value (brief
+    2, R2). The factor lengthens a test's own time bounds, and some tests assert such a bound,
+    so a higher one is kept and compared (review 1, F4): a check at 50 proves nothing for a
+    landing at 3, nor the other way round."""
     import hashlib
     from . import gate
     return {k: hashlib.sha256(v.encode("utf-8", "surrogateescape")).hexdigest()[:16]
             for k, v in sorted(env.items())
-            if k != gate.JOB_MARK and k not in gate.GRANT_ENV and k != gate.TIME_FACTOR}
+            if k != gate.JOB_MARK and k not in gate.GRANT_ENV
+            and (k != gate.TIME_FACTOR or gate.factor_compared(v))}
+
+
+def _factor_free(digests):
+    """`digests` less a `gate.TIME_FACTOR` whose digest is that of 3 or 4, the gate's own
+    factors, which an older record digested (review 1, F4)."""
+    from . import gate
+    low = {_value_digest(str(v)) for v in (gate.FACTOR_CALM, gate.FACTOR_LOADED)}
+    if not isinstance(digests, dict) or digests.get(gate.TIME_FACTOR) not in low:
+        return digests
+    return {k: v for k, v in digests.items() if k != gate.TIME_FACTOR}
 
 
 def held_digest():
@@ -232,11 +245,15 @@ def env_differs(was, now, held=None, ignore=()):
     whatever its caller held (`_runner.git_env`), so they never set two checks apart, and the
     landing's own environment holds them where its builder's check record does not
     (s2-live-wiring-settle-landing, the check of c6f4765aa). Nor are `QUIET`'s, for the same
-    reason (s2-gate-graft-advice R7). Nor is `gate.TIME_FACTOR` (row 236), which a record
-    written before `env_digest` left it out may hold."""
+    reason (s2-gate-graft-advice R7). `gate.TIME_FACTOR` is compared where `env_digest` kept
+    it, a factor over `gate.FACTOR_LOADED`, since the factor lengthens a test's own time bounds
+    and some tests assert such a bound (row 236, review 1's F4). A record written before
+    `env_digest` left a low factor out holds a digest of whatever was typed: one of 3 or 4
+    proves as if it were not there (`_factor_free`), and any other is compared."""
     from . import gate
     held = held or {}
-    skipped = set(ignore) | set(PINNED) | set(QUIET) | {gate.TIME_FACTOR}
+    was, now = _factor_free(was), _factor_free(now)
+    skipped = set(ignore) | set(PINNED) | set(QUIET)
     return next((k for k in sorted(set(was) | set(now))
                  if k not in skipped and k not in gate.GRANT_ENV and not gate.withheld(k)
                  and was.get(k) != now.get(k, held.get(k))), None)
