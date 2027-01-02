@@ -1,5 +1,6 @@
 """A waiting message reopens an idle Auggie session in the same conversation (design/73, part B).
 Local fake hosts and a stand-in for Session's `line wake` only. No account, service or real session."""
+import io
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,19 @@ class PurposeTest(LaunchCase):
         adapter.reopen(SID, "/log.jsonl", {})
         self.assertIn("asked for its handover", adapter.failure(os.environ))
         self.assertFalse(adapter.unconfirmed({"handover_state": "completed"}))
+
+    def test_a_wake_signalled_after_a_confirmed_handover_reopening(self):
+        # Review 2 of batch 0102-1, observation 1: the record confirms the handover request, not the
+        # message of the wake that was signalled since.
+        self.adapter.reopen(SID, "/log.jsonl", {"session_id": SID})
+        self.adapter.prepare(self.sup)
+        patch_meter(self.adapter.key, {"submitted": True}, env=self.sup.env, create=False)
+        self.assertEqual(self.doc()["submitted"], True)
+        self.adapter.purpose, self.adapter.text, self.adapter.signalled = "message", TEXT, True
+        words = self.adapter.failure(self.sup.env)
+        self.assertIn("which it has not taken; the message is given back.", words)
+        self.assertNotIn("took it", words)
+        self.assertTrue(words.endswith("agentik harness session --host auggie --reopen " + SID))
 
     def test_the_record_names_the_purpose(self):
         self.adapter.reopen(SID, "/log.jsonl", {"session_id": SID}, "message", TEXT)
@@ -400,6 +414,35 @@ class WakeRunTest(ReopenTest):
                 else:
                     self.assertIn("which it has not taken; the message is given back.", said)
                 self.assertNotIn("handover", said)
+
+    def test_a_second_wake_signalled_and_the_supervisor_stopped_before_the_reopening(self):
+        # Review 2 of batch 0102-1, F1: the record is the earlier launch's, which took message 1;
+        # message 2 is given back, and the words say so.
+        real = AuggieAdapter.signal
+        count = [0]
+
+        def signal_then_stop(adapter, supervisor):
+            got = real(adapter, supervisor)
+            if got:
+                count[0] += 1
+                if count[0] == 2:
+                    # What the supervisor's own handler does at a SIGTERM.
+                    supervisor.stop_signal = signal.SIGTERM
+            return got
+
+        err = io.StringIO()
+        with mock.patch.object(AuggieAdapter, "signal", signal_then_stop):
+            with self.assertRaises(SystemExit) as stopped:
+                self.wake_host({"total": 5}, {"total": 5}, {"total": 5, "lives": 0},
+                               wake={"take": ["due", "due"]}, err=err)
+        self.assertEqual((stopped.exception.code, count[0]), (143, 2))
+        self.assertEqual(len(acts(self, "return")), 1)
+        self.assertEqual([one.get("submitted") for one in self.records()][-1], True)
+        said = err.getvalue().splitlines()
+        self.assertEqual(said[-1], "agentik harness session --host auggie --reopen " + SID)
+        self.assertIn("was reopened for a waiting message, which it has not taken; the message is "
+                      "given back.", said[-2])
+        self.assertNotIn("took it", err.getvalue())
 
     def test_it_lives_unconfirmed(self):
         with mock.patch.object(auggie_session, "START_TIMEOUT", 0.3):
