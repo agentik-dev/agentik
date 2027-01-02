@@ -486,7 +486,7 @@ class TestR11Lock(VerbBase):
         calls = [line.split("\t") for line in log.read_text().splitlines()]
         self.assertEqual([c for c in calls if c[0] != "free"], [])
         common = [c for c in calls if "--git-common-dir" in c]
-        options = ["--no-lazy-fetch", "-c", "safe.bareRepository=explicit",
+        options = ["-c", "safe.bareRepository=explicit",
                    "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                    "-c", "commit.gpgSign=false", "-c", "log.showSignature=false", "rev-parse"]
         self.assertEqual(common, [
