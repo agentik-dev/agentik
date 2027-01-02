@@ -204,7 +204,7 @@ FABLE_MAX = 2
 # Packet lr5-wake A4: `lines` is a mapping whose one key is `wake`, one of these; the
 # waiter reads it at each look (waiter.py), and a file keeps it by hand (entry 9).
 LINES_KEYS = ("wake",)
-WAKE_KEYS = ("codex",)                 # design/71 section 7: one key for each host
+WAKE_KEYS = ("codex", "auggie")       # design/71 section 7, design/73 section 4: one for each host
 # lr5 A4 and design/71 section 7: a named launch leaves these keys to the files (resolve, plug)
 FILE_KEYS = ("lines", "wake")
 # Packet ux-answers-hooks R1 (hq entry 20): the house rules, the Workflow denial and the family
@@ -991,8 +991,9 @@ def _validate(s: dict) -> None:
     wk = s.get("wake")
     if not isinstance(wk, dict) or set(wk) != set(WAKE_KEYS):
         raise ResolveError("wake must be a mapping of " + ", ".join(WAKE_KEYS))
-    if wk["codex"] not in LINES_WAKES:
-        raise ResolveError(f"wake.codex must be one of {', '.join(LINES_WAKES)}")
+    for host in WAKE_KEYS:
+        if wk[host] not in LINES_WAKES:
+            raise ResolveError(f"wake.{host} must be one of {', '.join(LINES_WAKES)}")
     cp = s.get("checkpoint_at")
     if not isinstance(cp, (int, float)) or isinstance(cp, bool) or not 0 < cp <= 1:
         raise ResolveError("checkpoint_at must be in (0, 1]")

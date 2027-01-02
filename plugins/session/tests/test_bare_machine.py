@@ -543,7 +543,7 @@ def _modules():
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
-        "fill", "lines", "line_inbox", "waiter", "codex_record", "codex_wake", "headroom", "recovery",
+        "fill", "lines", "line_inbox", "line_wake", "waiter", "codex_record", "codex_wake", "headroom", "recovery",
         "store", "shown")}
 
 
@@ -734,6 +734,11 @@ READERS = {
                           lambda m, d: m["state"].handed(d, "s")[0]),
     ("waiter", "_wakes"): ("w.json", {"session": "s", "at": [1.0], "ids": ["0123456789ab"]},
                            lambda m, d: m["waiter"]._wakes(d, *_waited(m, d, "wakes/s.json"))),
+    ("line_wake", "_load"): ("w.json", {"session": "auggie-1-1", "host": "auggie", "pid": 1,
+                                        "began": "1", "at": [1.0], "ids": ["0123456789ab"],
+                                        "wakes": [{"wake": "w", "ids": ["0123456789ab"]}]},
+                             lambda m, d: m["line_wake"]._load(
+                                 d, _waited(m, d, "wakes/auggie-1-1.json")[0], "auggie-1-1")),
     ("waiter", "_held"): ("w.json", {"session": "s", "pid": 1}, lambda m, d: _holder(m, d)),
     ("shown", "_doc"): ("showing/0123456789ab.json", {"folder": "taken", "at": 1.0, "pid": None},
                         lambda m, d: m["shown"].read(d, "0123456789ab").folder),

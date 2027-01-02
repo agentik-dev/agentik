@@ -302,11 +302,14 @@ def hold(root, t: str) -> int | None:
         return None
 
 
-def used(root, t: str, sid: str) -> set:
+def used(root, t: str, sid: str, own: str | None = None) -> set:
     """design/71 F1: the lines a session of the box was woken for already, `sid`'s own and those
     of any other session that still stands there with its sitting open; one that ended keeps no
-    line from its successor."""
-    ids = set(_wakes(root, t, sid)["ids"])
+    line from its successor. An Auggie supervisor's record counts while that supervisor lives
+    (design/73 section 4 item 2); `own`, the record of the supervisor that looks for
+    conversation `sid`, gives only that conversation's lines, since an earlier one has ended."""
+    from . import line_wake
+    ids = set(_wakes(root, t, sid)["ids"]) if own is None else line_wake.mine(root, t, own, sid)
     d = lines.box(root, t) / WAKES
     if os.path.islink(d):
         return ids
@@ -317,6 +320,10 @@ def used(root, t: str, sid: str) -> set:
     for name in names:
         other = name[:-5] if name.endswith(".json") else None
         if not other or other == sid or not standing._SID.match(other):
+            continue
+        if other.startswith(line_wake.PREFIX):
+            if other != own and line_wake.lives(other):
+                ids |= _wakes(root, t, other)["ids"]
             continue
         try:
             rec = standing._read(standing._file(root, t, other))
