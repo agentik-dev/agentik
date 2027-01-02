@@ -1032,26 +1032,34 @@ _RAN = re.compile(r"check-affected: ran (\d+)/(\d+) (\S+) in (\d+(?:\.\d+)?) s, 
 
 def component_seconds(log, begin, names):
     """Row 236: [{name, seconds, exit}] of those of `names`, what `make check` selects in its
-    order, that `SELECTOR` ran, read from the job's `log` from `begin` on: the line it writes
-    after each, whole, its number, count and name as they must be, the red one that ended the
-    run included. None where the log cannot be read."""
+    order, that `SELECTOR` ran, read from the job's `log` from `begin` on: for each index, the
+    last line it writes after that component, whole, its number, count and name as they must
+    be, that comes after that component's own `run` line (`gate.REACHED`, whole) and before the
+    next one's (review 1, F2), the red one that ended the run included. What a component prints
+    before the next one's `run` line can so change no earlier component's line, nor one with no
+    `run` line of its own. None where the log cannot be read."""
+    from . import gate
     if log is None or begin is None:
         return None
-    got = []
+    runs = [("%s%d/%d %s" % (gate.REACHED, i, len(names), name)).encode("utf-8", "surrogateescape")
+            for i, name in enumerate(names, 1)]
+    got, at = {}, 0                     # at: the index whose run line was read last, from 1
     try:
         with open(log, "rb") as fh:
             fh.seek(begin)
             for line in fh:
-                if not line.startswith(b"check-affected: ran "):
+                whole = line.rstrip(b"\r\n")
+                if at < len(runs) and whole == runs[at]:
+                    at += 1
                     continue
-                m = _RAN.match(line.rstrip(b"\r\n").decode("utf-8", "replace"))
-                at = len(got)
-                if m and at < len(names) and (int(m[1]), int(m[2]), m[3]) == \
-                        (at + 1, len(names), names[at]):
-                    got.append({"name": m[3], "seconds": float(m[4]), "exit": int(m[5])})
+                if at == 0 or not line.startswith(b"check-affected: ran "):
+                    continue
+                m = _RAN.match(whole.decode("utf-8", "replace"))
+                if m and (int(m[1]), int(m[2]), m[3]) == (at, len(names), names[at - 1]):
+                    got[at] = {"name": m[3], "seconds": float(m[4]), "exit": int(m[5])}
     except OSError:
         return None
-    return got
+    return [got[i] for i in sorted(got)]
 
 
 class Selection:

@@ -13,19 +13,48 @@ def ran(i, n, name, secs, code=0):
     return "check-affected: ran %d/%d %s in %.1f s, exit %d\n" % (i, n, name, secs, code)
 
 
+def run_line(i, n, name):
+    return "check-affected: run %d/%d %s\n" % (i, n, name)
+
+
 def test_the_lines_are_read_in_order_from_the_start(tmp_path):
     log = tmp_path / "log"
-    before = ran(1, 4, "commons", 99.0)             # a line of an earlier run, before `begin`
-    log.write_text(before + "check-affected: run 1/4 commons\n" + ran(1, 4, "commons", 12.5)
-                   + "noise " + ran(2, 4, "runner", 1.0)        # not a whole line
+    before = run_line(1, 4, "commons") + ran(1, 4, "commons", 99.0)   # an earlier run's
+    log.write_text(before + run_line(1, 4, "commons") + ran(1, 4, "commons", 12.5)
+                   + run_line(2, 4, "runner") + "noise " + ran(2, 4, "runner", 1.0)  # not whole
                    + ran(3, 4, "runner", 2.0)                   # out of its order
-                   + ran(2, 4, "runner", 3.25) + ran(3, 4, "session", 40.0, 2))
+                   + ran(2, 4, "runner", 3.25)
+                   + run_line(3, 4, "session") + ran(3, 4, "session", 40.0, 2))
     got = land.component_seconds(str(log), len(before), NAMES)
     assert got == [{"name": "commons", "seconds": 12.5, "exit": 0},
                    {"name": "runner", "seconds": 3.2, "exit": 0},
                    {"name": "session", "seconds": 40.0, "exit": 2}]
     assert land.component_seconds(str(tmp_path / "none"), 0, NAMES) is None
     assert land.component_seconds(None, None, NAMES) is None
+
+
+def test_a_components_output_changes_no_other_components_line(tmp_path):
+    """Review 1, F2: commons' own output imitates its line and the next one's; the last whole
+    line after its own run line stands, and a component with no run line is not reached."""
+    log = tmp_path / "log"
+    log.write_text(run_line(1, 3, "commons") + ran(1, 3, "commons", 0.1)
+                   + ran(2, 3, "session", 0.2) + ran(1, 3, "commons", 812.0, 2))
+    names = ["commons", "session", "relay"]
+    assert land.component_seconds(str(log), 0, names) == [
+        {"name": "commons", "seconds": 812.0, "exit": 2}]
+    s = selection(tmp_path, log.read_text(), first=names)
+    s.timed = land.component_seconds(s.log, s.begin, s.first)
+    assert s.times()["not_reached"] == ["session", "relay"]
+
+
+def test_a_later_components_output_changes_no_earlier_line(tmp_path):
+    log = tmp_path / "log"
+    log.write_text(run_line(1, 3, "commons") + ran(1, 3, "commons", 4.0, 0)
+                   + run_line(2, 3, "session") + ran(1, 3, "commons", 0.1, 2)
+                   + ran(2, 3, "session", 9.0, 0))
+    assert land.component_seconds(str(log), 0, ["commons", "session", "relay"]) == [
+        {"name": "commons", "seconds": 4.0, "exit": 0},
+        {"name": "session", "seconds": 9.0, "exit": 0}]
 
 
 def selection(tmp_path, text, first=NAMES):
@@ -37,7 +66,8 @@ def selection(tmp_path, text, first=NAMES):
 
 
 def test_the_selection_names_each_component_not_reached(tmp_path):
-    s = selection(tmp_path, ran(1, 4, "commons", 5.0) + ran(2, 4, "runner", 7.0, 2))
+    s = selection(tmp_path, run_line(1, 4, "commons") + ran(1, 4, "commons", 5.0)
+                  + run_line(2, 4, "runner") + ran(2, 4, "runner", 7.0, 2))
     s.timed = land.component_seconds(s.log, s.begin, s.first)
     assert s.times() == {"component_seconds": [{"name": "commons", "seconds": 5.0, "exit": 0},
                                                {"name": "runner", "seconds": 7.0, "exit": 2}],
