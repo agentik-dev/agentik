@@ -377,6 +377,27 @@ class WakeRunTest(ReopenTest):
                 self.assertNotIn("handover", err.splitlines()[-2])
                 self.assertEqual([one.get("wake") for one in self.records()], [None, None])
 
+    def test_a_client_that_took_the_message_and_then_ended_with_an_error(self):
+        # Review 1 of batch 0102-1, F1: the words follow the record, not the purpose alone.
+        for name, prompt, returns in (("confirmed", True, 0), ("not confirmed", False, 1)):
+            with self.subTest(name=name):
+                if self.wake_calls.exists():
+                    self.wake_calls.unlink()
+                code, _, err = self.wake_host({"total": 5},
+                                              {"prompt": prompt, "total": 5, "lives": 0.3, "exit": 3})
+                self.assertEqual(code, 3, err)
+                self.assertEqual(len(acts(self, "return")), returns)
+                self.assertEqual(self.records()[1].get("submitted") is True, prompt)
+                self.assertEqual(err.splitlines()[-1], "agentik harness session --host auggie --reopen " + SID)
+                said = err.splitlines()[-2]
+                if prompt:
+                    self.assertIn("was reopened for a waiting message and took it; its client then "
+                                  "ended with an error.", said)
+                    self.assertNotIn("given back", said)
+                else:
+                    self.assertIn("which it has not taken; the message is given back.", said)
+                self.assertNotIn("handover", said)
+
     def test_it_lives_unconfirmed(self):
         with mock.patch.object(auggie_session, "START_TIMEOUT", 0.3):
             code, _, err = self.wake_host({"total": 5}, {"prompt": False, "total": 5, "lives": 1})
