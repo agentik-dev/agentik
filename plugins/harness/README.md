@@ -148,11 +148,12 @@ the selected version before each start. Keep the same `agentik` command and
 session state available on rotation. See [Session styles](../session/RUNBOOK.md#session-styles)
 for optional project focus and supported modes.
 
-A supervised Auggie session with automatic handover on is asked for its handover twice at most. The
-first request comes at `RESPAWN` with the end of a tool call. If the session then stands idle with no
-handover, the supervisor says so in one line, ends the client and starts it again in the same conversation with
-the same request. It does that once, and only after five minutes with no open turn or tool call, no
-growth of the session log and no key at the terminal. A draft that was not sent is lost. `context.auto_handover_interactive: off` turns both requests off. If the
+A supervised Auggie session with automatic handover on is asked for its handover at `RESPAWN`, with
+the end of a tool call. A second request is off unless `context.auggie_reopen_idle` is on: if the
+session then stands idle with no handover, the supervisor says so in one line, ends the client and
+starts it again in the same conversation with the same request. It does that once, and only after five
+minutes with no open turn or tool call, no growth of the session log and no key at the terminal. A
+draft that was not sent is lost. `context.auto_handover_interactive: off` turns both requests off. If the
 reopened session ends without an answer, the supervisor prints the line that starts one on that
 conversation again, `agentik harness session --host auggie --reopen CONVERSATION`. A handover's successor is always a new session.
 
@@ -269,7 +270,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.73`, rendered `2026-12-26`, `1140` unittest cases.
+Status: version `0.5.74`, rendered `2026-12-26`, `1143` unittest cases.
 
 | Surface | State |
 | --- | --- |
