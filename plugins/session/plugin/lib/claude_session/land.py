@@ -1417,12 +1417,61 @@ def kept_for_run(root, tree):
         return None, "the look failed: %s" % err
 
 
+SCREEN_FAILED = "the settle screen failed, and the landing screens again"
+
+
+def settle_screen(repo, head, main):
+    """n914: the landing's settle on `<main>..<head>` in `repo`, by the landing's own function
+    (`agentik_runner.land.require_settle`), which starts settle.py beside the runner and git;
+    nothing of the branch's own code. None where it accepts; the landing's `Red` where settle
+    refuses (exit 1); else the words of the screen's own error, which refuses nothing."""
+    import sys
+    held = sys.stderr
+    try:
+        held.fileno()
+    except (AttributeError, OSError, ValueError):
+        sys.stderr = sys.__stderr__     # settle's stderr needs a descriptor; a caller's capture has none
+    try:
+        _runner.require_settle(repo, head, main)
+    except Red as red:
+        if red.step == "settle" and red.code == 1:
+            raise
+        said = " | ".join(ln for ln in (red.note or "").splitlines() if ln.strip())
+        return "%s exit %d: %s" % (red.step, red.code, said[:400] or "no words")
+    except Exception as err:                            # noqa: BLE001 - the landing screens
+        return "%s: %s" % (type(err).__name__, err)
+    finally:
+        sys.stderr = held
+    return None
+
+
+def check_screen(tree):
+    """n914, `gate run <worktree> --check`: None where the landing's screen does not apply, a
+    detached head, the branch `main`, a head that is main's commit, no main or head that can be
+    read, or no settle.py beside the runner; else `settle_screen` on main's commit and the head,
+    its `Red` raised where settle refuses."""
+    from . import gate
+    real = os.path.realpath(tree)
+    branch = gate._branch(real)
+    if not branch or branch == "main" or _runner.settle_script() is None:
+        return None
+    head, main = _rev(real, "HEAD^{commit}"), _rev(real, MAIN + "^{commit}")
+    if head is None or main is None or head == main:
+        return None
+    return settle_screen(real, head, main)
+
+
 def dry_check(root, repo, tree, branch, given, head, fresh, stamp):
     """R6: the line that says which check the landing would take; it claims no more than it
-    read."""
+    read. First, as the landing does, the settle screen of `<main>..<head>` (n914): a refusal is
+    the landing's red; an error of the screen is a note, and the line follows."""
+    code, ours = read(repo, "rev-parse", "--verify", "-q", MAIN + "^{commit}")
+    if code == 0 and _runner.settle_script() is not None:
+        why = settle_screen(repo, head, ours)
+        if why:
+            note("settle: %s: %s" % (SCREEN_FAILED, why))
     if fresh:
         return "check: would run its own (--fresh)"
-    code, ours = read(repo, "rev-parse", "--verify", "-q", MAIN + "^{commit}")
     if code != 0:
         return "check: would run its own (cannot read %s)" % MAIN
     if stamp and read(repo, "merge-base", "--is-ancestor", ours, head)[0] != 0:

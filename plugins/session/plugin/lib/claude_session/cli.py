@@ -3519,6 +3519,10 @@ def cmd_gate(args) -> int:
         if within is not None:
             return _gate_within_wait(root, e, within)
         return _gate_wait(root, e["id"], None, False) if args.wait else 0
+    if args.check and not args.in_job:                   # n914: the landing's screen first
+        screened = _gate_screen(args.repo)
+        if screened is not None:
+            return screened
     busy_box: list = []
     now = time.time()
     slot_key = gate.repo_key(os.path.realpath(args.repo)) \
@@ -3706,6 +3710,29 @@ def _gate_kept(root, repo) -> bool:
     print(gate.wait_line(result), flush=True)
     gate.say_store_failed(result)
     return True
+
+
+def _gate_screen(repo) -> int | None:
+    """n914: `land.check_screen` of the worktree before its check is queued. Where settle
+    refuses, its lines on stderr, the landing's red on stdout, exit 1 and nothing queued; an
+    error of the screen is one line on stderr and the check is queued (None), as where the
+    screen does not apply."""
+    from . import land
+    real = os.path.realpath(repo)
+    try:
+        why = land.check_screen(real)
+    except land.Red as red:
+        for line in (red.note or "").splitlines():
+            print(line, file=sys.stderr)
+        head = land._rev(real, "HEAD") or "?"
+        from . import gate
+        print(f"gate run --check: red {red.step} exit {red.code}, nothing queued: the landing "
+              f"of {gate._branch(real)} at {head[:12]} would be refused", flush=True)
+        return red.code
+    if why:
+        print(f"gate run --check: the settle screen failed, so the check is queued and the "
+              f"landing screens again: {why}", file=sys.stderr, flush=True)
+    return None
 
 
 def _gate_check(root, args, env, command):
