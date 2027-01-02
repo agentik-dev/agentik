@@ -577,6 +577,10 @@ class AuggieAdapter:
         self.log = None
         self.signalled = False
         self.told = set()
+        # What a reopening is for, `handover` or `message`, and the text that it sends (design/73,
+        # section 6 step 3). Only a reopening for the handover marks the two requests as made.
+        self.purpose = None
+        self.text = None
 
     def seed(self, path, digest=None):
         got, act = _read(path, supervised=True)
@@ -596,22 +600,26 @@ class AuggieAdapter:
         self.carried = {}
         return self.flags + [prompt]
 
-    def reopen(self, conversation, log, doc=()):
-        """The next client's arguments: the same conversation, with the request as its first prompt."""
+    def reopen(self, conversation, log, doc=(), purpose="handover", text=HANDOVER_REQUEST):
+        """The next client's arguments: the same conversation, with `text` as its first prompt, or
+        none where `text` is None. `purpose` says what the reopening is for."""
         self.reopened = self.conversation = conversation
-        self.expected = _digest(HANDOVER_REQUEST)
+        self.purpose, self.text = purpose, text
+        self.expected = None if text is None else _digest(text)
         self.before = [self.key] if self.key else []
         kept = dict(doc)
         self.carried = {name: kept[name] for name in (
-            "workspace", "model_id", "mark", "owner_turn_ids", "user_turns", "wakes")
+            "workspace", "model_id", "mark", "owner_turn_ids", "user_turns", "wakes",
+            "handover_requested", "handover_reopened")
             if name in kept}
-        # Both requests of this conversation are made, so neither comes again.
-        self.carried.update(session_id=conversation, reopened=True, handover_requested=1,
-                            handover_reopened=True)
+        self.carried.update(session_id=conversation, reopened=True, purpose=purpose)
+        if purpose == "handover":
+            # Both requests of this conversation are made, so neither comes again.
+            self.carried.update(handover_requested=1, handover_reopened=True)
         flags, end = self.flags, []
         if flags[-1:] == ["--"]:
             flags, end = flags[:-1], ["--"]
-        return flags + ["--session", log, HANDOVER_REQUEST] + end
+        return flags + ["--session", log] + ([] if text is None else [text]) + end
 
     def take_up(self, conversation, cwd, env, before=()):
         """`reopen` for the first client of a supervisor that the owner started on a conversation."""
@@ -675,6 +683,7 @@ class AuggieAdapter:
         def announce(doc):
             doc["reopening"] = {"purpose": "handover", "conversation": doc["session_id"],
                                 "digest": _digest(HANDOVER_REQUEST)}
+            self.purpose, self.text = "handover", HANDOVER_REQUEST
             return doc
 
         def last_look(doc):
@@ -744,11 +753,19 @@ class AuggieAdapter:
 
     def unconfirmed(self, doc):
         if self.reopened:
+            if self.expected is None:
+                return False
             # The text under the same conversation, or the handover that it asked for. No tool call.
-            return doc.get("submitted") is not True and doc.get("handover_state") != "completed"
+            # A handover that nobody asked for confirms no message.
+            return doc.get("submitted") is not True and (
+                self.purpose == "message" or doc.get("handover_state") != "completed")
         return self.expected and (not _confirmed(doc) or doc.get("session_id") == self.previous)
 
     def failure(self):
+        if (self.reopened or self.signalled) and self.purpose == "message":
+            return ("Auggie conversation %s was reopened for a waiting message, which it has not taken; "
+                    "the message is given back. To go on with the conversation, start a supervisor on "
+                    "it:\n%s" % (self.conversation, reopen_line(self.conversation)))
         if self.reopened or self.signalled:
             return ("Auggie conversation %s was asked for its handover, and none is recorded. "
                     "To ask it again, start a supervisor on it:\n%s"
