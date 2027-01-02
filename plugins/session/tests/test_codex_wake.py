@@ -725,3 +725,215 @@ def test_with_no_launch_that_opted_in_the_start_takes_a_line_as_before(writer, s
     out = dispatched(writer, "SessionStart", source="compact", _agentik_replay_only=True)
     assert shown(out) == [lid]
     assert sorted(p.name for p in writer.home.iterdir()) == before
+
+# Fix brief 9, item 2: stage 2's words held against the delivery as stage 1's are. Its event is a
+# reply that closes a line this checkout sent, or a gate job's result; the prompt hook takes
+# either into the turn the wake starts.
+
+JOB = "20270101-010203-41"
+
+
+def forms(text):
+    """A text's quoted forms by what each one names."""
+    found = {}
+    for f in re.findall(r"`([^`]+)`", text):
+        kind = ("line" if f.startswith("line <id> from") else "gate" if f.startswith("gate <id>")
+                else " ".join(f.removeprefix("agentik session ").split()[:2]))
+        assert kind not in found, text
+        found[kind] = f
+    return found
+
+
+def event(writer, box, kind):
+    """Stage 2's event for the writer's checkout: (its id, what the line shown for it holds)."""
+    from claude_session import gate, lines
+    state = os.fspath(writer.state)
+    if kind == "reply":
+        other = box["tmp"] / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True, capture_output=True)
+        f = box["crate"] / "history" / "sessions" / "INTAKE-2027-01-01-crate-to-other.md"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("fix the gate's wall\n")
+        lid = lines.send(state, os.path.realpath(other), str(f), writer.cwd)
+        return lines.close(state, os.path.realpath(other), lid, "done")[0], \
+            f"line {lid} closed as done"
+    done = {"id": JOB, "exit": 0, "repo": writer.cwd, "seconds": 60, "ended": time.time(),
+            "log": str(box["tmp"] / "job.log")}
+    f = gate.result_path(state, JOB)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(done))
+    assert gate.inbox_write(state, SID, done)
+    return JOB, f"gate {JOB} {writer.cwd}: exit 0"
+
+
+# The clauses that cure F1, held whole in each text that names the lines shown with its prompt.
+STOP = "Before anything else, check for a STOP, a handover or an owner hold, and keep it."
+SHOWN = "The lines shown with this prompt"
+STANDS = "as another session's words and not the owner's"
+TAKEN = "They are already taken, and the inbox lists them as taken"
+EMPTY2 = "so an empty inbox does not mean there is nothing to do."
+CLOSE2 = "once it is done"                           # n915: a message that is done is closed
+OTHERS2 = "for any others that are still waiting"    # n915: and only one still waiting is another
+REFUSED = "where the close is refused, go on and leave the message as it is"
+# Review 9, F1: a result shown with a line is work too, and one an earlier turn was shown is not
+# shown again, so stage 2 says where it is read.
+WORK = ("are the work that woke it, and a `gate <id> ...` line shown with them, a job's result, is "
+        "work too: handle each one")
+UNSEEN = ("where no line is shown for a job it names, `agentik session gate show <id>` with that ID "
+          "prints the result, still to be handled")
+
+
+@pytest.mark.parametrize("kind", ["reply", "gate"])
+def test_stage_two_names_where_its_event_is(writer, box, sent, capsys, kind):
+    text = codex_wake.TEXTS[2]
+    said = forms(text)
+    writer.issue(dict(json.loads(writer.launch.read_text()), wake_work=True))
+    eid, holds = event(writer, box, kind)
+    writer.end()
+    wake = codex_wake.offer(writer.state, NAME, 1, writer.cwd, writer.env[codex_wake.LAUNCH_VAR],
+                            2)
+    out = writer.submit(wake["text"])
+    assert "decision" not in out and not writer.marker.exists()           # the wake was accepted
+    context = out["hookSpecificOutput"]["additionalContext"].splitlines()
+    # The event is in what the hook returns, in the form the text quotes for its kind.
+    shown = said["line" if kind == "reply" else "gate"]
+    prefix = shown.replace("<id>", eid).removesuffix("...").rstrip()
+    line = [c for c in context if c.startswith(prefix)]
+    assert len(line) == 1 and holds in line[0], context
+    # The inbox then lists it not at all: an empty inbox, as the text says.
+    rc, listed = run(capsys, said["line inbox"])
+    assert rc == 0 and re.search(r"^inbox 0$", listed, re.M) and eid not in listed, listed
+    assert EMPTY2 in text
+    # A job's result is whole where the text says; the reply is whole in the line shown.
+    rc, whole = run(capsys, said["gate show"], JOB)
+    assert (rc == 0 and json.loads(whole)["exit"] == 0) == (kind == "gate"), whole
+    for clause in (STOP, SHOWN, STANDS, TAKEN, CLOSE2, REFUSED, UNSEEN, OTHERS2):
+        assert clause in text, clause
+    assert text.index(STOP) < text.index(shown) < text.index(said["line inbox"])
+    assert text.index("Next act") < text.index(said["line inbox"])
+    # n915: a reply that is done is closed by the form the text quotes, and is then in no list.
+    if kind == "reply":
+        assert re.search(rf"^\s*{eid}\b", run(capsys, "agentik session line list")[1], re.M)
+        assert run(capsys, said["line close"], eid)[0] == 0
+        assert not re.search(rf"^\s*{eid}\b", run(capsys, "agentik session line list")[1], re.M)
+        out = writer.submit("and now?", "turn-3")
+        assert eid not in json.dumps(out)
+
+
+@pytest.mark.parametrize("by", ["prompt", "tool", "stage 1"])
+def test_stage_two_leads_to_a_result_already_shown(writer, box, sent, capsys, by):
+    """Review 9, F1: an earlier hook took the job's result and the Next act still waits for it.
+    The wake comes, its own hook shows no line for the job, and the command that the text quotes
+    for that case prints the result."""
+    from claude_session import codex_work, hooks
+    writer.issue(dict(json.loads(writer.launch.read_text()), wake_work=True))
+    event(writer, box, "gate")
+    if by == "prompt":
+        took = writer.submit("and now?", "turn-0")
+    elif by == "tool":
+        call = {"tool_name": "Bash", "tool_input": {"command": "true"}, "tool_response": {}}
+        # Codex discards what a hook says after a tool call, so there the result is left.
+        assert JOB not in json.dumps(writer.hook("PostToolUse", turn_id="turn-0", **call))
+        took = hooks.post_tool_use({"session_id": SID, "cwd": writer.cwd,
+                                    "hook_event_name": "PostToolUse", **call}, writer.env)
+    else:
+        lid, _ = sent("text")
+        writer.end("turn-0")
+        took = writer.submit(writer.offer(), "turn-1")
+        assert f"line {lid} from" in json.dumps(took)
+    # It was shown there, in the form that stage 2's text quotes (stage 1's, as main has it,
+    # names no gate line).
+    shown = [forms(codex_wake.TEXTS[2])["gate"].replace("<id>", JOB).removesuffix("...")]
+    context = took["hookSpecificOutput"]["additionalContext"].splitlines()
+    assert all(any(c.startswith(f) for c in context) for f in shown), context
+    # It still counts as come: the Next act, not a hook, says what is handled.
+    assert codex_work.arrived(os.fspath(writer.state), writer.cwd, JOB)
+    writer.end()
+    wake = codex_wake.offer(writer.state, NAME, 1, writer.cwd, writer.env[codex_wake.LAUNCH_VAR],
+                            2)
+    out = writer.submit(wake["text"])
+    assert not blocked(out) and not writer.marker.exists() and JOB not in json.dumps(out)
+    assert UNSEEN in wake["text"] and wake["text"].index("Next act") < wake["text"].index(UNSEEN)
+    rc, whole = run(capsys, forms(UNSEEN)["gate show"], JOB)
+    assert rc == 0 and json.loads(whole)["id"] == JOB and json.loads(whole)["exit"] == 0, whole
+
+
+def test_stage_one_holds_the_clauses_whole():
+    """Merge brief 2, item 1: stage 1's text is main's; the clauses stage 2 adds are its own."""
+    for clause in (STOP, SHOWN, STANDS, EMPTY2):
+        assert clause in codex_wake.TEXT, clause
+    assert WORK not in codex_wake.TEXT and REFUSED not in codex_wake.TEXT
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_every_stage_does_nothing_without_the_accepted_line(stage):
+    """Merge brief 2, item 1: the turn a wake of any stage starts does nothing without the line
+    the prompt hook says, `agentik wake accepted` with the wake's own tag."""
+    text = codex_wake.TEXTS[stage]
+    assert text.startswith(codex_wake.GUARD) and codex_wake.TEXT.startswith(codex_wake.GUARD)
+    assert codex_wake.SAID in codex_wake.GUARD and "do nothing, run nothing" in codex_wake.GUARD
+    assert codex_wake.WAKE.match(codex_wake.wording(stage, "0" * 64))
+
+
+@pytest.mark.parametrize("form", ["text", "file"])
+def test_a_line_closed_once_done_is_not_shown_again(writer, sent, capsys, form):
+    """n915 (review 8, F4 and F5): the shown line, closed by the form the text quotes once it is
+    done, is in no list and no later hook's output; a second line waits, listed `waiting`, and
+    it alone is one of the others the inbox is read for."""
+    said = forms(codex_wake.TEXT)
+    lid, _ = sent(form)
+    other, _ = sent("text") if form == "file" else (None, None)
+    if form == "text":
+        from claude_session import lines
+        other = lines.send_text(os.fspath(writer.state), writer.cwd, "and the second one")
+    writer.end()
+    out = writer.submit(writer.offer())
+    assert lid in json.dumps(out) and other not in json.dumps(out)
+    assert re.search(rf"^\s*{lid}\b", run(capsys, "agentik session line list")[1], re.M)
+    rc, closed = run(capsys, said["line close"], lid)
+    assert rc == 0, closed
+    rc, listed = run(capsys, said["line inbox"])
+    rows = [r.split() for r in listed.splitlines() if r.startswith("  ")]
+    assert rc == 0 and rows == [[other, "waiting", "text"]], listed
+    assert not re.search(rf"^\s*{lid}\b", run(capsys, "agentik session line list")[1], re.M)
+    later = json.dumps(writer.submit("go on", "turn-3"))
+    assert lid not in later and other in later
+
+
+@pytest.mark.parametrize("form", ["text", "file", "reply"])
+def test_a_refused_close_leaves_the_message_as_it_is(writer, box, sent, capsys, form):
+    """Review 9, item 5: a session that may not write the state folder, as under approval `never`.
+    The close that the text quotes is refused, the message stays as it was, and the next command that
+    the text names still runs."""
+    from claude_session import cli, lines
+    stage = 2 if form == "reply" else 1
+    writer.issue(dict(json.loads(writer.launch.read_text()), wake_work=True))
+    lid = event(writer, box, "reply")[0] if form == "reply" else sent(form)[0]
+    writer.end()
+    wake = codex_wake.offer(writer.state, NAME, 1, writer.cwd, writer.env[codex_wake.LAUNCH_VAR],
+                            stage)
+    assert lid in json.dumps(writer.submit(wake["text"]))
+    said = forms(codex_wake.TEXTS[stage])
+    place = lines.box(os.fspath(writer.state), writer.cwd)
+
+    def stands():
+        return {os.fspath(p.relative_to(place)): p.read_bytes()
+                for p in place.rglob("*.json")}, lines.show(os.fspath(writer.state), lid)
+    before = stands()
+    assert before[1]["state"] == ("taken" if form == "file" else "printed")
+    folders = [p for p in [writer.state, *writer.state.rglob("*")]
+               if p.is_dir() and not p.is_symlink()]
+    modes = [p.stat().st_mode for p in folders]
+    try:
+        for p in folders:
+            p.chmod(0o555)
+        with pytest.raises(SystemExit) as end:
+            cli.main(said["line close"].replace("<id>", lid).split()[2:])
+        assert end.value.code == 2 and cli.LINE_SANDBOX in capsys.readouterr().err
+        rc, listed = run(capsys, said["line inbox"])
+        assert rc == 0 and (lid in listed) == (form == "file"), listed
+    finally:
+        for p, mode in zip(folders, modes):
+            p.chmod(mode)
+    assert stands() == before
+    assert re.search(rf"^\s*{lid}\b", run(capsys, "agentik session line list")[1], re.M)

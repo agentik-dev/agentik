@@ -277,7 +277,9 @@ a STOP too. No wake is then offered until a prompt you type has ended and its
 Stop hook has run, and the message waits. With `wake.codex` on, run no Claude
 session in the same checkout, since both may be woken for one message.
 
-An idle turn has two wakes at most and an hour four. The second comes a minute
+An idle turn has two wakes at most, and a chain four in an hour, attended or not,
+counted over its restarts in the chain's folder; only an unattended chain started
+with `--wake-work` has no such bound (below). The second comes a minute
 after the first was refused, or ten minutes after it was lost, with its message
 waiting again. However late a wake arrives, the trusted hooks accept one at most
 for each idle turn. A turn you interrupted is not woken from. A turn that ended
@@ -297,6 +299,52 @@ The `agentik session line show ID` receipt is optional for a reply. If the
 receipt cannot be written, the command still prints the pointer JSON on stdout,
 explains the failure on stderr and exits 1. Opening a request leaves it open
 until closed.
+
+### Waking an idle session
+
+This ships off. With `session.wake.codex: "on"` in a settings file, a session started with
+`agentik session run --harness codex` is woken once for a request or text that waits in the inbox.
+Adding `--wake-work` to that command also wakes it in two more cases, over all its restarts:
+
+- Its charter's Next act opens `WAITING` and names exactly one ID. For a line this checkout sent,
+  the reply that closes it as `done` or `declined` wakes the session. For a gate job, its result
+  does, whatever the exit. Two IDs in the line register nothing.
+- Its Next act is ready work and the session has been idle for 30 minutes. Ready work is a Next act
+  that opens with `READY:` and some text, after its list mark, emphasis and any `RESPAWN:`. Anything
+  else is not ready. With `--wake-work`, each start's text tells the session to open the Next act
+  with `READY:` only where the work can go on with no answer, no result and no one to wait for, and
+  else with `WAITING`, as `agentik session rules` has it.
+
+Where a wake starts a turn, the prompt hook shows the oldest waiting message with the wake's
+prompt, or the reply or gate result it waits for, and marks it taken: a text or a reply then leaves
+the inbox, and a request stays listed as taken. Any others stay in the inbox. The wake's text says
+so, and says to close each message with `agentik session line close ID --as done` once it is done.
+Where that is refused, as in an unattended session that may not write the state folder, the session
+goes on and the message stays as it is. A result that an earlier turn was shown still wakes the
+session while its Next act waits for it. It is not shown again: `agentik session gate show ID`
+prints it, as the text says.
+
+A session is woken only for the charter it opened in this start. Under `--wake-work`, `charter open`
+in the session's own thread writes one more row in the charter's table, `chain`: digests that
+stand for the chain, for this start and thread, and for the file's name, so a row copied or renamed
+counts as none. It writes the checkout alone, so it needs no approval. Each start's text says to
+run `charter open --continue` first: it opens a new charter at each start and leaves the handed one
+alone, and run twice in one start it gives the same one. A rewrite of the file must keep the row.
+A later charter in the folder without another chain's row stops these wakes until the session opens
+its own. The charter must be open, a regular file right in the charter folder, and no link.
+Where the Next act's first line is `RESPAWN:` alone, the next line that is not blank is read instead.
+Wakes for ready work stop after two in a row with no progress, or eight, until the owner types.
+Starting the chain again at a terminal, attended, counts as typing, also where a script starts it
+there; a restart does not.
+Progress is a changed Next act that is ready, or a commit by `agentik session checkpoint`. With one
+among them, there are at most four wakes an hour. Otherwise a chain has at most four wakes
+an hour for lines and results, over its restarts, attended or not; an unattended chain started
+with `--wake-work` has no such bound. Turning
+`wake.codex` off stops every wake at once.
+These two cases follow the rules above for a message: the turn does nothing without the accepted
+line beside its prompt, a refused or lost wake may have a second offer, and no wake goes to a
+thread you have left. Ready work has no second offer for one idle turn, and a wake for it that was
+refused or never queued counts toward neither the two nor the eight.
 
 ## Owner setup and unattended readiness
 

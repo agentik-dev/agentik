@@ -538,8 +538,10 @@ class SessionSupervisor(object):
             _, succ, meter = self.pending
             self._term.err.write("Could not confirm %s. Check the session before retrying:" % succ)
             self._term.err.write("    %s" % self._attach_line(meter, succ, self.env))
-        elif self.adapter and self.adapter.owes(self.env):
-            self._term.err.write(self.adapter.failure())
+        elif self.adapter:
+            self.adapter.give_back(self)
+            if self.adapter.owes(self.env):
+                self._term.err.write(self.adapter.failure(self.env))
 
     def say(self, words):
         """One line in the terminal's log, beside a client that runs."""
@@ -643,7 +645,7 @@ class SessionSupervisor(object):
                 from .auggie_session import START_TIMEOUT
                 if self.clock() - self.confirm_started >= START_TIMEOUT:
                     if not self.adapter.reopened:
-                        self._term.err.write(self.adapter.failure())
+                        self._term.err.write(self.adapter.failure(self.env))
                         auto_blocked = True
                     elif not warned:
                         self.say("The prompt of the reopened session is not confirmed. "
@@ -807,22 +809,28 @@ class SessionSupervisor(object):
             cid, succ, meter = self.successor()
             if self.adapter:
                 patch_meter(cid, {"closed": True}, env=self.env, create=False)
+                follows = meter.get("handover_state") != "completed" and self.adapter.follows(
+                    meter, self.clock())
+                if not follows:
+                    # A wake that no client has shown goes back (design/73, section 4 item 6).
+                    self.adapter.give_back(self)
                 if rc and not by_signal and self.adapter.unfollowed(meter):
                     self._term.err.write(self.adapter.unfollowed(meter))
                     return 128 - rc if rc < 0 else rc
                 if meter.get("handover_state") != "completed":
-                    if self.adapter.signalled and meter.get("reopening"):
-                        self.args = self.adapter.reopen(meter["session_id"], self.adapter.log, meter)
+                    if follows:
+                        self.args = self.adapter.reopen(meter["session_id"], self.adapter.log, meter,
+                                                      self.adapter.purpose, self.adapter.text)
                         continue
                     lost = self.adapter.reopened and (rc or self.adapter.unconfirmed(meter))
-                    if self.adapter.signalled or lost:
-                        self._term.err.write(self.adapter.failure())
+                    if self.adapter.signalled and self.adapter.purpose != "message" or lost:
+                        self._term.err.write(self.adapter.failure(self.env))
                         return 128 - rc if rc < 0 else rc or (2 if lost else 0)
                 if self.adapter.unconfirmed(meter):
                     if rc and not by_signal:
                         self._recovery()
                         return rc if rc >= 0 else 128 - rc
-                    return refuse(self._term, "session", self.adapter.failure())
+                    return refuse(self._term, "session", self.adapter.failure(self.env))
             elif (self.headless and rc == 0 and meter
                   and meter.get("handover_state") == "written_unspawned"
                   and meter.get("handover_error_launch_id") == self.launch_id):
@@ -1093,7 +1101,8 @@ def cmd_session(args, out, err):
         auggie_args.extend(host_args)
         from .hooks import has_charter
         from .auggie_session import AuggieAdapter, interrupted
-        before = interrupted(cwd, env, t, reopen)
+        wake_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
+        before = interrupted(cwd, env, t, reopen, wake_bin)
         if not (args.auto_rotate or source or reopen is not None or has_charter(resolve_clean_workspace([cwd], env))):
             if prompt:
                 auggie_args.append(prompt)
@@ -1106,6 +1115,9 @@ def cmd_session(args, out, err):
             adapter = AuggieAdapter(auggie_args, allow_prompt=not (source or prompt or reopen is not None))
         except ValueError as exc:
             return refuse(t, "session", str(exc))
+        # Session's own command judges a waiting message, under the profile of this launch.
+        adapter.session_bin = wake_bin
+        adapter.profile = profile
         if reopen is not None:
             try:
                 auggie_args = adapter.take_up(reopen, cwd, env, before)

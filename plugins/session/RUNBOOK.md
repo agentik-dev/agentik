@@ -42,7 +42,11 @@ resolves to deny, even though Claude Code still reports success. Read section
    `lines.wake` is `on` or `off`, kept by hand: under `session` in a repo's
    `.claude/agentik/config.yaml`, and in the user's file under `profiles.<name>`, or under
    `defaults` for every profile. The repo's word is over the user's, and a profile's over
-   `defaults`. Nothing is merged into `~/.claude/settings.json`. To upgrade, the plugin
+   `defaults`. An Auggie session has no such hook: its supervisor runs `line wake take`, which
+   judges by the same rules, records the wake under the checkout's lock and prints one JSON
+   object with the lines' IDs and the prompt, and `line wake return`, which gives a wake back
+   by its ID. It wakes only where `lines.wake` and `wake.auggie`, beside `wake.codex` and
+   shipped `off`, are both `on`, by the same layers. Nothing is merged into `~/.claude/settings.json`. To upgrade, the plugin
    first: `claude plugin update session@agentik`, which new sessions pick up and
    live ones when they respawn or run `/reload-plugins`; a new session moves the launcher. With
    the switch on, or under an older shim, hooks run that CLI. A CLI older than its
@@ -1441,8 +1445,11 @@ Replace the ID, date, time, lists and path. Codex checkpoints omit `--state`.
   of the sitting that no confirm names is held `not-main` once it has stood
   `settle` seconds, and a foreground close that confirms it clears it. A hold
   that never lifts ends with the sitting: exit it, and the chain stops with
-  that reason: a cap, STOP file, config or `not-respawn` hold that the last
-  poll saw stays the reason, even where it lifted since. The floor is the
+  that reason: a cap, STOP file or `not-respawn` hold that the last
+  poll saw stays the reason, even where it lifted since. Settings that stop
+  resolving or cannot be read hold nothing: the restart uses those of the last
+  good read and says so once for each error, at the restart itself; a stop, a
+  hang-up or a mended file says nothing of it. The floor is the
   exception: the launcher waits out the rest of it and restarts. A helper or
   an unsent prompt that held the end holds nothing once the sitting has
   exited 0.

@@ -115,8 +115,8 @@ def test_a4_a_named_launch_leaves_the_repo_s_word(two):
 
 
 def codex_of(co, profile=None):
-    return resolver.resolve(co, "lr5-key", dict(os.environ), profile=profile).sections["session"][
-        "wake"]
+    return {"codex": resolver.resolve(co, "lr5-key", dict(os.environ), profile=profile)
+            .sections["session"]["wake"]["codex"]}
 
 
 def test_a4_a_named_launch_leaves_the_repo_s_wake_codex(two):

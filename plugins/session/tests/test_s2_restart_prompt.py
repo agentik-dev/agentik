@@ -394,9 +394,13 @@ def test_r8_what_holds_is_judged_again(fake, monkeypatch, case, when):         #
     if not late:
         during(fx, 500, change)
     assert c.run() == 0
+    if case == "config":                     # row 287 R2: the last good read's guards hold
+        assert len(fx.procs) == 2 and kinds() == ["restart", "stop"], (fx.said, _stops())
+        assert 600 <= fx.procs[1].start - T0 <= 602 and _stops() == ["no-marker"]
+        assert sum("a bad layer" in s for s in fx.said) == 1, fx.said
+        return
     assert len(fx.procs) == 1 and kinds() == ["stop"] and _stops() == [case]
     assert (fx.t - T0 <= 442) if late else (600 <= fx.t - T0 <= 602)
-    assert case != "config" or any("a bad layer" in s for s in fx.said)
 
 
 def test_r7_a_floor_raised_in_the_wait_is_waited_for(fake, monkeypatch):       # noqa: F811

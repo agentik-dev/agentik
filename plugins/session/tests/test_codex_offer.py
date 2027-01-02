@@ -1194,6 +1194,29 @@ def test_a_whole_wake_with_no_acceptance_is_a_failed_hook(sup, two, tmp_path, fo
     assert sup.offers.deaf
 
 
+def unattended(s):
+    """The launch as an unattended chain writes it."""
+    s.doc["unattended"] = True
+    (s.home / "launch.json").write_text(json.dumps(s.doc))
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
+def test_the_fifth_line_in_an_hour(sup, two, alone):
+    """Review 12, D1: a launch without --wake-work keeps main's four an hour, attended or not."""
+    a, b = two
+    if alone:
+        unattended(sup)
+    now = time.time() + 120
+    f = waiter._wakes_file(state(), str(a.resolve()), T1)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"session": T1, "at": [now - 3000, now - 2000, now - 1000, now - 10],
+                             "ids": []}))
+    send(b, a)
+    assert sup.poll() is None and not sup.fx.queued
+    assert "this session had its four wakes of the last hour" in sup.whys
+    assert len(waiter._wakes(state(), str(a.resolve()), T1)["at"]) == 4
+
+
 # The text the version before F1's mend wrote, byte for byte (5780f8f09).
 BEFORE = ("Messages may be waiting for this session. Before anything else, check for a STOP, a "
           "handover or an owner hold, and keep it. Then read the inbox with `agentik session line "
