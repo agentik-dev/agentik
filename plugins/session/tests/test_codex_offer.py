@@ -1202,7 +1202,7 @@ def unattended(s):
 
 @pytest.mark.parametrize("alone", [False, True], ids=["attended", "unattended"])
 def test_the_fifth_line_in_an_hour(sup, two, alone):
-    """Fix brief 4, item 5: Session ADR 28 sets no limit on an unattended chain's wakes for lines."""
+    """Review 12, D1: a launch without --wake-work keeps main's four an hour, attended or not."""
     a, b = two
     if alone:
         unattended(sup)
@@ -1212,11 +1212,9 @@ def test_the_fifth_line_in_an_hour(sup, two, alone):
     f.write_text(json.dumps({"session": T1, "at": [now - 3000, now - 2000, now - 1000, now - 10],
                              "ids": []}))
     send(b, a)
-    said = sup.poll()
-    assert (said is not None and "1 waiting line" in said) is alone
-    assert len(sup.fx.queued) == int(alone)
-    if alone:
-        assert len(waiter._wakes(state(), str(a.resolve()), T1)["at"]) == 5
+    assert sup.poll() is None and not sup.fx.queued
+    assert "this session had its four wakes of the last hour" in sup.whys
+    assert len(waiter._wakes(state(), str(a.resolve()), T1)["at"]) == 4
 
 
 # The text the version before F1's mend wrote, byte for byte (5780f8f09).
