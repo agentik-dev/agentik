@@ -192,12 +192,15 @@ def check_env(tree, drop):
 
 
 def env_digest(env):
-    """Each name of `env` but the job's mark and its grant (`gate.GRANT_ENV`, hw6 B5), mapped
-    to its value's SHA-256, 16 hex digits: the record holds no value (brief 2, R2)."""
+    """Each name of `env` but the job's mark, its grant (`gate.GRANT_ENV`, hw6 B5) and the
+    test time factor (`gate.TIME_FACTOR`, row 236: it lengthens a test's own bounds and never
+    changes what a test asserts, whoever set it), mapped to its value's SHA-256, 16 hex digits:
+    the record holds no value (brief 2, R2)."""
     import hashlib
     from . import gate
     return {k: hashlib.sha256(v.encode("utf-8", "surrogateescape")).hexdigest()[:16]
-            for k, v in sorted(env.items()) if k != gate.JOB_MARK and k not in gate.GRANT_ENV}
+            for k, v in sorted(env.items())
+            if k != gate.JOB_MARK and k not in gate.GRANT_ENV and k != gate.TIME_FACTOR}
 
 
 def held_digest():
@@ -229,10 +232,11 @@ def env_differs(was, now, held=None, ignore=()):
     whatever its caller held (`_runner.git_env`), so they never set two checks apart, and the
     landing's own environment holds them where its builder's check record does not
     (s2-live-wiring-settle-landing, the check of c6f4765aa). Nor are `QUIET`'s, for the same
-    reason (s2-gate-graft-advice R7)."""
+    reason (s2-gate-graft-advice R7). Nor is `gate.TIME_FACTOR` (row 236), which a record
+    written before `env_digest` left it out may hold."""
     from . import gate
     held = held or {}
-    skipped = set(ignore) | set(PINNED) | set(QUIET)
+    skipped = set(ignore) | set(PINNED) | set(QUIET) | {gate.TIME_FACTOR}
     return next((k for k in sorted(set(was) | set(now))
                  if k not in skipped and k not in gate.GRANT_ENV and not gate.withheld(k)
                  and was.get(k) != now.get(k, held.get(k))), None)

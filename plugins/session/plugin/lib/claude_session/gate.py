@@ -206,6 +206,7 @@ BUDGET_PASS = 600.0                     # an entry held this long by the budget 
 HOLD_MAX = 1200                         # a guard's hold of one entry, at most (B4)
 GUARDS = ("load", "pressure", "disk")
 GRANT_ENV = ("AGENTIK_CPUS", "AGENTIK_MEM_MB", "GOMAXPROCS")   # B5; no digest counts them
+TIME_FACTOR = "AGENTIK_TEST_TIME_FACTOR"    # a test's own bounds, lengthened (row 236)
 HOLDS = "holds.json"                    # the runner's word on what holds each entry, since when
 FLAKE, NOT_RERUN = "load", "load, not rerun"
 GROUP_LOOKS, GROUP_LOOK = 40, 0.05      # the looks for a job's group to be gone, and between them
