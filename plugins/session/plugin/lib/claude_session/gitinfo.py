@@ -158,9 +158,9 @@ def _status(workdir: str):
     rc, out, err = _run(workdir, "status", "--porcelain=v2", "--branch", "-z",
                         "--untracked-files=all")
     if rc != 0:
-        # A planted folder git refuses under `safe.bareRepository` is no checkout either.
-        refused = b"not a git repository" in err or b"safe.bareRepository" in err
-        return _NOT_A_REPO if rc == 128 and refused else None
+        # git's `safe.bareRepository` refusal is unknown, never "no checkout": a guard that
+        # reads no checkout as nothing to check would pass the folder (review 14, F1).
+        return _NOT_A_REPO if rc == 128 and b"not a git repository" in err else None
     head = branch = None
     paths: list[str] = []
     entries = out.split(b"\0")
@@ -210,9 +210,9 @@ def path_state(path: str):
     rc, out, err = _run(d, "status", "--porcelain", "--untracked-files=all", "--",
                         ":(literal)" + name)
     if rc != 0:
-        # A planted folder git refuses under `safe.bareRepository` is no checkout either.
-        refused = b"not a git repository" in err or b"safe.bareRepository" in err
-        return _NOT_A_REPO if rc == 128 and refused else None
+        # git's `safe.bareRepository` refusal is unknown, never "no checkout": a guard that
+        # reads no checkout as nothing to check would pass the folder (review 14, F1).
+        return _NOT_A_REPO if rc == 128 and b"not a git repository" in err else None
     line = out.decode("utf-8", "surrogateescape").split("\n", 1)[0]
     return line[:2] if line else ""
 

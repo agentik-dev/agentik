@@ -69,8 +69,13 @@ def test_gitinfo_answers_not_a_checkout_and_runs_nothing(planted):
     assert gitinfo.canonical_project(str(folder)) == os.path.realpath(folder)
     rc, _ = gitinfo._git(str(folder), "rev-parse", "--show-toplevel")
     assert rc == 128
+    # git's refusal is unknown, never "no checkout" (review 14, F1): a guard that passes a
+    # folder that is no checkout must not pass this one.
     b = gitinfo.baseline(str(folder))
-    assert b.is_repo is False and b.head is None
+    assert b.head is None and b.dirty is None
+    assert gitinfo._status(str(folder)) is None
+    assert gitinfo.tree_state(str(folder)) == (None, None, None)
+    assert gitinfo.path_state(str(folder / "a.txt")) is None
     gitinfo.changes_since(str(folder), "HEAD")
     assert gitinfo._run(str(folder), "status")[0] == 128
     assert gitinfo._untracked(str(folder)) == []
@@ -134,3 +139,35 @@ def test_an_inherited_git_dir_does_not_reach_the_plant(planted, monkeypatch):
     assert gitinfo._untracked(str(folder)) == []
     assert codex_record.project(folder) == folder.name
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("shape", ["none", "planted", "owner"])
+def test_respawn_refuses_a_changed_charter_where_git_refuses(tmp_path, monkeypatch, shape):
+    """Review 14, F1: `checkpoint --respawn` refuses a dated charter changed since its commit,
+    with no plant, with the plain planted shape in its folder, and with a bare repository the
+    owner keeps there. git's `safe.bareRepository` refusal is unknown, never "no checkout"."""
+    import argparse
+    from claude_session import cli
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "0b5f7a3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b")
+    monkeypatch.delenv("CLAUDE_SESSION_HELPER", raising=False)
+    top = tmp_path / "hq"
+    git("init", "-q", str(top))
+    sit = top / "history" / "sittings"
+    sit.mkdir(parents=True)
+    charter = sit / "2027-01-01-1.md"
+    body = "# Charter\n\n## Next act\nRESPAWN: the successor lands it.\n"
+    charter.write_text(body)
+    git("-C", str(top), "add", ".")
+    git("-C", str(top), "commit", "-q", "-m", "c")
+    if shape == "planted":
+        git("init", "-q", "--bare", "--template=", str(sit))
+    elif shape == "owner":
+        git("init", "-q", "--bare", str(sit / "keep.git"))
+        git("init", "-q", "--bare", str(sit))
+    charter.write_text(body + "\nchanged, not committed\n")
+    monkeypatch.chdir(top)
+    ns = argparse.Namespace(respawn=True, charter=str(charter), state=None, commit=False,
+                            paths=None)
+    with pytest.raises(SystemExit) as e:
+        cli._respawn_check(ns)
+    assert e.value.code == 2
