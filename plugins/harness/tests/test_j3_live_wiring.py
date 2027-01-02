@@ -243,6 +243,24 @@ class AuggieDriverAndQuotaWiringTest(HarnessBase):
         for ev in drivers.AUGGIE_EVENTS:
             self.assertEqual(len(cdoc["hooks"][ev]), 1)
 
+    def test_sync_takes_the_old_prompt_entry_out_once(self):
+        aset = os.path.join(self.home, ".augment", "settings.json")
+        mine = {"type": "command", "timeout": 8000,
+                "command": "/old/bin/agentik-harness hook --host auggie UserPromptSubmit"}
+        other = {"type": "command", "command": "/opt/custom/ev"}
+        for name, group, kept in (("alone", [mine], None), ("beside another", [other, mine], [other])):
+            with self.subTest(case=name):
+                self.write(aset, json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": group}]}}))
+                self.assertEqual(self.run_cli("sync", "--driver", "auggie", self.repo)[0], 0)
+                with open(aset, encoding="utf-8") as fh:
+                    first = fh.read()
+                hooks = json.loads(first)["hooks"]
+                self.assertEqual(hooks.get("UserPromptSubmit"), kept and [{"hooks": kept}])
+                self.assertEqual(len(hooks["PromptSubmit"]), 1)
+                self.assertEqual(self.run_cli("sync", "--driver", "auggie", self.repo)[0], 0)
+                with open(aset, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), first)
+
     def test_sync_auggie_malformed_or_deep_json_exits_2(self):
         aset = os.path.join(self.home, ".augment", "settings.json")
         for bad_name, bad_content in (

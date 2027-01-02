@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -18,6 +19,17 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMONS = ROOT / "packages/commons"
 sys.path[:0] = [str(COMMONS / "tests/fixtures"), str(COMMONS / "lib")]
 import state_db_schema2 as old  # noqa: E402
+
+
+# A writer that is killed while its rows are not yet in the store's own file.
+WRITER = """
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("INSERT INTO gate_jobs(job_id,state) VALUES ('last','exit')")
+c.execute("INSERT INTO schema_version VALUES (4, 'later', 'later')")
+print("up", flush=True)
+time.sleep(30)
+"""
 
 
 class Killed(BaseException):
@@ -258,8 +270,11 @@ class Store(unittest.TestCase):
                 self.journal.unlink()
                 self.make_store()
             before = self.clients()
-            with mock.patch.object(sqlite3, "connect", side_effect=AssertionError):
+            probe = mock.patch.object(sqlite3, "connect", side_effect=AssertionError)
+            with probe:
                 self.assertIn("activation", m.session.refresh() or "")
+            # Only an explicit install that finds no record reads the store's own schema.
+            with probe if status else contextlib.nullcontext():
                 with self.assertRaisesRegex(OSError, "activation"):
                     m.session.install(force=True)
                 with self.assertRaisesRegex(OSError, "activation"):
@@ -653,6 +668,320 @@ class Store(unittest.TestCase):
         self.assertEqual(self.db.stat().st_ino, ident)
         self.assertEqual(self.m.db.version(self.db), 2)
         self.check_update_paths(False)
+        # The way the refusal names, both steps of it.
+        self.assertIn("--rollback, then scripts/activate-store",
+                      self.m.activation.hold(os.environ, explicit=True))
+        self.a.rollback()
+        self.a.record = {"marks": []}
+        self.a.forward()
+        self.assertEqual(self.m.db.version(self.db), 3)
+        self.assertIsNone(self.m.activation.hold(os.environ, explicit=True))
+
+    def test_another_schema_two_store_after_an_activation(self):
+        """Not the copy the activation saved: a rollback refuses it, so the words name another way,
+        by the clients beside it."""
+        self.make_store()
+        self.a.forward()
+        good = self.journal.read_bytes()
+        for name, version in (("another store", 3), ("a row since", 3), ("no backup", 3),
+                              ("schema 2 clients", 2)):
+            with self.subTest(name):
+                self.journal.write_bytes(good)
+                for end in ("", "-wal", "-shm"):
+                    Path(str(self.db) + end).unlink(missing_ok=True)
+                copy = self.bak.read_bytes()
+                if name in ("a row since", "no backup"):
+                    self.db.write_bytes(copy)
+                else:
+                    old.open(self.db).close()
+                if name == "no backup":
+                    self.bak.rename(self.bak.with_suffix(".away"))
+                else:
+                    with contextlib.closing(old.open(self.db)) as c:
+                        c.execute("INSERT INTO gate_jobs(job_id,state) VALUES ('other copy','exit')")
+                with contextlib.closing(old.open(self.db)) as c:
+                    rows = self.m.db.digest(c)
+                self.older_launchers()
+                for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
+                    write(lib / self.m.LIBRARY, "SCHEMA_VERSION = %d\n" % version)
+                    write(lib / "_vendor/agentik_core/activation.py", "")
+                words = self.m.activation.hold(os.environ, explicit=True)
+                self.assertNotIn("--rollback", words)
+                if version == 3:
+                    self.assertIn("move %s aside with its -wal and -shm" % self.db, words)
+                    moved = str(self.db) + ".aside"
+                    for end in ("", "-wal", "-shm"):
+                        Path(moved + end).unlink(missing_ok=True)
+                        if os.path.lexists(str(self.db) + end):
+                            os.replace(str(self.db) + end, moved + end)
+                    self.m.activation.require(os.environ, explicit=True)
+                    with contextlib.closing(old.open(moved)) as c:
+                        self.assertEqual(self.m.db.digest(c), rows)
+                    self.m.db.open(self.db, create=True).close()        # the next import's store
+                else:
+                    self.assertIn("move %s aside" % self.bak, words)
+                    self.assertIn("then run scripts/activate-store", words)
+                    self.bak.rename(self.bak.with_suffix(".away"))
+                    (self.bin / "akt").unlink()     # the fixture's launch makes it anew
+                    self.a.record = {"marks": []}
+                    self.a.forward()
+                    self.assertEqual(self.m.db.version(self.db), 3)
+                    self.assertEqual(self.data()["backup_digest"], rows)
+                self.assertIsNone(self.m.activation.hold(os.environ, explicit=True))
+                away = self.bak.with_suffix(".away")
+                if away.exists():
+                    away.replace(self.bak)
+
+    def test_another_db_at_schema_two_names_no_move_of_the_environments_store(self):
+        """Review 2 of row s2-store-upgrade, F1, as HQ ruled: `--db` on another store at schema 2
+        beside schema 3 clients, with a whole schema 3 store in the environment. The words say
+        that store stays at schema 2 and name no move of any store; the environment's is kept."""
+        self.db.parent.mkdir(parents=True)
+        self.m.db.open(self.db, create=True).close()
+        self.assertEqual(self.m.db.version(self.db), 3)
+        other = self.home / "elsewhere/other.db"
+        other.parent.mkdir(parents=True)
+        with contextlib.closing(old.open(other)) as c:
+            c.execute("PRAGMA journal_mode = DELETE")
+            c.execute("INSERT INTO gate_jobs(job_id,state) VALUES ('other','exit')")
+        kept = files(self.db.parent)
+        self.older_launchers()
+        for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
+            write(lib / self.m.LIBRARY, "SCHEMA_VERSION = 3\n")
+        harness = self.share / "agentik-harness" / self.old / "_vendor/agentik_core/activation.py"
+        for vendored in (True, False):                  # the clients past it; a harness to import
+            with self.subTest(vendored=vendored):
+                if vendored:
+                    for t in self.m.TOOLS:
+                        write(self.share / t / self.old / "_vendor/agentik_core/activation.py", "")
+                else:
+                    harness.unlink()
+                with self.assertRaisesRegex(ValueError, "schema 3 beside schema 2") as caught:
+                    self.m.Activation(other, "example").forward()
+                words = str(caught.exception)
+                self.assertIn("%s stays at schema 2 beside these clients" % other, words)
+                for told in (str(self.db), "aside", "import-rows", "moves it"):
+                    self.assertNotIn(told, words)
+                self.assertEqual(files(self.db.parent), kept)
+                self.assertEqual(self.m.db.version(other), 2)
+                self.assertFalse(self.journal.exists())
+
+    TAKES_OVER = "run install-cli, which takes a schema 3 store over"
+
+    def words_at_three(self, db):
+        """`activate-store --db db` as the owner runs it: its exit code and what it prints."""
+        with mock.patch.object(self.m.Activation, "ancestry_check", return_value=self.new), \
+                mock.patch.object(self.m.Activation, "idle"), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = self.m.main(["--db", str(db), "--market", "example"])
+        return rc, err.getvalue()
+
+    def standing(self, *stores):
+        """The record, each store's folder and the launchers, to the byte. A WAL store's `-shm` is
+        SQLite's shared index of it, which any reader writes, and is left out."""
+        return ([{k: v for k, v in files(Path(p).parent).items() if not k.name.endswith("-shm")}
+                 for p in stores],
+                self.journal.read_bytes() if self.journal.exists() else None, self.clients())
+
+    def at_three(self):
+        """The environment's store made at schema 3 beside clients at schema 3."""
+        self.db.parent.mkdir(parents=True)
+        self.m.db.open(self.db, create=True).close()
+        for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
+            write(lib / self.m.LIBRARY, "SCHEMA_VERSION = 3\n")
+
+    def test_another_store_at_schema_three_has_nothing_to_do(self):
+        """Review 1 of batch 0101-2, F1, row 1: `--db` on another store at schema 3, beside the
+        environment's activated store, names no record and no install, and changes nothing."""
+        self.make_store()
+        before = self.clients()
+        self.a.forward()
+        other = self.home / "elsewhere/other.db"
+        other.parent.mkdir(parents=True)
+        self.m.db.open(other, create=True).close()
+        kept = self.standing(self.db, other)
+        rc, words = self.words_at_three(other)
+        self.assertEqual(rc, 1, words)
+        self.assertIn("%s is at schema 3 already and is not the environment's store, so this script "
+                      "has nothing to do for it" % other, words)
+        for told in ("install", "journal", "aside", "--rollback"):
+            self.assertNotIn(told, words)
+        self.assertEqual(self.standing(self.db, other), kept)
+        self.a.record = {"marks": []}
+        self.a.rollback()                                   # the activation is still its own
+        self.assertEqual(self.data()["status"], "rolled-back")
+        self.assertEqual(self.m.db.version(self.db), 2)
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            self.assertEqual(self.m.db.digest(c), self.before)
+        self.assertEqual(self.clients(), before)
+
+    def test_a_completed_activation_has_nothing_to_do(self):
+        """Row 3, by an activation: run again after it closed, its backup beside the store."""
+        self.make_store()
+        before = self.clients()
+        self.a.forward()
+        kept = self.standing(self.db)
+        for db in (self.db, self.db.parent / "../agentik/state.db"):
+            with self.subTest(db=db):
+                rc, words = self.words_at_three(db)
+                self.assertEqual(rc, 1, words)
+                self.assertIn("%s is at schema 3 and its activation is complete, there is nothing "
+                              "to do" % Path(db).absolute(), words)
+                for told in ("install", "journal", "aside", "--rollback"):
+                    self.assertNotIn(told, words)
+                self.assertEqual(self.standing(self.db), kept)
+        self.a.record = {"marks": []}
+        self.a.rollback()
+        self.assertEqual(self.m.db.version(self.db), 2)
+        self.assertEqual(self.clients(), before)
+
+    def test_a_taken_over_store_has_nothing_to_do(self):
+        """Row 3, by an install's takeover; the same store by a hard link is the same store."""
+        self.at_three()
+        self.m.activation.require(os.environ, explicit=True)
+        self.assertEqual(self.data()["marks"], [self.m.activation.TAKEN])
+        link = self.home / "elsewhere/state.db"
+        link.parent.mkdir(parents=True)
+        os.link(self.db, link)
+        kept = self.standing(self.db)
+        for db in (self.db, link):
+            with self.subTest(db=db):
+                rc, words = self.words_at_three(db)
+                self.assertEqual(rc, 1, words)
+                self.assertIn("%s is at schema 3 and its activation is complete, there is nothing "
+                              "to do" % db, words)
+                for told in ("install", "journal", "aside", "--rollback"):
+                    self.assertNotIn(told, words)
+                self.assertEqual(self.standing(self.db), kept)
+        with self.assertRaisesRegex(ValueError, "no activation to roll back"):
+            self.a.rollback()
+        self.assertEqual(self.standing(self.db), kept)
+
+    def activate_as(self, db):
+        """An activation carried through with `--db db`, the store migrated under that name."""
+        act = self.m.Activation(db, "example")
+        for name in ("ancestry_check", "idle", "verify_sources", "stage", "smoke", "launch", "claude"):
+            setattr(act, name, getattr(self.a, name))
+        act.migrate = lambda: self.m.db.migrate(db, self.m.activation.activation_writer(os.environ, db))
+        act.forward()
+        return act
+
+    def test_an_activation_under_another_name_of_the_store_has_nothing_to_do(self):
+        """Review 2 of batch 0101-2, F1: an activation given another name of the environment's
+        store is complete at a second run, since its record is asked about its own path."""
+        for name in ("folder-link", "case", "env-link"):
+            with self.subTest(name):
+                self.fixture(self.root / name)
+                real, asked = self.db, None
+                if name == "folder-link":
+                    asked = self.home / "ln/state.db"
+                    asked.parent.symlink_to(self.db.parent)
+                elif name == "case":
+                    asked = Path(str(self.db).replace("/state/agentik", "/STATE/Agentik"))
+                else:
+                    real = asked = self.home / "disk/agentik/state.db"
+                    link = self.home / "link/state.db"
+                    link.parent.mkdir(parents=True)
+                    link.symlink_to(real)
+                    patch = mock.patch.dict(os.environ, AGENTIK_STATE_DB=str(link))
+                    patch.start()
+                    self.addCleanup(patch.stop)
+                real.parent.mkdir(parents=True)
+                with contextlib.closing(old.open(real)) as c:
+                    c.execute("PRAGMA journal_mode = DELETE")
+                    c.execute("INSERT INTO gate_jobs(job_id,state) VALUES ('initial','exit')")
+                    rows = self.m.db.digest(c)
+                if not asked.exists():
+                    self.skipTest("this volume tells case apart")
+                self.assertTrue(self.m.activation.same_store(asked, self.m.activation.store_path(os.environ)))
+                self.assertNotEqual(str(asked), self.m.activation.store_path(os.environ))
+                before = self.clients()
+                act = self.activate_as(asked)
+                self.assertEqual((self.data()["status"], self.data()["db"]), ("closed", str(asked)))
+                kept = self.standing(real)
+                rc, words = self.words_at_three(asked)
+                self.assertEqual(rc, 1, words)
+                self.assertIn("%s is at schema 3 and its activation is complete, there is nothing "
+                              "to do" % asked, words)
+                for told in ("install", "journal", "aside", "--rollback", str(self.journal)):
+                    self.assertNotIn(told, words)
+                self.assertEqual(self.standing(real), kept)
+                act.record = {"marks": []}
+                act.rollback()
+                self.assertEqual(self.data()["status"], "rolled-back")
+                self.assertEqual(self.m.db.version(real), 2)
+                with contextlib.closing(sqlite3.connect(real)) as c:
+                    self.assertEqual(self.m.db.digest(c), rows)
+                self.assertEqual(self.clients(), before)
+
+    def test_any_other_record_is_moved_aside_for_the_install(self):
+        """Row 4: a record that install-cli holds on is named, as before this round."""
+        self.at_three()
+        self.m.activation.require(os.environ, explicit=True)
+        good = self.data()
+        other = self.home / "standing/other.db"             # a store that stands is still another
+        other.parent.mkdir(parents=True)
+        self.m.db.open(other, create=True).close()
+        for name, change in (("rolled back", dict(status="rolled-back")),
+                             ("another store", dict(db=str(self.home / "elsewhere/other.db"))),
+                             ("another store that stands", dict(db=str(other))),
+                             ("another home", dict(home=str(self.root))),
+                             ("incomplete", dict(marks=[["activate", 6, "after"]]))):
+            with self.subTest(name):
+                self.journal.write_text(json.dumps(dict(good, **change)))
+                self.assertIsNotNone(self.m.activation.hold(os.environ, explicit=True))
+                rc, words = self.words_at_three(self.db)
+                self.assertEqual(rc, 1, words)
+                self.assertIn("at schema 3; %s, after moving any activation record at %s aside"
+                              % (self.TAKES_OVER, self.journal), words)
+
+    def test_a_schema_three_store_is_an_installs_to_take_over(self):
+        """Row 2: the environment's store at schema 3 with no record names the install alone."""
+        self.db.parent.mkdir(parents=True)
+        self.m.db.open(self.db, create=True).close()
+        with self.assertRaisesRegex(ValueError, "at schema 3; %s$" % self.TAKES_OVER):
+            self.a.forward()
+        rc, words = self.words_at_three(self.db)
+        self.assertEqual(rc, 1, words)
+        self.assertNotIn("journal", words)
+        self.assertFalse(self.journal.exists())
+        for lib in [self.plugin / "lib"] + [self.share / t / self.old for t in self.m.TOOLS]:
+            write(lib / self.m.LIBRARY, "SCHEMA_VERSION = 3\n")
+        before = self.clients()
+        self.m.activation.require(os.environ, explicit=True)
+        self.assertEqual(self.data()["status"], "closed")
+        record = self.journal.read_bytes()
+        with self.assertRaisesRegex(ValueError, "no activation to roll back"):
+            self.a.rollback()
+        self.assertEqual((self.journal.read_bytes(), self.clients()), (record, before))
+        self.assertIsNone(self.m.activation.hold(os.environ))
+
+    def test_a_newer_store_set_aside_as_told_keeps_its_last_rows(self):
+        """A killed writer's committed row is in the -wal: a store moved without it loses the row."""
+        self.db.parent.mkdir(parents=True)
+        self.m.db.open(self.db, create=True).close()
+        with subprocess.Popen([sys.executable, "-c", WRITER, str(self.db)],
+                              stdout=subprocess.PIPE, text=True) as writer:
+            self.assertEqual(writer.stdout.readline().strip(), "up")
+            writer.kill()
+        self.assertGreater(Path(str(self.db) + "-wal").stat().st_size, 0)
+        with self.assertRaises(ValueError) as stopped:
+            self.a.forward()
+        words = str(stopped.exception)
+        self.assertIn("%s is at schema 4; " % self.db, words)
+        said = re.search("move (it|%s) aside( with its -wal and -shm)?" % re.escape(str(self.db)), words)
+        self.assertIsNotNone(said, words)
+        moved = str(self.db) + ".aside"
+        for end in ("", "-wal", "-shm") if said[2] else ("",):
+            if os.path.lexists(str(self.db) + end):
+                os.replace(str(self.db) + end, moved + end)
+        self.a.record = {"marks": []}
+        self.a.forward()                                    # as the words say, and no store stands
+        self.assertEqual(self.data()["status"], "closed")
+        self.m.db.open(self.db, create=True).close()        # the next import's store
+        with contextlib.closing(sqlite3.connect(moved)) as c:
+            self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone(), (4,))
+            self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("last",)])
 
     def test_T9_first_creation_and_wal(self):
         self.a.forward()

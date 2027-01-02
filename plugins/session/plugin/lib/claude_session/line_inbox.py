@@ -55,8 +55,10 @@ def snapshot(root, checkout, sid, *, waiting_only=False):
         raise lines.Refused("line inbox: unsafe inbox directory")
     rows = {}
     now = time.time()
+    unseen = {p: p.parent.name for p in lines._unseens(box)}    # line-shown: waiting again
     for folder in (("",) if waiting_only else lines.OPEN):
-        for p in _entries(box / folder):
+        for p in (*_entries(box / folder), *(unseen if waiting_only else ())):
+            folder = unseen.get(p, folder)
             try:
                 st = p.lstat()
             except FileNotFoundError:
@@ -68,7 +70,7 @@ def snapshot(root, checkout, sid, *, waiting_only=False):
                 continue
             if lines._metadata_error(ptr, p.stem, checkout, folder in lines.PRINTED):
                 continue
-            state = lines._state(folder, ptr, lines._opened(lines._mark(p, folder)))
+            state = lines._state(folder, ptr, lines._opened(lines._mark(p, folder)), p in unseen)
             if lines.notice(ptr):
                 if state != "waiting":
                     continue

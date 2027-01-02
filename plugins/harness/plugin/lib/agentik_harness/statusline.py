@@ -1037,6 +1037,7 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
     if payload.get("tool_confirmation_pending"):
         state_lbl, state_tok = "APPROVE?", term.TokenWarn
     elif raw_state in ("working", "tool_use", "reviewing", "initializing") or ev in (
+        "PromptSubmit",
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",

@@ -4,8 +4,12 @@
 remotes=...)` turns what the caller read (the union of the gate patterns of main's list and the
 worktree's, the worktree's tracked paths, the machine's state folder, the worktree's git
 directory, the common git directory and the worktree's remotes) into a `Compiled`: the settings
-document and the git configuration that blocks a push. It reads no file and runs no command;
-the one call that touches the disk is `os.path.realpath`, so the document names real paths.
+document and the git configuration: the block on each remote's push URL, then
+`maintenance.auto=false` and `gc.auto=0`: pruning and log expiry write main's files and are
+main's work. It reads no file and runs no command; the calls that touch the disk are
+`os.path.realpath`, so the document names real paths, one `os.listdir` of
+`<git_common_dir>/worktrees`, which names the other registrations, and one `os.path.isdir` of
+`<git_common_dir>/logs/refs/heads`.
 The same inputs give the same bytes of `json.dumps(settings, sort_keys=True)`.
 
 The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
@@ -16,9 +20,22 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   (the worktree's own whether tracked or not); each tracked `features/*.feature` at any depth
   (hq ADR 137); a literal pattern for an absent file as its path; the worktree's own `.git`
   entry, the pointer file or the folder, so a worker cannot point the worktree at another git
-  folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `info`, `packed-refs`,
-  `HEAD`, `refs/heads/main` and `refs/tags`; and in `git_dir`, `config`, `config.worktree`,
-  `commondir` and `gitdir`. A denied path that is a link is denied as itself and as its target;
+  folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `commondir`, `info`,
+  `packed-refs`, `HEAD`, `index`, `shallow`, `refs/heads/main`, `refs/tags`, `refs/replace`,
+  `objects/info/alternates` and `objects/info/http-alternates` (not `objects/info` whole: a
+  `gc` or `repack` run by hand writes `packs` there; the worker's git starts no maintenance),
+  `logs/refs/heads/main` where `logs/refs/heads` stands (the move-blocking rules refuse the
+  creation of each folder above a denied path, so a worker could not make its own branch's
+  log; a log is a record that git never runs), and each
+  registration under `worktrees/` but the worker's own, as it stands when the document is
+  compiled, a link whose target is the worker's git folder or worktree, above one or inside
+  one, as itself alone; and in `git_dir`, `config`, `config.worktree`, `commondir`, `gitdir`,
+  `hooks` (a worktree's live hooks folder where the worktree's configuration points
+  `core.hooksPath` there) and `locked`. `HEAD` and `ORIG_HEAD`
+  of `git_dir` stay writable (`git switch -c`, a detached commit and `git reset` write them),
+  and so does a new registration under `worktrees/`, which a list of paths cannot deny without
+  denying the worker's own. A denied path that is a link is denied as itself and as its
+  target, except the registration links above;
 - `sandbox.filesystem.denyRead` (row qa4-terminal-challenge-hardening): the one-time code
   records, `<state folder>/code-records` (`CODE_RECORDS`), so a worker can neither read a
   record (its hash gives a six-character code back in minutes) nor write one; the state
@@ -95,6 +112,7 @@ LINEGUARD_DENY = (
 # design/57 section 5.2 rule 5: each remote's push URL is one no transport takes.
 PUSHURL_KEY = "remote.%s.pushurl"
 PUSHURL_VALUE = "agentik-denies-push"
+MAINTENANCE_CONFIG = (("maintenance.auto", "false"), ("gc.auto", "0"))
 
 LIST_REL = ".claude/edit-gates"
 # The worktree's git entry: a pointer file in a linked worktree, a folder in a checkout. A
@@ -102,12 +120,18 @@ LIST_REL = ".claude/edit-gates"
 # configuration runs in the next unsandboxed git call there.
 GIT_ENTRY = ".git"
 # hq ADR 157: git control entries denied in the common directory and the worktree's own git
-# directory while leaving objects, index and the worker's branch ref writable.
+# directory while leaving objects, the worker's branch ref and a linked worktree's own index
+# writable (a main checkout's index is the common directory's `index`, denied).
 COMMON_GIT_ENTRIES = (
-    "hooks", "config", "config.worktree", "info", "packed-refs", "HEAD",
-    "refs/heads/main", "refs/tags",
+    "hooks", "config", "config.worktree", "commondir", "info", "packed-refs", "HEAD", "index",
+    "shallow", "refs/heads/main", "refs/tags", "refs/replace", "objects/info/alternates",
+    "objects/info/http-alternates",
 )
-WORKTREE_GIT_ENTRIES = ("config", "config.worktree", "commondir", "gitdir")
+MAIN_LOG = "logs/refs/heads/main"
+WORKTREE_GIT_ENTRIES = ("config", "config.worktree", "commondir", "gitdir", "hooks", "locked")
+# The common directory's folder of worktree registrations; each one but the worker's own is
+# denied.
+REGISTRATIONS = "worktrees"
 _GLOB = frozenset("*?[")
 _FORBIDDEN = frozenset('"\\') | frozenset(chr(c) for c in range(32)) | {"\x7f"}
 
@@ -225,6 +249,31 @@ def _deny_paths(root, rels):
     return out
 
 
+def _other_registrations(common, gdir, root):
+    """The paths to deny under `<common>/worktrees`, as the module's text gives them; none where
+    the folder is absent. A folder that cannot be listed, or a name the settings cannot carry,
+    fails closed."""
+    folder = os.path.join(common, REGISTRATIONS)
+    try:
+        names = os.listdir(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+    except OSError as exc:
+        raise SettingsError("the registrations in %r cannot be listed: %s" % (folder, exc))
+    out = set()
+    for n in names:
+        path = os.path.join(folder, n)
+        _refuse(path, "the registration")
+        real = os.path.realpath(path)
+        if real == gdir:
+            continue
+        if any(os.path.commonpath([real, own]) in (real, own) for own in (gdir, root)):
+            out.add(os.path.join(_real(folder, "the registrations"), n))
+        else:
+            out |= _deny_paths(common, [REGISTRATIONS + "/" + n])
+    return out
+
+
 def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
             remotes=("origin",)):
     """The worker's settings document and push block; see the module's text."""
@@ -243,6 +292,9 @@ def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
     deny_write = sorted(
         _deny_paths(root, gated)
         | _deny_paths(common, COMMON_GIT_ENTRIES)
+        | _deny_paths(common, [MAIN_LOG] if os.path.isdir(
+            os.path.join(common, os.path.dirname(MAIN_LOG))) else [])
+        | _other_registrations(common, gdir, root)
         | _deny_paths(gdir, WORKTREE_GIT_ENTRIES)
         | {state}
     )
@@ -257,7 +309,7 @@ def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
     bash = [r for _rule, rules in LINEGUARD_DENY for r in rules]
     reads = [r for p in deny_read for r in ("Read(/%s)" % p, "Read(/%s/**)" % p)]
     _place(settings, PERMISSIONS_DENY, bash + ["Edit(/%s)" % p for p in deny_write] + reads)
-    return Compiled(settings, _push_block(remotes))
+    return Compiled(settings, _push_block(remotes) + MAINTENANCE_CONFIG)
 
 
 def _push_block(remotes):

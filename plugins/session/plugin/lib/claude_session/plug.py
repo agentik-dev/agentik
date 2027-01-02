@@ -18,7 +18,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import SEMVER, doctor, hooks, models, resolver, sessionconfig
+from . import SEMVER, doctor, hooks, models, resolver, rules, sessionconfig
 from . import tiers as tiermod
 from .yamlsubset import _KEY, _strip_comment, _value, dump, load
 
@@ -50,7 +50,12 @@ TYPES = {"checkpoint_at": "number", "tools": "list", "plugins": "list", "verify"
          "ceilings.context": "integer", "ceilings.turns": "integer",
          "launch.back": "number", "launch.narrow.points": "number",
          "launch.narrow.alone": "number", "helpers.heavy": "list",
-         "helpers.heavy_read": "integer", "gate.reclaim_unattended": "list"}
+         "helpers.heavy_read": "integer", "gate.reclaim_unattended": "list",
+         "helpers.fable_max": "integer"}
+
+# Row s2-fable-reviews-under-opus: what holds where no file states either key; the shipped file
+# and a resolved section leave both out, so their rows are made here.
+FABLE_DEFAULTS = {("helpers", "fable"): "off", ("helpers", "fable_max"): resolver.FABLE_MAX}
 
 # R9: one sentence each, under 100 characters; a pattern's `*` is one segment or more.
 SUMMARIES = {
@@ -61,6 +66,8 @@ SUMMARIES = {
                        "session.",
     "posture": "What the budget guard does at a ceiling: off, signal, ask or deny.",
     "helpers.wait": "A helper's second wait on one job, or long sleep: allow, say or refuse.",
+    "helpers.fable": "Whether a session below Fable may start a read-only Fable reviewer: off or review.",
+    "helpers.fable_max": "The Fable reviewers one session, or one chain a day, may start under review.",
     "helpers.heavy": "Command patterns a helper is told to queue through the gate, not run.",
     "helpers.heavy_read": "The tellings of the tree's log read clean; from 20, a listed run is refused.",
     "lines.wake": "Whether a line wakes an idle session by itself, at most four times an hour: on or off.",
@@ -250,6 +257,13 @@ def _line(text, path) -> int | None:
     return None
 
 
+def _burst_path(doc, key):
+    """Point source lines and edit suggestions at the spelling in this file."""
+    if key == ("burst", "line") and "threshold" in _dict(doc.get("burst")):
+        return ("burst", "threshold")
+    return key
+
+
 def _get(doc, path):
     """(found, value) of `path` in nested mappings."""
     for k in path:
@@ -344,19 +358,43 @@ class _Files:
             return self._profile_rows(us, rp, lc)
         if key == ("house_rules",):     # ux-hr-source R1: the layers resolver._house_rules reads
             return self._house_rows(docs[:4])
+        if key in (("helpers", "fable"), ("helpers", "fable_max")):   # resolver._fable's layers
+            return [("default", FABLE_DEFAULTS[key], None, None)] + [
+                self._row(layer, v, path, pre + key) for layer, doc, path, pre in docs[:4]
+                for found, v in [_get(doc, key)] if found and v is not None]
         out = []
         for layer, doc, path, pre in docs:
-            found, v = _get(doc, key)
+            spelling = _burst_path(doc, key)
+            found, v = _get(doc, spelling)
             if found:
-                out.append(self._row(layer, v, path, pre + key))
+                out.append(self._row(layer, v, path, pre + spelling))
         if self.launch and key[0] not in resolver.FILE_KEYS:  # `lines` and `wake` are the files'
-            found, v = _get(resolver._merge(self.sp, self.up), key)
+            found, v = _get(resolver._merge(self.sp, resolver._burst_alias(self.up)), key)
             if found:
                 out.append(("launch", v, None, None))
-        found, v = _get(self.ov, key)
+        found, v = _get(self.ov, _burst_path(self.ov, key))
         if found:
             out.append(("session", v, self.overlay, None))
         return out
+
+    def fable_note(self, key: tuple) -> tuple:
+        """(the count used, the note) of a `helpers.fable*` row: the count, each repository's
+        file that states the key and so sets nothing, who sets it, and from when."""
+        h = _dict(self.session.get("helpers"))
+        sdir = resolver.session_dir(resolver.state_dir(self.env), self.sid) if self.sid else None
+        used, name, alone = hooks.fable_seen(sdir, self.env)   # as `rules` and `status` give it
+        words = rules.fable_count(used, h.get("fable_max", resolver.FABLE_MAX), name, alone)
+        if used is not None and name is None and alone is None:
+            words += " by this session"
+        for p in (self.repo, self.local_file):
+            pre = ("session",) + key
+            if _get(self.doc[p], pre)[0]:
+                line = _line(self.text.get(p), pre)
+                words += (f"; {p}{f':{line}' if line else ''} states it, and a repository's file "
+                          "cannot set it")
+        return used, (f"{words}. The user file's defaults or the session's profile body sets it; "
+                      "a repo's file, an overlay or a launch word cannot. It holds from the next "
+                      "session or the next `set`.")
 
     def _house_rows(self, docs) -> list:
         """The shipped default, the user file's defaults, and a profile body (shipped or user)
@@ -508,6 +546,8 @@ def _choices(key, f) -> list | None:
         return list(sessionconfig.PERMISSION_MODES)
     if key == "house_rules":
         return list(resolver.HOUSE_RULES)
+    if key == "helpers.fable":
+        return list(resolver.HELPER_FABLES)
     if key == "profile":
         return sorted(resolver._profiles(f.doc[f.shipped], f.doc[f.user])[1])
     return None
@@ -546,6 +586,10 @@ def _change(f, key, path, layer, value) -> tuple[dict, bool]:
                 "note": f"A profile that states house_rules: {resolver.HOUSE_KEEP} holds them "
                         "on whatever this says; a profile body, a repo's file or an overlay "
                         "cannot set it. It holds from the next session."}, False
+    if key in ("helpers.fable", "helpers.fable_max"):   # row s2-fable-reviews-under-opus
+        return {**none, "kind": "edit", "path": f.user,
+                "block": _block(("defaults",) + path, value),
+                "note": f.fable_note(path)[1]}, False
     file = {"user-defaults": f.user, "user": f.user, "repo": f.repo,
             "local": f.local_file}.get(layer, f.user)
     if key.startswith("gate."):
@@ -555,7 +599,10 @@ def _change(f, key, path, layer, value) -> tuple[dict, bool]:
     else:
         if path[0] == "ceilings":
             path = (f.ckey,) + path[1:]
-        where = (("session",) if file in (f.repo, f.local_file) else ("profiles", f.name)) + path
+        if file in (f.repo, f.local_file):
+            where = ("session",) + _burst_path(_dict(f.doc[file].get("session")), path)
+        else:
+            where = ("profiles", f.name) + _burst_path(f.up, path)
     note = None
     if key in sessionconfig.IN_SESSION_EQUIVALENT:
         cmd = sessionconfig.IN_SESSION_EQUIVALENT[key].format(value="VALUE")
@@ -574,7 +621,8 @@ def _setting(f, key, path, value, default, rows, src_path) -> dict:
     else:
         layer, source = "default", {"layer": "default", "path": src_path, "line": None}
     change, live = _change(f, key, path, layer, shown(value))      # a secret's block: (set)
-    return {"key": key.lower(), "value": shown(value), "default": shown(default),
+    more = {"used": f.fable_note(path)[0]} if path in FABLE_DEFAULTS else {}
+    return {**more, "key": key.lower(), "value": shown(value), "default": shown(default),
             "type": _type(key, value, default), "choices": _choices(key, f),
             "summary": summary(key.lower()), "source": source, "change": change, "live": live,
             "values": [{"layer": la, "value": shown(v), "path": p, "line": ln}
@@ -610,6 +658,7 @@ def _settings(f) -> list:
         if isinstance(val, dict) or isinstance(dfl, dict):
             paths = list(_leaves(_dict(dfl), (k,)))
             paths += [p for p in _leaves(_dict(val), (k,)) if p not in paths]
+            paths += [p for p in FABLE_DEFAULTS if p[0] == k and p not in paths]
         elif k in MAPPINGS:
             continue
         else:
@@ -623,6 +672,9 @@ def _settings(f) -> list:
                 continue
             v = _get(s, p)[1]
             d = _get(f.default, p)[1] if k != "profile" else dfl
+            if p in FABLE_DEFAULTS:       # unset, the resolved file has neither
+                d = FABLE_DEFAULTS[p]
+                v = d if v is None else v
             out.append(_setting(f, ".".join(p), p, v, d, f.session_rows(p),
                                 None if k == "profile" else f.shipped))
     for role in tiermod.ROLES:
@@ -754,6 +806,7 @@ def config_read(cwd, env, key: str | None = None) -> tuple[dict, int]:
         code = None if isinstance(e, resolver.ResolveError) else "bad_file"
         return _error(_failure(e, deep), files, code), 2
     if key is not None:
-        settings = [s for s in settings if s["key"] == key.lower()]
+        selected = "burst.line" if key.lower() == "burst.threshold" else key.lower()
+        settings = [s for s in settings if s["key"] == selected]
     return {"schema": "agentik.config/1", "ok": True, "tool": TOOL, "layers": f.layers(),
             "settings": settings, "warnings": warnings}, 0

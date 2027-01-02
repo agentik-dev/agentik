@@ -426,5 +426,5 @@ def auggie_rules_markdown(prefs):
 - **Narrative and vocabulary.** Lead with the conclusion and exact file paths. Never use em-dashes or bare internal row identifiers; follow `.agentik/vocabulary.yaml` when present.
 - **CLI style contract.** Build Go CLIs on `github.com/agentik-dev/cli-base` and Python CLIs on `agentik_term`: `unknown` never exits `0`, `--json` never alters exit codes, `Visible(Screen) == NO_COLOR`, and runnable `fix` commands stand unprefixed on their own lines.
 - **Decisions and scope.** Read `AGENTS.md` / `DECISIONS.md` before changing a decided area. Execute S1-S3 items on `HANDOFF.md` and log S4 ideas in `NICE_TO_HAVE.md`. Never edit `DECISIONS.md`, `CLAUDE.md`, or `AGENTS.md` directly.
-- **Context ceiling.** %s Write a concise handover in `history/sittings/` before starting a fresh session rather than compacting.
+- **Context ceiling.** %s Write a concise handover in `history/sittings/` before starting a fresh session rather than compacting. The `ctx` field of the `ak-aug` line is the count in Auggie's own session log; a reason there in place of numbers means that nothing is metered.
 """ % (budget, limit)

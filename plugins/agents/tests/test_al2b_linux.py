@@ -131,6 +131,24 @@ class WallWriteTest(BwrapCase):
         self.assertFalse(os.path.exists(target), run.stdout + run.stderr)
 
 
+class WallHoldTest(BwrapCase):
+    """Row s2-sandbox-parent-rename, slice (a): a folder between a `write` folder and a worktree
+    inside it does not move; the control beside it does."""
+
+    def test_no_folder_above_the_worktree_moves(self):
+        top = self.home.mkdir("wt")
+        self.home.write("wt/a/b/tree/.git", "gitdir: /made/up\n")
+        self.home.mkdir("wt", "c")
+        for rel, moves in (("c", True), ("a", False), ("a/b", False), ("a/b/tree", False)):
+            at = os.path.join(top, rel)
+            before = os.stat(at).st_ino
+            run = self.walled(["/bin/mv", at, at + "-2"], net="none",
+                              write=[top, self.home.path("wt", "a", "b", "tree")])
+            self.assertEqual(run.returncode == 0, moves, (rel, run.stderr))
+            self.assertEqual(os.stat(at + "-2" if moves else at).st_ino, before, rel)
+            self.assertEqual(os.path.lexists(at + "-2"), moves, rel)
+
+
 class WallSecretTest(BwrapCase):
 
     def test_a_secret_root_inside_a_read_folder_stays_hidden(self):

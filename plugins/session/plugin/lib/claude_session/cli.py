@@ -20,7 +20,7 @@ from typing import NoReturn
 from . import (admission, charter, doctor, gitinfo, guardproc, harness, hooks, install, instructionguard,
                ledger, measure, meter, mod, plug, pretool, records, resolver,
                rules,
-               sessionconfig, store, tiers)
+               sessionconfig, shown, store, tiers)
 from . import headroom
 from . import state as statefile
 from . import SEMVER
@@ -176,6 +176,8 @@ def cmd_hook(args) -> int:
     # Review 1's F3: armed only for the start record_hook takes (19 digits); an empty or
     # malformed one (the shim exports "" when `date` fails) arms nothing.
     left = harness.remaining(args.event, t0)
+    if harness.measured(t0):
+        shown.started(t0)           # line-shown: the host's limit runs from the shim's start
     armed = _arm_cut(t0, args.event, done, left) if harness.measured(t0) else None
     records.within(time.monotonic() + left)
     try:
@@ -694,6 +696,10 @@ def cmd_status(args) -> int:
             print(f"measure: {measure.line(sdir)}")   # the engine's figure beside it (mod-r1 S2)
             print(f"model: {mod.model_line(d, measure.load(sdir))}")   # S41: the band's facts
             print(f"mod: {mod.line(sdir)}")     # the band's module, seen or not (mod-r1 §4)
+            section = hooks._regular_json(sdir / "resolved.json").get("session")
+            seen = hooks.fable_seen(sdir, env)   # row s2-fable-reviews-under-opus
+            if rules.fable_told(section, seen[0]):
+                print(rules.fable_line(section, *seen))
             held = (chain.held_words(hb, now=now) if hb    # nw6 R2: the helpers' hold
                     else chain.held_line(state, env.get(hooks.CHAIN_VAR) or "", sid))
             if held:                            # S37: a respawn hold, said while it stands
@@ -989,8 +995,8 @@ def _this_meter() -> dict | None:
 
 def _rules_section(cwd: str) -> dict | None:
     """The `session` section resolved from cwd for the charter's warnings (S21); None
-    when the resolve fails in any way, as SessionStart's does, so a failed resolve warns
-    nothing and the exit is unchanged (round one F1: a layer of the wrong shape)."""
+    when the resolve fails in any way, as SessionStart's does, so a failed resolve leaves only
+    the independent Limits shape check and the exit is unchanged."""
     try:
         return resolver.resolve(cwd, sessionconfig.session_id() or "unsaved", os.environ,
                                 profile=hooks.launch_profile(os.environ)).sections["session"]
@@ -998,16 +1004,23 @@ def _rules_section(cwd: str) -> dict | None:
         return None
 
 
-def _warn(path, section: dict | None) -> bool:
-    """Print the charter's warnings; True when the first is the red (S40)."""
-    if section is None:
-        return False
-    try:
-        with open(path, "rb") as fh:
-            raw = fh.read()
-    except OSError:
-        return False
-    found = charter.warnings(raw, section)
+def _warn(path, section: dict | None, *, checkpoint=False, raw=None) -> bool:
+    """Print the charter's warnings; True when the first is the red (S40). Only check and
+    close use the pacing warnings and their red; a checkpoint prints the Limits advice alone
+    and is never refused for it (row 263 L4)."""
+    from . import limit_warnings
+    if raw is None:
+        try:
+            if checkpoint:
+                raw, _ = charter._read_regular(path)
+            else:
+                raw = Path(path).read_bytes()
+        except OSError:
+            return False
+    found = (charter.limit_shape(raw) if checkpoint or section is None
+             else charter.warnings(raw, section))
+    if section is not None:
+        found.extend(limit_warnings.advise(path, raw, section, Path.cwd()))
     for w in found:
         print(f"{path}: warning: {w}", file=sys.stderr)
     return bool(found) and found[0].startswith(charter.REDS)
@@ -1039,7 +1052,9 @@ def cmd_rules(args) -> int:
     word = fill.line(ov, seat, os.environ, now)                  # packet FW1b R4
     words = tiers.parts(ov, now)                                 # mt1 R4: while in force
     from .config import PRIVATE_MARK
-    sys.stdout.write(rules.render(section, life, fill=word, private=bool(os.environ.get(PRIVATE_MARK)))
+    used = hooks.fable_seen(hooks._session_dir(sid, os.environ, fallback=False), os.environ)   # s2 row
+    sys.stdout.write(rules.render(section, life, fill=word, private=bool(os.environ.get(PRIVATE_MARK)),
+                                  fable_used=used)
                      + "".join(w + "\n" for w in words))
     return 0
 
@@ -2014,6 +2029,7 @@ def _respawn_check(args) -> tuple[str, str, str, str | None] | None:
         except ValueError as e:
             _die(f"checkpoint --respawn: {e}", 2)
     src = _state_check(args.state) if args.state else None
+    _warn(path, _rules_section(os.getcwd()), checkpoint=True, raw=raw)
     return sid, path, hashlib.sha256(raw).hexdigest(), src
 
 
@@ -2352,6 +2368,8 @@ def cmd_checkpoint(args) -> int:
             _die("Codex checkpoint needs --commit FILE --respawn --charter FILE", 2)
 
         def commit():
+            if rel:
+                _warn(rel, _rules_section(os.getcwd()), checkpoint=True)
             return _commit_named(os.getcwd(), paths, args.message or "checkpoint", args.message,
                                  checked=Path.cwd() / rel if rel else None)
 
@@ -2485,10 +2503,10 @@ def starter_lines(env) -> list:
 
 
 # Packet ux3-starter-edges R2: what `run` says where it sends no `run.prompt`.
-RUN_NO_PROMPT = (f"{RUN}: no agentik setup here (history/sittings/ in a git repo, or in its "
-                 "records folder), so run.prompt, which reads the newest charter there, is "
-                 "not sent; claude starts with no first prompt; each restart looks again and "
-                 "sends it once the folder is there")                 # its fix round N4
+_NO_SETUP = ("no agentik setup here (history/sittings/ in a git repo, or in its records folder), "
+             "so run.prompt, which reads the newest charter there, is not sent;")
+RUN_NO_PROMPT = (f"{RUN}: {_NO_SETUP} claude starts with no first prompt; each restart "
+                 "looks again and sends it once the folder is there")                 # its fix round N4
 
 
 # Row s2-run-restart-sends-prompt R4: what `--rejoin` says of a saved start it cannot read so.
@@ -2635,14 +2653,15 @@ def cmd_style(args) -> int:
     return 0
 
 
-def _style_preview(args, env, role, mode):
+def _style_preview(args, env, role, mode, prompt=False):
     from . import styles
     try:
         selected = styles.resolve(args.style, os.getcwd(), env)
     except styles.StyleError as exc:
         _die(str(exc), 2)
     print(f"host={args.host} role={role} mode={mode} style={selected.name} "
-          f"version={selected.version} sources={','.join(selected.sources)}")
+          f"version={selected.version} sources={','.join(selected.sources)}"
+          + (" prompt=run.prompt" if prompt else ""))
     return 0
 
 
@@ -2817,6 +2836,54 @@ def _status_codex(args) -> int:
     return code
 
 
+# The run's first prompt as Harness reads it, which alone knows whether it may be placed. An
+# environment name and no option: an older Harness ignores it and starts as it did.
+HARNESS_PROMPT = "AGENTIK_START_PROMPT"
+
+
+def harness_prompt(host, cwd, env) -> tuple:
+    """For a run on agy or Auggie: (the run.prompt to send, None), or (None, why none goes).
+    Neither host needed these settings to start, so a refused one costs the prompt alone."""
+    if not agentik_setup(cwd):
+        return None, f"session run: {_NO_SETUP} {host} starts with no first prompt"
+    try:
+        text = start_prompt(cwd, env)
+    except resolver.ResolveError as e:
+        return None, f"session run: {e}; {host} starts with no first prompt"
+    if text.startswith("-") or "\0" in text:
+        return None, (f"session run: run.prompt starts with a dash or holds a NUL character, so it is "
+                      f"not sent; {host} starts with no first prompt")
+    return text, None
+
+
+# The options of agy and Auggie as Harness reads them (its session_loop.py, _names_no_work).
+_HARNESS_TOLD = frozenset((
+    "-i", "--prompt-interactive", "-p", "--print", "--prompt", "-r", "--resume", "--conversation",
+    "--conversation-id", "--session-id", "-c", "--continue", "--help", "-h", "--version"))
+_HARNESS_VALUED = frozenset((
+    "-m", "--model", "--mode", "--add-dir", "--cwd", "--workspace", "--output-format",
+    "--input-format"))
+_HOST_VALUED = {
+    "agy": _HARNESS_VALUED | {"--project-id", "--environment-id", "--permission-mode",
+                              "--settings", "--effort"},
+    "auggie": _HARNESS_VALUED | {"--workspace-root", "--rules", "--print-file"}}
+
+
+def _harness_places(host, words) -> bool:
+    """Whether Harness places the start prompt beside these native arguments: they hold no
+    prompt, resume nothing and ask for no help. Harness decides; this is what `run` says."""
+    words = iter(words)
+    for word in words:
+        name, inline, _ = word.partition("=")
+        if word == "--":
+            return next(words, None) is None
+        if not word.startswith("-") or name in _HARNESS_TOLD or word[:2] in _HARNESS_TOLD:
+            return False
+        if name in _HOST_VALUED[host] and not inline:
+            next(words, None)
+    return True
+
+
 def _run_harness(args) -> int:
     """Give the existing interactive supervisor the terminal and the host's arguments."""
     import shutil
@@ -2833,6 +2900,13 @@ def _run_harness(args) -> int:
             argv.extend([flag, str(_respawn_flag(name, value))])
     style = getattr(args, "style", None)
     env = dict(os.environ)
+    env.pop(HARNESS_PROMPT, None)
+    prompt, unsent = harness_prompt(host, os.getcwd(), env)
+    places = _harness_places(host, args.claude_args)
+    if not places:
+        unsent = None
+    if unsent and args.dry_run:
+        print(unsent, file=sys.stderr)
     if style:
         from . import style_args
         try:
@@ -2840,11 +2914,12 @@ def _run_harness(args) -> int:
         except ValueError as exc:
             _die(str(exc), 2)
         if args.dry_run:
-            return _style_preview(args, env, "driver", mode)
+            return _style_preview(args, env, "driver", mode, places and prompt is not None)
     elif args.claude_args:
         argv.extend(["--", *args.claude_args])
     if args.dry_run:
-        print(shlex.join(argv))
+        sent = f"{HARNESS_PROMPT}={shlex.quote(prompt)} " if places and prompt is not None else ""
+        print(sent + shlex.join(argv))
         return 0
 
     if preview.delegated_inside_session(env):
@@ -2873,6 +2948,10 @@ def _run_harness(args) -> int:
         argv.extend([f"--session-style={style}:{selected.version}", "--", *args.claude_args])
     env.update(AGENTIK_HOST=host, AGENTIK_DRIVER=host, AGENTIK_SESSION_MODE="interactive")
     env[key] = executable
+    if prompt is not None:
+        env[HARNESS_PROMPT] = prompt
+    if unsent:
+        print(unsent, file=sys.stderr)
     try:
         os.execve(binary, argv, env)
     except OSError as exc:
@@ -2903,13 +2982,17 @@ def cmd_run(args, extra_env=None, writes=True) -> int:
         cwd = os.getcwd()
         try:
             starter = host == "claude" and run_starter(cwd, env)
-            section = {} if host in ("agy", "auggie") else _codex_session(cwd, env)
+            # Harness owns the other settings of its two hosts: they are read for the prompt alone.
+            delegated = host in ("agy", "auggie")
+            sends = delegated and harness_prompt(host, cwd, env)[0] is not None
+            section = _codex_session(cwd, env) if sends or not delegated else {}
         except resolver.ResolveError as exc:
             _die(f"{RUN}: {exc}", 2)
         directory = _run_charter_dir(section)
         automatic = host == "claude" and not starter and not briefs and directory is not None
-        report = preview.inspect(host, cwd, env, section.get("profile"), directory,
-                                 starter, run=section.get("run"), brief=briefs[0] if briefs else None,
+        report = preview.inspect(host, cwd, env, None if delegated else section.get("profile"),
+                                 directory, starter, run=section.get("run"),
+                                 brief=briefs[0] if briefs else None, prompt_sent=sends,
                                  prompt_withheld=automatic and not agentik_setup(cwd),
                                  no_input=args._ux_flags.get("no_input", False))
         print(plug.dumps(report))
@@ -4152,11 +4235,46 @@ def _wall_or_timeout(parser, text: str) -> None:
                      help="the same as --wall", action=_SpelledSeconds)
 
 
+_FIRST_RUN = (
+    ("./plugins/harness/setup --host claude --dry-run", "Preview setup from the suite checkout"),
+    ("agentik session run --harness claude --preview", "Check launch inputs in your project"),
+    ("agentik session resume --inspect", "Inspect the handoff inside a successor"),
+)
+_ADVANCED = "agentik session help advanced"
+_INTRO = "Preview a supervised session and inspect its handoff.\n\n" + "\n".join(
+    f"{label}\n  {command}" for command, label in _FIRST_RUN
+) + (
+    "\n\nRead readiness and next. A preview cannot verify runtime behavior."
+    "\nResolve blockers and check host permissions before launching."
+    "\nFor launch options and other hosts, see agentik session help run."
+    "\nFor compatibility commands and unattended work, see\n  " + _ADVANCED
+)
+_ADVANCED_HELP = """Advanced Session commands
+
+Named Claude configurations
+  agentik session start --help
+Use start for an existing named configuration. The --no-launcher option
+runs Claude directly and disables automatic restarts.
+
+Compatibility
+  agentik session run --help
+The --host option is another spelling of --harness. The installed akt
+shortcut forwards arguments to Claude. Only an initial --dry-run belongs
+to Session. Use the full run command for --preview and host selection.
+
+Host drivers and unattended work
+  agentik harness session --help
+Harness manages the agy and Auggie driver. Use Session run for a supervised
+launch. Check unattended prerequisites before starting any queue.
+  agentik session run --harness codex --unattended --diagnose
+  agentik session unattended --help
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = _Parser(
         prog="agentik session",
-        description="Launch Claude Code with a named configuration, and keep "
-                    "the session handoff-ready.",
+        description=_INTRO, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--version", action="version", version=f"agentik-session {SEMVER}")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="<command>")
@@ -4428,7 +4546,10 @@ def build_parser() -> argparse.ArgumentParser:
     style.set_defaults(func=cmd_style)
 
     rn = sub.add_parser("run", help="start a supervised session (default claude)",
-                        description="Start Claude, Codex, agy or Auggie. For agy and Auggie "
+                        description="Start Claude, Codex, agy or Auggie. With no prompt of "
+                                    "yours, each gets run.prompt, which reads the newest "
+                                    "charter, where the repo has a charter folder. "
+                                    "For agy and Auggie "
                                     "the harness switches after an idle handoff. Use --cap and "
                                     "--settle to set its rotation limit and quiet seconds.")
     rn.add_argument("-n", "--dry-run", action="store_true",
@@ -5086,11 +5207,14 @@ def _run_help(rest: list[str], parser: argparse.ArgumentParser, t: term.Term) ->
     if not topic:
         t.help_page(parser.format_help(), version=SEMVER, tool_name="agentik session")
         return 0
+    if topic == "advanced":
+        t.help_page(_ADVANCED_HELP, version=SEMVER, tool_name="agentik session")
+        return 0
     if topic == "flags":
         t.help_page(_HELP_FLAGS_TEXT, version=SEMVER, tool_name="agentik session")
         return 0
     if topic == "all":
-        chunks = [parser.format_help().rstrip()]
+        chunks = [parser.format_help().rstrip(), _ADVANCED_HELP.rstrip()]
         for name, sp in _verbs(parser).items():
             if name not in HIDDEN_VERBS:
                 chunks.append(sp.format_help().rstrip())
@@ -5134,13 +5258,11 @@ def main(argv: list[str] | None = None) -> int:
                 name="agentik session",
                 version=SEMVER,
                 state="ok",
-                summary="session profiles, meter, and gate CLI",
-                commands=[
-                    ("1. ", "agentik session status", "current session meter and mode"),
-                    ("2. ", "agentik session doctor", "check plugin, hooks, and siblings"),
-                    ("3. ", "agentik session profile", "list resolved profiles"),
-                ],
-                footers=[("Every command", "agentik session help")],
+                summary="Preview setup from the suite checkout, check launch inputs in your project, "
+                        "then inspect the handoff inside a successor.",
+                commands=[(f"{n}. ", command, label) for n, (command, label) in enumerate(_FIRST_RUN, 1)],
+                footers=[("Other hosts", "agentik session help run"), ("Advanced", _ADVANCED),
+                         ("Every command", "agentik session help")],
                 err=True,
             )
             raise SystemExit(2)

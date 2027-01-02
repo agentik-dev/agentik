@@ -67,8 +67,17 @@ nix store, and a trust file that `/etc/ssl` links into `/var`), the `read` folde
 folder of the command's own path, and read-write the `write` folders, at their own paths, the
 shallower mount first, so a deeper one wins; a `write` folder's own `.git`, where one is there,
 is bound read-only over itself after the folder (the `.git` rule), and a mount point is not
-renamed or removed in its own namespace, so the worktree and its `.git` stay where they are,
-unless a folder above it moves (below); and last it covers each
+renamed or removed in its own namespace, so the worktree and its `.git` stay where they are. A
+folder above one is no mount point and would move with the worktree in it (measured on Linux), so
+each folder the macOS move rule holds (`_held_folders`) that is no mount yet is bound on itself
+too, writable, where the last mount over its path is a writable bind, directly after that bind and
+before any other mount: the folder is open already then, and each later mount, a read-only `.git`
+whose link lands above it among them, covers it as it did before. Inside a read-only bind no
+rename is allowed, and inside an empty folder the disk's folder is out of reach, so neither gets a
+bind, which would open it.
+The price: a rename between such a folder and the one above it crosses two mounts and answers
+"cross-device link"; no list the lane hands has one `write` folder inside another, so none of its
+commands meets it. Last it covers each
 secret root a shard could still see by its real path, a folder by an empty one, a file by
 `/dev/null`. The secret roots are
 the list below and the platform's keyring. `net="loopback"` gives the command a network
@@ -77,7 +86,8 @@ namespace whose one interface is its own loopback; `net="all"` shares the host's
 alone where it lies directly in one of those two, so names still resolve. `net="none"` is the
 namespace `loopback` makes (`--unshare-net`): its one interface is the command's own loopback,
 so a test that binds a local listener runs and no service of the host is reachable. A state
-folder a shard could see is covered first, and what was handed inside it bound back after. The
+folder a shard could see is covered first, and what was handed inside it bound back after, with
+the folders held there. The
 one-port mode is refused here: no namespace holds it.
 
 What it does not hide, said once: the system list's folders (`/etc`, `/usr`, `/opt`, `/snap`,
@@ -85,9 +95,7 @@ What it does not hide, said once: the system list's folders (`/etc`, `/usr`, `/o
 bind does not stop a connect: one under `/usr`, `/opt`, `/etc`, `/snap` or the nix store, and
 one inside a `read` or `write` folder; under `net="all"` the resolver's own sockets in its folder
 and the host's abstract sockets; a plaintext secret inside a job dir; and a hard link inside a
-job dir to a file outside it; and, read from the source and not measured, the move of a folder
-that lies inside a `write` folder above a worktree, which is no mount point (the macOS move rule
-has no Linux twin). The emptied folders are writable inside and thrown away after.
+job dir to a file outside it. The emptied folders are writable inside and thrown away after.
 `contain` changes nothing here: the process namespace already holds the check's processes.
 """
 
@@ -617,6 +625,31 @@ def _depth(path):
     return 0 if path == "/" else path.rstrip("/").count("/")
 
 
+def _bwrap_order(op):
+    return _depth(op[0]), op[1]
+
+
+def _bwrap_holds(ops, folders):
+    """`ops` (path, rank, option), in their order, with the binds that hold `folders`
+    (`_held_folders`) put in: a folder is bound on itself, writable, where the last mount over it
+    is a writable bind of a folder above it, directly after that bind and before any other mount,
+    several on one bind the shallower first. The folder is open already when it is held, so the
+    hold changes no path's kind, and each later mount lands on top of it as it did without it,
+    wherever a link takes it. None for a folder that is a mount itself; none below a read-only
+    bind, where no rename is allowed and a writable bind would open it; and none below an empty
+    folder, whose inside is not the disk's: a bind would show it."""
+    after = {}
+    for folder in folders:
+        over = [i for i, op in enumerate(ops) if _within(folder, op[0])]
+        if over and ops[over[-1]][0] != folder and ops[over[-1]][2] == "--bind":
+            after.setdefault(over[-1], []).append((folder, 2, "--bind"))
+    out = []
+    for i, op in enumerate(ops):
+        out.append(op)
+        out += sorted(after.get(i, ()), key=lambda hold: _depth(hold[0]))
+    return out
+
+
 def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 -- mc2
     if _port(net) is not None:
         raise ValueError("wall.wrap: net is %r, a mode held on macOS alone" % (net,))
@@ -639,13 +672,17 @@ def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 
     ops = [(d, 0, "--tmpfs") for d in emptied] + [(d, 1, "--ro-bind") for d in reads] \
         + [(d, 2, "--bind") for d in writes] \
         + [(os.path.join(d, ".git"), 3, "--ro-bind") for d in writes if _git_kind(d)]
-    ops.sort(key=lambda op: (_depth(op[0]), op[1]))
+    ops.sort(key=_bwrap_order)
+    # each folder above a worktree that lies inside a `write` folder: Linux refuses the move of a
+    # mount point alone, and the folder above one would take the worktree with it
+    held = _held_folders(writes)
+    held_ops = _bwrap_holds(ops, held)
     out = [_BWRAP] + list(_BWRAP_FLAGS)
     if net in ("loopback", "none"):
         out.append("--unshare-net")
     out += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     seen = set()
-    for path, _, flag in ops:
+    for path, _, flag in held_ops:
         if (path, flag) in seen:
             continue
         seen.add((path, flag))
@@ -668,10 +705,12 @@ def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 
     cover(state)
     if covered:     # what the lane handed inside a covered state folder comes back, as above
         handed = [_canon(p) for p in read] + writes + [os.path.join(d, ".git") for d in writes]
-        for path, _, flag in dict.fromkeys(ops):
-            if flag != "--tmpfs" and path in handed \
-                    and any(path != c and _within(path, c) for c in covered):
-                out += [flag, path, path]
+        back = [op for op in dict.fromkeys(ops) if op[2] != "--tmpfs" and op[0] in handed
+                and any(op[0] != c and _within(op[0], c) for c in covered)]
+        # the held folders are found again among these binds, each inside a cover: one that no
+        # bind lies over stays on the cover, hidden
+        for path, _, flag in _bwrap_holds(back, held):
+            out += [flag, path, path]
         covered = []
     cover([r for r in _BWRAP_SECRET_ROOTS if r not in state])
     return out + ["--"] + argv

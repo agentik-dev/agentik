@@ -18,6 +18,7 @@ import pytest
 from agentik_core import state_db
 from claude_session import cli, gate
 
+from _timing import scaled
 from test_gate import ENV, World
 
 STOP = b"--- a test\npanic: test timed out after 10m0s\n"
@@ -498,7 +499,7 @@ except gate.GateError as err:
 @pytest.mark.parametrize("kind", ["folder", "fifo", "socket"])
 def test_a_path_that_is_no_file_is_no_store(tmp_path, kind):
     p = subprocess.run([sys.executable, "-c", NO_FILE, str(tmp_path), kind], capture_output=True,
-                       text=True, timeout=20, stdin=subprocess.DEVNULL,
+                       text=True, timeout=scaled(20), stdin=subprocess.DEVNULL,
                        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))})
     assert p.stdout == "0 False ['state.db']\nTrue ['state.db']\n", p.stderr
 
@@ -622,6 +623,6 @@ def test_hook_modules_import_no_state_db(tmp_path):
             "from claude_session import hooks, gate\n"
             "gate.inbox_take(%r, 's1')\n"
             "print('ok')\n" % str(tmp_path / "state"))
-    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
-                       env=dict(os.environ))
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                       timeout=scaled(60), env=dict(os.environ))
     assert (p.returncode, p.stdout) == (0, "ok\n"), p.stderr

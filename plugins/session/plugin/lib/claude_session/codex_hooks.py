@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import codex_chain, hooks, store
+from . import codex_chain, hooks, shown, store
 
 HEADER = re.compile(r"\*\*\* (Add File|Update File|Delete File|Move to): (.*)")
 STOPPED = "Unattended Codex launch stopped or unavailable"
@@ -171,6 +171,17 @@ def _claim_observation(path):
         os.close(fd)
 
 
+def _opted_in(env, payload) -> bool:
+    """Whether this hook's launch opted in to wakes, whatever the key says now; False where
+    that cannot be read."""
+    from . import codex_wake
+    try:
+        _, folder, gen = codex_wake.where(env)
+        return codex_chain._launch(folder, gen, payload.get("cwd") or os.getcwd()).get("wake") is True
+    except Exception:   # noqa: BLE001 - an unknown launch keeps the start as it was
+        return False
+
+
 def handle(event, payload, env):
     if event not in EVENTS:
         raise ValueError("unsupported Codex hook event")
@@ -178,8 +189,16 @@ def handle(event, payload, env):
     if not sid or not hooks._SID.fullmatch(sid) or payload.get("session_id", sid) != sid:
         raise ValueError("missing or inconsistent Codex thread")
     env = dict(env, CODEX_THREAD_ID=sid)
-    payload = dict(payload, session_id=sid, _agentik_host="codex")
+    # `_agentik_wake` is an accepted wake's tag and `_agentik_line` the line it was offered for,
+    # each set by `submitted` alone; `_agentik_replay_only` is set here alone.
+    payload = dict(payload, session_id=sid, _agentik_host="codex", _agentik_line=None,
+                   _agentik_wake=None, _agentik_replay_only=False)
     payload.pop("transcript_path", None)
+    if event == "SessionStart" and _opted_in(env, payload):
+        # Live run 4, finding 1: Codex runs SessionStart before the prompt hook of the first turn
+        # after a compaction, so a line it took would go to a wake not yet judged. It shows a
+        # second showing alone; the prompt hook takes a line that waits (design/71 section 8).
+        payload["_agentik_replay_only"] = True
     if event == "UserPromptSubmit":
         from . import codex_wake
         # design/71 section 8: before any handler that takes inbox lines, since another hook's
@@ -196,6 +215,10 @@ def handle(event, payload, env):
             folder = hooks._session_dir(sid, env, fallback=False)
             store.write_private(folder / "meter.json", json.dumps(dict(doc, pct_turns=0)))
         context = "\n".join(line for line in lines if line.startswith(("CHECKPOINT", "EXIT")))
+        if payload["_agentik_wake"]:
+            # First and outside every bound on what follows: without it the wake's turn does nothing.
+            context = "\n".join(filter(None, (
+                f"{codex_wake.SAID} {payload['_agentik_wake']}", context)))
     from . import codex_ready
     work = env.get("AGENTIK_CODEX_WORK")
     probe = work and event == "PreToolUse" and not codex_ready.observed(env, 0)
@@ -281,6 +304,7 @@ def handle(event, payload, env):
     return result
 
 
+@shown.hook(lambda event: shown.CODEX_WALL)
 def dispatch(event):
     try:
         result = handle(event, json.loads(hooks.read_payload(sys.stdin)), os.environ)
@@ -292,5 +316,7 @@ def dispatch(event):
         else:
             return 1
     if result or event in ("Stop", "SubagentStop"):
-        print(json.dumps(result))
+        text = json.dumps(result)
+        print(text)
+        shown.done(text, sys.stdout)    # last: the line in this output is shown
     return 0

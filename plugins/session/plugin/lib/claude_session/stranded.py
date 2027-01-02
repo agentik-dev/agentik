@@ -126,11 +126,12 @@ def _state(f: str, p: Path, ptr, name: str) -> str | None:
     if why == lines.NO_POINTER or (not f and why not in (None, lines.WAIT)) \
             or _names(ptr, name) is None:
         return "set aside"
+    unseen = f != "" and lines._unseen(p.parent.parent, p.stem, f)
     if lines.notice(ptr):                   # asked before `opened`, which a shown one reads
-        return None if f else "waiting"
+        return "waiting" if unseen or not f else None
     if f == lines.CLOSING:                  # review 1, F6: its close was cut between two renames
         return "taken"
-    return lines._state(f, ptr, os.path.lexists(lines._mark(p, f)))
+    return lines._state(f, ptr, os.path.lexists(lines._mark(p, f)), unseen)
 
 
 def _is_top(path: str) -> bool:

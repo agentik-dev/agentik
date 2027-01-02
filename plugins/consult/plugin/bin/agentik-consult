@@ -5,7 +5,9 @@
 # tool's names from lib/agentik-tool.conf, read with no fork and never executed. With no Python, no
 # conf or no runner a hook exits 0, SessionStart says so in a systemMessage, other verbs exit 3
 # (GUIDE §10): Python's "can't open file" exits 2, and exit 2 from a PreToolUse hook would deny
-# every tool call.
+# every tool call. A plugin that holds hooks/unstarted answers a hook itself where the conf or the
+# runner is the fault, its payload still unread on stdin: one whose guards must hold denies there
+# the calls they guard. With no Python a hook exits 0 in every plugin.
 root=${0%/*}/..
 who=${0##*/}
 refuse() {   # the failure, then this launcher's own arguments
@@ -30,6 +32,10 @@ refuse() {   # the failure, then this launcher's own arguments
         printf '%s\n' "x $who     $detail" "  changed     nothing ran" "  next        $next" >&2
         exit 3
     fi
+    case $1 in config|whitespace|runner)
+        own=$root/hooks/unstarted
+        [ -f "$own" ] && [ -x "$own" ] && exec "$own" "$3" "$why" ;;
+    esac
     msg="$who: $why; its hooks do nothing"   # a JSON string, with no fork: a hook may have no PATH
     case $msg in *[\\\"[:cntrl:]]*) msg="a plugin launcher: its lib/agentik-tool.conf names what a JSON string cannot hold; its hooks do nothing" ;; esac
     [ "$3" != SessionStart ] || printf '{"systemMessage": "%s"}\n' "$msg"
@@ -37,22 +43,23 @@ refuse() {   # the failure, then this launcher's own arguments
 }
 conf=$root/lib/agentik-tool.conf
 [ -f "$conf" ] && [ -r "$conf" ] || refuse config "$@"
-tool= runner=
+tool= runner= bad=
 # Whole lines, the last one read with no final newline too; whitespace or a CR at either end
-# refuses, as names() in agentik_install.py does.
+# refuses, as names() in agentik_install.py does; past the loop, whose stdin is not the hook's.
 while IFS= read -r line || [ -n "$line" ]; do
     case $line in
-        [[:space:]]* | *[[:space:]]) refuse whitespace "$@" ;;
+        [[:space:]]* | *[[:space:]]) bad=whitespace; break ;;
         tool_name=*) tool=${line#*=} ;;
         runner=*)
-            [ -z "$runner" ] || refuse config "$@"
+            [ -z "$runner" ] || { bad=config; break; }
             runner=${line#*=}
             case $runner in
-                ""|.|..|*[!A-Za-z0-9_.:@-]*) refuse config "$@" ;;
+                ""|.|..|*[!A-Za-z0-9_.:@-]*) bad=config; break ;;
             esac
             ;;
     esac
 done < "$conf"
+[ -z "$bad" ] || refuse "$bad" "$@"
 who=${tool:-$who}
 [ -n "$runner" ] && [ -f "$root/lib/$runner" ] && [ -r "$root/lib/$runner" ] || refuse runner "$@"
 py=${AGENTIK_PYTHON:-/usr/bin/python3}; [ -f "$py" ] && [ -x "$py" ] || py=$(command -v python3) || refuse python "$@"

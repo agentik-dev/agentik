@@ -195,6 +195,12 @@ HELPER_WAITS = ("allow", "say", "refuse")
 # Packet sr1a-review-profile A2: `model`, the full model id every helper is pinned to (the
 # `security-review` verb exports it as the engine's own variables); none where unset.
 HELPERS_KEYS += ("model",)
+# Row s2-fable-reviews-under-opus: `fable`, off or review, and `fable_max`, the Fable helpers
+# one session may start in its life; read from the shipped and user defaults and the session's
+# profile alone (`_fable`), so a repo's file, an overlay or a launch word changes neither.
+HELPERS_KEYS += ("fable", "fable_max")
+HELPER_FABLES = ("off", "review")
+FABLE_MAX = 2
 # Packet lr5-wake A4: `lines` is a mapping whose one key is `wake`, one of these; the
 # waiter reads it at each look (waiter.py), and a file keeps it by hand (entry 9).
 LINES_KEYS = ("wake",)
@@ -446,11 +452,20 @@ def _user_relay_keys(user: dict, renamed: list) -> dict:
     return out
 
 
+def _burst_alias(body: dict) -> dict:
+    """Normalize each layer before merging with a lower layer's burst.line."""
+    burst = body.get("burst") if isinstance(body, dict) else None
+    if isinstance(burst, dict) and set(burst) == {"threshold"}:
+        return {**body, "burst": {"line": burst["threshold"]}}
+    # Keep malformed or ambiguous mappings for the usual validation.
+    return body
+
+
 def _profiles(shipped: dict, user: dict) -> tuple[dict, dict]:
-    defaults = _merge(shipped.get("defaults") or {}, user.get("defaults") or {})
+    defaults = _merge(shipped.get("defaults") or {}, _burst_alias(user.get("defaults") or {}))
     profiles = copy.deepcopy(shipped.get("profiles") or {})
     for name, body in (user.get("profiles") or {}).items():
-        profiles[name] = _merge(profiles.get(name) or {}, body or {})
+        profiles[name] = _merge(profiles.get(name) or {}, _burst_alias(body or {}))
     return defaults, profiles
 
 
@@ -491,6 +506,38 @@ def _house_rules(shipped: dict, user: dict, name: str, user_path) -> tuple:
     if v == "off":
         return "off", "the user file's defaults.house_rules: off"
     return "on", "the default; the user file's defaults.house_rules: off turns them off"
+
+
+def _fable(shipped: dict, user: dict, name: str, user_path) -> tuple:
+    """Row s2-fable-reviews-under-opus: (`helpers.fable`, `helpers.fable_max`, why), read from
+    the shipped defaults, the user file's defaults, then the profile `name`'s body, shipped and
+    the user's, the last that states one winning. A repo's file, an overlay and a launch word are
+    not read. Raises ResolveError on a value that is not off or review, or not a whole number."""
+    sd = shipped.get("defaults") if isinstance(shipped.get("defaults"), dict) else {}
+    ud = user.get("defaults") if isinstance(user.get("defaults"), dict) else {}
+    sp = (shipped.get("profiles") or {}).get(name)
+    upb = (user.get("profiles") or {}).get(name)
+    fable, top, why = "off", FABLE_MAX, "the default"
+    for label, where, body in (("the shipped defaults", SHIPPED, sd),
+                               ("the user file's defaults", user_path, ud),
+                               (f"profile {name}", SHIPPED, sp),
+                               (f"the user file's profile {name}", user_path, upb)):
+        h = body.get("helpers") if isinstance(body, dict) else None
+        if not isinstance(h, dict):
+            continue
+        v, n = h.get("fable"), h.get("fable_max")
+        if v is not None:
+            if v not in HELPER_FABLES:
+                raise ResolveError(f"{where}: helpers.fable must be one of "
+                                   f"{', '.join(HELPER_FABLES)}")
+            fable, why = v, label
+        if n is not None:
+            why = label if why == "the default" else why
+            if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+                raise ResolveError(f"{where}: helpers.fable_max must be a whole number of 0 "
+                                   "or more")
+            top = n
+    return fable, top, why
 
 
 def _respawn_keys(body, path) -> None:
@@ -930,6 +977,11 @@ def _validate(s: dict) -> None:
     hr = hp.get("heavy_read", 0)          # hw9 H4
     if not isinstance(hr, int) or isinstance(hr, bool) or hr < 0:
         raise ResolveError("helpers.heavy_read must be a whole number of 0 or more")
+    if hp.get("fable", "off") not in HELPER_FABLES:    # row s2-fable-reviews-under-opus
+        raise ResolveError(f"helpers.fable must be one of {', '.join(HELPER_FABLES)}")
+    fm = hp.get("fable_max", FABLE_MAX)
+    if not isinstance(fm, int) or isinstance(fm, bool) or fm < 0:
+        raise ResolveError("helpers.fable_max must be a whole number of 0 or more")
     _validate_launch(s.get("launch"))     # packet nw4-launch-room R12
     ls = s.get("lines")                   # packet lr5-wake A4
     if not isinstance(ls, dict) or set(ls) != set(LINES_KEYS):
@@ -946,7 +998,7 @@ def _validate(s: dict) -> None:
         raise ResolveError("checkpoint_at must be in (0, 1]")
     bu = s.get("burst")                   # bs4b C1: the context's share past which ALL IN checkpoints
     if not isinstance(bu, dict) or set(bu) != {"line"}:
-        raise ResolveError("burst must be a mapping of line")
+        raise ResolveError("burst must be a mapping of line or threshold, with one spelling per layer")
     bl = bu["line"]
     if not isinstance(bl, (int, float)) or isinstance(bl, bool) or not 0 < bl <= 1:
         raise ResolveError("burst.line must be in (0, 1]")
@@ -1014,7 +1066,7 @@ def _validate_launch(ln) -> None:
 def _normalized(body: dict, unknown: list, layer: str) -> dict:
     """One layer's session keys, priority and pacing checked as that layer's (S21)."""
     try:
-        return rules.normalize(body, unknown, layer)
+        return rules.normalize(_burst_alias(body), unknown, layer)
     except ValueError as e:
         raise ResolveError(str(e)) from None
 
@@ -1169,6 +1221,12 @@ def resolve(cwd, session_id: str, env, profile: str | None = None,
                                                    where), unknown)
     merged["subagents"] = merged["tiers"]["build"]["model"]       # mt1 R1's read alias
     merged["house_rules"], rules_why = _house_rules(shipped, user, name, _user_file(env))
+    fable, fable_max, fable_why = _fable(shipped, user, name, _user_file(env))
+    hp = merged.get("helpers")
+    if isinstance(hp, dict):              # the two keys where a layer of _fable's states one
+        hp = {k: v for k, v in hp.items() if k not in ("fable", "fable_max")}
+        merged["helpers"] = {**hp, **({"fable": fable, "fable_max": fable_max}
+                                      if fable_why != "the default" else {})}
     _validate(merged)
     per = _window_ceilings(shipped, user, name, [
         ("config.yaml", repo_s.get("session") or {}),
@@ -1202,6 +1260,8 @@ def resolve(cwd, session_id: str, env, profile: str | None = None,
         elif k != "ceilings_1m":
             session[k] = merged.get(k)
     session["house_rules_source"] = rules_why
+    if fable_why != "the default":        # as at the base where nothing states either
+        session["helpers_fable_source"] = fable_why
     session["ceilings_source"] = caps[here]
     session["window_source"] = window_source
     session["limits_source"] = f"{windows[here]['source']} window:{window}"

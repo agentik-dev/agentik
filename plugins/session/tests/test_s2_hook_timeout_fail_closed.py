@@ -237,9 +237,11 @@ def test_r9_a_full_stdout_still_exits_2(box):
         pass
     os.set_blocking(wr, True)
     try:
-        p = subprocess.Popen(box.argv("shim", "PreToolUse"), stdin=subprocess.DEVNULL, stdout=wr,
+        p = subprocess.Popen(box.argv("shim", "PreToolUse"), stdin=subprocess.PIPE, stdout=wr,
                              stderr=subprocess.DEVNULL, cwd=box.cwd,
                              env=box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG))
+        p.stdin.write(b"{}")
+        p.stdin.close()
         try:
             assert p.wait(timeout=scaled(30)) == 2
         finally:
@@ -664,7 +666,8 @@ def test_r14_a_full_stdout_leaves_the_reason_on_stderr(box):
         pass
     os.set_blocking(wr, True)
     try:
-        r = subprocess.run(box.argv("shim", "PreToolUse"), stdin=subprocess.DEVNULL, stdout=wr,
+        # an object, not an empty stdin, which is denied before any handler (the payload's row)
+        r = subprocess.run(box.argv("shim", "PreToolUse"), input="{}", stdout=wr,
                            stderr=subprocess.PIPE, text=True, cwd=box.cwd, timeout=scaled(30),
                            env=box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG))
     finally:

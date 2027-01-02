@@ -299,12 +299,14 @@ class B1InnerFaultDeniesTest(unittest.TestCase):
                 self.assertEqual(len(self.log()), n + 1)     # one `open` row, no second
 
     def test_b1_another_tool_keeps_todays_answer(self):
-        """A fault inside these rules on a tool outside the four is passed, as before."""
+        """A fault inside these rules on a tool outside FAILS_CLOSED is passed, as before; on
+        NotebookEdit it denies, named (row s2-spawn-payload-fail-closed R1)."""
         p = self.box.payload("Read")
         p["tool_name"], p["tool_input"] = "NotebookEdit", {
             "notebook_path": os.path.join(self.box.cwd, "n.ipynb"), "new_source": "x"}
         with mock.patch.object(gatelists, "_target", shadow):
-            self.assertEqual(hooks.pre_tool_use(p, self.box.env), {})
+            self.assertNamed(hooks.pre_tool_use(p, self.box.env), "NotebookEdit",
+                             "instructionguard.check", "NameError")
             self.assertEqual(self.log()[-1]["decision"], "open")
         self.refuse()
         p = self.box.payload("Read")
@@ -410,17 +412,15 @@ FALLBACK = ("agentik-session: denied: the guard pre_tool_use failed and fails cl
 
 
 class Review2FindingsTest(unittest.TestCase):
-    """Review 2's F1 and F2: `_fails_closed` names the four tools and no other (NotebookEdit
-    keeps today's answer), and a fault in `_guard_failed` itself ends in the fallback deny."""
+    """Review 2's F1 and F2: `_fails_closed` names gatelists' set and no other tool (a spawn and
+    NotebookEdit joined it in row s2-spawn-payload-fail-closed R1), and a fault in `_guard_failed` itself ends in the fallback deny."""
 
-    def test_r2f1_fails_closed_names_exactly_the_four_tools(self):
-        others = ("NotebookEdit", "Read", "Grep", "Glob", "Agent", "Task", "WebFetch",
-                  "bash", "", None, 1)
-        self.assertEqual([t for t in FOUR + others if hooks._fails_closed(t)], list(FOUR))
+    def test_r2f1_fails_closed_names_exactly_its_tools(self):
+        named = FOUR + ("NotebookEdit", "Agent", "Task", "Workflow")
+        others = ("Read", "Grep", "Glob", "WebFetch", "bash", "", None, 1)
+        self.assertEqual([t for t in named + others if hooks._fails_closed(t)], list(named))
         with Box() as box, mock.patch.object(hooks, "_reviewer_write", boom):
             p = box.payload("Read")
-            p["tool_name"], p["tool_input"] = "NotebookEdit", {
-                "notebook_path": os.path.join(box.cwd, "n.ipynb"), "new_source": "x"}
             with self.assertRaises(Raised):          # today's answer: the dispatcher's {}
                 hooks.pre_tool_use(p, box.env)
             self.assertEqual(hooks._dispatch_failed("PreToolUse", p, Raised()), {})

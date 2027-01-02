@@ -14,7 +14,10 @@ tree is committed and run once more on the committed tree. It returns the write 
 `why` is absent when verified, else one of `WHYS`, `state:<the turn's state>`,
 `check-wrote:<the screen's refusal>`, `check-refused:<code>` (the lane refused a command) or
 `check-no-start:<exit>` (a command exited 126 or 127 before it had started, al27). A record
-with no `verify` reads `unverified`, `no-check` (`of`).
+with no `verify` reads `unverified`, `no-check` (`of`). Each git that this module starts in the
+worktree goes through `in_tree`, which first compares the worktree with what `write.make`
+recorded, as `write.settle` does for its own; every end of the steps compares too, and a worktree
+that is not the lane's own ends the record `refused:worktree` (row s2-sandbox-parent-rename).
 """
 
 import json
@@ -211,6 +214,15 @@ def gone(w):
     return rc != 0
 
 
+def in_tree(w, read, *args):
+    """`read(worktree, *args)`, `read` one of `write`'s git reads: the one place where this module
+    starts git in the worktree, so no state of a turn passes by the comparison (review 4 F1).
+    None, with no git started, where the worktree is not the one the lane made; the end that
+    follows compares for itself and says so in the record."""
+    from apilane import write as _write
+    return None if _write.same(w) else read(w["worktree"], *args)
+
+
 def steps(ctx, slot, state):
     """The shard's steps after its first turn (R4); its write record with `verify`. A raise in
     them that is no `CheckError` still leaves a record of what the branch holds (review 1 N1)."""
@@ -220,15 +232,17 @@ def steps(ctx, slot, state):
         return _steps(ctx, slot, state, box)
     except Exception as e:   # noqa: BLE001 -- the record says it; the others go on
         w = slot.w
-        tree = w["worktree"]
-        rec = dict(box["rec"] or dict(w, head=w.get("from_sha"), paths=[], ignored=[],
-                                      commit="none", refused=[], state=state))
+        rec = dict(box["rec"] or dict(_write.bare(w), head=w.get("from_sha"), paths=[],
+                                      ignored=[], commit="none", refused=[], state=state))
         rec.update(state="failed", error="error:%s" % type(e).__name__)
-        got = _write.head(tree)
+        moved = _write.same(w)      # brief 4: no git in a worktree that is not the lane's
+        if moved:
+            rec.update(_write.refusal(w, moved, (box["end"] or {}).get("head")))
+        got = in_tree(w, _write.head)
         if got:
             rec["head"] = got
         try:
-            paths = _write.branch_paths(tree, w.get("from_sha"))
+            paths = in_tree(w, _write.branch_paths, w.get("from_sha"))
         except Exception:   # noqa: BLE001
             paths = None
         if paths is not None:
@@ -276,8 +290,8 @@ def _steps(ctx, slot, state, box):
                          expect=end["head"], check=end["check"], **extra)
         if rec.get("commit") == "ok":
             end["head"] = rec.get("head")
-        if rec.get("commit") != "ok" and rec.get("commit") != "refused:git":
-            got = _write.head(tree)
+        if rec.get("commit") not in ("ok", "refused:git", "refused:worktree"):
+            got = in_tree(w, _write.head)
             if got:
                 rec["head"] = got
         box["rec"] = rec
@@ -286,10 +300,21 @@ def _steps(ctx, slot, state, box):
     def done(rec, why, final=None):
         st = final or end["state"]
         branch_gone = False
-        if not why and rec.get("commit") != "refused:git":
+        # brief 4: every end passes here, after a check run or a tool call as after a turn; the
+        # worktree is compared before any git below starts in it, and a mismatch starts none
+        moved = rec.get("commit") == "refused:worktree"     # the settle said it, and what stands
+        if not moved:
+            reason = _write.same(w)
+            if reason:
+                moved, rec = True, dict(rec, **_write.refusal(w, reason, end["head"]))
+        if moved:
+            if not (why or "").startswith(("refused", "check-wrote:")):
+                why = "refused"
+        if not moved and not why and rec.get("commit") != "refused:git":
             # al21b review 3 N1: the ref is read once more before `verified` is said
-            _r, _x, line = _write.expected_head(tree, w.get("branch"),
-                                            end["head"] or w.get("from_sha"))
+            got = in_tree(w, _write.expected_head, w.get("branch"),
+                          end["head"] or w.get("from_sha"))
+            line = got[2] if got else "the worktree is no longer the one the lane made"
             if line:
                 rec = dict(rec, commit="refused:git", error=line)
         if rec.get("commit") == "refused:git":
@@ -300,16 +325,18 @@ def _steps(ctx, slot, state, box):
                 rec["head"] = end["head"] or w.get("from_sha")
             else:                   # B5: git's lock held past the retry; the turn's state stands
                 why = "stopped" if ctx.stop.is_set() else "git"
-                got = _write.head(tree)
+                got = in_tree(w, _write.head)
                 if got:
                     rec["head"] = got
         rec["state"] = st
         try:
-            if branch_gone:  # what the lane committed, or the last listing where it made none
-                paths = _write.branch_paths(tree, w.get("from_sha"), end["head"]) \
+            if moved:
+                paths = None
+            elif branch_gone:  # what the lane committed, or the last listing where it made none
+                paths = in_tree(w, _write.branch_paths, w.get("from_sha"), end["head"]) \
                     if end["head"] else None
             else:
-                paths = _write.branch_paths(tree, w.get("from_sha"))
+                paths = in_tree(w, _write.branch_paths, w.get("from_sha"))
         except Exception:   # noqa: BLE001 -- the last listing stands
             paths = None
         if paths is not None:
@@ -358,15 +385,18 @@ def _steps(ctx, slot, state, box):
         if stopped():
             return done(settle("ok"), "stopped")
         try:
-            have = _write.branch_paths(tree, w.get("from_sha"))
+            have = in_tree(w, _write.branch_paths, w.get("from_sha"))
         except Exception:   # noqa: BLE001 -- git cannot say; the check runs
             have = None
         if have is not None and not have:   # B6: the branch holds no change; nothing to check
             return done(rec, "empty")
         try:
-            before = set(_write.listing(tree)[0])
+            listed = in_tree(w, _write.listing)
         except _write.WriteError:
             return done(dict(rec, commit="refused:git"), None)
+        if listed is None:
+            return done(rec, "refused")
+        before = set(listed[0])
         if not acquire_check(ctx):
             return done(settle("ok"), "stopped")
         results, code = _after_turn_check(ctx, slot, commands, tree, run_dir, end["made"] + 1)
@@ -428,7 +458,7 @@ def _steps(ctx, slot, state, box):
         end["check"] = "failed"
         end["turns"] += 1
         try:
-            paths = _write.branch_paths(tree, w.get("from_sha")) or []
+            paths = in_tree(w, _write.branch_paths, w.get("from_sha")) or []
         except Exception:   # noqa: BLE001
             paths = []
         section = mend_section(turn=end["turns"], left=ctx.rounds - end["fails"],
@@ -751,6 +781,9 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
             return ("refused: leak: a changed file holds the lane's key; nothing ran", True)
         if commit == "refused:git" and rec.get("error") != SCREEN_ONLY:
             return ("refused: git: %s; nothing ran" % (rec.get("error") or "git failed"), True)
+        if commit == "refused:worktree":    # the reason alone: the record's advice is a person's
+            return ("refused: screen: worktree: %s; nothing ran" % (
+                _write.same(w) or "it is not the one the lane made"), True)
         refused = set(rec.get("refused") or [])
         made = {_write.shown(p) for p in getattr(slot, "check_made", ())}
         if commit.startswith("refused:") and commit != "refused:git" and refused and \
@@ -765,13 +798,13 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         cmds = [list(slot.cmds[i]) for i in idx]
         run_dir = os.path.realpath(os.path.join(ctx.roots.state, "runs", slot.run))
         results, code, short = [], None, False
-        pre = _made_listing(w["worktree"])
+        pre = _made_listing(w)
         seen = frozenset(getattr(slot, "check_started", ()))    # al27 R3: before this call
         try:
             got = _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, n,
                              nums=[k + 1 for k in idx])
         finally:
-            post = _made_listing(w["worktree"]) if pre is not None else None
+            post = _made_listing(w) if pre is not None else None
             if post is not None:     # al22 review 2 B3: kept for the turn's after-turn step
                 slot.check_made = set(getattr(slot, "check_made", ())) | (post - pre)
             note_started(slot, zip(idx, results))
@@ -783,14 +816,15 @@ def _tool_work(ctx, slot, serve, idx, stop, n, deadline=None):
         release_check(ctx)
 
 
-def _made_listing(tree):
-    """The set of paths `write.listing` names, changed and ignored; None where git cannot say."""
+def _made_listing(w):
+    """The set of paths `write.listing` names, changed and ignored; None where git cannot say,
+    or where the worktree is not the one the lane made (`in_tree`)."""
     from apilane import write as _write
     try:
-        changed, ignored, _d = _write.listing(tree)
+        got = in_tree(w, _write.listing)
     except _write.WriteError:
         return None
-    return set(changed) | set(ignored)
+    return None if got is None else set(got[0]) | set(got[1])
 
 
 def _tool_cmds(ctx, slot, serve, cmds, w, run_dir, deadline, stop, results, call=None,

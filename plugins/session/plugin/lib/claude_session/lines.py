@@ -63,6 +63,11 @@ its box's checkout, with no session there).
 
 Packet lr5-wake (design/42 items 17 and 18): `waiter.py` wakes an idle session for a line that
 waits here (`line wait`, a hook's second command); it renames nothing.
+
+Packet line-shown: a hook keeps a mark beside the line it shows until its output is out
+(`shown.py`). A printed line whose mark is left by a hook that is over waits again, in the
+folder it is in (`_unseen`): each reader says waiting, and a take shows it there, oldest first with
+the waiting ones. The mark is void once the line is opened, closed or in another folder.
 """
 from __future__ import annotations
 
@@ -80,7 +85,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from .ids import SESSION_ID as _SID
-from . import gate, records
+from . import gate, records, shown
 
 DIR = "lines"
 TAKEN, AGAIN, CLOSING, CLOSED, ASIDE = "taken", "again", "closing", "closed", "aside"
@@ -864,12 +869,141 @@ def _take_move(p: Path, folder: Path, ptr, *, unreadable=False) -> Path | None:
         return None
 
 
+def _unseen(b: Path, lid: str, folder: str) -> bool:
+    """line-shown: whether the line `lid` in the printed `folder` of the box `b` waits again: its
+    mark is for that folder, its hook is over, and nobody opened it."""
+    if folder not in (TAKEN, AGAIN):
+        return False
+    m = shown.read(b, lid)
+    return m is not None and m.over and m.folder in (None, folder) \
+        and not _opened(b / f"{lid}{OPENED}")
+
+
+def _unseens(b: Path, ids=None) -> list:
+    """The files of the box's lines that wait again, of those in `ids` where given. Reads alone;
+    one listing where no mark is."""
+    return [b / f / f"{lid}.json" for lid in (shown.names(b) if ids is None else ids)
+            for f in (TAKEN, AGAIN)
+            if os.path.lexists(b / f / f"{lid}.json") and _unseen(b, lid, f)]
+
+
+def _waiting(b: Path, cuts=None) -> list:
+    """The files of the box's waiting lines, with those that wait again (`cuts`), oldest first."""
+    ps, cuts = _oldest(b), _unseens(b) if cuts is None else cuts
+    if not cuts:
+        return ps
+    found = []
+    for p in ps + cuts:
+        with suppress(OSError):             # moved meanwhile
+            found.append((os.stat(p).st_mtime, p.name, p))
+    return [p for _, _, p in sorted(found)]
+
+
+def unshow(root, checkout: str, lid: str) -> bool:
+    """line-shown: the line `lid`, printed in `checkout`'s box, waits again, as a hook that was
+    cut leaves it; False, with nothing changed, where it is not in a printed folder, or somebody
+    opened it, closed it or is closing it. For a caller that knows its showing was in vain."""
+    if not ID.match(lid or ""):
+        return False
+    b = box(root, checkout)
+    try:
+        for f in (TAKEN, AGAIN):
+            p = b / f / f"{lid}.json"
+            with _exclusive(p) as held:
+                if not held:
+                    continue
+                ptr = _load(p)
+                if not isinstance(ptr, dict) or "closed" in ptr or _exists(_mark(p, f)) \
+                        or any(_exists(b / c / p.name) for c in (CLOSING, CLOSED)):
+                    return False
+                shown.give(b, lid, f)
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def _void(b: Path) -> list:
+    """The marks that hold nothing go: of a hook that is over, where the line does not wait
+    again. Under the line's own lock, so that no hook is writing a new one meanwhile; one whose
+    line a close has claimed stays, since the close may put the line back. The ids listed."""
+    ids = shown.names(b)
+    for lid in ids:
+        name = f"{lid}.json"
+        try:
+            m = shown.read(b, lid)
+            if m is None or not m.over or _exists(b / CLOSING / name):
+                continue
+            f = next((f for f in OPEN if _exists(b / f / name)), None)
+            if f is None:
+                shown.drop(b, lid)
+                continue
+            with _exclusive(b / f / name) as held:
+                if held and not _unseen(b, lid, f):
+                    shown.drop(b, lid)
+        except OSError:
+            continue
+    return ids
+
+
+def _claim(b: Path, p: Path, dest: Path, ptr: dict, line: str) -> bool:
+    """line-shown: the line `p` is this hook's to show from `dest`: its mark written, then `p`
+    moved there, under the pointer's lock; one that waits again is in `dest` already. False where
+    another hook shows it, or another step has it."""
+    try:
+        with _exclusive(p) as held:
+            if not held:
+                return False
+            if p.parent == dest:
+                if not _unseen(b, p.stem, dest.name):
+                    return False
+                shown.make(b, p.stem, dest.name, line)
+                return True
+            if "closes" in ptr and _exists(dest / p.name):
+                return False
+            m = shown.read(b, p.stem) if p.parent != b else None
+            if m is not None and m.folder in (None, p.parent.name) \
+                    and (not m.over or _unseen(b, p.stem, p.parent.name)):
+                return False                # a replay of a line not shown yet
+            shown.make(b, p.stem, dest.name, line)
+            if _move(p, dest) is not None:
+                return True
+            shown.unmake()
+    except BlockingIOError:
+        # A close that puts the line back holds the lock until its claim is gone: the line waits
+        # all the same. Where the move fails the mark stays: a second showing, never none.
+        with suppress(OSError):
+            if p.parent == b and "closes" not in ptr and _exists(b / CLOSING / p.name):
+                shown.make(b, p.stem, dest.name, line)
+                return _move(p, dest) is not None
+    except OSError:
+        pass
+    return False
+
+
+def _turn(b: Path, start: bool, named, cuts, waiting=True):
+    """(a line's file, the folder it is shown from), in the order of the take; `cuts` wait again.
+    With `waiting` False, only the second showings of a start."""
+    def first(ps):
+        return sorted(ps, key=lambda p: named is None or p.stem != named)
+    if start:
+        for p in first(_oldest(b / TAKEN)):
+            yield p, b / AGAIN              # `_claim` leaves one that waits again to what follows
+    if not waiting:
+        return
+    for p in first(_waiting(b, cuts)):
+        yield p, b / TAKEN if p.parent == b else p.parent
+
+
 def take(root, payload: dict, env, start: bool = False) -> str | None:
     """R3 to R6: one printed line, or None. At SessionStart a taken line not yet printed
-    again goes first; then the oldest waiting one. Each pointer is read, then claimed by a
-    rename, and nothing is written after: the folder is its state. A pointer that is no
+    again goes first; then the oldest waiting one, or one whose hook was cut. Each pointer is read,
+    then marked and claimed by a rename (`_claim`), and the hook takes the mark off. A pointer that is no
     pointer's goes aside, at most ASIDE_MOST a hook, and the next is tried. Before all that,
-    in both folders, one not closed that this session sent (`by`) is passed over, unchecked."""
+    in both folders, one not closed that this session sent (`by`) is passed over, unchecked. The
+    waiting line an accepted Codex wake was offered for goes before an older one. A Codex start in
+    a launch that opted in to wakes (`_agentik_replay_only`) shows second showings alone: Codex
+    runs it before the prompt hook that judges a wake (live run 4, finding 1)."""
     t = taker(payload, env)
     if t is None:
         return None
@@ -878,45 +1012,44 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
     if not b.is_dir():
         return None
     aside = 0
-    for src, dest in (((b / TAKEN, b / AGAIN),) if start else ()) + ((b, b / TAKEN),):
-        for p in _oldest(src):
-            try:
-                ptr = _load(p, taking=True)
-            except BlockingIOError:
+    codex = payload.get("_agentik_host") == "codex"
+    named = payload.get("_agentik_line") if codex else None
+    waiting = not (start and codex and payload.get("_agentik_replay_only") is True)
+    for p, dest in _turn(b, start, named, _unseens(b, _void(b)), waiting):
+        try:
+            ptr = _load(p, taking=True)
+        except BlockingIOError:
+            continue
+        except OSError:
+            # Only a completed move consumes the set-aside allowance.
+            if _take_move(p, b / ASIDE, None, unreadable=True) is None:
                 continue
-            except OSError:
-                # Only a completed move consumes the set-aside allowance.
-                if _take_move(p, b / ASIDE, None, unreadable=True) is None:
-                    continue
-                aside += 1
-                if aside >= ASIDE_MOST:
-                    return None
-                continue
-            by = isinstance(ptr, dict) and "closed" not in ptr and ptr.get("by") or None
-            if isinstance(by, str) and by == payload.get("session_id"):
-                continue                    # ln1 M1: its own, left as it is; `valid` is not asked
-            why = _take_why(p, ptr, t)
-            if why == WAIT or (src == b / TAKEN and why == OUTSIDE and _routed_back(ptr)):
-                continue                    # lr1 N3: no answer, so it waits for a later hook
-                #                             (lr3 A5: or printed once and its row dropped)
-            told = (b / ASIDE / p.name).exists()            # lr1 N4: no second for that line
-            if why is None:
-                got = _take_move(p, dest, ptr)
-                if got is None:
-                    continue
-                line = render(ptr)
-                if line is not None:
-                    return line
-                moved = _move(got, b / ASIDE)
-            else:                           # lr2 A5: straight aside, never through `taken/`
-                moved = _take_move(p, b / ASIDE, ptr)
-            if moved is None:
-                continue
-            if not told:
-                _report(root, ptr, p.stem, t, why or TOO_LONG)
             aside += 1
             if aside >= ASIDE_MOST:
                 return None
+            continue
+        by = isinstance(ptr, dict) and "closed" not in ptr and ptr.get("by") or None
+        if isinstance(by, str) and by == payload.get("session_id"):
+            continue                        # ln1 M1: its own, left as it is; `valid` is not asked
+        why = _take_why(p, ptr, t)
+        if why == WAIT or (dest == b / AGAIN and p.parent != dest and why == OUTSIDE
+                           and _routed_back(ptr)):
+            continue                        # lr1 N3: no answer, so it waits for a later hook
+            #                                 (lr3 A5: or printed once and its row dropped)
+        line = render(ptr) if why is None else None
+        if line is not None:
+            if _claim(b, p, dest, ptr, line):
+                return line
+            continue
+        told = (b / ASIDE / p.name).exists()                # lr1 N4: no second for that line
+        # lr2 A5: straight aside, never through `taken/`.
+        if _take_move(p, b / ASIDE, ptr) is None:
+            continue
+        if not told:
+            _report(root, ptr, p.stem, t, why or TOO_LONG)
+        aside += 1
+        if aside >= ASIDE_MOST:
+            return None
     return None
 
 
@@ -1194,11 +1327,13 @@ def mark_opened(root, lid: str, here: str | None, by=None) -> str | None:
         pass
 
 
-def _state(folder: str, ptr: dict, opened: bool = False) -> str:
+def _state(folder: str, ptr: dict, opened: bool = False, unseen: bool = False) -> str:
     if folder == CLOSED:
         return f"closed as {(ptr.get('closed') or {}).get('as', '?')}"
     if opened:
         return "opened"                     # lr3 A3: past `taken`, which a hook's print is
+    if unseen:
+        return "waiting"                    # line-shown: the hook that took it was cut
     if folder in (TAKEN, AGAIN) and notice(ptr):
         return "printed"                    # lr1 N1: a notice is never counted open
     return {"": "waiting", MOVING: "waiting", TAKEN: "taken", AGAIN: "taken",
@@ -1238,7 +1373,7 @@ def _item(f: str, p: Path, ptr) -> dict:
     if ok is None:
         return {"id": _cut(_clean(p.stem), 64), "state": "set aside"}
     c = ok.get("closed")
-    st = _state(f, ok, _opened(_mark(p, f)))
+    st = _state(f, ok, _opened(_mark(p, f)), _unseen(p.parent.parent, p.stem, f))
     return {"id": ok["id"], "state": st, **_aged(st, p, ok, time.time()),
             "from": ok.get("from"), "to": ok["to"],
             "file": ok.get("file"), "head": head_of(ok), "sent": ok["sent"],
@@ -1302,7 +1437,7 @@ def show(root, lid: str) -> dict | None:
         if p.stem != lid:
             continue
         if not _withheld(root, f, p, ptr):
-            st = _state(f, ptr, _opened(_mark(p, f)))
+            st = _state(f, ptr, _opened(_mark(p, f)), _unseen(p.parent.parent, p.stem, f))
             return {"state": st, **_aged(st, p, ptr, time.time()), "pointer": ptr}
         aside = aside or (f, p, ptr)
     return None if aside is None else {"id": lid, "state": _item(*aside)["state"],
@@ -1583,7 +1718,8 @@ def prune(root, now: float) -> None:
     printed notice (`taken/`, `again/`) and a set-aside pointer sent longer ago than KEEP, by
     `_sent_at`, which reads a close's `at` too (sw11b n646: one outside 0 to now is its file's
     time). A waiting pointer never leaves, nor an open request. A symlinked `lines/`, box or
-    folder is passed over (C6), each folder alone."""
+    folder is passed over (C6), each folder alone. line-shown: a mark that no open line stands
+    behind goes."""
     top_dir = Path(root) / DIR
     if os.path.islink(top_dir):
         return
@@ -1608,8 +1744,11 @@ def prune(root, now: float) -> None:
                 continue
             for p in _oldest(b / f):
                 ptr = _load(p)
-                if f != ASIDE and not notice(ptr):
-                    continue
+                if f != ASIDE and (not notice(ptr) or _unseen(b, p.stem, f)):
+                    continue                # line-shown: one that waits again never leaves
                 at = _sent_at(p, ptr, now)
                 if at is not None and now - at > KEEP and not _claimed(root, b, p, ptr):
                     _drop(p, f)
+        if not os.path.islink(b / shown.DIR):
+            _void(b)
+            shown.litter(b, now, KEEP)

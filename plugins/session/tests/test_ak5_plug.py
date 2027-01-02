@@ -186,7 +186,8 @@ def test_config_empty_home(box):
     keys = [s["key"] for s in d["settings"]]
     assert len(keys) == len(set(keys))
     for s in d["settings"]:
-        assert set(s) == SETTING_KEYS, s["key"]
+        fable = s["key"] in ("helpers.fable", "helpers.fable_max")    # their count beside them
+        assert set(s) == SETTING_KEYS | ({"used"} if fable else set()), s["key"]
         assert set(s["change"]) == {"kind", "command", "path", "block", "note"}
         if s["key"] in STARTER_OFF:     # st1: the empty home runs starter, where these are off
             assert not s["value"] and s["default"], s["key"]
@@ -435,6 +436,8 @@ def test_values_are_resolves(box, fixture):
                 want = None if want is None else "(set)"
         else:
             want = _leaf(r.sections["session"], s["key"])
+            if want is None:            # left out of the section where no file states them
+                want = {"helpers.fable": "off", "helpers.fable_max": 2}.get(s["key"])
         assert s["value"] == want, s["key"]
 
 
@@ -756,3 +759,43 @@ def test_reads_write_nothing(box):
     sh(box, "describe", "config", "--json", CLAUDE_CODE_SESSION_ID=SID, **cold)
     assert (home / ".cache" / "agentik" / "pycache").is_dir()
     assert _tree(home) == before
+
+
+def test_burst_threshold_tracks_the_spelling_and_layer_that_set_it(box):
+    home, cwd = box
+    user_file(home, "defaults:\n  burst:\n    threshold: 0.2\n"
+                    "profiles:\n  frontier:\n    burst:\n      threshold: 0.3\n")
+    defaults, profiles = resolver.load_profiles(_env(home))
+    assert defaults["burst"] == {"line": 0.2}
+    assert profiles["frontier"]["burst"] == {"line": 0.3}
+    config_path = repo_file(cwd, "session:\n  burst:\n    line: 0.4\n")
+    local = config_path.with_name("config.local.yaml")
+    local.write_text("session:\n  burst:\n    threshold: 0.6\n")
+    item = one(box, "burst.threshold")
+    assert item == one(box, "burst.line")
+    assert item["key"] == "burst.line" and item["value"] == 0.6
+    assert item["source"] == {"layer": "local", "path": str(local), "line": 3}
+    assert "threshold:" in item["change"]["block"]
+    assert [(r["layer"], r["value"]) for r in item["values"] if r["layer"] in
+            ("user-defaults", "repo", "local")] == [("user-defaults", 0.2), ("repo", 0.4), ("local", 0.6)]
+    launched = one(box, "burst.line", CLAUDE_SESSION_PROFILE="frontier")
+    assert launched["source"]["layer"] == "launch" and launched["value"] == 0.3
+    assert "threshold:" in launched["change"]["block"]
+    overlay = {"burst": {"threshold": 0.7}}
+    r = resolver.resolve(cwd, "test", _env(home), overlay=overlay)
+    assert r.sections["session"]["burst"] == {"line": 0.7}
+    assert overlay == {"burst": {"threshold": 0.7}}
+    repo_file(cwd, "session:\n  burst:\n    threshold: 0.8\n")
+    local.write_text("session:\n  burst:\n    line: 0.9\n")
+    current = one(box, "burst.threshold")
+    assert current["value"] == 0.9 and "line:" in current["change"]["block"]
+    assert "threshold:" not in current["change"]["block"]
+
+
+@pytest.mark.parametrize("value", ["0", "true", "1.1", "private-input", "0.3, line: 0.4"])
+def test_burst_threshold_rejects_invalid_or_ambiguous_values(box, value):
+    home, cwd = box
+    repo_file(cwd, "session:\n  burst: {threshold: " + value + "}\n")
+    with pytest.raises(resolver.ResolveError) as error:
+        resolver.resolve(cwd, "test", _env(home))
+    assert "burst" in str(error.value) and "private-input" not in str(error.value)

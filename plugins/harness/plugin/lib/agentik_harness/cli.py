@@ -480,6 +480,7 @@ def build_parser():
         "event",
         choices=(
             "SessionStart",
+            "PromptSubmit",
             "UserPromptSubmit",
             "PreInvocation",
             "PostInvocation",
@@ -487,6 +488,8 @@ def build_parser():
             "PostToolUse",
             "Stop",
         ),
+        help="the host's event; Auggie's prompt event is PromptSubmit, and UserPromptSubmit, which an "
+             "older sync registered, is read as the same one",
     )
 
     p_rb = subs.add_parser(
@@ -538,7 +541,8 @@ def build_parser():
     )
     p_sess.add_argument(
         "-i", "--prompt", default=None, metavar="PROMPT",
-        help="initial interactive prompt passed cleanly to the target host",
+        help="initial interactive prompt passed cleanly to the target host (agentik session run "
+             "gives agy and Auggie its run.prompt where nothing else names the work)",
     )
     p_sess.add_argument(
         "--park", action="store_true",

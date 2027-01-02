@@ -124,10 +124,10 @@ def observe(event, payload, sid, mark, env, workspace):
         doc["workspace"] = workspace
         if model:
             doc["model_id"] = model
-        if event in ("UserPromptSubmit", "PreToolUse"):
+        if event in ("PromptSubmit", "PreToolUse"):
             doc["agent_state"] = "working"
             prompt = _prompt(payload)
-            if event == "UserPromptSubmit":
+            if event == "PromptSubmit":
                 _count_turn(doc, payload, prompt)
             # The first explicit prompt supersedes any provisional tool evidence.
             if doc.get("expected") and prompt is not None:
