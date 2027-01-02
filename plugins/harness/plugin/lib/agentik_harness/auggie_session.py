@@ -1000,11 +1000,21 @@ class AuggieAdapter:
                 self.purpose == "message" or doc.get("handover_state") != "completed")
         return self.expected and (not _confirmed(doc) or doc.get("session_id") == self.previous)
 
-    def failure(self):
+    def failure(self, env):
+        """The words for a launch that did not do what it was started for. For a message, they
+        follow this launch's record: a reopened client that confirmed the message took it, and
+        a record that cannot be read says neither that it was taken nor that it was given back."""
         if (self.reopened or self.signalled) and self.purpose == "message":
-            return ("Auggie conversation %s was reopened for a waiting message, which it has not taken; "
-                    "the message is given back. To go on with the conversation, start a supervisor on "
-                    "it:\n%s" % (self.conversation, reopen_line(self.conversation)))
+            doc = read_meter(self.key, env) if self.key else None
+            if doc is None:
+                said = ("was reopened for a waiting message, and its launch record cannot be read, so "
+                        "it is not known whether it took the message.")
+            elif self.reopened and not self.unconfirmed(doc):
+                said = "was reopened for a waiting message and took it; its client then ended with an error."
+            else:
+                said = "was reopened for a waiting message, which it has not taken; the message is given back."
+            return ("Auggie conversation %s %s To go on with the conversation, start a supervisor on "
+                    "it:\n%s" % (self.conversation, said, reopen_line(self.conversation)))
         if self.reopened or self.signalled:
             return ("Auggie conversation %s was asked for its handover, and none is recorded. "
                     "To ask it again, start a supervisor on it:\n%s"

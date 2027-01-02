@@ -541,7 +541,7 @@ class SessionSupervisor(object):
         elif self.adapter:
             self.adapter.give_back(self)
             if self.adapter.owes(self.env):
-                self._term.err.write(self.adapter.failure())
+                self._term.err.write(self.adapter.failure(self.env))
 
     def say(self, words):
         """One line in the terminal's log, beside a client that runs."""
@@ -645,7 +645,7 @@ class SessionSupervisor(object):
                 from .auggie_session import START_TIMEOUT
                 if self.clock() - self.confirm_started >= START_TIMEOUT:
                     if not self.adapter.reopened:
-                        self._term.err.write(self.adapter.failure())
+                        self._term.err.write(self.adapter.failure(self.env))
                         auto_blocked = True
                     elif not warned:
                         self.say("The prompt of the reopened session is not confirmed. "
@@ -824,13 +824,13 @@ class SessionSupervisor(object):
                         continue
                     lost = self.adapter.reopened and (rc or self.adapter.unconfirmed(meter))
                     if self.adapter.signalled and self.adapter.purpose != "message" or lost:
-                        self._term.err.write(self.adapter.failure())
+                        self._term.err.write(self.adapter.failure(self.env))
                         return 128 - rc if rc < 0 else rc or (2 if lost else 0)
                 if self.adapter.unconfirmed(meter):
                     if rc and not by_signal:
                         self._recovery()
                         return rc if rc >= 0 else 128 - rc
-                    return refuse(self._term, "session", self.adapter.failure())
+                    return refuse(self._term, "session", self.adapter.failure(self.env))
             elif (self.headless and rc == 0 and meter
                   and meter.get("handover_state") == "written_unspawned"
                   and meter.get("handover_error_launch_id") == self.launch_id):

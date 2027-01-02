@@ -39,15 +39,18 @@ class PurposeTest(LaunchCase):
     def test_the_words_go_by_the_purpose(self):
         adapter = AuggieAdapter([])
         adapter.reopen(SID, "/log.jsonl", {}, "message", TEXT)
-        words = adapter.failure()
+        words = adapter.failure(os.environ)
         self.assertIn("waiting message", words)
         self.assertNotIn("handover", words)
+        # With no record to read, it says neither that the message was taken nor given back.
+        self.assertIn("it is not known whether it took the message", words)
+        self.assertNotIn("given back", words)
         self.assertTrue(words.endswith("agentik harness session --host auggie --reopen " + SID))
         # A handover that nobody asked for confirms no message; it confirms part A's request.
         self.assertTrue(adapter.unconfirmed({"handover_state": "completed"}))
         self.assertFalse(adapter.unconfirmed({"submitted": True}))
         adapter.reopen(SID, "/log.jsonl", {})
-        self.assertIn("asked for its handover", adapter.failure())
+        self.assertIn("asked for its handover", adapter.failure(os.environ))
         self.assertFalse(adapter.unconfirmed({"handover_state": "completed"}))
 
     def test_the_record_names_the_purpose(self):
