@@ -153,7 +153,8 @@ the end of a tool call. A second request is off unless `context.auggie_reopen_id
 session then stands idle with no handover, the supervisor says so in one line, ends the client and
 starts it again in the same conversation with the same request. It does that once, and only after five
 minutes with no open turn or tool call, no growth of the session log and no key at the terminal. A
-draft that was not sent is lost. `context.auto_handover_interactive: off` turns both requests off. If the
+draft that was not sent is lost. Where that key is off, each later prompt repeats the request.
+`context.auto_handover_interactive: off` turns both requests off. If the
 reopened session ends without an answer, the supervisor prints the line that starts one on that
 conversation again, `agentik harness session --host auggie --reopen CONVERSATION`. A handover's successor is always a new session.
 
@@ -270,7 +271,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.5.74`, rendered `2026-12-26`, `1143` unittest cases.
+Status: version `0.5.75`, rendered `2026-12-26`, `1145` unittest cases.
 
 | Surface | State |
 | --- | --- |
