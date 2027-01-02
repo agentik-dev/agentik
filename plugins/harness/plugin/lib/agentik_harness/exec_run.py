@@ -202,15 +202,16 @@ def default_label(explicit_label, script, prompt):
 
 
 def resolve_repo(cwd):
-    """Return git top-level directory for `cwd` (`git rev-parse --show-toplevel`), else None."""
-    clean_env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
-    }
+    """Return git top-level directory for `cwd` (`git rev-parse --show-toplevel`), else None.
+    D1's settings (`gitguard.git_argv`): git refuses a planted folder of a repository's shape
+    (way W1), which answers None as a folder outside a work tree does; a rewritten `.git` file
+    (way W2) is not closed here."""
+    from agentik_core import gitguard
+
+    clean_env = gitguard.git_env()
     try:
         proc = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            gitguard.git_argv(cwd, ["rev-parse", "--show-toplevel"]),
             capture_output=True,
             text=True,
             env=clean_env,

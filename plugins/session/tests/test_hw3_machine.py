@@ -549,7 +549,9 @@ def test_an_inherited_git_dir_does_not_move_the_read(tmp_path, monkeypatch):
     gits = [(argv, env) for argv, _t, _c, env in pr.calls if argv[0] == "git"]
     assert gits
     for argv, env in gits:
-        assert tuple(argv[3:3 + len(machine.GIT_READ)]) == machine.GIT_READ, argv
+        assert argv[:3] == ["git", "-C", argv[2]], argv
+        assert "safe.bareRepository=explicit" in argv and "core.hooksPath=/dev/null" in argv
+        assert machine.GIT_READ[0] in argv, argv
         assert env is not None and not any(k.startswith("GIT_") for k in env)
     status = [argv for argv, _ in gits if "status" in argv]
     assert status and all(tuple(a[-4:]) == machine.GIT_STATUS for a in status)

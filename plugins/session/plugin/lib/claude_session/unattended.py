@@ -489,10 +489,14 @@ class GitLate(Exception):
 
 
 def _git(cwd, *args) -> subprocess.CompletedProcess:
-    argv = ["git", "-C", str(cwd), *args]
+    """D1's settings (row s1-git-embedded-bare-repository): git refuses a planted folder of a
+    repository's shape (way W1). `worktree add` keeps the owner's hooks, as a commit does."""
+    from agentik_core import gitguard
+    argv = gitguard.git_argv(str(cwd), args, owner=args[0] == "worktree")
     limit = gitinfo.WRITE_TIMEOUT if args[0] in SLOW_VERBS else gitinfo._TIMEOUT
     try:
-        return gitinfo.run_git(argv, capture_output=True, text=True, timeout=limit)
+        return gitinfo.run_git(argv, env=gitguard.git_env(), capture_output=True, text=True,
+                               timeout=limit)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(argv, LATE, "", "git timed out")
 

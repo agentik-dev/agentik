@@ -415,8 +415,10 @@ def install_rule(text):
 def _git_out(repo, *argv: str) -> str | None:
     """Return text or None on nonzero exit. An interrupted read cannot prove absence."""
     try:
-        p = gitinfo.run_git(["git", *argv], cwd=repo, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        from agentik_core import gitguard   # D1: git refuses a planted folder (way W1)
+        p = gitinfo.run_git(gitguard.git_argv(None, argv), cwd=repo, env=gitguard.git_env(),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise Red(124, "Git timed out while reading installation inputs.") from None
     except OSError:
