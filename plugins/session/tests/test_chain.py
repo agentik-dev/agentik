@@ -803,8 +803,9 @@ def test_s20a_compact_is_a_token(fake):
 # ---- the hardening round ---------------------------------------------------------------
 
 def test_s20a_config_error_is_printed_at_the_stop(fake, monkeypatch):
-    """N1: a config that stops resolving before the signal holds the sitting at `config`,
-    and the resolver's error is printed when the chain stops."""
+    """N1, as row 287 R2 and R3 amend it: a config that stops resolving before the signal
+    restarts on the guards of the last good read, and the resolver's error is printed once,
+    after the child's exit."""
     ch = C()
     cfg = fake.work / resolver.REPO_DIR / "config.yaml"
     bad = "session:\n  respawn: {cap: 5\n"
@@ -814,8 +815,9 @@ def test_s20a_config_error_is_printed_at_the_stop(fake, monkeypatch):
     assert _chain(fx, lambda: ch.guards(fake.work, dict(os.environ), floor0)).run() == 0
     with pytest.raises(resolver.ResolveError) as e:
         ch.guards(fake.work, dict(os.environ), floor0)
-    assert [p.signals for p in fx.procs] == [[]] and _stops() == ["config"]
-    assert any(str(e.value) in s for s in fx.said), fx.said
+    assert len(fx.procs) == 2 and _stops() == ["no-marker"]
+    assert [s for s in fx.said if str(e.value) in s] == [
+        f"c1: {e.value}; the restart uses the settings of the last good read"], fx.said
 
 
 def test_s20a_resolver_sid_matches_whole():

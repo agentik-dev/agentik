@@ -16,7 +16,7 @@ import pytest
 from agentik_core import checkout_writer
 from agentik_runner import launch
 from claude_session import chain, cli, resolver, security, sessionconfig
-from test_chain import OPUS, _fx, _state, end, fake, meter_says, respawn_seq  # noqa: F401
+from test_chain import OPUS, _fx, _state, end, fake, meter_says, respawn_seq, touch  # noqa: F401
 
 PROMPT = "Read the newest charter under history/sittings and act from its Next act."
 FIRST = "do the first thing"
@@ -652,12 +652,30 @@ def test_b2_a_spawn_that_fails_ends_the_chain_with_no_exec(desk, monkeypatch):
 @pytest.mark.parametrize("close,exits", [(5000, 5005), (10, 7200)],
                          ids=["claude-exits", "the-launcher-would-end-it"])
 def test_b2_guards_that_fail_at_a_restart_reach_no_exec(desk, monkeypatch, close, exits):
+    """Row 287 R2: the chain restarts on the last good read's guards, says so once, and
+    reaches no exec when it stops."""
     calls = _bad_guards(monkeypatch, 2, resolver.ResolveError("respawn.cap went bad"))
     fx = desk.plans([*respawn_seq(desk.charter, at=close), end(exits)], [end(1)])
     rc, out, err = _start("orchestrator", "--", FIRST)
-    assert len(calls) > 2 and len(fx.procs) == 1 and desk.execs == [], fx.said
-    assert "work-orchestrator: respawn.cap went bad" in fx.said
+    assert len(calls) > 2 and len(fx.procs) == 2 and desk.execs == [], fx.said
+    assert fx.said.count("work-orchestrator: respawn.cap went bad; the restart uses the "
+                         "settings of the last good read") == 1, fx.said
     assert (out, err) == ("", "") and "the chain stopped" in fx.said[-2]
+
+
+@pytest.mark.parametrize("close,exits", [(5000, 5060), (10, 7200)],
+                         ids=["claude-exits", "the-launcher-would-end-it"])
+def test_b2_guards_that_fail_at_a_held_stop_reach_no_exec(desk, monkeypatch, close, exits):
+    """The guards fail while a stop file holds the close: the chain stops, with no exec and
+    no word of a restart."""
+    calls = _bad_guards(monkeypatch, 2, resolver.ResolveError("respawn.cap went bad"))
+    stop = _state() / "respawn" / "work-orchestrator" / "STOP"
+    fx = desk.plans([*respawn_seq(desk.charter, at=close), (close + 1, touch(stop)),
+                     end(exits)], [end(1)])
+    rc, out, err = _start("orchestrator", "--", FIRST)
+    assert len(calls) > 2 and len(fx.procs) == 1 and desk.execs == [], fx.said
+    assert not [s for s in fx.said if "went bad" in s], fx.said
+    assert (out, err) == ("", "") and "the chain stopped (stop-file)" in fx.said[-2]
 
 
 # ---- B3: run.prompt is read once --------------------------------------------------------------
