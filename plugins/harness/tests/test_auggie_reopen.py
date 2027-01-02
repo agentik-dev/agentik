@@ -425,6 +425,7 @@ class RequestAtAToolCallTest(LaunchCase):
                    "context:\n  auto_handover_interactive: %s\n" % setting)
 
     def test_once_at_respawn(self):
+        reopen_idle(self)
         self.assertIsNone(self.context("PromptSubmit", user_prompt="one"))
         self.assertIsNone(self.context("PreToolUse"))
         self.assertNotIn("handover_requested", self.doc())
@@ -474,7 +475,53 @@ class RequestAtAToolCallTest(LaunchCase):
         self.assertIsNone(self.context())
         self.assertNotIn("handover_requested", self.doc())
 
+    NOTICE = ("Agentik context meter reached RESPAWN (180k/180k tokens). "
+              "Write a concise handover with ## Next act and run agentik harness respawn "
+              "--handover FILE. When work is finished, write 'Wait for the next user request.' "
+              "as the next act.")
+
+    def settings(self):
+        """Each way the idle reopening is off or on, and the notice that a prompt then gives."""
+        owners = Path(self.config) / "agentik" / "config.yaml"
+        repos = Path(self.repo) / ".agentik" / "config.yaml"
+        on, bad = b"context:\n  auggie_reopen_idle: on\n", b"context:\n  a: \xff\n"
+        for name, owner, repo, notice in (
+                ("no settings file", None, None, self.NOTICE),
+                ("off", on.replace(b"on\n", b"off\n"), None, self.NOTICE),
+                ("the owner's file cannot be read", bad, None, self.NOTICE),
+                ("the repository's file cannot be read", on, bad, self.NOTICE),
+                ("on", on, None, None)):
+            for path, raw in (owners, owner), (repos, repo):
+                if path.exists():
+                    path.unlink()
+                if raw is not None:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(raw)
+            self.launch()
+            yield name, notice
+
+    def test_prompts_alone_past_respawn(self):
+        """Batch 0101-4, review 2, F1: nothing else asks this session where no reopening follows."""
+        for name, notice in self.settings():
+            with self.subTest(name):
+                self.assertEqual(self.context("SessionStart"), notice)
+                for text in "one", "two", "three":
+                    self.assertEqual(self.context("PromptSubmit", user_prompt=text), notice)
+                    self.assertNotIn("hookSpecificOutput", self.say("Stop"))
+                self.assertNotIn("handover_requested", self.doc())
+
+    def test_prompts_after_a_request_that_is_not_followed(self):
+        for name, notice in self.settings():
+            with self.subTest(name):
+                self.assertEqual(self.context("PromptSubmit", user_prompt="one"), notice)
+                self.assertEqual(self.context(), auggie_session.HANDOVER_REQUEST)
+                for text in "two", "three":
+                    self.say("Stop")
+                    self.assertEqual(self.context("PromptSubmit", user_prompt=text), notice)
+                    self.assertIsNone(self.context(), "the request at a tool call is given once")
+
     def test_the_prompts_notice_stays_without_a_supervisor(self):
+        reopen_idle(self)
         for event in ("SessionStart", "PromptSubmit"):
             with self.subTest(event=event):
                 self.assertIsNone(self.context(event, user_prompt="one"))

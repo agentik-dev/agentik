@@ -11,8 +11,9 @@ Auggie (`--host auggie`, `settings.json` hook contract):
 - `SessionStart`, `PromptSubmit`, and `Stop` render the unified single-line status
   bar into top-level `systemMessage` (shown directly to the user in zero model tokens),
   appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
-  In a supervised session with automatic handover on, `RESPAWN` is said once, to the agent, as the
-  context of the next `PostToolUse`. A `Stop` blocks nothing, since Auggie ignores that.
+  In a supervised session with automatic handover on, the next `PostToolUse` asks for the handover
+  too, once. Where `context.auggie_reopen_idle` is on as well, `RESPAWN` is said there alone; where it
+  is off, each later prompt repeats the request. A `Stop` blocks nothing, since Auggie ignores that.
   `UserPromptSubmit`, the name an older `sync` registered, is taken as `PromptSubmit`.
 - `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
   configured `command_guards`.
@@ -1339,13 +1340,15 @@ def handle_auggie_hook_event(event, payload, env=None):
         line, reading = statusline_with_state(payload, color=True, host="auggie", env=env)
         contract = _hook_contract("auggie", payload, env=env)
         mark = reading["mark"]
-        opted_out = at_a_tool = False
+        opted_out = at_a_tool_alone = False
         if mark == "RESPAWN":
             prefs, _ = preferences_or_defaults(cwd=cwd, env=env)
             opted_out = _handover_opted_out(prefs.get("context"), "auto_handover_interactive")
             if supervised and not opted_out:
-                from .auggie_session import launch_state
-                at_a_tool = launch_state(payload, contract.session_id, reading["workspace"], env) is not None
+                from .auggie_session import launch_state, reopens_idle
+                # The reopening stands behind a request that is not followed. Without it, prompts ask too.
+                at_a_tool_alone = reopens_idle(prefs.get("context")) and launch_state(
+                    payload, contract.session_id, reading["workspace"], env) is not None
         notice = ""
         if mark in ("CHECKPOINT", "RESPAWN") and event in ("SessionStart", "PromptSubmit"):
             tok_k = round(reading["tokens"] / 1000)
@@ -1357,7 +1360,7 @@ def handle_auggie_hook_event(event, payload, env=None):
                     "with ## Next act and use agentik harness respawn --handover FILE."
                     % (tok_k, ceil_k)
                 )
-            elif at_a_tool:
+            elif at_a_tool_alone:
                 notice = ""
             elif mark == "RESPAWN":
                 notice = (

@@ -447,6 +447,11 @@ def record(args, env, out, err):
         return 2
 
 
+def reopens_idle(context):
+    """True only when `context.auggie_reopen_idle` is true, yes, on or 1, in any case."""
+    return str((context or {}).get("auggie_reopen_idle")).strip().lower() in _TRUE_WORDS
+
+
 def _at_respawn(doc, log, env):
     """Whether this conversation is at RESPAWN with automatic handover and the idle reopening both on.
     The log says it, and where it cannot be read, the last event that read it. The reopening is off
@@ -454,8 +459,7 @@ def _at_respawn(doc, log, env):
     from .hooks import _handover_opted_out
     try:
         context = preferences_or_defaults(cwd=doc.get("workspace"), env=env)[0].get("context") or {}
-        if (str(context.get("auggie_reopen_idle")).strip().lower() not in _TRUE_WORDS
-                or _handover_opted_out(context, "auto_handover_interactive")):
+        if not reopens_idle(context) or _handover_opted_out(context, "auto_handover_interactive"):
             return False
         if log.tokens is None:
             return doc.get("mark") == "RESPAWN"
