@@ -767,7 +767,8 @@ NOT_STATE = {("codex_ready", "configured"), ("codex_ready", "policy_active"),
              ("guardproc", "_read_note"),           # s2-hook-timeout: its own child's note, no state
              ("hooks", "_burst_stop"),              # sw11a n630: the harness's transcript lines, no state
              ("limit_warnings", "_answer"),        # build order output, no state file
-             ("cli", "_line_wait")}                 # lr5 A2: a hook's payload on stdin, no state
+             ("cli", "_line_wait"),                 # lr5 A2: a hook's payload on stdin, no state
+             ("land", "screen_require")}            # rows 236 and 260: the settle child's answer, no state
 
 
 def test_the_table_names_every_reader():
